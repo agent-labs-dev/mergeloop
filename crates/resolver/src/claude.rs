@@ -116,7 +116,7 @@ impl Run {
             Some("assistant") => {
                 self.turns += 1;
                 if self.turns > max_turns {
-                    bail!("Claude went over {max_turns} turns");
+                    bail!(crate::went_over("Claude", max_turns));
                 }
             }
             Some("result") => self.result = Some(event.clone()),

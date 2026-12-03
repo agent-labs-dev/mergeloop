@@ -644,7 +644,17 @@ impl Job<'_> {
             // The queue's own commits on an approved version: a few, read whole.
             Scope::QueueCommits(_) => Vec::new(),
         };
+        let changed = files.len();
+        let most = most_parts(depth, Duration::from_secs(spec.resolver.timeout_secs));
         let parts = parts_of(files);
+        if parts.len() > most {
+            bail!(
+                "this PR changes {changed} files, more than the agent review reads within one job \
+                 at {} depth ({}): split it into smaller PRs, or have a person review it",
+                depth.as_str(),
+                most * PART_FILES,
+            );
+        }
         event(
             events,
             "reviewing",
@@ -797,6 +807,21 @@ const PART_FILES: usize = 40;
 
 /// The most reviewers that run at once on a split PR, each in a checkout of its own.
 const SEATS_AT_ONCE: usize = 6;
+
+/// How many parts of a split PR run at once with `each` reviewers apiece.
+fn parts_at_once(each: usize) -> usize {
+    (SEATS_AT_ONCE / each).max(1)
+}
+
+/// The most parts a review at `depth` reads within one job: its batches run one after another,
+/// each taking up to one agent `run`, and one more run is left for the panel that checks the
+/// findings after. A PR past this fails the review with the reason, rather than the job being
+/// killed at `JOB_TIMEOUT` with no answer.
+fn most_parts(depth: Depth, run: Duration) -> usize {
+    let runs = crate::JOB_TIMEOUT.as_secs() / run.as_secs().max(1);
+    let batches = usize::try_from(runs.saturating_sub(1)).unwrap_or(usize::MAX);
+    batches.saturating_mul(parts_at_once(usize::from(depth.reviewers())))
+}
 
 /// The PR's changed files in parts of at most `PART_FILES`, as even as they go, each a run of
 /// neighbouring paths so a directory mostly stays in one part. One part, or none, reads whole.
@@ -1251,7 +1276,7 @@ impl Bench<'_> {
             })
             .collect();
         let mut ran = Vec::new();
-        for batch in shares.chunks((SEATS_AT_ONCE / each).max(1)) {
+        for batch in shares.chunks(parts_at_once(each)) {
             let seats = u8::try_from(batch.len() * each)?;
             let mut done = self
                 .seat(seats, |seat, tree| {
@@ -2066,6 +2091,14 @@ mod tests {
             "{events:?}"
         );
         done
+    }
+
+    #[test]
+    fn a_split_review_fits_its_batches_and_the_panel_within_a_job() {
+        let run = Duration::from_secs(15 * 60);
+        // 90 minutes: five batches of reviewers, then one run for the panel.
+        assert_eq!(most_parts(Depth::Standard, run), 30);
+        assert_eq!(most_parts(Depth::Deep, run), 10);
     }
 
     #[tokio::test]

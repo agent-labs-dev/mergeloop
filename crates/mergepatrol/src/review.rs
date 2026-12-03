@@ -32,8 +32,9 @@ const REVIEWS_AT_ONCE: usize = 4;
 /// How often to look for work a wake-up missed: a question asked on another instance.
 const POLL: Duration = Duration::from_secs(5);
 /// A run taken this long ago lost its worker, as to a panic: it runs again. A restart needs no
-/// such wait: the next worker lets go of everything at the start of `run`.
-const STALE: Duration = Duration::from_secs(45 * 60);
+/// such wait: the next worker lets go of everything at the start of `run`. Past the job's own
+/// timeout, so a review still running is never taken again.
+const STALE: Duration = Duration::from_secs(crate::JOB_TIMEOUT.as_secs() + 5 * 60);
 /// How many runs may fail on errors outside the PR before a human reviews it instead.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(60);

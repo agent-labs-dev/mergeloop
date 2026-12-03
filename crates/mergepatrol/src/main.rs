@@ -29,8 +29,9 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{Config, ExecutorConfig};
 use crate::queue::Ctx;
 
-/// Longer than the resolver's and the verify commands' own limits.
-const JOB_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+/// Longer than the resolver's and the verify commands' own limits, and long enough for a split
+/// review's batches of reviewers (`job::most_parts`).
+pub(crate) const JOB_TIMEOUT: Duration = Duration::from_secs(90 * 60);
 
 #[tokio::main]
 async fn main() -> Result<()> {

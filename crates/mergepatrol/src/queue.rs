@@ -3497,11 +3497,23 @@ async fn run_job(
                     .fix(at, &now, failing, head, below, &failures)
                     .await?;
                 published_at = Instant::now();
-                if let Event::Fixed { head } = &event {
-                    heads = now.branch_heads(gh, repo).await?;
-                    record_all(ctx, key, &prs, "published", head).await?;
-                    let comment = format!("Pushed a fix as {head}. Waiting for checks.");
-                    comment_all(gh, repo, &prs, &comment).await?;
+                match &event {
+                    Event::Fixed { head } => {
+                        heads = now.branch_heads(gh, repo).await?;
+                        record_all(ctx, key, &prs, "published", head).await?;
+                        let comment = format!("Pushed a fix as {head}. Waiting for checks.");
+                        comment_all(gh, repo, &prs, &comment).await?;
+                    }
+                    Event::Rebased { head, .. } => {
+                        heads = now.branch_heads(gh, repo).await?;
+                        record_all(ctx, key, &prs, "published", head).await?;
+                        let comment = format!(
+                            "Rebased to {head}, as the fix needs what `{}` has. Waiting for checks.",
+                            key.trunk
+                        );
+                        comment_all(gh, repo, &prs, &comment).await?;
+                    }
+                    _ => {}
                 }
                 event
             }
@@ -3653,7 +3665,8 @@ trait Sandbox: Send + Sync {
 
     /// Commits a fix for `failures` on top of `head`, the head of `unit.layers[layer]`, which
     /// sits on `base`. A stack's layers above it are rebased onto the fix. `Event::Fixed` with
-    /// the new head of the top layer, or why it could not.
+    /// the new head of the top layer, or why it could not. A bottom layer behind the trunk is
+    /// rebased onto it instead, and `Event::Rebased` says so: its checks run again first.
     async fn fix(
         &self,
         at: LaneRead<'_>,
@@ -4040,7 +4053,6 @@ impl JobSandbox<'_> {
                     .rebase_and_publish(at, unit, 0, Conflicts::Resolve)
                     .await?
                 {
-                    Event::Rebased { head, .. } => Event::Fixed { head },
                     Event::RebaseFailed(why) => Event::FixFailed(format!(
                         "rebasing onto `{}` before the fix: {why}",
                         key.trunk

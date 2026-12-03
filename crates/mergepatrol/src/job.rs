@@ -25,7 +25,7 @@ use mergepatrol_executor::{AgentTimedOut, AgentUnavailable};
 use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
-    ResolveRequest, Resolver, ReviewRequest, Scope, Stopped, Verify, VerifyRequest, claim,
+    ResolveRequest, Resolver, ReviewRequest, Scope, Share, Stopped, Verify, VerifyRequest, claim,
     commit_subject, new_title, vote,
 };
 use tokio::io::AsyncReadExt;
@@ -635,13 +635,27 @@ impl Job<'_> {
         let approved = pushed_on(git, dir, trunk, head, &base, since).await?;
         let queue_commits = queue_commits(git, dir, head, &base, since).await?;
         let reviewed = on_base(git, dir, trunk, head, &base, reviewed).await?;
-        event(events, "reviewing", reviewing(&base, &spec.head_sha, depth));
+        let scope = Scope::of(approved, &queue_commits, reviewed);
+        let files = match scope {
+            Scope::Whole => git.changed_files(dir, &base, head).await?,
+            Scope::Approved(from) | Scope::Since(from) => {
+                git.changed_files(dir, from, head).await?
+            }
+            // The queue's own commits on an approved version: a few, read whole.
+            Scope::QueueCommits(_) => Vec::new(),
+        };
+        let parts = parts_of(files);
+        event(
+            events,
+            "reviewing",
+            reviewing(&base, &spec.head_sha, depth, parts.len()),
+        );
         let bench = self.bench();
-        let review_in = |workdir: PathBuf, name: String| {
+        let review_in = |workdir: PathBuf, name: String, share| {
             let transcript = out
                 .join("transcripts")
                 .join(format!("{name}-{}.jsonl", &spec.head_sha[..12]));
-            let (base, scope) = (base.as_str(), Scope::of(approved, &queue_commits, reviewed));
+            let base = base.as_str();
             async move {
                 let req = ReviewRequest {
                     workdir: &workdir,
@@ -653,6 +667,7 @@ impl Job<'_> {
                     answered,
                     sent_back,
                     scope,
+                    share,
                     depth,
                     verify: checks,
                     transcript: &transcript,
@@ -660,7 +675,13 @@ impl Job<'_> {
                 reviewed_by(git, resolver, req, &spec.head_sha).await
             }
         };
-        let ran = bench.reviewers(depth.reviewers(), review_in).await?;
+        let ran = match parts.as_slice() {
+            [] | [_] => {
+                let whole = |workdir, name| review_in(workdir, name, Share::All);
+                vec![bench.reviewers(depth.reviewers(), whole).await?]
+            }
+            parts => bench.parts(parts, depth.reviewers(), review_in).await?,
+        };
         let mut output = merged(&spec.resolver, ran, events)?;
         self.check_findings(&base, depth, &mut output.findings, events)
             .await?;
@@ -695,11 +716,16 @@ impl Job<'_> {
     }
 }
 
-/// What the review reads, and how hard it looks: `abc..def at deep: 3 reviewers`.
-fn reviewing(base: &str, head: &str, depth: Depth) -> String {
-    let looks = match depth.reviewers() {
+/// What the review reads, and how hard it looks: `abc..def at deep: 3 reviewers`, or
+/// `abc..def at standard: 12 parts, 1 reviewer each` for a PR split among reviewers.
+fn reviewing(base: &str, head: &str, depth: Depth, parts: usize) -> String {
+    let reviewers = match depth.reviewers() {
         1 => "1 reviewer".to_owned(),
         n => format!("{n} reviewers"),
+    };
+    let looks = match parts {
+        0 | 1 => reviewers,
+        n => format!("{n} parts, {reviewers} each"),
     };
     format!(
         "{}..{} at {}: {looks}",
@@ -709,42 +735,78 @@ fn reviewing(base: &str, head: &str, depth: Depth) -> String {
     )
 }
 
-/// The reviewers' findings, merged, with what each run spent: an error only when none found any.
+/// The reviewers' findings over every part, merged, with what each run spent: an error when no
+/// reviewer of some part found any, as that part's files went unreviewed.
 fn merged(
     resolver: &ResolverSpec,
-    ran: Vec<(Option<Resolution>, Result<ReviewOutput>)>,
+    parts: Vec<Vec<(Option<Resolution>, Result<ReviewOutput>)>>,
     events: &mut Vec<JobEvent>,
 ) -> Result<ReviewOutput> {
+    let mut summaries = Vec::new();
     let mut reviews = Vec::new();
     let mut failed = None;
-    for (run, found) in ran {
-        if let Some(run) = &run {
-            spent(
-                events,
-                resolver,
-                SpendTask::Review,
-                found.is_ok(),
-                String::new(),
-                run,
-            );
-        }
-        match found {
-            Ok(output) => reviews.push(output),
-            Err(e) => {
-                failed.get_or_insert(e);
+    for ran in parts {
+        let mut done = false;
+        let mut part_failed = None;
+        for (run, found) in ran {
+            if let Some(run) = &run {
+                spent(
+                    events,
+                    resolver,
+                    SpendTask::Review,
+                    found.is_ok(),
+                    String::new(),
+                    run,
+                );
+            }
+            match found {
+                Ok(output) => {
+                    if !done {
+                        summaries.push(output.summary);
+                        done = true;
+                    }
+                    reviews.push(output.findings);
+                }
+                Err(e) => {
+                    part_failed.get_or_insert(e);
+                }
             }
         }
+        if !done {
+            failed.get_or_insert(part_failed.unwrap_or_else(|| anyhow!("no reviewer ran")));
+        }
     }
-    let Some(first) = reviews.first() else {
-        return Err(failed.unwrap_or_else(|| anyhow!("no reviewer ran")));
-    };
-    let summary = first.summary.clone();
-    let findings = merge_reviews(reviews.into_iter().map(|r| r.findings).collect());
+    if let Some(e) = failed {
+        return Err(e);
+    }
+    let findings = merge_reviews(reviews);
     let mut findings = most_first(findings, FINDINGS_MAX);
     for (i, f) in findings.iter_mut().enumerate() {
         f.id = format!("f{}", i + 1);
     }
-    Ok(ReviewOutput { summary, findings })
+    Ok(ReviewOutput {
+        summary: summaries.join("\n\n"),
+        findings,
+    })
+}
+
+/// The most files one reviewer takes. A reviewer reads each changed file and the code around it
+/// that it needs, a few turns each, within `max_turns`: past about this many files its turns run
+/// out before it answers, so a larger PR is split into parts with reviewers of their own.
+const PART_FILES: usize = 40;
+
+/// The most reviewers that run at once on a split PR, each in a checkout of its own.
+const SEATS_AT_ONCE: usize = 6;
+
+/// The PR's changed files in parts of at most `PART_FILES`, as even as they go, each a run of
+/// neighbouring paths so a directory mostly stays in one part. One part, or none, reads whole.
+fn parts_of(files: Vec<String>) -> Vec<Vec<String>> {
+    let count = files.len().div_ceil(PART_FILES);
+    if count <= 1 {
+        return vec![files];
+    }
+    let size = files.len().div_ceil(count);
+    files.chunks(size).map(<[String]>::to_vec).collect()
 }
 
 /// One reviewer's run, and what it found, with what it wrote for each change's evidence taken
@@ -1159,6 +1221,48 @@ impl Bench<'_> {
         let ran = futures_util::future::join_all(runs).await;
         for (_, tree) in &trees {
             self.git.remove_worktree(self.dir, tree).await?;
+        }
+        Ok(ran)
+    }
+
+    /// Runs `n` reviewers on each part of a PR split among them, each fresh in a seat of its own,
+    /// `SEATS_AT_ONCE` at a time: each part's runs, in the order of `parts`.
+    async fn parts<'p, T, F, Fut>(
+        &self,
+        parts: &'p [Vec<String>],
+        n: u8,
+        run: F,
+    ) -> Result<Vec<Vec<T>>>
+    where
+        F: Fn(PathBuf, String, Share<'p>) -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let each = usize::from(n);
+        let shares: Vec<(usize, Share<'p>)> = parts
+            .iter()
+            .enumerate()
+            .map(|(i, files)| {
+                let share = Share::Part {
+                    files,
+                    part: i + 1,
+                    parts: parts.len(),
+                };
+                (i + 1, share)
+            })
+            .collect();
+        let mut ran = Vec::new();
+        for batch in shares.chunks((SEATS_AT_ONCE / each).max(1)) {
+            let seats = u8::try_from(batch.len() * each)?;
+            let mut done = self
+                .seat(seats, |seat, tree| {
+                    let i = usize::from(seat) - 1;
+                    let (part, share) = batch[i / each];
+                    run(tree, format!("review-{part}-{}", i % each + 1), share)
+                })
+                .await?;
+            while !done.is_empty() {
+                ran.push(done.drain(..each).collect());
+            }
         }
         Ok(ran)
     }
@@ -1872,6 +1976,127 @@ mod tests {
                 .any(|e| e.kind == "reviewing" && e.message.ends_with("deep: 3 reviewers")),
             "{events:?}"
         );
+    }
+
+    /// Reviewers that each answer for the part of a split PR they were given, but one part's.
+    struct PartReviewers {
+        seen: std::sync::Mutex<Vec<Vec<String>>>,
+        broken_part: Option<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Resolver for PartReviewers {
+        fn name(&self) -> String {
+            "part reviewers".into()
+        }
+        async fn resolve(&self, _: ResolveRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn fix(&self, _: FixRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn review(&self, req: ReviewRequest<'_>) -> Result<Resolution> {
+            let Share::Part { files, part, parts } = req.share else {
+                panic!("a PR this large is split: {:?}", req.share);
+            };
+            assert_eq!(parts, 3);
+            self.seen.lock().unwrap().push(files.to_vec());
+            let outcome = if self.broken_part == Some(part) {
+                Outcome::Failed("went over its turns".into())
+            } else {
+                Outcome::Resolved
+            };
+            let text = serde_json::json!({ "summary": format!("part {part}"), "findings": [] });
+            Ok(Resolution {
+                turns: 3,
+                cost_usd: Some(1.0),
+                outcome,
+                text: text.to_string(),
+            })
+        }
+        async fn question(&self, _: QuestionRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn verify(&self, _: VerifyRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+    }
+
+    /// Reviews a PR that adds 90 files with `reviewers`, and returns the review's result.
+    async fn review_a_large_pr(reviewers: &PartReviewers, out: &Path) -> Result<()> {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        let commit = |msg: &str| {
+            git(&dir, &["add", "."]);
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            git(&dir, &[&id[..], &["commit", "-qm", msg]].concat());
+            git(&dir, &["rev-parse", "HEAD"])
+        };
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let base = commit("base");
+        for i in 0..90 {
+            std::fs::write(dir.join(format!("f{i:02}.txt")), "x\n").unwrap();
+        }
+        let head = commit("large");
+        let spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "repo": "o/r", "clone_url": "", "token": "", "head_ref": "refs/heads/x",
+            "head_sha": head, "trunk": "main", "trunk_sha": base, "pr_title": "t",
+            "pr_body": "", "verify": [],
+            "resolver": { "model": "m", "effort": "e", "timeout_secs": 1, "max_turns": 1, "api": null },
+        }))
+        .unwrap();
+        let job = Job {
+            spec: &spec,
+            git: Git,
+            resolver: reviewers,
+            checks: Verify::None,
+            dir: &dir,
+            out,
+        };
+        let mut events = Vec::new();
+        let done = job
+            .review(&Earlier::default(), Depth::Standard, &mut events)
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "reviewing" && e.message.ends_with("3 parts, 1 reviewer each")),
+            "{events:?}"
+        );
+        done
+    }
+
+    #[tokio::test]
+    async fn a_pr_too_large_for_one_reviewer_is_split_and_every_file_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reviewers = PartReviewers {
+            seen: Default::default(),
+            broken_part: None,
+        };
+        review_a_large_pr(&reviewers, tmp.path()).await.unwrap();
+
+        let seen = reviewers.seen.into_inner().unwrap();
+        assert!(seen.iter().all(|files| files.len() == 30), "{seen:?}");
+        let mut read: Vec<String> = seen.concat();
+        read.sort();
+        let want: Vec<String> = (0..90).map(|i| format!("f{i:02}.txt")).collect();
+        assert_eq!(read, want, "each changed file in exactly one part");
+        let output: ReviewOutput =
+            serde_json::from_slice(&std::fs::read(tmp.path().join(REVIEW_FILE)).unwrap()).unwrap();
+        assert_eq!(output.summary, "part 1\n\npart 2\n\npart 3");
+    }
+
+    #[tokio::test]
+    async fn a_split_review_with_a_part_left_unread_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reviewers = PartReviewers {
+            seen: Default::default(),
+            broken_part: Some(2),
+        };
+        assert!(review_a_large_pr(&reviewers, tmp.path()).await.is_err());
+        assert!(!tmp.path().join(REVIEW_FILE).exists());
     }
 
     #[tokio::test]

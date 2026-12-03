@@ -130,6 +130,8 @@ pub struct ReviewRequest<'a> {
     pub verify: &'a Verify,
     /// What of the PR needs reading.
     pub scope: Scope<'a>,
+    /// Which of the files it changed this reviewer reads.
+    pub share: Share<'a>,
     /// How hard the review looks: what it reports, and which changes a panel checks.
     pub depth: Depth,
     pub transcript: &'a Path,
@@ -149,6 +151,20 @@ pub enum Scope<'a> {
     /// The head the last review sent findings back on, which HEAD descends from: only
     /// `<it>..HEAD` needs reviewing, so a fix round does not turn up what the first pass missed.
     Since(&'a str),
+}
+
+/// Which of the files a PR changed one reviewer reads: all of them, or one part of a PR that
+/// changes more files than one reviewer's turns cover, where each part has reviewers of its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Share<'a> {
+    #[default]
+    All,
+    Part {
+        files: &'a [String],
+        /// Which part, from 1.
+        part: usize,
+        parts: usize,
+    },
 }
 
 impl<'a> Scope<'a> {
@@ -588,6 +604,20 @@ the PR unless one of these breaks it.\n{}\n",
     }
 }
 
+/// Which files to review, when the PR is split among reviewers.
+fn share_section(share: Share<'_>) -> String {
+    match share {
+        Share::All => String::new(),
+        Share::Part { files, part, parts } => format!(
+            "\nThe PR changes more files than one reviewer can read, so {parts} reviewers each take \
+a part of them. You are reviewer {part} of {parts}: review only what changed in the files below, \
+and read the rest of the PR and the repo only to judge them. Report a finding outside these files \
+only where what changed in them breaks it: the other reviewers cover the rest.\n{}\n",
+            files.join("\n")
+        ),
+    }
+}
+
 /// What a stack layer's review reads: its own changes, as the layers below have reviews of
 /// their own.
 fn below_section(below: Option<&str>) -> String {
@@ -608,7 +638,7 @@ pub(crate) fn review_prompt(req: &ReviewRequest<'_>) -> String {
 Pull request: {title}
 
 {body}
-{answered}{sent_back}{scope}
+{answered}{sent_back}{scope}{share}
 Its changes are `git diff {base}..HEAD`.{below} Read them, and read the code around them that you need \
 to judge them: callers, tests, config, deploy files, earlier migrations, docs. Use `git log`, \
 `git show` and `git diff`, and read files. You may run the repo's tests and tools, and write \
@@ -682,6 +712,7 @@ Reply with the JSON alone, in this shape, and nothing else:
         answered = answered_section(req.answered),
         sent_back = sent_back_section(req.sent_back),
         scope = scope_section(req.scope),
+        share = share_section(req.share),
         base = req.base,
         below = below_section(req.below),
         verify = checks_section(req.verify),
@@ -835,6 +866,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::Configured(vec!["cargo test".into()]),
             transcript: Path::new("t"),
@@ -863,6 +895,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -881,6 +914,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::Ci(vec!["pnpm vitest run".into()]),
             transcript: Path::new("t"),
@@ -916,6 +950,7 @@ mod prompt_tests {
             answered: &[],
             sent_back,
             scope: Scope::Whole,
+            share: Share::All,
             depth: mergepatrol_core::Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -964,6 +999,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -1033,6 +1069,7 @@ mod prompt_tests {
             answered: &answered,
             sent_back: &sent_back,
             scope: Scope::QueueCommits(&commits),
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -1062,6 +1099,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -1082,6 +1120,7 @@ mod prompt_tests {
             answered: &[],
             sent_back: &[],
             scope: Scope::Whole,
+            share: Share::All,
             depth,
             verify: &Verify::None,
             transcript: Path::new("t"),
@@ -1126,7 +1165,11 @@ mod scope_tests {
     use super::*;
 
     fn with(scope: Scope<'_>) -> String {
-        review_prompt(&ReviewRequest {
+        review_prompt(&request(scope))
+    }
+
+    fn request(scope: Scope<'_>) -> ReviewRequest<'_> {
+        ReviewRequest {
             workdir: Path::new("."),
             base: "b4se",
             pr_title: "t",
@@ -1136,10 +1179,11 @@ mod scope_tests {
             answered: &[],
             sent_back: &[],
             scope,
+            share: Share::All,
             depth: Depth::Standard,
             verify: &Verify::None,
             transcript: Path::new("t"),
-        })
+        }
     }
 
     #[test]
@@ -1155,6 +1199,22 @@ mod scope_tests {
         );
         assert_eq!(Scope::of(None, &[], Some("0ld")), Scope::Since("0ld"));
         assert_eq!(Scope::of(None, &[], None), Scope::Whole);
+    }
+
+    #[test]
+    fn a_reviewer_of_one_part_of_a_split_pr_reads_only_its_files() {
+        let files = ["src/a.rs".to_owned(), "src/b.rs".to_owned()];
+        let part = review_prompt(&ReviewRequest {
+            share: Share::Part {
+                files: &files,
+                part: 2,
+                parts: 5,
+            },
+            ..request(Scope::Whole)
+        });
+        assert!(part.contains("You are reviewer 2 of 5"), "{part}");
+        assert!(part.contains("\nsrc/a.rs\nsrc/b.rs\n"), "{part}");
+        assert!(!with(Scope::Whole).contains("reviewer 2 of"));
     }
 
     #[test]

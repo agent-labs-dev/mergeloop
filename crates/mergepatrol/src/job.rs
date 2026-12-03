@@ -636,14 +636,20 @@ impl Job<'_> {
         let queue_commits = queue_commits(git, dir, head, &base, since).await?;
         let reviewed = on_base(git, dir, trunk, head, &base, reviewed).await?;
         let scope = Scope::of(approved, &queue_commits, reviewed);
-        let files = match scope {
+        let mut files = match scope {
             Scope::Whole => git.changed_files(dir, &base, head).await?,
             Scope::Approved(from) | Scope::Since(from) => {
                 git.changed_files(dir, from, head).await?
             }
-            // The queue's own commits on an approved version: a few, read whole.
-            Scope::QueueCommits(_) => Vec::new(),
+            Scope::QueueCommits(commits) => queue_files(git, dir, commits).await?,
         };
+        // A sent-back finding is rechecked by the part holding its files, which the change since
+        // may not have touched.
+        for at in sent_back.iter().flat_map(|s| s.finding.locations()) {
+            if !files.iter().any(|f| f == at.0) {
+                files.push(at.0.to_owned());
+            }
+        }
         let changed = files.len();
         let most = most_parts(depth, Duration::from_secs(spec.resolver.timeout_secs));
         let parts = parts_of(files);
@@ -685,14 +691,19 @@ impl Job<'_> {
                 reviewed_by(git, resolver, req, &spec.head_sha).await
             }
         };
-        let ran = match parts.as_slice() {
+        let (ran, broke) = match parts.as_slice() {
             [] | [_] => {
                 let whole = |workdir, name| review_in(workdir, name, Share::All);
-                vec![bench.reviewers(depth.reviewers(), whole).await?]
+                (vec![bench.reviewers(depth.reviewers(), whole).await?], None)
             }
-            parts => bench.parts(parts, depth.reviewers(), review_in).await?,
+            parts => bench.parts(parts, depth.reviewers(), review_in).await,
         };
-        let mut output = merged(&spec.resolver, ran, events)?;
+        // What the parts that ran spent is recorded even when a later one could not start.
+        let output = merged(&spec.resolver, ran, events);
+        if let Some(e) = broke {
+            return Err(e);
+        }
+        let mut output = output?;
         self.check_findings(&base, depth, &mut output.findings, events)
             .await?;
         tokio::fs::write(out.join(REVIEW_FILE), serde_json::to_vec_pretty(&output)?).await?;
@@ -813,13 +824,17 @@ fn parts_at_once(each: usize) -> usize {
     (SEATS_AT_ONCE / each).max(1)
 }
 
+/// Agent runs a job keeps after the review for checking its findings: evidence, then a panel per
+/// finding that wants votes, one after another.
+const CHECK_RUNS: u64 = 2;
+
 /// The most parts a review at `depth` reads within one job: its batches run one after another,
-/// each taking up to one agent `run`, and one more run is left for the panel that checks the
-/// findings after. A PR past this fails the review with the reason, rather than the job being
-/// killed at `JOB_TIMEOUT` with no answer.
+/// each taking up to one agent `run`, and `CHECK_RUNS` are left for checking the findings after.
+/// A PR past this fails the review with the reason, rather than the job being killed at
+/// `JOB_TIMEOUT` with no answer.
 fn most_parts(depth: Depth, run: Duration) -> usize {
     let runs = crate::JOB_TIMEOUT.as_secs() / run.as_secs().max(1);
-    let batches = usize::try_from(runs.saturating_sub(1)).unwrap_or(usize::MAX);
+    let batches = usize::try_from(runs.saturating_sub(CHECK_RUNS)).unwrap_or(usize::MAX);
     batches.saturating_mul(parts_at_once(usize::from(depth.reviewers())))
 }
 
@@ -880,6 +895,23 @@ async fn with_code(
 
 /// What the queue's agent committed since the approved head `since`: since the PR's `base` when
 /// a rebase replayed the PR and left that head behind.
+/// The files the queue's own commits changed, each against its first parent. `commits` are
+/// "sha subject".
+async fn queue_files(git: &Git, dir: &Path, commits: &[String]) -> Result<Vec<String>> {
+    let mut files: Vec<String> = Vec::new();
+    for commit in commits {
+        let sha = commit
+            .split_once(' ')
+            .map_or(commit.as_str(), |(sha, _)| sha);
+        for file in git.changed_files(dir, &format!("{sha}^"), sha).await? {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    Ok(files)
+}
+
 async fn queue_commits(
     git: &Git,
     dir: &Path,
@@ -1251,13 +1283,14 @@ impl Bench<'_> {
     }
 
     /// Runs `n` reviewers on each part of a PR split among them, each fresh in a seat of its own,
-    /// `SEATS_AT_ONCE` at a time: each part's runs, in the order of `parts`.
+    /// `SEATS_AT_ONCE` at a time: each part's runs, in the order of `parts`, up to the batch whose
+    /// seats could not be set up, with that error.
     async fn parts<'p, T, F, Fut>(
         &self,
         parts: &'p [Vec<String>],
         n: u8,
         run: F,
-    ) -> Result<Vec<Vec<T>>>
+    ) -> (Vec<Vec<T>>, Option<anyhow::Error>)
     where
         F: Fn(PathBuf, String, Share<'p>) -> Fut,
         Fut: std::future::Future<Output = T>,
@@ -1277,19 +1310,26 @@ impl Bench<'_> {
             .collect();
         let mut ran = Vec::new();
         for batch in shares.chunks(parts_at_once(each)) {
-            let seats = u8::try_from(batch.len() * each)?;
-            let mut done = self
-                .seat(seats, |seat, tree| {
-                    let i = usize::from(seat) - 1;
-                    let (part, share) = batch[i / each];
-                    run(tree, format!("review-{part}-{}", i % each + 1), share)
-                })
-                .await?;
+            let seated = match u8::try_from(batch.len() * each) {
+                Ok(seats) => {
+                    self.seat(seats, |seat, tree| {
+                        let i = usize::from(seat) - 1;
+                        let (part, share) = batch[i / each];
+                        run(tree, format!("review-{part}-{}", i % each + 1), share)
+                    })
+                    .await
+                }
+                Err(e) => Err(e.into()),
+            };
+            let mut done = match seated {
+                Ok(done) => done,
+                Err(e) => return (ran, Some(e)),
+            };
             while !done.is_empty() {
                 ran.push(done.drain(..each).collect());
             }
         }
-        Ok(ran)
+        (ran, None)
     }
 
     /// Runs `n` reviewers: one in the job's own checkout, or each fresh in a seat of its own.
@@ -2096,9 +2136,9 @@ mod tests {
     #[test]
     fn a_split_review_fits_its_batches_and_the_panel_within_a_job() {
         let run = Duration::from_secs(15 * 60);
-        // 90 minutes: five batches of reviewers, then one run for the panel.
-        assert_eq!(most_parts(Depth::Standard, run), 30);
-        assert_eq!(most_parts(Depth::Deep, run), 10);
+        // 90 minutes: four batches of reviewers, then two runs checking the findings.
+        assert_eq!(most_parts(Depth::Standard, run), 24);
+        assert_eq!(most_parts(Depth::Deep, run), 8);
     }
 
     #[tokio::test]

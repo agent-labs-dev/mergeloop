@@ -539,7 +539,26 @@ check whether it was made: report one that was as a `fine` finding with the same
     )
 }
 
-fn sent_back_section(sent_back: &[SentBack]) -> String {
+/// The sent-back findings one reviewer rechecks: every one, or for one part of a split PR those
+/// at its files, the first part also taking those at no file. The review adds every sent-back
+/// finding's files to the parts, so each is some reviewer's.
+fn own_sent_back<'s>(sent_back: &'s [SentBack], share: Share<'_>) -> Vec<&'s SentBack> {
+    sent_back
+        .iter()
+        .filter(|s| match share {
+            Share::All => true,
+            Share::Part { files, part, .. } => {
+                let mut at = s.finding.locations().map(|(file, _)| file).peekable();
+                match at.peek() {
+                    None => part == 1,
+                    Some(_) => at.any(|file| files.iter().any(|f| f == file)),
+                }
+            }
+        })
+        .collect()
+}
+
+fn sent_back_section(sent_back: &[&SentBack]) -> String {
     if sent_back.is_empty() {
         return String::new();
     }
@@ -710,7 +729,7 @@ Reply with the JSON alone, in this shape, and nothing else:
         title = req.pr_title,
         body = req.pr_body,
         answered = answered_section(req.answered),
-        sent_back = sent_back_section(req.sent_back),
+        sent_back = sent_back_section(&own_sent_back(req.sent_back, req.share)),
         scope = scope_section(req.scope),
         share = share_section(req.share),
         base = req.base,
@@ -1088,6 +1107,34 @@ mod prompt_tests {
         assert!(review.contains("Humans already answered these findings"));
         assert!(review.contains("You sent these findings back"));
         assert!(review.contains("Review only these commits"));
+        // A split PR's reviewer rechecks the findings at its files, the first also those at none.
+        let part = |files: &[String], part| {
+            review_prompt(&ReviewRequest {
+                workdir: Path::new("."),
+                base: "abc",
+                pr_title: "t",
+                pr_body: "b",
+                trunk: "main",
+                below: None,
+                answered: &[],
+                sent_back: &sent_back,
+                scope: Scope::Whole,
+                share: Share::Part {
+                    files,
+                    part,
+                    parts: 2,
+                },
+                depth: Depth::Standard,
+                verify: &Verify::None,
+                transcript: Path::new("t"),
+            })
+        };
+        let first = part(&["c.rs".to_owned()], 1);
+        assert!(first.contains("- C (c.rs:7)") && first.contains("- G: fix G"));
+        assert!(!first.contains("- E (e.rs)"), "{first}");
+        let second = part(&["e.rs".to_owned()], 2);
+        assert!(second.contains("- E (e.rs)"));
+        assert!(!second.contains("- C (c.rs:7)") && !second.contains("- G: fix G"));
         // A first review has none of it.
         let first = review_prompt(&ReviewRequest {
             workdir: Path::new("."),

@@ -296,7 +296,7 @@ pub(super) async fn hold(
         let checks = gh.checks(&key.repo, sha).await?;
         let (state, names) = checks.verdict(&required);
         match state {
-            CheckState::Passed => {}
+            CheckState::Passed => super::report_rerun_passed(ctx, key, sha).await?,
             CheckState::Failed => {
                 let runs: BTreeSet<u64> = names
                     .iter()
@@ -382,7 +382,12 @@ async fn run(ctx: &Ctx, gh: &Installation, w: Wanted, claim: Claim) {
             ok(record_all(ctx, key, &prs, "rerun-failed", &why).await);
             None
         }
-        Ok(Event::RebaseFailed(why) | Event::FixFailed(why) | Event::FixGaveUp(why)) => Some(why),
+        Ok(
+            Event::RebaseFailed(why, _)
+            | Event::RestackFailed(why, _)
+            | Event::FixFailed(why)
+            | Event::FixGaveUp(why),
+        ) => Some(why),
         // A check reads the new title only on a new run: the lane's recheck, which it guards.
         Ok(Event::Retitled) => Some("the agent set a new title, for the lane to recheck".into()),
         Ok(event) => Some(format!("{event:?}")),
@@ -432,7 +437,7 @@ async fn job(ctx: &Ctx, gh: &Installation, w: &Wanted) -> Result<Event> {
         } => {
             record_all(ctx, key, &prs, "rerunning", &failed.join(", ")).await?;
             let sha = &unit.layers[*layer].head_ref_oid;
-            return rerun_failed(gh, &key.repo, sha, runs).await;
+            return rerun_failed(ctx, gh, key, &prs, sha, failed, runs).await;
         }
         Work::Rebase => {
             let onto = format!("onto {}", key.trunk);

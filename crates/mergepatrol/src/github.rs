@@ -5,7 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mergepatrol_core::{CheckFailure, ConfigText, LabelSpec, Labels, PrNumber, RepoName};
 use mergepatrol_github::{
-    BranchMerge, BranchRules, Checks, Installation, MergeOutcome, PullRequest, RepoSnapshot,
+    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, Installation, MergeOutcome,
+    PullRequest, RepoSnapshot,
 };
 
 #[async_trait]
@@ -38,6 +39,8 @@ pub trait GitHub: Send + Sync {
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
     /// running.
     async fn workflows_running(&self, repo: &RepoName, sha: &str) -> Result<bool>;
+    /// Every check run and workflow run on `sha`, older attempts included.
+    async fn check_listing(&self, repo: &RepoName, sha: &str) -> Result<CheckListing>;
     /// How many of its fix budget the PR has used.
     async fn fixes_used(&self, repo: &RepoName, number: PrNumber) -> Result<u32>;
     /// What GitHub shows of why the checks `names` failed on `sha`.
@@ -47,6 +50,13 @@ pub trait GitHub: Send + Sync {
         sha: &str,
         names: &[String],
     ) -> Result<Vec<CheckFailure>>;
+    /// The jobs of the workflow run `run_id` named in `names` that failed on its latest attempt.
+    async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>>;
     /// Runs the failed jobs of the workflow run `run_id`, one of `sha`'s, again.
     async fn rerun_failed_jobs(&self, repo: &RepoName, sha: &str, run_id: u64) -> Result<()>;
     async fn merge(
@@ -169,6 +179,9 @@ impl GitHub for Installation {
     async fn workflows_running(&self, repo: &RepoName, sha: &str) -> Result<bool> {
         Installation::workflows_running(self, repo, sha).await
     }
+    async fn check_listing(&self, repo: &RepoName, sha: &str) -> Result<CheckListing> {
+        Installation::check_listing(self, repo, sha).await
+    }
     async fn fixes_used(&self, repo: &RepoName, number: PrNumber) -> Result<u32> {
         let messages = Installation::commit_messages(self, repo, number).await?;
         Ok(mergepatrol_core::fixes_used(
@@ -182,6 +195,14 @@ impl GitHub for Installation {
         names: &[String],
     ) -> Result<Vec<CheckFailure>> {
         Installation::check_failures(self, repo, sha, names).await
+    }
+    async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        Installation::failed_jobs(self, repo, run_id, names).await
     }
     async fn rerun_failed_jobs(&self, repo: &RepoName, _: &str, run_id: u64) -> Result<()> {
         Installation::rerun_failed_jobs(self, repo, run_id).await

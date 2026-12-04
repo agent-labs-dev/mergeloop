@@ -1,7 +1,7 @@
 //! Drives one repo: polls GitHub, keeps the lane in sync, and runs the PR at the head of the lane
 //! through rebase, checks, fixes for failed checks, and merge.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,15 +19,15 @@ use mergepatrol_core::{
     ReviewStatus, SpendTask, Transition, body_closing_commit_issues,
 };
 use mergepatrol_executor::protocol::{
-    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobSpec, MAX_BUNDLE_BYTES, ResolverSpec, Task,
-    Update,
+    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, MAX_BUNDLE_BYTES,
+    ResolverSpec, Task, Update,
 };
 use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_PER_JOB};
-use mergepatrol_executor::{AgentTimedOut, Executor, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
-    App, AppCredentials, BranchMerge, BranchMove, CheckState, Installation, MergeOutcome,
-    PullRequest, RateLimited, RepoSnapshot,
+    App, AppCredentials, BranchMerge, BranchMove, CheckState, FailedJob, Installation,
+    MergeOutcome, PullRequest, RateLimited, RepoSnapshot,
 };
 use mergepatrol_store::{AgentTask, Change, GITHUB_APP, LaneKey, PgStore, Scope, Store, Vault};
 use parking_lot::Mutex;
@@ -105,6 +105,103 @@ pub struct Ctx {
     /// Each repo's git cache, which the lane and the agent's jobs off it share.
     pub caches: Caches,
     pub prep: prep::Prep,
+    pub flakes: Flakes,
+}
+
+/// The PRs on a commit whose failed jobs the queue ran again, and those jobs.
+type Reran = (Vec<PrNumber>, Vec<FailedJob>);
+
+/// The failed jobs the queue ran again, by the lane and commit they ran on, until its checks pass;
+/// then, by PR and commit, what passing showed, for the comment the PR merges with. A stack's PR
+/// keeps a note for each of its layers' commits.
+#[derive(Default)]
+pub struct Flakes {
+    reran: Mutex<HashMap<(LaneKey, String), Reran>>,
+    passed: Mutex<HashMap<(LaneKey, PrNumber), BTreeMap<String, String>>>,
+}
+
+impl Flakes {
+    fn ran_again(&self, key: &LaneKey, prs: &[PrNumber], sha: &str, jobs: Vec<FailedJob>) {
+        let at = (key.clone(), sha.to_owned());
+        let mut reran = self.reran.lock();
+        let (known_prs, known_jobs) = reran.entry(at).or_default();
+        known_prs.extend(
+            prs.iter()
+                .filter(|n| !known_prs.contains(n))
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        for job in jobs {
+            if !known_jobs.iter().any(|known| known.url == job.url) {
+                known_jobs.push(job);
+            }
+        }
+    }
+
+    /// The jobs that ran again on `sha`, from every rerun of it, until `reported` forgets them.
+    fn reran(&self, key: &LaneKey, sha: &str) -> Option<Reran> {
+        self.reran
+            .lock()
+            .get(&(key.clone(), sha.to_owned()))
+            .cloned()
+    }
+
+    /// Forgets the jobs that ran again on `sha`: their passing is recorded and noted.
+    fn reported(&self, key: &LaneKey, sha: &str) {
+        self.reran.lock().remove(&(key.clone(), sha.to_owned()));
+    }
+
+    /// Notes on PR `number` what passing on `sha` showed, once per commit.
+    fn note(&self, key: &LaneKey, number: PrNumber, sha: &str, note: &str) {
+        let mut passed = self.passed.lock();
+        let notes = passed.entry((key.clone(), number)).or_default();
+        notes.insert(sha.to_owned(), note.to_owned());
+    }
+
+    /// What passing showed on each of PR `number`'s commits, if anything did.
+    fn notes(&self, key: &LaneKey, number: PrNumber) -> Option<String> {
+        let passed = self.passed.lock();
+        let notes = passed.get(&(key.clone(), number))?;
+        Some(notes.values().cloned().collect::<Vec<_>>().join("\n\n"))
+    }
+
+    /// Forgets the PRs, which left the queue.
+    fn forget(&self, key: &LaneKey, prs: &[PrNumber]) {
+        self.reran
+            .lock()
+            .retain(|(k, _), (on, _)| k != key || !on.iter().any(|n| prs.contains(n)));
+        self.passed
+            .lock()
+            .retain(|(k, n), _| k != key || !prs.contains(n));
+    }
+}
+
+/// Reports the failed jobs that passed when the queue ran them again on `sha`: a failure that
+/// was not the code's. Records it on each of their PRs, which merge with it in their comment. The
+/// jobs are forgotten only once both are kept, so a failed write is retried on the next pass.
+pub(crate) async fn report_rerun_passed(ctx: &Ctx, key: &LaneKey, sha: &str) -> Result<()> {
+    let Some((prs, jobs)) = ctx.flakes.reran(key, sha) else {
+        return Ok(());
+    };
+    let each: Vec<String> = jobs
+        .iter()
+        .map(|job| {
+            format!(
+                "`{}`, {} ([failed attempt]({}))",
+                job.name, job.cause, job.url
+            )
+        })
+        .collect();
+    let each = each.join("; ");
+    let note = format!(
+        "Its failed jobs passed when they ran again, so their failure was likely flaky: {each}."
+    );
+    for n in &prs {
+        ctx.flakes.note(key, *n, sha, &note);
+    }
+    record_all(ctx, key, &prs, "rerun-passed", &each).await?;
+    ctx.flakes.reported(key, sha);
+    Ok(())
 }
 
 /// Fork PRs waiting for their pin: the `labeled` webhook, or for their pull ref to show it.
@@ -625,7 +722,9 @@ enum Ran {
 
 enum Outcome {
     Merged(String),
-    Ejected(EjectReason),
+    /// The heads it judged, one per PR, bottom to top: what the exits record, so a reader can
+    /// tell the ejection of an older head from one of the PR as it is.
+    Ejected(EjectReason, Vec<String>),
     Held(Hold),
     /// The label was removed while the job ran.
     Cancelled,
@@ -1292,7 +1391,22 @@ async fn tick_lane(
         Err(e) if ctx.job_errors.failed(&key, number) < JOB_ERRORS_FOR => {
             return Err(e.context(format!("the job of #{number}")));
         }
-        Err(e) => Outcome::Ejected(EjectReason::RebaseFailed(format!("{e:#}"))),
+        // Still not the PR's fault, so its ejection says what was. The job may have published
+        // since the tick read the unit: the ejection records the heads as GitHub has them, and
+        // the tick's own when it cannot be read.
+        Err(e) => {
+            let heads = match unit.branch_heads(gh, repo).await {
+                Ok(heads) => heads,
+                Err(_) => head_shas(&unit),
+            };
+            Outcome::Ejected(
+                match AgentUnavailable::of(&e) {
+                    Some(why) => EjectReason::AgentUnavailable(why.to_string()),
+                    None => EjectReason::RebaseFailed(format!("{e:#}")),
+                },
+                heads,
+            )
+        }
     };
     ctx.job_errors.clear(&key, number);
     finish(ctx, &settings, gh, &key, &mut lane, &unit, outcome).await?;
@@ -1427,7 +1541,7 @@ async fn sync_lane(
     for &unit in &units {
         if unit.stacked && unit.layers.iter().any(|pr| pr.is_cross_repository) {
             let why = "Stacks with a PR from a fork are not supported yet.";
-            eject(ctx, settings, gh, key, &unit.prs(), why, "fork").await?;
+            eject(ctx, settings, gh, key, &unit.judged(), why, "fork").await?;
             dropped.extend(unit.prs());
             continue;
         }
@@ -1491,7 +1605,7 @@ async fn sync_lane(
                 Some(Block::Hold(reason)) => Some(reason),
                 Some(Block::Eject(why)) => {
                     let why = format!("Ejected: {why}.");
-                    eject(ctx, settings, gh, key, &unit.prs(), &why, "fork").await?;
+                    eject(ctx, settings, gh, key, &unit.judged(), &why, "fork").await?;
                     dropped.extend(unit.prs());
                     continue;
                 }
@@ -1686,6 +1800,14 @@ impl Unit {
 
     fn prs(&self) -> Vec<PrNumber> {
         self.layers.iter().map(|pr| pr.number).collect()
+    }
+
+    /// Each PR, with the head it has.
+    fn judged(&self) -> Vec<(PrNumber, Option<&str>)> {
+        let layers = self.layers.iter();
+        layers
+            .map(|pr| (pr.number, Some(pr.head_ref_oid.as_str())))
+            .collect()
     }
 
     /// A PR from a fork, whose author is not trusted: the queue never batches it, runs no agent
@@ -2080,7 +2202,7 @@ async fn exit_all(
     reason: Option<&str>,
 ) -> Result<()> {
     for n in prs {
-        exit(ctx, key, *n, outcome, detail, reason).await?;
+        exit(ctx, key, *n, outcome, detail, reason, None).await?;
     }
     Ok(())
 }
@@ -2133,10 +2255,11 @@ async fn exit_left(
                     "merged-outside",
                     sha.as_deref().unwrap_or_default(),
                     None,
+                    None,
                 )
                 .await?;
             }
-            _ => exit(ctx, key, n, "dequeued", "left the queue", None).await?,
+            _ => exit(ctx, key, n, "dequeued", "left the queue", None, None).await?,
         }
         fresh.push(n);
     }
@@ -2259,19 +2382,28 @@ async fn finish(
     let repo = &key.repo;
     let prs = unit.prs();
     lane.merging = None;
+    let left = !matches!(outcome, Outcome::Held(_) | Outcome::Restarted(_));
     match outcome {
         Outcome::Merged(sha) => {
             lane.remove(unit.number);
             merged(ctx, settings, gh, key, &prs, &sha).await?
         }
-        Outcome::Ejected(reason) => {
+        Outcome::Ejected(reason, heads) => {
+            if reason.judged_checks() {
+                keep_check_listings(ctx, gh, key, &prs, &heads).await;
+            }
             lane.eject(unit.number);
+            let judged: Vec<(PrNumber, Option<&str>)> = prs
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (*n, heads.get(i).map(String::as_str)))
+                .collect();
             eject(
                 ctx,
                 settings,
                 gh,
                 key,
-                &prs,
+                &judged,
                 &format!("Ejected: {reason}."),
                 reason.kind(),
             )
@@ -2304,13 +2436,20 @@ async fn finish(
         Outcome::Pushed(why) => {
             lane.remove(unit.number);
             drop_fork(ctx, settings, gh, key, unit.number, "pushed", &why).await?;
-            exit(ctx, key, unit.number, "dequeued", &why, None).await?;
+            exit(ctx, key, unit.number, "dequeued", &why, None, None).await?;
         }
     }
-    ctx.store.save_lane(key, lane).await
+    ctx.store.save_lane(key, lane).await?;
+    // Only once the lane is saved: until then a retry of the merge's cleanup writes the comment
+    // again, and needs the notes.
+    if left {
+        ctx.flakes.forget(key, &prs);
+    }
+    Ok(())
 }
 
-/// The entry `number` merged as `sha`, with its PRs `prs`.
+/// The entry `number` merged as `sha`, with its PRs `prs`. The caller forgets their flake notes once
+/// the lane is saved: a retry of this reports with them again.
 async fn merged(
     ctx: &Ctx,
     settings: &RepoSettings,
@@ -2322,7 +2461,14 @@ async fn merged(
     let repo = &key.repo;
     exit_once(ctx, key, prs, "merged", sha).await?;
     let labels = settings.labels();
-    comment_all(gh, repo, prs, &format!("Merged as {sha}.")).await?;
+    try_join_all(prs.iter().map(|n| {
+        let body = match ctx.flakes.notes(key, *n) {
+            Some(note) => format!("Merged as {sha}.\n\n{note}"),
+            None => format!("Merged as {sha}."),
+        };
+        async move { gh.sticky_comment(repo, *n, &body).await }
+    }))
+    .await?;
     for n in prs {
         tokio::try_join!(
             gh.remove_label(repo, *n, &labels.trigger),
@@ -2442,6 +2588,7 @@ async fn resume_merge(
             lane.remove(merge.number);
             merged(ctx, settings, gh, key, &merged_prs, &sha).await?;
             ctx.store.save_lane(key, lane).await?;
+            ctx.flakes.forget(key, &merged_prs);
             return Ok(true);
         }
         None
@@ -2452,6 +2599,9 @@ async fn resume_merge(
         merged(ctx, settings, gh, key, &merge.prs, sha).await?;
     }
     ctx.store.save_lane(key, lane).await?;
+    if sha.is_some() {
+        ctx.flakes.forget(key, &merge.prs);
+    }
     Ok(sha.is_some())
 }
 
@@ -2923,13 +3073,38 @@ async fn merge_batch(
                 }
                 merged.push(now);
             }
+            // A second run of its workflows, not listed when the batch's checks passed: the PRs
+            // wait in the lane for it, as the batch is built again.
+            MergeOutcome::Rejected(r) if checks_running(gh, key, &head_shas(tested)).await? => {
+                lane.merging = None;
+                ctx.store.save_lane(key, lane).await?;
+                record_all(ctx, key, &tested.prs(), "checks-restarted", &r).await?;
+                return Ok(());
+            }
             MergeOutcome::Rejected(r) => {
-                let reason = Outcome::Ejected(EjectReason::MergeRejected(r));
+                let reason = Outcome::Ejected(EjectReason::MergeRejected(r), head_shas(tested));
                 return finish(ctx, settings, gh, key, lane, tested, reason).await;
             }
         }
     }
     Ok(())
+}
+
+/// Whether a run on one of `heads` that has yet to finish can still report a check the trunk
+/// requires, as GitHub lists them now: read past the cache, which may hold a listing from before
+/// a run started.
+async fn checks_running(gh: &dyn GitHub, key: &LaneKey, heads: &[String]) -> Result<bool> {
+    let required = gh.branch_rules(&key.repo, &key.trunk).await?.checks;
+    for head in heads {
+        if gh
+            .check_listing(&key.repo, head)
+            .await?
+            .rerunning(&required)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn head_shas(unit: &Unit) -> Vec<String> {
@@ -2969,13 +3144,30 @@ async fn checks_verdict(
         .filter(|name| checks.skipped.contains(*name))
         .cloned()
         .collect();
-    let verdict = match checks.verdict(&required) {
+    let mut verdict = match checks.verdict(&required) {
         (CheckState::Passed, _) if none_required && published.elapsed() < NO_CHECKS_GRACE => {
             (CheckState::Pending, vec![])
         }
         (CheckState::Passed, _) if !skipped.is_empty() => (CheckState::Failed, skipped),
         v => v,
     };
+    // A run on the head that has yet to finish can still change the verdict on the checks it
+    // reports: a second run of a workflow replaces the first's results, and GitHub refuses a
+    // merge while the required checks it runs are expected. A run of another workflow cannot.
+    let judged = match &verdict {
+        (CheckState::Failed, failed) => Some(failed.clone()),
+        (CheckState::Passed, _) => Some(required.clone()),
+        (CheckState::Pending, _) => None,
+    };
+    if let Some(names) = judged {
+        let running = match checks.workflows_running {
+            Some(running) => running,
+            None => gh.workflows_running(&key.repo, head).await?,
+        };
+        if running && gh.check_listing(&key.repo, head).await?.rerunning(&names) {
+            verdict.0 = CheckState::Pending;
+        }
+    }
     let mut unreported = checks.unreported(&required);
     // A workflow run queued behind its concurrency group has no check runs yet: with no Actions
     // check run on the head, its runs were not read. Only a countdown to eject reads them.
@@ -3007,15 +3199,29 @@ const RERUN_POLL: Duration = Duration::from_secs(5);
 /// until `sha`'s checks show them running rather than failed. `Event::ChecksRerun`, or
 /// `Event::RerunFailed` with why not.
 pub(crate) async fn rerun_failed(
+    ctx: &Ctx,
     gh: &dyn GitHub,
-    repo: &RepoName,
+    key: &LaneKey,
+    prs: &[PrNumber],
     sha: &str,
+    failed: &[String],
     runs: &[u64],
 ) -> Result<Event> {
+    let repo = &key.repo;
+    let mut jobs = Vec::new();
     for run in runs {
+        // What failed, read before the run's latest attempt is the next one: a report only, so
+        // a failed read leaves it out and the jobs still run again.
+        match gh.failed_jobs(repo, *run, failed).await {
+            Ok(failed) => jobs.extend(failed),
+            Err(e) => tracing::warn!(%repo, run, "reading the failed jobs: {e:#}"),
+        }
         if let Err(e) = gh.rerun_failed_jobs(repo, sha, *run).await {
             return Ok(Event::RerunFailed(format!("{e:#}")));
         }
+    }
+    if !jobs.is_empty() {
+        ctx.flakes.ran_again(key, prs, sha, jobs);
     }
     let since = Instant::now();
     loop {
@@ -3186,7 +3392,7 @@ async fn log(ctx: &Ctx, key: &LaneKey, number: PrNumber, kind: &str, message: &s
 }
 
 /// A PR left the queue: the event, and the PR as it was then, for the history. `reason` is an
-/// ejected PR's kind of reason.
+/// ejected PR's kind of reason, and `head` the PR head its ejection judged.
 async fn exit(
     ctx: &Ctx,
     key: &LaneKey,
@@ -3194,13 +3400,14 @@ async fn exit(
     outcome: &str,
     detail: &str,
     reason: Option<&str>,
+    head: Option<&str>,
 ) -> Result<()> {
     log(ctx, key, number, outcome, detail).await?;
     forget_refs(ctx, key, number).await;
     let summary = ctx.prs.get(key, number).unwrap_or_default();
     let steps = ctx
         .store
-        .record_exit(key, number, outcome, detail, &summary)
+        .record_exit(key, number, outcome, detail, head, &summary)
         .await?;
     let exit = Exit {
         steps: steps.as_ref(),
@@ -3209,6 +3416,27 @@ async fn exit(
     ctx.analytics
         .queue_exit(&queued(ctx, key, number), outcome, &exit);
     Ok(())
+}
+
+/// Logs every check run and workflow run on each PR's judged head as a `checks-read` event, for
+/// an ejection over its checks: what GitHub listed then tells a race with a run it had not
+/// listed yet from a real failure. A failed read does not stop the ejection.
+async fn keep_check_listings(
+    ctx: &Ctx,
+    gh: &dyn GitHub,
+    key: &LaneKey,
+    prs: &[PrNumber],
+    heads: &[String],
+) {
+    for (n, head) in prs.iter().zip(heads) {
+        let kept = match gh.check_listing(&key.repo, head).await {
+            Ok(listing) => log(ctx, key, *n, "checks-read", &format!("{head}: {listing}")).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = kept {
+            tracing::warn!(repo = %key.repo, pr = n, error = %format!("{e:#}"), "could not keep the check listing");
+        }
+    }
 }
 
 /// Deletes the PR's refs in the repo's cache: once nothing points at its commits, git's
@@ -3227,18 +3455,19 @@ async fn forget_refs(ctx: &Ctx, key: &LaneKey, number: PrNumber) {
     }
 }
 
+/// Ejects each of `prs`, with the head its ejection judged, if it judged one.
 async fn eject(
     ctx: &Ctx,
     settings: &RepoSettings,
     gh: &dyn GitHub,
     key: &LaneKey,
-    prs: &[PrNumber],
+    prs: &[(PrNumber, Option<&str>)],
     why: &str,
     reason: &str,
 ) -> Result<()> {
     let labels = settings.labels();
     let comment = format!("{why}\n\nAdd `{}` again to retry.", labels.trigger);
-    for n in prs {
+    for (n, head) in prs {
         if reason != "checks-failed" {
             ctx.store
                 .set_label_head(
@@ -3253,7 +3482,7 @@ async fn eject(
         gh.remove_label(&key.repo, *n, &labels.trigger).await?;
         gh.add_label(&key.repo, *n, &labels.failed).await?;
         gh.sticky_comment(&key.repo, *n, &comment).await?;
-        exit(ctx, key, *n, "ejected", why, Some(reason)).await?;
+        exit(ctx, key, *n, "ejected", why, Some(reason), *head).await?;
     }
     Ok(())
 }
@@ -3342,7 +3571,8 @@ async fn run_job(
                     let trunk = gh.branch_sha(repo, &key.trunk).await?;
                     match fork_block(gh, key, &trunk, now.top()).await? {
                         Some(Block::Eject(why)) => {
-                            return Ok(Outcome::Ejected(EjectReason::Fork(why)));
+                            let reason = EjectReason::Fork(why);
+                            return Ok(Outcome::Ejected(reason, head_shas(&now)));
                         }
                         Some(Block::Hold(reason)) => break 'rebase Event::OnHold(reason),
                         None => {}
@@ -3357,6 +3587,10 @@ async fn run_job(
                         .conflicted(key, unit.number, &now.top().head_ref_oid);
                 }
                 published_at = Instant::now();
+                // What the rebase judged, before any publish: not the refs as they are now.
+                if let Event::RebaseFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 if let Event::Rebased { head, .. } = &event {
                     if now.fork() {
                         lane.accept(unit.number, head);
@@ -3376,6 +3610,8 @@ async fn run_job(
                 if now.branch_heads(gh, repo).await? != heads {
                     let why = "the PR branch was pushed to";
                     record_all(ctx, key, &prs, "head-moved", why).await?;
+                    // The rebase that follows judges the author's head, not the one published.
+                    heads = now.branch_heads(gh, repo).await?;
                     Event::HeadMoved
                 } else if trunk != *base {
                     let why = "the trunk moved outside the queue";
@@ -3423,7 +3659,12 @@ async fn run_job(
                         reruns.clear();
                     }
                     match verdict {
-                        (CheckState::Passed, _) => Event::ChecksPassed,
+                        (CheckState::Passed, _) => {
+                            for head in &heads {
+                                report_rerun_passed(ctx, key, head).await?;
+                            }
+                            Event::ChecksPassed
+                        }
                         // Getting ready runs the failed jobs again, or fixes them.
                         (CheckState::Failed, failed) if !agent && !reruns.is_empty() => {
                             Event::OnHold(Hold::PrepChecks { waiting: failed })
@@ -3448,12 +3689,41 @@ async fn run_job(
                                 });
                             if let Some((pr, published)) = behind {
                                 let (number, seen) = (pr.number, pr.head_ref_oid.clone());
+                                // The PR as GitHub shows it: `seen` on the layer it did not follow.
+                                let judged = now
+                                    .layers
+                                    .iter()
+                                    .zip(&heads)
+                                    .map(|(l, h)| match l.number == number {
+                                        true => seen.clone(),
+                                        false => h.clone(),
+                                    })
+                                    .collect();
                                 let reason = EjectReason::HeadNotFollowed {
                                     number,
                                     published: published.clone(),
                                     seen,
                                 };
-                                return Ok(Outcome::Ejected(reason));
+                                return Ok(Outcome::Ejected(reason, judged));
+                            }
+                            // A layer GitHub moved to its published head, but started no
+                            // pull_request run on, though one ran on the head it had before.
+                            let layers = now.layers.iter().zip(&heads).zip(&unit.layers);
+                            for ((pr, head), before) in layers {
+                                let before = &before.head_ref_oid;
+                                if before == head
+                                    || !missing.on(head)
+                                    || gh.check_listing(repo, head).await?.pull_request_run()
+                                    || !gh.check_listing(repo, before).await?.pull_request_run()
+                                {
+                                    continue;
+                                }
+                                let reason = EjectReason::NoRunStarted {
+                                    number: pr.number,
+                                    published: head.clone(),
+                                    checks: missing.names(),
+                                };
+                                return Ok(Outcome::Ejected(reason, heads.clone()));
                             }
                             Event::ChecksMissing(missing.names())
                         }
@@ -3497,6 +3767,10 @@ async fn run_job(
                     .fix(at, &now, failing, head, below, &failures)
                     .await?;
                 published_at = Instant::now();
+                // What the restack judged, with the fix below already published.
+                if let Event::RestackFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 match &event {
                     Event::Fixed { head } => {
                         heads = now.branch_heads(gh, repo).await?;
@@ -3525,7 +3799,7 @@ async fn run_job(
                 );
                 comment_all(gh, repo, &prs, &comment).await?;
                 let head = &heads[failing];
-                let event = rerun_failed(gh, repo, head, runs).await?;
+                let event = rerun_failed(ctx, gh, key, &prs, head, failed, runs).await?;
                 match &event {
                     Event::ChecksRerun => published_at = Instant::now(),
                     Event::RerunFailed(why) => {
@@ -3545,6 +3819,9 @@ async fn run_job(
                 comment_all(gh, repo, &prs, &comment).await?;
                 let event = sandbox.recheck(at, &now, failing, &heads[failing]).await?;
                 published_at = Instant::now();
+                if let Event::RestackFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 if let Event::Fixed { head } = &event {
                     heads = now.branch_heads(gh, repo).await?;
                     lane.set_recheck(unit.number, heads[failing].clone(), failed.clone());
@@ -3555,7 +3832,7 @@ async fn run_job(
                 }
                 event
             }
-            Phase::Merging { head } => {
+            Phase::Merging { head, .. } => {
                 // An author's push during the job made heads the review never saw: what
                 // merges is what was reviewed, or what the queue made of it.
                 let reviewed: Vec<(PrNumber, &str, u32)> = now
@@ -3595,6 +3872,15 @@ async fn run_job(
                                     record_all(ctx, key, &prs, "base-moved", &r).await?;
                                     Event::BaseMoved
                                 }
+                                // A second run of the head's workflows, not listed when its
+                                // checks passed, makes GitHub expect them again: wait for it.
+                                false if checks_running(gh, key, &heads).await? => {
+                                    record_all(ctx, key, &prs, "checks-restarted", &r).await?;
+                                    ctx.wakers
+                                        .wait(key.installation_id, repo, CHECKS_POLL)
+                                        .await;
+                                    Event::ChecksRestarted
+                                }
                                 false => Event::MergeRejected(r),
                             }
                         }
@@ -3615,7 +3901,7 @@ async fn run_job(
                             .await?;
                     }
                 }
-                return Ok(Outcome::Ejected(r));
+                return Ok(Outcome::Ejected(r, heads));
             }
             Transition::Held(r) => return Ok(Outcome::Held(r)),
         };
@@ -3726,7 +4012,9 @@ impl JobSandbox<'_> {
             .await?;
         Ok(match restacked {
             Event::Rebased { head, .. } => Event::Fixed { head },
-            Event::RebaseFailed(r) => Event::FixFailed(format!("restacking after it: {r}")),
+            Event::RebaseFailed(r, fetched) => {
+                Event::RestackFailed(format!("restacking after it: {r}"), fetched)
+            }
             event => event,
         })
     }
@@ -3949,6 +4237,29 @@ async fn settle_reviews(
     Ok(())
 }
 
+/// Runs `job`, counted toward the workspace's fair use from its start, on a repo that is
+/// `private` or not: jobs that start at once cannot pass the hour's limit together, and one
+/// dropped as it runs still counts. One whose agent the model provider would not run did no
+/// work, so its count is taken back: an outage or a key out of credit would otherwise use up the
+/// hour's jobs on its retries.
+pub(crate) async fn counted(
+    ctx: &Ctx,
+    installation_id: u64,
+    private: bool,
+    job: impl Future<Output = Result<JobResult>>,
+) -> Result<JobResult> {
+    let Some(billing) = &ctx.billing else {
+        return job.await;
+    };
+    let at = unix_now();
+    billing.job(installation_id, private, at).await?;
+    let ran = job.await?;
+    if let JobOutcome::Unavailable { .. } = ran.outcome {
+        billing.job_not_run(installation_id, private, at).await?;
+    }
+    Ok(ran)
+}
+
 /// Whether a rebase job's agent resolved a conflict: what it wrote needs a review.
 fn agent_resolved(events: &[JobEvent]) -> bool {
     let resolved = SpendTask::Rebase.event_kind(true);
@@ -3976,15 +4287,12 @@ impl JobSandbox<'_> {
         let ctx = self.ctx;
         let _ = tokio::fs::remove_dir_all(out).await;
         record(ctx, key, number, "job", job_id).await?;
-        let job = async {
-            if let Some(b) = &ctx.billing {
-                b.job(key.installation_id, private, unix_now()).await?;
-            }
+        let job = counted(ctx, key.installation_id, private, async {
             ctx.executor
                 .run(job_id, spec, out)
                 .await
                 .context("the job failed")
-        };
+        });
         let head = (spec.head_ref.as_str(), spec.head_sha.as_str());
         let result = ctx.jobs.run(self.gh, key, number, head, job).await?;
         for e in &result.events {
@@ -3994,6 +4302,7 @@ impl JobSandbox<'_> {
             JobOutcome::Done => {}
             JobOutcome::Failed { reason } => bail!("{reason}"),
             JobOutcome::TimedOut { reason } => return Err(AgentTimedOut(reason).into()),
+            JobOutcome::Unavailable { reason } => return Err(AgentUnavailable(reason).into()),
         }
         Ok(result.events)
     }
@@ -4053,10 +4362,10 @@ impl JobSandbox<'_> {
                     .rebase_and_publish(at, unit, 0, Conflicts::Resolve)
                     .await?
                 {
-                    Event::RebaseFailed(why) => Event::FixFailed(format!(
-                        "rebasing onto `{}` before the fix: {why}",
-                        key.trunk
-                    )),
+                    Event::RebaseFailed(why, fetched) => Event::RestackFailed(
+                        format!("rebasing onto `{}` before the fix: {why}", key.trunk),
+                        fetched,
+                    ),
                     event => event,
                 },
             );
@@ -4116,7 +4425,9 @@ impl JobSandbox<'_> {
             Ok(Err(event)) => event,
             Err(e) if Outdated::caused(&e) => Event::HeadMoved,
             // Not the PR's failure: the caller runs it again.
-            Err(e) if AgentTimedOut::caused(&e) => return Err(e),
+            Err(e) if AgentTimedOut::caused(&e) || AgentUnavailable::of(&e).is_some() => {
+                return Err(e);
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 match proposed_title(&reason, may_retitle) {
@@ -4264,7 +4575,10 @@ impl JobSandbox<'_> {
         }
         if let Err(e) = result {
             // Not the PR's failure: the caller runs it again, as for any error outside the PR.
-            if TimedOut::caused(&e) || AgentTimedOut::caused(&e) {
+            if TimedOut::caused(&e)
+                || AgentTimedOut::caused(&e)
+                || AgentUnavailable::of(&e).is_some()
+            {
                 return Err(e);
             }
             if Outdated::caused(&e) {
@@ -4274,14 +4588,15 @@ impl JobSandbox<'_> {
                 return Ok(Event::RebaseConflict);
             }
             let failed = rebased.len();
-            return Ok(Event::RebaseFailed(match (unit.stacked, unit.fork()) {
+            let why = match (unit.stacked, unit.fork()) {
                 (true, _) => format!("#{}: {e:#}", unit.layers[failed].number),
                 (false, true) => format!(
                     "{e:#}. MergeLoop runs no agent on a PR from a fork, so rebase it onto `{}` yourself",
                     key.trunk
                 ),
                 (false, false) => format!("{e:#}"),
-            }));
+            };
+            return Ok(Event::RebaseFailed(why, fetched.heads));
         }
         if unit.fork() {
             let pr = unit.top();
@@ -4651,6 +4966,47 @@ mod loop_tests;
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn flakes_keep_each_lane_and_each_layer_until_reported() {
+        let lane = |trunk: &str| LaneKey {
+            installation_id: 1,
+            repo: RepoName::parse("o/r").unwrap(),
+            trunk: trunk.into(),
+        };
+        let (main, next) = (lane("main"), lane("next"));
+        let job = |name: &str| FailedJob {
+            name: name.into(),
+            url: name.into(),
+            cause: mergepatrol_github::JobFailure::Step("s".into()),
+        };
+        let flakes = Flakes::default();
+        // Reruns of one commit, as its workflows fail one after another, add up.
+        flakes.ran_again(&main, &[1], "a", vec![job("test")]);
+        flakes.ran_again(&main, &[1, 3], "a", vec![job("e2e")]);
+        let (prs, jobs) = flakes.reran(&main, "a").unwrap();
+        assert_eq!((prs, jobs.len()), (vec![1, 3], 2));
+        flakes.reported(&main, "a");
+        // One commit queued on two lanes keeps each lane's PRs.
+        flakes.ran_again(&main, &[1], "a", vec![job("test")]);
+        flakes.ran_again(&next, &[2], "a", vec![job("lint")]);
+        assert_eq!(flakes.reran(&main, "a").unwrap().0, [1]);
+        assert_eq!(flakes.reran(&next, "a").unwrap().0, [2]);
+        // Read until reported, so a failed write is retried.
+        assert!(flakes.reran(&main, "a").is_some());
+        flakes.reported(&main, "a");
+        assert!(flakes.reran(&main, "a").is_none());
+        assert!(flakes.reran(&next, "a").is_some());
+        // A stack's PR keeps a note for each layer, once per commit.
+        flakes.note(&main, 1, "a", "on a");
+        flakes.note(&main, 1, "b", "on b");
+        flakes.note(&main, 1, "b", "on b");
+        assert_eq!(flakes.notes(&main, 1).unwrap(), "on a\n\non b");
+        assert!(flakes.notes(&next, 1).is_none());
+        flakes.forget(&main, &[1]);
+        assert!(flakes.notes(&main, 1).is_none());
+        assert!(flakes.reran(&next, "a").is_some());
+    }
 
     #[test]
     fn the_agent_changes_only_a_unit_still_queued_as_it_was() {

@@ -19,12 +19,12 @@ use mergepatrol_executor::protocol::{
 use mergepatrol_github::setup::Verdict as ReviewVerdict;
 use mergepatrol_github::{App, CodeOwners, Installation, PullRequest, ReviewThread, ThreadComment};
 use mergepatrol_resolver::{over_turns, withdraws};
-use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, ReviewStore};
+use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, Store};
 use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{Alive, Commits, Ctx, app_credentials, job_spec, record, unix_now};
+use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -37,6 +37,10 @@ const STALE: Duration = Duration::from_secs(45 * 60);
 /// How many runs may fail on errors outside the PR before a human reviews it instead.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The most files a PR may change for the agent to review it. One reviewer reads every changed
+/// file and the code it needs around each within its turns, and past this many its turns or
+/// time run out before it answers, on every attempt: such a PR is split, or a person reviews it.
+const FILES_MAX: u64 = 150;
 /// How many reviews in a row may send findings back to the author before the next asks a human
 /// about them instead: the author and the agent disagree, or the fix keeps missing.
 const ROUNDS: usize = 3;
@@ -224,20 +228,20 @@ impl Reviewing<'_> {
     /// the PR, and drops it if the PR was pushed to before the agent was done.
     pub(crate) async fn review(&self, ctx: &Ctx) -> Result<()> {
         let r = self.record;
-        let found = match self.pr.is_cross_repository {
-            // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
-            true => Err("The agent does not review PRs from forks.".to_owned()),
-            false => match self.run(ctx).await {
+        // A refusal is the PR's own: running again gives the same answer.
+        let (found, retried) = match refused(self.pr) {
+            Some(why) => (Err(why), false),
+            None => match self.run(ctx).await {
                 // The new head gets a review of its own.
                 Err(e) if Outdated::caused(&e) => {
                     return ctx.store.stale_review(r.id, r.claim).await;
                 }
-                found => found.map_err(|e| format!("{e:#}")),
+                found => (found.map_err(|e| format!("{e:#}")), true),
             },
         };
         let output = match found {
             Ok(output) => Ok(output),
-            Err(why) if r.attempts + 1 < ATTEMPTS && !why.starts_with(NO_KEY) => {
+            Err(why) if retried && r.attempts + 1 < ATTEMPTS && !why.starts_with(NO_KEY) => {
                 ctx.store
                     .retry_review(r.id, r.claim, &why, RETRY_AFTER)
                     .await?;
@@ -249,8 +253,24 @@ impl Reviewing<'_> {
     }
 }
 
+/// Why the agent does not review `pr` at all, if it does not.
+fn refused(pr: &PullRequest) -> Option<String> {
+    let changed = pr.changed_files();
+    if pr.is_cross_repository {
+        // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
+        Some("The agent does not review PRs from forks.".to_owned())
+    } else if changed > FILES_MAX {
+        Some(format!(
+            "The PR changes {changed} files, more than the agent reviews ({FILES_MAX}): split it \
+             into smaller PRs, or have a person review it."
+        ))
+    } else {
+        None
+    }
+}
+
 async fn recover_conclusion(
-    store: &dyn ReviewStore,
+    store: &dyn Store,
     review: &ReviewRecord,
     result: Result<()>,
 ) -> Result<()> {
@@ -279,33 +299,50 @@ async fn retry_setup(ctx: &Ctx, review: &ReviewRecord, error: &anyhow::Error) ->
     .await
 }
 
+/// A review that hit `error` outside the PR runs again later while it has attempts left, and
+/// otherwise ends failed. A failed end is logged on the PR, as `conclude` logs one: the event a
+/// PR's need is keyed on, so a retry that fails again is a new need.
 async fn retry_after_error(
-    store: &dyn ReviewStore,
+    store: &dyn Store,
     review: &ReviewRecord,
     error: &anyhow::Error,
     summary: &str,
 ) -> Result<()> {
     let error = format!("{error:#}");
     if review.attempts + 1 < ATTEMPTS && !error.starts_with(NO_KEY) {
-        store
+        return store
             .retry_review(review.id, review.claim, &error, RETRY_AFTER)
-            .await?;
-    } else {
-        store
-            .finish_review(
-                review.id,
-                review.claim,
-                &ReviewDone {
-                    status: ReviewStatus::Failed,
-                    error: Some(error.clone()),
-                    summary: summary.into(),
-                    findings: Vec::new(),
-                    asked: Vec::new(),
-                },
-            )
-            .await?;
+            .await;
     }
-    Ok(())
+    let done = ReviewDone {
+        refused: false,
+        status: ReviewStatus::Failed,
+        error: Some(error),
+        summary: summary.into(),
+        findings: Vec::new(),
+        asked: Vec::new(),
+    };
+    if !store.finish_review(review.id, review.claim, &done).await? {
+        return Ok(());
+    }
+    let lanes = store
+        .repo_lanes(review.installation_id, &review.repo)
+        .await?;
+    let Some((trunk, _)) = lanes.into_iter().find(|(_, lane)| {
+        lane.entries
+            .iter()
+            .any(|e| e.prs().contains(&review.number))
+    }) else {
+        // Out of the queue, the PR has no hold for the failure to begin.
+        return Ok(());
+    };
+    let key = LaneKey {
+        installation_id: review.installation_id,
+        repo: review.repo.clone(),
+        trunk,
+    };
+    let (kind, message) = ended(&done);
+    store.record(&key, review.number, kind, &message).await
 }
 
 /// The PR as GitHub has it now, if it is still the one the review is of: the head it reviewed,
@@ -443,13 +480,17 @@ async fn run_job(
     let out = ctx.config.data_dir.join("jobs").join(job_id);
     let _ = tokio::fs::remove_dir_all(&out).await;
     let job = async {
-        if let Some(b) = &ctx.billing {
-            let private = GitHub::snapshot(gh, &key.repo, &settings.labels())
-                .await?
-                .private;
-            b.job(key.installation_id, private, unix_now()).await?;
-        }
-        ctx.executor.run(job_id, spec, &out).await
+        let private = match ctx.billing {
+            Some(_) => {
+                GitHub::snapshot(gh, &key.repo, &settings.labels())
+                    .await?
+                    .private
+            }
+            // Read only to count the job, and nothing counts it.
+            None => false,
+        };
+        let ran = ctx.executor.run(job_id, spec, &out);
+        counted(ctx, key.installation_id, private, ran).await
     };
     let result = ctx
         .jobs
@@ -458,7 +499,10 @@ async fn run_job(
     for e in &result.events {
         record(ctx, key, number, &e.kind, &e.message).await?;
     }
-    if let JobOutcome::Failed { reason } | JobOutcome::TimedOut { reason } = result.outcome {
+    if let JobOutcome::Failed { reason }
+    | JobOutcome::TimedOut { reason }
+    | JobOutcome::Unavailable { reason } = result.outcome
+    {
         bail!("{reason}");
     }
     Ok(out)
@@ -584,6 +628,7 @@ async fn judge(
         _ => Vec::new(),
     };
     Ok(ReviewDone {
+        refused: refused(pr).is_some(),
         status,
         error,
         summary,
@@ -1036,6 +1081,13 @@ fn cleared_note(f: &Finding) -> String {
 /// whatever the agent wrote.
 fn review_body(mention: &str, repo: &RepoName, number: PrNumber, done: &ReviewDone) -> String {
     let mut body = String::from("**MergeLoop's review**");
+    if let Some(why) = done.error.as_ref().filter(|_| done.refused) {
+        body.push_str(&format!(
+            "\n\nThe agent does not review this PR: {}\n\nA human reviews it instead: approve it, or request changes, here on GitHub.",
+            clip(why, TEXT_CHARS)
+        ));
+        return body;
+    }
     if let Some(why) = &done.error {
         let next = match over_turns(why) {
             true => {
@@ -1262,6 +1314,27 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 mod tests {
     use super::*;
     use mergepatrol_core::{Bar, Kind};
+    use mergepatrol_store::ReviewStore;
+
+    #[test]
+    fn a_pr_too_large_for_one_reviewer_is_refused_before_any_agent_runs() {
+        let pr = |changed: u64, fork: bool| -> PullRequest {
+            serde_json::from_value(serde_json::json!({
+                "number": 1, "state": "OPEN", "title": "t", "body": "", "isDraft": false,
+                "isCrossRepository": fork, "reviewDecision": null, "baseRefName": "main",
+                "headRefName": "b", "headRefOid": "h", "stack": null,
+                "labels": { "nodes": [] }, "files": { "nodes": [] },
+                "url": "u", "createdAt": "c", "additions": 0, "deletions": 0,
+                "changedFiles": changed, "author": null, "latestOpinionatedReviews": { "nodes": [] },
+                "reviewRequests": { "nodes": [] }, "commits": { "nodes": [] },
+            }))
+            .unwrap()
+        };
+        assert_eq!(refused(&pr(FILES_MAX, false)), None);
+        let why = refused(&pr(914, false)).unwrap();
+        assert!(why.contains("changes 914 files"), "{why}");
+        assert!(refused(&pr(1, true)).unwrap().contains("forks"));
+    }
 
     fn review(id: i64, sent_back: bool, answered_by: Option<&str>) -> ReviewRecord {
         let finding = Finding {
@@ -1290,6 +1363,7 @@ mod tests {
             also_at: Vec::new(),
         };
         ReviewRecord {
+            refused: false,
             since_head: None,
             diff_id: None,
             claim: 0,
@@ -1334,9 +1408,31 @@ mod tests {
             .start_review(1, &repo, 7, "head", None, None)
             .await
             .unwrap();
+        // Queued, so its failure begins a hold whose need is keyed on the event it logs.
+        let key = LaneKey {
+            installation_id: 1,
+            repo: repo.clone(),
+            trunk: "main".into(),
+        };
+        let entry = mergepatrol_core::Entry {
+            number: 7,
+            priority: false,
+            state: mergepatrol_core::EntryState::Waiting,
+            summary: Default::default(),
+            layers: Vec::new(),
+            heads: Vec::new(),
+            recheck: None,
+            labeled: Vec::new(),
+        };
+        let lane = mergepatrol_core::Lane {
+            entries: vec![entry],
+            ..Default::default()
+        };
+        store.save_lane(&key, &lane).await.unwrap();
         let mut finding = review(1, true, None).findings.remove(0);
         finding.finding.evidence.as_mut().unwrap().output = "before\0after".into();
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Changes,
             error: None,
             summary: "Review completed".into(),
@@ -1373,6 +1469,12 @@ mod tests {
                 assert!(saved.findings.is_empty());
                 assert!(store.claim_review(STALE).await.unwrap().is_none());
             }
+            let failures = store.events(1, &repo, Some(7), 10).await.unwrap();
+            let logged = failures
+                .iter()
+                .filter(|e| e.kind == "review-failed")
+                .count();
+            assert_eq!(logged, usize::from(attempt + 1 == ATTEMPTS));
         }
     }
 
@@ -1551,6 +1653,7 @@ mod tests {
         f.finding.verified = Some(Panel::FINDING.verdict(down));
         f.sent_back = false;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Approved,
             error: None,
             summary: String::new(),
@@ -1574,6 +1677,7 @@ mod tests {
         old.lean = Lean::PreExisting;
         let findings = ReviewSettings::default().judge(vec![old.clone()]);
         let done = ReviewDone {
+            refused: false,
             status: review_status(&findings, false),
             error: None,
             summary: String::new(),
@@ -1653,6 +1757,7 @@ mod tests {
         let mut cleared = f.clone();
         cleared.sent_back = false;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Changes,
             error: None,
             summary: huge.clone(),
@@ -1666,6 +1771,7 @@ mod tests {
                 <= BODY_CHARS
         );
         let failed = ReviewDone {
+            refused: false,
             error: Some(huge),
             ..done
         };

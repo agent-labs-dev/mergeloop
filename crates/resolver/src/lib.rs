@@ -33,6 +33,7 @@ pub use review::{
 pub use vote::{DOES_NOT_HOLD, HOLDS, claim, vote};
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -188,6 +189,9 @@ pub struct VerifyRequest<'a> {
     /// What the finding claims, as `claim` gives it.
     pub claim: &'a str,
     pub transcript: &'a Path,
+    /// The most the run may take: the time left of the panel's, when that is less than the
+    /// agent's own timeout. A run that reaches it ends as timed out, with the turns it spent.
+    pub within: Duration,
 }
 
 /// How an agent run ended, and what it spent: every run that started has one, however it ended.
@@ -239,6 +243,9 @@ pub enum Outcome {
     /// The run outlasted its time. That says nothing of the PR: the agent may be slow, or its
     /// machine may be, so the work is asked again, not ejected.
     TimedOut(String),
+    /// The model provider would not run the agent: the key has no credit or was refused, or the
+    /// provider is over its limit or down. That says nothing of the PR either.
+    Unavailable(String),
 }
 
 #[async_trait]

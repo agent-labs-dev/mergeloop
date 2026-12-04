@@ -12,7 +12,10 @@ use mergepatrol_core::{
 };
 use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
-use mergepatrol_github::{BranchMerge, BranchRules, Checks, HeadRepository, RepoOwner, StackRef};
+use mergepatrol_github::{
+    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, HeadRepository, JobFailure,
+    ListedCheckRun, ListedWorkflowRun, RepoOwner, StackRef,
+};
 use mergepatrol_store::{
     AgentTask, BillingStore, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord,
     ExitStats, FairUse, LoginCode, PrWrite, ReadCache, RepoReads, RepoState, ReviewAnswers,
@@ -118,6 +121,18 @@ struct State {
     outage: u32,
     /// Heads with a workflow run that has yet to finish, and no Actions check run.
     queued_workflows: Vec<String>,
+    /// Heads GitHub started no `pull_request` workflow run on.
+    no_pr_runs: Vec<String>,
+    /// Heads with an unfinished run of another workflow, which reports no check the PR has.
+    other_workflows: Vec<String>,
+    /// The required check that a second workflow run, not listed when the checks passed, starts
+    /// again on the head as its merge is asked for, and how many check reads it runs for:
+    /// GitHub refuses that merge.
+    restart_on_merge: Option<(String, u32)>,
+    /// The head that second run is on, and the check reads it has left.
+    restarted: Option<(String, u32)>,
+    /// How many merges were asked for.
+    merge_asks: u32,
     /// How many comments fail next.
     failing_comments: u32,
     /// How many label removals fail next.
@@ -153,6 +168,9 @@ struct State {
     flaky: bool,
     /// Why GitHub refuses to run failed jobs again, if it does.
     rerun_refused: Option<String>,
+    /// What ended the failed jobs: no step, as a lost runner does, or by default the `test`
+    /// step.
+    lost_runner: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -359,6 +377,14 @@ impl Fake {
     /// As the asynchronous merge does: a stacked PR merges with every layer below it, or none.
     fn merge_now(&self, number: PrNumber, sha: &str, method: &str) -> Result<MergeOutcome> {
         let mut s = self.state.lock().unwrap();
+        s.merge_asks += 1;
+        if let Some((check, reads)) = s.restart_on_merge.take() {
+            let mut checks = s.checks_of(sha);
+            checks.insert(check, CheckState::Pending);
+            s.checks_on.insert(sha.to_owned(), checks);
+            s.queued_workflows.push(sha.to_owned());
+            s.restarted = Some((sha.to_owned(), reads));
+        }
         if s.head(number) != sha {
             return Ok(MergeOutcome::Rejected("head moved".into()));
         }
@@ -423,6 +449,11 @@ impl Fake {
         }
         s.merged.extend(layers);
         Ok(MergeOutcome::Merged { sha: trunk })
+    }
+
+    /// The branch heads a sandbox fetches for `unit`, bottom to top.
+    fn fetched(&self, unit: &Unit) -> Vec<String> {
+        self.with(|s| unit.layers.iter().map(|l| s.head(l.number)).collect())
     }
 
     fn with<T>(&self, f: impl FnOnce(&State) -> T) -> T {
@@ -568,6 +599,15 @@ impl GitHub for Fake {
         if let Some(action) = action {
             action(&mut s);
         }
+        if let Some((head, reads)) = s.restarted.as_mut().filter(|(h, _)| h == sha) {
+            *reads -= 1;
+            if *reads == 0 {
+                let head = head.clone();
+                s.checks_on.remove(&head);
+                s.queued_workflows.retain(|h| *h != head);
+                s.restarted = None;
+            }
+        }
         Ok(Checks {
             by_name: s.checks_of(sha),
             skipped: s.skipped.iter().cloned().collect(),
@@ -578,7 +618,76 @@ impl GitHub for Fake {
 
     async fn workflows_running(&self, _: &RepoName, sha: &str) -> Result<bool> {
         let s = self.state.lock().unwrap();
-        Ok(s.queued_workflows.iter().any(|h| h == sha))
+        let running = s.queued_workflows.iter().chain(&s.other_workflows);
+        Ok(running.into_iter().any(|h| h == sha))
+    }
+
+    async fn check_listing(&self, _: &RepoName, sha: &str) -> Result<CheckListing> {
+        let s = self.state.lock().unwrap();
+        let checks = s.checks_of(sha);
+        let check_runs = checks
+            .iter()
+            .enumerate()
+            .map(|(i, (name, state))| ListedCheckRun {
+                id: i as u64,
+                name: name.clone(),
+                status: match state {
+                    CheckState::Pending => "in_progress",
+                    _ => "completed",
+                }
+                .into(),
+                conclusion: match state {
+                    CheckState::Pending => None,
+                    CheckState::Passed => Some("success".into()),
+                    CheckState::Failed => Some("failure".into()),
+                },
+                suite: Some(1),
+                ..Default::default()
+            })
+            .collect();
+        let running = s.queued_workflows.iter().any(|h| h == sha);
+        let mut workflow_runs = match s.no_pr_runs.iter().any(|h| h == sha) {
+            true => Vec::new(),
+            false => vec![ListedWorkflowRun {
+                id: 1,
+                workflow_id: 1,
+                event: "pull_request".into(),
+                status: "completed".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(1),
+                ..Default::default()
+            }],
+        };
+        if running {
+            // A second run of the same workflow, started again over the first's results.
+            workflow_runs.push(ListedWorkflowRun {
+                id: 3,
+                workflow_id: 1,
+                event: "pull_request".into(),
+                status: "queued".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(3),
+                ..Default::default()
+            });
+        }
+        if s.other_workflows.iter().any(|h| h == sha) {
+            workflow_runs.push(ListedWorkflowRun {
+                id: 2,
+                workflow_id: 2,
+                event: "push".into(),
+                status: "waiting".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(2),
+                ..Default::default()
+            });
+        }
+        Ok(CheckListing {
+            check_runs,
+            workflow_runs,
+        })
     }
 
     async fn commit_messages(&self, _: &RepoName, number: PrNumber) -> Result<Vec<String>> {
@@ -620,6 +729,26 @@ impl GitHub for Fake {
             .map(|name| CheckFailure {
                 name: name.clone(),
                 details: "it broke".into(),
+            })
+            .collect())
+    }
+    async fn failed_jobs(
+        &self,
+        _: &RepoName,
+        run: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        let s = self.state.lock().unwrap();
+        let cause = match s.lost_runner {
+            true => JobFailure::Infrastructure("failure".into()),
+            false => JobFailure::Step("test".into()),
+        };
+        Ok(names
+            .iter()
+            .map(|name| FailedJob {
+                name: name.clone(),
+                url: format!("https://github.com/o/r/actions/runs/{run}/job/{name}"),
+                cause: cause.clone(),
             })
             .collect())
     }
@@ -811,6 +940,8 @@ struct Scripted {
     store: Arc<Mem>,
     rebases: Mutex<u32>,
     fail: Option<String>,
+    /// The model provider will not run the rebase's agent.
+    unavailable: Option<String>,
     fixes: Mutex<Vec<Vec<String>>>,
     fix_works: bool,
     fix_fails: Option<String>,
@@ -832,6 +963,7 @@ impl Scripted {
             store: store.clone(),
             rebases: Mutex::new(0),
             fail: None,
+            unavailable: None,
             fixes: Mutex::new(Vec::new()),
             fix_works: true,
             fix_fails: None,
@@ -874,11 +1006,17 @@ impl Sandbox for Scripted {
             *n
         };
         if let Some(reason) = &self.fail {
-            return Ok(Event::RebaseFailed(reason.clone()));
+            return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
+        }
+        if let Some(why) = &self.unavailable {
+            return Err(AgentUnavailable(why.clone()).into());
         }
         if self.conflicts_on.contains(&unit.number) {
             return Ok(match conflicts {
-                Conflicts::Resolve => Event::RebaseFailed("the agent could not resolve it".into()),
+                Conflicts::Resolve => Event::RebaseFailed(
+                    "the agent could not resolve it".into(),
+                    self.gh.fetched(unit),
+                ),
                 Conflicts::Leave => Event::RebaseConflict,
             });
         }
@@ -977,8 +1115,12 @@ impl Sandbox for Scripted {
 struct Mem {
     lanes: Mutex<HashMap<LaneKey, Lane>>,
     events: Mutex<Vec<(PrNumber, String, String)>>,
+    /// Fail saving a lane that has no entries left, as after a merge.
+    fail_empty_lane_save: Mutex<bool>,
     /// Each exit's PR, outcome, and title.
     exits: Mutex<Vec<(PrNumber, String, String)>>,
+    /// Each exit's PR, and the head its ejection judged.
+    exit_heads: Mutex<Vec<(PrNumber, Option<String>)>>,
     /// Each exit's PR, and its author's login as the history keeps it.
     exit_authors: Mutex<Vec<(PrNumber, Option<String>)>>,
     /// The PRs the build lane opened, each with the developer who holds its build.
@@ -1143,6 +1285,7 @@ impl ReviewStore for Mem {
             return Ok(r.clone());
         }
         let r = ReviewRecord {
+            refused: false,
             id: reviews.len() as i64 + 1,
             installation_id,
             repo: repo.clone(),
@@ -1208,6 +1351,7 @@ impl ReviewStore for Mem {
             .cloned();
         if let Some(r) = from {
             reviews.push(ReviewRecord {
+                refused: false,
                 id: r.id + 100,
                 head_sha: after.to_owned(),
                 since_head: match r.status {
@@ -1244,6 +1388,7 @@ impl ReviewStore for Mem {
         };
         let id = reviews.len() as i64 + 1;
         reviews.push(ReviewRecord {
+            refused: false,
             id,
             head_sha: after.to_owned(),
             since_head: None,
@@ -1400,6 +1545,12 @@ impl Store for Mem {
             .unwrap_or_default())
     }
     async fn save_lane(&self, key: &LaneKey, lane: &Lane) -> Result<()> {
+        if *self.fail_empty_lane_save.lock().unwrap()
+            && lane.entries.is_empty()
+            && lane.merging.is_none()
+        {
+            bail!("saving the merged lane failed");
+        }
         self.lanes.lock().unwrap().insert(key.clone(), lane.clone());
         Ok(())
     }
@@ -1444,9 +1595,14 @@ impl Store for Mem {
         pr: PrNumber,
         outcome: &str,
         _: &str,
+        head: Option<&str>,
         summary: &PrSummary,
     ) -> Result<Option<StepTimes>> {
         let exit = (pr, outcome.into(), summary.title.clone());
+        self.exit_heads
+            .lock()
+            .unwrap()
+            .push((pr, head.map(str::to_owned)));
         self.exits.lock().unwrap().push(exit);
         let author = summary.author.as_ref().map(|a| a.login.clone());
         self.exit_authors.lock().unwrap().push((pr, author));
@@ -1695,6 +1851,7 @@ fn ctx(store: Arc<Mem>) -> Ctx {
         reviews: Default::default(),
         caches: Default::default(),
         prep: Default::default(),
+        flakes: Default::default(),
     }
 }
 
@@ -3304,7 +3461,28 @@ async fn a_required_check_that_never_finishes_ejects_without_a_fix() {
     assert!(start.elapsed() >= CHECKS_TIMEOUT);
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "ejected"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "checks-read",
+            "ejected"
+        ]
+    );
+    // The exit names the head it judged, and keeps what GitHub listed of its checks.
+    let head = run.gh.with(|s| s.head(1));
+    assert_eq!(
+        *run.store.exit_heads.lock().unwrap(),
+        [(1, Some(head.clone()))]
+    );
+    let read = messages(&run, 1, "checks-read");
+    assert!(
+        read[0].starts_with(&format!("{head}: check runs: ")),
+        "{read:?}"
+    );
+    assert!(
+        read[0].contains("e2e (1, suite 1) in_progress;"),
+        "{read:?}"
     );
     assert!(run.rebase.fixed().is_empty());
     assert_eq!(run.labels(1), [FAILED]);
@@ -3428,6 +3606,118 @@ async fn missing_checks_are_not_blamed_on_another_layers_stale_head() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_published_head_that_started_no_pull_request_run_says_so() {
+    let run = Run::on_the_lane(Fake::new(sift_required));
+    run.gh.then(|s| {
+        let only_ci = BTreeMap::from([("ci".to_owned(), CheckState::Passed)]);
+        s.checks_on.insert(s.head(1), only_ci);
+        // Only a push-event run started on the published head.
+        s.no_pr_runs.push(s.head(1));
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    let comment = last_comment(&run);
+    assert!(
+        comment.contains("GitHub started no pull_request workflow run on")
+            && comment.contains("so its required checks never ran: sift")
+            && !comment.contains("Does a workflow"),
+        "{comment}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requeued_head_gets_its_own_missing_checks_clock() {
+    let run = Run::on_the_lane(Fake::new(sift_required));
+    renamed_sift(&run, false);
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    // The author pushes and queues it again, and the new head is still without `sift`.
+    run.gh.with_mut(|s| {
+        s.push(1, "pr-1-v9");
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.labels = vec![TRIGGER.into()];
+    });
+    renamed_sift(&run, false);
+    let start = tokio::time::Instant::now();
+    run.drain().await;
+    assert!(
+        start.elapsed() >= CHECKS_MISSING_FOR,
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(run.exits().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_that_start_again_as_the_merge_is_asked_for_are_waited_on() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+        s.restart_on_merge = Some(("ci".into(), 3));
+    }));
+    run.tick().await;
+    assert_eq!(run.merged(), [1]);
+    assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
+    assert!(!run.kinds(1).contains(&"ejected".to_owned()));
+    assert_eq!(run.gh.with(|s| s.merge_asks), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_checks_start_again_as_its_merge_is_asked_for_waits_for_them() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.required = vec!["ci".into()];
+        s.restart_on_merge = Some(("ci".into(), 3));
+    }));
+    run.drain().await;
+    // PR 1 waits in the lane for the run, rather than being ejected.
+    assert_eq!(messages(&run, 1, "held"), ["its checks are running: ci"]);
+    for _ in 0..5 {
+        run.tick().await;
+    }
+    assert_eq!(run.merged(), [2, 1]);
+    assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
+    assert!(
+        run.exits()
+            .iter()
+            .all(|(_, outcome, _)| outcome == "merged")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_another_workflow_does_not_hold_a_merge() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+    }));
+    // A deploy waits for an approval on the head; it reports no required check.
+    run.gh.then(|s| s.other_workflows.push(s.head(1)));
+    let start = tokio::time::Instant::now();
+    run.tick().await;
+    assert!(start.elapsed() < CHECKS_POLL, "{:?}", start.elapsed());
+    assert_eq!(run.merged(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_waits_for_a_workflow_run_still_running_on_the_head() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+    }));
+    // Every required check passed, but a second run of the head's workflows is queued.
+    run.gh.then(|s| s.queued_workflows.push(s.head(1)));
+    for _ in 0..3 {
+        run.gh.then(|_| {});
+    }
+    run.gh.then(|s| s.queued_workflows.clear());
+    let start = tokio::time::Instant::now();
+    run.tick().await;
+    assert!(start.elapsed() >= CHECKS_POLL * 3, "{:?}", start.elapsed());
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.gh.with(|s| s.merge_asks), 1);
+}
+
 fn sift_required(s: &mut State) {
     s.add_pr(1);
     s.required = vec!["ci".into(), "sift".into()];
@@ -3444,7 +3734,13 @@ async fn a_required_check_that_never_reports_ejects_once_ci_is_done_naming_it() 
     assert!(start.elapsed() < CHECKS_MISSING_FOR + Duration::from_secs(60));
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "ejected"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "checks-read",
+            "ejected"
+        ]
     );
     assert!(run.rebase.fixed().is_empty());
     assert_eq!(run.labels(1), [FAILED]);
@@ -3572,15 +3868,94 @@ async fn a_failed_job_runs_again_once_and_a_flaky_one_merges_with_no_fix() {
     assert_eq!(run.gh.with(|s| s.reran.clone()), ["pr-1-r1"]);
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "rerunning", "merged"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "rerunning",
+            "rerun-passed",
+            "merged"
+        ]
     );
-    let comments = run.gh.with(|s| s.comments.clone());
+    let comments = comments_on(&run, 1);
     assert!(
         comments
             .iter()
-            .any(|(_, c)| c.contains("Running the failed jobs again once")),
+            .any(|c| c.contains("Running the failed jobs again once")),
         "{comments:?}"
     );
+    let job = "`ci`, a test failure, in its step `test` ([failed attempt](https://github.com/o/r/actions/runs/1/job/ci))";
+    assert_eq!(rerun_passed(&run, 1), [job]);
+    assert_eq!(
+        comments.last().unwrap(),
+        &format!(
+            "Merged as {}.\n\nIts failed jobs passed when they ran again, so their failure was likely flaky: {job}.",
+            run.gh.with(|s| s.merge_commits[&1].clone())
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_retried_after_a_label_error_keeps_the_flaky_jobs_in_its_comment() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.failing_label_removals = 1;
+    }));
+    assert!(run.try_tick().await.is_err());
+    let first = comments_on(&run, 1).last().unwrap().clone();
+    assert!(first.contains("likely flaky: `ci`"), "{first}");
+    run.tick().await;
+    assert_eq!(comments_on(&run, 1).last().unwrap(), &first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_retried_after_a_lane_save_error_keeps_the_flaky_jobs_in_its_comment() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+    }));
+    *run.store.fail_empty_lane_save.lock().unwrap() = true;
+    assert!(run.try_tick().await.is_err());
+    let first = comments_on(&run, 1).last().unwrap().clone();
+    assert!(first.contains("likely flaky: `ci`"), "{first}");
+    *run.store.fail_empty_lane_save.lock().unwrap() = false;
+    run.tick().await;
+    assert_eq!(comments_on(&run, 1).last().unwrap(), &first);
+}
+
+/// What each `rerun-passed` event on PR `number` says.
+fn rerun_passed(run: &Run, number: PrNumber) -> Vec<String> {
+    let events = run.store.events.lock().unwrap();
+    let passed = events
+        .iter()
+        .filter(|(n, k, _)| *n == number && k == "rerun-passed");
+    passed.map(|(.., message)| message.clone()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_passes_after_a_lost_runner_reports_an_infrastructure_failure() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.lost_runner = true;
+    }));
+    run.tick().await;
+    let [passed] = &rerun_passed(&run, 1)[..] else {
+        panic!("{:?}", run.kinds(1));
+    };
+    assert!(
+        passed.contains("an infrastructure failure: no step failed, and the job ended `failure`"),
+        "{passed}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_fails_again_reports_no_flake() {
+    let run = Run::on_the_lane(Fake::new(failing_job));
+    run.tick().await;
+    assert!(rerun_passed(&run, 1).is_empty(), "{:?}", run.kinds(1));
+    assert_eq!(comments_on(&run, 1).last().unwrap().lines().count(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4065,6 +4440,30 @@ async fn a_pr_whose_job_keeps_failing_is_ejected() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_provider_out_of_credit_is_not_the_prs_fault() {
+    let mut run = Run::new(Fake::new(|s| s.add_pr(1)));
+    run.rebase.unavailable = Some("claude: Credit balance is too low".into());
+    let Err(err) = run.try_tick().await else {
+        panic!("the tick passed with no credit");
+    };
+    assert!(AgentUnavailable::of(&err).is_some(), "{err:#}");
+    assert_eq!(run.lane(), [(1, "Active".into())]);
+    assert_eq!(run.labels(1), [TRIGGER]);
+
+    tokio::time::advance(JOB_ERRORS_FOR).await;
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(
+        run.kinds(1),
+        ["enqueued", "rebasing", "rebasing", "ejected"]
+    );
+    let [why] = &messages(&run, 1, "ejected")[..] else {
+        panic!("one ejection");
+    };
+    assert!(why.contains("Credit balance is too low"), "{why}");
+    assert!(why.contains("Nothing in the PR is at fault"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_history_keeps_each_pr_that_leaves_the_queue() {
     let mut run = Run::new(Fake::new(|s| (1..=3).for_each(|n| s.add_pr(n))));
     run.tick().await;
@@ -4395,6 +4794,7 @@ async fn a_failed_batch_is_bisected_to_the_pr_that_broke_it() {
             "published",
             "fixing",
             "published",
+            "checks-read",
             "ejected"
         ]
     );
@@ -5277,6 +5677,12 @@ impl BillingStore for Plans {
     }
     async fn record_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
         self.fair_use.lock().unwrap().push((kind, at));
+        Ok(())
+    }
+    async fn unrecord_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
+        let mut rows = self.fair_use.lock().unwrap();
+        let i = rows.iter().position(|r| *r == (kind, at)).unwrap();
+        rows.remove(i);
         Ok(())
     }
     async fn fair_use_since(&self, _: u64, kind: FairUse, since: i64) -> Result<u64> {
@@ -6181,3 +6587,8 @@ async fn a_webhook_before_github_shows_the_push_stops_the_job_on_a_later_tick() 
     assert!(waited >= Duration::from_secs(60), "{waited:?}");
     assert!(waited <= Duration::from_secs(70), "{waited:?}");
 }
+mod exit_head_lag_regression;
+mod exit_head_regression;
+mod failed_restack_exit_head;
+mod initial_rebase_exit_head_regression;
+mod push_during_initial_rebase_regression;

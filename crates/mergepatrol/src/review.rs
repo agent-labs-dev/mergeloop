@@ -231,10 +231,12 @@ impl Reviewing<'_> {
         let r = self.record;
         // A refusal is the PR's own, and a run that reached its time or turns reaches them again
         // on the same budget: running again gives the same answer.
-        let refusal = refused(self.pr, self.changed_files().await?);
-        let (found, retried) = match refusal.clone() {
-            Some(why) => (Err(Unreviewed::from(why)), false),
-            None => match self.run(ctx).await {
+        // Counting what the agent reads can fail outside the PR, as the run can: it is retried.
+        let refusal = self.changed_files().await.map(|n| refused(self.pr, n));
+        let (found, retried) = match &refusal {
+            Ok(Some(why)) => (Err(Unreviewed::from(why.clone())), false),
+            Err(e) => (Err(Unreviewed::from(format!("{e:#}"))), true),
+            Ok(None) => match self.run(ctx).await {
                 Ok(output) => (Ok(output), true),
                 // The new head gets a review of its own.
                 Err(e) if Outdated::caused(&e) => {
@@ -262,7 +264,8 @@ impl Reviewing<'_> {
             }
             Err(u) => Err(u),
         };
-        let concluded = self.conclude(ctx, output, refusal.is_some()).await;
+        let refused = refusal.is_ok_and(|r| r.is_some());
+        let concluded = self.conclude(ctx, output, refused).await;
         recover_conclusion(ctx.store.as_ref(), r, concluded).await
     }
 

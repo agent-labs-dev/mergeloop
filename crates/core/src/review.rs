@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Hold, PrNumber, RepoName};
+use crate::{Hold, PrNumber, Provider, RepoName};
 
 /// What a finding is about. Some kinds hurt more when they are wrong, so each has its own bar.
 #[derive(
@@ -681,6 +681,8 @@ pub enum Limit {
 /// same budget on the same PR reaches the same limit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
+    /// Who runs the model: the same model name may run elsewhere, on another provider.
+    pub provider: Provider,
     pub model: String,
     pub effort: String,
     pub depth: Depth,
@@ -700,6 +702,7 @@ pub struct RanOut {
 impl std::fmt::Display for RanOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Budget {
+            provider: _,
             model,
             effort,
             depth,

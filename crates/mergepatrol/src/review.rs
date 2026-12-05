@@ -543,6 +543,7 @@ impl Reviewing<'_> {
             );
         }
         let budget = Budget {
+            provider: spec.resolver.provider,
             model: spec.resolver.model.clone(),
             effort: spec.resolver.effort.clone(),
             depth: bars.depth,
@@ -1424,7 +1425,7 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mergepatrol_core::{Bar, Depth, Kind};
+    use mergepatrol_core::{Bar, Depth, Kind, Provider};
     use mergepatrol_store::ReviewStore;
 
     #[test]
@@ -1452,6 +1453,7 @@ mod tests {
     #[test]
     fn a_limit_reached_on_the_same_budget_carries_to_the_next_head() {
         let budget = Budget {
+            provider: Provider::Anthropic,
             model: "opus".into(),
             effort: "high".into(),
             depth: Depth::Standard,
@@ -1481,6 +1483,12 @@ mod tests {
             ..budget.clone()
         };
         assert!(carried(std::slice::from_ref(&last), &more).is_none());
+        // The same model on another provider is a new budget too.
+        let elsewhere = Budget {
+            provider: Provider::OpenRouter,
+            ..budget.clone()
+        };
+        assert!(carried(std::slice::from_ref(&last), &elsewhere).is_none());
         // Only the newest earlier review counts: a later one that ran, ran on its own.
         let ran = review(2, false, None);
         assert!(carried(&[ran, last.clone()], &budget).is_none());

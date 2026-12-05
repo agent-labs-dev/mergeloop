@@ -887,6 +887,7 @@ mod tests {
             review.ran_out = Some(mergepatrol_core::RanOut {
                 limit,
                 budget: mergepatrol_core::Budget {
+                    provider: mergepatrol_core::Provider::Anthropic,
                     model: "m".into(),
                     effort: "medium".into(),
                     depth: Depth::Standard,

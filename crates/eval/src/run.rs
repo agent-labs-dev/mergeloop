@@ -175,6 +175,7 @@ pub fn case_run(case: &Case, ran: JobRan) -> CaseRun {
                 (
                     JobOutcome::Failed { reason }
                     | JobOutcome::TimedOut { reason }
+                    | JobOutcome::OverTurns { reason }
                     | JobOutcome::Unavailable { reason },
                     _,
                 ) => failed(reason),

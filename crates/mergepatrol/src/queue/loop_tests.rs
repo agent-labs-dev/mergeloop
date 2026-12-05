@@ -1286,6 +1286,7 @@ impl ReviewStore for Mem {
         }
         let r = ReviewRecord {
             refused: false,
+            ran_out: None,
             id: reviews.len() as i64 + 1,
             installation_id,
             repo: repo.clone(),
@@ -1322,6 +1323,7 @@ impl ReviewStore for Mem {
         r.summary = done.summary.clone();
         r.findings = done.findings.clone();
         r.asked = done.asked.clone();
+        r.ran_out = done.ran_out.clone();
         Ok(true)
     }
     async fn retry_review(&self, _: i64, _: i64, _: &str, _: Duration) -> Result<()> {
@@ -1352,6 +1354,7 @@ impl ReviewStore for Mem {
         if let Some(r) = from {
             reviews.push(ReviewRecord {
                 refused: false,
+                ran_out: None,
                 id: r.id + 100,
                 head_sha: after.to_owned(),
                 since_head: match r.status {
@@ -1389,6 +1392,7 @@ impl ReviewStore for Mem {
         let id = reviews.len() as i64 + 1;
         reviews.push(ReviewRecord {
             refused: false,
+            ran_out: None,
             id,
             head_sha: after.to_owned(),
             since_head: None,

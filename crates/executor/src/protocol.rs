@@ -176,8 +176,13 @@ pub enum JobOutcome {
     Failed {
         reason: String,
     },
-    /// The agent outlasted its time. Not the PR's failure: the job is run again.
+    /// The agent outlasted its time. Not the PR's failure: a fix runs again. A review does not,
+    /// as one with the same time on the same PR runs out the same way.
     TimedOut {
+        reason: String,
+    },
+    /// The agent went over its turns, which a run with the same turns does again.
+    OverTurns {
         reason: String,
     },
     /// The model provider would not run the agent. Not the PR's failure either, and the job did

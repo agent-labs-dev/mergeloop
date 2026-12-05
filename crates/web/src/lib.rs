@@ -1422,6 +1422,7 @@ mod tests {
         };
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),

@@ -4300,7 +4300,7 @@ impl JobSandbox<'_> {
         }
         match result.outcome {
             JobOutcome::Done => {}
-            JobOutcome::Failed { reason } => bail!("{reason}"),
+            JobOutcome::Failed { reason } | JobOutcome::OverTurns { reason } => bail!("{reason}"),
             JobOutcome::TimedOut { reason } => return Err(AgentTimedOut(reason).into()),
             JobOutcome::Unavailable { reason } => return Err(AgentUnavailable(reason).into()),
         }

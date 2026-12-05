@@ -231,7 +231,8 @@ impl Reviewing<'_> {
         let r = self.record;
         // A refusal is the PR's own, and a run that reached its time or turns reaches them again
         // on the same budget: running again gives the same answer.
-        let (found, retried) = match refused(self.pr) {
+        let refusal = refused(self.pr, self.changed_files().await?);
+        let (found, retried) = match refusal.clone() {
             Some(why) => (Err(Unreviewed::from(why)), false),
             None => match self.run(ctx).await {
                 Ok(output) => (Ok(output), true),
@@ -261,7 +262,20 @@ impl Reviewing<'_> {
             }
             Err(u) => Err(u),
         };
-        recover_conclusion(ctx.store.as_ref(), r, self.conclude(ctx, output).await).await
+        let concluded = self.conclude(ctx, output, refusal.is_some()).await;
+        recover_conclusion(ctx.store.as_ref(), r, concluded).await
+    }
+
+    /// How many files the agent reads: those since the head it approved when it reviews only
+    /// what was pushed on top, else all the PR's.
+    async fn changed_files(&self) -> Result<u64> {
+        match &self.record.since_head {
+            Some(since) => {
+                let head = &self.pr.head_ref_oid;
+                self.gh.files_changed(&self.record.repo, since, head).await
+            }
+            None => Ok(self.pr.changed_files()),
+        }
     }
 }
 
@@ -319,9 +333,8 @@ fn carried(earlier: &[ReviewRecord], budget: &Budget) -> Option<Spent> {
     })
 }
 
-/// Why the agent does not review `pr` at all, if it does not.
-fn refused(pr: &PullRequest) -> Option<String> {
-    let changed = pr.changed_files();
+/// Why the agent does not review `pr`, of whose files it reads `changed`, if it does not.
+fn refused(pr: &PullRequest, changed: u64) -> Option<String> {
     if pr.is_cross_repository {
         // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
         Some("The agent does not review PRs from forks.".to_owned())
@@ -663,11 +676,13 @@ fn rounds_spent(earlier: &[ReviewRecord]) -> bool {
 impl Reviewing<'_> {
     /// Ends the review: approved when it holds nothing, sent back to the author when it found
     /// what they should fix, else it asks the people who own the code in question. `Err` is why
-    /// the agent could not review: a human reviews the whole PR. Then posts it on GitHub.
+    /// the agent could not review: a human reviews the whole PR, and `refused` when the agent does
+    /// not review it at all. Then posts it on GitHub.
     pub(crate) async fn conclude(
         &self,
         ctx: &Ctx,
         output: std::result::Result<ReviewOutput, Unreviewed>,
+        refused: bool,
     ) -> Result<()> {
         let Self {
             gh,
@@ -682,7 +697,7 @@ impl Reviewing<'_> {
         let Some(now) = as_reviewed(ctx, gh, key, r, settings).await? else {
             return ctx.store.stale_review(r.id, r.claim).await;
         };
-        let done = judge(ctx, gh, pr, r, bars, output).await?;
+        let done = judge(ctx, gh, pr, r, bars, output, refused).await?;
         if !ctx.store.finish_review(r.id, r.claim, &done).await? {
             return Ok(());
         }
@@ -702,6 +717,7 @@ async fn judge(
     r: &ReviewRecord,
     bars: &ReviewSettings,
     output: std::result::Result<ReviewOutput, Unreviewed>,
+    refused: bool,
 ) -> Result<ReviewDone> {
     let (summary, mut findings, error, ran_out) = match output {
         Ok(o) => (o.summary, bars.judge(o.findings), None, None),
@@ -721,7 +737,7 @@ async fn judge(
         _ => Vec::new(),
     };
     Ok(ReviewDone {
-        refused: refused(pr).is_some(),
+        refused,
         ran_out,
         status,
         error,
@@ -1422,10 +1438,12 @@ mod tests {
             }))
             .unwrap()
         };
-        assert_eq!(refused(&pr(FILES_MAX, false)), None);
-        let why = refused(&pr(914, false)).unwrap();
+        assert_eq!(refused(&pr(FILES_MAX, false), FILES_MAX), None);
+        let why = refused(&pr(914, false), 914).unwrap();
         assert!(why.contains("changes 914 files"), "{why}");
-        assert!(refused(&pr(1, true)).unwrap().contains("forks"));
+        assert!(refused(&pr(1, true), 1).unwrap().contains("forks"));
+        // Pushed on an approved head, it is what the agent reads that counts, not the PR's total.
+        assert_eq!(refused(&pr(914, false), 3), None);
     }
 
     #[test]

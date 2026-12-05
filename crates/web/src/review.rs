@@ -683,22 +683,25 @@ pub(crate) async fn retry_agent_review(
 ) -> Result<Json<Option<AgentReviewView>>, ApiError> {
     let repo = repo_name(owner, name)?;
     let id = caller.repo(&app, id, &repo).await?;
-    let token = caller.github_token(&app)?;
-    let login = app.github.as_user(&token)?.user().await?.login;
     let gh = installation(&app, id).await?;
     let pull = gh.pull_request(&repo, number).await?;
-    if !pull.authored_by(&login) {
-        return Err(ApiError::Status(
-            StatusCode::FORBIDDEN,
-            "Only the pull request author may retry its review.".into(),
-        ));
-    }
-    let head = pull.head_ref_oid;
+    let head = pull.head_ref_oid.clone();
     let Some(review) = app.store.review_at_head(id, &repo, number, &head).await? else {
         return Err(ApiError::bad_request(
             "There is no failed review for the current head.",
         ));
     };
+    // Whether a retry can help comes first: it is the same answer whoever asks.
+    if review.status == ReviewStatus::Failed && review.refused {
+        let why = review
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        return Err(ApiError::bad_request(&format!(
+            "The agent does not review this PR, and a retry gives the same answer: {why}."
+        )));
+    }
     if review.status == ReviewStatus::Failed
         && let Some(ran_out) = &review.ran_out
     {
@@ -709,6 +712,12 @@ pub(crate) async fn retry_agent_review(
     if !retryable_author_review(&review, &head) {
         return Err(ApiError::bad_request(
             "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
+        ));
+    }
+    if !pull.authored_by(&caller.login(&app).await?) {
+        return Err(ApiError::Status(
+            StatusCode::FORBIDDEN,
+            "Only the pull request author may retry its review.".into(),
         ));
     }
     if !app

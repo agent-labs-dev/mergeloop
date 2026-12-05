@@ -2896,6 +2896,21 @@ async fn an_authors_rebase_keeps_the_approval_and_what_they_push_on_it_is_review
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_push_on_an_approved_head_too_large_for_a_diff_id_is_reviewed_alone() {
+    let p = Pushes::new(&[("v0", "-", &["a", "v0"]), ("v1", "-", &["a", "v0", "v1"])]);
+    // GitHub's compare lists too many of its files for an id.
+    p.run.gh.state.lock().unwrap().diff_ids.clear();
+    assert_eq!(p.push("v0").await, (Some(Hold::Reviewing), None));
+    p.run.store.finish_review(1, ReviewStatus::Approved);
+
+    assert_eq!(
+        p.push("v1").await,
+        (Some(Hold::Reviewing), Some("v0".into())),
+        "only what came after the approved head"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_authors_push_that_rewrites_approved_commits_is_reviewed_whole() {
     let p = Pushes::new(&[
         ("v0", "one", &["a", "v0"]),

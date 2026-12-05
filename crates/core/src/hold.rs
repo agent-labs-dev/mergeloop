@@ -41,6 +41,11 @@ pub enum Hold {
     },
     /// Getting ready off the lane: the agent fixes its failed checks.
     PrepFixing,
+    /// Getting ready off the lane, the agent could not run, for a reason outside the PR, as a
+    /// key out of credit: a person restores it, and the agent tries again.
+    AgentUnavailable {
+        reason: String,
+    },
     /// The agent is reviewing it, the queue's first gate.
     Reviewing,
     /// The agent's review asks a human about what it was not sure of.
@@ -82,6 +87,7 @@ impl Hold {
             Hold::PrepRebasing
             | Hold::PrepChecks { .. }
             | Hold::PrepFixing
+            | Hold::AgentUnavailable { .. }
             | Hold::Draft
             | Hold::ReviewRequired
             | Hold::ChangesRequested
@@ -163,6 +169,10 @@ impl fmt::Display for Hold {
                 write!(f, "its checks are running: {}", waiting.join(", "))
             }
             Hold::PrepFixing => f.write_str("the agent is fixing its checks"),
+            Hold::AgentUnavailable { reason } => write!(
+                f,
+                "MergeLoop's agent cannot run, for a reason outside the PR ({reason}): it tries again on its own, after a workspace admin restores its key or its credit if they ran out"
+            ),
             Hold::Reviewing => f.write_str("the agent is reviewing it"),
             Hold::ReviewAsks => {
                 f.write_str("the agent's review asks a human, in its threads on GitHub, about what it was not sure of")

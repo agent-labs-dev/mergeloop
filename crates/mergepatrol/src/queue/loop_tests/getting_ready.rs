@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use base64::Engine;
 use mergepatrol_core::{FIXED_BY, Outcome, Settled, UPDATED_BY};
 use mergepatrol_executor::protocol::{JobResult, Update};
-use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, TimedOut};
 use mergepatrol_git::cache_path;
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
@@ -822,7 +822,7 @@ impl World {
         let pr = self.pr(1);
         let bars = ReviewSettings::default();
         Reviewing::new(&self.installation, &pr, r, settings, &bars)
-            .conclude(&self.ctx, Ok(output))
+            .conclude(&self.ctx, Ok(output), false)
             .await
             .unwrap();
     }
@@ -1086,7 +1086,7 @@ async fn a_rebase_whose_agent_runs_out_of_time_runs_again_not_ejected() {
 }
 
 #[tokio::test]
-async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
+async fn a_rebase_the_provider_will_not_run_holds_the_pr_and_runs_again_uncounted() {
     let mut world = World::one_pr("feature.txt", "other.txt").await;
     world.gh.with_mut(|s| {
         s.prs.get_mut(&1).unwrap().conflicting = true;
@@ -1102,7 +1102,8 @@ async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
     Arc::get_mut(&mut world.ctx).unwrap().billing = Some(Arc::new(billing));
     *world.agent.unavailable.lock().unwrap() = 2;
     let _drain = world.drain().await;
-    let mut failed_ticks = 0;
+    let id = (1, repo(), 1);
+    let mut held = 0;
     let since = Instant::now();
     while world.merged().is_empty() {
         assert!(
@@ -1110,13 +1111,27 @@ async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
             "stuck: {:?}",
             world.kinds(1)
         );
-        if let Err(e) = world.try_tick().await {
-            assert!(AgentUnavailable::of(&e).is_some(), "{e:#}");
-            failed_ticks += 1;
+        world.tick().await;
+        // Off the lane, the PR waits on a person to restore the agent, and says why.
+        let [(1, state)] = &world.lane()[..] else {
+            continue;
+        };
+        if state.contains("AgentUnavailable") {
+            assert!(state.contains("Credit balance is too low"), "{state}");
+            held += 1;
+            world.ctx.prep.retry_agent(&id);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(failed_ticks, 1, "the lane's job was refused, and ran again");
+    assert_eq!(
+        held, 2,
+        "each refused job held the PR until the agent tried again"
+    );
+    assert!(world.did(1, "agent-unavailable"), "{:?}", world.kinds(1));
+    assert!(
+        !world.did(1, "prep-left"),
+        "the lane's agent cannot run either"
+    );
     assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
     assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
     let counted = plans

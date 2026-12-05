@@ -1173,10 +1173,10 @@ async fn unreviewed(
     let Some(approved) = finished.filter(|r| r.status == ReviewStatus::Approved) else {
         return Ok(Unreviewed::All);
     };
-    let Some(id) = approved.diff_id.as_deref() else {
-        return Ok(Unreviewed::All);
-    };
-    if diff_id == Some(id) {
+    // An approved head without an id, as one changing more files than GitHub's compare lists,
+    // is found only as itself under the new commits.
+    let id = approved.diff_id.as_deref();
+    if id.is_some() && diff_id == id {
         return Ok(Unreviewed::Nothing {
             approved: approved.head_sha,
         });
@@ -1192,14 +1192,14 @@ async fn unreviewed(
     })
 }
 
-/// The commit of `head` whose changes are those of `approved`, whose diff id is `id`, with more
-/// commits on top of it: as many commits from `base` as `approved` has.
+/// The commit of `head` whose changes are those of `approved`, whose diff id is `id` if it has
+/// one, with more commits on top of it: as many commits from `base` as `approved` has.
 async fn approved_within(
     gh: &dyn GitHub,
     repo: &RepoName,
     base: &str,
     approved: &str,
-    id: &str,
+    id: Option<&str>,
     head: &str,
 ) -> Result<Option<String>> {
     let Some(was) = gh.commits(repo, base, approved).await? else {
@@ -1215,7 +1215,7 @@ async fn approved_within(
         return Ok(None);
     }
     // On the approved head itself, no rebase moved it.
-    if at == approved || gh.diff_id(repo, base, at).await?.as_deref() == Some(id) {
+    if at == approved || id.is_some() && gh.diff_id(repo, base, at).await?.as_deref() == id {
         return Ok(Some(at.clone()));
     }
     Ok(None)

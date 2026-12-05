@@ -331,7 +331,8 @@ fn need(status: &PullStateView, exit: Option<&ExitRecord>) -> Need {
         | HoldReasonView::WorkflowApproval
         | HoldReasonView::ForkEditsOff
         | HoldReasonView::NoQueue
-        | HoldReasonView::NoSubscription => NeedKind::Human,
+        | HoldReasonView::NoSubscription
+        | HoldReasonView::AgentUnavailable => NeedKind::Human,
         // Each lifts by itself.
         HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
@@ -406,7 +407,8 @@ fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventReco
         | HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
         | HoldReasonView::PrepChecks
-        | HoldReasonView::PrepFixing => false,
+        | HoldReasonView::PrepFixing
+        | HoldReasonView::AgentUnavailable => false,
     };
     events.iter().find(|e| match of_review {
         true => REVIEW_ENDS.contains(&e.kind.as_str()),
@@ -623,6 +625,20 @@ mod tests {
         assert_eq!(kind(HoldReasonView::ReviewRequired), NeedKind::Human);
         assert_eq!(kind(HoldReasonView::Reviewing), NeedKind::Wait);
         assert_eq!(kind(HoldReasonView::PrepFixing), NeedKind::Wait);
+        assert_eq!(kind(HoldReasonView::AgentUnavailable), NeedKind::Human);
+    }
+
+    #[test]
+    fn an_agent_that_cannot_run_is_told_in_the_brief() {
+        let hold = mergepatrol_core::Hold::AgentUnavailable {
+            reason: "claude: Credit balance is too low".into(),
+        };
+        let mut status = status(held(HoldReasonView::AgentUnavailable, None));
+        status.queue.as_mut().unwrap().hold = Some((&hold).into());
+        let v = super::view(status, None, &[], None, None, None, Reader::Agent);
+        assert_eq!(v.needs, NeedKind::Human);
+        assert!(v.brief.contains("Credit balance is too low"), "{}", v.brief);
+        assert!(v.brief.contains("workspace admin"), "{}", v.brief);
     }
 
     #[test]
@@ -1036,6 +1052,7 @@ mod tests {
             PrepRebasing,
             PrepChecks,
             PrepFixing,
+            AgentUnavailable,
             Reviewing,
             ReviewAsks,
             ReviewFailed,

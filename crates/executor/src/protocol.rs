@@ -94,6 +94,10 @@ pub enum Task {
         /// How hard it looks: how many reviewers, and which changes a panel checks.
         #[serde(default)]
         depth: Depth,
+        /// The effective turn limit chosen by the orchestrator for this review.
+        /// Older orchestrators leave it out and the runner adds the local file allowance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_turns: Option<u32>,
     },
     /// Answer a question about a finding of the review, and write `ANSWER_FILE`. `sent_back`:
     /// the finding went back to the author, and this is their reply, which it may withdraw on.

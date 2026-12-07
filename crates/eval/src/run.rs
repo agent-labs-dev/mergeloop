@@ -141,6 +141,7 @@ pub fn spec(case: &Case, agent: &Agent, api: ApiAccess) -> JobSpec {
             since: None,
             reviewed: None,
             depth: agent.depth,
+            max_turns: None,
         },
         update: Default::default(),
     }
@@ -267,6 +268,7 @@ mod tests {
                 since: None,
                 reviewed: None,
                 depth: Depth::Deep,
+                max_turns: None,
             }
         );
         let r = s.resolver;

@@ -202,8 +202,13 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
     }
     git.checkout_detached(dir, &spec.head_sha).await?;
     let mut agent = spec.resolver.clone();
-    if matches!(spec.task, Task::Review { .. }) {
-        agent.max_turns += review_reads(&git, dir, spec).await?;
+    if let Task::Review { max_turns, .. } = spec.task {
+        agent.max_turns = match max_turns {
+            Some(max_turns) => max_turns,
+            None => agent
+                .max_turns
+                .saturating_add(review_reads(&git, dir, spec).await?),
+        };
     }
     let resolver = resolver(&agent);
     let job = Job {
@@ -242,6 +247,7 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
             since,
             reviewed,
             depth,
+            ..
         } => {
             let earlier = Earlier {
                 answered,

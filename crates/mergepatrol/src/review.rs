@@ -25,7 +25,9 @@ use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
+use crate::queue::{
+    Alive, Commits, Ctx, RESOLVER_MAX_TURNS, app_credentials, counted, job_spec, record,
+};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -232,11 +234,12 @@ impl Reviewing<'_> {
         // A refusal is the PR's own, and a run that reached its time or turns reaches them again
         // on the same budget: running again gives the same answer.
         // Counting what the agent reads can fail outside the PR, as the run can: it is retried.
-        let refusal = self.changed_files().await.map(|n| refused(self.pr, n));
-        let (found, retried) = match &refusal {
-            Ok(Some(why)) => (Err(Unreviewed::from(why.clone())), false),
-            Err(e) => (Err(Unreviewed::from(format!("{e:#}"))), true),
-            Ok(None) => match self.run(ctx).await {
+        let files = self.changed_files().await;
+        let refusal = files.as_ref().ok().and_then(|&n| refused(self.pr, n));
+        let (found, retried) = match (&refusal, files) {
+            (Some(why), _) => (Err(Unreviewed::from(why.clone())), false),
+            (None, Err(e)) => (Err(Unreviewed::from(format!("{e:#}"))), true),
+            (None, Ok(files)) => match self.run(ctx, files).await {
                 Ok(output) => (Ok(output), true),
                 // The new head gets a review of its own.
                 Err(e) if Outdated::caused(&e) => {
@@ -264,8 +267,7 @@ impl Reviewing<'_> {
             }
             Err(u) => Err(u),
         };
-        let refused = refusal.is_ok_and(|r| r.is_some());
-        let concluded = self.conclude(ctx, output, refused).await;
+        let concluded = self.conclude(ctx, output, refusal.is_some()).await;
         recover_conclusion(ctx.store.as_ref(), r, concluded).await
     }
 
@@ -499,7 +501,7 @@ impl Reviewing<'_> {
     /// Runs the review in the sandbox. `Err` says why the agent could not review, is `Spent` when
     /// it reached its time or turns, here or on an earlier head with the same budget, or is
     /// `Outdated`.
-    async fn run(&self, ctx: &Ctx) -> Result<ReviewOutput> {
+    async fn run(&self, ctx: &Ctx, files: u64) -> Result<ReviewOutput> {
         let Self {
             gh,
             ref key,
@@ -522,12 +524,15 @@ impl Reviewing<'_> {
             &r.head_sha[..8]
         );
         let trunk = gh.branch_sha(&r.repo, &pr.base_ref_name).await?;
+        // Allow one turn for each file in the review's scope.
+        let max_turns = RESOLVER_MAX_TURNS.saturating_add(u32::try_from(files).unwrap_or(u32::MAX));
         let task = Task::Review {
             answered,
             sent_back,
             since: r.since_head.clone(),
             reviewed,
             depth: bars.depth,
+            max_turns: Some(max_turns),
         };
         let commits = Commits {
             head: &r.head_sha,
@@ -548,11 +553,7 @@ impl Reviewing<'_> {
             effort: spec.resolver.effort.clone(),
             depth: bars.depth,
             timeout_secs: spec.resolver.timeout_secs,
-            // The job gives a review a turn for each file the PR changes.
-            max_turns: spec
-                .resolver
-                .max_turns
-                .saturating_add(u32::try_from(pr.changed_files()).unwrap_or(u32::MAX)),
+            max_turns,
         };
         if let Some(spent) = carried(&earlier_reviews, &budget) {
             return Err(spent.into());

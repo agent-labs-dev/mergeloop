@@ -62,7 +62,7 @@ const SUPERVISE_EVERY: Duration = Duration::from_secs(10);
 /// that adds or removes it is quicker.
 const DISCOVER_EVERY: Duration = Duration::from_secs(5 * 60);
 const RESOLVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const RESOLVER_MAX_TURNS: u32 = 100;
+pub(crate) const RESOLVER_MAX_TURNS: u32 = 100;
 const MERGE_RETRIES: u32 = 15;
 const MERGE_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long a PR's job may keep failing on errors outside it, such as a GitHub outage, before

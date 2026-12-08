@@ -1,6 +1,5 @@
 // Conversions between the store's SQLite columns and the domain's values, and the checks every
 // method makes of its arguments. Internal.
-import { Str } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -58,6 +57,21 @@ export const noNul = (what: string, s: string): Effect.Effect<void, StoreError> 
     ? Effect.fail(new StoreError({ message: `a ${what} may not hold a NUL character` }))
     : Effect.void;
 
+/** UTF-8 bytes of `s`, as SQLite stores it: a lone surrogate as U+FFFD, 3 bytes. */
+const utf8Bytes = (s: string): number => {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const u = s.charCodeAt(i);
+    if (u < 0x80) n += 1;
+    else if (u < 0x800) n += 2;
+    else if (u >= 0xd800 && u < 0xdc00 && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n;
+};
+
 /**
  * Refuses a row whose values would pass `MAX_ROW_BYTES`, before the statement runs. A string
  * counts its UTF-8 bytes; a number is the byte length of a column the row keeps, read from it.
@@ -68,7 +82,7 @@ export const fits = (
 ): Effect.Effect<void, StoreError> => {
   let bytes = 0;
   for (const v of values) {
-    if (typeof v === "string") bytes += Str.utf8Len(v);
+    if (typeof v === "string") bytes += utf8Bytes(v);
     else if (typeof v === "number") bytes += v;
   }
   return bytes > MAX_ROW_BYTES

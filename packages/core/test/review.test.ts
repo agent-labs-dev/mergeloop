@@ -762,3 +762,84 @@ describe("review", () => {
     );
   });
 });
+
+describe("capEvidence", () => {
+  const bytes = (s: string) => new TextEncoder().encode(s).length;
+  const evidence = (overrides: Partial<R.Evidence>): R.Evidence => ({
+    ...R.EVIDENCE_DEFAULT,
+    command: "cargo test",
+    ...overrides,
+  });
+
+  it("leavesEvidenceWithinTheLimitsAsItIs", () => {
+    const e = evidence({
+      output: "o".repeat(R.EVIDENCE_OUTPUT_MAX_BYTES),
+      patch: "p".repeat(R.EVIDENCE_PATCH_MAX_BYTES),
+    });
+    expect(R.capEvidence(e)).toBe(e);
+    // Never cut: the JSON is what it was before evidence could be cut.
+    const json = `{"command":"cargo test","files":["a.rs"],"patch":"+x\\n","output":"boom","failed":true}`;
+    expect(toJson(R.Evidence, R.capEvidence(fromJson(R.Evidence, json)))).toBe(json);
+    expect(fromJson(R.Evidence, json).truncated).toEqual(Option.none());
+  });
+
+  it("keepsTheEndOfTheOutputBetweenCharacters", () => {
+    // 4-byte characters, so the limit falls inside one: it is dropped whole.
+    const output = `start${"😀".repeat(R.EVIDENCE_OUTPUT_MAX_BYTES / 4)}end`;
+    const cut = R.capEvidence(evidence({ output }));
+    expect(cut.output.endsWith("end")).toBe(true);
+    expect(cut.output.startsWith("start")).toBe(false);
+    expect(bytes(cut.output)).toBeLessThanOrEqual(R.EVIDENCE_OUTPUT_MAX_BYTES);
+    expect(bytes(cut.output)).toBeGreaterThan(R.EVIDENCE_OUTPUT_MAX_BYTES - 4);
+    expect(cut.output.includes("�")).toBe(false);
+    expect(cut.truncated).toEqual(Option.some(["output"]));
+  });
+
+  it("keepsTheStartOfThePatchToALine", () => {
+    const line = `+${"x".repeat(99)}\n`;
+    const patch = line.repeat(R.EVIDENCE_PATCH_MAX_BYTES / 100 + 10);
+    const cut = R.capEvidence(evidence({ patch }));
+    expect(patch.startsWith(cut.patch)).toBe(true);
+    expect(cut.patch.endsWith("\n")).toBe(true);
+    expect(bytes(cut.patch)).toBeLessThanOrEqual(R.EVIDENCE_PATCH_MAX_BYTES);
+    expect(bytes(cut.patch)).toBeGreaterThan(R.EVIDENCE_PATCH_MAX_BYTES - 100);
+    expect(cut.truncated).toEqual(Option.some(["patch"]));
+    // One line longer than the limit is cut between characters.
+    const long = R.capEvidence(evidence({ patch: "é".repeat(R.EVIDENCE_PATCH_MAX_BYTES) }));
+    expect(bytes(long.patch)).toBe(R.EVIDENCE_PATCH_MAX_BYTES);
+  });
+
+  it("namesWhatWasCutInOrderAndOnce", () => {
+    const both = R.capEvidence(
+      evidence({
+        output: "o".repeat(R.EVIDENCE_OUTPUT_MAX_BYTES + 1),
+        patch: "p".repeat(R.EVIDENCE_PATCH_MAX_BYTES + 1),
+      }),
+    );
+    expect(both.truncated).toEqual(Option.some(["output", "patch"]));
+    // Capping again cuts nothing more and keeps the record of what was.
+    expect(R.capEvidence(both)).toBe(both);
+    const json = toJson(R.Evidence, both);
+    expect(json.endsWith(`"failed":false,"truncated":["output","patch"]}`)).toBe(true);
+    expect(fromJson(R.Evidence, json)).toEqual(both);
+    // A patch cut earlier, and an output cut now: both named.
+    const later = R.capEvidence({
+      ...both,
+      output: "o".repeat(R.EVIDENCE_OUTPUT_MAX_BYTES + 1),
+      truncated: Option.some(["patch"]),
+    });
+    expect(later.truncated).toEqual(Option.some(["output", "patch"]));
+    expect(() => fromJson(R.Evidence, `{"command":"x","truncated":["files"]}`)).toThrow();
+  });
+});
+
+describe("capEvidenceSizes", () => {
+  it("countsALoneSurrogateAsTheReplacementCharacterItIsWrittenAs", () => {
+    const lone = "\uDC00".repeat(R.EVIDENCE_OUTPUT_MAX_BYTES / 3 + 1);
+    const cut = R.capEvidence({ ...R.EVIDENCE_DEFAULT, command: "x", output: lone });
+    expect(new TextEncoder().encode(cut.output).length).toBeLessThanOrEqual(
+      R.EVIDENCE_OUTPUT_MAX_BYTES,
+    );
+    expect(cut.truncated).toEqual(Option.some(["output"]));
+  });
+});

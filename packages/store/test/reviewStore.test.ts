@@ -4,8 +4,10 @@ import { Review, type ReviewStatus } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { MAX_ROW_BYTES } from "../src/internal.ts";
 import {
   asks,
+  FINDINGS_MAX,
   type ReviewAnswers,
   type ReviewDone,
   type ReviewRecord,
@@ -14,6 +16,8 @@ import {
 import { DAY, exec, HOUR, Stores, T0, yieldingBetweenStatements } from "./support.ts";
 
 const STALE = 600_000;
+
+const bytes = (s: string) => new TextEncoder().encode(s).length;
 
 /** A clock that moves on a millisecond at each reading, as Postgres's `now()` does between calls. */
 const clock = () => {
@@ -844,23 +848,98 @@ describe("ReviewStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("findingsPastTheSizeLimitAreRefusedBeforeTheyAreWritten", () =>
+  it.effect(
+    "twentyFiveFindingsWithOversizedEvidenceAreStoredCappedAndFlagged",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+        const { claim } = get(yield* store.claimReview(STALE, T0));
+        const big = (id: string) =>
+          judged(id, false, {
+            evidence: {
+              command: "t",
+              output: `head${"o".repeat(1_000_000)}tail`,
+              patch: `+line\n`.repeat(400_000),
+            },
+          });
+        const findings = Array.from({ length: FINDINGS_MAX }, (_, i) => big(`f${i + 1}`));
+        expect(yield* store.finishReview(r.id, claim, done("changes", findings), T0)).toBe(true);
+        const back = get(yield* store.review(r.id));
+        expect(back.findings.map((f) => f.finding.id)).toEqual(findings.map((f) => f.finding.id));
+        for (const f of back.findings) {
+          const e = get(f.finding.evidence);
+          expect(bytes(e.output)).toBe(Review.EVIDENCE_OUTPUT_MAX_BYTES);
+          expect(e.output.endsWith("tail")).toBe(true);
+          expect(bytes(e.patch)).toBeLessThanOrEqual(Review.EVIDENCE_PATCH_MAX_BYTES);
+          expect(e.patch.endsWith("\n")).toBe(true);
+          expect(e.truncated).toEqual(Option.some(["output", "patch"]));
+        }
+        const [rows] = (yield* exec(
+          `SELECT count(*) AS n, max(length(CAST(finding AS BLOB))) AS widest,
+           sum(length(CAST(finding AS BLOB))) AS total
+         FROM review_findings WHERE review = ?`,
+          r.id,
+        )) as ReadonlyArray<{ n: number; widest: number; total: number }>;
+        expect(rows?.n).toBe(FINDINGS_MAX);
+        expect(rows?.widest).toBeLessThan(MAX_ROW_BYTES);
+        // Every write caps: a later edit stores the same, flags kept.
+        yield* store.markThreaded(r.id, ["f1"], T0);
+        expect(get(yield* store.review(r.id)).findings[0]?.finding.evidence).toEqual(
+          back.findings[0]?.finding.evidence,
+        );
+      }).pipe(Effect.provide(Stores)),
+    // Some 50 MB through SQLite and back, twice.
+    30_000,
+  );
+
+  it.effect("evidenceWithinTheLimitsIsStoredAsBefore", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
       const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
       const { claim } = get(yield* store.claimReview(STALE, T0));
-      // Uncapped evidence, across a review's findings.
-      const big = (id: string) =>
-        judged(id, false, {
-          evidence: { command: "t", output: "o".repeat(2_000_000), patch: "p".repeat(1_000_000) },
-        });
-      const findings = [big("f1"), big("f2"), big("f3")];
-      const e = yield* Effect.flip(store.finishReview(r.id, claim, done("changes", findings), T0));
-      expect([e._tag, e.table]).toEqual(["StoreError", "reviews"]);
-      expect(e.bytes).toBeGreaterThan(8_000_000);
+      const f = judged("f1", false);
+      yield* store.finishReview(r.id, claim, done("changes", [f]), T0);
+      const [row] = (yield* exec("SELECT finding FROM review_findings")) as ReadonlyArray<{
+        finding: string;
+      }>;
+      expect(row?.finding).toBe(JSON.stringify(Schema.encodeSync(Review.Judged)(f)));
+      expect(row?.finding).not.toContain("truncated");
+      expect(get(yield* store.review(r.id)).findings).toEqual([f]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aFindingPastTheSizeLimitOrTooManyAreRefusedBeforeTheyAreWritten", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      // The caps leave the rest of a finding: the size check is the last line of defence.
+      const huge = judged("f1", false, { finding: "w".repeat(8_000_000) });
+      const e = yield* Effect.flip(store.finishReview(r.id, claim, done("changes", [huge]), T0));
+      expect([e._tag, e.table]).toEqual(["StoreError", "review_findings"]);
+      const many = Array.from({ length: FINDINGS_MAX + 1 }, (_, i) => judged(`f${i}`, false));
+      const tooMany = yield* Effect.flip(
+        store.finishReview(r.id, claim, done("changes", many), T0),
+      );
+      expect(tooMany.message).toContain(`at most ${FINDINGS_MAX}`);
       // Nothing was written: the claim still holds.
       expect(get(yield* store.review(r.id)).status).toBe("running");
-      expect(yield* store.finishReview(r.id, claim, done("changes", [big("f1")]), T0)).toBe(true);
+      expect(
+        yield* store.finishReview(r.id, claim, done("changes", [judged("f1", false)]), T0),
+      ).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("findingsAreReadByTheirReview", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN SELECT r.id, f.finding FROM (SELECT * FROM reviews WHERE number = 7)
+         r LEFT JOIN review_findings f ON f.review = r.id ORDER BY r.id DESC, f.position`,
+      )) as ReadonlyArray<{ detail: string }>;
+      const details = plan.map((p) => p.detail).join("\n");
+      expect(details).toContain("sqlite_autoindex_review_findings_1");
+      expect(details).toContain("reviews_by_pr");
     }).pipe(Effect.provide(Stores)),
   );
 

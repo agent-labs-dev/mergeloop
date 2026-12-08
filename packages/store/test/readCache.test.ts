@@ -10,11 +10,18 @@ import {
   type PrWrite,
   prFresh,
   ReadCache,
+  type RepositoryRead,
 } from "../src/ReadCache.ts";
 import { DAY, exec, MIN, Stores, T0 } from "./support.ts";
 
 const yml: RepoConfig.ConfigText = { at: "legacy", text: Option.some("yml") };
 const none: RepoConfig.ConfigText = { at: "current", text: Option.none() };
+
+const repo = (
+  labels: unknown,
+  repository: unknown,
+  codeowners: ReadonlyArray<Option.Option<string>> = [],
+): RepositoryRead => ({ labels, repository, codeowners });
 
 const write = (number: PrNumber, changes: number, node: Option.Option<unknown>): PrWrite => ({
   number,
@@ -27,9 +34,10 @@ describe("ReadCache", () => {
     Effect.gen(function* () {
       const cache = yield* ReadCache;
       yield* cache.githubReads(T0);
-      yield* exec("UPDATE gh_repo SET config_read = 0, config = 'yml'");
+      // As an importer writes a read from before `config_path`: no path part.
+      yield* exec("INSERT INTO gh_repo_reads VALUES ('config', 0, ?, 'yml')", T0);
       expect(yield* cache.configRead).toEqual(Option.some(yml));
-      yield* exec("UPDATE gh_repo SET config = NULL");
+      yield* exec("UPDATE gh_repo_reads SET value = NULL WHERE part = 'config'");
       expect(yield* cache.configRead).toEqual(Option.some(none));
     }).pipe(Effect.provide(Stores)),
   );
@@ -174,7 +182,7 @@ describe("ReadCache", () => {
         yield* cache.saveGithubValue(key, 0, true, T0);
       }
       yield* exec("UPDATE gh_values SET read_at = ? WHERE key = 'checks:old'", T0 - 2 * DAY);
-      yield* exec("UPDATE gh_repo SET config_read_at = ?", T0 - 2 * DAY);
+      yield* exec("UPDATE gh_repo_reads SET read_at = ?", T0 - 2 * DAY);
       // The old commit's checks. The repo stays, for its other read.
       expect(yield* cache.pruneGithubReads(DAY, T0)).toBe(1);
       const reads = yield* cache.githubValue("checks:new", T0);
@@ -215,7 +223,7 @@ describe("ReadCache", () => {
       // `greatest(NULL, t)` is `t` in Postgres: a repo with only its repository read is as old
       // as that read, not kept forever, nor pruned at once.
       yield* cache.githubReads(T0);
-      yield* cache.saveRepositoryRead(0, [], {}, T0);
+      yield* cache.saveRepositoryRead(0, repo([], {}), T0);
       expect(yield* cache.pruneGithubReads(DAY, T0 + DAY / 2)).toBe(0);
       expect(yield* cache.pruneGithubReads(DAY, T0 + 2 * DAY)).toBe(1);
       // Nothing left to clear: nothing counts.
@@ -229,11 +237,11 @@ describe("ReadCache", () => {
     Effect.gen(function* () {
       const cache = yield* ReadCache;
       yield* cache.githubReads(T0);
-      yield* cache.saveRepositoryRead(3, null, { name: "r" }, T0);
+      yield* cache.saveRepositoryRead(3, repo(null, { name: "r" }), T0);
       yield* cache.savePrReads([write(4, 0, Option.some(null))]);
       const reads = yield* cache.githubReads(T0);
       expect(Option.map(reads.repository, (r) => [r.changes, r.value])).toEqual(
-        Option.some([3, [null, { name: "r" }]]),
+        Option.some([3, repo(null, { name: "r" })]),
       );
       expect(reads.prs[0]?.node).toEqual(Option.some(null));
     }).pipe(Effect.provide(Stores)),
@@ -285,7 +293,7 @@ describe("ReadCache", () => {
       expect(began).toBe(2);
       expect(yield* cache.pruneGithubReads(DAY, T0 + 2 * DAY)).toBe(0);
       yield* cache.githubChanged({ kind: "repo" }, T0 + 2 * DAY);
-      yield* cache.saveRepositoryRead(began, [], { name: "r" }, T0 + 2 * DAY);
+      yield* cache.saveRepositoryRead(began, repo([], { name: "r" }), T0 + 2 * DAY);
       const reads = yield* cache.githubReads(T0 + 2 * DAY);
       const repository = Option.getOrThrow(reads.repository);
       expect([reads.changes, repository.changes]).toEqual([3, 2]);
@@ -355,8 +363,8 @@ describe("ReadCache", () => {
       // Typed failures, not a throw before the Effect runs.
       const value = yield* Effect.flip(cache.saveGithubValue("k", 0, 1n, T0));
       expect(value._tag).toBe("StoreError");
-      const repo = yield* Effect.flip(cache.saveRepositoryRead(0, 1n, {}, T0));
-      expect(repo._tag).toBe("StoreError");
+      const labels = yield* Effect.flip(cache.saveRepositoryRead(0, repo(1n, {}), T0));
+      expect(labels._tag).toBe("StoreError");
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -375,25 +383,111 @@ describe("ReadCache", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("aRepoRowPastTheSizeLimitIsRefusedBeforeItIsWritten", () =>
+  it.effect("aRepositoryReadWithThreeFullCodeownersFilesIsKeptAPartEach", () =>
     Effect.gen(function* () {
       const cache = yield* ReadCache;
-      // CODEOWNERS files in the repository read, next to the config in the same row.
+      // GitHub allows each CODEOWNERS file 3 MB; three of them, next to a large config.
+      const file = (c: string) => Option.some(`* @${c}\n`.repeat(3_000_000 / 5));
       yield* cache.saveConfigRead(
         0,
         { at: "current", text: Option.some("x".repeat(3_000_000)) },
         T0,
       );
-      const repository = { codeowners: "y".repeat(5_000_000) };
-      const e = yield* Effect.flip(cache.saveRepositoryRead(0, [], repository, T0));
-      expect([e._tag, e.table]).toEqual(["StoreError", "gh_repo"]);
-      expect(e.bytes).toBeGreaterThan(8_000_000);
+      const read = repo([{ name: "mergeloop" }], { name: "r" }, [file("a"), file("b"), file("c")]);
+      yield* cache.saveRepositoryRead(0, read, T0);
+      const back = yield* cache.githubReads(T0);
+      expect(Option.map(back.repository, (r) => r.value)).toEqual(Option.some(read));
+      expect(Option.map(back.config, (c) => Option.getOrThrow(c.value.text).length)).toEqual(
+        Option.some(3_000_000),
+      );
+      // No row holds more than one of them.
+      const [widest] = (yield* exec(
+        "SELECT max(length(CAST(value AS BLOB))) AS bytes FROM gh_repo_reads",
+      )) as ReadonlyArray<{ bytes: number }>;
+      expect(widest?.bytes).toBe(3_000_000);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theRepositoryPartsRoundTripExactly", () =>
+    Effect.gen(function* () {
+      const cache = yield* ReadCache;
+      const first = repo(
+        [{ name: "merge", color: "0e8a16" }],
+        { defaultBranchRef: { name: "main" }, n: 1.5, nested: [null, true, "é\u0000"] },
+        [Option.none(), Option.some("/a @ann\n"), Option.some("")],
+      );
+      yield* cache.saveRepositoryRead(1, first, T0);
+      expect(Option.map((yield* cache.githubReads(T0)).repository, (r) => r.value)).toEqual(
+        Option.some(first),
+      );
+      // A later read with fewer files leaves none of the earlier ones behind.
+      const second = repo([], { name: "r" }, [Option.some("* @bo\n")]);
+      yield* cache.saveRepositoryRead(2, second, T0 + 1);
+      const reads = yield* cache.githubReads(T0 + 1);
+      expect(Option.map(reads.repository, (r) => [r.changes, r.value])).toEqual(
+        Option.some([2, second]),
+      );
+      // Ten files sort by number, not as text.
+      const ten = repo(
+        [],
+        {},
+        Array.from({ length: 11 }, (_, i) => Option.some(`${i}`)),
+      );
+      yield* cache.saveRepositoryRead(3, ten, T0);
+      expect(Option.map((yield* cache.githubReads(T0)).repository, (r) => r.value)).toEqual(
+        Option.some(ten),
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPruneDuringARepositoryReadWithCodeownersKeepsItsCountAndClearsEveryPart", () =>
+    Effect.gen(function* () {
+      const cache = yield* ReadCache;
+      const read = repo([], { name: "r" }, [Option.some("* @a\n")]);
+      yield* cache.saveConfigRead(0, none, T0);
+      yield* cache.saveRepositoryRead(0, read, T0);
+      yield* cache.githubChanged({ kind: "repo" }, T0);
+      const began = (yield* cache.githubReads(T0)).changes;
+      // Every part goes; the count stays.
+      expect(yield* cache.pruneGithubReads(0, T0)).toBe(1);
+      const [parts] = (yield* exec("SELECT count(*) AS n FROM gh_repo_reads")) as ReadonlyArray<{
+        n: number;
+      }>;
+      expect(parts?.n).toBe(0);
+      expect((yield* cache.githubReads(T0)).changes).toBe(began);
+      // The read in flight is saved, then a mark: stale, never fresh.
+      yield* cache.saveRepositoryRead(began, read, T0);
+      yield* cache.githubChanged({ kind: "repo" }, T0);
+      const reads = yield* cache.githubReads(T0);
+      expect(fresh(Option.getOrThrow(reads.repository), reads.changes, DAY)).toBe(false);
+      // One part's read alone keeps the repo's reads from a prune.
+      yield* cache.saveConfigRead(reads.changes, none, T0 + DAY);
+      expect(yield* cache.pruneGithubReads(DAY, T0 + DAY + 1)).toBe(0);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPartPastTheSizeLimitIsRefusedBeforeItIsWritten", () =>
+    Effect.gen(function* () {
+      const cache = yield* ReadCache;
+      const big = repo([], { name: "r" }, [Option.some("y".repeat(8_000_000))]);
+      const e = yield* Effect.flip(cache.saveRepositoryRead(0, big, T0));
+      expect([e._tag, e.table]).toEqual(["StoreError", "gh_repo_reads"]);
+      expect(e.bytes).toBe(8_000_000);
       expect((yield* cache.githubReads(T0)).repository).toEqual(Option.none());
       // A PR's node alone can pass it too.
       const pr = yield* Effect.flip(
         cache.savePrReads([write(1, 0, Option.some("z".repeat(8_000_000)))]),
       );
       expect(pr.table).toBe("gh_prs");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theRepoReadsAreReadByTheirKey", () =>
+    Effect.gen(function* () {
+      const [plan] = (yield* exec(
+        "EXPLAIN QUERY PLAN SELECT part, read, read_at, value FROM gh_repo_reads WHERE part IN ('config', 'config_path')",
+      )) as ReadonlyArray<{ detail: string }>;
+      expect(plan?.detail).toContain("sqlite_autoindex_gh_repo_reads_1");
     }).pipe(Effect.provide(Stores)),
   );
 });

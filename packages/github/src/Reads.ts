@@ -1,0 +1,28 @@
+// What the read cache reads from GitHub: the `Reads` trait of `crates/mergepatrol/src/cached.rs`.
+// The HTTP client implements it in production; a fake in the cache's tests.
+import type { PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+import type { GitHubError, GitHubReadError } from "./errors.ts";
+import type { SnapshotParts } from "./pullRequest.ts";
+
+export class Reads extends Context.Service<
+  Reads,
+  {
+    /** The repo's config file on its default branch: where it is, and its text, `None` for none. */
+    readonly configFile: (repo: RepoName) => Effect.Effect<RepoConfig.ConfigText, GitHubError>;
+    /** The repository and its PR nodes, as GraphQL returns them, before they are read. */
+    readonly snapshotParts: (
+      repo: RepoName,
+      labels: RepoConfig.Labels,
+    ) => Effect.Effect<SnapshotParts, GitHubError>;
+    /**
+     * One PR node, as GraphQL returns it: GitHub's JSON, which the cache keeps as it is. A PR
+     * that cannot be read, as one deleted, makes the cache read the whole repo again.
+     */
+    readonly pullRequestNode: (
+      repo: RepoName,
+      number: PrNumber,
+    ) => Effect.Effect<unknown, GitHubReadError>;
+  }
+>()("@mergeloop/github/Reads") {}

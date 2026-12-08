@@ -37,7 +37,7 @@ import {
   U32,
   U64,
 } from "./serde.ts";
-import { eqIgnoreAsciiCase, trim, utf8 } from "./str.ts";
+import { trim, utf8 } from "./str.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Where a finding goes.
@@ -295,10 +295,11 @@ export type Finding = typeof Finding.Type;
 
 /**
  * Whether it is about `title`: as a later review raises the same finding again, however it is
- * cased (ASCII only) or spaced at its ends.
+ * cased or spaced at its ends. Case folds as `threadTitle` folds it, so two titles a thread
+ * cannot tell apart are one finding. (The Rust folded ASCII only: `Über` was not `über`.)
  */
 export const titled = (finding: Finding, title: string): boolean =>
-  eqIgnoreAsciiCase(trim(finding.title), trim(title));
+  trim(finding.title).toLowerCase() === trim(title).toLowerCase();
 
 /** Whether `other` raises the same finding. */
 export const sameAs = (finding: Finding, other: Finding): boolean => titled(finding, other.title);
@@ -450,7 +451,10 @@ const sameIssue = (a: Finding, b: Finding): boolean => {
     return x.length === y.length && x.every((w, i) => w === y[i]);
   };
   if (a.kind !== b.kind) return false;
-  return Option.isSome(a.line) && Option.isSome(b.line) ? near() : near() || titledAlike();
+  // A line counts only with its file: `locations` drops a line that has none. (The Rust looked
+  // at the lines alone, so two findings with a line and no file were never the same issue.)
+  const placed = (f: Finding) => Option.isSome(f.file) && Option.isSome(f.line);
+  return placed(a) && placed(b) ? near() : near() || titledAlike();
 };
 
 /** How much a lean asks of anyone: a change, then a bug to file, then a note. */
@@ -590,19 +594,21 @@ export const TITLE_CHARS = 300;
 
 /**
  * `text`, at most `max` characters of it, counted as Rust's `char`s (code points, not UTF-16
- * units): one cut short ends in `…`. As Rust's release build does, `max` 0 wraps: a non-empty
- * text comes back whole with `…` after it.
+ * units): one cut short ends in `…`, and nothing fits in 0. (The Rust underflowed at 0.)
  */
 export const clip = (text: string, max: number): string => {
   const chars = [...text];
   if (chars.length <= max) return text;
-  const kept = max === 0 ? chars : chars.slice(0, max - 1);
-  return `${kept.join("")}…`;
+  return max <= 0 ? "" : `${chars.slice(0, max - 1).join("")}…`;
 };
 
-/** A finding's title as threads match it: as bounded as the comment that carries it. */
+/**
+ * A finding's title as threads match it: as bounded as the comment that carries it, and with
+ * every run of dashes down to one, so it cannot hold the `-->` that ends that comment. (The Rust
+ * replaced pairs once: `--->` became `-->`, and the title read back from the thread stopped there.)
+ */
 export const threadTitle = (title: string): string =>
-  clip(trim(title).toLowerCase().replaceAll("--", "-"), TITLE_CHARS);
+  clip(trim(title).toLowerCase().replace(/-{2,}/g, "-"), TITLE_CHARS);
 
 /**
  * The title of the finding a thread of MergeLoop's is about, from the comment that starts it:

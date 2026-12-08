@@ -1,0 +1,34 @@
+// What the repo's meta keeps for the scheduler, and the rate limit, which every part honours.
+import { RepoStore, type StoreError } from "@mergeloop/store";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
+export const META = {
+  /** Steps committed: what effect keys count from. */
+  steps: "steps",
+  /** Ticks run, for the driver; and when the last began or failed, for `TICK_GAP`. */
+  ticks: "ticks",
+  /** Ticks that had every trunk's turn. */
+  ticksDone: "ticks_done",
+  tickAt: "tick_at",
+  /** Until when GitHub's rate limit is used up. */
+  rateLimitUntil: "rate_limit_until",
+  /** Where this pass over the failed PRs is: the last one read. 0 to start a pass. */
+  requeueAfter: "requeue_after",
+  /** Runs started: what a run's id counts from. */
+  runs: "runs",
+} as const;
+
+export const metaNumber = (key: string): Effect.Effect<number, StoreError, RepoStore> =>
+  Effect.map(
+    Effect.flatMap(RepoStore, (s) => s.meta(key)),
+    (v) => Number(Option.getOrElse(v, () => "0")),
+  );
+
+/** GitHub's rate limit is used up until `until`: kept as the latest such time heard of. */
+export const limitUntil = (until: number): Effect.Effect<void, StoreError, RepoStore> =>
+  Effect.gen(function* () {
+    const store = yield* RepoStore;
+    const known = yield* metaNumber(META.rateLimitUntil);
+    if (until > known) yield* store.setMeta(META.rateLimitUntil, String(until));
+  });

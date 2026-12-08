@@ -6,6 +6,7 @@
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
 import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -40,6 +41,15 @@ type JobWrite =
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
+/**
+ * Runs before each commit, with the step's key: nothing, but where a test evicts a step at its
+ * commit, the last await before the transaction.
+ */
+export const BeforeCommit = Context.Reference<(key: string) => Effect.Effect<void>>(
+  "@mergeloop/queue/BeforeCommit",
+  { defaultValue: () => () => Effect.void },
+);
+
 /** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
 export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
@@ -49,7 +59,10 @@ export class Pending {
   private readonly runs = new Map<string, unknown>();
   private readonly log: Array<Logged> = [];
   private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
-  private readonly ops: Array<readonly [Option.Option<string>, Op]> = [];
+  private readonly ops: Array<readonly [Option.Option<string>, Op, string]> = [];
+  private groups = 0;
+  private readonly labelPrunes: Array<readonly [string, ReadonlyArray<PrNumber>]> = [];
+  private stickyBefore: Option.Option<number> = Option.none();
   private readonly arms: Array<readonly [string, number]> = [];
   private readonly jobs: Array<JobWrite> = [];
   private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
@@ -150,9 +163,17 @@ export class Pending {
   setLabelHead(pr: PrNumber, label: string, head: string): void {
     this.labelHeads.push([pr, label, head]);
   }
-  /** A GitHub write of the lane of `trunk`, or the repo's, to make once this commits. */
-  write(trunk: Option.Option<string>, op: Op): void {
-    this.ops.push([trunk, op]);
+  /** A new group, for the writes of one decision on one PR: see `Outbox`. */
+  group(): string {
+    this.groups += 1;
+    return `${this.key}#${this.groups}`;
+  }
+  /**
+   * A GitHub write of the lane of `trunk`, or the repo's, to make once this commits, in `group`:
+   * a group of its own unless given one.
+   */
+  write(trunk: Option.Option<string>, op: Op, group: string = this.group()): void {
+    this.ops.push([trunk, op, group]);
   }
   /** Wakes `key` at `at`, or sooner if something set it sooner. */
   arm(key: string, at: number): void {
@@ -182,6 +203,14 @@ export class Pending {
   prune(before: number): void {
     this.pruneBefore = Option.some(before);
   }
+  /** Lets go the status comment ids of PRs that left the queue before `before`. */
+  pruneStickyComments(before: number): void {
+    this.stickyBefore = Option.some(before);
+  }
+  /** Deletes the label heads under `prefix` of every PR but those of `keep`. */
+  pruneLabelHeads(prefix: string, keep: ReadonlyArray<PrNumber>): void {
+    this.labelPrunes.push([prefix, keep]);
+  }
 
   /** Takes in what `other` holds, as if this had written it: a part that succeeded. */
   absorb(other: Pending): void {
@@ -194,6 +223,7 @@ export class Pending {
     this.jobs.push(...other.jobs);
     this.failing.push(...other.failing);
     this.metas.push(...other.metas);
+    this.labelPrunes.push(...other.labelPrunes);
   }
 
   /** Whether it holds anything to commit but its wakeups. */
@@ -221,6 +251,7 @@ export class Pending {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
       const analytics = yield* Analytics;
+      yield* (yield* BeforeCommit)(self.key);
       yield* store.transaction(
         Effect.gen(function* () {
           if (Option.isSome(consumed)) yield* q.consume(...consumed.value);
@@ -264,8 +295,8 @@ export class Pending {
           for (const [pr, label, head] of self.labelHeads) {
             yield* store.setLabelHead(pr, label, head);
           }
-          for (const [trunk, op] of self.ops) {
-            yield* q.enqueue({ trunk, pr: op.pr, critical: isCritical(op), op }, self.now);
+          for (const [trunk, op, group] of self.ops) {
+            yield* q.enqueue({ trunk, pr: op.pr, group, critical: isCritical(op), op }, self.now);
           }
           for (const [key, at] of self.arms) yield* q.armBy(key, at);
           // The writes go out after the commit; their wakeup sees them out if that is cut short.
@@ -279,6 +310,9 @@ export class Pending {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);
           }
+          if (Option.isSome(self.stickyBefore))
+            yield* q.pruneStickyComments(self.stickyBefore.value);
+          for (const [prefix, keep] of self.labelPrunes) yield* q.pruneLabelHeads(prefix, keep);
         }),
       );
       for (const l of self.log) {

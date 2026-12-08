@@ -129,6 +129,8 @@ export class State {
   restartOnMerge: Option.Option<[string, number]> = Option.none();
   /** The head that second run is on, and the check reads it has left. */
   restarted: Option.Option<[string, number]> = Option.none();
+  /** How many times checks were read. */
+  checksReads = 0;
   /** How many merges were asked for, and how many times their status. */
   mergeAsks = 0;
   mergeStatusAsks = 0;
@@ -384,8 +386,11 @@ export class Fake {
     string,
     { number: PrNumber; sha: string; method: string; left: number }
   >();
-  /** How each asynchronous merge ended: GitHub answers the same when asked again. */
-  private readonly endedMerges = new Map<string, PullRequest.MergeOutcome>();
+  /** How each asynchronous merge ended, and of what: GitHub answers the same when asked again. */
+  private readonly endedMerges = new Map<
+    string,
+    { number: PrNumber; sha: string; outcome: PullRequest.MergeOutcome }
+  >();
   /** Every call that changes GitHub, and every sandbox job started, in order: name, then args. */
   readonly log: Array<readonly [string, ...ReadonlyArray<unknown>]> = [];
   /**
@@ -542,7 +547,12 @@ export class Fake {
     const answer = (number: PrNumber, sha: string, uuid: string): PullRequest.MergeOutcome => {
       s.mergeStatusAsks += 1;
       const ended = self.endedMerges.get(uuid);
-      if (ended !== undefined) return ended;
+      if (ended !== undefined) {
+        if (ended.number !== number || ended.sha !== sha) {
+          throw new Violation(`merge ${uuid} was of #${ended.number} at ${ended.sha}`);
+        }
+        return ended.outcome;
+      }
       const pending = self.pendingMerges.get(uuid);
       if (pending === undefined) throw new Violation(`no pending merge ${uuid}`);
       if (pending.number !== number || pending.sha !== sha) {
@@ -554,7 +564,7 @@ export class Fake {
       }
       self.pendingMerges.delete(uuid);
       const outcome = self.mergeNow(pending.number, pending.sha, pending.method);
-      self.endedMerges.set(uuid, outcome);
+      self.endedMerges.set(uuid, { number, sha, outcome });
       return outcome;
     };
     const copy = (pr: Pr): Pr => ({ ...pr, labels: [...pr.labels] });
@@ -620,6 +630,7 @@ export class Fake {
         })),
       checks: (_, sha) =>
         Effect.gen(function* () {
+          s.checksReads += 1;
           const action = self.actions.shift();
           if (action !== undefined) {
             const effect = action(s);
@@ -882,7 +893,7 @@ export class Fake {
             return Effect.succeed(found.value.id);
           }
           if (s.issueComments.some((c) => c.pr === number)) {
-            self.violation("stickyComment", [number, body], "a second status comment");
+            self.violation("stickyComment", [number, body, known], "a second status comment");
           }
           const id = 100 + s.issueComments.length;
           s.issueComments.push({ id, pr: number, body });

@@ -15,13 +15,22 @@ import {
   RepoConfig,
   type RepoName,
 } from "@mergeloop/core";
-import { Checks, GitHub, type GitHubError, PullRequest } from "@mergeloop/github";
-import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import {
+  Checks,
+  GitHub,
+  type GitHubError,
+  type GitHubRateLimited,
+  PullRequest,
+} from "@mergeloop/github";
+import { QueueStore, type RepoStore, type StoreError } from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import { META, metaNumber } from "./Meta.ts";
+import { STUCK } from "./Outbox.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -73,6 +82,8 @@ export const MERGE_PENDING_FOR = Duration.minutes(30);
 export const TICK_GAP = Duration.seconds(10);
 /** What a tick keeps of finished jobs and of failures: a day. */
 export const KEEP_FOR = Duration.days(1);
+/** How long a PR's status comment id is kept after it left the queue: a week. */
+export const KEEP_STATUS_FOR = Duration.days(7);
 /** How many failed PRs with new heads a tick reads, at most: the rest wait for the next. */
 export const REQUEUE_CHUNK = 10;
 /** How many PRs a sync lets leave the queue, at most: each costs reads of GitHub. */
@@ -148,28 +159,7 @@ export const onHold = (reason: Hold.Hold): string =>
 export const laneKey = (trunk: string): string => `lane:${trunk}`;
 export const TICK = "tick";
 
-/** What the repo's meta keeps for the scheduler. */
-export const META = {
-  /** Steps committed: what effect keys count from. */
-  steps: "steps",
-  /** Ticks run, for the driver; and when the last began, for `TICK_GAP`. */
-  ticks: "ticks",
-  /** Ticks that had every trunk's turn. */
-  ticksDone: "ticks_done",
-  tickAt: "tick_at",
-  /** Until when GitHub's rate limit is used up. */
-  rateLimitUntil: "rate_limit_until",
-  /** The last failed PR a tick read for a re-queue: the next reads on from it. */
-  requeueAfter: "requeue_after",
-  /** Runs started: what a run's id counts from. */
-  runs: "runs",
-} as const;
-
-export const metaNumber = (key: string): Effect.Effect<number, StoreError, RepoStore> =>
-  Effect.map(
-    Effect.flatMap(RepoStore, (s) => s.meta(key)),
-    (v) => Number(Option.getOrElse(v, () => "0")),
-  );
+export { META, metaNumber } from "./Meta.ts";
 
 // The unit: Rust's `Unit`.
 
@@ -302,26 +292,27 @@ export const readRepo = (
       yield* status.setConfigError(Option.some(parsed.failure));
       return Option.none();
     }
-    // Cleared at once, as the Rust does, so a snapshot that fails after leaves no stale error.
+    // Cleared at once, as the Rust does, so a snapshot that fails after leaves no stale error: see
+    // `RepoStatus` for why it is not part of the commit.
     yield* status.setConfigError(Option.none());
     const settings = parsed.success;
     const labels = RepoConfig.labels(settings);
     const snap = yield* gh.snapshot(repo, labels);
     let moreToRequeue = false;
     if (requeue) {
-      // Only an ejection caused by required checks records retry intent. Read in chunks, from
-      // the PR after the last one read: a repo with many failed PRs is read over several ticks.
+      // Only an ejection caused by required checks records retry intent. A pass reads the failed
+      // PRs in number order, at most `REQUEUE_CHUNK` a tick, from the one after the last read:
+      // unread ones left, the next tick goes on at once; the pass done, the next waits a poll.
       const after = yield* metaNumber(META.requeueAfter);
-      const candidates = snap.failed.filter(
-        (pr) =>
-          !PullRequest.hasLabel(pr, labels.trigger) &&
-          !pr.isCrossRepository &&
-          Option.isNone(PullRequest.holdReason(pr)),
-      );
-      const ordered = [
-        ...candidates.filter((pr) => pr.number > after),
-        ...candidates.filter((pr) => pr.number <= after),
-      ];
+      const ordered = snap.failed
+        .filter(
+          (pr) =>
+            pr.number > after &&
+            !PullRequest.hasLabel(pr, labels.trigger) &&
+            !pr.isCrossRepository &&
+            Option.isNone(PullRequest.holdReason(pr)),
+        )
+        .sort((a, b) => a.number - b.number);
       let read = 0;
       let last = after;
       for (const pr of ordered) {
@@ -351,22 +342,42 @@ export const readRepo = (
           ? checks.workflowsRunning.value
           : yield* gh.workflowsRunning(repo, pr.headRefOid);
         if (running) continue;
-        p.write(Option.none(), { op: "addLabel", pr: pr.number, label: labels.trigger });
-        p.write(Option.none(), { op: "removeLabel", pr: pr.number, label: labels.failed });
-        p.write(Option.none(), {
-          op: "comment",
-          pr: pr.number,
-          body: "CI on the new head finished with no required check failed. Queued again after the check failure.",
-        });
+        // One decision: the comment says it is queued again only once both labels say so.
+        const group = p.group();
+        p.write(Option.none(), { op: "addLabel", pr: pr.number, label: labels.trigger }, group);
+        p.write(Option.none(), { op: "removeLabel", pr: pr.number, label: labels.failed }, group);
+        p.write(
+          Option.none(),
+          {
+            op: "comment",
+            pr: pr.number,
+            body: "CI on the new head finished with no required check failed. Queued again after the check failure.",
+          },
+          group,
+        );
       }
-      if (last !== after) p.setMeta(META.requeueAfter, String(last));
+      const next = moreToRequeue ? last : 0;
+      if (next !== after) p.setMeta(META.requeueAfter, String(next));
       // So people find the labels in GitHub's picker, not only in the docs.
       for (const spec of RepoConfig.labelSpecs(labels)) {
         if (snap.missingLabels.includes(spec.name)) yield* gh.createLabel(repo, spec);
       }
     }
+    // A PR whose label removal was given up at this head reads as without the label.
+    const labeled: Array<PullRequest.PullRequest> = [];
+    for (const pr of snap.labeled) {
+      const stuck = yield* p.labelHead(pr.number, `${STUCK}${labels.trigger}`);
+      if (!Option.contains(stuck, pr.headRefOid)) labeled.push(pr);
+    }
+    // Marks go once their PR is seen without the label, and no label write is left that could
+    // make a PR seen without it only for now.
+    if (requeue && !(yield* (yield* QueueStore).criticalLeft)) {
+      const seen = snap.labeled.map((pr) => pr.number);
+      p.pruneLabelHeads(STUCK, seen);
+      p.pruneLabelHeads("retry-checks:", [...seen, ...snap.failed.map((pr) => pr.number)]);
+    }
     const lanes = yield* p.allLanes;
-    const us = units(snap.labeled);
+    const us = units(labeled);
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
     for (const [, lane] of lanes) {
@@ -382,6 +393,21 @@ export const readRepo = (
     const gate = yield* (yield* Billing).gate(snap.private);
     return Option.some({ settings, snap, units: us, lanes, gate, summaries, moreToRequeue });
   });
+
+/**
+ * What may fail without failing its step, as the Rust's warnings do: `fallback`, and a warning.
+ * Never a rate limit, which holds every call of the repo: that fails the step, always.
+ */
+const bestEffort = <A, E extends { readonly _tag: string }, R>(
+  self: Effect.Effect<A, E, R>,
+  fallback: A,
+  what: string,
+): Effect.Effect<A, GitHubRateLimited, R> =>
+  Effect.catch(self, (e) =>
+    e._tag === "GitHubRateLimited"
+      ? Effect.fail(e as unknown as GitHubRateLimited)
+      : Effect.as(Effect.logWarning(what, e), fallback),
+  );
 
 // Records and exits: Rust's `record`, `exit`, `exit_left`, `comment_left`.
 
@@ -414,8 +440,9 @@ const exit = (
   });
 };
 
-const comment = (p: Pending, trunk: string, pr: PrNumber, body: string) =>
-  p.write(Option.some(trunk), { op: "comment", pr, body });
+/** The status comment of `pr`, in `group` when it says what the group's labels make true. */
+const comment = (p: Pending, trunk: string, pr: PrNumber, body: string, group?: string) =>
+  p.write(Option.some(trunk), { op: "comment", pr, body }, group);
 
 /**
  * Rust's `exit_left`: the PRs that left the queue without MergeLoop merging them. The `has_left`
@@ -467,7 +494,8 @@ const commentLeft = (
   label: string,
   prs: ReadonlyArray<PrNumber>,
   unlabeled: ReadonlyArray<PrNumber> = [],
-): Effect.Effect<void, never, GitHub> =>
+  group?: ReadonlyMap<PrNumber, string>,
+): Effect.Effect<void, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     for (const n of prs) {
@@ -489,15 +517,10 @@ const commentLeft = (
           );
         }
         return Option.none<string>();
-      }).pipe(
-        Effect.catch((e) =>
-          Effect.as(
-            Effect.logWarning("could not say that the PR left the queue", e),
-            Option.none<string>(),
-          ),
-        ),
+      }).pipe((said) =>
+        bestEffort(said, Option.none<string>(), "could not say that the PR left the queue"),
       );
-      if (Option.isSome(said)) comment(p, trunk, n, said.value);
+      if (Option.isSome(said)) comment(p, trunk, n, said.value, group?.get(n));
     }
   });
 
@@ -516,9 +539,16 @@ const ejectAll = (
   const lane = Option.some(trunk);
   for (const [n, head] of prs) {
     if (reason !== "checks-failed") p.setLabelHead(n, `retry-checks:${labels.failed}`, "");
-    p.write(lane, { op: "removeLabel", pr: n, label: labels.trigger });
-    p.write(lane, { op: "addLabel", pr: n, label: labels.failed });
-    comment(p, trunk, n, body);
+    // One decision: the failed label only once the trigger is off, and the comment once both are.
+    const group = p.group();
+    const removal = { op: "removeLabel", pr: n, label: labels.trigger } as const;
+    p.write(
+      lane,
+      Option.match(head, { onNone: () => removal, onSome: (h) => ({ ...removal, head: h }) }),
+      group,
+    );
+    p.write(lane, { op: "addLabel", pr: n, label: labels.failed }, group);
+    comment(p, trunk, n, body, group);
     exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
   }
 };
@@ -541,6 +571,7 @@ const merged = (
       exit(p, summaries, trunk, n, "merged", sha, Option.none(), Option.none());
     }
     const flakes = yield* Flakes;
+    const groups = new Map(prs.map((n) => [n, p.group()] as const));
     for (const n of prs) {
       const note = yield* flakes.notes(n);
       comment(
@@ -551,13 +582,14 @@ const merged = (
           onSome: (note) => `Merged as ${sha}.\n\n${note}`,
           onNone: () => `Merged as ${sha}.`,
         }),
+        groups.get(n),
       );
     }
     const labels = RepoConfig.labels(settings);
     const lane = Option.some(trunk);
     for (const n of prs) {
-      p.write(lane, { op: "removeLabel", pr: n, label: labels.trigger });
-      p.write(lane, { op: "removeLabel", pr: n, label: labels.priority });
+      p.write(lane, { op: "removeLabel", pr: n, label: labels.trigger }, groups.get(n));
+      p.write(lane, { op: "removeLabel", pr: n, label: labels.priority }, groups.get(n));
     }
   });
 
@@ -592,11 +624,12 @@ export const tickStep = (
     repoPart.setMeta(META.ticks, String((yield* metaNumber(META.ticks)) + 1));
     repoPart.setMeta(META.tickAt, String(now));
     repoPart.prune(now - ms(KEEP_FOR));
+    repoPart.pruneStickyComments(now - ms(KEEP_STATUS_FOR));
     const found = yield* readRepo(repo, repoPart, true);
     const ticksDone = (yield* metaNumber(META.ticksDone)) + 1;
-    const done = (soon: boolean) => {
+    const done = (at: number) => {
       const end = new Pending(key, now);
-      end.arm(TICK, soon ? now : now + poll);
+      end.arm(TICK, at);
       end.setMeta(META.ticksDone, String(ticksDone));
       return end.commit(Option.some(due));
     };
@@ -610,28 +643,41 @@ export const tickStep = (
     const read = found.value;
     // A PR queued again joins once its labels are on GitHub: the lanes read nothing before.
     if (repoPart.critical) {
-      yield* done(true);
+      yield* done(now);
       return [];
     }
     const q = yield* QueueStore;
     const failures: Array<readonly [string, LoopError]> = [];
+    // When the tick runs next: a poll on, or sooner for what it left.
+    let next = read.moreToRequeue ? now : now + poll;
     const visited = new Set<string>();
     for (;;) {
       const trunk = trunks(read).find((t) => !visited.has(t));
       if (trunk === undefined) break;
       visited.add(trunk);
       if (Option.isSome(yield* q.run(trunk))) continue;
+      // A lane whose labels are being written reads nothing before they are: it waits for them,
+      // and no other lane does.
+      const blocked = yield* q.criticalPending(Option.some(trunk));
+      if (Option.isSome(blocked)) {
+        next = Math.min(next, Math.max(blocked.value, now + 1_000));
+        continue;
+      }
       const p = new Pending(`${key}/${trunk}`, now);
       const ran = yield* Effect.result(tickLane(repo, read, trunk, p));
       if (Result.isSuccess(ran)) yield* p.commit(Option.none());
       else {
         failures.push([trunk, ran.failure]);
-        if (ran.failure._tag === "GitHubRateLimited") break;
+        // GitHub's limit holds every trunk: the ones not yet visited go on once it lifts.
+        if (ran.failure._tag === "GitHubRateLimited") {
+          next = DateTime.toEpochMillis(ran.failure.until);
+          break;
+        }
       }
       // The lane may have let a retargeted PR go, for the next lane to take.
       read.lanes = yield* new Pending(key, now).allLanes;
     }
-    yield* done(read.moreToRequeue);
+    yield* done(next);
     return failures;
   });
 
@@ -665,7 +711,10 @@ const tickLane = (
       lane = yield* p.loadLane(trunk);
       if (resumed) us = us.filter((u) => u.number !== merge.number);
     }
-    lane = yield* syncLane(repo, read, trunk, lane, us, [], p);
+    const [synced, more] = yield* syncLane(repo, read, trunk, lane, us, [], p);
+    lane = synced;
+    // PRs left to let go: the tick goes on with them at once.
+    if (more) p.arm(TICK, p.now);
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
@@ -742,7 +791,7 @@ const syncLane = (
   us0: ReadonlyArray<Unit>,
   running: ReadonlyArray<PrNumber>,
   p: Pending,
-): Effect.Effect<Lane.Lane, LoopError, LoopEnv> =>
+): Effect.Effect<readonly [Lane.Lane, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const settings = read.settings;
     const labels = RepoConfig.labels(settings);
@@ -813,7 +862,7 @@ const syncLane = (
       (e) => !running.includes(e.number) && !candidates.some((c) => c.number === e.number),
     );
     for (const e of leaving.slice(DEQUEUE_CHUNK)) candidates.push(stay(e));
-    if (leaving.length > DEQUEUE_CHUNK) p.arm(TICK, p.now);
+    const more = leaving.length > DEQUEUE_CHUNK;
 
     const prsOf0 = new Map<PrNumber, Array<PrNumber>>(
       lane0.entries.map((e) => [e.number, Lane.prs(e)]),
@@ -897,7 +946,7 @@ const syncLane = (
     }
     // Saved when it changed, or has no row yet: the default branch's shows, empty, on the dashboard.
     if (!sameLane(lane0, lane) || !read.lanes.some(([t]) => t === trunk)) p.saveLane(trunk, lane);
-    return lane;
+    return [lane, more] as const;
   });
 
 // Merging: Rust's `merge_method`, `merge_allowed`, `resume_merge`.
@@ -1129,8 +1178,10 @@ export const laneStep = (
       case "eject": {
         // Not the PR's fault, so its ejection says what was. The heads as GitHub has them, or
         // the job's own when they cannot be read.
-        const heads = yield* branchHeads(repo, run.unit.layers).pipe(
-          Effect.catch(() => Effect.succeed(run.unit.layers.map((l) => l.head))),
+        const heads = yield* bestEffort(
+          branchHeads(repo, run.unit.layers),
+          run.unit.layers.map((l) => l.head),
+          "could not read the heads of an ejected PR",
         );
         return yield* finish(c, Option.none(), {
           kind: "ejected",
@@ -1174,6 +1225,11 @@ export const laneStep = (
           return yield* new QueueFailed({ reason: "a merge without its intent" });
         }
         if (p.now - w.since >= ms(MERGE_PENDING_FOR)) {
+          // It may have landed as the bound passed: that is a merge, not a failure.
+          const landed = yield* (yield* GitHub).mergedAs(repo, merge.top, merge.head);
+          if (Option.isSome(landed)) {
+            return yield* finish(c, Option.none(), { kind: "merged", sha: landed.value });
+          }
           return yield* new QueueFailed({
             reason: `GitHub's merge of #${merge.top} was still pending after ${Duration.toMinutes(MERGE_PENDING_FOR)} minutes`,
           });
@@ -1625,8 +1681,8 @@ const awaitingChecks = (
         if (c.p.now - c.run.publishedAt >= ms(Job.CHECKS_TIMEOUT)) {
           return yield* step(c, Option.some(now), { kind: "ChecksTimedOut", names });
         }
-        yield* syncWhileRunning(c);
-        return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL));
+        const more = yield* syncWhileRunning(c);
+        return save(c, { waiting: { kind: "poll" } }, more ? c.p.now : c.p.now + ms(CHECKS_POLL));
       }
     }
   });
@@ -1637,30 +1693,31 @@ const awaitingChecks = (
  * fails leaves the lane as it was, as the Rust's warns. Only this lane: the others are their own
  * ticks' and runs' to sync, as the lanes are independent.
  */
-const syncWhileRunning = (c: Ctx): Effect.Effect<void, never, LoopEnv> =>
+const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, LoopEnv> =>
   Effect.gen(function* () {
     const poll = ms((yield* QueueConfig).poll);
-    if (c.p.now - c.run.syncedAt < poll) return;
+    if (c.p.now - c.run.syncedAt < poll) return false;
     c.run = { ...c.run, syncedAt: c.p.now };
     const sp = new Pending(`${c.p.key}/sync`, c.p.now);
-    const synced = yield* Effect.result(
+    const synced = yield* bestEffort(
       Effect.gen(function* () {
         const found = yield* readRepo(c.repo, sp, false);
-        if (Option.isNone(found)) return Option.none<Lane.Lane>();
+        if (Option.isNone(found)) return Option.none<readonly [Lane.Lane, boolean]>();
         const read = found.value;
         const lane = laneFor(read, c.trunk);
         const us = unitsInto(read, c.trunk);
         return Option.some(yield* syncLane(c.repo, read, c.trunk, lane, us, Lane.active(lane), sp));
       }),
+      Option.none(),
+      "could not sync the lane while a job runs",
     );
-    if (Result.isFailure(synced)) {
-      yield* Effect.logWarning("could not sync the lane while a job runs", synced.failure);
-      return;
-    }
-    if (Option.isSome(synced.success)) {
-      c.p.absorb(sp);
-      c.lane = synced.success.value;
-    }
+    if (Option.isNone(synced)) return false;
+    const [lane, more] = synced.value;
+    c.p.absorb(sp);
+    c.lane = lane;
+    // PRs left to let go: the lane syncs again at its next step, not a poll later.
+    if (more) c.run = { ...c.run, syncedAt: c.p.now - poll };
+    return more;
   });
 
 const merging = (c: Ctx, now: Unit, head: string): Effect.Effect<StepResult, LoopError, LoopEnv> =>
@@ -1701,7 +1758,7 @@ const holdsBeforeMerge = (
  * Rust's `carry_closing_issues`: never holds up the merge. The write carries the references, not
  * a body: it adds them to the body as GitHub has it when it is made.
  */
-const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, never, GitHub> =>
+const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
     if (c.trunk !== c.run.snap.defaultBranch) return;
     const gh = yield* GitHub;
@@ -1719,8 +1776,8 @@ const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, never, GitHu
             closes: closes.value,
           });
         }
-      }).pipe(
-        Effect.catch((e) => Effect.logWarning("could not name the issues its commits close", e)),
+      }).pipe((carried) =>
+        bestEffort(carried, undefined, "could not name the issues its commits close"),
       );
     }
   });
@@ -1739,11 +1796,16 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
     const screened = yield* screen(c);
     if (Result.isFailure(screened)) return screened.failure;
     const now = screened.success;
-    if (top(now).headRefOid !== merge.head) {
-      // The head moved since the intent: no merge of what was not tested.
+    // The head moved since the intent, as the refs show it, not the PR, which lags: no merge of
+    // what was not tested, and the job goes back to its rebase, as a head move does anywhere in
+    // it. The Rust asked GitHub, which refused, and ejected the PR: this differs on purpose.
+    const branch = yield* branchHeads(c.repo, now.layers);
+    if (branch.join("\n") !== c.run.heads.join("\n")) {
+      recordAll(c.p, unitPrs(now), "head-moved", "the PR branch was pushed to");
       c.lane = { ...c.lane, merging: Option.none() };
       c.p.saveLane(c.trunk, c.lane);
-      return save(c, { waiting: { kind: "none" } }, c.p.now);
+      c.run = { ...c.run, heads: yield* branchHeads(c.repo, now.layers) };
+      return yield* step(c, Option.some(now), { kind: "HeadMoved" });
     }
     const held = yield* holdsBeforeMerge(c, now);
     if (Option.isSome(held)) return held.value;
@@ -1881,6 +1943,14 @@ const finish = (
     const { p, trunk, repo, settings } = c;
     const number = c.run.unit.number;
     const prs = c.run.unit.layers.map((l) => l.number);
+    // A job the run still waits for ends with it, finished, so it is pruned with the rest.
+    if (c.run.waiting.kind === "sandbox") {
+      p.finishJob(c.run.waiting.id, {
+        kind: "error",
+        reason: `the job's run ended: ${outcome.kind}`,
+        agentUnavailable: null,
+      } satisfies JobResult);
+    }
     const summaries = yield* runSummaries(c, now);
     let lane: Lane.Lane = { ...c.lane, merging: Option.none() };
     switch (outcome.kind) {
@@ -1910,8 +1980,13 @@ const finish = (
         break;
       case "cancelled": {
         // A person took the label off: take it off the rest, or the next read would queue them.
+        const groups = new Map(prs.map((n) => [n, p.group()] as const));
         for (const n of prs) {
-          p.write(Option.some(trunk), { op: "removeLabel", pr: n, label: settings.label });
+          p.write(
+            Option.some(trunk),
+            { op: "removeLabel", pr: n, label: settings.label },
+            groups.get(n),
+          );
         }
         lane = Lane.remove(lane, number);
         for (const n of prs) {
@@ -1926,7 +2001,7 @@ const finish = (
             Option.none(),
           );
         }
-        yield* commentLeft(repo, p, trunk, settings.label, prs, prs);
+        yield* commentLeft(repo, p, trunk, settings.label, prs, prs, groups);
         break;
       }
       case "left": {
@@ -1953,17 +2028,18 @@ const keepCheckListings = (
   c: Ctx,
   prs: ReadonlyArray<PrNumber>,
   heads: ReadonlyArray<string>,
-): Effect.Effect<void, never, GitHub> =>
+): Effect.Effect<void, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     for (const [i, n] of prs.entries()) {
       const head = heads[i];
       if (head === undefined) break;
-      yield* gh.checkListing(c.repo, head).pipe(
-        Effect.map((listing) =>
+      yield* bestEffort(
+        Effect.map(gh.checkListing(c.repo, head), (listing) =>
           c.p.record(n, "checks-read", `${head}: ${Checks.displayCheckListing(listing)}`),
         ),
-        Effect.catch((e) => Effect.logWarning("could not keep the check listing", e)),
+        undefined,
+        "could not keep the check listing",
       );
     }
   });
@@ -1979,22 +2055,26 @@ const resumeStep = (
     const gh = yield* GitHub;
     const settings = decodeSettings(run.settings);
     const merge = decodeMerge(run.merge);
-    if (p.now - run.since >= ms(MERGE_PENDING_FOR)) {
+    const bound = p.now - run.since >= ms(MERGE_PENDING_FOR);
+    // Past the bound it may have landed as the bound passed: that is a merge, not a failure.
+    const landed = bound ? yield* gh.mergedAs(repo, merge.top, merge.head) : Option.none();
+    if (bound && Option.isNone(landed)) {
       return yield* new QueueFailed({
         reason: `GitHub's merge of #${merge.top} was still pending after ${Duration.toMinutes(MERGE_PENDING_FOR)} minutes`,
       });
     }
-    const outcome = yield* gh.mergeStatus(repo, merge.top, merge.head, run.uuid);
-    const answered = yield* mergeAnswered(
-      repo,
-      trunk,
-      settings,
-      merge.top,
-      merge.head,
-      outcome,
-      run.method,
-      run.retried,
-    );
+    const answered = Option.isSome(landed)
+      ? ({ kind: "merged", sha: landed.value } as const)
+      : yield* mergeAnswered(
+          repo,
+          trunk,
+          settings,
+          merge.top,
+          merge.head,
+          yield* gh.mergeStatus(repo, merge.top, merge.head, run.uuid),
+          run.method,
+          run.retried,
+        );
     if (answered.kind === "pending") {
       p.saveRun(trunk, {
         ...run,
@@ -2044,6 +2124,8 @@ export const laneFailed = (
       // the run goes, and the lane's tick sees the merge through as Rust's `resume_merge` does.
       if (p.now - run.since < ms(MERGE_PENDING_FOR)) p.arm(laneKey(trunk), p.now + poll);
       else {
+        // A failure as any job's: it counts toward the PR's ejection.
+        p.noteFailing(trunk, decodeMerge(run.merge).number);
         const lane = yield* p.loadLane(trunk);
         p.saveLane(trunk, { ...lane, merging: Option.none() });
         p.deleteRun(trunk);

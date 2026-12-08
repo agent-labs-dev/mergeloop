@@ -9,13 +9,24 @@
 // - labels are a set on GitHub: one added or removed twice is so once. What a replay can still do
 //   is undo a person's change made between the two deliveries, a window of one retry.
 //
-// Writes are classed. Best-effort ones (the comment, the body) never hold anything up: given up,
-// with an event, on a permanent failure or after `BEST_EFFORT_ATTEMPTS`. Critical ones (the
-// labels that decide whether a PR is queued) are retried with a growing backoff up to
-// `CRITICAL_ATTEMPTS`, and then given up, which the scheduler takes for a failure of the PR's job.
-// A lane reads nothing while a critical write of its own, or of the repo, is undelivered. A PR's
-// writes of one class are made in the order decided: one that waits for its retry holds back the
-// PR's later ones of its class, and nothing else. A comment that waits never holds a label back.
+// The rules:
+// - Groups. The writes of one decision on one PR are a group, as an ejection's label removal,
+//   label added and comment. A group's critical writes go in order; its best-effort writes wait
+//   for the critical writes before them, which make true what they say.
+// - Order. Of each PR, the writes of each class go in the order decided: one that waits for its
+//   retry holds back the PR's later writes of its class. A comment never holds a label back.
+// - Due. A write goes once it is due and nothing above holds it, chosen in SQL by `next_at`,
+//   however many others wait.
+// - Give-up. A best-effort write (the comment, the body) is given up on a permanent failure or
+//   after `BEST_EFFORT_ATTEMPTS`; a critical one (the labels that decide whether a PR is queued)
+//   after `CRITICAL_ATTEMPTS`, retried meanwhile with a growing backoff. A critical write given up
+//   takes its group's later writes with it. In the transaction that deletes it, one event says so,
+//   and a removal of a label given up marks the PR's head with it, which the queue then reads as
+//   without the label: see `STUCK`.
+// - Hold. A lane reads nothing while a critical write of its own is undelivered; the repo's tick,
+//   nothing while one of the repo's own is.
+// - Limits. Nothing goes during GitHub's rate limit, which a write that hits it records; and one
+//   alarm makes at most its write budget.
 import { Closing, type PrNumber, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -23,13 +34,29 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { limitUntil, META, metaNumber } from "./Meta.ts";
 
 export type Op =
   | { readonly op: "comment"; readonly pr: PrNumber; readonly body: string }
   /** `closes`: a `Closes #n` line for each issue the PR's commits close, to add to its body. */
   | { readonly op: "carryClosing"; readonly pr: PrNumber; readonly closes: string }
   | { readonly op: "addLabel"; readonly pr: PrNumber; readonly label: string }
-  | { readonly op: "removeLabel"; readonly pr: PrNumber; readonly label: string };
+  /** `head`: the PR's head the decision saw, which a removal given up marks. */
+  | {
+      readonly op: "removeLabel";
+      readonly pr: PrNumber;
+      readonly label: string;
+      readonly head?: string;
+    };
+
+/**
+ * The label head that marks a removal of `label` given up, at the head it was meant for: the queue
+ * reads the PR as without `label` at that head. A later delivery of a write of that label clears
+ * it; so does a new head, as the mark no longer matches; and a tick that sees the PR without the
+ * label lets it go, so a person who takes the label off and puts it back, a tick apart, queues the
+ * PR again.
+ */
+export const STUCK = "stuck-label:";
 
 export const isCritical = (op: Op): boolean => {
   switch (op.op) {
@@ -44,8 +71,6 @@ export const isCritical = (op: Op): boolean => {
 
 export const BEST_EFFORT_ATTEMPTS = 5;
 export const CRITICAL_ATTEMPTS = 8;
-/** How many writes one delivery makes at most: a Worker invocation's subrequests are few. */
-export const DELIVERY_CAP = 50;
 
 /** How long after its `attempts`-th failure a write is tried again: 15 s, doubling, at most 10 min. */
 export const backoff = (attempts: number): number =>
@@ -89,40 +114,30 @@ const make = (
     }
   });
 
-/** A critical write given up: the scheduler fails the PR's job for it. */
-export interface GivenUp {
-  readonly trunk: Option.Option<string>;
-  readonly pr: PrNumber;
-  readonly reason: string;
+/** What an alarm may still make: one budget, shared by every delivery of the alarm. */
+export interface Budget {
+  left: number;
 }
 
-export interface Delivered {
-  /** GitHub's rate limit, used up until then: nothing more is asked of it before. */
-  readonly rateLimited: Option.Option<number>;
-  readonly givenUp: ReadonlyArray<GivenUp>;
-}
-
-/** Makes the writes due, in order, at most `DELIVERY_CAP`. */
+/**
+ * Makes the writes that can be made, one at a time, within `budget`. `Some(until)` when GitHub's
+ * rate limit stopped it: recorded, and nothing more goes before.
+ */
 export const deliver = (
   repo: RepoName,
-): Effect.Effect<Delivered, StoreError, GitHub | QueueStore | RepoStore> =>
+  budget: Budget,
+): Effect.Effect<Option.Option<number>, StoreError, GitHub | QueueStore | RepoStore> =>
   Effect.gen(function* () {
     const q = yield* QueueStore;
     const store = yield* RepoStore;
     const now = yield* Clock.currentTimeMillis;
-    // Each PR's writes held back, by class: `${critical}:${pr}`.
-    const held = new Set<string>();
-    const givenUp: Array<GivenUp> = [];
-    let made = 0;
-    for (const entry of yield* q.outbox(DELIVERY_CAP * 4)) {
-      if (made >= DELIVERY_CAP) break;
+    const until = yield* metaNumber(META.rateLimitUntil);
+    if (now < until) return Option.some(until);
+    while (budget.left > 0) {
+      const [entry] = yield* q.due(now, 1);
+      if (entry === undefined) break;
+      budget.left -= 1;
       const op = entry.op as Op;
-      const lane = `${entry.critical}:${entry.pr}`;
-      if (held.has(lane) || entry.nextAt > now) {
-        held.add(lane);
-        continue;
-      }
-      made += 1;
       const failed = yield* make(repo, op).pipe(
         Effect.as(Option.none<GitHubError>()),
         Effect.catchTag(["GitHubFailed", "GitHubNotFound", "GitHubRateLimited"], (e) =>
@@ -130,43 +145,42 @@ export const deliver = (
         ),
       );
       if (Option.isNone(failed)) {
-        yield* q.done(entry.seq);
+        yield* store.transaction(
+          Effect.gen(function* () {
+            yield* q.done(entry.seq);
+            // A write of the label went through: a removal given up before no longer holds.
+            if (op.op === "addLabel" || op.op === "removeLabel") {
+              yield* q.clearLabelHead(op.pr, `${STUCK}${op.label}`);
+            }
+          }),
+        );
         continue;
       }
       const e = failed.value;
       if (e._tag === "GitHubRateLimited") {
-        return { rateLimited: Option.some(DateTime.toEpochMillis(e.until)), givenUp };
+        const at = DateTime.toEpochMillis(e.until);
+        yield* limitUntil(at);
+        return Option.some(at);
       }
       const critical = entry.critical;
       const attempts = entry.attempts + 1;
       const permanent = e._tag === "GitHubNotFound";
       if (!permanent && attempts < (critical ? CRITICAL_ATTEMPTS : BEST_EFFORT_ATTEMPTS)) {
         yield* q.retry(entry.seq, now + backoff(attempts));
-        held.add(lane);
         continue;
       }
-      const why = `${op.op} gave up after ${attempts} attempts: ${describe(e)}`;
       yield* store.transaction(
-        Effect.andThen(
-          store.record(entry.pr, critical ? "write-failed" : "write-dropped", why, now),
-          q.done(entry.seq),
-        ),
+        Effect.gen(function* () {
+          yield* q.done(entry.seq);
+          const abandoned = critical ? yield* q.abandon(entry.group, entry.seq) : 0;
+          const rest = abandoned === 0 ? "" : `, and the ${abandoned} writes after it with it`;
+          const why = `${op.op} gave up after ${attempts} attempts: ${describe(e)}${rest}`;
+          yield* store.record(entry.pr, critical ? "write-failed" : "write-dropped", why, now);
+          if (op.op === "removeLabel" && op.head !== undefined) {
+            yield* store.setLabelHead(op.pr, `${STUCK}${op.label}`, op.head);
+          }
+        }),
       );
-      if (critical) givenUp.push({ trunk: entry.trunk, pr: entry.pr, reason: why });
     }
-    return { rateLimited: Option.none(), givenUp };
-  });
-
-/**
- * When the earliest write left can be made, if one is left: the first time of each PR's writes
- * of each class, as the later ones wait for the first.
- */
-export const nextWrite = (): Effect.Effect<Option.Option<number>, StoreError, QueueStore> =>
-  Effect.gen(function* () {
-    const first = new Map<string, number>();
-    for (const e of yield* (yield* QueueStore).outbox(DELIVERY_CAP * 4)) {
-      const lane = `${e.critical}:${e.pr}`;
-      if (!first.has(lane)) first.set(lane, e.nextAt);
-    }
-    return first.size === 0 ? Option.none() : Option.some(Math.min(...first.values()));
+    return Option.none();
   });

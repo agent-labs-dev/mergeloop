@@ -37,6 +37,8 @@ export class QueueConfig extends Context.Service<
      */
     readonly stepBudget: number;
     readonly callBudget: number;
+    /** The GitHub writes one alarm makes at most, across all its deliveries. The rest stay due. */
+    readonly writeBudget: number;
   }
 >()("@mergeloop/queue/QueueConfig") {
   static readonly layer = (config: Partial<QueueConfig["Service"]> = {}) =>
@@ -47,6 +49,7 @@ export class QueueConfig extends Context.Service<
         jobTimeout: config.jobTimeout ?? Duration.minutes(40),
         stepBudget: config.stepBudget ?? 64,
         callBudget: config.callBudget ?? 800,
+        writeBudget: config.writeBudget ?? 50,
       }),
     );
 }
@@ -63,7 +66,12 @@ export class Workspace extends Context.Service<
     Layer.succeed(Workspace, Workspace.of({ inherited: Effect.succeed(settings) }));
 }
 
-/** What the dashboard shows of the repo before any PR is queued. Written as a step commits. */
+/**
+ * What the dashboard shows of the repo before any PR is queued. Written at once, not through the
+ * step's commit, as the Rust's `set_config_error` is: it is the config file's state as last read,
+ * idempotent and outside the queue's state, so a step that fails after it or runs again leaves it
+ * true. It is cleared before the snapshot is read, so a read that fails after leaves no stale error.
+ */
 export class RepoStatus extends Context.Service<
   RepoStatus,
   {

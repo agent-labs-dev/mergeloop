@@ -6,8 +6,11 @@
 // Its rules:
 // - GitHub's rate limit is the repo's: `rate_limit_until` in meta, written by what hit it. Until
 //   then nothing runs, nothing is delivered, and the alarm is no sooner.
-// - A lane reads nothing while one of its critical writes, or one of the repo's, is undelivered:
-//   its step waits for the write's next try. A tick waits for every lane's.
+// - A lane reads nothing while one of its own critical writes is undelivered: its step waits for
+//   the write's next try, and no other lane does. The tick waits for the repo's (those of no
+//   trunk), and each trunk of it for that trunk's.
+// - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
+//   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
 import type { RepoName } from "@mergeloop/core";
@@ -30,14 +33,13 @@ import {
   laneStep,
   META,
   metaNumber,
-  QueueFailed,
   type StepResult,
   TICK,
   tickStep,
   wakeStep,
 } from "./Loop.ts";
-import { deliver, nextWrite } from "./Outbox.ts";
-import type { LaneRun } from "./Run.ts";
+import { limitUntil } from "./Meta.ts";
+import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
 import { Pending } from "./Step.ts";
@@ -133,49 +135,39 @@ export class Queue extends Context.Service<
         const rateLimitedUntil = metaNumber(META.rateLimitUntil);
         const failure = (key: string) => (error: unknown) => new StepFailed({ key, error });
 
-        /** Makes what writes are due, and sees to what the delivery hit. */
-        const delivered = Effect.gen(function* () {
-          const now = yield* Clock.currentTimeMillis;
-          const done = yield* deliver(repo);
-          if (Option.isSome(done.rateLimited)) {
-            yield* store.setMeta(META.rateLimitUntil, String(done.rateLimited.value));
-          }
-          for (const given of done.givenUp) {
-            const p = new Pending(`write@${now}/${given.pr}`, now);
-            const error = new QueueFailed({ reason: given.reason });
-            if (Option.isSome(given.trunk)) {
-              const trunk = given.trunk.value;
-              const run = Option.getOrUndefined(yield* p.run(trunk)) as LaneRun | undefined;
-              if (run?.kind === "job" && run.unit.number === given.pr) {
-                yield* laneFailed(trunk, error, p);
-              } else {
-                p.noteFailing(trunk, given.pr);
-              }
-            }
-            yield* p.commit(Option.none());
-          }
-          const next = yield* nextWrite();
-          if (Option.isSome(next)) yield* q.arm(OUTBOX, Math.max(now, next.value));
-          else yield* q.disarm(OUTBOX);
-        });
+        /** Makes the writes that are due within `budget`, and arms the outbox for the rest. */
+        const delivered = (budget: Budget) =>
+          Effect.gen(function* () {
+            const now = yield* Clock.currentTimeMillis;
+            yield* deliver(repo, budget);
+            const next = yield* q.nextWrite;
+            if (Option.isSome(next)) yield* q.arm(OUTBOX, Math.max(now, next.value));
+            else yield* q.disarm(OUTBOX);
+          });
 
-        const step = (except: ReadonlyArray<string> = []) =>
+        const step = (except: ReadonlyArray<string>, budget: Budget) =>
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             if (now < (yield* rateLimitedUntil.pipe(Effect.mapError(failure(""))))) {
               return Option.none<StepReport>();
             }
-            yield* delivered.pipe(Effect.mapError(failure(OUTBOX)));
+            yield* delivered(budget).pipe(Effect.mapError(failure(OUTBOX)));
             if (now < (yield* rateLimitedUntil.pipe(Effect.mapError(failure(OUTBOX))))) {
               return Option.none<StepReport>();
             }
             const wakeups = yield* q.wakeups.pipe(Effect.mapError(failure("")));
-            const due = wakeups.find((w) => w.at <= now && !except.includes(w.key));
+            // The outbox's wakeup is only a delivery: with the alarm's writes spent, it waits for
+            // the next alarm, behind none of the steps due.
+            const due = wakeups.find(
+              (w) =>
+                w.at <= now && !except.includes(w.key) && !(w.key === OUTBOX && budget.left <= 0),
+            );
             if (due === undefined) return Option.none<StepReport>();
             const consumed = [due.key, due.at] as const;
             const seq = yield* metaNumber(META.steps).pipe(Effect.mapError(failure(due.key)));
 
-            // A lane reads nothing that an undelivered critical write changes.
+            // A lane reads nothing that an undelivered critical write of its own changes, and the
+            // tick nothing that one of the repo's does: each tick's lane checks its own.
             const lane = due.key.startsWith("lane:")
               ? Option.some(due.key.slice("lane:".length))
               : Option.none<string>();
@@ -194,18 +186,23 @@ export class Queue extends Context.Service<
             if (due.key === TICK) {
               const ran = yield* Effect.result(tickStep(repo, consumed, seq, now));
               if (Result.isSuccess(ran)) {
-                yield* delivered.pipe(Effect.mapError(failure(due.key)));
+                // Any trunk's limit is the repo's, recorded before anything is delivered.
+                for (const [, error] of ran.success) yield* limited(error, now);
+                yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
                 const first = ran.success[0];
                 if (first !== undefined) {
-                  yield* limited(first[1], now);
                   return yield* new StepFailed({ key: `${due.key}:${first[0]}`, error: first[1] });
                 }
                 return Option.some<StepReport>({ key: due.key, result: "idle" });
               }
               const failed = new Pending(`${due.key}@${seq}`, now);
               failed.setMeta(META.steps, String(seq + 1));
+              // The tick began, failed or not: a webhook's tick keeps its gap from it.
+              failed.setMeta(META.tickAt, String(now));
               if (ran.failure._tag === "GitHubRateLimited") {
+                // The wakeup stays due, for when the limit lifts.
                 yield* limited(ran.failure, now);
+                yield* failed.commit(Option.none()).pipe(Effect.mapError(failure(due.key)));
               } else {
                 failed.arm(TICK, now + Duration.toMillis((yield* QueueConfig).poll));
                 yield* failed.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
@@ -223,7 +220,7 @@ export class Queue extends Context.Service<
             const outcome = yield* Effect.result(ran);
             if (Result.isSuccess(outcome)) {
               yield* p.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
-              yield* delivered.pipe(Effect.mapError(failure(due.key)));
+              yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
               return Option.some<StepReport>({ key: due.key, result: outcome.success });
             }
             const error = outcome.failure;
@@ -252,16 +249,15 @@ export class Queue extends Context.Service<
         /** The repo's rate limit, as `error` says it is used up. */
         const limited = (error: LoopError, now: number) =>
           error._tag === "GitHubRateLimited"
-            ? Effect.gen(function* () {
-                const until = Math.max(now, DateTime.toEpochMillis(error.until));
-                yield* store
-                  .setMeta(META.rateLimitUntil, String(until))
-                  .pipe(Effect.mapError(failure(TICK)));
-              })
+            ? limitUntil(Math.max(now, DateTime.toEpochMillis(error.until))).pipe(
+                Effect.provideService(RepoStore, store),
+                Effect.mapError(failure(TICK)),
+              )
             : Effect.void;
 
-        const serialStep = (except?: ReadonlyArray<string>) =>
-          provide(Semaphore.withPermit(serial, step(except)));
+        const writeBudget = () => ({ left: Context.get(context, QueueConfig).writeBudget });
+        const serialStep = (except: ReadonlyArray<string> = [], budget: Budget = writeBudget()) =>
+          provide(Semaphore.withPermit(serial, step(except, budget)));
 
         return Queue.of({
           step: serialStep,
@@ -269,11 +265,26 @@ export class Queue extends Context.Service<
             const reports: Array<StepReport> = [];
             const start = calls;
             const config = Context.get(context, QueueConfig);
-            while (reports.length < config.stepBudget && calls - start < config.callBudget) {
-              const report = yield* serialStep();
-              if (Option.isNone(report)) break;
-              reports.push(report.value);
+            // One budget of writes for the whole alarm, however many steps deliver.
+            const budget = writeBudget();
+            // A step that failed does not end the alarm: its wakeup is held back for the rest of
+            // it, and the alarm fails at its end with the first failure.
+            const failed: Array<string> = [];
+            let first: StepFailed | undefined;
+            let ran = 0;
+            while (ran < config.stepBudget && calls - start < config.callBudget) {
+              ran += 1;
+              const report = yield* Effect.result(serialStep(failed, budget));
+              if (Result.isFailure(report)) {
+                first ??= report.failure;
+                const key = report.failure.key;
+                failed.push(key.startsWith(`${TICK}:`) ? TICK : key);
+                continue;
+              }
+              if (Option.isNone(report.success)) break;
+              reports.push(report.success.value);
             }
+            if (first !== undefined) return yield* first;
             return reports;
           }),
           nextAlarm: Effect.gen(function* () {

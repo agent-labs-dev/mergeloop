@@ -58,7 +58,7 @@ export class Scripted {
   start(job: SandboxJob): Effect.Effect<void> {
     const self = this;
     return Effect.gen(function* () {
-      self.gh.log.push(["sandbox.start", job.id]);
+      self.gh.log.push(["sandbox.start", job.number, job.id]);
       if (self.started.includes(job.id)) return;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;

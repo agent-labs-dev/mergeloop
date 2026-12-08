@@ -4,4 +4,4 @@ export * from "./Queue.ts";
 export * as Run from "./Run.ts";
 export * from "./Sandbox.ts";
 export * from "./Seams.ts";
-export { Pending } from "./Step.ts";
+export { BeforeCommit, Pending } from "./Step.ts";

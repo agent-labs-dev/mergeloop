@@ -2124,8 +2124,7 @@ export const laneFailed = (
       // the run goes, and the lane's tick sees the merge through as Rust's `resume_merge` does.
       if (p.now - run.since < ms(MERGE_PENDING_FOR)) p.arm(laneKey(trunk), p.now + poll);
       else {
-        // A failure as any job's: it counts toward the PR's ejection.
-        p.noteFailing(trunk, decodeMerge(run.merge).number);
+        // It counts toward the PR's ejection already: the step that made the run noted it.
         const lane = yield* p.loadLane(trunk);
         p.saveLane(trunk, { ...lane, merging: Option.none() });
         p.deleteRun(trunk);

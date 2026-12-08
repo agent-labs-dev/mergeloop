@@ -169,9 +169,60 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX review_questions_open ON review_questions (review) WHERE answer IS NULL AND error IS NULL",
 ];
 
+/**
+ * Each statement of the second migration: what the queue's state machine keeps between its steps,
+ * so a step that an eviction cut short runs again from what the last one committed.
+ */
+export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
+  // Every timer of the queue, by what it wakes: `tick`, `lane:<trunk>`, `outbox`. The object's
+  // one alarm is the earliest `at`.
+  `CREATE TABLE wakeups (
+    key TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX wakeups_by_at ON wakeups (at, key)",
+
+  // The job each lane runs, as JSON: where it is and what it waits for. One per lane at most.
+  `CREATE TABLE lane_runs (
+    trunk TEXT PRIMARY KEY,
+    run TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+  ) STRICT`,
+
+  // A sandbox job, under an id fixed before it starts, so a replayed start attaches to it.
+  // `result` is NULL until the job reports, or its deadline passes.
+  `CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    deadline INTEGER NOT NULL,
+    result TEXT,
+    finished_at INTEGER
+  ) STRICT`,
+
+  // GitHub writes a step decided on, in order, made once its transaction commits. A row goes
+  // once its write is done: a write cut short is made again, so each must be idempotent.
+  `CREATE TABLE outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    op TEXT NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`,
+
+  // Since when the job of a PR has been failing on errors outside it.
+  `CREATE TABLE job_errors (
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    since INTEGER NOT NULL,
+    PRIMARY KEY (trunk, pr)
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
+  "2_queue_steps": statements(...QUEUE_STEPS_DDL),
 };
 
 /**

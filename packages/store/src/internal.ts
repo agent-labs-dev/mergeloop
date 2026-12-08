@@ -22,7 +22,7 @@ export const DAY_MS = 86_400_000;
  */
 export const MAX_ROW_BYTES = 8 * 1024 * 1024;
 
-/** Each table's columns, as `Migrations.REPO_STORE_DDL` declares them. A test holds them to it. */
+/** Each table's columns, as the migrations' DDL declares them. A test holds them to it. */
 export const TABLE_COLUMNS = {
   meta: ["key", "value"],
   lanes: ["trunk", "lane", "version"],
@@ -84,6 +84,11 @@ export const TABLE_COLUMNS = {
     "answer",
     "error",
   ],
+  wakeups: ["key", "at"],
+  lane_runs: ["trunk", "run", "version"],
+  jobs: ["id", "trunk", "pr", "spec", "started_at", "deadline", "result", "finished_at"],
+  outbox: ["seq", "op", "at"],
+  job_errors: ["trunk", "pr", "since"],
 } as const;
 
 export type Table = keyof typeof TABLE_COLUMNS;

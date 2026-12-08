@@ -5,6 +5,7 @@ import { RepoStore } from "./RepoStore.ts";
 import { ReviewStore } from "./ReviewStore.ts";
 
 export * as Migrations from "./Migrations.ts";
+export * from "./QueueStore.ts";
 export * from "./ReadCache.ts";
 export * from "./RepoStore.ts";
 export * from "./ReviewStore.ts";

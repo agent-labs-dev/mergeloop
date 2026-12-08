@@ -27,7 +27,10 @@ const many = (n: number) =>
 describe("Migrations", () => {
   it.effect("applyOnceAndAgainSafely", () =>
     Effect.gen(function* () {
-      expect(yield* migrate).toEqual([[1, "repo_store"]]);
+      expect(yield* migrate).toEqual([
+        [1, "repo_store"],
+        [2, "queue_steps"],
+      ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -40,13 +43,18 @@ describe("Migrations", () => {
         "gh_repo_reads",
         "gh_value_prefixes",
         "gh_values",
+        "job_errors",
+        "jobs",
         "label_heads",
+        "lane_runs",
         "lanes",
         "meta",
         "migrations",
+        "outbox",
         "review_findings",
         "review_questions",
         "reviews",
+        "wakeups",
       ]);
     }).pipe(Effect.provide(Sqlite)),
   );

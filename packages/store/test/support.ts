@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { migrate } from "../src/Migrations.ts";
+import { QueueStore } from "../src/QueueStore.ts";
 import { ReadCache } from "../src/ReadCache.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { ReviewStore } from "../src/ReviewStore.ts";
@@ -51,9 +52,12 @@ export const Sqlite = SqliteClient.layer({ filename: ":memory:" }).pipe(
 export const Db = Layer.effectDiscard(migrate).pipe(Layer.provideMerge(Sqlite));
 
 /** The stores over `Db`. */
-export const Stores = Layer.mergeAll(RepoStore.layer, ReadCache.layer, ReviewStore.layer).pipe(
-  Layer.provideMerge(Db),
-);
+export const Stores = Layer.mergeAll(
+  RepoStore.layer,
+  ReadCache.layer,
+  ReviewStore.layer,
+  QueueStore.layer,
+).pipe(Layer.provideMerge(Db));
 
 /** Runs raw SQL, as the Rust tests do to age rows. */
 export const exec = (statement: string, ...params: ReadonlyArray<string | number | null>) =>

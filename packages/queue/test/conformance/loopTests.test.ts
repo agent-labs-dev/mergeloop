@@ -1,0 +1,1492 @@
+// `crates/mergepatrol/src/queue/loop_tests.rs`, test for test, against the step machine: the
+// ones the tracer path passes, in the Rust's order. The rest are declared in
+// `loopTests.todo.test.ts`, each with the feature it needs.
+import { describe, expect, it } from "@effect/vitest";
+import { Job } from "@mergeloop/core";
+import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
+import { RepoStore } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
+import { test } from "../support/conformance.ts";
+import { FAILED, Fake, type State, TRIGGER } from "../support/FakeGitHub.ts";
+import { debugState, onHold, REPO, Run } from "../support/Run.ts";
+
+const ms = Duration.toMillis;
+const CHECKS_POLL = ms(Loop.CHECKS_POLL);
+const CHECKS_MISSING_FOR = ms(Job.CHECKS_MISSING_FOR);
+const CHECKS_TIMEOUT = ms(Job.CHECKS_TIMEOUT);
+const NO_CHECKS_GRACE = ms(Loop.NO_CHECKS_GRACE);
+const RELEASE = "version: 1\nbranches: [release]\n";
+
+const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
+
+const pending = (s: State, head: string) => s.checksOn.set(head, new Map([["ci", "Pending"]]));
+
+/** One PR behind the trunk, whose checks passed. */
+const behindAndGreen = (s: State) => {
+  s.addPr(1);
+  s.behind.push("pr-1-v0");
+};
+
+const prs = (numbers: ReadonlyArray<number>) => (s: State) => {
+  s.required = ["ci"];
+  for (const n of numbers) s.addPr(n);
+};
+
+const sift = (s: State) => {
+  s.addPr(1);
+  s.required = ["ci", "sift"];
+  s.checks.set("sift", "Passed");
+};
+
+/** PR 1's published head reports every check but `sift`. With `pr2`, PR 2 is labeled then. */
+const renamedSift = (run: Run, pr2: boolean) =>
+  run.gh.andThen((s) => {
+    s.checksOn.set(
+      s.head(1),
+      new Map([
+        ["ci", "Passed"],
+        ["sift-renamed", "Passed"],
+      ]),
+    );
+    if (pr2) s.addPr(2);
+  });
+
+const failure = (r: Result.Result<unknown, unknown>): StepFailed => {
+  if (Result.isSuccess(r)) throw new Error("the tick passed");
+  return r.failure as StepFailed;
+};
+
+describe("loop_tests", () => {
+  test(
+    "aLabeledPrIsRebasedCheckedAndMerged",
+    () => Run.new(new Fake((s) => s.addPr(1))),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+        expect(run.gh.state.trunk).toBe("merge-1");
+        expect(yield* run.lane()).toEqual([]);
+        expect(yield* run.tick()).toBe("idle");
+      }),
+  );
+
+  test(
+    "aGreenPrThatMergesCleanlySkipsTheRebase",
+    () => Run.onTheLane(new Fake(behindAndGreen)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases).toBe(0);
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebase-skipped", "merged"]);
+      }),
+  );
+
+  test(
+    "aPrOnAStrictTrunkIsRebasedThoughItMergesCleanly",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          behindAndGreen(s);
+          s.strict = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases).toBe(1);
+      }),
+  );
+
+  test(
+    "aPrWhoseChecksAreStillRunningIsRebased",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          behindAndGreen(s);
+          pending(s, "pr-1-v0");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases).toBe(1);
+      }),
+  );
+
+  test(
+    "aPrWithNoChecksYetIsRebased",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          behindAndGreen(s);
+          s.checks.clear();
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.rebase.rebases).toBe(1);
+      }),
+  );
+
+  test(
+    "aMergeGithubRefusesWithoutARebaseRebasesAfterAll",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          behindAndGreen(s);
+          s.rejectsOnce.push(1);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases).toBe(1);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebase-skipped",
+          "base-moved",
+          "rebasing",
+          "published",
+          "merged",
+        ]);
+      }),
+  );
+
+  it.effect("anEmptyConfigFileFollowsTheWorkspace", () =>
+    Effect.gen(function* () {
+      const first = Run.new(
+        new Fake((s) => {
+          s.config = Option.some("");
+          s.addPr(1);
+        }),
+      );
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          yield* first.drain();
+          expect(first.merged(), "the instance's label queues it").toEqual([1]);
+        }),
+        first.layer,
+      );
+
+      const second = Run.new(
+        new Fake((s) => {
+          s.config = Option.some("");
+          s.addPr(1);
+        }),
+      );
+      second.settings = { ...second.settings, label: "queue" };
+      yield* Effect.provide(
+        Effect.gen(function* () {
+          expect(yield* second.tick()).toBe("idle");
+          expect(yield* second.lane(), "the PR has the instance's label").toEqual([]);
+          expect(second.configError).toEqual(Option.none());
+        }),
+        second.layer,
+      );
+    }),
+  );
+
+  test(
+    "aPrMergesWithAMethodTheReposSettingsAllow",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.repoMergeMethods = Option.some(["squash"]);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  // productstudioinc/halo#3433: an admin turned off merge commits after the queue read the repo.
+  test(
+    "aPrWhoseMergeMethodWasTurnedOffMergesWithOneStillAllowed",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        s.repoMergeMethods = Option.some(["squash"]);
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  test(
+    "aMergeNoMethodIsAllowedForEjectsThePr",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        s.repoMergeMethods = Option.some([]);
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "theConfigFileSetsTheLabel",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nlabel: ship\n");
+          s.addPr(1);
+          s.addPr(2);
+          s.pr(2).labels = ["ship"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([2]);
+      }),
+  );
+
+  test(
+    "theQueueLabelsAreCreatedOnce",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nlabel: ship\n");
+          s.repoLabels = ["ship:priority"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* run.tick();
+        expect(run.gh.state.repoLabels).toEqual(["ship:priority", "ship", "ship:failed"]);
+      }),
+  );
+
+  test(
+    "aConfigFileThatDoesNotParsePausesTheQueue",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nbatchsize: 2\n");
+          s.addPr(1);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual([]);
+        expect(Option.exists(run.configError, (e) => e.includes("batchsize"))).toBe(true);
+
+        run.gh.state.config = Option.some("version: 1\n");
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(run.configError).toEqual(Option.none());
+      }),
+  );
+
+  test(
+    "aMergedPrLosesTheQueueLabels",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).labels = [...s.pr(1).labels, `${TRIGGER}:priority`];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+        expect(run.labels(1)).toEqual([]);
+      }),
+  );
+
+  test(
+    "ourOwnPublishIsNotAnAuthorPush",
+    // GitHub's PR API shows the old head for a read after we publish.
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.lagReads = 1;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.rebases).toBe(1);
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
+    "anAuthorPushWhileChecksRunRebasesAgain",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        pending(s, s.head(1));
+        s.push(1, "author-push");
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.rebases).toBe(2);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "head-moved",
+          "rebasing",
+          "published",
+          "merged",
+        ]);
+      }),
+  );
+
+  test(
+    "theTrunkMovingTwiceOutsideTheQueueEjects",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      for (const n of [1, 2]) {
+        run.gh.andThen((s) => {
+          pending(s, s.head(1));
+          s.trunk = `outside-${n}`;
+        });
+      }
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "base-moved",
+          "rebasing",
+          "published",
+          "base-moved",
+          "ejected",
+        ]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aPrMergedByHandWhileQueuedLeavesWithoutARebase",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        pending(s, s.head(1));
+        s.pr(1).state = "MERGED";
+        s.trunk = "merged-by-hand";
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.rebases).toBe(1);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "merged-outside",
+        ]);
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aFailedRequiredCheckEjects",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checks.set("ci", "Failed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("required checks failed: ci");
+      }),
+  );
+
+  test(
+    "aRequiredCheckThatNeverFinishesEjectsWithoutAFix",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci", "e2e"];
+          s.checks.set("e2e", "Pending");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(CHECKS_TIMEOUT);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "checks-read",
+          "ejected",
+        ]);
+        // The exit names the head it judged, and keeps what GitHub listed of its checks.
+        const head = run.gh.state.head(1);
+        expect(yield* run.exitHeads()).toEqual([[1, head]]);
+        const read = yield* run.messages(1, "checks-read");
+        expect(read[0]?.startsWith(`${head}: check runs: `)).toBe(true);
+        expect(read[0]).toContain("e2e (1, suite 1) in_progress;");
+        expect(run.rebase.fixes).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("required checks did not finish within 3 hours: e2e");
+      }),
+  );
+
+  test(
+    "missingChecksOnAPrThatDidNotFollowThePublishSaySo",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      run.gh.andThen((s) => {
+        // The branch moved to the published commit, but the PR still shows its old head.
+        s.stale.set(1, ["old-head", Number.MAX_SAFE_INTEGER]);
+        s.checksOn.set(s.head(1), new Map([["ci", "Passed"]]));
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        const comment = run.lastComment();
+        expect(comment).toContain("still shows old-head");
+        expect(comment).not.toContain("Does a workflow");
+      }),
+  );
+
+  test(
+    "aPublishedHeadThatStartedNoPullRequestRunSaysSo",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      run.gh.andThen((s) => {
+        s.checksOn.set(s.head(1), new Map([["ci", "Passed"]]));
+        // Only a push-event run started on the published head.
+        s.noPrRuns.push(s.head(1));
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        const comment = run.lastComment();
+        expect(comment).toContain("GitHub started no pull_request workflow run on");
+        expect(comment).toContain("so its required checks never ran: sift");
+        expect(comment).not.toContain("Does a workflow");
+      }),
+  );
+
+  test(
+    "aRequeuedHeadGetsItsOwnMissingChecksClock",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      renamedSift(run, false);
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        // The author pushes and queues it again, and the new head is still without `sift`.
+        run.gh.state.push(1, "pr-1-v9");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        renamedSift(run, false);
+        const start = yield* now;
+        yield* run.drain();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(CHECKS_MISSING_FOR);
+        expect((yield* run.exits()).length).toBe(2);
+      }),
+  );
+
+  test(
+    "checksThatStartAgainAsTheMergeIsAskedForAreWaitedOn",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+          s.restartOnMerge = Option.some(["ci", 3]);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(1)).toContain("checks-restarted");
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        expect(run.gh.state.mergeAsks).toBe(2);
+      }),
+  );
+
+  test(
+    "aRunOfAnotherWorkflowDoesNotHoldAMerge",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+        }),
+      );
+      // A deploy waits for an approval on the head; it reports no required check.
+      run.gh.andThen((s) => {
+        s.otherWorkflows.push(s.head(1));
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeLessThan(CHECKS_POLL);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "aMergeWaitsForAWorkflowRunStillRunningOnTheHead",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+        }),
+      );
+      // Every required check passed, but a second run of the head's workflows is queued.
+      run.gh.andThen((s) => {
+        s.queuedWorkflows.push(s.head(1));
+      });
+      for (let i = 0; i < 3; i++) run.gh.andThen(() => {});
+      run.gh.andThen((s) => {
+        s.queuedWorkflows = [];
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(CHECKS_POLL * 3);
+        expect(run.merged()).toEqual([1]);
+        expect(run.gh.state.mergeAsks).toBe(1);
+      }),
+  );
+
+  test(
+    "aRequiredCheckThatNeverReportsEjectsOnceCiIsDoneNamingIt",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      renamedSift(run, false);
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        const took = (yield* now) - start;
+        expect(took).toBeGreaterThanOrEqual(CHECKS_MISSING_FOR);
+        expect(took).toBeLessThan(CHECKS_MISSING_FOR + 60_000);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "checks-read",
+          "ejected",
+        ]);
+        expect(run.rebase.fixes).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain(
+          "required checks never reported, 30 minutes after every other check finished: sift.",
+        );
+        expect((yield* run.exits()).at(-1)?.[1]).toBe("ejected");
+      }),
+  );
+
+  test(
+    "aRequiredCheckStillRunningIsWaitedForPastTheMissingBound",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      run.gh.andThen((s) => {
+        s.checksOn.set(s.head(1), new Map([["ci", "Pending"]]));
+      });
+      // `sift` has not reported, but `ci` runs: CI may create `sift` once `ci` is done.
+      for (let i = 0; i < CHECKS_MISSING_FOR / CHECKS_POLL + 10; i++) run.gh.andThen(() => {});
+      run.gh.andThen((s) => {
+        s.checksOn.set(
+          s.head(1),
+          new Map([
+            ["ci", "Passed"],
+            ["sift", "Passed"],
+          ]),
+        );
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(CHECKS_MISSING_FOR);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  test(
+    "aPrLabeledWhileAnotherWaitsForChecksTakesItsPlaceAtOnce",
+    () => Run.onTheLane(new Fake(sift)),
+    (run) =>
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        // PR 1 waits on `sift`, which it renamed. PR 2 is labeled meanwhile, green.
+        renamedSift(run, true);
+        for (let i = 0; i < 8; i++) run.gh.andThen(() => {});
+        // While PR 1 still runs: PR 2 waits behind it, in the lane the status API reads.
+        let seen: ReadonlyArray<readonly [number, string]> = [];
+        run.gh.andThen(() =>
+          Effect.map(store.lanes, (lanes) => {
+            seen = lanes.flatMap((l) =>
+              l.lane.entries.map((e) => [e.number, debugState(e.state)] as const),
+            );
+          }),
+        );
+        yield* run.tick();
+        expect(seen).toEqual([
+          [1, "Active"],
+          [2, "Waiting"],
+        ]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        // PR 2 joined while PR 1's job ran, not after it.
+        const events = yield* run.events();
+        const at = (n: number, kind: string) => events.findIndex(([m, k]) => m === n && k === kind);
+        expect(at(2, "enqueued")).toBeGreaterThanOrEqual(0);
+        expect(at(2, "enqueued")).toBeLessThan(at(1, "ejected"));
+        // Then it runs, and merges.
+        yield* run.drain();
+        expect(yield* run.kinds(2)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
+    "aPrUnlabeledWhileAnotherRunsLeavesTheQueueAtOnce",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.addPr(2);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        run.gh.andThen((s) => {
+          pending(s, s.head(1));
+          s.pr(2).labels = [];
+        });
+        for (let i = 0; i < 8; i++) run.gh.andThen(() => {});
+        let kinds: ReadonlyArray<string> = [];
+        run.gh.andThen((s) =>
+          Effect.map(store.events(Option.some(2), 100), (es) => {
+            kinds = es.map((e) => e.kind).reverse();
+            s.checksOn.set(s.head(1), new Map([["ci", "Passed"]]));
+          }),
+        );
+        yield* run.tick();
+        expect(kinds).toEqual(["enqueued", "dequeued"]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aRulesetAddedWhileAPrWaitsHoldsItsMerge",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        s.required = ["ci"];
+      });
+      quickCheckFirst("Passed", 10, run);
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "withoutRequiredChecksAQuickGreenCheckWaitsForTheRest",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
+          s.addPr(1);
+        }),
+      );
+      quickCheckFirst("Failed", 3, run);
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+      }),
+  );
+
+  test(
+    "aFailedRebaseEjects",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.rebase.fail = "conflict in a.txt";
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "ejected"]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aTickCutShortAfterAMergeRecordsItOnce",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.failingLabelRemovals = 1;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // The merge goes through, then a label removal fails.
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        expect(run.merged()).toEqual([1]);
+        // The next tick finds the PR closed: it leaves the lane, but its exit is already there.
+        yield* run.tick();
+        const exits = yield* run.exits();
+        expect(exits.length).toBe(1);
+        expect(exits[0]?.[1]).toBe("merged");
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aGithubOutageKeepsThePrInItsPlace",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.outage = 1;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const err = failure(yield* run.tryTick());
+        expect(Loop.describe(err.failure as Loop.LoopError)).toContain("502");
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+
+        expect(yield* run.tick()).toBe("job");
+        expect(run.merged()).toEqual([1]);
+        expect((yield* run.exits()).length).toBe(1);
+      }),
+  );
+
+  test(
+    "aPrQueuedAgainGetsANewWindowForErrors",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.outage = 1;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        run.gh.state.pr(1).labels = [];
+        yield* run.tick();
+        yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        run.gh.state.outage = 1;
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+      }),
+  );
+
+  test(
+    "aPrWhoseJobKeepsFailingIsEjected",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.outage = Number.MAX_SAFE_INTEGER;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        yield* TestClock.adjust(ms(Loop.JOB_ERRORS_FOR) - 1000);
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        yield* TestClock.adjust(1000);
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "ejected"]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aProviderOutOfCreditIsNotThePrsFault",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.rebase.unavailable = "claude: Credit balance is too low";
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const err = failure(yield* run.tryTick()).failure as Loop.LoopError;
+        expect(err._tag === "JobFailed" && err.agentUnavailable !== null).toBe(true);
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+
+        yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "rebasing", "ejected"]);
+        const why = yield* run.messages(1, "ejected");
+        expect(why.length).toBe(1);
+        expect(why[0]).toContain("Credit balance is too low");
+        expect(why[0]).toContain("Nothing in the PR is at fault");
+      }),
+  );
+
+  test(
+    "theHistoryKeepsEachPrThatLeavesTheQueue",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          for (const n of [1, 2, 3]) s.addPr(n);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        run.rebase.fail = "conflict";
+        yield* run.tick();
+        run.gh.state.pr(3).labels = [];
+        yield* run.tick();
+        expect(yield* run.exits()).toEqual([
+          [1, "merged", "PR 1"],
+          [2, "ejected", "PR 2"],
+          [3, "dequeued", "PR 3"],
+        ]);
+      }),
+  );
+
+  test(
+    "removingTheLabelCancelsTheJob",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        pending(s, s.head(1));
+        s.pr(1).labels = [];
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("cancelled");
+        expect(run.gh.state.merges).toBe(0);
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "theCommentOfACancelledJobSaysItLeftTheQueue",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        pending(s, s.head(1));
+        s.pr(1).labels = [];
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("cancelled");
+        expect(
+          run.lastComment().startsWith("Left the queue: the `mergeloop` label was removed."),
+        ).toBe(true);
+      }),
+  );
+
+  test("aHeldPrWhoseLabelComesOffSaysItLeftTheQueue", heldForReview, (run) =>
+    Effect.gen(function* () {
+      yield* run.tick();
+      expect(run.lastComment().startsWith("On hold: waiting for a required review")).toBe(true);
+      run.gh.state.pr(1).labels = [];
+      yield* run.tick();
+      expect((yield* run.kinds(1)).at(-1)).toBe("dequeued");
+      expect(
+        run.lastComment().startsWith("Left the queue: the `mergeloop` label was removed."),
+      ).toBe(true);
+    }),
+  );
+
+  test("aHeldPrMergedOutsideMergeloopSaysSo", heldForReview, (run) =>
+    Effect.gen(function* () {
+      yield* run.tick();
+      const s = run.gh.state;
+      s.pr(1).state = "MERGED";
+      s.merged.push(1);
+      s.mergeCommits.set(1, "abc123");
+      yield* run.tick();
+      expect(run.lastComment()).toBe("Merged outside MergeLoop as abc123.");
+      expect((yield* run.kinds(1)).at(-1)).toBe("merged-outside");
+    }),
+  );
+
+  test(
+    "aPrClosedWhileItsJobRunsSaysItLeftTheQueue",
+    () => {
+      const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
+      run.gh.andThen((s) => {
+        pending(s, s.head(1));
+        s.pr(1).state = "CLOSED";
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("dequeued");
+        expect(run.lastComment()).toBe("Left the queue: it was closed.");
+      }),
+  );
+
+  test(
+    "aDismissedApprovalHoldsThePrInItsPlace",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.addPr(2);
+        }),
+      );
+      run.gh.andThen((s) => {
+        s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("held");
+        // The held PR keeps its place, and the next one runs.
+        expect(yield* run.tick()).toBe("job");
+        expect((yield* run.kinds(2)).at(-1)).toBe("merged");
+        expect(yield* run.lane()).toEqual([[1, "Held(ReviewRequired)"]]);
+      }),
+  );
+
+  test(
+    "aPrThatNeedsAReviewIsHeldAndSaysSoUntilApproved",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "held"]);
+        expect(run.lastComment()).toContain("On hold: waiting for a required review");
+        // Each tick after says nothing new.
+        yield* run.tick();
+        expect(run.gh.state.comments.length).toBe(1);
+
+        run.gh.state.pr(1).reviewDecision = Option.some("APPROVED");
+        expect(yield* run.tick()).toBe("job");
+        expect((yield* run.kinds(1)).slice(2, 4)).toEqual(["released", "rebasing"]);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "withNoChecksAtAllItWaitsTheGraceThenMerges",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.checks.clear();
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(NO_CHECKS_GRACE);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  test(
+    "queuedPrsMergeOneAfterTheOther",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.addPr(2);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(run.gh.state.trunk).toBe("merge-1");
+        expect(yield* run.tick()).toBe("job");
+        expect(run.gh.state.trunk).toBe("merge-2");
+        expect(yield* run.tick()).toBe("idle");
+      }),
+  );
+
+  test(
+    "aStrictTrunkMergesOnePrAtATime",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          prs([1, 2])(s);
+          s.strict = true;
+        }),
+      );
+      run.settings = { ...run.settings, batch_size: 8 };
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.rebase.rebases).toBe(2);
+        expect(run.gh.state.drafts).toEqual([]);
+      }),
+  );
+
+  test(
+    "aMergeThatLandsDuringARestartIsSeenThrough",
+    () => Run.new(new Fake((s) => s.addPr(1))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "merged");
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+        expect(yield* run.exits()).toEqual([[1, "merged", "PR 1"]]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.gh.state.comments.at(-1)).toEqual([1, "Merged as merge-1."]);
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aMergeStillPendingAfterARestartIsWaitedFor",
+    () => Run.new(new Fake((s) => s.addPr(1))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "pending");
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        expect(run.gh.state.merges).toBe(1);
+        // Not rebased again.
+        expect(run.rebase.rebases).toBe(1);
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
+    "aPrIntoAnotherBranchIsMergedIntoIt",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          s.addPr(1);
+          s.retarget(1, "release");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+        expect(run.gh.state.branches.get("release")).toBe("merge-1");
+        expect(run.gh.state.trunk).toBe("trunk-0");
+        // Drained, the lane into `release` goes; the default branch's stays.
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.laneInto("release")).toEqual(Option.none());
+        expect(yield* run.laneInto("main")).toEqual(Option.some([]));
+      }),
+  );
+
+  test(
+    "eachBranchHasItsOwnQueueAndTheyTakeTurns",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          for (const n of [1, 2, 3]) s.addPr(n);
+          s.retarget(3, "release");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // One job in each lane a tick: `release` does not wait for all of `main`.
+        expect(yield* run.tick()).toBe("job");
+        expect(run.merged()).toEqual([1, 3]);
+        expect(yield* run.laneInto("main")).toEqual(Option.some([2]));
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 3, 2]);
+        expect(run.gh.state.trunk).toBe("merge-2");
+        expect(run.gh.state.branches.get("release")).toBe("merge-3");
+      }),
+  );
+
+  test(
+    "aRetargetedPrLeavesItsQueueForItsNewBranch",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          s.addPr(1);
+          s.pr(1).isDraft = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.laneInto("main")).toEqual(Option.some([1]));
+        run.gh.state.retarget(1, "release");
+        run.gh.state.pr(1).isDraft = false;
+        yield* run.drain();
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "held",
+          "dequeued",
+          "enqueued",
+          "rebasing",
+          "published",
+          "merged",
+        ]);
+        expect((yield* run.exits()).map(([, o]) => o)).toEqual(["dequeued", "merged"]);
+        expect(run.gh.state.branches.get("release")).toBe("merge-1");
+      }),
+  );
+
+  test(
+    "aPrRetargetedWhileItsChecksRunIsNotMergedIntoItsOldBranch",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          s.addPr(1);
+          s.checks.set("ci", "Pending");
+        }),
+      );
+      run.gh.andThen((s) => s.retarget(1, "release"));
+      run.gh.andThen((s) => {
+        s.checks.set("ci", "Passed");
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.gh.state.trunk).toBe("trunk-0");
+        expect(run.gh.state.branches.get("release")).toBe("merge-1");
+        expect(yield* run.kinds(1)).toContain("restarted");
+      }),
+  );
+
+  test(
+    "thePrsOfADeletedBranchLeaveItsQueue",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          s.addPr(1);
+          s.retarget(1, "release");
+          s.pr(1).isDraft = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("release")).toEqual(Option.some([1]));
+        // Deleting a branch closes the PRs into it.
+        run.gh.state.branches.delete("release");
+        const pr = run.gh.state.pr(1);
+        pr.state = "CLOSED";
+        // A closed PR is not among the open ones the snapshot reads.
+        pr.labels = [];
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.exits()).toEqual([[1, "dequeued", "PR 1"]]);
+        expect(yield* run.laneInto("release")).toEqual(Option.none());
+      }),
+  );
+
+  test(
+    "aPrIntoABranchWithoutAQueueIsHeld",
+    // A PR stacked by hand on another PR's branch.
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("feat/a");
+          s.addPr(1);
+          s.retarget(1, "feat/a");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "held"]);
+        expect(yield* run.laneInto("main")).toEqual(Option.some([1]));
+        expect(yield* run.laneInto("feat/a")).toEqual(Option.none());
+        expect(run.gh.state.branches.get("feat/a")).toBe("feat/a-0");
+        // Once it targets a branch with a queue, it merges there.
+        run.gh.state.retarget(1, "main");
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(run.gh.state.trunk).toBe("merge-1");
+      }),
+  );
+
+  test(
+    "thePrsOfABranchTakenOffTheListAreHeld",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some(RELEASE);
+          s.addPr(1);
+          s.retarget(1, "release");
+          s.pr(1).isDraft = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("release")).toEqual(Option.some([1]));
+        run.gh.state.config = Option.none();
+        yield* run.tick();
+        expect(yield* run.laneInto("release")).toEqual(Option.none());
+        // The default branch's lane ran first, before `release` let the PR go.
+        yield* run.tick();
+        expect(yield* run.laneInto("main")).toEqual(Option.some([1]));
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "held", "dequeued", "enqueued", "held"]);
+      }),
+  );
+
+  test(
+    "aSyncThatFailsPartwayWhileAPrRunsIsDoneAgainWhole",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.checks.set("ci", "Pending");
+        }),
+      );
+      // PR 2 is labeled as a draft: it joins, held, and its comment fails the first time.
+      run.gh.andThen((s) => {
+        s.addPr(2);
+        s.pr(2).isDraft = true;
+        s.failingComments = 1;
+      });
+      for (let i = 0; i < 12; i++) run.gh.andThen(() => {});
+      run.gh.andThen((s) => {
+        s.checks.set("ci", "Passed");
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+        expect(run.commentsOn(2)).toEqual([onHold({ kind: "draft" })]);
+        const lane = yield* run.savedLane("main");
+        expect(
+          Option.map(lane, (l) => l.entries.map((e) => [e.number, debugState(e.state)])),
+        ).toEqual(Option.some([[2, "Held(Draft)"]]));
+      }),
+  );
+
+  test(
+    "aRequiredCheckWhoseWorkflowIsQueuedIsWaitedForPastTheMissingBound",
+    () => {
+      const run = Run.onTheLane(new Fake(sift));
+      // `ci` passed, and the workflow that runs `sift` waits in its concurrency group.
+      run.gh.andThen((s) => {
+        s.checksOn.set(s.head(1), new Map([["ci", "Passed"]]));
+        s.queuedWorkflows.push(s.head(1));
+      });
+      for (let i = 0; i < CHECKS_MISSING_FOR / CHECKS_POLL + 10; i++) run.gh.andThen(() => {});
+      run.gh.andThen((s) => {
+        s.queuedWorkflows = [];
+        s.checksOn.set(
+          s.head(1),
+          new Map([
+            ["ci", "Passed"],
+            ["sift", "Passed"],
+          ]),
+        );
+      });
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* now) - start).toBeGreaterThanOrEqual(CHECKS_MISSING_FOR);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  it.effect("failedChecksRetryOnlyADifferentHeadCiFinishedOnWithRetainedIntent", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<
+        readonly [string | undefined, string, string, "Passed" | "Failed" | "Pending", boolean]
+      > = [
+        ["old", "new", FAILED, "Passed", true],
+        ["same", "same", FAILED, "Passed", false],
+        [undefined, "new", FAILED, "Passed", false],
+        ["", "new", FAILED, "Passed", false],
+        ["old", "new", FAILED, "Failed", false],
+        ["old", "new", FAILED, "Pending", false],
+        ["old", "new", "manual-hold", "Passed", false],
+      ];
+      for (const [oldHead, currentHead, label, check, retry] of cases) {
+        const run = Run.new(
+          new Fake((s) => {
+            s.addPr(1);
+            const pr = s.pr(1);
+            pr.labels = [label];
+            pr.headRefOid = currentHead;
+            s.required = ["ci", "heavy"];
+            s.checks.set("ci", check);
+            s.checks.set("preview", "Pending");
+          }),
+        );
+        const what = `${oldHead} -> ${currentHead}, ${label}, ${check}`;
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            if (oldHead !== undefined) {
+              yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead);
+            }
+            const read = yield* Loop.readRepo(REPO, new Pending("test", 0));
+            const labeled = Option.exists(read, (r) =>
+              r.snap.labeled.some((pr) => pr.number === 1),
+            );
+            // Queued again, it joins on this read.
+            expect(labeled, what).toBe(retry);
+            expect(run.labels(1).includes(TRIGGER), what).toBe(retry);
+            expect(run.labels(1).includes(FAILED), what).toBe(label === FAILED && !retry);
+          }),
+          run.layer,
+        );
+      }
+    }),
+  );
+
+  test(
+    "anEjectedPrWaitsForItsNewHeadsWorkflowsToFinish",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          const pr = s.pr(1);
+          pr.labels = [FAILED];
+          pr.headRefOid = "new";
+          s.required = ["ci", "heavy"];
+          s.checks.set("ci", "Passed");
+          s.queuedWorkflows.push("new");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, "old");
+        yield* Loop.readRepo(REPO, new Pending("test", 0));
+        expect(run.labels(1)).not.toContain(TRIGGER);
+      }),
+  );
+});
+
+/** PR 1 held for a required review, which its comment says. */
+function heldForReview(): Run {
+  return Run.new(
+    new Fake((s) => {
+      s.addPr(1);
+      s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+    }),
+  );
+}
+
+/** The commit has only a quick app's check at first. CI's `ci` turns up `after` polls later. */
+function quickCheckFirst(ci: "Passed" | "Failed", after: number, run: Run): void {
+  run.gh.state.checks = new Map([["socket", "Passed"]]);
+  for (let i = 0; i < after; i++) run.gh.andThen(() => {});
+  run.gh.andThen((s) => {
+    s.checks.set("ci", ci);
+  });
+}
+
+/** Ticks until the next merge, which a restart cuts short: GitHub merges it meanwhile, or not. */
+function cutShortWhileMerging(run: Run, hang: "merged" | "pending") {
+  return Effect.gen(function* () {
+    run.gh.state.mergeHangs = Option.some(hang);
+    expect(yield* run.tick(), "the tick ran on").toBe("cut");
+    expect(Option.isNone(run.gh.state.mergeHangs), "no merge yet").toBe(true);
+  });
+}

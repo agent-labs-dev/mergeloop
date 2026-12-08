@@ -10,9 +10,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Queue, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
 import { type Env, type Fault, onHold, Run } from "./support/Run.ts";
@@ -245,6 +247,15 @@ const outcome = (run: Run) =>
       lane: yield* run.lane(),
       runs: yield* q.runs,
       outbox: (yield* q.outbox(100)).length,
+      // Every job row, started or not: one written outside its commit shows as one more.
+      jobs: (yield* (yield* SqlClient.SqlClient)<{
+        id: string;
+        started: number;
+        result: string | null;
+        finished: number;
+      }>`SELECT id, started, result, finished_at IS NOT NULL AS finished FROM jobs ORDER BY id`).map(
+        (j) => ({ ...j }),
+      ),
       wakeups: (yield* q.wakeups).map((w) => w.key).filter((k) => k !== Loop.TICK),
       pendingMerges: run.gh.pendingLeft,
     };
@@ -368,10 +379,15 @@ describe("crash safety", () => {
         const twice = yield* play(scenario, (run) => {
           run.duplicateAlarms = true;
         });
-        // A duplicate may run a later step of another lane sooner: each PR's own history, and
-        // each PR's writes, are what must not change.
-        expect(byPr(twice.outcome)).toEqual(byPr(whole.outcome));
-        expect(logByPr(twice.run.gh.log)).toEqual(logByPr(whole.run.gh.log));
+        if (scenario.lanes === true) {
+          // A duplicate may run a later step of another lane sooner: each PR's own history, and
+          // each PR's writes, are what must not change.
+          expect(byPr(twice.outcome)).toEqual(byPr(whole.outcome));
+          expect(logByPr(twice.run.gh.log)).toEqual(logByPr(whole.run.gh.log));
+        } else {
+          expect(twice.outcome).toEqual(whole.outcome);
+          expect(twice.run.gh.log).toEqual(whole.run.gh.log);
+        }
       }),
     );
   }
@@ -507,6 +523,14 @@ describe("crash safety", () => {
         yield* run.drain();
         expect(run.merged()).toEqual([1]);
         expect(run.rebase.rebases).toBe(2);
+        // The late report was handed to the queue, after the timeout ended its job.
+        expect(yield* Clock.currentTimeMillis).toBeGreaterThanOrEqual(50 * 60_000);
+        expect(run.rebase.completions).toEqual([]);
+        const [first] = run.rebase.started;
+        const job = Option.getOrThrow(yield* (yield* QueueStore).job(first ?? ""));
+        expect(job.result).toEqual(
+          Option.some({ kind: "error", reason: "the job timed out", agentUnavailable: null }),
+        );
         // The late report of the first job came after its timeout failed it: nothing read it.
         expect(yield* run.kinds(1)).toEqual([
           "enqueued",

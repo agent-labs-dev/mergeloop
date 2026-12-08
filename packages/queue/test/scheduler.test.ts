@@ -159,4 +159,43 @@ describe("scheduler", () => {
       run.layer,
     );
   });
+
+  // `tick()`'s boundary: what is due when it is called runs before the tick reads the repo; what
+  // comes due after, after it.
+  const cutThenTick = (later: number) => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        run.gh.state.mergeHangs = Option.some("merged");
+        expect(yield* run.tick()).toBe("cut");
+        const q = yield* QueueStore;
+        const lane = (yield* q.wakeups).find((w) => w.key === Loop.laneKey("main"));
+        expect(lane !== undefined && lane.at <= (yield* now)).toBe(true);
+        if (later > 0) yield* q.arm(Loop.laneKey("main"), (yield* now) + later);
+        const calls: Array<string> = [];
+        run.onCall = (_, name) => Effect.sync(() => void calls.push(name));
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        return calls;
+      }),
+      run.layer,
+    );
+  };
+
+  it.effect("aStepDueWhenTheTickIsCalledRunsBeforeTheTickReads", () =>
+    Effect.gen(function* () {
+      const calls = yield* cutThenTick(0);
+      // The lane's step saw the merge before the tick read the config file.
+      expect(calls.indexOf("mergedAs")).toBeGreaterThan(-1);
+      expect(calls.indexOf("mergedAs")).toBeLessThan(calls.indexOf("configFile"));
+    }),
+  );
+
+  it.effect("aStepDueAfterTheTickIsCalledRunsAfterTheTickReads", () =>
+    Effect.gen(function* () {
+      const calls = yield* cutThenTick(5_000);
+      expect(calls.indexOf("configFile")).toBeGreaterThan(-1);
+      expect(calls.indexOf("configFile")).toBeLessThan(calls.indexOf("mergedAs"));
+    }),
+  );
 });

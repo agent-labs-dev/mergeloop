@@ -299,7 +299,11 @@ export class Queue extends Context.Service<
               yield* store.transaction(
                 Effect.gen(function* () {
                   // A job never recorded, or finished, as at its deadline: its result is refused.
-                  if (yield* q.finishJob(id, result, now)) yield* q.armBy(RESULTS, now);
+                  if (yield* q.finishJob(id, result, now)) {
+                    // A job that reported ran, whether or not its start's step committed.
+                    yield* q.jobStarted(id);
+                    yield* q.armBy(RESULTS, now);
+                  }
                 }),
               );
             }),

@@ -351,7 +351,7 @@ async fn a_fix_that_fails_still_tells_what_it_spent() {
             }],
         };
         let out = tmp.path().join("out");
-        let result = with_fake_claude(tmp.path(), answer)
+        let result = with_fake_claude_running(tmp.path(), "echo download > tool.whl", answer)
             .run("t5", &spec, &out)
             .await
             .unwrap();
@@ -508,10 +508,13 @@ async fn a_fix_without_a_subject_names_the_check() {
 }
 
 #[tokio::test]
-async fn a_fix_keeps_the_agents_new_files_but_not_what_the_checks_leave() {
-    let shell = "echo fixed > feature.txt && echo new > added.txt";
-    let (_, files) = fixed_with(shell, "done", &["echo junk > coverage.out"]).await;
-    assert_eq!(files, "added.txt\nfeature.txt");
+async fn a_fix_commits_intended_files_and_leaves_tool_downloads_out() {
+    let shell = "echo fixed > feature.txt && echo new > module.rs && git add -- module.rs && \
+        echo download > tool.whl";
+    let verify = "grep -qx fixed feature.txt && grep -qx new module.rs && \
+        echo junk > coverage.out && git add -- coverage.out";
+    let (_, files) = fixed_with(shell, "done", &[verify]).await;
+    assert_eq!(files, "feature.txt\nmodule.rs");
 }
 
 #[tokio::test]

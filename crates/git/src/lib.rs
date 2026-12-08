@@ -571,44 +571,24 @@ impl Git {
         Ok(())
     }
 
-    /// Whether the worktree has changes to commit, untracked files included.
-    pub async fn is_dirty(&self, wt: &Path) -> Result<bool> {
+    /// Whether the fixer edited a tracked file or staged a new one.
+    pub async fn has_tracked_changes(&self, wt: &Path) -> Result<bool> {
         Ok(!self
-            .run(wt, &["status", "--porcelain"])
+            .run(wt, &["status", "--porcelain", "--untracked-files=no"])
             .await?
-            .trim()
             .is_empty())
     }
 
-    /// The untracked files in the worktree that `.gitignore` does not ignore.
-    pub async fn untracked_files(&self, wt: &Path) -> Result<Vec<String>> {
-        self.paths(wt, &["ls-files", "--others", "--exclude-standard"])
-            .await
+    /// The tree of files staged when the fixer finished, before verification runs.
+    pub async fn staged_tree(&self, wt: &Path) -> Result<String> {
+        Ok(self.run(wt, &["write-tree"]).await?.trim().to_owned())
     }
 
-    /// Commits the changes to tracked files, and the untracked files in `new` still there, as
-    /// MergeLoop.
-    pub async fn commit(&self, wt: &Path, new: &[String], message: &str) -> Result<()> {
+    /// Commits the verified contents of the fixer's tracked and staged files as MergeLoop.
+    pub async fn commit(&self, wt: &Path, staged_tree: &str, message: &str) -> Result<()> {
+        // A check may stage its output. Restore only the index, keeping worktree edits from checks.
+        self.run(wt, &["read-tree", staged_tree]).await?;
         self.run(wt, &["add", "-u"]).await?;
-        let left = self.untracked_files(wt).await?;
-        let new: Vec<&str> = new
-            .iter()
-            .filter(|f| left.contains(f))
-            .map(String::as_str)
-            .collect();
-        if !new.is_empty() {
-            let mut cmd = self.git(
-                wt,
-                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            );
-            cmd.env("GIT_LITERAL_PATHSPECS", "1");
-            input(
-                cmd.stdin(Stdio::piped()),
-                new.join("\0").as_bytes(),
-                "git add",
-            )
-            .await?;
-        }
         let author = format!("{} <{}>", COMMITTER.0, COMMITTER.1);
         let mut cmd = self.git(wt, &["commit", "-q", "--author", &author, "-F", "-"]);
         input(cmd.stdin(Stdio::piped()), message.as_bytes(), "git commit").await?;

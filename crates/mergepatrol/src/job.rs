@@ -619,14 +619,13 @@ impl Job<'_> {
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
         }
-        if !git.is_dirty(dir).await? {
+        if !git.has_tracked_changes(dir).await? {
             bail!("the agent changed nothing");
         }
-        // The fix's new files are those there before MergeLoop's own checks run, which may leave some.
-        let new = git.untracked_files(dir).await?;
+        let staged = git.staged_tree(dir).await?;
         self.verify("the fix", events).await?;
         let message = format!("{subject}\n\n{FIXED_BY}, {}", resolver.name());
-        git.commit(dir, &new, &message).await
+        git.commit(dir, &staged, &message).await
     }
 
     /// Has the agent review the PR, and writes what it found, each finding with its code.

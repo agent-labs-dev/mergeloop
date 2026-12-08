@@ -76,11 +76,16 @@ test(
     const { url } = yield* stack;
     yield* Test.getWhenReady(`${url}/api/health`);
     const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });
-    const report = yield* api.dev.storeProbe();
-    for (const c of report.checks) console.log(`${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail}`);
-    console.log(JSON.stringify(report.limits));
-    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
-    expect(report.checks.length).toBeGreaterThan(20);
+    // Twice: a run leaves nothing a second run would trip on.
+    for (const run of [1, 2]) {
+      const report = yield* api.dev.storeProbe();
+      for (const c of report.checks) {
+        console.log(`${run} ${c.ok ? "ok  " : "FAIL"} ${c.name}: ${c.detail.slice(0, 200)}`);
+      }
+      console.log(JSON.stringify(report.limits));
+      expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+      expect(report.checks.length).toBeGreaterThan(25);
+    }
   }),
   { timeout: 300_000 },
 );

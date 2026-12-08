@@ -195,11 +195,75 @@ export const enforceForeignKeys = Effect.gen(function* () {
   }
 });
 
+/** A migration, by `<id>_<name>`: the statements it runs. */
+export type MigrationRecords = Readonly<
+  Record<string, Effect.Effect<void, unknown, SqlClient.SqlClient>>
+>;
+
+/**
+ * Applies the migrations the database has not run, by `<id>_<name>`, and returns them. Each runs
+ * in a transaction of its own with its row of `migrations` inserted in it, so a failure keeps the
+ * ones before it. Not Effect's `Migrator`: it records every pending migration in one insert of two
+ * parameters each, which past 50 pending passes the 100 a Durable Object binds. The table is the
+ * one `Migrator` makes on SQLite, so a database it migrated carries on here.
+ */
+export const migrateWith = (records: MigrationRecords) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* enforceForeignKeys;
+    yield* sql`CREATE TABLE IF NOT EXISTS migrations (
+      migration_id integer PRIMARY KEY NOT NULL,
+      created_at datetime NOT NULL DEFAULT current_timestamp,
+      name VARCHAR(255) NOT NULL
+    )`;
+    const all = Object.entries(records)
+      .map(([key, effect]) => {
+        const m = /^(\d+)_(.+)$/.exec(key);
+        return m?.[1] === undefined || m[2] === undefined
+          ? undefined
+          : ([Number(m[1]), m[2], effect] as const);
+      })
+      .filter((m) => m !== undefined)
+      .sort(([a], [b]) => a - b);
+    if (all.length !== Object.keys(records).length) {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: "a migration is not named <id>_<name>",
+      });
+    }
+    if (new Set(all.map(([id]) => id)).size !== all.length) {
+      return yield* new Migrator.MigrationError({
+        kind: "Duplicates",
+        message: "Found duplicate migration id's",
+      });
+    }
+    const [latest] = yield* sql<{ id: number | null }>`SELECT max(migration_id) AS id
+      FROM migrations`;
+    const pending = all.filter(([id]) => id > (latest?.id ?? 0));
+    for (const [id, name, effect] of pending) {
+      yield* sql
+        .withTransaction(
+          Effect.andThen(
+            effect,
+            sql`INSERT INTO migrations (migration_id, name) VALUES (${id}, ${name})`,
+          ),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new Migrator.MigrationError({
+                cause,
+                kind: "Failed",
+                message: `Migration "${id}_${name}" failed`,
+              }),
+          ),
+        );
+    }
+    return pending.map(([id, name]) => [id, name] as const);
+  });
+
 /**
  * Brings the database up to date: the migrations it has not run yet, by id and name. Run it at
  * startup, before any store call.
  */
-export const migrate = Effect.andThen(
-  enforceForeignKeys,
-  Migrator.make({})({ loader: Migrator.fromRecord(migrations), table: "migrations" }),
-);
+export const migrate = migrateWith(migrations);

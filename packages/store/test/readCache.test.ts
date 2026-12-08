@@ -3,7 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber, RepoConfig } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { MAX_ROW_BYTES } from "../src/internal.ts";
+import { MAX_ROW_BYTES, rowOverhead } from "../src/internal.ts";
 import {
   emptyRepoReads,
   fresh,
@@ -473,7 +473,10 @@ describe("ReadCache", () => {
       const big = repo([], { name: "r" }, [Option.some("y".repeat(MAX_ROW_BYTES + 1))]);
       const e = yield* Effect.flip(cache.saveRepositoryRead(0, big, T0));
       expect([e._tag, e.table]).toEqual(["StoreError", "gh_repo_reads"]);
-      expect(e.bytes).toBe(MAX_ROW_BYTES + 1);
+      // The part's whole record: its text, its name and the header.
+      expect(e.bytes).toBe(
+        MAX_ROW_BYTES + 1 + "codeowners:0".length + rowOverhead("gh_repo_reads"),
+      );
       expect((yield* cache.githubReads(T0)).repository).toEqual(Option.none());
       // A PR's node alone can pass it too.
       const pr = yield* Effect.flip(

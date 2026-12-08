@@ -27,8 +27,12 @@ export default class ProbeWorker extends Cloudflare.Worker<ProbeWorker>()(
   { main: import.meta.url },
   Effect.gen(function* () {
     const probes = yield* StoreProbe;
-    const secret = yield* Config.Redacted(SECRET);
-    if ((yield* Alchemy.ALCHEMY_PHASE) === "plan" && Redacted.value(secret).length < 32) {
+    const secret = yield* Config.Redacted(SECRET).pipe(
+      Config.withDefault(Redacted.make("")),
+    );
+    // Too short to be a secret: the deploy fails, and a running Worker refuses every request.
+    const usable = Redacted.value(secret).length >= 32;
+    if ((yield* Alchemy.ALCHEMY_PHASE) === "plan" && !usable) {
       return yield* Effect.die(`${SECRET} must be a random string of 32 characters or more`);
     }
     const notFound = HttpServerResponse.text("not found", { status: 404 });
@@ -38,7 +42,12 @@ export default class ProbeWorker extends Cloudflare.Worker<ProbeWorker>()(
         const path = new URL(request.url, "http://probe").pathname;
         const given = request.headers.authorization ?? "";
         const expected = `Bearer ${Redacted.value(secret)}`;
-        if (request.method !== "POST" || path !== "/probe" || !(yield* same(given, expected))) {
+        if (
+          !usable ||
+          request.method !== "POST" ||
+          path !== "/probe" ||
+          !(yield* same(given, expected))
+        ) {
           return notFound;
         }
         const report = yield* probes.getByName("store-probe").probe();

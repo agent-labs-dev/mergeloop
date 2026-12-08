@@ -54,6 +54,7 @@ describe("Migrations", () => {
         "review_findings",
         "review_questions",
         "reviews",
+        "sticky_comments",
         "wakeups",
       ]);
     }).pipe(Effect.provide(Sqlite)),

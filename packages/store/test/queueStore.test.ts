@@ -6,6 +6,13 @@ import { QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { Stores, T0 } from "./support.ts";
 
+const write = (pr: number, op: unknown, critical = false, trunk = "main") => ({
+  trunk: Option.some(trunk),
+  pr,
+  critical,
+  op,
+});
+
 describe("QueueStore", () => {
   it.effect("theEarliestWakeupIsTheAlarm", () =>
     Effect.gen(function* () {
@@ -47,7 +54,7 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("aJobStartsAndReportsOnce", () =>
+  it.effect("aJobStartsAndFinishesOnce", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;
       const job = {
@@ -58,17 +65,24 @@ describe("QueueStore", () => {
         startedAt: T0,
         deadline: T0 + 10,
       };
-      expect(yield* q.startJob(job)).toBe(true);
-      // A replayed start attaches to the same job.
-      expect(yield* q.startJob({ ...job, startedAt: T0 + 5 })).toBe(false);
+      expect(yield* q.addJob(job)).toBe(true);
+      // A replayed step finds its job as the first left it.
+      expect(yield* q.addJob({ ...job, startedAt: T0 + 5 })).toBe(false);
+      expect(Option.map(yield* q.job("j1"), (j) => j.started)).toEqual(Option.some(false));
+      yield* q.jobStarted("j1");
       expect(yield* q.finishJob("j1", { event: "Rebased" }, T0 + 3)).toBe(true);
       // A second report, as a timeout racing the result, is dropped.
       expect(yield* q.finishJob("j1", { error: "timed out" }, T0 + 11)).toBe(false);
       expect(yield* q.finishJob("never", {}, T0)).toBe(false);
       const read = yield* q.job("j1");
-      expect(Option.map(read, (j) => [j.startedAt, j.result])).toEqual(
-        Option.some([T0, Option.some({ event: "Rebased" })]),
+      expect(Option.map(read, (j) => [j.started, j.startedAt, j.result, j.finishedAt])).toEqual(
+        Option.some([true, T0, Option.some({ event: "Rebased" }), Option.some(T0 + 3)]),
       );
+      // Pruned once long finished; one still running stays.
+      yield* q.addJob({ ...job, id: "j2" });
+      expect(yield* q.pruneJobs(T0 + 3)).toBe(0);
+      expect(yield* q.pruneJobs(T0 + 4)).toBe(1);
+      expect(Option.isSome(yield* q.job("j2"))).toBe(true);
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -76,27 +90,52 @@ describe("QueueStore", () => {
     Effect.gen(function* () {
       const q = yield* QueueStore;
       const repo = yield* RepoStore;
-      yield* q.enqueue({ op: 1 }, T0);
-      yield* q.enqueue({ op: 2 }, T0);
+      yield* q.enqueue(write(1, { op: 1 }), T0);
+      yield* q.enqueue(write(2, { op: 2 }, true), T0);
       const failed = yield* repo
-        .transaction(Effect.andThen(q.enqueue({ op: 3 }, T0), Effect.fail("cut short")))
+        .transaction(Effect.andThen(q.enqueue(write(3, { op: 3 }), T0), Effect.fail("cut short")))
         .pipe(Effect.flip);
       expect(failed).toBe("cut short");
-      const ops = yield* q.outbox;
-      expect(ops.map((o) => o.op)).toEqual([{ op: 1 }, { op: 2 }]);
+      const ops = yield* q.outbox(10);
+      expect(ops.map((o) => [o.op, o.critical, o.attempts])).toEqual([
+        [{ op: 1 }, false, 0],
+        [{ op: 2 }, true, 0],
+      ]);
+      yield* q.retry(ops[1]?.seq ?? 0, T0 + 30);
       yield* q.done(ops[0]?.seq ?? 0);
-      expect((yield* q.outbox).map((o) => o.op)).toEqual([{ op: 2 }]);
+      expect((yield* q.outbox(10)).map((o) => [o.op, o.attempts, o.nextAt])).toEqual([
+        [{ op: 2 }, 1, T0 + 30],
+      ]);
+      expect((yield* q.outbox(0)).length).toBe(0);
+      // A critical write holds its own lane, and every lane's tick, not another lane.
+      expect(yield* q.criticalPending(Option.some("main"))).toEqual(Option.some(T0 + 30));
+      expect(yield* q.criticalPending(Option.none())).toEqual(Option.some(T0 + 30));
+      expect(yield* q.criticalPending(Option.some("release"))).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("aFailingJobKeepsItsFirstFailureUntilCleared", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;
-      expect(yield* q.failing("main", 1, T0)).toBe(T0);
-      expect(yield* q.failing("main", 1, T0 + 100)).toBe(T0);
-      expect(yield* q.failing("release", 1, T0 + 100)).toBe(T0 + 100);
+      expect(yield* q.failingSince("main", 1)).toEqual(Option.none());
+      yield* q.noteFailing("main", 1, T0);
+      yield* q.noteFailing("main", 1, T0 + 100);
+      yield* q.noteFailing("release", 1, T0 + 100);
+      expect(yield* q.failingSince("main", 1)).toEqual(Option.some(T0));
+      expect(yield* q.failingSince("release", 1)).toEqual(Option.some(T0 + 100));
       yield* q.clearFailing("main", 1);
-      expect(yield* q.failing("main", 1, T0 + 200)).toBe(T0 + 200);
+      expect(yield* q.failingSince("main", 1)).toEqual(Option.none());
+      expect(yield* q.pruneFailing(T0 + 101)).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aStickyCommentKeepsItsId", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      expect(yield* q.stickyComment(1)).toEqual(Option.none());
+      yield* q.setStickyComment(1, 42);
+      yield* q.setStickyComment(1, 43);
+      expect(yield* q.stickyComment(1)).toEqual(Option.some(43));
     }).pipe(Effect.provide(Stores)),
   );
 });

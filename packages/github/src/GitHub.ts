@@ -244,12 +244,18 @@ export class GitHub extends Context.Service<
       number: PrNumber,
       label: string,
     ) => Effect.Effect<void, GitHubError>;
-    /** Writes the status comment: edits the one MergeLoop posted before, or posts it. */
+    /**
+     * Writes the status comment and returns its id: edits comment `known`, which the caller kept
+     * from before, while it is MergeLoop's and still there; else the one MergeLoop posted before,
+     * found by its marker, oldest first; else posts it. A caller that keeps the id never posts a
+     * second comment on a replay whose listing does not show the first yet.
+     */
     readonly stickyComment: (
       repo: RepoName,
       number: PrNumber,
       body: string,
-    ) => Effect.Effect<void, GitHubError>;
+      known: Option.Option<number>,
+    ) => Effect.Effect<number, GitHubError>;
     /** The messages of every commit on PR `number`, oldest first. */
     readonly commitMessages: (
       repo: RepoName,

@@ -174,8 +174,8 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
  * so a step that an eviction cut short runs again from what the last one committed.
  */
 export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
-  // Every timer of the queue, by what it wakes: `tick`, `lane:<trunk>`, `outbox`. The object's
-  // one alarm is the earliest `at`.
+  // Every timer of the queue, by what it wakes: `tick`, `lane:<trunk>`, `wake`, `results`,
+  // `outbox`. The object's one alarm is the earliest `at`.
   `CREATE TABLE wakeups (
     key TEXT PRIMARY KEY,
     at INTEGER NOT NULL
@@ -190,7 +190,8 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 
   // A sandbox job, under an id fixed before it starts, so a replayed start attaches to it.
-  // `result` is NULL until the job reports, or its deadline passes.
+  // `started` once the sandbox took it; `result` NULL until it reports or its deadline passes,
+  // and then never written again.
   `CREATE TABLE jobs (
     id TEXT PRIMARY KEY,
     trunk TEXT NOT NULL,
@@ -198,15 +199,23 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
     spec TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     deadline INTEGER NOT NULL,
+    started INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0, 1)),
     result TEXT,
     finished_at INTEGER
   ) STRICT`,
+  "CREATE INDEX jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL",
 
-  // GitHub writes a step decided on, in order, made once its transaction commits. A row goes
-  // once its write is done: a write cut short is made again, so each must be idempotent.
+  // GitHub writes a step decided on, made once its transaction commits, in `seq` order. A row
+  // goes once its write is done or given up. `critical` writes decide whether a PR is queued:
+  // the lane of `trunk` (every lane, when NULL) reads nothing they change until they are done.
   `CREATE TABLE outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    trunk TEXT,
+    pr INTEGER NOT NULL,
+    critical INTEGER NOT NULL CHECK (critical IN (0, 1)),
     op TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL,
     at INTEGER NOT NULL
   ) STRICT`,
 
@@ -216,6 +225,12 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
     pr INTEGER NOT NULL,
     since INTEGER NOT NULL,
     PRIMARY KEY (trunk, pr)
+  ) STRICT`,
+
+  // The status comment MergeLoop keeps on each PR, once it exists: edited by its id after.
+  `CREATE TABLE sticky_comments (
+    pr INTEGER PRIMARY KEY,
+    comment_id INTEGER NOT NULL
   ) STRICT`,
 ];
 

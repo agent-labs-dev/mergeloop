@@ -353,6 +353,36 @@ describe("crash safety", () => {
     );
   }
 
+  for (const scenario of scenarios) {
+    it.effect(`${scenario.name}: an eviction at each commit changes nothing`, () =>
+      Effect.gen(function* () {
+        const whole = yield* play(scenario);
+        expect(whole.run.commits).toBeGreaterThan(0);
+        for (let at = 1; at <= whole.run.commits; at++) {
+          const cut = yield* play(scenario, (run) => {
+            run.commitFault = at;
+          });
+          const what = `commit ${at}`;
+          expect(cut.run.evictions, what).toBe(1);
+          const evicted = cut.run.evictedCall;
+          const comments = (
+            evicted?.[0] === "stickyComment"
+              ? withoutRepeat(cut.outcome.comments, whole.outcome.comments, evicted.slice(1, 3))
+              : cut.outcome.comments
+          ) as Outcome["comments"];
+          const log = withoutRepeat(cut.run.gh.log, whole.run.gh.log, evicted);
+          if (scenario.lanes === true) {
+            expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
+            expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
+          } else {
+            expect({ ...cut.outcome, comments }, what).toEqual(whole.outcome);
+            expect(log, what).toEqual(whole.run.gh.log);
+          }
+        }
+      }),
+    );
+  }
+
   it.effect("twoEvictionsInOneRunChangeNothing", () =>
     Effect.gen(function* () {
       const [scenario] = scenarios;

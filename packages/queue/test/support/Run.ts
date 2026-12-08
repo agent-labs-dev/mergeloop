@@ -96,6 +96,8 @@ export class Run {
   /** How long a step evicted waits before its replay: a Durable Object restarted later. */
   replayDelay = 0;
   commits = 0;
+  /** The last call since the last commit, as the write log has it. */
+  private lastCall: ReadonlyArray<unknown> | undefined;
 
   constructor(readonly gh: Fake) {
     this.rebase = new Scripted(gh);
@@ -127,6 +129,7 @@ export class Run {
             : Array.isArray(this.fault)
               ? this.fault
               : [this.fault as Fault];
+        this.lastCall = [name, ...args.slice(1)];
         const fault = faults.find((f) => f.at === n);
         if (fault?.when === "before") return Effect.die(new Evicted(n));
         if (fault?.when === "after") {
@@ -174,9 +177,16 @@ export class Run {
     const commit = Layer.succeed(BeforeCommit, () =>
       Effect.suspend(() => {
         this.commits += 1;
-        return this.commits === this.commitFault
-          ? Effect.die(new Evicted(-this.commits))
-          : Effect.void;
+        const last = this.lastCall;
+        this.lastCall = undefined;
+        if (this.commits !== this.commitFault) return Effect.void;
+        // GitHub took the step's calls, whose answers the eviction lost: as after a call, its
+        // replay may repeat the last of them, once.
+        if (last !== undefined) {
+          this.gh.tolerate = JSON.stringify(last);
+          this.evictedCall = last;
+        }
+        return Effect.die(new Evicted(-this.commits));
       }),
     );
     const env = Layer.mergeAll(

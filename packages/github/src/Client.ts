@@ -1,9 +1,13 @@
 // The HTTP client: `GitHub` and `Reads` over GitHub's REST and GraphQL APIs, as one installation.
 // `crates/github/src` and its mapping onto the queue's trait in `crates/mergepatrol/src/github.rs`.
 //
-// It needs an `HttpClient` (`FetchHttpClient.layer` on Workers) and `Tokens`. Every HTTP request
-// it sends, a retry or a token mint too, counts in `RequestCount`: `countRequests` measures a call.
+// It needs an `HttpClient` (`FetchHttpClient.layer` on Workers), `Tokens`, and the `App`, which
+// signs the two reads `rerunFailedJobs` makes as the App itself. Every HTTP request it sends, a
+// retry, a redirect hop or a token mint too, counts in `RequestCount`: `countRequests` measures a
+// call, and caps it.
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { App } from "./auth/Tokens.ts";
 import { GitHub } from "./GitHub.ts";
 import { Api } from "./http/Api.ts";
 import { Reads } from "./Reads.ts";
@@ -13,8 +17,10 @@ import { writes } from "./writes/index.ts";
 
 const github = Layer.effect(
   GitHub,
-  Api.useSync((api) =>
-    GitHub.of({
+  Effect.gen(function* () {
+    const api = yield* Api;
+    const app = yield* App;
+    return GitHub.of({
       installationId: api.installationId,
       configFile: (repo) => R.configFile(api, repo),
       snapshot: (repo, labels) => R.snapshot(api, repo, labels),
@@ -39,9 +45,9 @@ const github = Layer.effect(
       commitMessages: (repo, number) => R.commitMessages(api, repo, number),
       prBody: (repo, number) => R.prBody(api, repo, number),
       unresolvedThreads: (repo, number) => R.unresolvedThreads(api, repo, number),
-      ...writes(api),
-    }),
-  ),
+      ...writes(api, app),
+    });
+  }),
 );
 
 const reads = Layer.effect(

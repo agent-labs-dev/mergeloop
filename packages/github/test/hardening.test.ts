@@ -9,7 +9,6 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { App, revokeToken, type Token, Tokens } from "../src/auth/Tokens.ts";
-import * as Client from "../src/Client.ts";
 import * as Checks from "../src/checks.ts";
 import { isBudgetExceeded } from "../src/errors.ts";
 import { GitHub } from "../src/GitHub.ts";
@@ -20,6 +19,7 @@ import { appLayer } from "./support/app.ts";
 import {
   answeredBy,
   type Call,
+  clientLayer,
   expectNoSecret,
   INSTALLATION_TOKEN,
   repo,
@@ -216,7 +216,7 @@ describe("hardening", () => {
       return answer(call, mints);
     });
     const tokens = Tokens.layerMemory(1).pipe(Layer.provide(appLayer(fake.http)));
-    const layer = Client.layer.pipe(Layer.provide(tokens), Layer.provide(fake.http));
+    const layer = clientLayer(fake.http, tokens);
     return { ...fake, layer, tokens, mints: () => mints };
   };
 
@@ -348,10 +348,7 @@ describe("hardening", () => {
         }));
         return ok(JSON.stringify({ total_count: page * 100 + 1, workflow_runs: runs }));
       });
-      const layer = Client.layer.pipe(
-        Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-        Layer.provide(fake.http),
-      );
+      const layer = clientLayer(fake.http);
       const e = yield* Effect.flip(
         GitHub.use((gh) => gh.workflowsRunning(repo(), "abc")).pipe(Effect.provide(layer)),
       );
@@ -366,10 +363,7 @@ describe("hardening", () => {
       const fake = answeredBy(() =>
         ok(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ filename: `src/${i}.ts` })))),
       );
-      const layer = Client.layer.pipe(
-        Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-        Layer.provide(fake.http),
-      );
+      const layer = clientLayer(fake.http);
       const under = yield* GitHub.use((gh) => gh.changesUnder(repo(), 7, "infra/")).pipe(
         Effect.provide(layer),
       );
@@ -500,10 +494,7 @@ describe("hardening", () => {
             : Effect.succeed(HttpClientResponse.fromWeb(request, new Response('{"body":"b"}')));
         }),
       );
-      const layer = Client.layer.pipe(
-        Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-        Layer.provide(Layer.succeed(HttpClient.HttpClient, hanging)),
-      );
+      const layer = clientLayer(Layer.succeed(HttpClient.HttpClient, hanging));
       const fiber = yield* Effect.forkChild(
         GitHub.use((gh) => gh.prBody(repo(), 7)).pipe(Effect.provide(layer)),
       );
@@ -593,10 +584,7 @@ describe("hardening", () => {
       let failures = 0;
       for (const status of [401, 403, 404, 422, 451]) {
         const fake = answeredBy(() => [status, "", '{"message":"no"}']);
-        const layer = Client.layer.pipe(
-          Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-          Layer.provide(fake.http),
-        );
+        const layer = clientLayer(fake.http);
         for (const read of reads) {
           const exit = yield* Effect.exit(GitHub.use(read).pipe(Effect.provide(layer)));
           if (exit._tag === "Failure") {

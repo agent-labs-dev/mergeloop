@@ -591,16 +591,4 @@ describe("repo reads", () => {
       );
     }),
   );
-
-  // Not in the Rust suite: a write fails until the write ticket ports it.
-  it.effect("aWriteIsNotImplementedYet", () =>
-    Effect.gen(function* () {
-      const { effect, calls } = withGitHub([], (gh) => gh.addLabel(repo(), 7, "mp"));
-      expect(yield* Effect.flip(effect)).toMatchObject({
-        _tag: "GitHubFailed",
-        reason: "not implemented: addLabel",
-      });
-      expect(calls.length).toBe(0);
-    }),
-  );
 });

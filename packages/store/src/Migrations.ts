@@ -67,12 +67,15 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     PRIMARY KEY (pr, label)
   ) STRICT`,
 
-  // What the queue last read of the repo from GitHub. One row, once the queue reads the repo;
-  // `changes` counts the changes webhooks marked.
+  // What the queue last read of the repo from GitHub: one row, there for the life of the
+  // database, so its counters only grow. `changes` counts the changes webhooks marked. Every PR
+  // or value counter pruned was below `pruned_below`, and rows made since start there: a read
+  // that began before a prune can never match a counter made after it.
   `CREATE TABLE gh_repo (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     changes INTEGER NOT NULL DEFAULT 0,
     changed_at INTEGER,
+    pruned_below INTEGER NOT NULL DEFAULT 0,
     config_read INTEGER,
     config_read_at INTEGER,
     config TEXT,
@@ -82,6 +85,9 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     labels TEXT,
     repository TEXT
   ) STRICT`,
+  "INSERT INTO gh_repo (id) VALUES (1)",
+  `CREATE TRIGGER gh_repo_stays BEFORE DELETE ON gh_repo
+    BEGIN SELECT RAISE(ABORT, 'gh_repo keeps its row: prune clears its reads'); END`,
   `CREATE TABLE gh_prs (
     number INTEGER PRIMARY KEY,
     changes INTEGER NOT NULL DEFAULT 1,
@@ -136,8 +142,10 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX reviews_todo ON reviews (id) WHERE status IN ('pending', 'running')",
   "CREATE INDEX reviews_recent ON reviews (created_at)",
 
-  // A review's questions, in the order asked: `position` 1, 2, … and `id` `q1`, `q2`, ….
+  // A review's questions: `position` 1, 2, … and `id` `q1`, `q2`, … in the review's order;
+  // `seq` in the order asked, across reviews.
   `CREATE TABLE review_questions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
     review INTEGER NOT NULL REFERENCES reviews (id),
     position INTEGER NOT NULL,
     id TEXT NOT NULL,
@@ -146,7 +154,7 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     asked_by TEXT NOT NULL,
     answer TEXT,
     error TEXT,
-    PRIMARY KEY (review, position)
+    UNIQUE (review, position)
   ) STRICT`,
   "CREATE INDEX review_questions_open ON review_questions (review) WHERE answer IS NULL AND error IS NULL",
 ];
@@ -156,8 +164,32 @@ export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
 };
 
-/** Brings the database up to date: the migrations it has not run yet, by id and name. */
-export const migrate = Migrator.make({})({
-  loader: Migrator.fromRecord(migrations),
-  table: "migrations",
+/**
+ * Turns on foreign keys for the connection, and fails if they stay off: `review_questions.review`
+ * must not be a constraint that does nothing. `node:sqlite` and D1 have them on already, and then
+ * nothing is set. Run outside a transaction, where the pragma is a no-op.
+ */
+export const enforceForeignKeys = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const on = Effect.map(
+    sql.unsafe<{ foreign_keys: number }>("PRAGMA foreign_keys"),
+    (rows) => rows[0]?.foreign_keys === 1,
+  );
+  if (yield* on) return;
+  yield* sql.unsafe("PRAGMA foreign_keys = ON");
+  if (!(yield* on)) {
+    return yield* new Migrator.MigrationError({
+      kind: "Failed",
+      message: "SQLite does not enforce foreign keys on this connection",
+    });
+  }
 });
+
+/**
+ * Brings the database up to date: the migrations it has not run yet, by id and name. Run it at
+ * startup, before any store call.
+ */
+export const migrate = Effect.andThen(
+  enforceForeignKeys,
+  Migrator.make({})({ loader: Migrator.fromRecord(migrations), table: "migrations" }),
+);

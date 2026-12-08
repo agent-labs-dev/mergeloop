@@ -5,6 +5,7 @@ import { Lane, type PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type ExitQuery, RepoStore } from "../src/RepoStore.ts";
+import type { StoreError } from "../src/StoreError.ts";
 import { exec, HOUR, Stores, T0 } from "./support.ts";
 
 const summary = (overrides: Partial<Lane.PrSummary> = {}): Lane.PrSummary => ({
@@ -240,6 +241,8 @@ describe("RepoStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  // A deliberate choice, not parity: production Postgres sorts by its locale collation
+  // (`a, b, B, é`); the store sorts by code point.
   it.effect("lanesSortByCodePoint", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;
@@ -286,6 +289,68 @@ describe("RepoStore", () => {
       yield* store.setMeta("repo", "o/r");
       yield* store.setMeta("repo", "o/renamed");
       expect(yield* store.meta("repo")).toEqual(Option.some("o/renamed"));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aNegativeOrFractionalLimitIsRefused", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      yield* store.record(1, "enqueued", "", T0);
+      // SQLite reads `LIMIT -1` as no limit; Postgres refused it, and Rust took a `u32`.
+      const calls: ReadonlyArray<Effect.Effect<unknown, StoreError>> = [
+        store.events(Option.none(), -1),
+        store.events(Option.some(1), 1.5),
+        store.exits({ ...query, limit: -1 }, T0),
+        store.record(1, "fix", "", T0 + 0.5),
+      ];
+      for (const refused of calls) {
+        const e = yield* Effect.flip(refused);
+        expect([e._tag, e.message]).toEqual(["StoreError", expect.stringContaining("integer")]);
+      }
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aLanePastTheSizeLimitIsRefusedBeforeItIsWritten", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const [lane] = Lane.sync(Lane.emptyLane, [
+        { ...candidate(1), summary: summary({ title: "t".repeat(8_000_000) }) },
+      ]);
+      const e = yield* Effect.flip(store.saveLane("main", lane));
+      expect([e._tag, e.table]).toEqual(["StoreError", "lanes"]);
+      expect(e.bytes).toBeGreaterThan(8_000_000);
+      expect(yield* store.lanes).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("onePrsEventsAndExitsReadByTheirIndex", () =>
+    Effect.gen(function* () {
+      const plan = (q: string, ...params: ReadonlyArray<string | number>) =>
+        Effect.map(exec(`EXPLAIN QUERY PLAN ${q}`, ...params), (rows) =>
+          (rows as ReadonlyArray<{ detail: string }>).map((r) => r.detail).join("\n"),
+        );
+      // The statements `events` and `exits` run for one PR.
+      expect(
+        yield* plan(
+          "SELECT pr, at, kind, message FROM events WHERE pr = ? ORDER BY seq DESC LIMIT ?",
+          1,
+          10,
+        ),
+      ).toContain("events_by_pr");
+      expect(
+        yield* plan(
+          `SELECT seq FROM exits WHERE 1 = 1 AND outcome IN (SELECT value FROM json_each(?))
+           AND pr = ? ORDER BY seq DESC LIMIT ?`,
+          '["merged"]',
+          1,
+          10,
+        ),
+      ).toContain("exits_by_pr");
+      // A filter left out is no `? IS NULL OR` the planner must see through.
+      const store = yield* RepoStore;
+      yield* store.record(1, "enqueued", "", T0);
+      yield* store.record(2, "enqueued", "", T0);
+      expect((yield* store.events(Option.some(2), 10)).map((e) => e.pr)).toEqual([2]);
     }).pipe(Effect.provide(Stores)),
   );
 });

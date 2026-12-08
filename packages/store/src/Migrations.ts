@@ -207,17 +207,22 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
 
   // GitHub writes a step decided on, made once its transaction commits, in `seq` order. A row
   // goes once its write is done or given up. `critical` writes decide whether a PR is queued:
-  // the lane of `trunk` (every lane, when NULL) reads nothing they change until they are done.
+  // the lane of `trunk` (the repo's tick, when NULL) reads nothing they change until they are
+  // done. `grp` holds the writes of one decision on one PR: given one up, the rest go with it.
   `CREATE TABLE outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     trunk TEXT,
     pr INTEGER NOT NULL,
+    grp TEXT NOT NULL,
     critical INTEGER NOT NULL CHECK (critical IN (0, 1)),
     op TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER NOT NULL,
     at INTEGER NOT NULL
   ) STRICT`,
+  "CREATE INDEX outbox_due ON outbox (next_at, seq)",
+  "CREATE INDEX outbox_by_pr ON outbox (pr, critical, seq)",
+  "CREATE INDEX outbox_by_group ON outbox (grp, seq)",
 
   // Since when the job of a PR has been failing on errors outside it.
   `CREATE TABLE job_errors (

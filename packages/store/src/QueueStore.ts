@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { bit, naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
+import { bit, naturals, noNul, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
 
 export interface Wakeup {
@@ -36,6 +36,8 @@ export interface OutboxEntry {
   /** The lane it belongs to; `None` for the repo's. */
   readonly trunk: Option.Option<string>;
   readonly pr: number;
+  /** The decision it is part of, with the PR's other writes of it. */
+  readonly group: string;
   readonly critical: boolean;
   readonly op: unknown;
   /** How many times it failed. */
@@ -60,11 +62,33 @@ type OutboxRow = {
   seq: number;
   trunk: string | null;
   pr: number;
+  grp: string;
   critical: number;
   op: string;
   attempts: number;
   next_at: number;
 };
+
+/**
+ * A write that may go first: no earlier write of its PR and class is left, and a best-effort one
+ * waits for its group's critical writes, which make what it says true.
+ */
+const FIRST_OF_ITS_KIND = `NOT EXISTS (SELECT 1 FROM outbox e
+    WHERE e.pr = o.pr AND e.critical = o.critical AND e.seq < o.seq)
+  AND (o.critical = 1 OR NOT EXISTS (SELECT 1 FROM outbox e
+    WHERE e.grp = o.grp AND e.critical = 1 AND e.seq < o.seq))`;
+
+const outboxEntry = (r: OutboxRow): Effect.Effect<OutboxEntry, StoreError> =>
+  Effect.map(parseJson(r.op, "outbox op"), (op) => ({
+    seq: r.seq,
+    trunk: option(r.trunk),
+    pr: r.pr,
+    group: r.grp,
+    critical: r.critical === 1,
+    op,
+    attempts: r.attempts,
+    nextAt: r.next_at,
+  }));
 
 const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
   Effect.gen(function* () {
@@ -139,21 +163,36 @@ export class QueueStore extends Context.Service<
       write: {
         readonly trunk: Option.Option<string>;
         readonly pr: number;
+        readonly group: string;
         readonly critical: boolean;
         readonly op: unknown;
       },
       now: number,
     ) => Effect.Effect<void, StoreError>;
-    /** Up to `limit` writes left to make, in order. */
+    /** Up to `limit` writes left to make, in order, due or not. */
     readonly outbox: (limit: number) => Effect.Effect<ReadonlyArray<OutboxEntry>, StoreError>;
     /**
-     * Whether a critical write is left that `trunk`'s lane must see made before it reads GitHub:
-     * one of that lane's, or of the repo's. With `None`, of any lane. When the earliest of them is
-     * due again.
+     * Up to `limit` writes that can be made at `now`, in order: due, and first of their PR's
+     * writes of their class; a best-effort write, also after its group's critical writes.
+     */
+    readonly due: (
+      now: number,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<OutboxEntry>, StoreError>;
+    /** When the first write that can be made next is due, if any is left. */
+    readonly nextWrite: Effect.Effect<Option.Option<number>, StoreError>;
+    /** Gives up the writes of `group` after `seq`: how many. */
+    readonly abandon: (group: string, seq: number) => Effect.Effect<number, StoreError>;
+    /**
+     * Whether a critical write is left that a step must see made before it reads GitHub: with
+     * `Some(trunk)`, one of that lane's; with `None`, one of the repo's own, which the tick reads.
+     * When the earliest of them is due again.
      */
     readonly criticalPending: (
       trunk: Option.Option<string>,
     ) => Effect.Effect<Option.Option<number>, StoreError>;
+    /** Whether any critical write is left, of any lane or of the repo. */
+    readonly criticalLeft: Effect.Effect<boolean, StoreError>;
     /** The write `seq` is made, or given up. */
     readonly done: (seq: number) => Effect.Effect<void, StoreError>;
     /** The write `seq` failed: once more, not before `nextAt`. */
@@ -177,6 +216,19 @@ export class QueueStore extends Context.Service<
     /** The id of the status comment on PR `pr`, once it exists. */
     readonly stickyComment: (pr: number) => Effect.Effect<Option.Option<number>, StoreError>;
     readonly setStickyComment: (pr: number, id: number) => Effect.Effect<void, StoreError>;
+    /**
+     * Lets go the status comment ids of the PRs that left the queue before `before` and have not
+     * joined it since: how many.
+     */
+    readonly pruneStickyComments: (before: number) => Effect.Effect<number, StoreError>;
+
+    /** Deletes the label head `label` of PR `pr`. */
+    readonly clearLabelHead: (pr: number, label: string) => Effect.Effect<void, StoreError>;
+    /** Deletes the label heads under `prefix` of every PR but those of `keep`: how many. */
+    readonly pruneLabelHeads: (
+      prefix: string,
+      keep: ReadonlyArray<number>,
+    ) => Effect.Effect<number, StoreError>;
   }
 >()("@mergeloop/store/QueueStore") {
   static readonly layer = Layer.effect(
@@ -291,38 +343,54 @@ export class QueueStore extends Context.Service<
             yield* naturals({ now, pr: write.pr });
             const json = yield* stringify(write.op, "outbox op");
             const trunk = Option.getOrNull(write.trunk);
-            yield* fits("outbox", { trunk, op: json });
-            yield* sql`INSERT INTO outbox (trunk, pr, critical, op, next_at, at)
-              VALUES (${trunk}, ${write.pr}, ${bit(write.critical)}, ${json}, ${now}, ${now})`;
+            yield* fits("outbox", { trunk, grp: write.group, op: json });
+            yield* sql`INSERT INTO outbox (trunk, pr, grp, critical, op, next_at, at)
+              VALUES (${trunk}, ${write.pr}, ${write.group}, ${bit(write.critical)}, ${json},
+                ${now}, ${now})`;
           }).pipe(wrap("enqueue write")),
         outbox: (limit) =>
           Effect.gen(function* () {
             yield* naturals({ limit });
-            const rows =
-              yield* sql<OutboxRow>`SELECT seq, trunk, pr, critical, op, attempts, next_at
+            const rows = yield* sql<OutboxRow>`SELECT seq, trunk, pr, grp, critical, op, attempts,
+                next_at
               FROM outbox ORDER BY seq LIMIT ${limit}`;
-            return yield* Effect.forEach(rows, (r) =>
-              Effect.map(parseJson(r.op, "outbox op"), (op) => ({
-                seq: r.seq,
-                trunk: option(r.trunk),
-                pr: r.pr,
-                critical: r.critical === 1,
-                op,
-                attempts: r.attempts,
-                nextAt: r.next_at,
-              })),
-            );
+            return yield* Effect.forEach(rows, outboxEntry);
           }).pipe(wrap("read outbox")),
+        due: (now, limit) =>
+          Effect.gen(function* () {
+            yield* naturals({ now, limit });
+            const rows = yield* sql<OutboxRow>`SELECT o.seq, o.trunk, o.pr, o.grp, o.critical, o.op,
+                o.attempts, o.next_at
+              FROM outbox o
+              WHERE o.next_at <= ${now} AND ${sql.literal(FIRST_OF_ITS_KIND)}
+              ORDER BY o.seq LIMIT ${limit}`;
+            return yield* Effect.forEach(rows, outboxEntry);
+          }).pipe(wrap("read due writes")),
+        nextWrite: sql<{ at: number | null }>`SELECT min(o.next_at) AS at FROM outbox o
+          WHERE ${sql.literal(FIRST_OF_ITS_KIND)}`.pipe(
+          Effect.map((rows) => option(rows[0]?.at)),
+          wrap("read next write"),
+        ),
+        abandon: (group, seq) =>
+          sql<{ seq: number }>`DELETE FROM outbox WHERE grp = ${group} AND seq > ${seq}
+            RETURNING seq`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("abandon writes"),
+          ),
         criticalPending: (trunk) =>
           Option.match(trunk, {
             onNone: () => sql<{ at: number | null }>`SELECT min(next_at) AS at FROM outbox
-              WHERE critical = 1`,
+              WHERE critical = 1 AND trunk IS NULL`,
             onSome: (t) => sql<{ at: number | null }>`SELECT min(next_at) AS at FROM outbox
-              WHERE critical = 1 AND (trunk IS NULL OR trunk = ${t})`,
+              WHERE critical = 1 AND trunk = ${t}`,
           }).pipe(
             Effect.map((rows) => option(rows[0]?.at)),
             wrap("read critical writes"),
           ),
+        criticalLeft: sql<{ n: number }>`SELECT count(*) AS n FROM outbox WHERE critical = 1`.pipe(
+          Effect.map((rows) => (rows[0]?.n ?? 0) > 0),
+          wrap("read critical writes"),
+        ),
         done: (seq) =>
           sql`DELETE FROM outbox WHERE seq = ${seq}`.pipe(Effect.asVoid, wrap("finish write")),
         retry: (seq, nextAt) =>
@@ -368,6 +436,31 @@ export class QueueStore extends Context.Service<
             yield* sql`INSERT INTO sticky_comments (pr, comment_id) VALUES (${pr}, ${id})
               ON CONFLICT (pr) DO UPDATE SET comment_id = excluded.comment_id`;
           }).pipe(wrap("save sticky comment")),
+        pruneStickyComments: (before) =>
+          sql<{ pr: number }>`DELETE FROM sticky_comments WHERE pr IN (
+              SELECT x.pr FROM (SELECT pr, max(at) AS left_at FROM exits GROUP BY pr) x
+              WHERE x.left_at < ${before}
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.pr = x.pr
+                  AND e.kind = 'enqueued' AND e.at > x.left_at)
+            ) RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("prune sticky comments"),
+          ),
+
+        clearLabelHead: (pr, label) =>
+          sql`DELETE FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
+            Effect.asVoid,
+            wrap("clear label head"),
+          ),
+        pruneLabelHeads: (prefix, keep) =>
+          Effect.gen(function* () {
+            yield* noNul("label prefix", prefix);
+            const rows = yield* sql<{ pr: number }>`DELETE FROM label_heads
+              WHERE substr(label, 1, length(${prefix})) = ${prefix}
+                AND pr NOT IN (SELECT value FROM json_each(${JSON.stringify(keep)}))
+              RETURNING pr`;
+            return rows.length;
+          }).pipe(wrap("prune label heads")),
       });
     }),
   );

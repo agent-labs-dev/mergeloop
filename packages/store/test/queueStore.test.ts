@@ -1,14 +1,16 @@
 // The queue's step state: what a replayed step must find as the last commit left it.
 import { describe, expect, it } from "@effect/vitest";
+import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { Stores, T0 } from "./support.ts";
 
-const write = (pr: number, op: unknown, critical = false, trunk = "main") => ({
+const write = (pr: number, op: unknown, critical = false, trunk = "main", group = `g${pr}`) => ({
   trunk: Option.some(trunk),
   pr,
+  group,
   critical,
   op,
 });
@@ -107,10 +109,74 @@ describe("QueueStore", () => {
         [{ op: 2 }, 1, T0 + 30],
       ]);
       expect((yield* q.outbox(0)).length).toBe(0);
-      // A critical write holds its own lane, and every lane's tick, not another lane.
+      // A lane's critical write holds that lane, not another, nor the repo's tick.
       expect(yield* q.criticalPending(Option.some("main"))).toEqual(Option.some(T0 + 30));
-      expect(yield* q.criticalPending(Option.none())).toEqual(Option.some(T0 + 30));
+      expect(yield* q.criticalPending(Option.none())).toEqual(Option.none());
       expect(yield* q.criticalPending(Option.some("release"))).toEqual(Option.none());
+      yield* q.enqueue({ ...write(5, { op: 5 }, true), trunk: Option.none() }, T0);
+      expect(yield* q.criticalPending(Option.none())).toEqual(Option.some(T0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theWritesDueAreTheFirstOfTheirKindHoweverManyWait", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      // A PR's writes of a decision: a label removal, a label added, the comment that says so.
+      yield* q.enqueue(write(1, "remove", true, "main", "d1"), T0);
+      yield* q.enqueue(write(1, "add", true, "main", "d1"), T0);
+      yield* q.enqueue(write(1, "said", false, "main", "d1"), T0);
+      // 300 comments of other PRs waiting on their backoff, then one due.
+      for (let n = 10; n < 310; n++) yield* q.enqueue(write(n, "wait"), T0);
+      const waiting = yield* q.outbox(1000);
+      for (const e of waiting.filter((e) => e.op === "wait")) yield* q.retry(e.seq, T0 + 600);
+      yield* q.enqueue(write(400, "due"), T0);
+      const ops = (yield* q.due(T0, 50)).map((e) => e.op);
+      // The removal first; the add waits for it, the comment for both; and the due write behind
+      // the waiting ones is found.
+      expect(ops).toEqual(["remove", "due"]);
+      expect(yield* q.nextWrite).toEqual(Option.some(T0));
+      const [remove] = yield* q.due(T0, 1);
+      // Given up, the rest of its decision goes with it; other PRs' writes stay.
+      expect(yield* q.abandon("d1", remove?.seq ?? 0)).toBe(2);
+      yield* q.done(remove?.seq ?? 0);
+      expect((yield* q.due(T0, 50)).map((e) => e.op)).toEqual(["due"]);
+      expect(yield* q.nextWrite).toEqual(Option.some(T0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aStatusCommentIdGoesDaysAfterItsPrLeftAndStaysIfItCameBack", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const store = yield* RepoStore;
+      for (const pr of [1, 2, 3]) {
+        yield* q.setStickyComment(pr, 100 + pr);
+        yield* store.record(pr, "enqueued", "added", T0);
+      }
+      const summary = Lane.emptyPrSummary;
+      yield* store.recordExit("main", 1, "merged", "s", Option.none(), summary, T0 + 1);
+      yield* store.recordExit("main", 2, "merged", "s", Option.none(), summary, T0 + 1);
+      // #2 came back since; #3 never left.
+      yield* store.record(2, "enqueued", "again", T0 + 2);
+      expect(yield* q.pruneStickyComments(T0 + 10)).toBe(1);
+      expect(yield* q.stickyComment(1)).toEqual(Option.none());
+      expect(yield* q.stickyComment(2)).toEqual(Option.some(102));
+      expect(yield* q.stickyComment(3)).toEqual(Option.some(103));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("labelHeadsUnderAPrefixGoForPrsNotKept", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const store = yield* RepoStore;
+      yield* store.setLabelHead(1, "retry-checks:f", "a");
+      yield* store.setLabelHead(2, "retry-checks:f", "b");
+      yield* store.setLabelHead(2, "mergeloop", "c");
+      expect(yield* q.pruneLabelHeads("retry-checks:", [1])).toBe(1);
+      expect(yield* store.labelHead(1, "retry-checks:f")).toEqual(Option.some("a"));
+      expect(yield* store.labelHead(2, "retry-checks:f")).toEqual(Option.none());
+      expect(yield* store.labelHead(2, "mergeloop")).toEqual(Option.some("c"));
+      yield* q.clearLabelHead(1, "retry-checks:f");
+      expect(yield* store.labelHead(1, "retry-checks:f")).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
   );
 

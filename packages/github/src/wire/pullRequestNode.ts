@@ -1,0 +1,218 @@
+// GraphQL's JSON of a PR and a repository, read as serde reads it in `crates/github/src/repo.rs`
+// (`PullRequest`'s `Deserialize`, `from_node`, `queued`, `RepoSnapshot::from_parts`) and
+// `codeowners.rs` (`from_repository`). A field serde requires fails the read when it is missing
+// or of another type; one with `#[serde(default)]` reads as its default when missing.
+import type { RepoConfig } from "@mergeloop/core";
+import { Str, Trailers } from "@mergeloop/core";
+import * as Option from "effect/Option";
+import * as CodeOwners from "../codeOwners.ts";
+import {
+  type Actor,
+  checkCodeOwners,
+  type PullRequest,
+  type RepoSnapshot,
+  type ReviewNode,
+} from "../pullRequest.ts";
+import { arr, at, bool, isNull, type Json, need, obj, str, u64, WireError } from "./json.ts";
+
+/** A required field of `node`, read by `read`, which gives `undefined` for the wrong type. */
+const field = <A>(node: Json, key: string, read: (v: Json) => A | undefined): A => {
+  const o = need(obj(node), `expected an object around \`${key}\``);
+  if (!Object.hasOwn(o, key)) throw new WireError(`missing field \`${key}\``);
+  return need(read(at(o, key)), `invalid type at \`${key}\``);
+};
+
+/** A `#[serde(default)]` field: missing reads as `fallback`; present, it must read. */
+const defaulted = <A>(node: Json, key: string, read: (v: Json) => A | undefined, fallback: A): A =>
+  Object.hasOwn(obj(node) ?? {}, key) ? field(node, key, read) : fallback;
+
+/** `Option<T>`: `null` is none. serde reads a missing `Option` field as none too: `defaulted`. */
+const option =
+  <A>(read: (v: Json) => A | undefined) =>
+  (v: Json): Option.Option<A> | undefined => {
+    if (isNull(v)) return Option.none();
+    const a = read(v);
+    return a === undefined ? undefined : Option.some(a);
+  };
+
+/** `{ nodes: [...] }`, each node read by `read`. */
+const nodes =
+  <A>(read: (v: Json) => A | undefined) =>
+  (v: Json): ReadonlyArray<A> | undefined => {
+    const list = arr(field(v, "nodes", (n) => n));
+    if (list === undefined) return undefined;
+    const out: Array<A> = [];
+    for (const n of list) out.push(need(read(n), "invalid node"));
+    return out;
+  };
+
+const actor = (v: Json): Actor | undefined => {
+  if (obj(v) === undefined) return undefined;
+  return {
+    login: field(v, "login", str),
+    avatarUrl: field(v, "avatarUrl", str),
+    typename: defaulted(v, "__typename", str, ""),
+  };
+};
+
+const reviewNode = (v: Json): ReviewNode | undefined =>
+  obj(v) === undefined
+    ? undefined
+    : {
+        state: field(v, "state", str),
+        author: defaulted(v, "author", option(actor), Option.none()),
+        viewerDidAuthor: defaulted(v, "viewerDidAuthor", bool, false),
+      };
+
+/** `serde_json::from_value::<Actor>(...).ok()`: a team, which comes back as `{}`, is none. */
+const tryActor = (v: Json): Actor | undefined => {
+  try {
+    return actor(v);
+  } catch (e) {
+    if (e instanceof WireError) return undefined;
+    throw e;
+  }
+};
+
+/** A PR node read, without its code owners checked: serde's `PullRequest`. */
+export const readPullRequest = (node: Json): PullRequest => {
+  need(obj(node), "a PR node is an object");
+  const labelName = (l: Json) => (obj(l) === undefined ? undefined : field(l, "name", str));
+  const filePath = (f: Json) => (obj(f) === undefined ? undefined : field(f, "path", str));
+  const thread = (t: Json) => (obj(t) === undefined ? undefined : field(t, "isResolved", bool));
+  const stack = (v: Json) =>
+    obj(v) === undefined
+      ? undefined
+      : { number: field(v, "number", u64), baseRefName: field(v, "baseRefName", str) };
+  const headRepository = (v: Json) =>
+    obj(v) === undefined
+      ? undefined
+      : {
+          nameWithOwner: field(v, "nameWithOwner", str),
+          owner: { kind: field(at(v, "owner"), "__typename", str) },
+        };
+  const commits = field(node, "commits", (v) => v);
+  // `fixes_in_commits` reads a `Value`: anything but a list of commits counts none.
+  const fixMessages = (arr(at(node, "fixCommits", "nodes")) ?? [])
+    .map((n) => str(at(n, "commit", "message")))
+    .filter((m): m is string => m !== undefined);
+  return {
+    number: field(node, "number", u64),
+    state: field(node, "state", str),
+    title: field(node, "title", str),
+    body: field(node, "body", str),
+    isDraft: field(node, "isDraft", bool),
+    isCrossRepository: field(node, "isCrossRepository", bool),
+    reviewDecision: defaulted(node, "reviewDecision", option(str), Option.none()),
+    baseRefName: field(node, "baseRefName", str),
+    headRefName: field(node, "headRefName", str),
+    headRefOid: field(node, "headRefOid", str),
+    labels: field(node, "labels", nodes(labelName)),
+    files: defaulted(node, "files", nodes(filePath), []),
+    awaitsCodeOwner: false,
+    fixCommits: Trailers.fixesUsed(fixMessages.reverse()),
+    conflicting: Option.contains(
+      defaulted(node, "mergeable", option(str), Option.none<string>()),
+      "CONFLICTING",
+    ),
+    stack: defaulted(node, "stack", option(stack), Option.none()),
+    maintainerCanModify: defaulted(node, "maintainerCanModify", bool, false),
+    headRepository: defaulted(node, "headRepository", option(headRepository), Option.none()),
+    unresolvedThreads: defaulted(
+      node,
+      "reviewThreads",
+      (v) => nodes(thread)(v)?.filter((resolved) => !resolved).length,
+      0,
+    ),
+    viewerDidAuthor: defaulted(node, "viewerDidAuthor", bool, false),
+    details: {
+      url: field(node, "url", str),
+      createdAt: field(node, "createdAt", str),
+      additions: field(node, "additions", u64),
+      deletions: field(node, "deletions", u64),
+      changedFiles: field(node, "changedFiles", u64),
+      author: defaulted(node, "author", option(actor), Option.none()),
+      latestOpinionatedReviews: field(node, "latestOpinionatedReviews", nodes(reviewNode)),
+      requestedReviewers: field(
+        node,
+        "reviewRequests",
+        nodes((r) => r),
+      ).flatMap((r) => {
+        const a = tryActor(at(r, "requestedReviewer"));
+        return a === undefined ? [] : [a];
+      }),
+      checks: Option.fromUndefinedOr(
+        str(at(commits, "nodes", 0, "commit", "statusCheckRollup", "state")),
+      ),
+    },
+  };
+};
+
+/** The code owners whose review the trunk's rules require, if they require one. */
+export const codeOwnersFromRepository = (repo: Json): Option.Option<CodeOwners.CodeOwners> => {
+  const rules = arr(at(repo, "defaultBranchRef", "rules", "nodes"));
+  if (rules === undefined) return Option.none();
+  const required = rules.some((r) => at(r, "parameters", "requireCodeOwnerReview") === true);
+  const text = [0, 1, 2]
+    .map((i) => str(at(repo, `codeowners${i}`, "text")))
+    .find((t) => t !== undefined);
+  const branch = str(at(repo, "defaultBranchRef", "name"));
+  if (text === undefined || branch === undefined || !required) return Option.none();
+  return Option.some(CodeOwners.parse(branch, text));
+};
+
+/** A PR node with the code owners of the repository it came with: `PullRequest::from_node`. */
+export const fromNode = (node: Json, repository: Json): PullRequest =>
+  checkCodeOwners(readPullRequest(node), codeOwnersFromRepository(repository));
+
+/** Whether a PR node is open with the label: in the snapshot. */
+export const queued = (pr: Json, label: string): boolean =>
+  at(pr, "state") === "OPEN" &&
+  (arr(at(pr, "labels", "nodes"))?.some((l) => at(l, "name") === label) ?? false);
+
+/** Rust's `Option` order: none first. */
+const compareOption = <A>(a: A | undefined, b: A | undefined, cmp: (x: A, y: A) => number) =>
+  a === undefined ? (b === undefined ? 0 : -1) : b === undefined ? 1 : cmp(a, b);
+
+/** The snapshot of a repository and PR nodes: `RepoSnapshot::from_parts`. */
+export const fromParts = (
+  repository: Json,
+  prs: ReadonlyArray<Json>,
+  labels: RepoConfig.Labels,
+): RepoSnapshot => {
+  const r = repository;
+  const labeled = prs
+    .filter((pr) => queued(pr, labels.trigger))
+    .sort(
+      (a, b) =>
+        compareOption(str(at(a, "createdAt")), str(at(b, "createdAt")), Str.compareCodePoints) ||
+        compareOption(u64(at(a, "number")), u64(at(b, "number")), (x, y) => x - y),
+    )
+    .map((pr) => fromNode(pr, r));
+  const failed = prs.filter((pr) => queued(pr, labels.failed)).map((pr) => fromNode(pr, r));
+  const missingLabels = (
+    [
+      ["trigger", labels.trigger],
+      ["priority", labels.priority],
+      ["failed", labels.failed],
+    ] as const
+  )
+    .filter(([alias]) => isNull(at(r, alias)))
+    .map(([, name]) => name);
+  const methods = [
+    ["squash", "squashMergeAllowed"],
+    ["rebase", "rebaseMergeAllowed"],
+    ["merge", "mergeCommitAllowed"],
+  ] as const;
+  return {
+    id: need(str(at(r, "id")), "repository.id"),
+    defaultBranch: need(str(at(r, "defaultBranchRef", "name")), "default branch"),
+    trunkSha: need(str(at(r, "defaultBranchRef", "target", "oid")), "trunk sha"),
+    private: bool(at(r, "isPrivate")) ?? true,
+    mergeMethod: (str(at(r, "viewerDefaultMergeMethod")) ?? "MERGE").toLowerCase(),
+    mergeMethods: methods.filter(([, f]) => bool(at(r, f)) ?? true).map(([method]) => method),
+    labeled,
+    failed,
+    missingLabels,
+  };
+};

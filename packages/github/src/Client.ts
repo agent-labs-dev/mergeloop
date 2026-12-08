@@ -1,0 +1,59 @@
+// The HTTP client: `GitHub` and `Reads` over GitHub's REST and GraphQL APIs, as one installation.
+// `crates/github/src` and its mapping onto the queue's trait in `crates/mergepatrol/src/github.rs`.
+//
+// It needs an `HttpClient` (`FetchHttpClient.layer` on Workers) and `Tokens`. Every HTTP request
+// it sends, a retry or a token mint too, counts in `RequestCount`: `countRequests` measures a call.
+import * as Layer from "effect/Layer";
+import { GitHub } from "./GitHub.ts";
+import { Api } from "./http/Api.ts";
+import { Reads } from "./Reads.ts";
+import * as C from "./reads/checks.ts";
+import * as R from "./reads/repo.ts";
+import { writes } from "./writes/index.ts";
+
+const github = Layer.effect(
+  GitHub,
+  Api.useSync((api) =>
+    GitHub.of({
+      installationId: api.installationId,
+      configFile: (repo) => R.configFile(api, repo),
+      snapshot: (repo, labels) => R.snapshot(api, repo, labels),
+      pullRequest: (repo, number) => R.pullRequest(api, repo, number),
+      stackLayers: (repo, stack) => R.stackLayers(api, repo, stack),
+      branchSha: (repo, branch) => R.branchSha(api, repo, branch),
+      pullHead: (repo, number) => R.pullHead(api, repo, number),
+      behind: (repo, base, head) => R.behind(api, repo, base, head),
+      diffId: (repo, base, head) => R.diffId(api, repo, base, head),
+      commits: (repo, base, head) => R.commits(api, repo, base, head),
+      awaitingApproval: (repo, sha) => R.awaitingApproval(api, repo, sha),
+      changesUnder: (repo, number, dir) => R.changesUnder(api, repo, number, dir),
+      branchRules: (repo, branch) => C.branchRules(api, repo, branch),
+      checks: (repo, sha) => C.checks(api, repo, sha),
+      workflowsRunning: (repo, sha) => C.workflowsRunning(api, repo, sha),
+      checkListing: (repo, sha) => C.checkListing(api, repo, sha),
+      fixesUsed: (repo, number) => R.fixesUsed(api, repo, number),
+      checkFailures: (repo, sha, names) => C.checkFailures(api, repo, sha, names),
+      failedJobs: (repo, runId, names) => C.failedJobs(api, repo, runId, names),
+      mergedAs: (repo, number, head) => R.mergedAs(api, repo, number, head),
+      commitTree: (repo, sha) => R.commitTree(api, repo, sha),
+      commitMessages: (repo, number) => R.commitMessages(api, repo, number),
+      prBody: (repo, number) => R.prBody(api, repo, number),
+      unresolvedThreads: (repo, number) => R.unresolvedThreads(api, repo, number),
+      ...writes(api),
+    }),
+  ),
+);
+
+const reads = Layer.effect(
+  Reads,
+  Api.useSync((api) =>
+    Reads.of({
+      configFile: (repo) => R.configFile(api, repo),
+      snapshotParts: (repo, labels) => R.snapshotParts(api, repo, labels),
+      pullRequestNode: (repo, number) => R.pullRequestNode(api, repo, number),
+    }),
+  ),
+);
+
+/** `GitHub` and `Reads` as the installation `Tokens` acts for. */
+export const layer = Layer.mergeAll(github, reads).pipe(Layer.provide(Api.layer));

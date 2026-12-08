@@ -1,0 +1,82 @@
+// The GraphQL queries the reads send, byte for byte the Rust's: they were tuned against GitHub's
+// node limits, and a query's cost depends on its lists. Each names its Rust source.
+import { RepoConfig } from "@mergeloop/core";
+
+/** `summary_fields!` in `crates/github/src/repo.rs`: what a PR shows on the dashboard. */
+const SUMMARY_FIELDS = `number state title body isDraft isCrossRepository reviewDecision baseRefName headRefName headRefOid labels(first: 100) { nodes { name } } stack { number baseRefName }
+  maintainerCanModify headRepository { nameWithOwner owner { __typename } }
+  url createdAt additions deletions changedFiles author { __typename login avatarUrl }
+  viewerDidAuthor latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } } }
+  reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login avatarUrl } } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
+
+/** `PR_FIELDS` in `repo.rs`: a PR as the queue reads it. */
+export const PR_FIELDS = `${SUMMARY_FIELDS} mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } }`;
+
+/** `FIELDS` in `crates/github/src/codeowners.rs`: the trunk's name, rules and CODEOWNERS. */
+export const CODE_OWNERS_FIELDS = `defaultBranchRef { name rules(first: 50) { nodes { parameters { ... on PullRequestParameters { requireCodeOwnerReview } } } } }
+  codeowners0: object(expression: "HEAD:.github/CODEOWNERS") { ... on Blob { text } }
+  codeowners1: object(expression: "HEAD:CODEOWNERS") { ... on Blob { text } }
+  codeowners2: object(expression: "HEAD:docs/CODEOWNERS") { ... on Blob { text } }`;
+
+/** `Installation::snapshot_parts` in `repo.rs`: the repo and a page of its trigger-labeled PRs. */
+export const SNAPSHOT = `query($owner: String!, $name: String!, $label: String!, $priority: String!, $failed: String!, $page: Int!, $after: String) {
+              repository(owner: $owner, name: $name) {
+                id
+                isPrivate
+                trigger: label(name: $label) { name }
+                priority: label(name: $priority) { name }
+                failed: label(name: $failed) { name }
+                viewerDefaultMergeMethod
+                squashMergeAllowed
+                rebaseMergeAllowed
+                mergeCommitAllowed
+                defaultBranchRef { name target { oid } }
+                ${CODE_OWNERS_FIELDS}
+                pullRequests(states: OPEN, labels: [$label], first: $page, after: $after, orderBy: { field: CREATED_AT, direction: ASC }) {
+                  nodes { ${PR_FIELDS} }
+                  pageInfo { hasNextPage endCursor }
+                }
+              }
+            }`;
+
+/** The same, over the failed label's PRs: the Rust's `query.replace`. */
+export const SNAPSHOT_FAILED = SNAPSHOT.replace("labels: [$label]", "labels: [$failed]");
+
+/** `Installation::pull_request_node` in `repo.rs`. */
+export const PULL_REQUEST_NODE = `query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
+            }`;
+
+/** `Installation::pull_request` in `repo.rs`. */
+export const PULL_REQUEST = `query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) { ${PR_FIELDS} }
+                ${CODE_OWNERS_FIELDS}
+              }
+            }`;
+
+/** `Installation::unresolved_threads` in `repo.rs`. */
+export const UNRESOLVED_THREADS = `query($owner: String!, $name: String!, $number: Int!) {
+                  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+                    reviewThreads(first: 100) { nodes { isResolved } } } }
+                }`;
+
+/** `Installation::commit_messages` in `repo.rs`. */
+export const COMMIT_MESSAGES = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                commits(first: 100, after: $after) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes { commit { message } }
+                }
+              }
+            }
+        }`;
+
+/** `config_file_query` in `crates/github/src/files.rs`: each config path as `c0`, `c1`. */
+export const CONFIG_FILE = `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+          defaultBranchRef { name target { oid ... on Commit { ${RepoConfig.CONFIG_PATH_ALL.map(
+            (at, i) =>
+              `c${i}: file(path: ${JSON.stringify(RepoConfig.configPathPath(at))}) { object { ... on Blob { text } } }`,
+          ).join(" ")} } } } } }`;

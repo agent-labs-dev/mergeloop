@@ -8,8 +8,10 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
+import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { skipNone, U8 } from "./serde.ts";
+import { debugStr } from "./str.ts";
 
 /**
  * What a finding is about. Some kinds hurt more when they are wrong, so each has its own bar.
@@ -72,34 +74,35 @@ export const barEquals = (a: Bar, b: Bar): boolean => {
   }
 };
 
-/**
- * `BarText`, a bar as written: a `u8` percent, or `always_ask` (serde's `untagged`), checked as
- * `TryFrom<BarText> for Bar` checks it, with its messages.
- */
-const BarText = Schema.Union([U8, Schema.String]).check(
-  Schema.makeFilter((text: number | string) => {
-    if (typeof text === "number") {
-      return text >= BAR_MIN && text <= 100
-        ? undefined
-        : `${text} is not a percent from ${BAR_MIN} to 100`;
-    }
-    return text === ALWAYS_ASK
-      ? undefined
-      : `${JSON.stringify(text)} is not a percent or \`${ALWAYS_ASK}\``;
-  }),
-);
+/** `BarText`, a bar as written: a `u8` percent, or a string (serde's `untagged`). */
+const BarText = Schema.Union([U8, Schema.String]);
 
 const BarType = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("from"), percent: U8 }),
   Schema.Struct({ kind: Schema.Literal("always") }),
 ]);
 
-/** A bar as serde reads and writes it: `70` or `"always_ask"` (`try_from`/`into = "BarText"`). */
+/**
+ * A bar as serde reads and writes it: `70` or `"always_ask"` (`try_from`/`into = "BarText"`).
+ * Reading checks it as `TryFrom<BarText> for Bar` does, with its messages; writing, like `From<Bar>
+ * for BarText`, cannot fail.
+ */
 export const Bar: Schema.Codec<Bar, number | string> = BarText.pipe(
   Schema.decodeTo(BarType, {
-    decode: SchemaGetter.transform(
-      (text: number | string): Bar => (typeof text === "number" ? barFrom(text) : BAR_ALWAYS),
-    ),
+    decode: SchemaGetter.transformEffect((text: number | string, options) => {
+      const problem =
+        typeof text === "number"
+          ? text >= BAR_MIN && text <= 100
+            ? undefined
+            : `${text} is not a percent from ${BAR_MIN} to 100`
+          : text === ALWAYS_ASK
+            ? undefined
+            : `${debugStr(text)} is not a percent or \`${ALWAYS_ASK}\``;
+      if (problem !== undefined) {
+        return Effect.fail(new SchemaIssue.InvalidValue({ message: problem }, text, options));
+      }
+      return Effect.succeed(typeof text === "number" ? barFrom(text) : BAR_ALWAYS);
+    }),
     encode: SchemaGetter.transform((bar: Bar): number | string => {
       switch (bar.kind) {
         case "from":

@@ -140,3 +140,41 @@ export const parseF64 = (s: string): Option.Option<number> => {
   // `Number` rounds a decimal string to the nearest double, as Rust does.
   return Option.some(Number(s));
 };
+
+/**
+ * Rust's `{:?}` of a `str`: quoted, with `\0 \t \r \n \\ \"` escaped, and as `\u{hex}` every
+ * other char Rust does not print: controls, format and private-use chars, unassigned code points,
+ * separators other than the space, and grapheme extenders.
+ */
+export const debugStr = (s: string): string => {
+  let out = '"';
+  for (const c of s) {
+    const cp = c.codePointAt(0) ?? 0;
+    switch (c) {
+      case "\0":
+        out += "\\0";
+        break;
+      case "\t":
+        out += "\\t";
+        break;
+      case "\r":
+        out += "\\r";
+        break;
+      case "\n":
+        out += "\\n";
+        break;
+      case "\\":
+        out += "\\\\";
+        break;
+      case '"':
+        out += '\\"';
+        break;
+      default:
+        out +=
+          c !== " " && /[\p{C}\p{Zl}\p{Zp}\p{Zs}\p{Grapheme_Extend}]/u.test(c)
+            ? `\\u{${cp.toString(16)}}`
+            : c;
+    }
+  }
+  return `${out}"`;
+};

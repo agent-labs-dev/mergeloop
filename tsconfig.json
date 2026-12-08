@@ -3,5 +3,5 @@
   "compilerOptions": {
     "types": ["node"]
   },
-  "files": ["alchemy.run.ts"]
+  "files": ["alchemy.run.ts", "spikes/store-probe/alchemy.run.ts"]
 }

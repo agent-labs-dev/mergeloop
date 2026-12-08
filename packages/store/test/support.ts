@@ -13,9 +13,34 @@ export const Db = Layer.effectDiscard(migrate).pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
-export const Stores = Layer.mergeAll(RepoStore.layer, ReadCache.layer, ReviewStore.layer).pipe(
-  Layer.provideMerge(Db),
-);
+/**
+ * What a Durable Object's SQLite refuses and `node:sqlite` takes: a statement with more than 100
+ * bound parameters, or of more than 100,000 bytes (measured by `@mergeloop/store/probe`).
+ */
+export const DO_MAX_PARAMETERS = 100;
+export const DO_MAX_STATEMENT_BYTES = 100_000;
+
+/** Fails, as a defect, a statement a Durable Object would refuse. */
+const withinDurableObjectLimits = (statement: Statement.Statement<unknown>) =>
+  Effect.suspend(() => {
+    const [text, params] = statement.compile();
+    const bytes = new TextEncoder().encode(text).length;
+    return params.length > DO_MAX_PARAMETERS || bytes > DO_MAX_STATEMENT_BYTES
+      ? Effect.die(
+          new Error(
+            `a Durable Object refuses ${params.length} parameters, ${bytes} bytes: ${text}`,
+          ),
+        )
+      : Effect.succeed(statement);
+  });
+
+/** The stores, whose statements are held to a Durable Object's limits. */
+export const Stores = Layer.mergeAll(
+  RepoStore.layer,
+  ReadCache.layer,
+  ReviewStore.layer,
+  Layer.succeed(Statement.CurrentTransformer, withinDurableObjectLimits),
+).pipe(Layer.provideMerge(Db));
 
 /** Runs raw SQL, as the Rust tests do to age rows. */
 export const exec = (statement: string, ...params: ReadonlyArray<string | number | null>) =>
@@ -36,5 +61,5 @@ export const T0 = Date.UTC(2026, 11, 8, 12);
  */
 export const yieldingBetweenStatements = <A, E, R>(self: Effect.Effect<A, E, R>) =>
   Effect.provideService(self, Statement.CurrentTransformer, (statement) =>
-    Effect.as(Effect.yieldNow, statement),
+    Effect.andThen(Effect.yieldNow, withinDurableObjectLimits(statement)),
   );

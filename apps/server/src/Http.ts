@@ -1,5 +1,5 @@
 import { Health, MergeLoopApi } from "@mergeloop/api";
-import { MergeLoopDevApi, QueueStatus } from "@mergeloop/api/dev";
+import { MergeLoopDevApi, QueueStatus, StoreProbe } from "@mergeloop/api/dev";
 import { RepoKey, RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -56,6 +56,25 @@ const DevLive = HttpApiBuilder.group(
       )
       .handle("queue", ({ params }) =>
         queues.status(key(params)).pipe(Effect.map(status), unavailable),
+      )
+      .handle("storeProbe", () =>
+        queues.probe.pipe(
+          Effect.map(
+            ({ checks, limits }) =>
+              new StoreProbe({
+                checks,
+                limits: {
+                  value: limits.value,
+                  row: limits.row,
+                  bound_parameters: limits.boundParameters,
+                  statement: limits.statement,
+                  statement_100kib: limits.statement100KiB,
+                  store_row_limit: limits.storeRowLimit,
+                },
+              }),
+          ),
+          unavailable,
+        ),
       );
   }),
 );

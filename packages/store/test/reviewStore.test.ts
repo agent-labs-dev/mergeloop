@@ -915,7 +915,7 @@ describe("ReviewStore", () => {
       const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
       const { claim } = get(yield* store.claimReview(STALE, T0));
       // The caps leave the rest of a finding: the size check is the last line of defence.
-      const huge = judged("f1", false, { finding: "w".repeat(8_000_000) });
+      const huge = judged("f1", false, { finding: "w".repeat(MAX_ROW_BYTES + 1) });
       const e = yield* Effect.flip(store.finishReview(r.id, claim, done("changes", [huge]), T0));
       expect([e._tag, e.table]).toEqual(["StoreError", "review_findings"]);
       const many = Array.from({ length: FINDINGS_MAX + 1 }, (_, i) => judged(`f${i}`, false));

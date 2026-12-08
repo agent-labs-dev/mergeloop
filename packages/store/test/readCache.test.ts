@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber, RepoConfig } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { MAX_ROW_BYTES } from "../src/internal.ts";
 import {
   emptyRepoReads,
   fresh,
@@ -469,14 +470,14 @@ describe("ReadCache", () => {
   it.effect("aPartPastTheSizeLimitIsRefusedBeforeItIsWritten", () =>
     Effect.gen(function* () {
       const cache = yield* ReadCache;
-      const big = repo([], { name: "r" }, [Option.some("y".repeat(8_000_000))]);
+      const big = repo([], { name: "r" }, [Option.some("y".repeat(MAX_ROW_BYTES + 1))]);
       const e = yield* Effect.flip(cache.saveRepositoryRead(0, big, T0));
       expect([e._tag, e.table]).toEqual(["StoreError", "gh_repo_reads"]);
-      expect(e.bytes).toBe(8_000_000);
+      expect(e.bytes).toBe(MAX_ROW_BYTES + 1);
       expect((yield* cache.githubReads(T0)).repository).toEqual(Option.none());
       // A PR's node alone can pass it too.
       const pr = yield* Effect.flip(
-        cache.savePrReads([write(1, 0, Option.some("z".repeat(8_000_000)))]),
+        cache.savePrReads([write(1, 0, Option.some("z".repeat(MAX_ROW_BYTES + 1)))]),
       );
       expect(pr.table).toBe("gh_prs");
     }).pipe(Effect.provide(Stores)),

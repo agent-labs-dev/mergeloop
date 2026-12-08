@@ -11,11 +11,12 @@ export const iso = (ms: number): string => new Date(ms).toISOString();
 export const DAY_MS = 86_400_000;
 
 /**
- * The largest row a Durable Object's SQLite stores: "Maximum string, BLOB or table row size: 8 MB"
- * (developers.cloudflare.com/durable-objects/platform/limits). Taken as 8 × 10⁶ bytes, the lower
- * reading, less room for the row's small columns.
+ * The largest row the store writes. A Durable Object's SQLite refuses a value or row past 8 MiB
+ * ("8 MB" in developers.cloudflare.com/durable-objects/platform/limits): measured by
+ * `@mergeloop/store/probe` on workerd and on Cloudflare, a two-string row of 8,388,633 bytes is
+ * written and one byte more is `SQLITE_TOOBIG`. Less room for the row's other columns.
  */
-export const MAX_ROW_BYTES = 8_000_000 - 64 * 1024;
+export const MAX_ROW_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 
 /** A column that may be SQL NULL. */
 export const option = <A>(value: A | null | undefined): Option.Option<A> =>

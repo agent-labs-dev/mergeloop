@@ -1,7 +1,5 @@
-// The driver: the Rust tests' `Run`, over the step machine. A tick sets the tick's wakeup and runs
-// due steps one at a time, moving the test clock to the next wakeup or job result, until the jobs
-// the tick ran have ended: what the Rust's `tick` does inline. A fault mode evicts a step at a
-// GitHub or sandbox call of choice, as a Durable Object may be evicted between any two awaits.
+// The driver: the Rust tests' `Run`, over the step machine. A fault mode evicts a step at a GitHub
+// or sandbox call of choice, as a Durable Object may be evicted between any two awaits.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { Hold, type Lane, type PrNumber, type RepoConfig, RepoName } from "@mergeloop/core";
 import {
@@ -27,11 +25,28 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { type Fake, Hung, type Intercept } from "./FakeGitHub.ts";
 import { Scripted } from "./Scripted.ts";
 
 export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+
+/**
+ * What a Durable Object's SQLite refuses and `node:sqlite` takes: more than 100 bound parameters,
+ * or more than 100,000 bytes to a statement. As the store's tests hold every statement to it.
+ */
+const DurableObjectLimits = Layer.succeed(Statement.CurrentTransformer, (statement) =>
+  Effect.suspend(() => {
+    const [text, params] = statement.compile();
+    const bytes = new TextEncoder().encode(text).length;
+    return params.length > 100 || bytes > 100_000
+      ? Effect.die(
+          new Error(`a Durable Object refuses ${params.length} parameters, ${bytes} bytes`),
+        )
+      : Effect.succeed(statement);
+  }),
+);
 
 /** A step evicted at an await: nothing it decided was committed. */
 export class Evicted extends Error {
@@ -61,7 +76,14 @@ export class Run {
   /** Every GitHub and sandbox call so far. */
   calls = 0;
   evictions = 0;
-  fault: Fault | undefined;
+  /** Where the run is evicted: one place, or several. */
+  fault: Fault | ReadonlyArray<Fault> | undefined;
+  /** Changes to GitHub at a time of the test clock, each once: a timed script, which replays leave. */
+  readonly scheduled: Array<
+    readonly [number, (s: Fake["state"]) => void | Effect.Effect<void, unknown, Queue>]
+  > = [];
+  /** How the queue runs, over the defaults. */
+  config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
   duplicateAlarms = false;
   /** Runs before the `n`-th call: where a test interleaves a webhook. */
@@ -81,29 +103,48 @@ export class Run {
     return new Run(gh);
   }
 
-  private readonly intercept: Intercept = <A, E>(name: string, call: Effect.Effect<A, E>) =>
+  private readonly intercept: Intercept = <A, E>(
+    name: string,
+    args: ReadonlyArray<unknown>,
+    call: Effect.Effect<A, E>,
+  ) =>
     Effect.suspend(() => {
       const n = ++this.calls;
       const hook = this.onCall?.(n, name).pipe(Effect.orDie) ?? Effect.void;
-      const fault = this.fault;
-      if (fault?.at === n && fault.when === "before") {
+      const faults: ReadonlyArray<Fault> =
+        this.fault === undefined
+          ? []
+          : Array.isArray(this.fault)
+            ? this.fault
+            : [this.fault as Fault];
+      const fault = faults.find((f) => f.at === n);
+      if (fault?.when === "before") {
         return Effect.andThen(hook, Effect.die(new Evicted(n)));
       }
-      if (fault?.at === n && fault.when === "after") {
-        return Effect.andThen(hook, Effect.andThen(call, Effect.die(new Evicted(n))));
+      if (fault?.when === "after") {
+        // GitHub took the call, whose answer the eviction lost: its replay may repeat it, once.
+        this.gh.tolerate = JSON.stringify([name, ...args.slice(1)]);
+        this.evictedCall = [name, ...args.slice(name === "sandbox.start" ? 0 : 1)];
+        return Effect.andThen(hook, Effect.andThen(Effect.exit(call), Effect.die(new Evicted(n))));
       }
       return Effect.andThen(hook, call);
     });
+
+  /** The call an eviction after it cut short, as the fake logs it. */
+  evictedCall: ReadonlyArray<unknown> | undefined;
 
   /** Everything the queue runs on: an in-memory SQLite, the fake GitHub, the scripted sandbox. */
   get layer() {
     const db = Layer.effectDiscard(Migrations.migrate).pipe(
       Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+      Layer.provideMerge(DurableObjectLimits),
     );
     const stores = Layer.mergeAll(RepoStore.layer, QueueStore.layer).pipe(Layer.provideMerge(db));
     const sandbox = Layer.succeed(
       Sandbox,
-      Sandbox.of({ start: (job) => this.intercept("sandbox.start", this.rebase.start(job)) }),
+      Sandbox.of({
+        start: (job) => this.intercept("sandbox.start", [job.id], this.rebase.start(job)),
+      }),
     );
     const status = Layer.succeed(
       RepoStatus,
@@ -123,7 +164,7 @@ export class Run {
       sandbox,
       status,
       workspace,
-      QueueConfig.layer(),
+      QueueConfig.layer(this.config),
       Billing.off,
       Analytics.off,
       ReviewGate.off,
@@ -131,17 +172,34 @@ export class Run {
       Flakes.off,
       Builders.off,
     );
-    return Queue.layer(REPO).pipe(Layer.provideMerge(env), Layer.provideMerge(stores), Layer.orDie);
+    // Fresh: a run built inside another's test shares none of its database.
+    return Layer.fresh(
+      Queue.layer(REPO).pipe(Layer.provideMerge(env), Layer.provideMerge(stores), Layer.orDie),
+    );
   }
 
-  /** Rust's `tick`: the tick runs, and so does each job it ran, to its end. */
+  /**
+   * Rust's `tick`, as one tick step and what it lets happen: the tick step runs once (and again
+   * only as a replay of an eviction), and so does every other step that comes due (each lane's
+   * job, webhooks, job results, outbox writes), the clock moved to each, until no lane runs a job
+   * and no write, job result or wakeup but the next tick is left. A tick a job's end asks for, or
+   * a poll, is the next `tick()`'s, as the Rust ran no tick while its job ran. The lanes being
+   * independent, every lane that runs a job, whenever it started, runs to its end within the tick.
+   * A run left with nothing to wake it fails the test. A step that fails does not stop the
+   * others: the tick fails with the first failure once they are done, as the Rust's does.
+   */
   tick() {
     const self = this;
     return Effect.gen(function* () {
       const queue = yield* Queue;
       const q = yield* QueueStore;
+      const store = yield* RepoStore;
+      const ticksDone = () =>
+        Effect.map(store.meta(Loop.META.ticksDone), (v) => Number(Option.getOrElse(v, () => "0")));
+      const before = yield* ticksDone();
       yield* q.armBy(Loop.TICK, yield* Clock.currentTimeMillis);
-      let ranTick = false;
+      let tickFailed = false;
+      let failure: Option.Option<Cause.Cause<unknown>> = Option.none();
       let finished = false;
       // A job ended once a run the tick saw is gone: also when an eviction lost its report.
       let sawRun = false;
@@ -151,11 +209,18 @@ export class Run {
         const runs = yield* q.runs;
         if (runs.length > 0) sawRun = true;
         else if (sawRun) finished = true;
-        if (ranTick && runs.length === 0) break;
+        const ticked = tickFailed || (yield* ticksDone()) > before;
+        const except = ticked ? [Loop.TICK] : [];
+        const wakeups = (yield* q.wakeups).filter((w) => !except.includes(w.key));
+        const writes = (yield* q.outbox(1)).length;
+        if (ticked && runs.length === 0 && writes === 0 && wakeups.length === 0) break;
         const exit = yield* Effect.exit(
           self.duplicateAlarms
-            ? Effect.all([queue.step, queue.step], { concurrency: "unbounded" })
-            : Effect.map(queue.step, (r) => [r]),
+            ? // A duplicate delivers the same work: its copy never starts the driver's tick.
+              Effect.all([queue.step(except), queue.step([...except, Loop.TICK])], {
+                concurrency: "unbounded",
+              })
+            : Effect.map(queue.step(except), (r) => [r]),
         );
         if (Exit.isFailure(exit)) {
           const defect = Result.getOrUndefined(Cause.findDefect(exit.cause));
@@ -167,21 +232,42 @@ export class Run {
             const cut: Ran = "cut";
             return cut;
           }
-          return yield* Effect.failCause(exit.cause);
+          const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+          if (error === undefined) return yield* Effect.failCause(exit.cause);
+          if (Option.isNone(failure)) failure = Option.some(exit.cause);
+          if (error.key === Loop.TICK || error.key.startsWith(`${Loop.TICK}:`)) tickFailed = true;
+          continue;
         }
         const reports = exit.value.flatMap(Option.toArray);
         if (reports.length > 0) {
-          if (reports.some((r) => r.key === Loop.TICK)) ranTick = true;
           if (reports.some((r) => r.result === "finished")) finished = true;
           continue;
         }
+        const now = yield* Clock.currentTimeMillis;
+        // The step may have moved wakeups on, as a delivery that failed does: read them again.
+        const later = (yield* q.wakeups).filter((w) => !except.includes(w.key));
         const next = [
-          ...Option.toArray(yield* q.nextWakeup),
+          ...later.map((w) => w.at),
           ...self.rebase.completions.map((c) => c.at),
-        ];
-        if (next.length === 0) break;
+          ...self.scheduled.map(([at]) => at),
+          ...Option.toArray(yield* queue.nextAlarm).filter((at) => at > now && later.length > 0),
+        ].filter((at) => at > now);
+        if (next.length === 0) {
+          const stranded = runs.filter(
+            (t) =>
+              !later.some((w) => w.key === Loop.laneKey(t)) && self.rebase.completions.length === 0,
+          );
+          if (stranded.length > 0) {
+            return yield* Effect.die(new Error(`runs left with nothing to wake them: ${stranded}`));
+          }
+          if ((yield* q.outbox(1)).length > 0) {
+            return yield* Effect.die(new Error("writes left with nothing to make them"));
+          }
+          break;
+        }
         yield* TestClock.setTime(Math.min(...next));
       }
+      if (Option.isSome(failure)) return yield* Effect.failCause(failure.value);
       const ran: Ran = finished ? "job" : "idle";
       return ran;
     });
@@ -210,11 +296,42 @@ export class Run {
     return this.drain();
   }
 
-  /** The job results due by now, handed to the queue as a job's callback does. */
+  /**
+   * Ticks through failures until two ticks in a row are idle: what a repo settles to, for a
+   * scenario that fails a step on purpose, or queues a PR again for the next tick.
+   */
+  settle() {
+    const self = this;
+    return Effect.gen(function* () {
+      let idle = 0;
+      for (let i = 0; i < 30; i++) {
+        const ran = yield* self.tryTick();
+        idle = Result.isSuccess(ran) && ran.success === "idle" ? idle + 1 : 0;
+        if (idle === 2) return;
+      }
+      return yield* Effect.die(
+        new Error(`the repo does not settle: ${JSON.stringify(yield* self.lane())}`),
+      );
+    });
+  }
+
+  /** At `at` of the test clock, `change` GitHub. */
+  at(at: number, change: (s: Fake["state"]) => void | Effect.Effect<void, unknown, Queue>): void {
+    this.scheduled.push([at, change]);
+  }
+
+  /** The job results due by now, handed to the queue as a job's callback does; and timed changes. */
   private results(queue: Queue["Service"]) {
     const self = this;
     return Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
+      for (const [i, [at, change]] of [...self.scheduled.entries()].reverse()) {
+        if (at <= now) {
+          self.scheduled.splice(i, 1);
+          const effect = change(self.gh.state);
+          if (Effect.isEffect(effect)) yield* Effect.orDie(effect);
+        }
+      }
       const due = self.rebase.completions.filter((c) => c.at <= now);
       self.rebase.completions = self.rebase.completions.filter((c) => c.at > now);
       for (const c of due) yield* queue.jobFinished(c.id, c.result);

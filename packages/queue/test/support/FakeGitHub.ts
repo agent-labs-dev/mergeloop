@@ -9,8 +9,10 @@ import {
   type GitHubError,
   GitHubFailed,
   GitHubNotFound,
+  GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -127,10 +129,13 @@ export class State {
   restartOnMerge: Option.Option<[string, number]> = Option.none();
   /** The head that second run is on, and the check reads it has left. */
   restarted: Option.Option<[string, number]> = Option.none();
-  /** How many merges were asked for. */
+  /** How many merges were asked for, and how many times their status. */
   mergeAsks = 0;
+  mergeStatusAsks = 0;
   /** How many comments fail next. */
   failingComments = 0;
+  /** New: the next comment on each of these PRs fails, once. */
+  failingCommentsOn: Array<PrNumber> = [];
   /** How many label removals fail next. */
   failingLabelRemovals = 0;
   /** How many snapshots fail next, as when GraphQL is rate limited. */
@@ -168,6 +173,23 @@ export class State {
   rerunRefused: Option.Option<string> = Option.none();
   /** What ended the failed jobs: no step, as a lost runner does, or by default `test`. */
   lostRunner = false;
+  /** The comments on the PRs, MergeLoop's status comments among them, by id. */
+  issueComments: Array<{ id: number; pr: PrNumber; body: string }> = [];
+  /** GitHub's comment listing does not show a comment posted just before, as after a lost reply. */
+  commentListLags = false;
+  /** New: the next call of this name is refused for GitHub's rate limit, used up until then. */
+  rateLimitNext: Option.Option<readonly [string, number]> = Option.none();
+  /** New: calls of these names always fail, as a write GitHub keeps refusing. */
+  failingAlways: Array<string> = [];
+  /** New: the next call of each of these names fails once, with a 502. */
+  failNext: Array<string> = [];
+  /** New: the next merge fails with a 502, after GitHub merged it or before. */
+  mergeFails: Option.Option<"before" | "after"> = Option.none();
+
+  /** The PRs by number, as the Rust's `BTreeMap` iterates them. */
+  sortedPrs(): Array<Pr> {
+    return [...this.prs.values()].sort((a, b) => a.number - b.number);
+  }
 
   addPr(number: PrNumber): void {
     const branch = `pr-${number}`;
@@ -235,8 +257,11 @@ export class State {
   upTo(number: PrNumber): Array<PrNumber> {
     const stack = this.pr(number).stack;
     if (Option.isNone(stack)) return [number];
-    const layers = this.stacks.get(stack.value.number) ?? [];
-    return layers.slice(0, layers.indexOf(number) + 1);
+    const layers = this.stacks.get(stack.value.number);
+    if (layers === undefined) throw new Error(`no stack ${stack.value.number}`);
+    const at = layers.indexOf(number);
+    if (at < 0) throw new Error(`#${number} is no layer of stack ${stack.value.number}`);
+    return layers.slice(0, at + 1);
   }
 
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
@@ -291,7 +316,8 @@ export class State {
   /** GitHub Actions runs the failed jobs of `run` again: a flaky one passes now. */
   rerun(run: number): Option.Option<string> {
     if (Option.isSome(this.rerunRefused)) return this.rerunRefused;
-    const sha = this.workflowRuns[run - 1] ?? "";
+    const sha = this.workflowRuns[run - 1];
+    if (sha === undefined) throw new Error(`no workflow run ${run}`);
     if (this.reran.includes(sha)) throw new Error(`${sha} ran again twice`);
     this.reran.push(sha);
     if (this.flaky) {
@@ -322,7 +348,33 @@ export class State {
 }
 
 /** Runs around each call of the service, with the call's name: where a test aborts or interleaves. */
-export type Intercept = <A, E>(name: string, call: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+export type Intercept = <A, E>(
+  name: string,
+  args: ReadonlyArray<unknown>,
+  call: Effect.Effect<A, E>,
+) => Effect.Effect<A, E>;
+
+/** A write the Rust's fake panics on, as a merge of a merged PR: the loop is wrong. */
+export class Violation extends Error {}
+
+/** The calls that change GitHub, which the fake logs. */
+const WRITES = [
+  "createLabel",
+  "addLabel",
+  "removeLabel",
+  "stickyComment",
+  "setBody",
+  "merge",
+  "mergeStatus",
+  "createBranch",
+  "deleteBranch",
+  "fastForwardBranch",
+  "mergeIntoBranch",
+  "openDraftPr",
+  "approve",
+  "dismissReviewsMarked",
+  "rerunFailedJobs",
+];
 
 export class Fake {
   readonly state: State;
@@ -334,6 +386,35 @@ export class Fake {
   >();
   /** How each asynchronous merge ended: GitHub answers the same when asked again. */
   private readonly endedMerges = new Map<string, PullRequest.MergeOutcome>();
+  /** Every call that changes GitHub, and every sandbox job started, in order: name, then args. */
+  readonly log: Array<readonly [string, ...ReadonlyArray<unknown>]> = [];
+  /**
+   * The one call a test lets repeat, once: the one an eviction cut short after GitHub took it, as
+   * `name` and its arguments. Any other repeat the Rust's fake panics on fails.
+   */
+  tolerate: string | undefined;
+  /** What `onMerge` returned, to run once the merge's call ends. */
+  private afterMerge: Effect.Effect<void, unknown> | undefined;
+
+  /** The writes of `name` logged, as their arguments. */
+  writes(name: string): Array<ReadonlyArray<unknown>> {
+    return this.log.filter(([n]) => n === name).map(([, ...args]) => args);
+  }
+
+  /** The pending merges left: none, once a test is done. */
+  get pendingLeft(): number {
+    return this.pendingMerges.size;
+  }
+
+  /** Fails as the Rust's fake panics, unless this repeat is the one a test let through. */
+  violation(call: string, args: ReadonlyArray<unknown>, why: string): boolean {
+    const key = JSON.stringify([call, ...args]);
+    if (this.tolerate === key) {
+      this.tolerate = undefined;
+      return true;
+    }
+    throw new Violation(`${why}: ${key}`);
+  }
 
   constructor(setup: (s: State) => void = () => {}) {
     this.state = new State();
@@ -355,7 +436,6 @@ export class Fake {
    */
   mergeNow(number: PrNumber, sha: string, method: string): PullRequest.MergeOutcome {
     const s = this.state;
-    s.mergeAsks += 1;
     if (Option.isSome(s.restartOnMerge)) {
       const [check, reads] = s.restartOnMerge.value;
       s.restartOnMerge = Option.none();
@@ -366,8 +446,6 @@ export class Fake {
       s.restarted = Option.some([sha, reads]);
     }
     if (s.head(number) !== sha) return { kind: "rejected", reason: "head moved" };
-    const done = s.mergeCommits.get(number);
-    if (s.merged.includes(number) && done !== undefined) return { kind: "merged", sha: done };
     const allowed = [...Option.toArray(s.repoMergeMethods), ...Option.toArray(s.mergeMethods)];
     if (allowed.some((m) => !m.includes(method))) {
       return { kind: "rejected", reason: `${method} merges are not allowed on this repository` };
@@ -391,7 +469,8 @@ export class Fake {
     if (Option.isSome(s.onMerge)) {
       const action = s.onMerge.value;
       s.onMerge = Option.none();
-      void action(s);
+      const effect = action(s);
+      if (Effect.isEffect(effect)) this.afterMerge = effect;
     }
     const first = layers[0];
     if (first === undefined) throw new Error("a merge of no layers");
@@ -410,28 +489,47 @@ export class Fake {
     return { kind: "merged", sha: trunk };
   }
 
+  /** What `onMerge` left to run, once the merge's call ends. */
+  ranAfterMerge(): Effect.Effect<void> {
+    const after = this.afterMerge;
+    this.afterMerge = undefined;
+    return after === undefined ? Effect.void : Effect.orDie(after);
+  }
+
   /** The branch heads a sandbox fetches for the layers, bottom to top. */
   fetched(layers: ReadonlyArray<PrNumber>): Array<string> {
     return layers.map((n) => this.state.head(n));
   }
 
   /** The `GitHub` service over this state, each call through `intercept`. */
-  layer(intercept?: Intercept): Layer.Layer<GitHub> {
+  layer(intercept: Intercept = (_, __, call) => call): Layer.Layer<GitHub> {
     const service = this.service();
-    if (intercept === undefined) return Layer.succeed(GitHub, service);
+    const s = this.state;
+    const log = this.log;
     const wrapped: Record<string, unknown> = {};
     for (const [name, value] of Object.entries(service)) {
+      const call = (args: ReadonlyArray<unknown>) =>
+        Effect.suspend((): Effect.Effect<unknown, unknown> => {
+          // The repo argument is the same on every call: the log keeps the rest.
+          if (WRITES.includes(name)) log.push([name, ...args.slice(1)]);
+          if (Option.isSome(s.rateLimitNext) && s.rateLimitNext.value[0] === name) {
+            const until = s.rateLimitNext.value[1];
+            s.rateLimitNext = Option.none();
+            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }));
+          }
+          if (s.failingAlways.includes(name)) return fail(`${name}: 500 Internal Server Error`);
+          const once = s.failNext.indexOf(name);
+          if (once >= 0) {
+            s.failNext.splice(once, 1);
+            return fail(`${name}: 502 Bad Gateway`);
+          }
+          return (value as (...a: ReadonlyArray<unknown>) => Effect.Effect<unknown, unknown>)(
+            ...args,
+          );
+        });
       wrapped[name] =
         typeof value === "function"
-          ? (...args: ReadonlyArray<unknown>) =>
-              intercept(
-                name,
-                Effect.suspend(() =>
-                  (value as (...a: ReadonlyArray<unknown>) => Effect.Effect<unknown, unknown>)(
-                    ...args,
-                  ),
-                ),
-              )
+          ? (...args: ReadonlyArray<unknown>) => intercept(name, args, call(args))
           : value;
     }
     return Layer.succeed(GitHub, wrapped as unknown as GitHub["Service"]);
@@ -441,11 +539,15 @@ export class Fake {
     const s = this.state;
     const self = this;
     const ok = <A>(f: () => A) => Effect.sync(f);
-    const answer = (uuid: string): PullRequest.MergeOutcome => {
+    const answer = (number: PrNumber, sha: string, uuid: string): PullRequest.MergeOutcome => {
+      s.mergeStatusAsks += 1;
       const ended = self.endedMerges.get(uuid);
       if (ended !== undefined) return ended;
       const pending = self.pendingMerges.get(uuid);
-      if (pending === undefined) return { kind: "rejected", reason: `no merge ${uuid}` };
+      if (pending === undefined) throw new Violation(`no pending merge ${uuid}`);
+      if (pending.number !== number || pending.sha !== sha) {
+        throw new Violation(`merge ${uuid} is of #${pending.number} at ${pending.sha}`);
+      }
       if (pending.left > 0) {
         pending.left -= 1;
         return { kind: "pending", uuid };
@@ -465,7 +567,7 @@ export class Fake {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
           }
-          const open = [...s.prs.values()].filter((pr) => !s.merged.includes(pr.number));
+          const open = s.sortedPrs().filter((pr) => !s.merged.includes(pr.number));
           return Effect.succeed({
             id: "R",
             defaultBranch: "main",
@@ -612,7 +714,28 @@ export class Fake {
           }),
         ),
       merge: (_, number, sha, method) =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<PullRequest.MergeOutcome, GitHubError> => {
+          s.mergeAsks += 1;
+          // The Rust's fake panics on a merge of a merged PR; and a loop that waits for a pending
+          // merge polls it rather than asking again.
+          const done = s.mergeCommits.get(number);
+          if (s.merged.includes(number) && done !== undefined && s.head(number) === sha) {
+            self.violation("merge", [number, sha, method], "a merge of a merged PR");
+            return Effect.succeed({ kind: "merged", sha: done });
+          }
+          const waiting = [...self.pendingMerges].find(
+            ([, m]) => m.number === number && m.sha === sha,
+          );
+          if (waiting !== undefined) {
+            self.violation("merge", [number, sha, method], "a merge asked again while pending");
+            return Effect.succeed({ kind: "pending", uuid: waiting[0] });
+          }
+          if (Option.isSome(s.mergeFails)) {
+            const when = s.mergeFails.value;
+            s.mergeFails = Option.none();
+            if (when === "after") self.mergeNow(number, sha, method);
+            return fail("PUT /pulls/merge: 502 Bad Gateway");
+          }
           if (Option.isSome(s.mergeHangs)) {
             const hang = s.mergeHangs.value;
             s.mergeHangs = Option.none();
@@ -625,9 +748,10 @@ export class Fake {
             s.mergePending = 0;
             return Effect.succeed({ kind: "pending", uuid } as const);
           }
-          return Effect.succeed(self.mergeNow(number, sha, method));
+          const outcome = self.mergeNow(number, sha, method);
+          return Effect.as(self.ranAfterMerge(), outcome);
         }),
-      mergeStatus: (_, _number, _sha, uuid) => ok(() => answer(uuid)),
+      mergeStatus: (_, number, sha, uuid) => ok(() => answer(number, sha, uuid)),
       mergedAs: (_, number, head) =>
         ok(() => {
           const sha = s.mergeCommits.get(number);
@@ -651,7 +775,8 @@ export class Fake {
         }),
       mergeIntoBranch: (_, branch, head) =>
         ok(() => {
-          const number = [...s.prs.keys()].find((n) => s.head(n) === head);
+          if (!s.branches.has(branch)) throw new Error(`no branch ${branch}`);
+          const number = s.sortedPrs().find((pr) => s.head(pr.number) === head)?.number;
           if (number === undefined) throw new Error("a PR head");
           const layers = s.upTo(number);
           if (layers.some((n) => s.conflicts.includes(n))) return Option.none();
@@ -677,7 +802,11 @@ export class Fake {
       // asserted it was never created twice.
       createLabel: (_, label: RepoConfig.LabelSpec) =>
         ok(() => {
-          if (!s.repoLabels.includes(label.name)) s.repoLabels.push(label.name);
+          if (s.repoLabels.includes(label.name)) {
+            self.violation("createLabel", [label], "a label created twice");
+            return;
+          }
+          s.repoLabels.push(label.name);
         }),
       // GitHub's labels are a set: one put on twice is on once. The Rust's fake pushed it again,
       // which no Rust test reached, and a write delivered twice after an eviction does.
@@ -685,7 +814,11 @@ export class Fake {
         ok(() => {
           const pr = s.prs.get(number);
           if (pr !== undefined) {
-            if (!pr.labels.includes(label)) pr.labels = [...pr.labels, label];
+            if (pr.labels.includes(label)) {
+              self.violation("addLabel", [number, label], "a label added twice");
+              return;
+            }
+            pr.labels = [...pr.labels, label];
             return;
           }
           const labels = s.draftLabels.get(number) ?? [];
@@ -698,8 +831,7 @@ export class Fake {
             s.failingLabelRemovals -= 1;
             return fail(`DELETE /issues/${number}/labels/${label}: 502 Bad Gateway`);
           }
-          const pr = s.prs.get(number);
-          if (pr === undefined) return notFound(`pull ${number}`);
+          const pr = s.pr(number);
           pr.labels = pr.labels.filter((l) => l !== label);
           return Effect.void;
         }),
@@ -723,14 +855,38 @@ export class Fake {
             ],
           };
         }),
-      stickyComment: (_, number, body) =>
-        Effect.suspend(() => {
+      // As the TypeScript contract has it: by the id the caller kept, else by the marker, else a
+      // new comment. A second status comment on one PR is what the Rust's never makes.
+      stickyComment: (_, number, body, known) =>
+        Effect.suspend((): Effect.Effect<number, GitHubError> => {
           if (s.failingComments > 0) {
             s.failingComments -= 1;
             return fail(`POST /issues/${number}/comments: 502 Bad Gateway`);
           }
+          const on = s.failingCommentsOn.indexOf(number);
+          if (on >= 0) {
+            s.failingCommentsOn.splice(on, 1);
+            return fail(`POST /issues/${number}/comments: 502 Bad Gateway`);
+          }
           s.comments.push([number, body]);
-          return Effect.void;
+          const byId = Option.flatMap(known, (id) =>
+            Option.fromNullishOr(s.issueComments.find((c) => c.id === id && c.pr === number)),
+          );
+          const found = Option.isSome(byId)
+            ? byId
+            : s.commentListLags
+              ? Option.none()
+              : Option.fromNullishOr(s.issueComments.find((c) => c.pr === number));
+          if (Option.isSome(found)) {
+            found.value.body = body;
+            return Effect.succeed(found.value.id);
+          }
+          if (s.issueComments.some((c) => c.pr === number)) {
+            self.violation("stickyComment", [number, body], "a second status comment");
+          }
+          const id = 100 + s.issueComments.length;
+          s.issueComments.push({ id, pr: number, body });
+          return Effect.succeed(id);
         }),
     });
   }

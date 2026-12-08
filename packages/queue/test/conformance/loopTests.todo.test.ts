@@ -8,7 +8,8 @@ describe("loop_tests", () => {
   todo("aSuspectOfAFailedBatchIsRebased", "batches");
   todo("aGreenForkPrBehindTheTrunkNeedsNoEditsByMaintainers", "forks");
   todo("aMergeClosesTheIssuesThePrsCommitsClose", "batches");
-  todo("aPrMergesWithAMethodTheTrunksRulesetAllows", "batches");
+  // Its first half, a single PR, is ported in `loopTests.test.ts` under the Rust test's name.
+  todo("aBatchMergesWithAMethodTheTrunksRulesetAllows", "batches");
   todo("aBatchWhoseMergeMethodWasTurnedOffMergesWithOneStillAllowed", "batches");
   todo("aPrWhoseChecksRunWaitsOffTheLaneAndHoldsUpNoOther", "prep");
   todo("theReviewWaitsForGreenChecks", "prep");

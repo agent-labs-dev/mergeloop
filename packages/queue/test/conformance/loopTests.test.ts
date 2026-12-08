@@ -2,7 +2,7 @@
 // ones the tracer path passes, in the Rust's order. The rest are declared in
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
-import { Job } from "@mergeloop/core";
+import { Job, Lane } from "@mergeloop/core";
 import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
@@ -71,6 +71,13 @@ describe("loop_tests", () => {
         expect(run.gh.state.trunk).toBe("merge-1");
         expect(yield* run.lane()).toEqual([]);
         expect(yield* run.tick()).toBe("idle");
+        // Stricter than the Rust's: each status the PR went through is written once.
+        expect(run.commentsOn(1)).toEqual([
+          "Added to the queue. Waiting in its place.",
+          "Rebasing onto `main`.",
+          "Rebased to pr-1-r1. Waiting for checks.",
+          "Merged as merge-1.",
+        ]);
       }),
   );
 
@@ -195,6 +202,25 @@ describe("loop_tests", () => {
     }),
   );
 
+  // The first half of the Rust test: its batching half is `aBatchMergesWithAMethodTheTrunksRulesetAllows`
+  // in the todo file, until batches are ported.
+  test(
+    "aPrMergesWithAMethodTheTrunksRulesetAllows",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.mergeMethods = Option.some(["squash"]);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+        expect(run.gh.writes("merge")).toEqual([[1, "pr-1-r1", "squash"]]);
+      }),
+  );
+
   test(
     "aPrMergesWithAMethodTheReposSettingsAllow",
     () =>
@@ -278,6 +304,10 @@ describe("loop_tests", () => {
         yield* run.tick();
         yield* run.tick();
         expect(run.gh.state.repoLabels).toEqual(["ship:priority", "ship", "ship:failed"]);
+        // Created once each, and the label the repo had never: the fake fails a label created twice.
+        expect(
+          run.gh.writes("createLabel").map(([spec]) => (spec as { name: string }).name),
+        ).toEqual(["ship", "ship:failed"]);
       }),
   );
 
@@ -788,26 +818,63 @@ describe("loop_tests", () => {
       }),
   );
 
+  // A step here commits a PR's exit with its lane, so no tick of its own leaves an exit without
+  // the lane that follows from it. A lane carried over from the Rust can: its tick cut short after
+  // the exit, before the save, left the PR in the lane. Both guards of that are checked here, from
+  // that state: `merged`'s, as the Rust's test reached it, and `exit_left`'s.
   test(
     "aTickCutShortAfterAMergeRecordsItOnce",
     () =>
       Run.new(
         new Fake((s) => {
           s.addPr(1);
-          s.failingLabelRemovals = 1;
+          s.addPr(2);
+          // Both merged: #1 by the queue's cut-short tick, #2 outside it, its exit recorded too.
+          s.merged.push(1, 2);
+          s.mergeCommits.set(1, "merge-1");
+          s.mergeCommits.set(2, "merge-2");
+          s.trunk = "merge-2";
         }),
       ),
     (run) =>
       Effect.gen(function* () {
-        // The merge goes through, then a label removal fails.
-        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
-        expect(run.merged()).toEqual([1]);
-        // The next tick finds the PR closed: it leaves the lane, but its exit is already there.
+        const store = yield* RepoStore;
+        const summary = (n: number) => ({ ...Lane.emptyPrSummary, title: `PR ${n}` });
+        const candidate = (n: number): Lane.Candidate => ({
+          number: n,
+          priority: false,
+          hold: Option.none(),
+          summary: summary(n),
+          layers: [],
+          pin: Option.none(),
+          labeled: [],
+        });
+        for (const n of [1, 2]) yield* store.record(n, "enqueued", "added to the queue", 0);
+        yield* store.record(1, "merged", "merge-1", 1);
+        yield* store.recordExit("main", 1, "merged", "merge-1", Option.none(), summary(1), 1);
+        yield* store.record(2, "merged-outside", "merge-2", 1);
+        yield* store.recordExit(
+          "main",
+          2,
+          "merged-outside",
+          "merge-2",
+          Option.none(),
+          summary(2),
+          1,
+        );
+        const [synced] = Lane.sync(Lane.emptyLane, [candidate(1), candidate(2)]);
+        yield* store.saveLane("main", {
+          ...Lane.activate(synced, 1),
+          merging: Option.some({ number: 1, prs: [1], top: 1, head: "pr-1-v0" }),
+        });
+        // The next tick sees the merge through and #2 leave, recording neither exit again.
         yield* run.tick();
-        const exits = yield* run.exits();
-        expect(exits.length).toBe(1);
-        expect(exits[0]?.[1]).toBe("merged");
+        expect(yield* run.exits()).toEqual([
+          [1, "merged", "PR 1"],
+          [2, "merged-outside", "PR 2"],
+        ]);
         expect(yield* run.lane()).toEqual([]);
+        expect(run.gh.writes("merge")).toEqual([]);
       }),
   );
 
@@ -1114,6 +1181,9 @@ describe("loop_tests", () => {
       }),
   );
 
+  // In the Rust a restart loses the job, and `resume_merge` sees the merge through. Here a restart
+  // keeps the run, and its step is replayed: the replay finds the merge landed, and asks no more.
+  // `resume_merge` is reached when the run is lost with a merge recorded: a job that failed.
   test(
     "aMergeThatLandsDuringARestartIsSeenThrough",
     () => Run.new(new Fake((s) => s.addPr(1))),
@@ -1126,6 +1196,23 @@ describe("loop_tests", () => {
         expect(run.labels(1)).toEqual([]);
         expect(run.gh.state.comments.at(-1)).toEqual([1, "Merged as merge-1."]);
         expect(yield* run.lane()).toEqual([]);
+        expect(run.gh.writes("merge").length).toBe(1);
+
+        // The run lost: the merge landed, and its answer failed, so the job failed with it.
+        const lost = Run.new(new Fake((s) => s.addPr(1)));
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            lost.gh.state.mergeFails = Option.some("after");
+            expect(Result.isFailure(yield* lost.tryTick())).toBe(true);
+            expect(yield* lost.lane()).toEqual([[1, "Active"]]);
+            yield* lost.tick();
+            expect(yield* lost.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+            expect(yield* lost.exits()).toEqual([[1, "merged", "PR 1"]]);
+            expect(lost.gh.writes("merge").length).toBe(1);
+            expect(yield* lost.lane()).toEqual([]);
+          }),
+          lost.layer,
+        );
       }),
   );
 
@@ -1141,6 +1228,24 @@ describe("loop_tests", () => {
         // Not rebased again.
         expect(run.rebase.rebases).toBe(1);
         expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+        // The replay asked for it again: the first ask never got through.
+        expect(run.gh.writes("merge").length).toBe(2);
+
+        // The run lost: GitHub refused the ask with a 502, and the job failed with it.
+        const lost = Run.new(new Fake((s) => s.addPr(1)));
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            lost.gh.state.mergeFails = Option.some("before");
+            expect(Result.isFailure(yield* lost.tryTick())).toBe(true);
+            yield* lost.tick();
+            expect(lost.merged()).toEqual([1]);
+            expect(lost.gh.state.merges).toBe(1);
+            expect(lost.rebase.rebases).toBe(1);
+            expect(lost.gh.writes("merge").length).toBe(2);
+            expect(yield* lost.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+          }),
+          lost.layer,
+        );
       }),
   );
 
@@ -1425,11 +1530,12 @@ describe("loop_tests", () => {
             if (oldHead !== undefined) {
               yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead);
             }
-            const read = yield* Loop.readRepo(REPO, new Pending("test", 0));
-            const labeled = Option.exists(read, (r) =>
-              r.snap.labeled.some((pr) => pr.number === 1),
-            );
-            // Queued again, it joins on this read.
+            // Queued again, its labels go out with the tick, and it joins on the next: the Rust
+            // wrote them inline and read the snapshot again. Differs on purpose (an eviction
+            // between the two writes left the failed label on for good).
+            yield* run.tick();
+            const read = yield* Loop.readRepo(REPO, new Pending("test", 0), false);
+            const labeled = Option.getOrThrow(read).snap.labeled.some((pr) => pr.number === 1);
             expect(labeled, what).toBe(retry);
             expect(run.labels(1).includes(TRIGGER), what).toBe(retry);
             expect(run.labels(1).includes(FAILED), what).toBe(label === FAILED && !retry);
@@ -1457,8 +1563,9 @@ describe("loop_tests", () => {
     (run) =>
       Effect.gen(function* () {
         yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, "old");
-        yield* Loop.readRepo(REPO, new Pending("test", 0));
+        yield* run.tick();
         expect(run.labels(1)).not.toContain(TRIGGER);
+        expect(run.gh.writes("addLabel")).toEqual([]);
       }),
   );
 });

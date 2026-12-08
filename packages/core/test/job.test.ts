@@ -335,14 +335,15 @@ describe("job transitions", () => {
 
 // Not in the Rust suite: integer behaviour JavaScript does not give for free.
 describe("job counters", () => {
-  it("aRebaseInFixingWithNoFixSpentWrapsAsAReleaseBuildDoes", () => {
+  // On purpose not the Rust, whose `fixes - 1` wraps to `u32::MAX` here and ends all fixing.
+  it("aRebaseInFixingWithNoFixSpentStaysAtNone", () => {
     const job: Job.Job = {
       ...Job.start(7, 2),
       phase: { kind: "Fixing", head: "h", base: "b", failed: ["ci"] },
     };
     const next = cont(Job.step(job, { kind: "Rebased", head: "h2", base: "b2" }));
-    expect(next.fixes).toBe(4_294_967_295);
-    expect(Job.canFix(next)).toBe(false);
+    expect(next.fixes).toBe(0);
+    expect(Job.canFix(next)).toBe(true);
   });
 
   it("theLastFixAtU32MaxStillCounts", () => {

@@ -525,7 +525,9 @@ export const next = (lane: Lane, max: number): Array<PrNumber> => {
   ].map((e) => e.number);
   if (Option.isSome(lane.bisect)) {
     const b = lane.bisect.value;
-    const suspects = order.filter((n) => b.suspects.includes(n)).slice(0, b.limit);
+    // Never more than `max`, whatever the bisect's limit. (The Rust took the limit alone, so a
+    // batch size lowered while bisecting was passed over.)
+    const suspects = order.filter((n) => b.suspects.includes(n)).slice(0, Math.min(b.limit, max));
     // Suspects that are all on hold must not stall the PRs behind them.
     if (suspects.length > 0) return suspects;
   }
@@ -538,10 +540,14 @@ export const next = (lane: Lane, max: number): Array<PrNumber> => {
  */
 export const batchFailed = (lane: Lane, members: ReadonlyArray<PrNumber>): Lane => ({
   ...lane,
-  bisect: Option.some({
-    suspects: [...members],
-    limit: Math.max(Math.floor(members.length / 2), 1),
-  }),
+  // No members, no search. (The Rust kept an empty bisect, which `next` then had to step over.)
+  bisect:
+    members.length === 0
+      ? Option.none()
+      : Option.some({
+          suspects: [...members],
+          limit: Math.max(Math.floor(members.length / 2), 1),
+        }),
 });
 
 export const activate = (lane: Lane, number: PrNumber): Lane =>

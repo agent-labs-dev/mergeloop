@@ -139,9 +139,17 @@ export const probe: Effect.Effect<
   const cleanup = Effect.gen(function* () {
     for (const t of SCRATCH) yield* run(`DROP TABLE IF EXISTS ${t}`);
     yield* run("DELETE FROM repos WHERE installation_id = ?", INSTALLATION);
-    for (const t of ["events", "exits", "exit_steps", "lane_views", "review_facts"]) {
-      yield* run(`DELETE FROM ${t} WHERE repo_id = ?`, REPO);
+    for (const t of [
+      "events",
+      "exits",
+      "exit_steps",
+      "lane_views",
+      "lane_entries",
+      "review_facts",
+    ]) {
+      yield* run(`DELETE FROM ${t} WHERE installation_id = ?`, INSTALLATION);
     }
+    // The AUTOINCREMENT keys the probe drew stay drawn: ids only grow, so nothing reads them.
     yield* run("DELETE FROM sessions WHERE token_hash LIKE 'probe:%'");
     yield* run("DELETE FROM login_codes WHERE code_hash LIKE 'probe:%'");
   });
@@ -295,6 +303,41 @@ export const probe: Effect.Effect<
       }),
     );
 
+    yield* add(
+      "window functions: row_number and count over a partition",
+      Effect.gen(function* () {
+        const rows = yield* run(
+          `SELECT g, v, row_number() OVER (PARTITION BY g ORDER BY v) AS rn,
+             count(*) OVER (PARTITION BY g) AS n
+           FROM (SELECT 1 AS g, 3 AS v UNION ALL SELECT 1, 1 UNION ALL SELECT 2, 5)
+           ORDER BY g, rn`,
+        );
+        const got = JSON.stringify(rows.map((r) => [r.g, r.v, r.rn, r.n]));
+        yield* expectThat(got === "[[1,1,1,2],[1,3,2,2],[2,5,1,1]]", got);
+        return got;
+      }),
+    );
+
+    yield* add(
+      "MATERIALIZED, INDEXED BY, and a rank read by LIMIT OFFSET on an ordered index",
+      Effect.gen(function* () {
+        const [m] = yield* run(
+          "WITH a AS MATERIALIZED (SELECT 2 AS x) SELECT a.x AS x FROM a, a AS b",
+        );
+        const plan = yield* run(
+          `EXPLAIN QUERY PLAN SELECT secs FROM exit_steps INDEXED BY exit_steps_by_step
+           WHERE installation_id = ? AND step = 'waiting' AND at > 0 ORDER BY secs LIMIT 1 OFFSET 3`,
+          INSTALLATION,
+        );
+        const detail = plan.map((r) => r.detail).join("; ");
+        yield* expectThat(
+          m?.x === 2 && detail.includes("exit_steps_by_step") && !detail.includes("TEMP B-TREE"),
+          `${m?.x} ${detail}`,
+        );
+        return detail;
+      }),
+    );
+
     // The services' own round trips.
     yield* add(
       "round trip: a projection replayed, a version-guarded lane, the history read",
@@ -303,9 +346,11 @@ export const probe: Effect.Effect<
           INSTALLATION,
           { repoId: REPO, name: new RepoName({ owner: "probe", name: "probe" }) },
           true,
+          now,
         );
         const exitRow = {
           _tag: "Exit" as const,
+          installationId: INSTALLATION,
           repoId: REPO,
           seq: 1,
           trunk: "main",
@@ -320,6 +365,7 @@ export const probe: Effect.Effect<
         };
         const laneRow = (version: number) => ({
           _tag: "Lane" as const,
+          installationId: INSTALLATION,
           repoId: REPO,
           trunk: "main",
           lane: Option.some(Lane.emptyLane),
@@ -360,8 +406,8 @@ export const probe: Effect.Effect<
         });
         const taken = yield* sessions.takeLoginCode(token, now);
         const again = yield* sessions.takeLoginCode(token, now);
-        const got = `${first} ${second} ${Option.isSome(taken)} ${Option.isSome(again)}`;
-        yield* expectThat(got === "true false true false", got);
+        const got = `${first} ${second} ${taken._tag} ${again._tag}`;
+        yield* expectThat(got === "true false Taken Missing", got);
         return got;
       }),
     );

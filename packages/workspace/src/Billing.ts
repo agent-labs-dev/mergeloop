@@ -9,6 +9,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import { Batch } from "./Batch.ts";
+import type { Swept } from "./Sessions.ts";
 
 /** A workspace's Stripe subscription, as Stripe last told. */
 export interface Subscription {
@@ -96,14 +98,15 @@ export class Billing extends Context.Service<
       kind: FairUse,
       since: number,
     ) => Effect.Effect<number, StoreError>;
-    /** Deletes what was recorded before `before`: how many. */
-    readonly pruneFairUse: (before: number) => Effect.Effect<number, StoreError>;
+    /** Deletes up to `limit` uses recorded before `before`. Call again while `remaining` is not 0. */
+    readonly pruneFairUse: (before: number, limit: number) => Effect.Effect<Swept, StoreError>;
   }
 >()("@mergeloop/workspace/Billing") {
   static readonly layer = Layer.effect(
     Billing,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const batch = yield* Batch;
       return Billing.of({
         subscription: (installationId) =>
           sql<Row>`SELECT * FROM billing WHERE installation_id = ${installationId}`.pipe(
@@ -183,11 +186,16 @@ export class Billing extends Context.Service<
             Effect.map((rows) => rows[0]?.n ?? 0),
             wrap("count fair use"),
           ),
-        pruneFairUse: (before) =>
-          sql<{ at: number }>`DELETE FROM fair_use WHERE at < ${before} RETURNING at`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("prune fair use"),
-          ),
+        pruneFairUse: (before, limit) =>
+          Effect.gen(function* () {
+            yield* naturals({ before, limit });
+            const [gone, left] = yield* batch.run([
+              sql<{ at: number }>`DELETE FROM fair_use WHERE rowid IN
+                (SELECT rowid FROM fair_use WHERE at < ${before} LIMIT ${limit}) RETURNING at`,
+              sql<{ n: number }>`SELECT count(*) AS n FROM fair_use WHERE at < ${before}`,
+            ]);
+            return { deleted: gone.length, remaining: left[0]?.n ?? 0 };
+          }).pipe(wrap("prune fair use")),
       });
     }),
   );

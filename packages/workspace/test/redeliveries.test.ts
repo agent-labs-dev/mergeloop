@@ -73,8 +73,30 @@ describe("Redeliveries", () => {
     Effect.gen(function* () {
       const r = yield* Redeliveries;
       yield* redeliver([delivery(1, "a", 500)]);
-      expect(yield* r.prune(T0)).toBe(0);
-      expect(yield* r.prune(T0 + 1)).toBe(1);
+      expect(yield* r.prune(T0, 10)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* r.prune(T0 + 1, 10)).toEqual({ deleted: 1, remaining: 0 });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("twoFailuresAfterASuccessKeepTheRestart", () =>
+    Effect.gen(function* () {
+      expect(yield* redeliver([delivery(1, "a", 500)])).toEqual([1]);
+      expect(yield* redeliver([delivery(2, "a", 500)])).toEqual([2]);
+      // Oldest first: succeeded, failed, failed. Three fresh tries, as Rust's loop gives.
+      const listing = [delivery(5, "a", 500), delivery(4, "a", 500), delivery(3, "a", 204)];
+      expect(yield* redeliver(listing)).toEqual([5]);
+      expect(yield* redeliver([])).toEqual([5]);
+      expect(yield* redeliver([])).toEqual([5]);
+      expect(yield* redeliver([])).toEqual([]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("pruningIsBounded", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(3, "c", 500), delivery(2, "b", 500), delivery(1, "a", 500)], T0);
+      expect(yield* r.prune(T0 + 1, 2)).toEqual({ deleted: 2, remaining: 1 });
+      expect(yield* r.prune(T0 + 1, 2)).toEqual({ deleted: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),
   );
 });

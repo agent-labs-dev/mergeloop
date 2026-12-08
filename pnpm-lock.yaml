@@ -347,6 +347,9 @@ importers:
       '@mergeloop/store':
         specifier: workspace:*
         version: link:../store
+      '@mergeloop/vault':
+        specifier: workspace:*
+        version: link:../vault
       effect:
         specifier: 4.2.1
         version: 4.2.1

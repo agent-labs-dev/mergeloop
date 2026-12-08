@@ -11,8 +11,11 @@ export const name = (s: string): RepoName => Option.getOrThrow(RepoName.parse(s)
 export const repo = (installationId: number, repoId: number, s: string) =>
   Effect.gen(function* () {
     const w = yield* Workspaces;
-    yield* w.setHasConfig(installationId, { repoId, name: name(s) }, true);
+    yield* w.setHasConfig(installationId, { repoId, name: name(s) }, true, T0);
   });
+
+/** The installation the fixtures' rows are written under, unless they say otherwise. */
+export const INSTALLATION = 1;
 
 export const summary = (overrides: Partial<Lane.PrSummary> = {}): Lane.PrSummary => ({
   ...Lane.emptyPrSummary,
@@ -43,9 +46,11 @@ export const exit = (
     readonly head?: string;
     readonly at?: number;
     readonly trunk?: string;
+    readonly installationId?: number;
   } = {},
 ): ExitRow => ({
   _tag: "Exit",
+  installationId: o.installationId ?? INSTALLATION,
   repoId,
   seq,
   trunk: o.trunk ?? "main",
@@ -66,4 +71,5 @@ export const event = (
   kind: string,
   message: string,
   at = T0,
-): EventRow => ({ _tag: "Event", repoId, seq, pr, at, kind, message });
+  installationId = INSTALLATION,
+): EventRow => ({ _tag: "Event", installationId, repoId, seq, pr, at, kind, message });

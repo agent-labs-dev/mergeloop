@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import { bytesOf } from "./internal.ts";
+import { bytesOf, rowFits } from "./internal.ts";
 
 /** A value the vault encrypted. */
 export interface Sealed {
@@ -61,6 +61,21 @@ export interface Consent {
   readonly expiresAt: number;
 }
 
+/**
+ * What a take of a code or a consent did. A take is final whatever it finds: `Expired` deleted
+ * the code and its session too, so no other Worker, its clock a little behind, takes it later.
+ */
+export type Taken<A> =
+  | { readonly _tag: "Taken"; readonly value: A }
+  | { readonly _tag: "Expired" }
+  | { readonly _tag: "Missing" };
+
+/** What a bounded sweep did: how many it deleted, and how many are still due. */
+export interface Swept {
+  readonly deleted: number;
+  readonly remaining: number;
+}
+
 type SessionRow = {
   kind: string;
   login: string | null;
@@ -96,6 +111,9 @@ const decodeInstallations = Schema.decodeUnknownEffect(
 
 const session = (row: SessionRow): Effect.Effect<Session, StoreError> =>
   Effect.gen(function* () {
+    if (row.kind === "user" && (row.login === null || row.avatar_url === null)) {
+      return yield* new StoreError({ message: "a user session without its login or avatar" });
+    }
     const kind: SessionKind =
       row.kind === "user"
         ? {
@@ -139,6 +157,17 @@ const kindColumns = (kind: SessionKind) =>
     ? (["user", kind.login, kind.avatarUrl, JSON.stringify(kind.installations)] as const)
     : (["setup", null, null, "[]"] as const);
 
+const sessionTexts = (s: Session) =>
+  s.kind._tag === "User"
+    ? [s.kind.login, s.kind.avatarUrl, JSON.stringify(s.kind.installations)]
+    : [];
+
+const sealedBytes = (s: Session) =>
+  Option.match(s.github, {
+    onNone: () => 0,
+    onSome: (g) => g.nonce.length + g.ciphertext.length,
+  });
+
 export class Sessions extends Context.Service<
   Sessions,
   {
@@ -151,13 +180,14 @@ export class Sessions extends Context.Service<
     ) => Effect.Effect<Option.Option<Session>, StoreError>;
     readonly delete: (tokenHash: string) => Effect.Effect<void, StoreError>;
     /**
-     * Deletes the sessions expired by `now`, with the codes and consents nobody took in time and
-     * their sessions: how many sessions. One batch.
+     * Deletes up to `limit` sessions expired by `now`, and up to `limit` codes and consents nobody
+     * took in time with their sessions, in one batch. Call again while `remaining` is not 0.
      */
-    readonly deleteExpired: (now: number) => Effect.Effect<number, StoreError>;
+    readonly deleteExpired: (now: number, limit: number) => Effect.Effect<Swept, StoreError>;
     /**
-     * Holds the session until `until` to read its installations again, unless another request
-     * holds it at `now`. Whether this one got it: one conditional update.
+     * Holds the session until `until`, which must be after `now`, to read its installations
+     * again, unless another request holds it at `now`. Whether this one got it: one conditional
+     * update.
      */
     readonly claimCheck: (
       tokenHash: string,
@@ -174,11 +204,14 @@ export class Sessions extends Context.Service<
       codeHash: string,
       code: LoginCode,
     ) => Effect.Effect<void, StoreError>;
-    /** Deletes the code and returns it, if it has not expired by `now`: a code works once. */
+    /**
+     * Takes the code: a code works once, and a take is final. One batch: the code goes whatever
+     * its state; if it expired by `now`, its session goes with it.
+     */
     readonly takeLoginCode: (
       codeHash: string,
       now: number,
-    ) => Effect.Effect<Option.Option<LoginCode>, StoreError>;
+    ) => Effect.Effect<Taken<LoginCode>, StoreError>;
     readonly createConsent: (
       requestHash: string,
       consent: Consent,
@@ -189,12 +222,15 @@ export class Sessions extends Context.Service<
       browserHash: string,
       now: number,
     ) => Effect.Effect<Option.Option<Consent>, StoreError>;
-    /** As `consent`, and deletes it: a request is answered once. */
+    /**
+     * As `takeLoginCode`, for the browser that holds `browserHash`'s secret: another browser's
+     * attempt is `Missing` and changes nothing.
+     */
     readonly takeConsent: (
       requestHash: string,
       browserHash: string,
       now: number,
-    ) => Effect.Effect<Option.Option<Consent>, StoreError>;
+    ) => Effect.Effect<Taken<Consent>, StoreError>;
   }
 >()("@mergeloop/workspace/Sessions") {
   static readonly layer = Layer.effect(
@@ -207,11 +243,29 @@ export class Sessions extends Context.Service<
           onNone: () => [null, null] as const,
           onSome: (g) => [g.nonce, g.ciphertext] as const,
         });
+      const checked = (s: Session) =>
+        Effect.gen(function* () {
+          yield* naturals({ expiresAt: s.expiresAt, checkedAt: s.checkedAt });
+          if (s.kind._tag === "User") {
+            for (const i of s.kind.installations) yield* naturals({ installation: i });
+          }
+          yield* rowFits("sessions", 10, sessionTexts(s), sealedBytes(s));
+        });
+      const taken = <R, A>(
+        rows: ReadonlyArray<R>,
+        now: number,
+        expiresAt: (r: R) => number,
+        read: (r: R) => A,
+      ): Taken<A> => {
+        const [row] = rows;
+        if (row === undefined) return { _tag: "Missing" };
+        return expiresAt(row) > now ? { _tag: "Taken", value: read(row) } : { _tag: "Expired" };
+      };
 
       return Sessions.of({
         create: (tokenHash, s) =>
           Effect.gen(function* () {
-            yield* naturals({ expiresAt: s.expiresAt, checkedAt: s.checkedAt });
+            yield* checked(s);
             const [kind, login, avatar, installations] = kindColumns(s.kind);
             const [nonce, ciphertext] = github(s);
             yield* sql`INSERT INTO sessions (token_hash, kind, login, avatar_url, installations,
@@ -220,47 +274,60 @@ export class Sessions extends Context.Service<
                 ${s.expiresAt}, ${s.checkedAt}, ${nonce}, ${ciphertext})`;
           }).pipe(wrap("create session")),
         session: (tokenHash, now) =>
-          sql<SessionRow>`SELECT kind, login, avatar_url, installations, expires_at, checked_at,
-              github_nonce, github_ciphertext
-            FROM sessions WHERE token_hash = ${tokenHash} AND expires_at > ${now}`.pipe(
-            Effect.flatMap((rows) =>
-              rows[0] === undefined
-                ? Effect.succeedNone
-                : Effect.map(session(rows[0]), Option.some),
-            ),
-            wrap("read session"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            const rows = yield* sql<SessionRow>`SELECT kind, login, avatar_url, installations,
+                expires_at, checked_at, github_nonce, github_ciphertext
+              FROM sessions WHERE token_hash = ${tokenHash} AND expires_at > ${now}`;
+            return rows[0] === undefined ? Option.none() : Option.some(yield* session(rows[0]));
+          }).pipe(wrap("read session")),
         delete: (tokenHash) =>
           sql`DELETE FROM sessions WHERE token_hash = ${tokenHash}`.pipe(
             Effect.asVoid,
             wrap("delete session"),
           ),
-        deleteExpired: (now) =>
+        deleteExpired: (now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ now });
-            // SQLite has no DELETE in a WITH: the sessions go first, while the codes and
-            // requests that name them are still there.
-            const [gone] = yield* batch.run([
-              sql<{ token_hash: string }>`DELETE FROM sessions
-                WHERE expires_at <= ${now} OR token_hash IN (
-                  SELECT token_hash FROM login_codes WHERE expires_at <= ${now}
-                  UNION ALL SELECT token_hash FROM consents WHERE expires_at <= ${now})
+            yield* naturals({ now, limit });
+            const codes = sql`SELECT rowid FROM login_codes WHERE expires_at <= ${now} LIMIT ${limit}`;
+            const asks = sql`SELECT rowid FROM consents WHERE expires_at <= ${now} LIMIT ${limit}`;
+            // The sessions of the codes and requests first, while those still name them.
+            const [ofCodes, ofAsks, , , expired, left] = yield* batch.run([
+              sql<{ token_hash: string }>`DELETE FROM sessions WHERE token_hash IN
+                (SELECT token_hash FROM login_codes WHERE rowid IN (${codes})) RETURNING token_hash`,
+              sql<{ token_hash: string }>`DELETE FROM sessions WHERE token_hash IN
+                (SELECT token_hash FROM consents WHERE rowid IN (${asks})) RETURNING token_hash`,
+              sql`DELETE FROM login_codes WHERE rowid IN (${codes})`,
+              sql`DELETE FROM consents WHERE rowid IN (${asks})`,
+              sql<{ token_hash: string }>`DELETE FROM sessions WHERE rowid IN
+                (SELECT rowid FROM sessions WHERE expires_at <= ${now} LIMIT ${limit})
                 RETURNING token_hash`,
-              sql`DELETE FROM login_codes WHERE expires_at <= ${now}`,
-              sql`DELETE FROM consents WHERE expires_at <= ${now}`,
+              sql<{ n: number }>`SELECT (SELECT count(*) FROM sessions WHERE expires_at <= ${now})
+                + (SELECT count(*) FROM login_codes WHERE expires_at <= ${now})
+                + (SELECT count(*) FROM consents WHERE expires_at <= ${now}) AS n`,
             ]);
-            return gone.length;
+            return {
+              deleted: ofCodes.length + ofAsks.length + expired.length,
+              remaining: left[0]?.n ?? 0,
+            };
           }).pipe(wrap("delete expired sessions")),
         claimCheck: (tokenHash, now, until) =>
-          sql<{ token_hash: string }>`UPDATE sessions SET checking_until = ${until}
-            WHERE token_hash = ${tokenHash} AND checking_until <= ${now}
-            RETURNING token_hash`.pipe(
-            Effect.map((rows) => rows.length === 1),
-            wrap("claim session check"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ now, until });
+            if (until <= now) {
+              return yield* new StoreError({
+                message: `a hold until ${until} is not after ${now}`,
+              });
+            }
+            const rows = yield* sql<{ token_hash: string }>`UPDATE sessions
+              SET checking_until = ${until}
+              WHERE token_hash = ${tokenHash} AND checking_until <= ${now}
+              RETURNING token_hash`;
+            return rows.length === 1;
+          }).pipe(wrap("claim session check")),
         update: (tokenHash, s) =>
           Effect.gen(function* () {
-            yield* naturals({ expiresAt: s.expiresAt, checkedAt: s.checkedAt });
+            yield* checked(s);
             const installations =
               s.kind._tag === "User" ? JSON.stringify(s.kind.installations) : "[]";
             const [nonce, ciphertext] = github(s);
@@ -271,47 +338,69 @@ export class Sessions extends Context.Service<
           }).pipe(wrap("update session")),
 
         createLoginCode: (codeHash, code) =>
-          sql`INSERT INTO login_codes
-              (code_hash, token_hash, challenge, token_nonce, token_ciphertext, expires_at)
-            VALUES (${codeHash}, ${code.tokenHash}, ${code.challenge}, ${code.token.nonce},
-              ${code.token.ciphertext}, ${code.expiresAt})`.pipe(
-            Effect.asVoid,
-            wrap("create login code"),
-          ),
-        // Differs on purpose: Postgres deleted an expired code too, and its session then waited
-        // out its own expiry; one past its time stays for `deleteExpired`, as a consent does.
+          Effect.gen(function* () {
+            yield* naturals({ expiresAt: code.expiresAt });
+            yield* rowFits(
+              "login_codes",
+              6,
+              [codeHash, code.tokenHash, code.challenge],
+              code.token.nonce.length + code.token.ciphertext.length,
+            );
+            yield* sql`INSERT INTO login_codes
+                (code_hash, token_hash, challenge, token_nonce, token_ciphertext, expires_at)
+              VALUES (${codeHash}, ${code.tokenHash}, ${code.challenge}, ${code.token.nonce},
+                ${code.token.ciphertext}, ${code.expiresAt})`;
+          }).pipe(wrap("create login code")),
+        // Differs on purpose: Postgres deleted an expired code and left its session to wait out
+        // its own expiry; here the take that finds it expired takes the session too.
         takeLoginCode: (codeHash, now) =>
-          sql<CodeRow>`DELETE FROM login_codes WHERE code_hash = ${codeHash} AND expires_at > ${now}
-            RETURNING token_hash, challenge, token_nonce, token_ciphertext, expires_at`.pipe(
-            Effect.map((rows) => Option.map(Option.fromNullishOr(rows[0]), loginCode)),
-            wrap("take login code"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            const [, rows] = yield* batch.run([
+              sql`DELETE FROM sessions WHERE token_hash = (SELECT token_hash FROM login_codes
+                WHERE code_hash = ${codeHash} AND expires_at <= ${now})`,
+              sql<CodeRow>`DELETE FROM login_codes WHERE code_hash = ${codeHash}
+                RETURNING token_hash, challenge, token_nonce, token_ciphertext, expires_at`,
+            ]);
+            return taken(rows, now, (r) => r.expires_at, loginCode);
+          }).pipe(wrap("take login code")),
         createConsent: (requestHash, c) =>
-          sql`INSERT INTO consents (request_hash, browser_hash, token_hash, token_nonce,
-              token_ciphertext, client, login, expires_at)
-            VALUES (${requestHash}, ${c.browserHash}, ${c.tokenHash}, ${c.token.nonce},
-              ${c.token.ciphertext}, ${c.client}, ${c.login}, ${c.expiresAt})`.pipe(
-            Effect.asVoid,
-            wrap("create consent"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ expiresAt: c.expiresAt });
+            yield* rowFits(
+              "consents",
+              8,
+              [requestHash, c.browserHash, c.tokenHash, c.client, c.login],
+              c.token.nonce.length + c.token.ciphertext.length,
+            );
+            yield* sql`INSERT INTO consents (request_hash, browser_hash, token_hash, token_nonce,
+                token_ciphertext, client, login, expires_at)
+              VALUES (${requestHash}, ${c.browserHash}, ${c.tokenHash}, ${c.token.nonce},
+                ${c.token.ciphertext}, ${c.client}, ${c.login}, ${c.expiresAt})`;
+          }).pipe(wrap("create consent")),
         consent: (requestHash, browserHash, now) =>
-          sql<ConsentRow>`SELECT browser_hash, token_hash, token_nonce, token_ciphertext, client,
-              login, expires_at
-            FROM consents WHERE request_hash = ${requestHash} AND browser_hash = ${browserHash}
-              AND expires_at > ${now}`.pipe(
-            Effect.map((rows) => Option.map(Option.fromNullishOr(rows[0]), consent)),
-            wrap("read consent"),
-          ),
-        // One past its time stays for `deleteExpired`, which takes its session too.
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            const rows = yield* sql<ConsentRow>`SELECT browser_hash, token_hash, token_nonce,
+                token_ciphertext, client, login, expires_at
+              FROM consents WHERE request_hash = ${requestHash} AND browser_hash = ${browserHash}
+                AND expires_at > ${now}`;
+            return Option.map(Option.fromNullishOr(rows[0]), consent);
+          }).pipe(wrap("read consent")),
         takeConsent: (requestHash, browserHash, now) =>
-          sql<ConsentRow>`DELETE FROM consents
-            WHERE request_hash = ${requestHash} AND browser_hash = ${browserHash}
-              AND expires_at > ${now}
-            RETURNING browser_hash, token_hash, token_nonce, token_ciphertext, client, login,
-              expires_at`.pipe(
-            Effect.map((rows) => Option.map(Option.fromNullishOr(rows[0]), consent)),
-            wrap("take consent"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            const [, rows] = yield* batch.run([
+              sql`DELETE FROM sessions WHERE token_hash = (SELECT token_hash FROM consents
+                WHERE request_hash = ${requestHash} AND browser_hash = ${browserHash}
+                  AND expires_at <= ${now})`,
+              sql<ConsentRow>`DELETE FROM consents
+                WHERE request_hash = ${requestHash} AND browser_hash = ${browserHash}
+                RETURNING browser_hash, token_hash, token_nonce, token_ciphertext, client, login,
+                  expires_at`,
+            ]);
+            return taken(rows, now, (r) => r.expires_at, consent);
+          }).pipe(wrap("take consent")),
       });
     }),
   );

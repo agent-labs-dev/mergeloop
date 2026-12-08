@@ -16,6 +16,7 @@
     "@effect/sql-d1": "4.2.1",
     "@mergeloop/core": "workspace:*",
     "@mergeloop/store": "workspace:*",
+    "@mergeloop/vault": "workspace:*",
     "effect": "4.2.1"
   },
   "devDependencies": {

@@ -49,35 +49,6 @@ export const bytesOf = (value: unknown): Uint8Array => {
   throw new Error(`not a BLOB: ${typeof value}`);
 };
 
-/**
- * Postgres's `percentile_cont(p) WITHIN GROUP (ORDER BY x)` of `sorted`, ascending: the linear
- * interpolation between the rows at `floor` and `ceil` of `p * (n - 1)`, computed as Postgres's
- * `float8_lerp` does, `lo + p' * (hi - lo)`. `null` for no rows, as Postgres.
- */
-export const percentileCont = (sorted: ReadonlyArray<number>, p: number): number | null => {
-  const n = sorted.length;
-  if (n === 0) return null;
-  const pos = p * (n - 1);
-  const first = Math.floor(pos);
-  const second = Math.ceil(pos);
-  const lo = sorted[first] as number;
-  if (first === second) return lo;
-  const hi = sorted[second] as number;
-  return lo + (pos - first) * (hi - lo);
-};
-
-/** Postgres's `avg` of `float8`: the sum in the order given, over the count. `null` for none. */
-export const mean = (values: ReadonlyArray<number>): number | null => {
-  if (values.length === 0) return null;
-  let sum = 0;
-  for (const v of values) sum += v;
-  return sum / values.length;
-};
-
-/** Ascending, numerically: `Array.prototype.sort` compares as strings. */
-export const ascending = (values: ReadonlyArray<number>): Array<number> =>
-  [...values].sort((a, b) => a - b);
-
 /** Splits `items` into runs whose JSON stays under `maxBytes`; one larger item runs alone. */
 export const chunksOf = <A>(
   items: ReadonlyArray<A>,
@@ -99,4 +70,45 @@ export const chunksOf = <A>(
   }
   if (run.length > 0) out.push(run);
   return out;
+};
+
+/**
+ * How many bytes of JSON one statement binds as a list or a run of rows: half the value limit, so
+ * a value with its brackets and separators never reaches it.
+ */
+export const LIST_BYTES = MAX_VALUE_BYTES / 2;
+
+/** `items` as the one JSON parameter a statement expands with `json_each`, refused past `LIST_BYTES`. */
+export const boundedList = (
+  what: string,
+  items: ReadonlyArray<unknown>,
+): Effect.Effect<string, StoreError> => {
+  const json = JSON.stringify(items);
+  const bytes = utf8Bytes(json);
+  return bytes > LIST_BYTES
+    ? Effect.fail(
+        new StoreError({
+          message: `a list of ${what} of ${bytes} bytes passes the ${LIST_BYTES}-byte bound`,
+          bytes,
+        }),
+      )
+    : Effect.succeed(json);
+};
+
+/** What a cut text ends with. */
+export const CUT_MARKER = "…[cut]";
+
+/** `s` cut to at most `max` UTF-8 bytes, ending with `CUT_MARKER` when cut, never mid-character. */
+export const cutText = (s: string, max: number): string => {
+  if (utf8Bytes(s) <= max) return s;
+  const room = max - utf8Bytes(CUT_MARKER);
+  let bytes = 0;
+  let end = 0;
+  for (const ch of s) {
+    const b = utf8Bytes(ch);
+    if (bytes + b > room) break;
+    bytes += b;
+    end += ch.length;
+  }
+  return `${s.slice(0, end)}${CUT_MARKER}`;
 };

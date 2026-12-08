@@ -1,84 +1,211 @@
+// `@mergeloop/vault`'s `Vault` over this package's `SecretRows`, on SQLite held to D1's limits.
 import { describe, expect, it } from "@effect/vitest";
+import { RepoConfig, ReviewSettings } from "@mergeloop/core";
+import { Scope, type SecretCursor, SecretRows, Vault } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import { secretRows } from "../src/index.ts";
 import { MAX_VALUE_BYTES } from "../src/internal.ts";
-import { type Scope, Secrets, scopeFromKey, scopeKey } from "../src/Secrets.ts";
 import { Settings } from "../src/Settings.ts";
-import { Services, T0 } from "./support.ts";
+import { Db, exec, Services, T0 } from "./support.ts";
 
-const instance: Scope = { _tag: "Instance" };
-const ws = (installationId: number): Scope => ({ _tag: "Installation", installationId });
+const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const NEW = "HwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const W = Scope.installation(7);
 
-const row = (n: number, keyId: Option.Option<string>) => ({
-  nonce: Uint8Array.of(n),
-  ciphertext: Uint8Array.of(n, n),
-  hint: `h${n}`,
-  keyId,
-});
+const Rows = secretRows.pipe(Layer.provideMerge(Db));
+const vaultOn = (keys: string) =>
+  Vault.layerFromKeys(Redacted.make(keys)).pipe(Layer.provideMerge(Rows));
 
-describe("Secrets", () => {
-  it("scopesRoundTripTheirKeys", () => {
-    expect(scopeKey(ws(42))).toBe("installation:42");
-    expect(scopeFromKey("installation:42")).toEqual(Option.some(ws(42)));
-    expect(scopeFromKey("instance")).toEqual(Option.some(instance));
-    expect(scopeFromKey("other")).toEqual(Option.none());
+/** Runs `self` with a vault of `keys` over the rows the context holds. */
+const withKeys = <A, E, R>(keys: string, self: Effect.Effect<A, E, R | Vault>) =>
+  Effect.gen(function* () {
+    const rows = yield* SecretRows;
+    return yield* Effect.provide(
+      self,
+      Vault.layerFromKeys(Redacted.make(keys)).pipe(Layer.provide(Layer.succeed(SecretRows, rows))),
+    );
   });
 
-  it.effect("aSecretRoundTripsItsBytes", () =>
+const value = (read: Option.Option<{ readonly value: Redacted.Redacted<string> }>) =>
+  Option.getOrUndefined(Option.map(read, (r) => Redacted.value(r.value)));
+
+describe("SecretRows on the workspace database", () => {
+  it.effect("theVaultSetsAndGetsThroughIt", () =>
     Effect.gen(function* () {
-      const s = yield* Secrets;
-      expect(yield* s.get(instance, "github-app")).toEqual(Option.none());
-      yield* s.put(instance, "github-app", row(1, Option.some("k1")), T0);
-      const got = Option.getOrThrow(yield* s.get(instance, "github-app"));
-      expect([got.nonce, got.ciphertext, got.hint, got.keyId, got.updatedAt]).toEqual([
-        Uint8Array.of(1),
-        Uint8Array.of(1, 1),
-        "h1",
-        Option.some("k1"),
-        "2026-12-08T12:00:00.000Z",
-      ]);
-      yield* s.put(instance, "github-app", row(2, Option.none()), T0 + 1);
-      expect(Option.map(yield* s.get(instance, "github-app"), (r) => r.keyId)).toEqual(
-        Option.some(Option.none()),
+      const vault = yield* Vault;
+      yield* vault.set(W, "anthropic-api-key", "sk-ant-1234");
+      const read = yield* vault.get(W, "anthropic-api-key");
+      expect(value(read)).toBe("sk-ant-1234");
+      expect(Option.map(read, (r) => Option.isNone(r.reseal))).toEqual(Option.some(true));
+      expect(Option.map(yield* vault.status(W, "anthropic-api-key"), (s) => s.hint)).toEqual(
+        Option.some("1234"),
       );
-      yield* s.delete(instance, "github-app");
-      expect(yield* s.get(instance, "github-app")).toEqual(Option.none());
-    }).pipe(Effect.provide(Services)),
+      expect(yield* vault.get(Scope.installation(8), "anthropic-api-key")).toEqual(Option.none());
+      yield* vault.delete(W, "anthropic-api-key");
+      expect(yield* vault.get(W, "anthropic-api-key")).toEqual(Option.none());
+    }).pipe(Effect.provide(vaultOn(KEY))),
   );
 
-  it.effect("aRotationSweepsTheRowsAnotherKeyOrNoneEncrypted", () =>
+  it.effect("aLegacyRowWithoutAKeyIdReadsAndIsResealed", () =>
     Effect.gen(function* () {
-      const s = yield* Secrets;
-      yield* s.put(instance, "a", row(1, Option.none()), T0);
-      yield* s.put(ws(1), "b", row(2, Option.some("old")), T0);
-      yield* s.put(ws(1), "c", row(3, Option.some("new")), T0);
-      yield* s.put(ws(2), "d", row(4, Option.some("old")), T0);
-      const page1 = yield* s.notEncryptedBy("new", Option.none(), 2);
-      expect(page1.map((n) => [scopeKey(n.scope), n.name])).toEqual([
-        ["installation:1", "b"],
-        ["installation:2", "d"],
-      ]);
-      const page2 = yield* s.notEncryptedBy("new", Option.fromNullishOr(page1[1]), 2);
-      expect(page2.map((n) => n.name)).toEqual(["a"]);
-      // By scope key, then name.
-      expect((yield* s.names).map((n) => n.name)).toEqual(["b", "c", "d", "a"]);
+      const vault = yield* Vault;
+      yield* vault.set(W, "github-app", "{}");
+      // As imported from Postgres: no key id.
+      yield* exec("UPDATE secrets SET key_id = NULL");
+      const read = Option.getOrThrow(yield* vault.get(W, "github-app"));
+      expect(Redacted.value(read.value)).toBe("{}");
+      const reseal = Option.getOrThrow(read.reseal);
+      expect((yield* reseal)._tag).toBe("Resealed");
+      const [row] = yield* exec("SELECT key_id, hint FROM secrets");
+      expect(row?.key_id).toBe(vault.currentKeyId);
+      expect(Option.isNone(Option.getOrThrow(yield* vault.get(W, "github-app")).reseal)).toBe(true);
+    }).pipe(Effect.provide(vaultOn(KEY))),
+  );
 
-      // Only over the ciphertext the sweep read.
-      const next = { nonce: Uint8Array.of(9), ciphertext: Uint8Array.of(9), keyId: "new" };
-      expect(yield* s.replaceCiphertext(ws(1), "b", Uint8Array.of(7), next)).toBe(false);
-      expect(yield* s.replaceCiphertext(ws(1), "b", Uint8Array.of(2, 2), next)).toBe(true);
-      const b = Option.getOrThrow(yield* s.get(ws(1), "b"));
-      expect([b.ciphertext, b.keyId, b.hint]).toEqual([Uint8Array.of(9), Option.some("new"), "h2"]);
-    }).pipe(Effect.provide(Services)),
+  it.effect("aFullRotationSweepEndsWithAnUnopenableRowPresent", () =>
+    Effect.gen(function* () {
+      // Sealed under the old key, then the new one goes first.
+      const old = yield* withKeys(
+        KEY,
+        Effect.gen(function* () {
+          const vault = yield* Vault;
+          for (let i = 0; i < 5; i++) yield* vault.set(Scope.installation(i), "k", `value-${i}`);
+          yield* vault.set(Scope.instance, "github-app", "{}");
+          return vault.currentKeyId;
+        }),
+      );
+      // A row no key opens.
+      yield* exec(
+        "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES ('installation:3', 'junk', ?, ?, 'x', NULL, 0)",
+        new Uint8Array(12),
+        new Uint8Array(40),
+      );
+      yield* withKeys(
+        `${NEW},${KEY}`,
+        Effect.gen(function* () {
+          const vault = yield* Vault;
+          expect(vault.currentKeyId).not.toBe(old);
+          let cursor: SecretCursor | undefined;
+          let rotated = 0;
+          let unopenable = 0;
+          let done = false;
+          for (let step = 0; step < 10 && !done; step++) {
+            const r = yield* vault.rotateSweep(2, cursor);
+            rotated += r.rotated;
+            unopenable += r.unopenableCount;
+            done = r.done;
+            cursor = Option.getOrUndefined(r.cursor);
+          }
+          expect([done, rotated, unopenable]).toEqual([true, 6, 1]);
+          expect(value(yield* vault.get(Scope.installation(4), "k"))).toBe("value-4");
+          const left = yield* exec(
+            "SELECT name FROM secrets WHERE key_id IS NOT ?",
+            vault.currentKeyId,
+          );
+          expect(left.map((r) => r.name)).toEqual(["junk"]);
+        }),
+      );
+    }).pipe(Effect.provide(Rows)),
+  );
+
+  it.effect("listUnrotatedPagesInCodePointOrderAndCountsWhatIsLeft", () =>
+    Effect.gen(function* () {
+      const rows = yield* SecretRows;
+      const put = (scope: Scope, name: string, keyId: string) =>
+        rows.put({
+          scope,
+          name,
+          nonce: Uint8Array.of(1),
+          ciphertext: Uint8Array.of(2),
+          hint: "h",
+          keyId,
+        });
+      yield* put(Scope.installation(2), "b", "old");
+      yield* put(Scope.installation(10), "a", "old");
+      yield* put(Scope.instance, "z", "new");
+      yield* put(Scope.instance, "é", "old");
+      yield* exec("UPDATE secrets SET key_id = NULL WHERE name = 'é'");
+      const page = yield* rows.listUnrotated("new", 2);
+      // Code point order of the raw keys: "installation:10" before "installation:2".
+      expect(page.rows.map((r) => [r.scopeKey, r.name])).toEqual([
+        ["installation:10", "a"],
+        ["installation:2", "b"],
+      ]);
+      expect(page.remaining).toBe(1);
+      const last = page.rows[1];
+      const next = yield* rows.listUnrotated(
+        "new",
+        2,
+        last && { scopeKey: last.scopeKey, name: last.name },
+      );
+      expect([next.rows.map((r) => r.name), next.remaining]).toEqual([["é"], 0]);
+      expect((yield* rows.listUnrotated("new", 0)).remaining).toBe(3);
+    }).pipe(Effect.provide(Rows)),
+  );
+
+  it.effect("replaceCiphertextSwapsOnlyOverTheNonceItRead", () =>
+    Effect.gen(function* () {
+      const rows = yield* SecretRows;
+      yield* rows.put({
+        scope: W,
+        name: "n",
+        nonce: Uint8Array.of(1),
+        ciphertext: Uint8Array.of(2),
+        hint: "h",
+        keyId: "old",
+      });
+      const swap = (expected: number) =>
+        rows.replaceCiphertext({
+          scope: W,
+          name: "n",
+          expectedNonce: Uint8Array.of(expected),
+          expectedCiphertext: Uint8Array.of(2),
+          nonce: Uint8Array.of(9),
+          ciphertext: Uint8Array.of(9),
+          keyId: "new",
+        });
+      expect(yield* swap(7)).toBe(false);
+      expect(yield* swap(1)).toBe(true);
+      expect(yield* swap(1)).toBe(false);
+      const row = Option.getOrThrow(yield* rows.get(W, "n"));
+      expect([row.nonce, row.keyId, row.hint]).toEqual([Uint8Array.of(9), "new", "h"]);
+    }).pipe(Effect.provide(Rows)),
+  );
+
+  it.effect("aScopeThatWouldNotReadBackIsRefusedOnWrite", () =>
+    Effect.gen(function* () {
+      const rows = yield* SecretRows;
+      for (const id of [-1, 1.5, 2 ** 53]) {
+        const put = rows.put({
+          scope: Scope.installation(id),
+          name: "n",
+          nonce: Uint8Array.of(1),
+          ciphertext: Uint8Array.of(2),
+          hint: "h",
+          keyId: "k",
+        });
+        expect((yield* Effect.flip(put))._tag).toBe("SecretRowsError");
+      }
+      expect(yield* exec("SELECT * FROM secrets")).toEqual([]);
+    }).pipe(Effect.provide(Rows)),
   );
 
   it.effect("aSecretPastTheRowLimitIsRefused", () =>
     Effect.gen(function* () {
-      const s = yield* Secrets;
-      const big = { ...row(1, Option.none()), ciphertext: new Uint8Array(MAX_VALUE_BYTES) };
-      const e = yield* Effect.flip(s.put(instance, "big", big, T0));
-      expect([e._tag, e.table]).toEqual(["StoreError", "secrets"]);
-    }).pipe(Effect.provide(Services)),
+      const rows = yield* SecretRows;
+      const put = rows.put({
+        scope: W,
+        name: "big",
+        nonce: Uint8Array.of(1),
+        ciphertext: new Uint8Array(MAX_VALUE_BYTES),
+        hint: "h",
+        keyId: "k",
+      });
+      expect((yield* Effect.flip(put))._tag).toBe("SecretRowsError");
+    }).pipe(Effect.provide(Rows)),
   );
 });
 
@@ -93,6 +220,72 @@ describe("Settings", () => {
       expect(yield* s.get(2, "build")).toEqual(Option.none());
       yield* s.set(1, "build", { enabled: false }, T0 + 1);
       expect(yield* s.get(1, "build")).toEqual(Option.some({ enabled: false }));
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("reviewAndRepoDefaultsRoundTripAndTheReposInheritTheDefaults", () =>
+    Effect.gen(function* () {
+      const s = yield* Settings;
+      const review = { ...ReviewSettings.DEFAULT_SETTINGS, enabled: false, depth: "deep" as const };
+      yield* s.set(1, "review", review, T0);
+      expect(yield* s.get(1, "review")).toEqual(Option.some(review));
+
+      const instance: RepoConfig.RepoSettings = {
+        label: RepoConfig.DEFAULT_LABEL,
+        batch_size: 8,
+        agent: {
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+          effort: "medium",
+          overrides: RepoConfig.NO_MODEL_OVERRIDES,
+        },
+        verify: ["make"],
+        fix_ci: RepoConfig.FIX_CI_DEFAULT,
+        branches: ["release"],
+        review: ReviewSettings.NO_OVERRIDES,
+      };
+      // None saved: the instance's.
+      expect(yield* s.inherited(1, instance)).toEqual(instance);
+      const defaults = {
+        ...RepoConfig.workspaceFromSettings(instance),
+        label: "queue",
+        batch_size: 2,
+      };
+      yield* s.set(1, "repo_defaults", defaults, T0);
+      expect(yield* s.get(1, "repo_defaults")).toEqual(Option.some(defaults));
+      // The workspace's over the instance's; a repo's own `verify` and `branches` stay.
+      expect(yield* s.inherited(1, instance)).toEqual({
+        ...instance,
+        label: "queue",
+        batch_size: 2,
+      });
+      expect(yield* s.inherited(2, instance)).toEqual(instance);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("settingsPastTheRowLimitAreRefused", () =>
+    Effect.gen(function* () {
+      const s = yield* Settings;
+      const label = "x".repeat(MAX_VALUE_BYTES);
+      const e = yield* Effect.flip(
+        s.set(
+          1,
+          "repo_defaults",
+          {
+            label,
+            batch_size: 1,
+            agent: {
+              provider: "anthropic",
+              model: "m",
+              effort: "medium",
+              overrides: RepoConfig.NO_MODEL_OVERRIDES,
+            },
+            fix_ci: RepoConfig.FIX_CI_DEFAULT,
+          },
+          T0,
+        ),
+      );
+      expect([e._tag, e.table]).toEqual(["StoreError", "workspace_settings"]);
     }).pipe(Effect.provide(Services)),
   );
 });

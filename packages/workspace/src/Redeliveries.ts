@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
+import type { Swept } from "./Sessions.ts";
 
 /** A delivery fails this often for a reason a redelivery does not fix. */
 export const TRIES = 3;
@@ -21,7 +22,7 @@ export interface Delivery {
   readonly delivered: boolean;
 }
 
-export interface Taken {
+export interface Pending {
   /** To send again, by delivery id. */
   readonly redeliver: ReadonlyArray<{ readonly guid: string; readonly id: number }>;
   /** Tried `TRIES` times by now: given up. */
@@ -40,11 +41,14 @@ export class Redeliveries extends Context.Service<
     readonly take: (
       deliveries: ReadonlyArray<Delivery>,
       now: number,
-    ) => Effect.Effect<Taken, StoreError>;
+    ) => Effect.Effect<Pending, StoreError>;
     /** GitHub took the redelivery: one try. */
     readonly sent: (guid: string, now: number) => Effect.Effect<void, StoreError>;
-    /** Forgets deliveries untouched since `before`: GitHub keeps them three days. */
-    readonly prune: (before: number) => Effect.Effect<number, StoreError>;
+    /**
+     * Forgets up to `limit` deliveries untouched since `before`: GitHub keeps them three days.
+     * Call again while `remaining` is not 0.
+     */
+    readonly prune: (before: number, limit: number) => Effect.Effect<Swept, StoreError>;
   }
 >()("@mergeloop/workspace/Redeliveries") {
   static readonly layer = Layer.effect(
@@ -69,7 +73,9 @@ export class Redeliveries extends Context.Service<
               last.set(d.guid, {
                 id: d.id,
                 delivered: d.delivered,
-                restart: !d.delivered && (before?.delivered ?? false),
+                // Carried through every failure after the success, not just the first.
+                restart:
+                  !d.delivered && ((before?.delivered ?? false) || (before?.restart ?? false)),
               });
             }
             const all = [...last.entries()];
@@ -106,12 +112,17 @@ export class Redeliveries extends Context.Service<
         sent: (guid, now) =>
           sql`UPDATE redeliveries SET tries = tries + 1, updated_at = ${now}
             WHERE guid = ${guid} AND given_up = 0`.pipe(Effect.asVoid, wrap("count redelivery")),
-        prune: (before) =>
-          sql<{ guid: string }>`DELETE FROM redeliveries WHERE updated_at < ${before}
-            RETURNING guid`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("prune redeliveries"),
-          ),
+        prune: (before, limit) =>
+          Effect.gen(function* () {
+            yield* naturals({ before, limit });
+            const [gone, left] = yield* batch.run([
+              sql<{ guid: string }>`DELETE FROM redeliveries WHERE guid IN (SELECT guid
+                FROM redeliveries WHERE updated_at < ${before} LIMIT ${limit}) RETURNING guid`,
+              sql<{ n: number }>`SELECT count(*) AS n FROM redeliveries
+                WHERE updated_at < ${before}`,
+            ]);
+            return { deleted: gone.length, remaining: left[0]?.n ?? 0 };
+          }).pipe(wrap("prune redeliveries")),
       });
     }),
   );

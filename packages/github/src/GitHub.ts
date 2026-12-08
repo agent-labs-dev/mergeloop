@@ -3,6 +3,11 @@
 // `rerunFailedJobs`, which answers a refusal as a value. The HTTP client implements it in
 // production, through the read cache; a fake in the loop's tests. Every method fails with
 // `GitHubError`: rate limited, not found, or failed.
+//
+// Each read says how many HTTP requests it makes, each a subrequest a Worker is charged for. On
+// top of that count: a request retried on a 5xx, a network failure or a timeout goes out up to 5
+// times; one answered 401 goes once more with a fresh token, whose mint is one more (and its
+// retries); a redirect is one more per hop. `countRequests` measures a call, and caps it.
 import type { CheckFailure, PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -16,14 +21,27 @@ export class GitHub extends Context.Service<
   {
     /** The GitHub App installation every call acts as. */
     readonly installationId: number;
-    /** The repo's config file on its default branch: where it is, and its text, `None` for none. */
+    /**
+     * The repo's config file on its default branch: where it is, and its text, `None` for none.
+     *
+     * Requests: 1.
+     */
     readonly configFile: (repo: RepoName) => Effect.Effect<RepoConfig.ConfigText, GitHubError>;
-    /** The repo, its default branch, and its open PRs that carry `labels.trigger` or `labels.failed`. */
+    /**
+     * The repo, its default branch, and its open PRs that carry `labels.trigger` or
+     * `labels.failed`.
+     *
+     * Requests: 2 to 200: a page per 25 PRs of each label, at most 100 pages each.
+     */
     readonly snapshot: (
       repo: RepoName,
       labels: RepoConfig.Labels,
     ) => Effect.Effect<RepoSnapshot, GitHubError>;
-    /** A PR, queued or not, its code owners checked against the trunk's. */
+    /**
+     * A PR, queued or not, its code owners checked against the trunk's.
+     *
+     * Requests: 1.
+     */
     readonly pullRequest: (
       repo: RepoName,
       number: PrNumber,
@@ -31,6 +49,8 @@ export class GitHub extends Context.Service<
     /**
      * The open PRs of a stack, bottom to top. Every layer that is not open is left out: merged,
      * and closed without merging too.
+     *
+     * Requests: 1.
      */
     readonly stackLayers: (
       repo: RepoName,
@@ -40,11 +60,21 @@ export class GitHub extends Context.Service<
      * The commit `branch` points at. For a client: GitHub's `/git/ref/heads/{branch}` answers a
      * missing `branch` with 200 and an array of the refs it prefixes when `branch/sub` exists;
      * that is not found.
+     *
+     * Requests: 1.
      */
     readonly branchSha: (repo: RepoName, branch: string) => Effect.Effect<string, GitHubError>;
-    /** A PR's head, from its pull ref: where a fork PR's head shows in the repo. */
+    /**
+     * A PR's head, from its pull ref: where a fork PR's head shows in the repo.
+     *
+     * Requests: 1.
+     */
     readonly pullHead: (repo: RepoName, number: PrNumber) => Effect.Effect<string, GitHubError>;
-    /** Whether `head` needs a rebase onto `base`: it lacks commits of `base`. */
+    /**
+     * Whether `head` needs a rebase onto `base`: it lacks commits of `base`.
+     *
+     * Requests: 1.
+     */
     readonly behind: (
       repo: RepoName,
       base: string,
@@ -53,6 +83,8 @@ export class GitHub extends Context.Service<
     /**
      * What `head` changes since it left `base`, as an id a restack keeps. `None` when GitHub does
      * not show the whole diff.
+     *
+     * Requests: 1.
      */
     readonly diffId: (
       repo: RepoName,
@@ -62,15 +94,26 @@ export class GitHub extends Context.Service<
     /**
      * The commits `head` has since it left `base`, oldest first. `None` when they are not one
      * line of commits, or GitHub may list only some.
+     *
+     * Requests: 1.
      */
     readonly commits: (
       repo: RepoName,
       base: string,
       head: string,
     ) => Effect.Effect<Option.Option<ReadonlyArray<string>>, GitHubError>;
-    /** Whether workflow runs on `sha` wait for a maintainer's approval. */
+    /**
+     * Whether workflow runs on `sha` wait for a maintainer's approval.
+     *
+     * Requests: 1.
+     */
     readonly awaitingApproval: (repo: RepoName, sha: string) => Effect.Effect<boolean, GitHubError>;
-    /** Whether PR `number` changes a file under `dir`. */
+    /**
+     * Whether PR `number` changes a file under `dir`.
+     *
+     * Requests: 1 to 30: a page per 100 files. GitHub lists no more than 3000, so a 30th page is
+     * the last there is, and the answer is whole.
+     */
     readonly changesUnder: (
       repo: RepoName,
       number: PrNumber,
@@ -87,6 +130,8 @@ export class GitHub extends Context.Service<
      *   without `administration: read`, makes the branch strict: MergeLoop cannot tell whether
      *   it is, and a batch would be refused on a strict one.
      * - `checks` comes sorted in code point order, without repeats.
+     *
+     * Requests: 2.
      */
     readonly branchRules: (
       repo: RepoName,
@@ -101,19 +146,32 @@ export class GitHub extends Context.Service<
      * - A commit status overwrites the check run of its name, and leaves `skipped` and `reruns`
      *   as the check run set them.
      * - The workflow runs are read only when a GitHub Actions check run is on `sha`.
+     *
+     * Requests: 2 to 150: a page per 100 check runs, workflow runs (read only when an Actions run
+     * is there) and statuses, at most 50 pages of each.
      */
     readonly checks: (repo: RepoName, sha: string) => Effect.Effect<Checks, GitHubError>;
     /**
      * Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
      * running.
+     *
+     * Requests: 1 to 50: a page per 100 workflow runs.
      */
     readonly workflowsRunning: (repo: RepoName, sha: string) => Effect.Effect<boolean, GitHubError>;
-    /** Every check run and workflow run on `sha`, older attempts included. */
+    /**
+     * Every check run and workflow run on `sha`, older attempts included.
+     *
+     * Requests: 2 to 100: a page per 100 check runs and per 100 workflow runs.
+     */
     readonly checkListing: (
       repo: RepoName,
       sha: string,
     ) => Effect.Effect<CheckListing, GitHubError>;
-    /** How many of its fix budget the PR has used, from its commits' messages. */
+    /**
+     * How many of its fix budget the PR has used, from its commits' messages.
+     *
+     * Requests: 1 to 100: a page per 100 commits.
+     */
     readonly fixesUsed: (repo: RepoName, number: PrNumber) => Effect.Effect<number, GitHubError>;
     /**
      * What GitHub shows of why the checks `names` failed on `sha`: one failure per name, in
@@ -121,6 +179,10 @@ export class GitHub extends Context.Service<
      * suites, as the jobs a gate job needs. A check run's details win over a commit status of
      * the same name; a name GitHub shows nothing of says so. A log GitHub will not give, as on a
      * 403 without `actions: read` or any other non-2xx, leaves the log out, and is no failure.
+     *
+     * Requests: the pages of `checks`, then, for each named check run and each of the up to 5 other
+     * jobs, 1 for its annotations if it has any, and for an Actions job 2 for its log and the log's
+     * redirect: at most 150 + 3 x (names + 5).
      */
     readonly checkFailures: (
       repo: RepoName,
@@ -130,6 +192,8 @@ export class GitHub extends Context.Service<
     /**
      * The jobs of the workflow run `runId` named in `names` that failed on its latest attempt,
      * each with its page and why GitHub Actions ended it.
+     *
+     * Requests: 1 to 50: a page per 100 jobs.
      */
     readonly failedJobs: (
       repo: RepoName,
@@ -183,7 +247,11 @@ export class GitHub extends Context.Service<
       sha: string,
       uuid: string,
     ) => Effect.Effect<MergeOutcome, GitHubError>;
-    /** The merge commit of the PR, if it merged at `head`. */
+    /**
+     * The merge commit of the PR, if it merged at `head`.
+     *
+     * Requests: 1.
+     */
     readonly mergedAs: (
       repo: RepoName,
       number: PrNumber,
@@ -226,7 +294,11 @@ export class GitHub extends Context.Service<
       title: string,
       body: string,
     ) => Effect.Effect<PrNumber, GitHubError>;
-    /** The tree of commit `sha`. */
+    /**
+     * The tree of commit `sha`.
+     *
+     * Requests: 1.
+     */
     readonly commitTree: (repo: RepoName, sha: string) => Effect.Effect<string, GitHubError>;
     /** Creates the label, unless the repo already has it (422, `already_exists`). */
     readonly createLabel: (
@@ -244,22 +316,38 @@ export class GitHub extends Context.Service<
       number: PrNumber,
       label: string,
     ) => Effect.Effect<void, GitHubError>;
-    /** Writes the status comment: edits the one MergeLoop posted before, or posts it. */
+    /**
+     * Writes the status comment and returns its id: edits comment `known`, which the caller kept
+     * from before, while it is MergeLoop's and still there; else the one MergeLoop posted before,
+     * found by its marker, oldest first; else posts it. A caller that keeps the id never posts a
+     * second comment on a replay whose listing does not show the first yet.
+     */
     readonly stickyComment: (
       repo: RepoName,
       number: PrNumber,
       body: string,
-    ) => Effect.Effect<void, GitHubError>;
-    /** The messages of every commit on PR `number`, oldest first. */
+      known: Option.Option<number>,
+    ) => Effect.Effect<number, GitHubError>;
+    /**
+     * The messages of every commit on PR `number`, oldest first.
+     *
+     * Requests: 1 to 100: a page per 100 commits.
+     */
     readonly commitMessages: (
       repo: RepoName,
       number: PrNumber,
     ) => Effect.Effect<ReadonlyArray<string>, GitHubError>;
-    /** The PR's description as GitHub has it now, never from a cache. */
+    /**
+     * The PR's description as GitHub has it now, never from a cache.
+     *
+     * Requests: 1.
+     */
     readonly prBody: (repo: RepoName, number: PrNumber) => Effect.Effect<string, GitHubError>;
     /**
      * How many of the PR's first 100 review threads are unresolved as GitHub has them now, never
      * from a cache.
+     *
+     * Requests: 1.
      */
     readonly unresolvedThreads: (
       repo: RepoName,

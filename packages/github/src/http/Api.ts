@@ -2,12 +2,13 @@
 // `all_pages` of `crates/github/src/app.rs` and `checks.rs`. Every read and write is built on it.
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { HttpClient, type HttpClientError } from "effect/http";
+import { HttpClient, type HttpClientError, type HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import type * as Stream from "effect/Stream";
-import { Tokens } from "../auth/Tokens.ts";
+import { type Token, Tokens } from "../auth/Tokens.ts";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import * as J from "../wire/json.ts";
+import { MAX_REST_PAGES } from "./paging.ts";
 import {
   githubRequest,
   isSuccess,
@@ -33,6 +34,12 @@ export const statusError = (what: string, res: Response): GitHubError =>
     ? new GitHubNotFound({ what })
     : new GitHubFailed({ reason: `${what}: ${res.status} ${J.show(res.body)}` });
 
+/** A call's own choice of retries; by default all but a POST is retried. */
+export interface CallOptions {
+  /** See `SendOptions.retries`: true only when repeating the request is harmless. */
+  readonly retries?: boolean;
+}
+
 export class Api extends Context.Service<
   Api,
   {
@@ -42,12 +49,14 @@ export class Api extends Context.Service<
       method: Method,
       path: string,
       body?: J.Json,
+      options?: CallOptions,
     ) => Effect.Effect<Response, GitHubError>;
     /** A REST call that must answer 2xx: 404 is `GitHubNotFound`, another status `GitHubFailed`. */
     readonly rest: (
       method: Method,
       path: string,
       body?: J.Json,
+      options?: CallOptions,
     ) => Effect.Effect<J.Json, GitHubError>;
     /**
      * A GET whose 2xx body `consume` reads as it streams. Another status comes back with its
@@ -59,7 +68,7 @@ export class Api extends Context.Service<
         body: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>,
       ) => Effect.Effect<A, HttpClientError.HttpClientError>,
     ) => Effect.Effect<Sent<{ readonly ok: A } | { readonly text: string }>, GitHubError>;
-    /** A GraphQL query's `data`: any error in the answer fails it. */
+    /** A GraphQL query's `data`: any error in the answer fails it. Retried: a read. */
     readonly graphql: (
       name: string,
       query: string,
@@ -76,7 +85,9 @@ export class Api extends Context.Service<
     ) => Effect.Effect<J.Json, GitHubError>;
     /**
      * Every item of the list under `key`, page by page, 100 a page, until a short page or
-     * `total_count` items. `path` has its query started: `?` at its end, or a parameter.
+     * `total_count` items, which every such list of GitHub's carries: one missing fails the call.
+     * At most `MAX_REST_PAGES` pages; a list longer fails. `path` has its query started: `?` at
+     * its end, or a parameter.
      */
     readonly allPages: (path: string, key: string) => Effect.Effect<Array<J.Json>, GitHubError>;
   }
@@ -86,17 +97,45 @@ export class Api extends Context.Service<
     Effect.gen(function* () {
       const client = yield* HttpClient.HttpClient;
       const tokens = yield* Tokens;
-      const build = (method: Method, path: string, body?: J.Json) =>
-        Effect.map(tokens.token, (t) => githubRequest(method, path, t, body));
 
-      const request = (method: Method, path: string, body?: J.Json) =>
-        Effect.map(sendText(client, `${method} ${path}`, build(method, path, body)), (sent) => {
-          const { status, body: json } = jsonOf(sent);
-          return { status, body: json };
+      /**
+       * Sends with the installation's token. A 401 means GitHub no longer takes that token, as
+       * after a revocation or a key rotation: it is forgotten, and the request sent once more
+       * with a fresh one, which a request GitHub refused unread allows. A second 401 is the
+       * answer. Differs on purpose: the Rust keeps sending the dead token until it expires.
+       */
+      const withToken = <B>(
+        send: (
+          build: Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubError>,
+        ) => Effect.Effect<Sent<B>, GitHubError>,
+        make: (t: Token) => HttpClientRequest.HttpClientRequest,
+      ) =>
+        Effect.gen(function* () {
+          let used: Token | undefined;
+          const build = Effect.map(tokens.token, (t) => {
+            used = t;
+            return make(t);
+          });
+          const sent = yield* send(build);
+          if (sent.status !== 401 || used === undefined) return sent;
+          yield* tokens.invalidate(used);
+          return yield* send(build);
         });
 
-      const rest = (method: Method, path: string, body?: J.Json) =>
-        Effect.flatMap(request(method, path, body), (res) =>
+      const request = (method: Method, path: string, body?: J.Json, options?: CallOptions) => {
+        const what = `${method} ${path}`;
+        const retries = options?.retries ?? method !== "POST";
+        return withToken(
+          (build) => sendText(client, what, build, { retries }),
+          (t) => githubRequest(method, path, t, body),
+        ).pipe(
+          Effect.flatMap((sent) => jsonOf(what, sent)),
+          Effect.map(({ status, body: json }) => ({ status, body: json })),
+        );
+      };
+
+      const rest = (method: Method, path: string, body?: J.Json, options?: CallOptions) =>
+        Effect.flatMap(request(method, path, body, options), (res) =>
           isSuccess(res.status)
             ? Effect.succeed(res.body)
             : Effect.fail(statusError(`${method} ${path}`, res)),
@@ -105,10 +144,9 @@ export class Api extends Context.Service<
       const graphqlWith =
         (missingOk: boolean) => (name: string, query: string, variables: J.Json) =>
           Effect.flatMap(
-            sendText(
-              client,
-              "POST /graphql",
-              build("POST", "/graphql", graphqlBody(query, variables)),
+            withToken(
+              (build) => sendText(client, "POST /graphql", build, { retries: true }),
+              (t) => githubRequest("POST", "/graphql", t, graphqlBody(query, variables)),
             ),
             (sent) => graphqlData(name, missingOk, sent.status, sent.body),
           );
@@ -118,11 +156,20 @@ export class Api extends Context.Service<
           const all: Array<J.Json> = [];
           for (let page = 1; ; page++) {
             const sep = path.endsWith("?") ? "" : "&";
-            const res = yield* rest("GET", `${path}${sep}per_page=${PER_PAGE}&page=${page}`);
+            const url = `${path}${sep}per_page=${PER_PAGE}&page=${page}`;
+            const res = yield* rest("GET", url);
             const items = J.arr(J.at(res, key)) ?? [];
             all.push(...items);
-            const total = J.u64(J.at(res, "total_count")) ?? 0;
+            const total = J.u64(J.at(res, "total_count"));
+            if (total === undefined) {
+              return yield* new GitHubFailed({ reason: `GET ${url}: no \`total_count\`` });
+            }
             if (items.length < PER_PAGE || all.length >= total) return all;
+            if (page >= MAX_REST_PAGES) {
+              return yield* new GitHubFailed({
+                reason: `GET ${path}: more than ${MAX_REST_PAGES} pages of ${key}`,
+              });
+            }
           }
         });
 
@@ -130,7 +177,11 @@ export class Api extends Context.Service<
         installationId: tokens.installationId,
         request,
         rest,
-        stream: (path, consume) => sendStream(client, `GET ${path}`, build("GET", path), consume),
+        stream: (path, consume) =>
+          withToken(
+            (build) => sendStream(client, `GET ${path}`, build, consume),
+            (t) => githubRequest("GET", path, t),
+          ),
         graphql: graphqlWith(false),
         graphqlMissingOk: graphqlWith(true),
         allPages,
@@ -168,9 +219,11 @@ export const graphqlData = (
     }
     let res: J.Json;
     try {
-      res = JSON.parse(text) as J.Json;
+      res = J.parseJson(text);
     } catch (e) {
-      return yield* new GitHubFailed({ reason: `GraphQL ${name}: ${String(e)}` });
+      return yield* new GitHubFailed({
+        reason: `GraphQL ${name}: ${e instanceof J.WireError ? e.message : String(e)}`,
+      });
     }
     const data = J.at(res, "data");
     const errors = J.at(res, "errors");

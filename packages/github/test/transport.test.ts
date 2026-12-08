@@ -79,7 +79,6 @@ describe("transport", () => {
             "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 0\r\n",
             '{"errors":[{"type":"RATE_LIMIT"}]}',
           ],
-          [200, "", '{"data":{"ok":true}}'],
         ],
         (a) => a.graphql("ok", "{ ok }", {}),
       );
@@ -91,8 +90,10 @@ describe("transport", () => {
     }),
   );
 
+  // The Rust fails at once past its 10-minute wait; here a reset past a day says a day.
   it.effect("aRateLimitPastTheLongestWaitFailsAsRateLimited", () =>
     Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
       const { effect, calls } = run(
         [
           [
@@ -104,7 +105,7 @@ describe("transport", () => {
         (a) => a.graphql("ok", "{ ok }", {}),
       );
       const e = yield* Effect.flip(effect);
-      expect(e).toMatchObject({ _tag: "GitHubRateLimited", until: at(99999999999) });
+      expect(e).toMatchObject({ _tag: "GitHubRateLimited", until: at(1000 + 86_400) });
       expect(calls.length).toBe(1);
     }),
   );
@@ -130,7 +131,8 @@ describe("transport", () => {
         [[200, "", '{"errors":[{"type":"RATE_LIMITED","message":"secondary"}]}'], now + 60],
       ];
       for (const [response, until] of cases) {
-        const { effect, calls } = run([response, [200, "", "{}"]], (a) => a.rest("GET", "/x"));
+        // One response only: a second request would find none, and fail the test.
+        const { effect, calls } = run([response], (a) => a.rest("GET", "/x"));
         const e = yield* Effect.flip(effect);
         expect(e, JSON.stringify(response)).toMatchObject({
           _tag: "GitHubRateLimited",
@@ -221,7 +223,7 @@ describe("transport", () => {
   it.effect("a5xxIsSentFiveTimesThenFails", () =>
     Effect.gen(function* () {
       const { effect, calls } = run(
-        Array.from({ length: 6 }, () => [503, "", "unavailable"] as Scripted),
+        Array.from({ length: 5 }, () => [503, "", "unavailable"] as Scripted),
         (a) => a.rest("GET", "/x"),
       );
       const fiber = yield* Effect.forkChild(effect);
@@ -288,7 +290,6 @@ describe("transport", () => {
     Effect.gen(function* () {
       for (const [status, tag] of [
         [404, "GitHubNotFound"],
-        [401, "GitHubFailed"],
         [403, "GitHubFailed"],
         [409, "GitHubFailed"],
         [422, "GitHubFailed"],
@@ -332,7 +333,7 @@ describe("transport", () => {
         accept: "application/vnd.github+json",
         "x-github-api-version": "2022-11-28",
         "user-agent": "mergeloop/0.1.0",
-        authorization: "Bearer t",
+        authorization: `Bearer ${INSTALLATION_TOKEN}`,
       });
       expect(JSON.parse(calls[0]?.body ?? "")).toEqual({ a: 1 });
     }),

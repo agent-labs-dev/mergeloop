@@ -4,11 +4,11 @@
 import type { RepoName } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as Semaphore from "effect/Semaphore";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import { githubRequest, isSuccess, jsonOf, sendText } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
@@ -38,11 +38,16 @@ export class App extends Context.Service<
     readonly appId: number;
     /** A fresh JWT, valid 9 minutes. */
     readonly jwt: Effect.Effect<Token>;
-    /** Mints a token of installation `installationId`, limited to `scope` if given. */
+    /**
+     * Mints a token of installation `installationId`, limited to `scope` if given. Retried: a
+     * repeat only mints another token. 404 is the installation not found.
+     */
     readonly mint: (
       installationId: number,
       scope?: Scope,
     ) => Effect.Effect<MintedToken, GitHubError>;
+    /** A GET signed as the App, for what only the App reads: `get_as_app`. Needs a 2xx. */
+    readonly get: (path: string) => Effect.Effect<J.Json, GitHubError>;
   }
 >()("@mergeloop/github/App") {
   /** The App of this id and private key, a PKCS#1 or PKCS#8 PEM. */
@@ -67,20 +72,26 @@ export class App extends Context.Service<
             token,
           ),
         );
+        const signed = (method: "GET" | "POST", path: string, body?: J.Json) =>
+          Effect.flatMap(
+            sendText(
+              client,
+              `${method} ${path}`,
+              Effect.map(jwt, (t) => githubRequest(method, path, t, body)),
+            ),
+            (sent) => jsonOf(`${method} ${path}`, sent),
+          );
         const mint = (installationId: number, scope?: Scope) => {
           const path = `/app/installations/${installationId}/access_tokens`;
           const body = scope === undefined ? undefined : { ...scope };
-          return sendText(
-            client,
-            scope === undefined ? "create an access token" : "create a scoped token",
-            Effect.map(jwt, (t) => githubRequest("POST", path, t, body as J.Json)),
-          ).pipe(
-            Effect.map(jsonOf),
-            Effect.flatMap(({ status, body }): Effect.Effect<MintedToken, GitHubError> => {
+          return Effect.flatMap(
+            signed("POST", path, body as J.Json),
+            ({ status, body }): Effect.Effect<MintedToken, GitHubError> => {
               if (status === 404) {
                 return Effect.fail(new GitHubNotFound({ what: `installation ${installationId}` }));
               }
               const minted = J.str(J.at(body, "token"));
+              const expiresAt = J.str(J.at(body, "expires_at"));
               if (!isSuccess(status) || minted === undefined) {
                 // The body of a refusal holds no token; the status says enough.
                 return Effect.fail(
@@ -89,14 +100,29 @@ export class App extends Context.Service<
                   }),
                 );
               }
-              return Effect.succeed({
-                token: token(minted),
-                expiresAt: J.str(J.at(body, "expires_at")) ?? "",
-              });
-            }),
+              // A scoped token's expiry is what its holder is told: the Rust requires it.
+              if (scope !== undefined && expiresAt === undefined) {
+                return Effect.fail(
+                  new GitHubFailed({ reason: `POST ${path}: the token has no \`expires_at\`` }),
+                );
+              }
+              return Effect.succeed({ token: token(minted), expiresAt: expiresAt ?? "" });
+            },
           );
         };
-        return App.of({ appId: options.appId, jwt, mint });
+        const get = (path: string) =>
+          Effect.flatMap(signed("GET", path), (res) =>
+            isSuccess(res.status)
+              ? Effect.succeed(res.body)
+              : Effect.fail(
+                  res.status === 404
+                    ? new GitHubNotFound({ what: `GET ${path}` })
+                    : new GitHubFailed({
+                        reason: `GET ${path}: ${res.status} ${J.show(res.body)}`,
+                      }),
+                ),
+          );
+        return App.of({ appId: options.appId, jwt, mint, get });
       }),
     );
   }
@@ -113,7 +139,7 @@ export const scopedToken = (
 ): Effect.Effect<MintedToken, GitHubError, App> =>
   App.use((app) => app.mint(installationId, { repositories: [repo.name], permissions }));
 
-/** Revokes an installation token: the token itself is the credential. */
+/** Revokes an installation token: the token itself is the credential. Retried: a repeat is a no-op. */
 export const revokeToken = (
   revoked: Token,
 ): Effect.Effect<void, GitHubError, HttpClient.HttpClient> =>
@@ -136,28 +162,57 @@ export class Tokens extends Context.Service<
     readonly installationId: number;
     /** A token of the installation that GitHub takes for at least 5 more minutes. */
     readonly token: Effect.Effect<Token, GitHubError>;
+    /**
+     * Forgets `token`, which GitHub refused (401), if it is still the one kept: the next `token`
+     * mints anew. A token already replaced is left alone.
+     */
+    readonly invalidate: (token: Token) => Effect.Effect<void>;
   }
 >()("@mergeloop/github/Tokens") {
   /**
    * Mints through `App` and keeps the token in memory, minting again 5 minutes before it
    * expires. GitHub's tokens live an hour: counted from when it answered, as the Rust does.
-   * Concurrent callers wait for one mint.
+   * Callers that ask while a mint is under way share its outcome, a failure too: one mint, and
+   * its retries, for all of them.
    */
   static layerMemory(installationId: number): Layer.Layer<Tokens, never, App> {
     return Layer.effect(
       Tokens,
       Effect.gen(function* () {
         const app = yield* App;
-        const lock = yield* Semaphore.make(1);
         let cached: { readonly token: Token; readonly expiresAt: number } | undefined;
+        let minting: Deferred.Deferred<Token, GitHubError> | undefined;
         const current = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           if (cached !== undefined && cached.expiresAt > now + 300_000) return cached.token;
-          const minted = yield* app.mint(installationId);
-          cached = { token: minted.token, expiresAt: (yield* Clock.currentTimeMillis) + 3_600_000 };
-          return minted.token;
+          if (minting === undefined) {
+            // Set before any yield, so a caller that comes next waits on it.
+            const mint = Deferred.makeUnsafe<Token, GitHubError>();
+            minting = mint;
+            yield* app.mint(installationId).pipe(
+              Effect.tap((m) =>
+                Effect.map(Clock.currentTimeMillis, (at) => {
+                  cached = { token: m.token, expiresAt: at + 3_600_000 };
+                }),
+              ),
+              Effect.map((m) => m.token),
+              Effect.onExit((exit) => {
+                minting = undefined;
+                return Deferred.done(mint, exit);
+              }),
+              Effect.ignore,
+            );
+            return yield* Deferred.await(mint);
+          }
+          return yield* Deferred.await(minting);
         });
-        return Tokens.of({ installationId, token: lock.withPermits(1)(current) });
+        const invalidate = (refused: Token) =>
+          Effect.sync(() => {
+            if (cached !== undefined && Redacted.value(cached.token) === Redacted.value(refused)) {
+              cached = undefined;
+            }
+          });
+        return Tokens.of({ installationId, token: current, invalidate });
       }),
     );
   }
@@ -169,6 +224,7 @@ export class Tokens extends Context.Service<
       Tokens.of({
         installationId,
         token: Effect.succeed(typeof value === "string" ? token(value) : value),
+        invalidate: () => Effect.void,
       }),
     );
   }

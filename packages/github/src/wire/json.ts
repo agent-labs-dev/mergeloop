@@ -64,14 +64,28 @@ export const eq = (a: unknown, b: unknown): boolean => {
 export const show = (v: unknown): string => JSON.stringify(v ?? null);
 
 /**
+ * JSON text parsed, refusing an integer past 2^53 - 1: JavaScript would hold another number than
+ * GitHub sent, so the read fails, naming the field, rather than every caller doing something of
+ * its own with a wrong id. GitHub's ids are far below it today.
+ */
+export const parseJson = (text: string): Json =>
+  JSON.parse(text, (key, value) => {
+    if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new WireError(`the integer at \`${key}\` is past 2^53 - 1`);
+    }
+    return value;
+  }) as Json;
+
+/**
  * A response body as the Rust's `request` reads it: empty is `null`, JSON is parsed, anything
- * else is kept as a string.
+ * else is kept as a string. Throws `WireError` for an integer `parseJson` refuses.
  */
 export const parseBody = (text: string): Json => {
   if (text === "") return null;
   try {
-    return JSON.parse(text) as Json;
-  } catch {
+    return parseJson(text);
+  } catch (e) {
+    if (e instanceof WireError) throw e;
     return text;
   }
 };

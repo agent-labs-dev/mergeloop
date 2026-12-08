@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import * as Q from "../graphql/queries.ts";
 import type { Api } from "../http/Api.ts";
+import { Cursors } from "../http/paging.ts";
 import type { PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
 import { commitsOf, diffIdOf } from "../wire/compare.ts";
 import { arr, at, bool, isNull, type Json, obj, str, u64, WireError } from "../wire/json.ts";
@@ -61,6 +62,9 @@ export const configFile = (
     };
   });
 
+/** The most pages of one label's PRs a snapshot reads: 2500 PRs. */
+const SNAPSHOT_PAGES = 100;
+
 /** One page of a snapshot query: the repository without its PRs, its PR nodes, the next cursor. */
 const snapshotPage = (
   api: Api_,
@@ -68,6 +72,7 @@ const snapshotPage = (
   labels: RepoConfig.Labels,
   query: string,
   after: Json,
+  cursors: Cursors,
 ) =>
   Effect.gen(function* () {
     const data = yield* api.graphql(
@@ -87,9 +92,10 @@ const snapshotPage = (
     }
     const { pullRequests: page, ...rest } = repository;
     const prs = arr(at(page, "nodes")) ?? [];
-    const more =
-      at(page, "pageInfo", "hasNextPage") === true && !isNull(at(page, "pageInfo", "endCursor"));
-    return [rest as Json, prs, more ? at(page, "pageInfo", "endCursor") : undefined] as const;
+    // Differs on purpose: the Rust ends the list at a next page without a cursor.
+    const next = cursors.next(at(page, "pageInfo"), prs.length);
+    if (next instanceof GitHubFailed) return yield* next;
+    return [rest as Json, prs, next] as const;
   });
 
 /**
@@ -102,26 +108,25 @@ export const snapshotParts = (
   labels: RepoConfig.Labels,
 ): Effect.Effect<SnapshotParts, GitHubError> =>
   Effect.gen(function* () {
-    // The rest of the repo is the same on every page: the first page's.
-    const [repository, first, firstAfter] = yield* snapshotPage(
-      api,
-      repo,
-      labels,
-      Q.SNAPSHOT,
-      null,
-    );
-    const prs: Array<Json> = [...first];
-    for (let after = firstAfter; after !== undefined; ) {
-      const [, page, next] = yield* snapshotPage(api, repo, labels, Q.SNAPSHOT, after);
-      prs.push(...page);
-      after = next;
-    }
-    const [, failed, failedAfter] = yield* snapshotPage(api, repo, labels, Q.SNAPSHOT_FAILED, null);
-    prs.push(...failed);
-    for (let after = failedAfter; after !== undefined; ) {
-      const [, page, next] = yield* snapshotPage(api, repo, labels, Q.SNAPSHOT_FAILED, after);
-      prs.push(...page);
-      after = next;
+    const prs: Array<Json> = [];
+    let repository: Json = null;
+    for (const [i, query] of [Q.SNAPSHOT, Q.SNAPSHOT_FAILED].entries()) {
+      const cursors = new Cursors(`snapshot of ${repo.toString()}`, SNAPSHOT_PAGES);
+      for (let after: Json | undefined = null; after !== undefined; ) {
+        const read: readonly [Json, ReadonlyArray<Json>, string | undefined] = yield* snapshotPage(
+          api,
+          repo,
+          labels,
+          query,
+          after,
+          cursors,
+        );
+        const [rest, page, next] = read;
+        // The rest of the repo is the same on every page: the first page's.
+        if (i === 0 && after === null) repository = rest;
+        prs.push(...page);
+        after = next;
+      }
     }
     // `sort_by_key` and `dedup_by_key` on `as_u64`: none first, stable, adjacent repeats dropped.
     const key = (pr: Json) => u64(at(pr, "number"));
@@ -280,7 +285,13 @@ export const awaitingApproval = (api: Api_, repo: RepoName, sha: string) =>
       "GET",
       `/repos/${repo.toString()}/actions/runs?head_sha=${sha}&status=action_required&per_page=1`,
     ),
-    (r) => (u64(at(r, "total_count")) ?? 0) > 0,
+    (r) => u64(at(r, "total_count")),
+  ).pipe(
+    Effect.flatMap((total) =>
+      total === undefined
+        ? Effect.fail(new GitHubFailed({ reason: "action_required runs: no `total_count`" }))
+        : Effect.succeed(total > 0),
+    ),
   );
 
 /** Whether PR `number` changes a file under `dir`. GitHub lists at most 3000, 100 a page. */
@@ -307,10 +318,13 @@ export const changesUnder = (
     return false;
   });
 
+/** The most pages of a PR's commits read: 10000 commits, past what GitHub lists of a PR. */
+const COMMIT_PAGES = 100;
+
 /**
  * The messages of every commit on PR `number`, oldest first, 100 a page.
  *
- * Differs on purpose: a page that says there is a next but gives no cursor ends the list; the
+ * Differs on purpose: a next page without a cursor, or with one seen before, fails the call; the
  * Rust asks for the first page again, and again.
  */
 export const commitMessages = (
@@ -320,8 +334,8 @@ export const commitMessages = (
 ): Effect.Effect<ReadonlyArray<string>, GitHubError> =>
   Effect.gen(function* () {
     const messages: Array<string> = [];
-    let after: Json = null;
-    for (;;) {
+    const cursors = new Cursors(`commits of PR #${number}`, COMMIT_PAGES);
+    for (let after: Json | undefined = null; after !== undefined; ) {
       const data = yield* api.graphql(
         "commit_messages",
         Q.COMMIT_MESSAGES,
@@ -336,9 +350,11 @@ export const commitMessages = (
         const m = str(at(n, "commit", "message"));
         if (m !== undefined) messages.push(m);
       }
-      after = at(c, "pageInfo", "endCursor");
-      if (bool(at(c, "pageInfo", "hasNextPage")) !== true || isNull(after)) return messages;
+      const next = cursors.next(at(c, "pageInfo"), nodes.length);
+      if (next instanceof GitHubFailed) return yield* next;
+      after = next;
     }
+    return messages;
   });
 
 /** How many of its fix budget the PR has used, from its commits, newest first. */

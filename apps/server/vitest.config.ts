@@ -13,6 +13,7 @@ export default defineConfig({
         test: {
           name: "dev",
           include: ["test/integ.test.ts"],
+          globalSetup: ["test/dev-setup.ts"],
           testTimeout: 120_000,
           hookTimeout: 300_000,
         },

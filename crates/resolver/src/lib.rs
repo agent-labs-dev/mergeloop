@@ -35,7 +35,7 @@ pub use vote::{DOES_NOT_HOLD, HOLDS, claim, vote};
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use mergepatrol_core::{Answer, Answered, CheckFailure, Depth, Finding, Kind, Panel, SentBack};
 
@@ -252,6 +252,7 @@ pub trait Resolver: Send + Sync {
 
 pub(crate) const GIVE_UP: &str = "MERGEPATROL_GIVE_UP:";
 const RETITLE: &str = "MERGEPATROL_RETITLE:";
+const NEW_FILES: &str = "MERGELOOP_NEW_FILES:";
 pub const COMMIT: &str = "MERGELOOP_COMMIT:";
 
 /// The reason the agent gave up, if its last message says it did.
@@ -268,6 +269,18 @@ pub fn new_title(text: &str) -> Option<String> {
         .find_map(|l| l.trim().strip_prefix(RETITLE))
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
+}
+
+/// The exact new files a fixer requests. Tracked-only fixes need no list.
+pub fn fix_new_files(text: &str) -> Result<Vec<String>> {
+    let mut lists = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(NEW_FILES));
+    let Some(list) = lists.next() else {
+        return Ok(Vec::new());
+    };
+    anyhow::ensure!(lists.next().is_none(), "expected one {NEW_FILES} list");
+    serde_json::from_str(list).with_context(|| format!("invalid {NEW_FILES} list"))
 }
 
 /// The subject the agent writes for its fix's commit, if its last message says one.
@@ -424,9 +437,9 @@ Rules:
 - Make the smallest change that fixes the failure, in the spirit of the pull request.
 - Do not delete, skip or weaken tests or checks to make them pass.
 - Do not edit `.github/`, `.mergeloop/` or `.mergepatrol/`: MergeLoop rejects the fix if you do.
-- Stage each new file the fix needs with `git add -- <file>`. MergeLoop picks up tracked edits and deletions automatically.
-- Download tools outside the checkout. Leave scratch files and check output unstaged.
-- Do not run other git commands that change state (commit, rebase, reset, checkout, stash).
+- If the fix needs new files, include one line in your reply before the commit subject: `{NEW_FILES} [\"path/to/file\"]`. Use a JSON array of exact repository-relative file paths. Tracked edits and deletions are included automatically.
+- Download tools outside the checkout. Omit scratch files and check output from your list.
+- Do not run git commands that change state (add, commit, rebase, reset, checkout, stash).
 - Do not refactor or improve unrelated code.
 
 {verify}

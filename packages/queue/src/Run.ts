@@ -9,8 +9,11 @@ export type Waiting =
   | { readonly kind: "none" }
   /** The next poll of the checks, `CHECKS_POLL` on, or sooner on a webhook. */
   | { readonly kind: "poll" }
-  /** The sandbox job `id`: its result, or its deadline. */
-  | { readonly kind: "sandbox"; readonly id: string }
+  /**
+   * The sandbox job `id`, committed with the step that decided it: once `started`, its result or
+   * its deadline; before, the next step starts it.
+   */
+  | { readonly kind: "sandbox"; readonly id: string; readonly started: boolean }
   /** The merge saved in `lane.merging`, to ask GitHub for. */
   | { readonly kind: "mergeAsk" }
   /** GitHub's asynchronous merge `uuid`, asked for with `method`. */
@@ -20,6 +23,8 @@ export type Waiting =
       readonly method: string;
       /** The method was chosen again after GitHub refused the first: Rust's second try. */
       readonly retried: boolean;
+      /** When GitHub first answered `pending`: a merge pending past `MERGE_PENDING_FOR` fails. */
+      readonly since: number;
     }
   /** The job failed past `JOB_ERRORS_FOR`: the PR is ejected for `reason`. */
   | { readonly kind: "eject"; readonly reason: Job.EjectReasonEncoded };
@@ -42,6 +47,8 @@ export interface SnapRef {
 
 export interface JobRun {
   readonly kind: "job";
+  /** Fixed as the run starts, so the ids of its sandbox jobs are the same for a replay. */
+  readonly id: string;
   readonly unit: UnitRef;
   /** The repo's settings as the tick read them, encoded: Rust's `LaneRead.settings`. */
   readonly settings: unknown;
@@ -62,6 +69,10 @@ export interface JobRun {
   readonly agent: boolean;
   /** How many sandbox jobs it started: the next job's id. */
   readonly jobs: number;
+  /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */
+  readonly fixesCounted: boolean;
+  /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */
+  readonly syncedAt: number;
   readonly waiting: Waiting;
 }
 
@@ -72,6 +83,7 @@ export interface ResumeRun {
   readonly uuid: string;
   readonly method: string;
   readonly retried: boolean;
+  readonly since: number;
   readonly settings: unknown;
 }
 

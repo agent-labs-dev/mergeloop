@@ -1,15 +1,16 @@
 // What one step writes, held until it commits. A step reads GitHub and the store, decides, and
-// commits everything it decided in one transaction: the lanes, the runs, the events and exits,
-// the GitHub writes to make, and the next wakeups. GitHub is never awaited inside the
-// transaction, as a Durable Object's input gate requires. Reads of what the step itself wrote go
-// through here, so it sees its own writes before they commit.
+// commits everything it decided in one transaction: the lanes, the runs, the jobs, the events and
+// exits, the GitHub writes to make, the next wakeups, and its failures. Nothing a step writes to
+// the database goes around it. GitHub is never awaited inside the transaction, as a Durable
+// Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
+// its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
-import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { Op } from "./Outbox.ts";
-import { Analytics, RepoStatus } from "./Seams.ts";
+import { isCritical, type Op } from "./Outbox.ts";
+import { Analytics } from "./Seams.ts";
 
 type Logged =
   | {
@@ -29,6 +30,14 @@ type Logged =
       readonly reason: Option.Option<string>;
     };
 
+type JobWrite =
+  | {
+      readonly kind: "add";
+      readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
+    }
+  | { readonly kind: "started"; readonly id: string }
+  | { readonly kind: "finish"; readonly id: string; readonly result: unknown };
+
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
 /** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
@@ -40,11 +49,12 @@ export class Pending {
   private readonly runs = new Map<string, unknown>();
   private readonly log: Array<Logged> = [];
   private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
-  private readonly ops: Array<Op> = [];
+  private readonly ops: Array<readonly [Option.Option<string>, Op]> = [];
   private readonly arms: Array<readonly [string, number]> = [];
-  private readonly failingCleared: Array<readonly [string, PrNumber]> = [];
-  private configError: Option.Option<Option.Option<string>> = Option.none();
+  private readonly jobs: Array<JobWrite> = [];
+  private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
   private readonly metas: Array<readonly [string, string]> = [];
+  private pruneBefore: Option.Option<number> = Option.none();
 
   constructor(
     /** What the effect keys of its events start with: the same for a replay of the step. */
@@ -82,6 +92,10 @@ export class Pending {
     if (this.runs.has(trunk)) return Effect.succeed(Option.fromNullishOr(this.runs.get(trunk)));
     return Effect.flatMap(QueueStore, (q) => q.run(trunk));
   };
+
+  /** The job `id` as the store has it: the step's own job writes are not read back. */
+  readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
+    Effect.flatMap(QueueStore, (q) => q.job(id));
 
   /** Rust's `has_left`, with the step's own events and exits after the store's. */
   readonly hasLeft = (pr: PrNumber): Effect.Effect<boolean, StoreError, RepoStore> => {
@@ -136,40 +150,76 @@ export class Pending {
   setLabelHead(pr: PrNumber, label: string, head: string): void {
     this.labelHeads.push([pr, label, head]);
   }
-  write(op: Op): void {
-    this.ops.push(op);
+  /** A GitHub write of the lane of `trunk`, or the repo's, to make once this commits. */
+  write(trunk: Option.Option<string>, op: Op): void {
+    this.ops.push([trunk, op]);
   }
   /** Wakes `key` at `at`, or sooner if something set it sooner. */
   arm(key: string, at: number): void {
     this.arms.push([key, at]);
   }
+  addJob(job: Parameters<QueueStore["Service"]["addJob"]>[0]): void {
+    this.jobs.push({ kind: "add", job });
+  }
+  jobStarted(id: string): void {
+    this.jobs.push({ kind: "started", id });
+  }
+  /** The job `id` ends with `result`, which any later report of the job cannot replace. */
+  finishJob(id: string, result: unknown): void {
+    this.jobs.push({ kind: "finish", id, result });
+  }
+  /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
+  noteFailing(trunk: string, pr: PrNumber): void {
+    this.failing.push([trunk, pr, true]);
+  }
   clearFailing(trunk: string, pr: PrNumber): void {
-    this.failingCleared.push([trunk, pr]);
+    this.failing.push([trunk, pr, false]);
   }
   setMeta(key: string, value: string): void {
     this.metas.push([key, value]);
   }
-  setConfigError(error: Option.Option<string>): void {
-    this.configError = Option.some(error);
+  /** Deletes finished jobs and failures older than `before`. */
+  prune(before: number): void {
+    this.pruneBefore = Option.some(before);
   }
 
-  /** The kinds of the events of `pr` this step recorded, in order. */
-  recorded(pr: PrNumber): ReadonlyArray<string> {
-    return this.log.flatMap((l) => (l.pr === pr && l.kind === "event" ? [l.event] : []));
+  /** Takes in what `other` holds, as if this had written it: a part that succeeded. */
+  absorb(other: Pending): void {
+    for (const [trunk, lane] of other.lanes) this.lanes.set(trunk, lane);
+    for (const [trunk, run] of other.runs) this.runs.set(trunk, run);
+    this.log.push(...other.log);
+    this.labelHeads.push(...other.labelHeads);
+    this.ops.push(...other.ops);
+    this.arms.push(...other.arms);
+    this.jobs.push(...other.jobs);
+    this.failing.push(...other.failing);
+    this.metas.push(...other.metas);
+  }
+
+  /** Whether it holds anything to commit but its wakeups. */
+  get writes(): boolean {
+    return (
+      this.lanes.size + this.runs.size + this.log.length + this.labelHeads.length > 0 ||
+      this.ops.length + this.jobs.length + this.failing.length + this.metas.length > 0
+    );
+  }
+
+  /** Whether it has a critical GitHub write: what it read is stale until that is made. */
+  get critical(): boolean {
+    return this.ops.some(([, op]) => isCritical(op));
   }
 
   /**
    * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
-   * `consumed`, then tells analytics. Whether the outbox has writes to make.
+   * `consumed`, then tells analytics.
    */
   commit(
     consumed: Option.Option<readonly [string, number]>,
-  ): Effect.Effect<boolean, StoreError, RepoStore | QueueStore | RepoStatus | Analytics> {
+  ): Effect.Effect<void, StoreError, RepoStore | QueueStore | Analytics> {
     const self = this;
     return Effect.gen(function* () {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
-      const status = yield* RepoStatus;
       const analytics = yield* Analytics;
       yield* store.transaction(
         Effect.gen(function* () {
@@ -181,6 +231,19 @@ export class Pending {
           for (const [trunk, run] of self.runs) {
             if (run === null) yield* q.deleteRun(trunk);
             else yield* q.saveRun(trunk, run);
+          }
+          for (const j of self.jobs) {
+            switch (j.kind) {
+              case "add":
+                yield* q.addJob(j.job);
+                break;
+              case "started":
+                yield* q.jobStarted(j.id);
+                break;
+              case "finish":
+                yield* q.finishJob(j.id, j.result, self.now);
+                break;
+            }
           }
           let i = 0;
           for (const l of self.log) {
@@ -198,20 +261,30 @@ export class Pending {
               );
             }
           }
-          for (const [pr, label, head] of self.labelHeads)
+          for (const [pr, label, head] of self.labelHeads) {
             yield* store.setLabelHead(pr, label, head);
-          for (const op of self.ops) yield* q.enqueue(op, self.now);
+          }
+          for (const [trunk, op] of self.ops) {
+            yield* q.enqueue({ trunk, pr: op.pr, critical: isCritical(op), op }, self.now);
+          }
           for (const [key, at] of self.arms) yield* q.armBy(key, at);
-          for (const [trunk, pr] of self.failingCleared) yield* q.clearFailing(trunk, pr);
+          // The writes go out after the commit; their wakeup sees them out if that is cut short.
+          if (self.ops.length > 0) yield* q.armBy("outbox", self.now);
+          for (const [trunk, pr, on] of self.failing) {
+            if (on) yield* q.noteFailing(trunk, pr, self.now);
+            else yield* q.clearFailing(trunk, pr);
+          }
           for (const [key, value] of self.metas) yield* store.setMeta(key, value);
-          if (Option.isSome(self.configError)) yield* status.setConfigError(self.configError.value);
+          if (Option.isSome(self.pruneBefore)) {
+            yield* q.pruneJobs(self.pruneBefore.value);
+            yield* q.pruneFailing(self.pruneBefore.value);
+          }
         }),
       );
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
       }
-      return self.ops.length > 0;
     });
   }
 }

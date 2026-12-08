@@ -31,6 +31,12 @@ export class QueueConfig extends Context.Service<
     readonly poll: Duration.Duration;
     /** How long a sandbox job may run before it counts as failed. */
     readonly jobTimeout: Duration.Duration;
+    /**
+     * What one alarm does at most: steps, and GitHub calls, a Worker invocation's subrequests
+     * being about 1,000. What is left stays due, for the next alarm at once.
+     */
+    readonly stepBudget: number;
+    readonly callBudget: number;
   }
 >()("@mergeloop/queue/QueueConfig") {
   static readonly layer = (config: Partial<QueueConfig["Service"]> = {}) =>
@@ -39,6 +45,8 @@ export class QueueConfig extends Context.Service<
       QueueConfig.of({
         poll: config.poll ?? Duration.minutes(1),
         jobTimeout: config.jobTimeout ?? Duration.minutes(40),
+        stepBudget: config.stepBudget ?? 64,
+        callBudget: config.callBudget ?? 800,
       }),
     );
 }

@@ -3,7 +3,7 @@
 import type { PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
-import type { GitHubError, GitHubReadError } from "./errors.ts";
+import type { GitHubError } from "./errors.ts";
 import type { SnapshotParts } from "./pullRequest.ts";
 
 export class Reads extends Context.Service<
@@ -11,7 +11,10 @@ export class Reads extends Context.Service<
   {
     /** The repo's config file on its default branch: where it is, and its text, `None` for none. */
     readonly configFile: (repo: RepoName) => Effect.Effect<RepoConfig.ConfigText, GitHubError>;
-    /** The repository and its PR nodes, as GraphQL returns them, before they are read. */
+    /**
+     * The repository and its PR nodes, as GraphQL returns them, before they are read: the open
+     * PRs with the trigger label and those with the failed label, each once, by number.
+     */
     readonly snapshotParts: (
       repo: RepoName,
       labels: RepoConfig.Labels,
@@ -23,6 +26,6 @@ export class Reads extends Context.Service<
     readonly pullRequestNode: (
       repo: RepoName,
       number: PrNumber,
-    ) => Effect.Effect<unknown, GitHubReadError>;
+    ) => Effect.Effect<unknown, GitHubError>;
   }
 >()("@mergeloop/github/Reads") {}

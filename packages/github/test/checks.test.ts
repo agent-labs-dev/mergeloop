@@ -3,10 +3,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Checks from "../src/checks.ts";
 
-const checks = (list: ReadonlyArray<readonly [string, Checks.CheckState]>): Checks.Checks => ({
-  ...Checks.emptyChecks,
-  byName: new Map(list),
-});
+const checks = (list: ReadonlyArray<readonly [string, Checks.CheckState]>): Checks.Checks =>
+  Checks.Checks.make({ byName: list });
 
 const check = (name: string, status: string, suite: number): Checks.ListedCheckRun => ({
   id: 0,
@@ -28,14 +26,10 @@ const run = (workflowId: number, status: string, suite: number): Checks.ListedWo
   runStartedAt: Option.none(),
 });
 
-const encodeChecks = (c: Checks.Checks): string =>
-  JSON.stringify(Schema.encodeSync(Checks.Checks)(c));
-const decodeChecks = (json: string): Checks.Checks =>
-  Schema.decodeUnknownSync(Checks.Checks)(JSON.parse(json));
-const encodeRules = (r: Checks.BranchRules): string =>
-  JSON.stringify(Schema.encodeSync(Checks.BranchRules)(r));
-const decodeRules = (json: string): Checks.BranchRules =>
-  Schema.decodeUnknownSync(Checks.BranchRules)(JSON.parse(json));
+const encodeChecks = Schema.encodeSync(Checks.ChecksJson);
+const decodeChecks = Schema.decodeUnknownSync(Checks.ChecksJson);
+const decodeState = (json: string): Checks.CheckState =>
+  Schema.decodeUnknownSync(Checks.CheckState)(JSON.parse(json));
 
 describe("checks", () => {
   it("missingRequiredCheckIsPending", () => {
@@ -157,76 +151,173 @@ describe("checks", () => {
 
   // Not in the Rust suite: a known running workflow keeps every required check unreported.
   it("aRunningWorkflowKeepsRequiredChecksUnreported", () => {
-    const c = { ...checks([["lint", "Passed"]]), workflowsRunning: Option.some(true) };
-    expect(Checks.unreported(c, ["sift"])).toEqual([]);
-    expect(Checks.unreported({ ...c, workflowsRunning: Option.some(false) }, ["sift"])).toEqual([
-      "sift",
-    ]);
+    const running = (w: boolean) =>
+      Checks.Checks.make({ byName: [["lint", "Passed"]], workflowsRunning: Option.some(w) });
+    expect(Checks.unreported(running(true), ["sift"])).toEqual([]);
+    expect(Checks.unreported(running(false), ["sift"])).toEqual(["sift"]);
   });
 
-  // Not in the Rust suite: the JSON is serde's, as the read cache's `checks:<sha>` holds it.
-  it("checksRoundTripSerdeJson", () => {
-    const c: Checks.Checks = {
-      byName: new Map<string, Checks.CheckState>([
-        ["test", "Failed"],
-        ["lint", "Passed"],
-        ["e2e", "Pending"],
-      ]),
-      skipped: new Set(["z", "docs"]),
-      workflowsRunning: Option.some(false),
-      reruns: new Map([["test", 12_345_678_901]]),
-    };
-    const json = `{"by_name":{"e2e":"Pending","lint":"Passed","test":"Failed"},"skipped":["docs","z"],"workflows_running":false,"reruns":{"test":12345678901}}`;
-    expect(encodeChecks(c)).toBe(json);
-    expect(Checks.checksJson(c)).toBe(json);
-    expect(decodeChecks(json)).toEqual(c);
-    const empty = `{"by_name":{},"skipped":[],"workflows_running":null,"reruns":{}}`;
-    expect(encodeChecks(Checks.emptyChecks)).toBe(empty);
-    expect(decodeChecks(empty)).toEqual(Checks.emptyChecks);
-  });
-
-  // Not in the Rust suite: what else serde accepts, and what it refuses.
-  it("checksDecodeWhatSerdeAccepts", () => {
-    // Every field but `by_name` defaults; serde_json reads a unit variant as `{"Name":null}` too.
-    expect(decodeChecks(`{"by_name":{"a":{"Passed":null}},"other":1}`)).toEqual(
-      checks([["a", "Passed"]]),
-    );
-    expect(decodeChecks(`{"by_name":{},"skipped":["b","a","b"]}`).skipped).toEqual(
-      new Set(["a", "b"]),
-    );
-    expect(() => decodeChecks(`{}`)).toThrow();
-    expect(() => decodeChecks(`{"by_name":{"a":"passed"}}`)).toThrow();
-    expect(() => decodeChecks(`{"by_name":{},"reruns":{"a":-1}}`)).toThrow();
-  });
-
-  // Not in the Rust suite: an array-index key, which `JSON.stringify` writes first.
-  it("checksJsonWritesSerdesKeyOrder", () => {
-    const c = checks([
-      ["9", "Passed"],
+  // Not in the Rust suite: however built, `Checks` iterates as Rust's `BTreeMap` and `BTreeSet`
+  // do, which the loop relies on, as when it takes every check's name as required.
+  it("checksIterateInCodePointOrderHoweverBuilt", () => {
+    const c = Checks.Checks.make({
+      byName: [
+        ["b", "Passed"],
+        ["10", "Passed"],
+        ["\u{1F600}", "Passed"],
+        ["9", "Passed"],
+        ["\u{E000}", "Passed"],
+        ["a", "Failed"],
+        ["a", "Passed"],
+      ],
+      skipped: ["z", "10", "9", "z"],
+      reruns: [
+        ["9", 1],
+        ["10", 2],
+      ],
+    });
+    expect([...c.byName]).toEqual([
       ["10", "Passed"],
-      ["a", "Failed"],
+      ["9", "Passed"],
+      ["a", "Passed"],
+      ["b", "Passed"],
+      ["\u{E000}", "Passed"],
+      ["\u{1F600}", "Passed"],
     ]);
-    expect(Checks.checksJson(c)).toBe(
-      `{"by_name":{"10":"Passed","9":"Passed","a":"Failed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
-    );
-    // The Schema's encoding, stringified, puts them in index order; it decodes the same.
-    expect(encodeChecks(c)).toBe(
-      `{"by_name":{"9":"Passed","10":"Passed","a":"Failed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
-    );
-    expect(decodeChecks(Checks.checksJson(c))).toEqual(c);
+    expect([...c.skipped]).toEqual(["10", "9", "z"]);
+    expect([...c.reruns.keys()]).toEqual(["10", "9"]);
   });
 
-  // Not in the Rust suite: the read cache's `rules:<branch>`.
-  it("branchRulesRoundTripSerdeJson", () => {
-    const rules: Checks.BranchRules = { checks: ["ci"], strict: true, mergeMethods: ["rebase"] };
-    const json = `{"checks":["ci"],"strict":true,"merge_methods":["rebase"]}`;
-    expect(encodeRules(rules)).toBe(json);
-    expect(decodeRules(json)).toEqual(rules);
-    expect(encodeRules(Checks.defaultBranchRules)).toBe(
+  // Not in the Rust suite. Each expectation is what serde_json gives for the input, from a copy
+  // of `CheckState` run through `from_str` and `from_value` (which agree): `"ERR"` for a refusal.
+  it("checkStateDecodesWhatSerdeAccepts", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      [`"Pending"`, "Pending"],
+      [`"Failed"`, "Failed"],
+      [`{"Pending":null}`, "Pending"],
+      [`{"Passed":null}`, "Passed"],
+      [`{"Pending":null,"extra":1}`, "ERR"],
+      [`{"Pending":null,"Failed":null}`, "ERR"],
+      [`{}`, "ERR"],
+      [`{"Pending":1}`, "ERR"],
+      [`"pending"`, "ERR"],
+      [`{"Bogus":null}`, "ERR"],
+    ];
+    for (const [json, want] of cases) {
+      if (want === "ERR") expect(() => decodeState(json), json).toThrow();
+      else expect(decodeState(json), json).toBe(want);
+    }
+    expect(Schema.encodeSync(Checks.CheckState)("Passed")).toBe("Passed");
+  });
+
+  // Not in the Rust suite. The read cache's `checks:<sha>`: each expectation is what serde_json
+  // writes back for the input, from a copy of `Checks` run through `from_str` and `from_value`
+  // (which agree), then `to_string`; `"ERR"` where it refuses the input.
+  it("checksJsonIsSerdes", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      [
+        `{"by_name":{"test":"Failed","lint":"Passed","e2e":"Pending"},"skipped":["z","docs"],"workflows_running":false,"reruns":{"test":12345678901}}`,
+        `{"by_name":{"e2e":"Pending","lint":"Passed","test":"Failed"},"skipped":["docs","z"],"workflows_running":false,"reruns":{"test":12345678901}}`,
+      ],
+      [`{"by_name":{}}`, `{"by_name":{},"skipped":[],"workflows_running":null,"reruns":{}}`],
+      [
+        `{"by_name":{"a":{"Passed":null}},"other":1}`,
+        `{"by_name":{"a":"Passed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
+      ],
+      [
+        `{"by_name":{},"skipped":["b","a","b"]}`,
+        `{"by_name":{},"skipped":["a","b"],"workflows_running":null,"reruns":{}}`,
+      ],
+      [`{}`, "ERR"],
+      [`{"by_name":{"a":"passed"}}`, "ERR"],
+      [`{"by_name":{},"reruns":{"a":-1}}`, "ERR"],
+      [`{"by_name":{},"reruns":{"a":1.5}}`, "ERR"],
+      [`{"by_name":{},"skipped":null}`, "ERR"],
+      [`{"by_name":{},"reruns":null}`, "ERR"],
+      [`{"by_name":null}`, "ERR"],
+      [
+        `{"by_name":{"10":"Passed","9":"Passed","0":"Failed","!":"Pending","a":"Failed"},"reruns":{"10":3,"2":4,"1":5,"!":6}}`,
+        `{"by_name":{"!":"Pending","0":"Failed","10":"Passed","9":"Passed","a":"Failed"},"skipped":[],"workflows_running":null,"reruns":{"!":6,"1":5,"10":3,"2":4}}`,
+      ],
+      [
+        `{"by_name":{"\u{E000}":"Failed","\u{1F600}":"Failed","b":"Failed"}}`,
+        `{"by_name":{"b":"Failed","\u{E000}":"Failed","\u{1F600}":"Failed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
+      ],
+      [
+        `{"by_name":{"a":"Passed","a":"Failed"}}`,
+        `{"by_name":{"a":"Failed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
+      ],
+      [`{"by_name":{"a":{"Pending":null,"Failed":null}}}`, "ERR"],
+      [
+        `{"by_name":{},"workflows_running":true}`,
+        `{"by_name":{},"skipped":[],"workflows_running":true,"reruns":{}}`,
+      ],
+      // serde_json also reads a struct from an array of its fields, the defaulted ones optional.
+      [
+        `[{"a":"Passed"}]`,
+        `{"by_name":{"a":"Passed"},"skipped":[],"workflows_running":null,"reruns":{}}`,
+      ],
+      [
+        `[{"a":"Passed"},["b","a"]]`,
+        `{"by_name":{"a":"Passed"},"skipped":["a","b"],"workflows_running":null,"reruns":{}}`,
+      ],
+      [
+        `[{},[],true,{"x":2}]`,
+        `{"by_name":{},"skipped":[],"workflows_running":true,"reruns":{"x":2}}`,
+      ],
+      [`[{},[],null,{},1]`, "ERR"],
+      [`[]`, "ERR"],
+      [`[{},null]`, "ERR"],
+      [`not json`, "ERR"],
+    ];
+    for (const [json, want] of cases) {
+      if (want === "ERR") {
+        expect(() => decodeChecks(json), json).toThrow();
+      } else {
+        expect(encodeChecks(decodeChecks(json)), json).toBe(want);
+        expect(encodeChecks(decodeChecks(want)), want).toBe(want);
+      }
+    }
+    expect(encodeChecks(Checks.Checks.empty)).toBe(
+      `{"by_name":{},"skipped":[],"workflows_running":null,"reruns":{}}`,
+    );
+    expect(decodeChecks(`{"by_name":{}}`)).toEqual(Checks.Checks.empty);
+  });
+
+  // Not in the Rust suite: a `Checks` no `u64` could hold is refused on the way out too.
+  it("checksJsonValidatesWhatItWrites", () => {
+    expect(() => encodeChecks(Checks.Checks.make({ reruns: [["a", -1]] }))).toThrow();
+    expect(() => encodeChecks(Checks.Checks.make({ reruns: [["a", 1.5]] }))).toThrow();
+  });
+
+  // Not in the Rust suite. The read cache's `rules:<branch>`: expectations from a copy of
+  // `BranchRules` through serde_json, as for `Checks`.
+  it("branchRulesJsonIsSerdes", () => {
+    const toJson = (r: Checks.BranchRules) =>
+      JSON.stringify(Schema.encodeSync(Checks.BranchRules)(r));
+    const fromJson = (json: string) =>
+      Schema.decodeUnknownSync(Checks.BranchRules)(JSON.parse(json));
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      [
+        `{"checks":["ci"],"strict":true,"merge_methods":["rebase"]}`,
+        `{"checks":["ci"],"strict":true,"merge_methods":["rebase"]}`,
+      ],
+      [`{"checks":[],"strict":false}`, "ERR"],
+      [
+        `{"checks":["b","a"],"strict":false,"merge_methods":["squash","rebase","merge"],"x":1}`,
+        `{"checks":["b","a"],"strict":false,"merge_methods":["squash","rebase","merge"]}`,
+      ],
+      [`[["ci"],true,["merge"]]`, `{"checks":["ci"],"strict":true,"merge_methods":["merge"]}`],
+      [`[["ci"],true]`, "ERR"],
+      [`[["ci"],true,["merge"],1]`, "ERR"],
+    ];
+    for (const [json, want] of cases) {
+      if (want === "ERR") expect(() => fromJson(json), json).toThrow();
+      else expect(toJson(fromJson(json)), json).toBe(want);
+    }
+    expect(toJson(Checks.defaultBranchRules)).toBe(
       `{"checks":[],"strict":false,"merge_methods":["squash","rebase","merge"]}`,
     );
-    // No field defaults.
-    expect(() => decodeRules(`{"checks":[],"strict":false}`)).toThrow();
   });
 
   // Not in the Rust suite: the texts the ejection and the fix agent read.

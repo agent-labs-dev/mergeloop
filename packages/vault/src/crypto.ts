@@ -2,11 +2,11 @@
 // Uses only standard WebCrypto (`crypto.subtle`, `crypto.getRandomValues`) so it runs on
 // Cloudflare Workers and Node without `node:crypto` or `Buffer`.
 //
-// Memory-zeroing note: JavaScript strings are immutable and V8/Workers GC may copy or retain
-// buffers and strings in heap memory, so zeroing sensitive memory is not possible in JavaScript.
-// Master keys are imported into WebCrypto with `extractable: false` so raw bytes are not kept on
-// the `MasterKey` handle, and decrypted plaintexts are wrapped in `Redacted` to avoid accidental
-// logging.
+// Memory-zeroing note: temporary `Uint8Array` buffers holding raw key bytes are overwritten with
+// zeros after WebCrypto import/digest on a best-effort basis, and keys are imported with
+// `extractable: false`. However, JavaScript strings are immutable and V8/Workers GC may copy or
+// retain buffers and strings in heap memory, so zeroing sensitive memory cannot be guaranteed in
+// JavaScript. Decrypted plaintexts are wrapped in `Redacted` to avoid accidental logging.
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { VaultConfigError, VaultCryptoError, VaultDecryptError } from "./errors.ts";
@@ -44,9 +44,9 @@ export interface Sealed {
   readonly ciphertext: Uint8Array;
 }
 
-/** The result of opening a sealed value. */
+/** The result of opening a sealed value, including which key opened it. */
 export interface Opened {
-  readonly plaintext: Redacted.Redacted<string>;
+  readonly value: Redacted.Redacted<string>;
   /** The `keyId` of the master key that authenticated and decrypted this value. */
   readonly keyId: string;
   /** Whether the current (first) master key in the ring opened this value. */
@@ -216,7 +216,13 @@ export const deriveKeyId = (
     const digest = yield* Effect.tryPromise({
       try: () => globalThis.crypto.subtle.digest("SHA-256", material),
       catch: () => new VaultCryptoError({ message: "failed to derive master key id" }),
-    });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          material.fill(0);
+        }),
+      ),
+    );
     return toHex(new Uint8Array(digest, 0, KEY_ID_BYTES));
   });
 
@@ -237,7 +243,13 @@ export const importMasterKey = (
           "decrypt",
         ]),
       catch: () => new VaultCryptoError({ message: "failed to import master key" }),
-    });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          raw.fill(0);
+        }),
+      ),
+    );
     return {
       id,
       [cryptoKeySymbol]: key,
@@ -246,7 +258,9 @@ export const importMasterKey = (
 
 /**
  * Parses a comma-separated list of base64-encoded 32-byte master keys (first key current),
- * matching `Vault::new` in `crates/store/src/vault.rs`.
+ * matching `Vault::new` in `crates/store/src/vault.rs`, except that duplicate `key_id`s (including
+ * repeating the same key, e.g. `KEY,KEY`) are rejected on purpose so each `key_id` uniquely
+ * identifies one key in the ring.
  */
 export const parseMasterKeys = (
   keys: Redacted.Redacted<string> | string,
@@ -261,9 +275,22 @@ export const parseMasterKeys = (
         return yield* new VaultConfigError({ message: "MERGELOOP_SECRET_KEY is not base64" });
       }
       if (decoded.byteLength !== KEY_BYTES) {
+        decoded.fill(0);
         return yield* new VaultConfigError({ message: "MERGELOOP_SECRET_KEY must be 32 bytes" });
       }
-      imported.push(yield* importMasterKey(decoded));
+      const key = yield* importMasterKey(decoded).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            decoded.fill(0);
+          }),
+        ),
+      );
+      if (imported.some((existing) => constantTimeEqualStrings(existing.id, key.id))) {
+        return yield* new VaultConfigError({
+          message: "MERGELOOP_SECRET_KEY contains duplicate keys",
+        });
+      }
+      imported.push(key);
     }
     const [first, ...rest] = imported;
     if (first === undefined) {
@@ -280,8 +307,8 @@ export const generateNonce = (): Uint8Array<ArrayBuffer> => {
 };
 
 /**
- * Pure AES-256-GCM encryption using an explicit 12-byte nonce.
- * Prefer `seal` in production so every encryption draws a fresh CSPRNG nonce.
+ * Internal AES-256-GCM encryption with an explicit 12-byte nonce (not exported publicly).
+ * Production callers must use `Vault.set` / `Vault.seal` so every encryption draws a fresh nonce.
  */
 export const sealWithNonce = (
   key: MasterKey,
@@ -295,6 +322,12 @@ export const sealWithNonce = (
       return yield* new VaultCryptoError({ message: `bad nonce for ${name}`, name });
     }
     const plainStr = Redacted.isRedacted(plaintext) ? Redacted.value(plaintext) : plaintext;
+    if (!plainStr.isWellFormed()) {
+      return yield* new VaultCryptoError({
+        message: `plaintext for ${name} is not well-formed UTF-16`,
+        name,
+      });
+    }
     const iv = toBufferSource(nonce);
     const additionalData = aad(scope, name);
     const msg = utf8Encoder.encode(plainStr) as Uint8Array<ArrayBuffer>;
@@ -314,7 +347,7 @@ export const sealWithNonce = (
   });
 
 /**
- * Pure AES-256-GCM encryption with a fresh 96-bit random nonce, matching `Vault::encrypt`
+ * Internal AES-256-GCM encryption with a fresh 96-bit random nonce, matching `Vault::encrypt`
  * in `crates/store/src/vault.rs` bit for bit (no version byte, 16-byte tag appended to ciphertext).
  */
 export const seal = (
@@ -327,7 +360,8 @@ export const seal = (
 
 /**
  * Orders candidate keys so a matching `keyIdHint` is tried first, avoiding trial decryption across
- * the whole ring when `key_id` is recorded.
+ * the whole ring when `key_id` is recorded, while still falling back to remaining keys if the hint
+ * is stale or wrong.
  */
 const candidateKeys = (
   keys: MasterKeyRing,
@@ -344,9 +378,9 @@ const candidateKeys = (
 };
 
 /**
- * Pure AES-256-GCM decryption matching `Vault::decrypt` in `crates/store/src/vault.rs` bit for bit.
- * When `keyIdHint` is provided and matches a key in `keys`, that key is tried first; otherwise all
- * keys in `keys` are tried in order.
+ * Internal AES-256-GCM decryption matching `Vault::decrypt` in `crates/store/src/vault.rs` bit for
+ * bit. When `keyIdHint` matches a configured key, that key is tried first; remaining keys are tried
+ * as fallback.
  */
 export const open = (
   keys: MasterKeyRing,
@@ -386,7 +420,7 @@ export const open = (
           });
         }
         return {
-          plaintext: Redacted.make(text),
+          value: Redacted.make(text),
           keyId: candidate.id,
           isCurrent:
             candidate === currentKey || constantTimeEqualStrings(candidate.id, currentKey.id),

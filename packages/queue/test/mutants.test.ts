@@ -1,13 +1,13 @@
 // Each test kills a mutation that survived the rest of the suite: what it removes is named.
 import { describe, expect, it } from "@effect/vitest";
-import { Loop, Queue } from "@mergeloop/queue";
+import { Loop, Pending, Queue } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
-import { FAILED, Fake } from "./support/FakeGitHub.ts";
-import { type Env, Run, seed } from "./support/Run.ts";
+import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
+import { type Env, REPO, Run, seed } from "./support/Run.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -328,6 +328,258 @@ describe("mutants", () => {
         yield* run.alarms(() => calls.filter(([, n]) => n === "branchSha").length >= 2, 200);
         const second = calls.find(([at, name]) => at > limitedAt && name === "branchSha");
         expect(second?.[0]).toBe(limitedAt + 10_000);
+      }),
+    );
+  });
+
+  // Round three: the membership shape.
+
+  /** #1 ejected for its checks, GitHub refusing its labels: parked at its head by 50 minutes. */
+  const parked = () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
+        s.addPr(1);
+        s.required = ["ci"];
+        s.checks.set("ci", "Failed");
+        s.failingAlways = ["removeLabel"];
+      }),
+    );
+    const park = Effect.gen(function* () {
+      yield* run.webhook();
+      yield* run.alarms(
+        Effect.map(now, (t) => t >= 50 * MIN),
+        5_000,
+      );
+      expect((yield* (yield* QueueStore).parked).map((p) => p.pr)).toEqual([1]);
+      run.gh.state.failingAlways = [];
+      run.gh.state.checks.set("ci", "Passed");
+    });
+    return [run, park] as const;
+  };
+
+  it.effect("aParkIsLiftedByANewHead", () => {
+    const [run, park] = parked();
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* park;
+        run.gh.state.push(1, "pushed");
+        yield* run.webhook();
+        yield* run.alarms(() => run.merged().length > 0, 500);
+        expect(run.merged()).toEqual([1]);
+      }),
+    );
+  });
+
+  it.effect("aLabeledEventOfAnotherLabelLiftsNoPark", () => {
+    const [run, park] = parked();
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* park;
+        yield* (yield* Queue).labeled(1, "something-else");
+        expect((yield* (yield* QueueStore).parked).map((p) => p.pr)).toEqual([1]);
+      }),
+    );
+  });
+
+  it.effect("aWriteToAPrGoneIsDroppedAtOnce", () => {
+    const run = Run.new(new Fake());
+    const calls = timed(run, () => {});
+    return against(
+      run,
+      Effect.gen(function* () {
+        const t = yield* now;
+        const q = yield* QueueStore;
+        yield* seed(q.enqueue({ pr: 99, op: { op: "comment", pr: 99, body: "x" } }, t));
+        yield* seed(q.arm("outbox", t));
+        yield* (yield* Queue).runDue;
+        expect(calls.filter(([, n]) => n === "stickyComment")).toHaveLength(1);
+        expect(yield* run.kinds(99)).toEqual(["write-dropped"]);
+      }),
+    );
+  });
+
+  it.effect("theReaderTakesInNoPrWhoseReQueueIsUnwritten", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        // Its trigger label written, the intent's commit not: as a step cut short left it.
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "queue:0:1:pr-1-v0"));
+        const read = Option.getOrThrow(yield* Loop.readRepo(REPO, new Pending("t", 0), false));
+        expect(read.units.map((u) => u.number)).toEqual([]);
+        expect(read.requeue.map((pr) => pr.number)).toEqual([1]);
+      }),
+    );
+  });
+
+  it.effect("aHeadWhoseChecksFailedIsNotReadAgain", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).labels = [FAILED];
+        s.push(1, "new-1");
+        s.checksOn.set("new-1", new Map([["ci", "Failed"]]));
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "old"));
+        yield* run.tick();
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.gh.state.checksReads).toBe(1);
+      }),
+    );
+  });
+
+  it.effect("aPersonsReQueueSaysNothingOfChecks", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).labels = [TRIGGER, FAILED];
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toContain("requeued");
+        expect(run.commentsOn(1).some((c) => c.startsWith("CI on the new head"))).toBe(false);
+      }),
+    );
+  });
+
+  it.effect("aReQueueDecidedForAHeadThatMovedWaitsForTheNewHeadsChecks", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).labels = [FAILED];
+        s.push(1, "new-1");
+      }),
+    );
+    let pushed = false;
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        // The re-queue's first write fails; the author pushes a head CI has yet to finish.
+        if (name === "addLabel" && !pushed) {
+          pushed = true;
+          run.gh.state.failNext.push("addLabel");
+          run.gh.state.push(1, "new-2");
+          run.gh.state.checksOn.set("new-2", new Map([["ci", "Pending"]]));
+        }
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "old"));
+        yield* run.webhook();
+        yield* run.alarms(
+          Effect.map(now, (t) => t >= 10 * MIN),
+          500,
+        );
+        expect(pushed).toBe(true);
+        expect(yield* run.kinds(1)).not.toContain("requeued");
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+    );
+  });
+
+  it.effect("aLimitOnTheFirstTrunkHoldsTheTrunksAfterIt", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addBranch("release");
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addPr(1);
+        s.addPr(2);
+        s.retarget(2, "release");
+      }),
+    );
+    let limitedAt = -1;
+    const calls = timed(run, (at, name) => {
+      if (name === "branchRules" && limitedAt < 0) {
+        limitedAt = at;
+        run.gh.state.rateLimitNext = Option.some(["branchRules", at + 10 * MIN]);
+      }
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(() => run.merged().length === 2, 500);
+        const refused = calls.findIndex(([, n]) => n === "branchRules");
+        const during = calls.slice(refused + 1).filter(([t]) => t < limitedAt + 10 * MIN);
+        expect(during).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("aLimitMetReadingTheRepoHoldsEveryCall", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    let limitedAt = -1;
+    const calls = timed(run, (at, name) => {
+      if (name === "snapshot" && limitedAt < 0) {
+        limitedAt = at;
+        run.gh.state.rateLimitNext = Option.some(["snapshot", at + 10 * MIN]);
+      }
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(() => run.merged().length > 0, 500);
+        const refused = calls.findIndex(([, n]) => n === "snapshot");
+        const during = calls.slice(refused + 1).filter(([t]) => t < limitedAt + 10 * MIN);
+        expect(during).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("aRemovalOfALabelAlreadyOffIsWrittenAtOnce", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    // The label comes off while the rebase runs: the job is cancelled.
+    run.rebase.custom = (job, gh) => {
+      const result = run.rebase.rebase(job, "resolve");
+      gh.state.pr(1).labels = [];
+      return { result };
+    };
+    let removedAt = -1;
+    timed(run, (at, name) => {
+      if (name === "removeLabel") removedAt = at;
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.quiet();
+        const events = yield* (yield* RepoStore).events(Option.some(1), 100);
+        const cancelled = events.find((e) => e.kind === "cancelled");
+        expect(removedAt).toBeGreaterThanOrEqual(0);
+        expect(cancelled && Date.parse(cancelled.at)).toBe(removedAt);
+      }),
+    );
+  });
+
+  it.effect("aRetryMarkGoesOnceItsPrHasNeitherLabel", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).labels = [];
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "old"));
+        yield* run.tick();
+        expect(yield* store.labelHead(1, `retry-checks:${FAILED}`)).toEqual(Option.none());
       }),
     );
   });

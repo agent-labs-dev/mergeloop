@@ -70,7 +70,12 @@ const make = (
         return Option.none();
       }
       case "removeLabel":
-        yield* gh.removeLabel(repo, op.pr, op.label);
+        // A label set: one GitHub has not is off already.
+        yield* Effect.catchTag(
+          gh.removeLabel(repo, op.pr, op.label),
+          "GitHubNotFound",
+          () => Effect.void,
+        );
         return Option.none();
     }
   });

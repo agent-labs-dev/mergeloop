@@ -861,6 +861,8 @@ export class Fake {
             return fail(`DELETE /issues/${number}/labels/${label}: 502 Bad Gateway`);
           }
           const pr = s.pr(number);
+          // GitHub answers a label the PR does not have with a 404.
+          if (!pr.labels.includes(label)) return notFound(`label ${label} on #${number}`);
           pr.labels = pr.labels.filter((l) => l !== label);
           return Effect.void;
         }),
@@ -888,6 +890,7 @@ export class Fake {
       // new comment. A second status comment on one PR is what the Rust's never makes.
       stickyComment: (_, number, body, known) =>
         Effect.suspend((): Effect.Effect<number, GitHubError> => {
+          if (!s.prs.has(number)) return notFound(`issue ${number}`);
           if (s.failingComments > 0) {
             s.failingComments -= 1;
             return fail(`POST /issues/${number}/comments: 502 Bad Gateway`);

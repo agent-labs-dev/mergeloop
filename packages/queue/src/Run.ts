@@ -38,11 +38,6 @@ export type Waiting =
       readonly leave: Leave;
       readonly heads: ReadonlyArray<readonly [PrNumber, string]>;
       readonly since: number;
-      /**
-       * How many attempts failed. The first writes from what the deciding step saw; a later one
-       * reads each PR first, as an attempt may have written part.
-       */
-      readonly tries: number;
     };
 
 /** How a job's PRs leave the lane, with labels to write. */

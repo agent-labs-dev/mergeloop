@@ -383,13 +383,7 @@ export const readRepo = (
       // A park is over once GitHub shows its label off the PR, or a new head.
       for (const park of parked) {
         const pr = snap.labeled.find((pr) => pr.number === park.pr);
-        if (
-          pr === undefined ||
-          pr.headRefOid !== park.head ||
-          !PullRequest.hasLabel(pr, park.label)
-        ) {
-          p.unpark(park.pr);
-        }
+        if (pr === undefined || pr.headRefOid !== park.head) p.unpark(park.pr);
       }
       parked = parked.filter((park) =>
         snap.labeled.some((pr) => pr.number === park.pr && pr.headRefOid === park.head),
@@ -2200,7 +2194,7 @@ const finish = (
       outcome.kind === "ejected"
         ? { kind: "ejected", reason: encodeReason(outcome.reason), heads: outcome.heads }
         : { kind: "cancelled" };
-    return save(c, { waiting: { kind: "leave", leave, heads, since: p.now, tries: 0 } }, p.now);
+    return save(c, { waiting: { kind: "leave", leave, heads, since: p.now } }, p.now);
   });
 
 /** How long a lane retries its PRs' membership labels before it parks them and goes on. */
@@ -2208,8 +2202,7 @@ export const LEAVE_FOR = JOB_ERRORS_FOR;
 
 /**
  * The membership labels of PRs leaving their lane, written by the lane's step: the trigger label
- * off; for an ejection, the failed label on. As GitHub has them now, so a step cut short and run
- * again writes only what is left, and a PR gone counts as written. A failure is the step's, which
+ * off; for an ejection, the failed label on. A failure is the step's, which
  * the lane retries at its backoff (`laneFailed`); past `LEAVE_FOR`, the PRs are parked at their
  * heads, and the lane goes on.
  */
@@ -2224,33 +2217,20 @@ const leaveStep = (
       w.leave.kind === "ejected"
         ? { kind: "ejected", reason: decodeReason(w.leave.reason), heads: w.leave.heads }
         : { kind: "cancelled" };
-    const heads = new Map(w.heads);
+    // Labels are sets: an attempt repeated after one cut short or failed writes the same, and a
+    // label already off, or a PR gone, answers not found, which is written.
     const written = yield* Effect.result(
       Effect.forEach(w.heads, ([n]) =>
         Effect.gen(function* () {
-          // The first attempt writes as the deciding step saw the PR: queued, not failed. A later
-          // one, after a failure, reads what is left to write.
-          let on = { trigger: true, failed: false };
-          if (w.tries > 0) {
-            const pr = yield* gh.pullRequest(c.repo, n);
-            if (pr.state !== "OPEN") return;
-            heads.set(n, pr.headRefOid);
-            on = {
-              trigger: PullRequest.hasLabel(pr, labels.trigger),
-              failed: PullRequest.hasLabel(pr, labels.failed),
-            };
-          }
-          if (on.trigger) yield* written404(gh.removeLabel(c.repo, n, labels.trigger));
-          if (w.leave.kind === "ejected" && !on.failed) {
-            yield* written404(gh.addLabel(c.repo, n, labels.failed));
-          }
+          yield* written404(gh.removeLabel(c.repo, n, labels.trigger));
+          if (w.leave.kind === "ejected") yield* written404(gh.addLabel(c.repo, n, labels.failed));
         }),
       ),
     );
     if (Result.isSuccess(written)) return yield* complete(c, Option.none(), outcome, Option.none());
     const e = written.failure;
     if (e._tag === "GitHubRateLimited" || c.p.now - w.since < ms(LEAVE_FOR)) return yield* e;
-    for (const [n, head] of heads) {
+    for (const [n, head] of w.heads) {
       c.p.park({ pr: n, trunk: c.trunk, head, label: labels.trigger });
       c.p.record(n, "parked", `GitHub refused its labels: ${describe(e)}`);
     }
@@ -2442,7 +2422,6 @@ export const laneFailed = (
     }
     // Its PRs' labels are retried at the lane's backoff, the run kept: see `leaveStep`.
     if (run.waiting.kind === "leave") {
-      p.saveRun(trunk, { ...run, waiting: { ...run.waiting, tries: run.waiting.tries + 1 } });
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }

@@ -4,17 +4,22 @@
 // instead of a loop, with its record in `Redeliveries` instead of memory.
 //
 // A run, in order: the secret (none: webhooks are off, nothing done); the last delivery seen;
-// pending rows untouched three days pruned, so none past GitHub's keeping is asked for; one
-// listing, newest first, down to the last seen or `SWEEP_PAGES` pages; taken in, oldest part
-// first; then up to `REDELIVER_LIMIT` redeliveries, never tried first, then by their last try.
-// It keeps no place between runs: each lists from the top.
+// one listing, newest first, down to the last seen or `SWEEP_PAGES` pages; every part of it
+// recorded (`record`, which decides nothing and moves no cursor); then, once, `settle`: rows at
+// their tries given up, rows untouched three days pruned, the last seen moved to the newest, the
+// pending selected; then up to `REDELIVER_LIMIT` redeliveries, never tried first, then by their
+// last try. It keeps no place between runs: each lists from the top.
+//
+// A run that dies between two steps: before `settle`, the cursor has not moved, so the next run
+// lists the same again, and recording it twice is harmless; after it, the pending not yet asked
+// for stay pending; a redelivery asked for but not recorded is asked again.
 //
 // A run that reaches its page cap before the last seen says so (`capped`, and a warning with how
 // far down it got), and the last seen moves to the newest all the same: the deliveries between
 // are never looked at. The Rust has the same gap at 10 pages, silently. Accepted because the
 // sweep only hastens what the queue's own full reads bring anyway: a delivery it misses costs
-// time, not state. Holding a place instead needed GitHub to keep serving an old cursor, and an
-// order-free `take`; neither held.
+// time, not state. Holding a place instead needed GitHub to keep serving an old cursor; it need
+// not.
 //
 // Differs from the Rust on purpose: the pending rotate. A redelivery GitHub refuses counts no try,
 // as in the Rust, but goes to the back, so the same refusals are not asked first every run. A 404
@@ -23,19 +28,18 @@
 // Bounded, the arithmetic: `RUN_BUDGET` is 100 requests to GitHub, every retry and redirect hop
 // counted. `SWEEP_PAGES` 50 listing requests, `REDELIVER_LIMIT` 40 redeliveries, and 10 to spare
 // for a retry or a redirect; past the budget the run stops where it is. D1: the secret, the last
-// seen, one prune, a take per 1,000 deliveries listed (5 at most), one call a redelivery: 48. In
+// seen, a record per 1,000 deliveries listed (5 at most), one settle, one call a redelivery: 48. In
 // memory, at most 5,000 listed deliveries, about 1 MB. About 150 subrequests of a Worker's 1,000.
 import {
   delivered,
   type GitHubError,
   GitHubNotFound,
   GitHubRateLimited,
-  type HookDelivery,
   Hooks,
   isBudgetExceeded,
   RequestCount,
 } from "@mergeloop/github";
-import { MAX_DELIVERIES, type Pending, Redeliveries } from "@mergeloop/workspace";
+import { MAX_DELIVERIES, Redeliveries } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -43,6 +47,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { WebhookSecret } from "./WebhookSecret.ts";
+
+const option = <A>(a: A | undefined): Option.Option<A> =>
+  a === undefined ? Option.none() : Option.some(a);
 
 /** The most redeliveries one run asks for: the rest stay pending for the next. */
 export const REDELIVER_LIMIT = 40;
@@ -132,18 +139,13 @@ export const sweepWith = (options: {
     const storeFailed = (e: { readonly message: string }) => new SweepFailed({ reason: e.message });
 
     const last = yield* Effect.mapError(store.last, storeFailed);
-    // First, so a delivery past GitHub's three days is never asked for again.
-    const pruned = yield* Effect.mapError(
-      store.prune(Math.max(0, now - KEEP_MS), PRUNE_LIMIT),
-      storeFailed,
-    );
     const listing = yield* Effect.result(hooks.deliveries(last, SWEEP_PAGES));
     if (Result.isFailure(listing)) {
       const e = listing.failure;
-      const ended = { ...OFF, off: false, pruned: pruned.deleted };
-      if (e instanceof GitHubRateLimited)
-        return { ...ended, rateLimitedUntil: Option.some(e.until) };
-      if (isBudgetExceeded(e)) return { ...ended, budgetSpent: true };
+      if (e instanceof GitHubRateLimited) {
+        return { ...OFF, off: false, rateLimitedUntil: Option.some(e.until) };
+      }
+      if (isBudgetExceeded(e)) return { ...OFF, off: false, budgetSpent: true };
       return yield* new SweepFailed({ reason: reasonOf(e) });
     }
     const { deliveries, reached } = listing.success;
@@ -156,26 +158,25 @@ export const sweepWith = (options: {
         }),
       );
     }
-    // Taken in oldest part first, each part at most what one take takes, so `last` only rises.
-    const parts: Array<ReadonlyArray<HookDelivery>> = [];
+    // One operation, in two steps: every part recorded, then decided on once, whole.
     for (let end = deliveries.length; end > 0; end -= MAX_DELIVERIES) {
-      parts.push(deliveries.slice(Math.max(0, end - MAX_DELIVERIES), end));
-    }
-    if (parts.length === 0) parts.push([]);
-    let pending: Pending | undefined;
-    const gaveUp: Array<string> = [];
-    for (const part of parts) {
-      pending = yield* Effect.mapError(
-        store.take(
+      const part = deliveries.slice(Math.max(0, end - MAX_DELIVERIES), end);
+      yield* Effect.mapError(
+        store.record(
           part.map((d) => ({ id: d.id, guid: d.guid, delivered: delivered(d) })),
           now,
-          REDELIVER_LIMIT,
         ),
         storeFailed,
       );
-      gaveUp.push(...pending.gaveUp);
     }
-    for (const guid of gaveUp) {
+    const pending = yield* Effect.mapError(
+      store.settle(option(deliveries[0]?.id), now, REDELIVER_LIMIT, {
+        before: Math.max(0, now - KEEP_MS),
+        limit: PRUNE_LIMIT,
+      }),
+      storeFailed,
+    );
+    for (const guid of pending.gaveUp) {
       yield* Effect.logWarning("a webhook delivery keeps failing, giving up").pipe(
         Effect.annotateLogs({ guid }),
       );
@@ -186,14 +187,14 @@ export const sweepWith = (options: {
     let gone = 0;
     let rateLimitedUntil = Option.none<DateTime.Utc>();
     let budgetSpent = false;
-    for (const { guid, id } of pending?.redeliver ?? []) {
+    for (const { guid, id } of pending.redeliver) {
       yield* Effect.logInfo("redelivering a failed webhook").pipe(
         Effect.annotateLogs({ delivery: id }),
       );
       const sent = yield* Effect.result(hooks.redeliver(id));
       if (Result.isSuccess(sent)) {
         redelivered++;
-        yield* Effect.mapError(store.sent(guid, now), storeFailed);
+        yield* Effect.mapError(store.sent(guid, id, now), storeFailed);
         continue;
       }
       const e = sent.failure;
@@ -211,11 +212,11 @@ export const sweepWith = (options: {
       if (e instanceof GitHubNotFound) {
         // GitHub no longer has it, or says so for a moment: a try, toward giving up.
         gone++;
-        yield* Effect.mapError(store.sent(guid, now), storeFailed);
+        yield* Effect.mapError(store.sent(guid, id, now), storeFailed);
       } else {
         // Refused otherwise: no try, as in the Rust, but to the back.
         refused++;
-        yield* Effect.mapError(store.refused(guid, now), storeFailed);
+        yield* Effect.mapError(store.refused(guid, id, now), storeFailed);
       }
     }
 
@@ -226,11 +227,13 @@ export const sweepWith = (options: {
       redelivered,
       refused,
       gone,
-      gaveUp,
-      more: pending?.more ?? false,
+      gaveUp: pending.gaveUp,
+      // Stopped with pending left: a rate limit or the budget cut the run short.
+      // A run cut short by a rate limit or its budget leaves the one it stopped at pending.
+      more: pending.more || Option.isSome(rateLimitedUntil) || budgetSpent,
       rateLimitedUntil,
       budgetSpent,
-      pruned: pruned.deleted,
+      pruned: pending.pruned,
     };
   }).pipe(
     Effect.provideServiceEffect(

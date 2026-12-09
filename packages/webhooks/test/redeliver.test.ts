@@ -12,7 +12,7 @@ import * as References from "effect/References";
 import { TestClock } from "effect/testing";
 import { appLayer } from "../../github/test/support/app.ts";
 import { answeredBy, type Call, type Scripted } from "../../github/test/support/fake.ts";
-import { Services, T0 } from "../../workspace/test/support.ts";
+import { exec, Services, T0 } from "../../workspace/test/support.ts";
 import {
   KEEP_MS,
   REDELIVER_LIMIT,
@@ -385,5 +385,45 @@ describe("sweep", () => {
         "/app/hook/deliveries/1/attempts",
       ]);
     }).pipe(Effect.provide(layer));
+  });
+  // A listing taken in as one operation: a delivery failing its third try, then succeeding in
+  // the newer part of a listing past one take, is not given up by the older part alone.
+  it.effect("aListingInPartsIsDecidedWhole", () => {
+    let listed: ReadonlyArray<D> = [[1, "g-ok", 500]];
+    const gh = github(() => listed);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
+      yield* run(gh);
+      listed = [[2, "g-ok", 500], ...listed];
+      yield* run(gh);
+      listed = [[3, "g-ok", 500], ...listed];
+      yield* run(gh);
+      const next: Array<D> = [];
+      for (let id = 1203; id >= 4; id--) next.push([id, id === 1100 ? "g-ok" : `f${id}`, 204]);
+      listed = [...next, ...listed];
+      const report = (yield* run(gh)).report;
+      expect(report.gaveUp).toEqual([]);
+      expect(yield* exec("SELECT guid FROM redeliveries WHERE guid = 'g-ok'")).toEqual([]);
+    }).pipe(Effect.provide(gh.layer));
+  });
+  // The run's bounds are numbers in the contract: stated here as numbers.
+  it("theRunsBoundsAreFifty100AndForty", () => {
+    expect([SWEEP_PAGES, RUN_BUDGET, REDELIVER_LIMIT]).toEqual([50, 100, 40]);
+  });
+
+  // A run cut short by a rate limit among its redeliveries says more are pending.
+  it.effect("aRunCutShortSaysMoreArePending", () => {
+    const gh = github(
+      () => [
+        [2, "b", 500],
+        [1, "a", 500],
+      ],
+      (id) => (id === 1 ? [429, "retry-after: 60\r\n", ""] : [202, "", "{}"]),
+    );
+    return Effect.gen(function* () {
+      const report = (yield* run(gh)).report;
+      expect(Option.isSome(report.rateLimitedUntil)).toBe(true);
+      expect(report.more).toBe(true);
+    }).pipe(Effect.provide(gh.layer));
   });
 });

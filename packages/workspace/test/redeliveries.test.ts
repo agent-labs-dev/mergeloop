@@ -3,7 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Delivery, Redeliveries } from "../src/Redeliveries.ts";
-import { Services, T0 } from "./support.ts";
+import { exec, Services, T0 } from "./support.ts";
 
 const delivery = (id: number, guid: string, status: number): Delivery => ({
   id,
@@ -16,7 +16,7 @@ const redeliver = (deliveries: ReadonlyArray<Delivery>, ok: (id: number) => bool
   Effect.gen(function* () {
     const r = yield* Redeliveries;
     const taken = yield* r.take(deliveries, T0, 1000);
-    for (const { guid, id } of taken.redeliver) if (ok(id)) yield* r.sent(guid, T0);
+    for (const { guid, id } of taken.redeliver) if (ok(id)) yield* r.sent(guid, id, T0);
     return taken.redeliver.map((d) => d.id);
   });
 
@@ -116,11 +116,11 @@ describe("Redeliveries", () => {
       ];
       const first = yield* r.take(listed, T0, 2);
       expect(first.redeliver.map((d) => d.id)).toEqual([1, 2]);
-      for (const d of first.redeliver) yield* r.refused(d.guid, T0 + 1);
+      for (const d of first.redeliver) yield* r.refused(d.guid, d.id, T0 + 1);
       const second = yield* r.take([], T0 + 2, 2);
       expect(second.redeliver.map((d) => d.id)).toEqual([3, 4]);
-      yield* r.sent("c", T0 + 3);
-      yield* r.refused("d", T0 + 4);
+      yield* r.sent("c", 3, T0 + 3);
+      yield* r.refused("d", 4, T0 + 4);
       // A refusal is no try: `a` and `b` go again as often as they come round.
       expect((yield* r.take([], T0 + 5, 4)).redeliver.map((d) => d.id)).toEqual([1, 2, 3, 4]);
     }).pipe(Effect.provide(Services)),
@@ -131,7 +131,7 @@ describe("Redeliveries", () => {
     Effect.gen(function* () {
       const r = yield* Redeliveries;
       yield* r.take([delivery(1, "a", 500)], T0, 10);
-      yield* r.refused("a", T0 + 10);
+      yield* r.refused("a", 1, T0 + 10);
       expect(yield* r.prune(T0 + 1, 10)).toEqual({ deleted: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),
   );
@@ -163,11 +163,84 @@ describe("Redeliveries", () => {
       const r = yield* Redeliveries;
       const listing = [delivery(3, "a", 204), delivery(2, "b", 500), delivery(1, "a", 500)];
       const once = yield* r.take(listing, T0, 10);
-      yield* r.sent("b", T0);
+      yield* r.sent("b", 2, T0);
       const twice = yield* r.take(listing, T0, 10);
       expect(once.redeliver).toEqual([{ guid: "b", id: 2 }]);
       expect(twice.redeliver).toEqual([{ guid: "b", id: 2 }]);
       expect(yield* r.last).toEqual(Option.some(3));
+    }).pipe(Effect.provide(Services)),
+  );
+  // A listing in parts is recorded whole before anything is decided: a success in its second
+  // part saves a row the first part's failure would, alone, have given up at its third try.
+  it.effect("aListingIsDecidedOnlyOnceWhole", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(1, "g-ok", 500)], T0, 10);
+      for (let i = 0; i < 3; i++) yield* r.sent("g-ok", 1, T0);
+      // Newest first: the success is in the newer part, the failure's repeat in the older.
+      yield* r.record([delivery(1, "g-ok", 500)], T0);
+      yield* r.record([delivery(9, "g-ok", 204)], T0);
+      const settled = yield* r.settle(Option.some(9), T0, 10, { before: 0, limit: 10 });
+      expect(settled.gaveUp).toEqual([]);
+      expect(settled.redeliver).toEqual([]);
+      expect(yield* r.last).toEqual(Option.some(9));
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Recording moves no cursor: a run that dies between parts lists again from the old one.
+  it.effect("recordingMovesNoCursor", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(5, "a", 204)], T0, 10);
+      yield* r.record([delivery(9, "b", 500)], T0);
+      expect(yield* r.last).toEqual(Option.some(5));
+      // Recorded twice is recorded once.
+      yield* r.record([delivery(9, "b", 500)], T0);
+      const settled = yield* r.settle(Option.some(9), T0, 10, { before: 0, limit: 10 });
+      expect(settled.redeliver).toEqual([{ guid: "b", id: 9 }]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Settle prunes after recording: a row whose failure this very listing records is touched now,
+  // so it is not forgotten, however old it was. Give up, prune, cursor, select, in that order.
+  it.effect("settlePrunesWhatTheListingDidNotTouch", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(2, "old", 500), delivery(1, "kept", 500)], T0, 10);
+      yield* r.record([delivery(3, "kept", 500)], T0 + 100);
+      const settled = yield* r.settle(Option.some(3), T0 + 100, 10, {
+        before: T0 + 50,
+        limit: 10,
+      });
+      expect(settled.pruned).toBe(1);
+      expect(settled.redeliver).toEqual([{ guid: "kept", id: 3 }]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // A slow run cannot charge a try to a row a newer run restarted, nor move a time back.
+  it.effect("aTryNamesItsDeliveryAndNoTimeGoesBack", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(1, "a", 500)], T0, 10);
+      // A newer failure of `a`, after a success: its tries start over at delivery 3.
+      yield* r.take([delivery(3, "a", 500), delivery(2, "a", 204)], T0 + 10, 10);
+      // The slow run's try of delivery 1 changes nothing.
+      yield* r.sent("a", 1, T0 + 5);
+      yield* r.refused("a", 1, T0 + 5);
+      const row = (yield* exec("SELECT tries, updated_at, attempted_at FROM redeliveries"))[0];
+      expect(row).toEqual({ tries: 0, updated_at: T0 + 10, attempted_at: 0 });
+      // Its own, at an earlier time than the row's, moves no time back.
+      yield* r.sent("a", 3, T0 + 5);
+      expect((yield* exec("SELECT tries, updated_at, attempted_at FROM redeliveries"))[0]).toEqual({
+        tries: 1,
+        updated_at: T0 + 10,
+        attempted_at: T0 + 5,
+      });
+      yield* r.refused("a", 3, T0 + 1);
+      expect((yield* exec("SELECT attempted_at FROM redeliveries"))[0]?.attempted_at).toBe(T0 + 5);
+      // A repeat of the same delivery keeps the newer time.
+      yield* r.take([delivery(3, "a", 500)], T0 + 2, 10);
+      expect((yield* exec("SELECT updated_at FROM redeliveries"))[0]?.updated_at).toBe(T0 + 10);
     }).pipe(Effect.provide(Services)),
   );
 });

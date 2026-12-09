@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { Auth } from "../src/Auth.ts";
 import type { AuthError } from "../src/errors.ts";
-import { repoKey } from "../src/names.ts";
+import { fullNameKey, repoKey, validOwner } from "../src/names.ts";
 import { bearer, type Call, type Scripted, session, withCookies, world } from "./support.ts";
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
@@ -40,6 +40,27 @@ describe("repository names", () => {
     for (const bad of ["acme/.", "acme/..", "a b/c", "a/b c", "acme/k%65rnel", "o\u0000/r"]) {
       expect(repoKey(repo(bad)), bad).toEqual(Option.none());
     }
+  });
+
+  it("anOwnerIsAnAccountsAlphabetAndNoMore", () => {
+    // A dot is a repository's, never an account's.
+    expect(repoKey(repo("../x"))).toEqual(Option.none());
+    expect(repoKey(repo("a.b/x"))).toEqual(Option.none());
+    // An Enterprise Managed User's underscore is an account's.
+    expect(repoKey(repo("octo_acme/x"))).toEqual(Option.some("octo_acme/x"));
+    expect(validOwner("octo_acme")).toBe(true);
+    expect(validOwner("a.b")).toBe(false);
+    expect(validOwner("")).toBe(false);
+  });
+
+  it("aFullNameIsKeyedAsItsParts", () => {
+    expect(fullNameKey("Acme/Kernel")).toEqual(Option.some("acme/kernel"));
+    expect(fullNameKey("acme/\u212aernel")).toEqual(Option.none());
+    expect(fullNameKey("acme")).toEqual(Option.none());
+    expect(fullNameKey("acme/a/b")).toEqual(Option.none());
+    expect(fullNameKey("/x")).toEqual(Option.none());
+    expect(fullNameKey("a./x")).toEqual(Option.none());
+    expect(fullNameKey("acme/..")).toEqual(Option.none());
   });
 
   it.effect("aFoldingNameIsNeverAuthorisedFromTheCacheNorAskedOfGitHub", () => {

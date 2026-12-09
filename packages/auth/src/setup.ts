@@ -30,6 +30,7 @@ import {
   refusalReply,
   sessionToken,
 } from "./http.ts";
+import { validOwner } from "./names.ts";
 import { createSession, currentSession } from "./sessions.ts";
 
 /** A JSON body's fields, as serde requires them: a missing or mistyped one is a 422. */
@@ -99,7 +100,8 @@ export const startManifest = (
       return yield* refused(409, "The GitHub App already exists.");
     }
     const owner = Str.trim(request.owner);
-    if (owner === "" || !/^[A-Za-z0-9-]+$/.test(owner)) {
+    // An account's name, by the alphabet `names.ts` keeps for every name of GitHub's.
+    if (!validOwner(owner)) {
       return yield* refused(400, "the owner must be a GitHub account name");
     }
     // In the browser's cookie, not in this process: a restart, or another isolate, takes the

@@ -20,12 +20,15 @@ const OWNER = /^[A-Za-z0-9_-]+$/;
 /** A repository's characters. */
 const NAME = /^[A-Za-z0-9._-]+$/;
 
+/** Whether `owner` is a name GitHub can give an account: the App's owner in setup too. */
+export const validOwner = (owner: string): boolean => OWNER.test(owner);
+
 /** `owner/name` folded by ASCII case, or `None` for a name GitHub cannot have. */
 export const repoKey = (repo: {
   readonly owner: string;
   readonly name: string;
 }): Option.Option<string> =>
-  OWNER.test(repo.owner) && NAME.test(repo.name) && repo.name !== "." && repo.name !== ".."
+  validOwner(repo.owner) && NAME.test(repo.name) && repo.name !== "." && repo.name !== ".."
     ? Option.some(Str.asciiLowercase(`${repo.owner}/${repo.name}`))
     : Option.none();
 

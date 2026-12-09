@@ -1,13 +1,12 @@
 // Every row of the table against the Rust. `fixtures/table-cases.json` holds deliveries;
 // `fixtures/rust-table.json` is what `crates/web/src/webhook.rs` makes of each, its functions
-// copied verbatim into `fixtures/rust-table.rs` and run over the cases. The JSON grammar's cases
-// are in `json.test.ts`.
+// copied verbatim into `fixtures/rust-table.rs` and run over the cases, serde_json taking or
+// refusing each body as the Rust is built. Then the rows the Rust does not have: the rereads.
 
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
-import { pick } from "../src/json.ts";
-import { SHAPE } from "../src/payload.ts";
-import { plan, TABLE } from "../src/table.ts";
+import { readPayload } from "../src/payload.ts";
+import { configAfterPush, plan, TABLE } from "../src/table.ts";
 import rust from "./fixtures/rust-table.json" with { type: "json" };
 import cases from "./fixtures/table-cases.json" with { type: "json" };
 import { bytes } from "./support.ts";
@@ -25,17 +24,35 @@ const caseBytes = (c: Case): Uint8Array =>
     : Uint8Array.from(c.bodyHex.match(/../g) ?? [], (h) => Number.parseInt(h, 16));
 
 /**
- * Where this differs from the Rust on purpose, and what it does instead. A PR number past 2^53 - 1
- * reads as none: JavaScript would hold another number than GitHub sent (the Rust's own answer,
- * printed as JSON, shows it: `9007199254740992` for `pull:9007199254740993`), and a mark on the
- * wrong PR is worse than none, which the queue's next full read covers.
+ * Where this differs from the Rust on purpose, and what it does instead.
+ * - A PR number past 2^53 - 1 reads as none: JavaScript would hold another number than GitHub
+ *   sent (the Rust's own answer, printed as JSON, shows it: `9007199254740992` for
+ *   `pull:9007199254740993`), and a mark on the wrong PR is worse than none.
+ * - A label past its cap (1024 bytes as written; GitHub's labels are 50 characters at most) reads
+ *   as no label: no `labeled`, and no `forkLabeled`.
  */
-const DIFFERS: { readonly [name: string]: { readonly changes: unknown } } = {
+const DIFFERS: {
+  readonly [name: string]: {
+    readonly changes?: unknown;
+    readonly labeled?: unknown;
+    readonly forkLabeled?: unknown;
+  };
+} = {
   "a PR numbered past 2^53": { changes: [{ kind: "values_under", prefix: "stack:" }] },
+  "a label past its cap": { labeled: null, forkLabeled: null },
 };
 
 const ALL = cases as ReadonlyArray<Case>;
 const byName = new Map((rust as ReadonlyArray<{ readonly name: string }>).map((r) => [r.name, r]));
+
+/** The payload of `s`, which must be JSON. */
+const of = (s: string) => {
+  const p = readPayload(bytes(s));
+  if (p === undefined) throw new Error(`not JSON: ${s}`);
+  return p;
+};
+
+const BASE7 = '"installation":{"id":7},"repository":{"id":42,"full_name":"o/r"}';
 
 describe("the event table, against the Rust", () => {
   it("has the Rust's answer for every case", () => {
@@ -53,19 +70,23 @@ describe("the event table, against the Rust", () => {
         labeled?: unknown;
         forkLabeled?: unknown;
       };
-      const payload = pick(caseBytes(c), SHAPE);
+      const differs = DIFFERS[c.name];
+      const payload = readPayload(caseBytes(c));
       expect(payload !== undefined).toBe(want.json);
       if (payload === undefined) return;
       const p = plan(c.event ?? undefined, payload);
       expect(Option.isSome(p.door)).toBe(want.queue);
       if (Option.isNone(p.door)) return;
       const d = p.door.value;
-      expect(d.changes).toEqual(DIFFERS[c.name]?.changes ?? want.changes);
+      expect(d.changes).toEqual(differs?.changes ?? want.changes);
       expect(Option.getOrNull(d.pushed)).toEqual(want.pushed);
-      expect(Option.getOrNull(d.labeled)).toEqual(want.labeled);
-      expect(Option.getOrNull(d.forkLabeled)).toEqual(want.forkLabeled);
-      const has = p.records.find((r) => r.kind === "hasConfig");
-      expect(has?.kind === "hasConfig" ? has.has : null).toEqual(want.hasConfig);
+      expect(Option.getOrNull(d.labeled)).toEqual(
+        differs && "labeled" in differs ? differs.labeled : want.labeled,
+      );
+      expect(Option.getOrNull(d.forkLabeled)).toEqual(
+        differs && "forkLabeled" in differs ? differs.forkLabeled : want.forkLabeled,
+      );
+      if (c.event === "push") expect(configAfterPush(payload) ?? null).toEqual(want.hasConfig);
     });
   }
 
@@ -102,7 +123,7 @@ describe("the event table, against the Rust", () => {
   // Rust: `a_ruleset_change_clears_the_branch_rules`.
   it("aRulesetChangeClearsTheBranchRules", () => {
     for (const event of ["repository_ruleset", "branch_protection_rule"]) {
-      const p = plan(event, pick(bytes(`{${BASE7}}`), SHAPE) ?? {});
+      const p = plan(event, of(`{${BASE7}}`));
       expect(Option.getOrThrow(p.door).changes).toContainEqual({
         kind: "values_under",
         prefix: "rules:",
@@ -113,9 +134,7 @@ describe("the event table, against the Rust", () => {
   // Rust: `a_change_to_the_repos_settings_reads_the_repo_again`.
   it("aChangeToTheReposSettingsReadsTheRepoAgain", () => {
     const changes = (action: string) =>
-      Option.getOrThrow(
-        plan("repository", pick(bytes(`{"action":"${action}",${BASE7}}`), SHAPE) ?? {}).door,
-      ).changes;
+      Option.getOrThrow(plan("repository", of(`{"action":"${action}",${BASE7}}`)).door).changes;
     expect(changes("edited")).toEqual([{ kind: "repo" }]);
     expect(changes("privatized")).toEqual([{ kind: "repo" }]);
     expect(changes("renamed")).toEqual([]);
@@ -128,12 +147,9 @@ describe("the event table, against the Rust", () => {
         Option.getOrThrow(
           plan(
             "pull_request",
-            pick(
-              bytes(
-                `{"action":"${action}","label":{"name":"mergeloop"},"pull_request":{"number":5,"state":"${state}"},${BASE7}}`,
-              ),
-              SHAPE,
-            ) ?? {},
+            of(
+              `{"action":"${action}","label":{"name":"mergeloop"},"pull_request":{"number":5,"state":"${state}"},${BASE7}}`,
+            ),
           ).door,
         ).labeled,
       );
@@ -148,12 +164,7 @@ describe("the event table, against the Rust", () => {
     for (const id of ["", '"id":"42",', '"id":0,', '"id":-1,']) {
       const p = plan(
         "pull_request",
-        pick(
-          bytes(
-            `{"action":"edited","installation":{"id":7},"repository":{${id}"full_name":"o/r"}}`,
-          ),
-          SHAPE,
-        ) ?? {},
+        of(`{"action":"edited","installation":{"id":7},"repository":{${id}"full_name":"o/r"}}`),
       );
       expect(Option.isNone(p.door), id).toBe(true);
     }
@@ -162,44 +173,108 @@ describe("the event table, against the Rust", () => {
   // Not in the Rust: installation 0 is no installation GitHub has; the door's message needs one.
   it("installationZeroReachesNoQueue", () => {
     const p = plan(
-      "pull_request",
-      pick(
-        bytes(
-          '{"action":"edited","installation":{"id":0},"repository":{"id":42,"full_name":"o/r"}}',
-        ),
-        SHAPE,
-      ) ?? {},
+      "repository",
+      of('{"action":"deleted","installation":{"id":0},"repository":{"id":42,"full_name":"o/r"}}'),
     );
     expect(Option.isNone(p.door)).toBe(true);
-  });
-
-  // Only a removal retires: an `added` that carries a removed list writes nothing.
-  it("onlyARemovalRetires", () => {
-    const body = (action: string) =>
-      bytes(
-        `{"action":"${action}","installation":{"id":7},"repositories_removed":[{"id":42,"full_name":"o/r"}]}`,
-      );
-    expect(plan("installation_repositories", pick(body("added"), SHAPE) ?? {}).records).toEqual([]);
-    expect(plan("installation_repositories", pick(body("removed"), SHAPE) ?? {}).records).toEqual([
-      { kind: "forget", installationId: 7, repoId: 42 },
-    ]);
+    expect(p.rereads).toEqual([]);
   });
 
   // Not in the Rust: the queue it reaches is the payload's own repository, under the payload's
-  // own installation, and its records are under that installation alone.
+  // own installation, and so is what it asks to read again.
   it("actsOnlyUnderThePayloadsInstallation", () => {
     const p = plan(
       "repository",
-      pick(
-        bytes(
-          '{"action":"deleted","installation":{"id":8},"repository":{"id":42,"full_name":"o/r"}}',
-        ),
-        SHAPE,
-      ) ?? {},
+      of('{"action":"deleted","installation":{"id":8},"repository":{"id":42,"full_name":"o/r"}}'),
     );
     expect(Option.getOrThrow(p.door).target).toMatchObject({ installationId: 8, repoId: 42 });
-    expect(p.records).toEqual([{ kind: "forget", installationId: 8, repoId: 42 }]);
+    expect(p.rereads).toEqual([{ kind: "repository", installationId: 8, repoId: 42 }]);
   });
 });
 
-const BASE7 = '"installation":{"id":7},"repository":{"id":42,"full_name":"o/r"}';
+describe("the table's rereads, not in the Rust", () => {
+  const rereads = (event: string, body: string) => plan(event, of(body)).rereads;
+  const repo = [{ kind: "repository", installationId: 7, repoId: 42 }];
+  const installation = [{ kind: "installation", installationId: 7 }];
+  const push = (ref: string, commits: string) =>
+    `{"ref":"${ref}","installation":{"id":7},"repository":{"id":42,"full_name":"o/r","default_branch":"main"},"commits":[${commits}]}`;
+
+  // Differs from the Rust on purpose: the Rust wrote `has_config` from the push; here the push
+  // asks for the repository to be read again, and the read writes it.
+  it("aPushToTheDefaultBranchTouchingAConfigPathAsks", () => {
+    for (const commit of [
+      '{"added":[".mergeloop/mergeloop.yml"]}',
+      '{"modified":[".mergepatrol/mergepatrol.yml"]}',
+      '{"removed":[".mergepatrol/mergepatrol.yml"]}',
+      '{"added":[".mergeloop/mergeloop.yml"]},{"removed":[".mergeloop/mergeloop.yml"]}',
+    ]) {
+      expect(rereads("push", push("refs/heads/main", commit)), commit).toEqual(repo);
+    }
+    // Another branch, another file, no commits: nothing asked.
+    expect(
+      rereads("push", push("refs/heads/topic", '{"added":[".mergeloop/mergeloop.yml"]}')),
+    ).toEqual([]);
+    expect(rereads("push", push("refs/heads/main", '{"added":["a.txt"]}'))).toEqual([]);
+    expect(rereads("push", push("refs/heads/main", ""))).toEqual([]);
+    expect(
+      rereads(
+        "push",
+        '{"ref":"refs/heads/main","installation":{"id":7},"repository":{"id":42,"full_name":"o/r"},"commits":[{"added":[".mergeloop/mergeloop.yml"]}]}',
+      ),
+    ).toEqual([]);
+  });
+
+  it("aRenameATransferOrADeletionAsksForTheRepository", () => {
+    for (const action of ["renamed", "transferred", "deleted"]) {
+      expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual(repo);
+    }
+    for (const action of ["edited", "privatized", "archived", "created"]) {
+      expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual([]);
+    }
+    // By its id alone: a name that does not parse still asks.
+    expect(
+      rereads("repository", '{"action":"deleted","installation":{"id":7},"repository":{"id":42}}'),
+    ).toEqual(repo);
+  });
+
+  it("anInstallationEventAsksForTheInstallation", () => {
+    for (const action of [
+      "created",
+      "deleted",
+      "suspend",
+      "unsuspend",
+      "new_permissions_accepted",
+    ]) {
+      expect(
+        rereads("installation", `{"action":"${action}","installation":{"id":7}}`),
+        action,
+      ).toEqual(installation);
+    }
+    expect(rereads("installation", '{"action":"other","installation":{"id":7}}')).toEqual([]);
+    for (const action of ["added", "removed"]) {
+      const list = Array.from(
+        { length: 1000 },
+        (_, i) => `{"id":${i + 1},"full_name":"o/r${i}"}`,
+      ).join(",");
+      // One request, however many repositories the delivery lists.
+      expect(
+        rereads(
+          "installation_repositories",
+          `{"action":"${action}","installation":{"id":7},"repositories_${action}":[${list}]}`,
+        ),
+        action,
+      ).toEqual(installation);
+    }
+    expect(
+      rereads("installation_repositories", '{"action":"other","installation":{"id":7}}'),
+    ).toEqual([]);
+  });
+
+  it("noOtherEventAsks", () => {
+    for (const event of Object.keys(TABLE)) {
+      if (["push", "repository", "installation", "installation_repositories"].includes(event))
+        continue;
+      expect(rereads(event, `{"action":"deleted",${BASE7}}`), event).toEqual([]);
+    }
+  });
+});

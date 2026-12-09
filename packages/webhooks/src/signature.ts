@@ -9,7 +9,7 @@
 // takes a leading `+`, so `+a` read as `0a`. Only hex digits are read here.
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { SignatureUnavailable } from "./errors.ts";
+import { NoSecret, SignatureUnavailable } from "./errors.ts";
 
 const PREFIX = "sha256=";
 const SIZE = 32;
@@ -32,33 +32,40 @@ export const constantTimeEqual = (a: Uint8Array, b: Uint8Array): boolean => {
   return diff === 0;
 };
 
-/** The HMAC-SHA-256 of `body` under `secret`. */
+/**
+ * The HMAC-SHA-256 of `body` under `secret`. An empty secret is refused here, whatever gave it:
+ * GitHub signs nothing without a secret, and anybody can make an HMAC under the empty key.
+ */
 export const hmac = (
   secret: Redacted.Redacted<string>,
   body: Uint8Array,
-): Effect.Effect<Uint8Array, SignatureUnavailable> =>
-  Effect.tryPromise({
-    // WebCrypto's own message, which names no key material.
-    catch: (e) =>
-      new SignatureUnavailable({ reason: e instanceof Error ? e.name : "WebCrypto failed" }),
-    try: async () => {
-      const key = await crypto.subtle.importKey(
-        "raw",
-        new TextEncoder().encode(Redacted.value(secret)),
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"],
-      );
-      return new Uint8Array(await crypto.subtle.sign("HMAC", key, body as Uint8Array<ArrayBuffer>));
-    },
-  });
+): Effect.Effect<Uint8Array, SignatureUnavailable | NoSecret> =>
+  Redacted.value(secret) === ""
+    ? Effect.fail(new NoSecret())
+    : Effect.tryPromise({
+        // WebCrypto's own message, which names no key material.
+        catch: (e) =>
+          new SignatureUnavailable({ reason: e instanceof Error ? e.name : "WebCrypto failed" }),
+        try: async () => {
+          const key = await crypto.subtle.importKey(
+            "raw",
+            new TextEncoder().encode(Redacted.value(secret)),
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"],
+          );
+          return new Uint8Array(
+            await crypto.subtle.sign("HMAC", key, body as Uint8Array<ArrayBuffer>),
+          );
+        },
+      });
 
 /** Whether `signature`, the header as it came or `undefined`, signs `body` under `secret`. */
 export const signed = (
   secret: Redacted.Redacted<string>,
   body: Uint8Array,
   signature: string | undefined,
-): Effect.Effect<boolean, SignatureUnavailable> =>
+): Effect.Effect<boolean, SignatureUnavailable | NoSecret> =>
   Effect.map(hmac(secret, body), (expected) => {
     const given = parse(signature);
     // Compared against itself when the header is no signature: the same work either way.
@@ -69,7 +76,7 @@ export const signed = (
 export const sign = (
   secret: Redacted.Redacted<string>,
   body: Uint8Array,
-): Effect.Effect<string, SignatureUnavailable> =>
+): Effect.Effect<string, SignatureUnavailable | NoSecret> =>
   Effect.map(
     hmac(secret, body),
     (mac) => `${PREFIX}${Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("")}`,

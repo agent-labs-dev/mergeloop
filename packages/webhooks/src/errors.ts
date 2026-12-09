@@ -12,3 +12,6 @@ export class SignatureUnavailable extends Schema.TaggedError<SignatureUnavailabl
   "SignatureUnavailable",
   { reason: Schema.String },
 ) {}
+
+/** The secret is empty: an HMAC under the empty key is one anybody can make. */
+export class NoSecret extends Schema.TaggedError<NoSecret>()("NoSecret", {}) {}

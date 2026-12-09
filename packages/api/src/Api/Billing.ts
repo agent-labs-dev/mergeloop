@@ -1,9 +1,8 @@
-// The workspace's plan, and Stripe's webhook: `crates/web/src/billing.rs`.
+// The workspace's plan: `crates/web/src/billing.rs`. Stripe's webhook is in `Webhook.ts`.
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
-import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
-import { exempt, group, tool } from "../Agent.ts";
+import { group, tool } from "../Agent.ts";
 import { RepoSegment, U32, WorkspaceParams } from "../Wire.ts";
 
 export type AccessView = "new" | "trial" | "subscribed" | "ended";
@@ -49,11 +48,6 @@ export const RedirectView: Schema.Codec<RedirectView> = Schema.Struct({ url: Sch
 
 export class BillingGroup extends group(
   "billing",
-  /** The raw body, which its signature covers: the handler reads it whole. */
-  exempt(
-    HttpApiEndpoint.post("webhook", "/webhooks/stripe", { success: HttpApiSchema.NoContent }),
-    "Stripe calls it.",
-  ),
   tool(
     HttpApiEndpoint.get("billing", "/api/w/:id/billing", {
       params: WorkspaceParams,

@@ -1,5 +1,5 @@
 // The agent's review of `crates/web/src/review.rs`: a PR's review, its retry, and the
-// workspace's review settings.
+// workspace's review settings, in two groups for `ROUTES`' order.
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
@@ -275,8 +275,9 @@ export const AgentReviewView: Schema.Codec<AgentReviewView> = Schema.Struct({
   updated_at: Schema.String,
 });
 
-export class ReviewGroup extends group(
-  "review",
+/** A PR's review, and its retry. */
+export class AgentReviewGroup extends group(
+  "agentReview",
   tool(
     HttpApiEndpoint.get("agentReview", "/api/w/:id/repos/:owner/:name/pulls/:number/agent-review", {
       params: WorkspacePullParams,
@@ -302,6 +303,11 @@ export class ReviewGroup extends group(
         "Retry a failed automatic review of the current pull request head. Only the pull request author may call this, with their own sign-in or token: an App's installation token names no user and is refused. Retries are bounded. A review the agent refused (a fork, or too large) or one that ran out of its time or turns is not retried, as a retry gives the same answer: the answer says why. It never answers findings or bypasses human decisions.",
     },
   ),
+) {}
+
+/** The workspace's settings for the review. */
+export class ReviewSettingsGroup extends group(
+  "reviewSettings",
   tool(
     HttpApiEndpoint.get("reviewSettings", "/api/w/:id/settings/review", {
       params: WorkspaceParams,

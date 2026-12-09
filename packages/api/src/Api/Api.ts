@@ -1,5 +1,6 @@
 // The dashboard's workspace routes of `crates/web/src/api.rs`: queues, open PRs, events, history,
-// repos and their settings, model keys. Each is an agent's tool too.
+// repos and their settings, model keys. Each is an agent's tool too. In four groups, as `ROUTES`
+// puts other modules' routes between them, so the table keeps its order.
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
@@ -556,8 +557,9 @@ export const DAYS = U32Param;
 
 const NoContent = HttpApiSchema.NoContent;
 
-export class ApiGroup extends group(
-  "api",
+/** The queues, open PRs, events and history: what the dashboard's queue and history read. */
+export class QueueGroup extends group(
+  "queue",
   tool(
     HttpApiEndpoint.get("lanes", "/api/w/:id/lanes", {
       params: WorkspaceParams,
@@ -656,6 +658,11 @@ export class ApiGroup extends group(
       },
     },
   ),
+) {}
+
+/** The repos, and where a PR is. */
+export class ReposGroup extends group(
+  "repos",
   tool(
     HttpApiEndpoint.get("repos", "/api/w/:id/repos", {
       params: WorkspaceParams,
@@ -694,6 +701,11 @@ export class ApiGroup extends group(
         "Where a PR is, as `GET /api/v1/repos/{owner}/{name}/pulls/{number}` says it: whether the repo's queue runs (`mergeloop`, with `hold` when any PR queued there now goes on hold, and `missing_key` when the workspace has no model key for the agent's tasks), the PR's place in the queue (`queue`, null when it is not queued, with its `stage` and a typed `hold` while held), how it last left the queue (`merged` or `ejected`), its dashboard link (`url`), and its latest queue events, newest first. A `rerun-passed` event names each failed job that passed when the queue ran it again, with its failed attempt's page, and whether one of its steps failed (a test failure) or none did (an infrastructure failure, as a lost runner).",
     },
   ),
+) {}
+
+/** Queuing a PR, and taking it out. */
+export class PullsGroup extends group(
+  "pulls",
   tool(
     HttpApiEndpoint.put("queuePull", "/api/w/:id/repos/:owner/:name/pulls/:number/queue", {
       params: WorkspacePullParams,
@@ -723,6 +735,11 @@ export class ApiGroup extends group(
         "Take a PR, and its stack if it is in one, out of the queue. Cancels its run. Needs triage access to the repo.",
     },
   ),
+) {}
+
+/** A repo's settings and skill, the workspace's defaults, and its model keys. */
+export class SettingsGroup extends group(
+  "settings",
   tool(
     HttpApiEndpoint.get("repoConfig", "/api/w/:id/repos/:owner/:name/config", {
       params: WorkspaceRepoParams,

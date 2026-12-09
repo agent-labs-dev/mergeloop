@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { askPage, escapeHtml } from "../src/consent.ts";
+import { askPage, escapeHtml, shownClient } from "../src/consent.ts";
 import { CONSENT, LOGIN_CODE } from "../src/constants.ts";
 import { hash, pkce } from "../src/crypto.ts";
 import { percentEncode, type Reply, toResponse } from "../src/http.ts";
@@ -419,13 +419,15 @@ describe("the consent page", () => {
         expect(escapeHtml(`"'<>&`)).toBe("&quot;'&lt;&gt;&amp;");
         // A name may not hold one; the request and the login, in attributes and text, are escaped.
         const html = askPage(
-          {
-            redirectUri: REDIRECT,
-            state: Option.none(),
-            challenge: "c",
-            name: Option.none(),
-            userCode: Option.none(),
-          },
+          Option.getOrThrow(
+            shownClient({
+              redirectUri: REDIRECT,
+              state: Option.none(),
+              challenge: "c",
+              name: Option.none(),
+              userCode: Option.none(),
+            }),
+          ),
           'an" onmouseover="x',
           'r" onmouseover="x',
         );

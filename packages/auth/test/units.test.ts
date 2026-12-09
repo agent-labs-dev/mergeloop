@@ -7,6 +7,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { isGitHubToken } from "../src/caller.ts";
+import { validUserCode } from "../src/consent.ts";
 import { MAX_STALE, RECHECK } from "../src/constants.ts";
 import {
   base64url,
@@ -26,7 +27,7 @@ import {
   type McpClient,
   mcpRedirect,
 } from "../src/mcpClient.ts";
-import { nameOf, validChallenge, validName, validUserCode } from "../src/oauth.ts";
+import { nameOf, validChallenge, validName } from "../src/oauth.ts";
 import { hosted, loopback, redirectAllowed } from "../src/redirects.ts";
 import { recent, SEEN_CAP } from "../src/Seen.ts";
 import { checkDue, stillValid } from "../src/sessions.ts";

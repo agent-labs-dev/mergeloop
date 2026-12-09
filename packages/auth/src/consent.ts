@@ -95,7 +95,10 @@ export const consentPage = (
     if (Option.isNone(client)) {
       return yield* internalError("a consent's client does not parse", now);
     }
-    return page(200, askPage(client.value, found.success.value.login, request));
+    // A client whose redirect no client may have is no request to show: `answer` refuses it too.
+    const shown = shownClient(client.value);
+    if (Option.isNone(shown)) return unanswerable;
+    return page(200, askPage(shown.value, found.success.value.login, request));
   });
 
 /**
@@ -180,6 +183,12 @@ const unanswerable: Reply = page(
 const internalError = (reason: string, now: number): Effect.Effect<Reply> =>
   refusalReply(new AuthInternal({ reason }), now);
 
+/** A value a client supplied that its own validating function let onto the page. */
+declare const shown: unique symbol;
+export type ShownText = string & { readonly [shown]: true };
+
+const mint = (s: string): ShownText => s as ShownText;
+
 /**
  * The characters a name on the page may hold: ASCII letters, digits, space, and
  * `. , - _ ' ( ) + : / ! ? # @ &`.
@@ -192,8 +201,44 @@ const SHOWN = /^[A-Za-z0-9 .,\-_'()+:/!?#@&]{1,64}$/;
  * Rust shows any name without a control character, and a name can draw nothing, stack marks
  * over the lines around it, or turn the page's warning around itself.
  */
-export const shownName = (name: string): Option.Option<string> =>
-  SHOWN.test(name) && /[A-Za-z0-9]/.test(name) ? Option.some(name) : Option.none();
+export const shownName = (name: string): Option.Option<ShownText> =>
+  SHOWN.test(name) && /[A-Za-z0-9]/.test(name) ? Option.some(mint(name)) : Option.none();
+
+/** A code a terminal can show: 1 to 16 letters, digits and dashes. */
+export const validUserCode = (code: string): boolean => /^[A-Za-z0-9-]{1,16}$/.test(code);
+
+/**
+ * A client's user code as the page shows it: what `validUserCode` takes, 1 to 16 letters, digits
+ * and dashes. Any other is as no code. The cookie's client is checked here: `authorize` is not
+ * the only way in.
+ */
+export const shownCode = (code: string): Option.Option<ShownText> =>
+  validUserCode(code) ? Option.some(mint(code)) : Option.none();
+
+/** The site a redirect goes to, as the page names it: `hosted`'s DNS name or IPv6 literal. */
+export const shownHost = (redirectUri: string): Option.Option<ShownText> =>
+  Option.map(Option.fromNullishOr(hosted(redirectUri)), mint);
+
+/**
+ * Every value of a client the page renders, each through its own function: the page takes only
+ * this, so no value reaches it unchecked. `None` for a client whose redirect no client may have:
+ * its page is not shown.
+ */
+export interface ShownClient {
+  /** The site the code goes to; `None` for a program on this machine. */
+  readonly site: Option.Option<ShownText>;
+  readonly name: Option.Option<ShownText>;
+  readonly userCode: Option.Option<ShownText>;
+}
+
+export const shownClient = (client: McpClient): Option.Option<ShownClient> =>
+  redirectAllowed(client.redirectUri)
+    ? Option.some({
+        site: shownHost(client.redirectUri),
+        name: Option.flatMap(client.name, shownName),
+        userCode: Option.flatMap(client.userCode, shownCode),
+      })
+    : Option.none();
 
 /** HTML text: `escape` of `crates/web/src/blog.rs`. */
 export const escapeHtml = (s: string): string =>
@@ -207,24 +252,22 @@ export const escapeHtml = (s: string): string =>
  * The question, in plain words: a program on this computer, or the site the code goes to, and how
  * the user tells it is the one they started.
  */
-export const askPage = (client: McpClient, login: string, request: string): string => {
-  const host = hosted(client.redirectUri);
-  const [who, guard] =
-    host !== undefined
-      ? [
-          `The site <strong class="host">${escapeHtml(host)}</strong>`,
-          `<p>Allow only if you just started this sign-in yourself, on ${escapeHtml(host)}.</p>`,
-        ]
-      : [
-          "A program on this computer",
-          Option.match(client.userCode, {
-            onSome: (code) =>
-              `<p class="code">Code: <strong>${escapeHtml(code)}</strong></p><p>This code must match the one your terminal shows. If it does not, or you did not just start this sign-in, deny it.</p>`,
-            onNone: () =>
-              "<p><strong>No code was given.</strong> <code>mergeloop login</code> always shows one, so this is not it. Allow only if you just started this sign-in yourself, from the program named above.</p>",
-          }),
-        ];
-  const name = Option.match(Option.flatMap(client.name, shownName), {
+export const askPage = (client: ShownClient, login: string, request: string): string => {
+  const [who, guard] = Option.isSome(client.site)
+    ? [
+        `The site <strong class="host">${escapeHtml(client.site.value)}</strong>`,
+        `<p>Allow only if you just started this sign-in yourself, on ${escapeHtml(client.site.value)}.</p>`,
+      ]
+    : [
+        "A program on this computer",
+        Option.match(client.userCode, {
+          onSome: (code) =>
+            `<p class="code">Code: <strong>${escapeHtml(code)}</strong></p><p>This code must match the one your terminal shows. If it does not, or you did not just start this sign-in, deny it.</p>`,
+          onNone: () =>
+            "<p><strong>No code was given.</strong> <code>mergeloop login</code> always shows one, so this is not it. Allow only if you just started this sign-in yourself, from the program named above.</p>",
+        }),
+      ];
+  const name = Option.match(client.name, {
     onSome: (n) => `It calls itself <strong>${escapeHtml(n)}</strong>, a name anyone can give it.`,
     onNone: () => "It gave no name.",
   });

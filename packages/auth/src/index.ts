@@ -21,7 +21,7 @@ export {
   type SignedInEvent,
   secureCookies,
 } from "./config.ts";
-export { askPage, escapeHtml } from "./consent.ts";
+export { askPage, escapeHtml, shownClient, validUserCode } from "./consent.ts";
 export * as Constants from "./constants.ts";
 export { constantTimeEqual, hash, pkceChallenge, randomToken } from "./crypto.ts";
 export { type Deps, deps, type Services } from "./deps.ts";
@@ -43,7 +43,7 @@ export {
 } from "./http.ts";
 export { McpClient, mcpRedirect } from "./mcpClient.ts";
 export { CallerMiddleware, CurrentCaller } from "./middleware.ts";
-export { nameOf, validChallenge, validName, validUserCode } from "./oauth.ts";
+export { nameOf, validChallenge, validName } from "./oauth.ts";
 export { hosted, loopback, redirectAllowed } from "./redirects.ts";
 export { type Readable, readableContains, Seen } from "./Seen.ts";
 export { checkDue, stillValid } from "./sessions.ts";

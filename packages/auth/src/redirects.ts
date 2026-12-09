@@ -57,15 +57,24 @@ const parse = (uri: string): Parsed | undefined => {
 };
 
 /**
+ * A host the consent page can name: a DNS name, letters, digits and hyphens in dot-separated
+ * labels (an IDN in its `xn--` form), or an IPv6 literal. RFC 3986 lets a host hold `'`, `!`,
+ * `$` and more, which a browser takes and no site's name holds.
+ */
+const DNS_OR_IPV6 = /^(?:[a-z0-9-]+\.)*[a-z0-9-]+\.?$|^\[[0-9a-f:.]+\]$/;
+
+/**
  * The host of an `https` redirect, lowercase, which the consent page names. None with a
- * fragment, which would hide the code from the site, or with user info, which would hide the host
- * from the user.
+ * fragment, which would hide the code from the site, with user info, which would hide the host
+ * from the user, or with a host no site's name is. Differs on purpose: the Rust takes any host
+ * `http::Uri` reads.
  */
 export const hosted = (uri: string): string | undefined => {
   if (uri.includes("#")) return undefined;
   const p = parse(uri);
   if (p === undefined || p.scheme !== "https" || p.authority.includes("@")) return undefined;
-  return p.host === "" ? undefined : p.host.toLowerCase();
+  const host = p.host.toLowerCase();
+  return DNS_OR_IPV6.test(host) ? host : undefined;
 };
 
 /** `http` to this machine: what a native app listens on. No fragment, which would hide the code. */

@@ -12,6 +12,7 @@ import {
   GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -179,8 +180,15 @@ export class State {
   issueComments: Array<{ id: number; pr: PrNumber; body: string }> = [];
   /** GitHub's comment listing does not show a comment posted just before, as after a lost reply. */
   commentListLags = false;
-  /** New: the next call of this name is refused for GitHub's rate limit, used up until then. */
+  /**
+   * New: the next call of this name is refused for GitHub's rate limit, used up until then; and
+   * every call after it, until then.
+   */
   rateLimitNext: Option.Option<readonly [string, number]> = Option.none();
+  /** Until when GitHub refuses every call: its rate limit used up. */
+  limitedUntil = -1;
+  /** How many calls GitHub refused for its rate limit. */
+  refused = 0;
   /** New: calls of these names always fail, as a write GitHub keeps refusing. */
   failingAlways: Array<string> = [];
   /** New: the next call of each of these names fails once, with a 502. */
@@ -394,10 +402,11 @@ export class Fake {
   /** Every call that changes GitHub, and every sandbox job started, in order: name, then args. */
   readonly log: Array<readonly [string, ...ReadonlyArray<unknown>]> = [];
   /**
-   * The one call a test lets repeat, once: the one an eviction cut short after GitHub took it, as
-   * `name` and its arguments. Any other repeat the Rust's fake panics on fails.
+   * The calls a test lets repeat, each once: those GitHub took since the last commit before an
+   * eviction, whose answers the eviction lost, as `name` and its arguments. Any other repeat the
+   * Rust's fake panics on fails.
    */
-  tolerate: string | undefined;
+  tolerate: Array<string> = [];
   /** What `onMerge` returned, to run once the merge's call ends. */
   private afterMerge: Effect.Effect<void, unknown> | undefined;
 
@@ -414,8 +423,9 @@ export class Fake {
   /** Fails as the Rust's fake panics, unless this repeat is the one a test let through. */
   violation(call: string, args: ReadonlyArray<unknown>, why: string): boolean {
     const key = JSON.stringify([call, ...args]);
-    if (this.tolerate === key) {
-      this.tolerate = undefined;
+    const i = this.tolerate.indexOf(key);
+    if (i >= 0) {
+      this.tolerate.splice(i, 1);
       return true;
     }
     throw new Violation(`${why}: ${key}`);
@@ -514,13 +524,19 @@ export class Fake {
     const wrapped: Record<string, unknown> = {};
     for (const [name, value] of Object.entries(service)) {
       const call = (args: ReadonlyArray<unknown>) =>
-        Effect.suspend((): Effect.Effect<unknown, unknown> => {
+        Effect.flatMap(Clock.currentTimeMillis, (now): Effect.Effect<unknown, unknown> => {
           // The repo argument is the same on every call: the log keeps the rest.
           if (WRITES.includes(name)) log.push([name, ...args.slice(1)]);
           if (Option.isSome(s.rateLimitNext) && s.rateLimitNext.value[0] === name) {
-            const until = s.rateLimitNext.value[1];
+            s.limitedUntil = s.rateLimitNext.value[1];
             s.rateLimitNext = Option.none();
-            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }));
+          }
+          // Used up, GitHub refuses every call until the limit lifts.
+          if (now < s.limitedUntil) {
+            s.refused += 1;
+            return Effect.fail(
+              new GitHubRateLimited({ until: DateTime.makeUnsafe(s.limitedUntil) }),
+            );
           }
           if (s.failingAlways.includes(name)) return fail(`${name}: 500 Internal Server Error`);
           const once = s.failNext.indexOf(name);
@@ -577,7 +593,9 @@ export class Fake {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
           }
-          const open = s.sortedPrs().filter((pr) => !s.merged.includes(pr.number));
+          const open = s
+            .sortedPrs()
+            .filter((pr) => pr.state === "OPEN" && !s.merged.includes(pr.number));
           return Effect.succeed({
             id: "R",
             defaultBranch: "main",

@@ -4,7 +4,6 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { Hold, type Lane, type PrNumber, type RepoConfig, RepoName } from "@mergeloop/core";
 import {
   Analytics,
-  BeforeCommit,
   Billing,
   Builders,
   defaultSettings,
@@ -21,6 +20,7 @@ import {
 import { Migrations, QueueStore, RepoStore } from "@mergeloop/store";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -37,15 +37,34 @@ export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
  * What a Durable Object's SQLite refuses and `node:sqlite` takes: more than 100 bound parameters,
  * or more than 100,000 bytes to a statement. As the store's tests hold every statement to it.
  */
-const DurableObjectLimits = Layer.succeed(Statement.CurrentTransformer, (statement) =>
+/**
+ * Whether the fiber runs inside a transaction the driver hooked: every write to the store must,
+ * so that every commit is one an eviction can cut, and none goes around the sweep.
+ */
+export const Hooked = Context.Reference<boolean>("test/Hooked", { defaultValue: () => false });
+
+/** A test's setup, written to the store as an earlier run or a webhook left it: no step's. */
+export const seed = <A, E, R>(setup: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.provideService(setup, Hooked, true);
+
+/** A write to the store outside a hooked transaction. */
+export class WriteOutsideTransaction extends Error {}
+
+const WRITE = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i;
+
+const DurableObjectLimits = Layer.succeed(Statement.CurrentTransformer, (statement, _sql, fiber) =>
   Effect.suspend(() => {
     const [text, params] = statement.compile();
     const bytes = new TextEncoder().encode(text).length;
-    return params.length > 100 || bytes > 100_000
-      ? Effect.die(
-          new Error(`a Durable Object refuses ${params.length} parameters, ${bytes} bytes`),
-        )
-      : Effect.succeed(statement);
+    if (params.length > 100 || bytes > 100_000) {
+      return Effect.die(
+        new Error(`a Durable Object refuses ${params.length} parameters, ${bytes} bytes`),
+      );
+    }
+    if (WRITE.test(text) && !fiber.getRef(Hooked)) {
+      return Effect.die(new WriteOutsideTransaction(`a write outside a transaction: ${text}`));
+    }
+    return Effect.succeed(statement);
   }),
 );
 
@@ -91,13 +110,18 @@ export class Run {
   onCall:
     | ((n: number, name: string, args: ReadonlyArray<unknown>) => Effect.Effect<void, unknown>)
     | undefined;
-  /** Evicts the step before its `n`-th commit, from 1: the commit is an await too. */
+  /**
+   * Evicts before the `n`-th transaction, from 1: each of the store's commits is an await too,
+   * whatever makes it.
+   */
   commitFault: number | undefined;
   /** How long a step evicted waits before its replay: a Durable Object restarted later. */
   replayDelay = 0;
   commits = 0;
-  /** The last call since the last commit, as the write log has it. */
-  private lastCall: ReadonlyArray<unknown> | undefined;
+  /** The transactions that committed. */
+  committed = 0;
+  /** The calls since the last commit, as the write log has them: what a replay may repeat. */
+  private sinceCommit: Array<ReadonlyArray<unknown>> = [];
 
   constructor(readonly gh: Fake) {
     this.rebase = new Scripted(gh);
@@ -129,31 +153,78 @@ export class Run {
             : Array.isArray(this.fault)
               ? this.fault
               : [this.fault as Fault];
-        this.lastCall = [name, ...args.slice(1)];
+        const logged = [name, ...args.slice(1)];
         const fault = faults.find((f) => f.at === n);
-        if (fault?.when === "before") return Effect.die(new Evicted(n));
+        if (fault?.when === "before") return this.evict(n);
+        this.sinceCommit.push(logged);
         if (fault?.when === "after") {
-          // GitHub took the call, whose answer the eviction lost: its replay may repeat it, once.
-          const logged = [name, ...args.slice(1)];
-          this.gh.tolerate = JSON.stringify(logged);
+          // GitHub took the call, whose answer the eviction lost.
           this.evictedCall = logged;
-          return Effect.andThen(Effect.exit(call), Effect.die(new Evicted(n)));
+          return Effect.andThen(Effect.exit(call), this.evict(n));
         }
         return call;
       });
       return Effect.andThen(hook, decide);
     });
 
+  /** Every call an eviction let repeat, as the fake logs it, in JSON. */
+  readonly repeatable: Array<string> = [];
+
   /** The call an eviction after it cut short, as the fake logs it. */
   evictedCall: ReadonlyArray<unknown> | undefined;
 
+  /**
+   * An eviction: what was not committed is lost, and GitHub's calls since the last commit may
+   * each repeat once in the replay, as their answers were lost with it.
+   */
+  private evict(at: number): Effect.Effect<never> {
+    this.gh.tolerate = this.sinceCommit.map((c) => JSON.stringify(c));
+    this.repeatable.push(...this.gh.tolerate);
+    this.sinceCommit = [];
+    return Effect.die(new Evicted(at));
+  }
+
+  /** What the replay did not repeat is not let through later. */
+  private untolerate(): void {
+    this.gh.tolerate = [];
+  }
+
+  /** Before each outermost transaction of the store: where a commit fault evicts. */
+  private beforeTransaction(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      this.commits += 1;
+      if (this.commits === this.commitFault) return this.evict(-this.commits);
+      this.sinceCommit = [];
+      return Effect.void;
+    });
+  }
+
   /** Everything the queue runs on: an in-memory SQLite, the fake GitHub, the scripted sandbox. */
   get layer() {
-    const db = Layer.effectDiscard(Migrations.migrate).pipe(
+    const db = Layer.effectDiscard(Effect.provideService(Migrations.migrate, Hooked, true)).pipe(
       Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
       Layer.provideMerge(DurableObjectLimits),
     );
-    const stores = Layer.mergeAll(RepoStore.layer, QueueStore.layer).pipe(Layer.provideMerge(db));
+    // Every transaction of the store is hooked: an eviction may cut any commit, and a write
+    // outside one fails the test.
+    const self = this;
+    const hooked = Layer.effect(
+      RepoStore,
+      Effect.map(RepoStore, (store) =>
+        RepoStore.of({
+          ...store,
+          transaction: (body) =>
+            Effect.gen(function* () {
+              if (yield* Hooked) return yield* store.transaction(body);
+              yield* self.beforeTransaction();
+              const done = yield* store.transaction(Effect.provideService(body, Hooked, true));
+              self.committed += 1;
+              return done;
+            }),
+        }),
+      ),
+    ).pipe(Layer.provide(RepoStore.layer));
+    const stores = Layer.mergeAll(hooked, QueueStore.layer).pipe(Layer.provideMerge(db));
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({
@@ -174,23 +245,7 @@ export class Run {
       Workspace,
       Workspace.of({ inherited: Effect.sync(() => this.settings) }),
     );
-    const commit = Layer.succeed(BeforeCommit, () =>
-      Effect.suspend(() => {
-        this.commits += 1;
-        const last = this.lastCall;
-        this.lastCall = undefined;
-        if (this.commits !== this.commitFault) return Effect.void;
-        // GitHub took the step's calls, whose answers the eviction lost: as after a call, its
-        // replay may repeat the last of them, once.
-        if (last !== undefined) {
-          this.gh.tolerate = JSON.stringify(last);
-          this.evictedCall = last;
-        }
-        return Effect.die(new Evicted(-this.commits));
-      }),
-    );
     const env = Layer.mergeAll(
-      commit,
       this.gh.layer(this.intercept),
       sandbox,
       status,
@@ -282,7 +337,7 @@ export class Run {
             const cut: Ran = "cut";
             return cut;
           }
-          self.gh.tolerate = undefined;
+          self.untolerate();
           const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
           if (error === undefined) return yield* Effect.failCause(exit.cause);
           if (Option.isNone(failure)) failure = Option.some(exit.cause);
@@ -291,7 +346,7 @@ export class Run {
           continue;
         }
         // The step after an eviction was its replay: a call it did not repeat is not let through.
-        self.gh.tolerate = undefined;
+        self.untolerate();
         const reports = exit.value.flatMap(Option.toArray);
         if (reports.length > 0) {
           if (reports.some((r) => r.result === "finished")) finished = true;
@@ -300,7 +355,8 @@ export class Run {
         if (leftover) {
           // Nothing more was due: now the tick.
           leftover = false;
-          yield* q.armBy(Loop.TICK, yield* Clock.currentTimeMillis);
+          // The driver's own control of when the tick runs: no step's write.
+          yield* seed(q.armBy(Loop.TICK, yield* Clock.currentTimeMillis));
           continue;
         }
         const now = yield* Clock.currentTimeMillis;
@@ -382,26 +438,103 @@ export class Run {
 
   /**
    * Runs the object as deployed: each alarm `runDue`, then the clock to the next alarm, a job's
-   * result or a timed change, until `done` or nothing is left. No tick is held back, as `tick()`
-   * holds back all but its own. Failed alarms go on, as a Durable Object's next alarm does.
+   * result or a timed change, until `done` holds. No tick is held back, as `tick()` holds back all
+   * but its own. A failed alarm goes on to the next, as a Durable Object's does; an eviction mid-
+   * alarm loses what it had not committed, and the next alarm replays it. Fails if `limit` alarms
+   * run out first, or if nothing is left to wake the object and `done` does not hold.
    */
-  alarms(done: () => boolean, limit = 500) {
+  alarms(done: (() => boolean) | Effect.Effect<boolean, unknown, Env>, limit = 500) {
     const self = this;
+    const finished = Effect.isEffect(done) ? done : Effect.sync(done);
     return Effect.gen(function* () {
       const queue = yield* Queue;
-      for (let i = 0; i < limit && !done(); i++) {
+      for (let i = 0; i < limit; i++) {
+        if (yield* finished) return;
         yield* self.results(queue);
-        yield* Effect.result(queue.runDue);
+        // A duplicate delivers the same alarm twice at once.
+        const exit = yield* Effect.exit(
+          self.duplicateAlarms
+            ? Effect.asVoid(
+                Effect.all([queue.runDue, Effect.andThen(self.results(queue), queue.runDue)], {
+                  concurrency: "unbounded",
+                }),
+              )
+            : Effect.asVoid(queue.runDue),
+        );
+        if (Exit.isFailure(exit)) {
+          const defect = Result.getOrUndefined(Cause.findDefect(exit.cause));
+          if (defect instanceof Evicted) {
+            self.evictions += 1;
+            if (self.replayDelay > 0) yield* TestClock.adjust(self.replayDelay);
+            continue;
+          }
+          if (defect !== undefined) return yield* Effect.failCause(exit.cause);
+        }
+        // The alarm after an eviction replayed it: a call it did not repeat is not let through.
+        self.untolerate();
         const now = yield* Clock.currentTimeMillis;
         const next = [
           Option.getOrUndefined(yield* queue.nextAlarm),
           ...self.scheduled.map(([at]) => at),
           ...self.rebase.completions.map((c) => c.at),
         ].filter((at): at is number => at !== undefined);
-        if (next.length === 0) return;
+        if (next.length === 0) {
+          if (yield* finished) return;
+          return yield* Effect.die(new Error("nothing left to wake the object, and not done"));
+        }
         yield* TestClock.setTime(Math.max(now, Math.min(...next)));
       }
+      if (yield* finished) return;
+      return yield* Effect.die(new Error(`not done after ${limit} alarms`));
     });
+  }
+
+  /**
+   * Alarms until the repo is quiet: no run, no write, no job result or timed change to come, and
+   * two ticks done since it last was not.
+   */
+  quiet(limit = 2_000) {
+    const self = this;
+    let quietSince = -1;
+    return self.alarms(
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        const store = yield* RepoStore;
+        const ticks = Number(Option.getOrElse(yield* store.meta(Loop.META.ticksDone), () => "0"));
+        const busy =
+          (yield* q.runs).length > 0 ||
+          (yield* q.outbox(1)).length > 0 ||
+          self.rebase.completions.length > 0 ||
+          self.scheduled.length > 0;
+        if (busy) quietSince = -1;
+        else if (quietSince < 0) quietSince = ticks;
+        return quietSince >= 0 && ticks >= quietSince + 2;
+      }),
+      limit,
+    );
+  }
+
+  /**
+   * An entry point, as a webhook or a callback calls it: an eviction in it is retried, as GitHub
+   * and the sandbox deliver again what got no answer.
+   */
+  entry<A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    const self = this;
+    return Effect.gen(function* () {
+      for (;;) {
+        const exit = yield* Effect.exit(call);
+        if (Exit.isSuccess(exit)) return exit.value;
+        const defect = Result.getOrUndefined(Cause.findDefect(exit.cause));
+        if (!(defect instanceof Evicted)) return yield* Effect.failCause(exit.cause);
+        self.evictions += 1;
+        self.untolerate();
+      }
+    });
+  }
+
+  /** A webhook: something changed on GitHub. */
+  webhook() {
+    return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
   }
 
   /** The job results due by now, handed to the queue as a job's callback does; and timed changes. */
@@ -416,9 +549,11 @@ export class Run {
           if (Effect.isEffect(effect)) yield* Effect.orDie(effect);
         }
       }
-      const due = self.rebase.completions.filter((c) => c.at <= now);
-      self.rebase.completions = self.rebase.completions.filter((c) => c.at > now);
-      for (const c of due) yield* queue.jobFinished(c.id, c.result);
+      // A callback the object was evicted in is delivered again, as the sandbox retries it.
+      for (const c of self.rebase.completions.filter((c) => c.at <= now)) {
+        yield* self.entry(queue.jobFinished(c.id, c.result));
+        self.rebase.completions = self.rebase.completions.filter((d) => d !== c);
+      }
     });
   }
 

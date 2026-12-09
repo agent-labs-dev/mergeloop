@@ -9,7 +9,7 @@
 // - a kept string is noted by where it lies in the body, and decoded once, at the end, if its
 //   escaped form is within its cap; over its cap it reads as `OTHER`, present but not a string,
 //   as a number past 2^53 does;
-// - keys and set members are compared with the names wanted as they are read, escapes decoded on
+// - keys are compared with the names wanted as they are read, escapes decoded on
 //   the fly: nothing is decoded to find out it was not wanted;
 // - a list is folded into its slots item by item: constant state however long it is;
 // - a number is read with integer arithmetic on two 32-bit halves: no allocation.
@@ -43,15 +43,8 @@ export interface ScalarNode {
   readonly cap: number;
 }
 
-export interface AmongNode {
-  readonly kind: "among";
-  readonly slot: number;
-  readonly strings: ReadonlyArray<string>;
-}
-
 export type Node =
   | ScalarNode
-  | AmongNode
   | {
       readonly kind: "object";
       readonly fields: ReadonlyArray<{ readonly name: string; readonly node: Node }>;
@@ -69,7 +62,7 @@ export type Node =
     };
 
 const slotsOf = (node: Node): ReadonlyArray<number> =>
-  node.kind === "scalar" || node.kind === "among" ? [node.slot] : node.slots;
+  node.kind === "scalar" ? [node.slot] : node.slots;
 
 /** Builds a layout: its nodes, and the slots they write. */
 export class Layout {
@@ -85,22 +78,14 @@ export class Layout {
     return { kind: "scalar", slot: this.size++, cap };
   }
 
-  /**
-   * A list of strings: which of `strings` (at most 30) it holds, as a bit mask, bit i for
-   * `strings[i]`.
-   */
-  among(strings: ReadonlyArray<string>): AmongNode {
-    return { kind: "among", slot: this.size++, strings };
-  }
-
   object(fields: { readonly [name: string]: Node }): Node {
     const list = Object.entries(fields).map(([name, node]) => ({ name, node }));
     return { kind: "object", fields: list, slots: list.flatMap((f) => slotsOf(f.node)) };
   }
 
   /**
-   * A list folded item by item into `accumulators`. Its items keep numbers and `among` masks
-   * only: a kept string is decoded at the end of the scan, after every item is gone.
+   * A list folded item by item into `accumulators`. Its items keep numbers only: a kept string
+   * is decoded at the end of the scan, after every item is gone.
    */
   fold(
     item: Node,
@@ -318,8 +303,6 @@ class Reader {
           } else {
             this.values[node.slot] = OTHER;
           }
-        } else if (node?.kind === "among") {
-          this.values[node.slot] = OTHER;
         }
         return true;
       }
@@ -333,7 +316,6 @@ class Reader {
         if (c !== 0x2d && !isDigit(c)) return false;
         if (!this.number()) return false;
         if (node?.kind === "scalar") this.values[node.slot] = this.u64 ?? OTHER;
-        else if (node?.kind === "among") this.values[node.slot] = OTHER;
         return true;
       }
     }
@@ -345,7 +327,6 @@ class Reader {
     }
     this.pos += text.length;
     if (node?.kind === "scalar") this.values[node.slot] = kept;
-    else if (node?.kind === "among") this.values[node.slot] = kept === null ? null : OTHER;
     return true;
   }
 
@@ -522,7 +503,7 @@ class Reader {
   object(node: Node | undefined, depth: number): boolean {
     if (depth > MAX_DEPTH) return false;
     const fields = node?.kind === "object" ? node.fields : undefined;
-    if (node?.kind === "scalar" || node?.kind === "among") this.values[node.slot] = OTHER;
+    if (node?.kind === "scalar") this.values[node.slot] = OTHER;
     this.pos++;
     this.ws();
     if (this.b[this.pos] === 0x7d) {
@@ -561,21 +542,13 @@ class Reader {
   array(node: Node | undefined, depth: number): boolean {
     if (depth > MAX_DEPTH) return false;
     const fold = node?.kind === "fold" ? node : undefined;
-    const among = node?.kind === "among" ? node : undefined;
     if (node?.kind === "scalar") this.values[node.slot] = OTHER;
     if (fold !== undefined) fold.begin(this.values as Array<Slot>);
-    let mask = 0;
     this.pos++;
     this.ws();
     if (this.b[this.pos] !== 0x5d) {
       for (;;) {
-        if (among !== undefined && this.b[this.pos] === QUOTE) {
-          const start = this.pos + 1;
-          if (!this.string()) return false;
-          for (let k = 0; k < among.strings.length; k++) {
-            if (isText(this.units, start, this.end, among.strings[k] as string)) mask |= 1 << k;
-          }
-        } else if (fold !== undefined) {
+        if (fold !== undefined) {
           this.clear(fold.itemSlots);
           if (!this.value(fold.item, depth)) return false;
           fold.step(this.values as Array<Slot>);
@@ -592,7 +565,6 @@ class Reader {
     } else {
       this.pos++;
     }
-    if (among !== undefined) this.values[among.slot] = mask;
     return true;
   }
 

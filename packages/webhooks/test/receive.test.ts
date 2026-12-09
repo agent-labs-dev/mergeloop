@@ -24,8 +24,7 @@ import { BASE, bytes, deliver, headers, SECRET, world } from "./support.ts";
 /** The Rust's `DELIVERY`, with the repository's id, which every delivery GitHub sends has. */
 const DELIVERY = `{"action":"labeled",${BASE}}`;
 
-const push = (ref: string, commits: string) =>
-  `{"ref":"${ref}","forced":false,"created":false,"deleted":false,${BASE},"commits":[${commits}]}`;
+const push = (ref: string, commits: string) => `{"ref":"${ref}",${BASE},"commits":[${commits}]}`;
 const ADDED = '{"added":[".mergeloop/mergeloop.yml"],"removed":[],"modified":[]}';
 const REMOVED = '{"added":[],"removed":[".mergeloop/mergeloop.yml"],"modified":[]}';
 const LEGACY_REMOVED = '{"added":[],"removed":[".mergepatrol/mergepatrol.yml"],"modified":[]}';
@@ -156,19 +155,17 @@ describe("receive, the Rust's tests", () => {
   });
 
   // Rust: `a_push_of_the_config_file_turns_its_repo_on`. Differs on purpose: the Rust wrote
-  // `has_config` from the push, as if it were the present; here each push that touches a config
-  // path on the default branch asks for the repository to be read again, and the read decides.
+  // `has_config` from the push, as if it were the present; here every push to the default branch
+  // asks for the repository to be read again, and the read decides. A push elsewhere asks nothing.
   it.effect("aPushOfTheConfigFileTurnsItsRepoOn", () => {
     const { rereads, layer } = world();
     return Effect.gen(function* () {
-      const asked = () => rereads.calls.length;
       const main = (commits: string) => deliver("push", push("refs/heads/main", commits));
-      // Another branch, or another file, asks nothing.
       yield* deliver("push", push("refs/heads/topic", ADDED));
-      yield* main(OTHER);
-      expect(asked()).toBe(0);
+      expect(rereads.calls.length).toBe(0);
       for (const commits of [
         `${ADDED},${OTHER}`,
+        OTHER,
         MOVED,
         REMOVED,
         `${ADDED},${LEGACY_REMOVED}`,
@@ -176,7 +173,7 @@ describe("receive, the Rust's tests", () => {
         `${ADDED},${REMOVED}`,
         `${REMOVED},${LEGACY_REMOVED}`,
       ]) {
-        const before = asked();
+        const before = rereads.calls.length;
         expect(yield* main(commits)).toEqual(HEARD);
         expect(rereads.calls.slice(before), commits).toEqual([
           [{ kind: "repository", installationId: 7, repoId: 42 }],

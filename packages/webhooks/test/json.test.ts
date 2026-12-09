@@ -11,7 +11,6 @@ const A = L.scalar(16);
 const C = L.scalar(16);
 const N = L.scalar(0);
 const W = L.scalar(256);
-const F = L.among(["x", "y", "😀"]);
 const LISTED = L.slot();
 const SUM = L.slot();
 const ITEM = L.scalar(0);
@@ -20,7 +19,6 @@ const ROOT = L.object({
   n: N,
   w: W,
   b: L.object({ c: C }),
-  f: F,
   l: L.fold(L.object({ v: ITEM }), [LISTED, SUM], {
     begin: (s) => {
       s[LISTED] = true;
@@ -48,15 +46,11 @@ describe("scan", () => {
     // Another type than the slot keeps is there, but `OTHER`; missing and `null` are `null`.
     expect(slot('{"a":true}', A)).toBe(true);
     expect(slot('{"a":false}', A)).toBe(false);
-    expect(slot('{"f":true}', F)).toBe(OTHER);
-    expect(slot('{"f":null}', F)).toBeNull();
     expect(slot('{"a":{}}', A)).toBe(OTHER);
     expect(slot('{"a":[]}', A)).toBe(OTHER);
     expect(slot('{"a":null}', A)).toBeNull();
     expect(slot("{}", A)).toBeNull();
     expect(slot('{"b":"s"}', C)).toBeNull();
-    expect(slot('{"f":"x"}', F)).toBe(OTHER);
-    expect(slot('{"f":{}}', F)).toBe(OTHER);
     expect(slot('{"l":{}}', LISTED)).toBeNull();
     // A top-level value that is no object keeps nothing.
     for (const top of ['"x"', "1", "[]", "null"])
@@ -102,22 +96,17 @@ describe("scan", () => {
     expect(slot('{"n":"7"}', N)).toBe(OTHER);
   });
 
-  it("matchesKeysAndMembersAsTheyAreWritten", () => {
+  it("matchesKeysAsTheyAreWritten", () => {
     expect(slot('{"\\u0061":"1"}', A)).toBe("1");
     expect(slot('{"\\u0062":{"\\u0063":"2"}}', C)).toBe("2");
     expect(slot('{"a\\u0000":"1"}', A)).toBeNull();
     expect(slot('{"aa":"1","":"2","A":"3"}', A)).toBeNull();
-    // Which of its strings a list holds: bit i for string i.
-    expect(slot('{"f":["a","x",1,"\\u0079",["x"],"x",null]}', F)).toBe(0b011);
-    expect(slot('{"f":["\\ud83d\\ude00","😀x"]}', F)).toBe(0b100);
-    expect(slot('{"f":[]}', F)).toBe(0);
   });
 
   it("aKeyGivenTwiceKeepsItsLast", () => {
-    const s = read('{"a":"1","b":{"c":"x"},"a":"2","b":{"d":1},"f":["x"],"f":["y"]}');
+    const s = read('{"a":"1","b":{"c":"x"},"a":"2","b":{"d":1}}');
     expect(s?.[A.slot]).toBe("2");
     expect(s?.[C.slot]).toBeNull();
-    expect(s?.[F.slot]).toBe(0b10);
     expect(slot('{"b":{"c":"x"},"b":"s"}', C)).toBeNull();
     expect(slot('{"l":[{"v":1}],"l":{}}', LISTED)).toBeNull();
   });
@@ -171,10 +160,11 @@ describe("scan", () => {
   // odd low one too.
   it("readsRawCharactersOutsideTheBmp", () => {
     expect(slot('{"w":"😁 😀"}', W)).toBe("😁 😀");
+    // A key named so: read unit by unit against the name.
     const odd = new Layout();
-    const set = odd.among(["😁"]);
-    const root = odd.object({ f: set });
-    expect(scan(bytes('{"f":["😀","😁"]}'), root, odd.size)?.[set.slot]).toBe(1);
-    expect(scan(bytes('{"f":["😀"]}'), root, odd.size)?.[set.slot]).toBe(0);
+    const v = odd.scalar(16);
+    const root = odd.object({ "😁": v });
+    expect(scan(bytes('{"😀":"no","😁":"yes"}'), root, odd.size)?.[v.slot]).toBe("yes");
+    expect(scan(bytes('{"😀":"no"}'), root, odd.size)?.[v.slot]).toBeNull();
   });
 });

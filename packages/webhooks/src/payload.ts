@@ -4,7 +4,6 @@
 // allows the field, with room for every character escaped (`\uXXXX\uXXXX`, 12 bytes, for one
 // outside the BMP). Over its cap a value reads as `OTHER`: there, but not a string the table
 // reads, as a number past 2^53 does. Per field, why that is safe, is beside its cap.
-import { CONFIG_PATHS } from "./config.ts";
 import { Layout, type ScalarNode, type Slot, scan } from "./json.ts";
 
 /** The caps, in bytes as written. */
@@ -18,8 +17,8 @@ export const CAPS = {
    * A ref, or a branch name. Git sets no length on a ref, only (on most filesystems) 255 bytes on
    * each of its path segments; GitHub's own limit on a whole ref is not documented. 4096 is the
    * longest path most systems keep a ref file at, with room left for escapes. Over: no `ref:`
-   * mark, no trunk mark; a push whose ref is unreadable asks for a re-read, as it cannot show
-   * the config file untouched.
+   * mark, no trunk mark; a push whose ref is unreadable asks for a re-read, as any push to the
+   * default branch does.
    */
   ref: 4096,
   /**
@@ -57,10 +56,6 @@ const INSTALLATION = num();
 const REPO_ID = num();
 const FULL_NAME = scalar(CAPS.fullName);
 const DEFAULT_BRANCH = scalar(CAPS.ref);
-// A push's own word on what it did: booleans, kept as they are.
-const FORCED = num();
-const CREATED = num();
-const DELETED = num();
 const PR_NUMBER = num();
 const PR_STATE = scalar(CAPS.state);
 const HEAD_SHA = scalar(CAPS.sha);
@@ -69,39 +64,6 @@ const LABEL = scalar(CAPS.label);
 const CHECK_RUN_SHA = scalar(CAPS.sha);
 const SUITE_SHA = scalar(CAPS.sha);
 const WORKFLOW_SHA = scalar(CAPS.sha);
-
-// A push's commits, folded: whether `commits` was a list, and each config path's last touch,
-// `true` (added or modified), `false` (removed), `null` (untouched).
-const COMMITS_LISTED = L.slot();
-const COMMIT_COUNT = L.slot();
-const TOUCH = CONFIG_PATHS.map(() => L.slot());
-const ADDED = L.among(CONFIG_PATHS);
-const REMOVED = L.among(CONFIG_PATHS);
-const MODIFIED = L.among(CONFIG_PATHS);
-/** An `among` slot's mask: none when the list was not there, or no list. */
-const mask = (v: Slot | undefined): number => (typeof v === "number" ? v : 0);
-const commits = L.fold(
-  L.object({ added: ADDED, removed: REMOVED, modified: MODIFIED }),
-  [COMMITS_LISTED, COMMIT_COUNT, ...TOUCH],
-  {
-    // A list begins with its touches empty: the key's slots are cleared before its value.
-    begin: (s) => {
-      s[COMMITS_LISTED] = true;
-      s[COMMIT_COUNT] = 0;
-    },
-    // No allocation: it runs once a commit.
-    step: (s) => {
-      s[COMMIT_COUNT] = (s[COMMIT_COUNT] as number) + 1;
-      const touched = mask(s[ADDED.slot]) | mask(s[MODIFIED.slot]);
-      const removed = mask(s[REMOVED.slot]);
-      for (let k = 0; k < TOUCH.length; k++) {
-        const t = TOUCH[k] as number;
-        if (touched & (1 << k)) s[t] = true;
-        else if (removed & (1 << k)) s[t] = false;
-      }
-    },
-  },
-);
 
 // A check suite's PRs, folded: how many, and the first `MAX_SUITE_PRS` numbers.
 const SUITE_PR = num();
@@ -124,12 +86,8 @@ const ROOT = L.object({
   action: ACTION,
   ref: REF,
   sha: SHA,
-  forced: FORCED,
-  created: CREATED,
-  deleted: DELETED,
   installation: L.object({ id: INSTALLATION }),
   repository: L.object({ id: REPO_ID, full_name: FULL_NAME, default_branch: DEFAULT_BRANCH }),
-  commits,
   pull_request: L.object({
     number: PR_NUMBER,
     state: PR_STATE,
@@ -153,14 +111,6 @@ export interface Payload {
   readonly repoId: Slot;
   readonly fullName: Slot;
   readonly defaultBranch: Slot;
-  /** A push's `forced`, `created`, `deleted`: booleans when GitHub says. */
-  readonly forced: Slot;
-  readonly created: Slot;
-  readonly deleted: Slot;
-  /** How many commits a push lists; `undefined` when `commits` is no list. */
-  readonly commitCount: number | undefined;
-  /** `None` when `commits` is no list; else each config path's last touch, in `CONFIG_PATHS`'s order. */
-  readonly configTouches: ReadonlyArray<boolean | null> | undefined;
   readonly prNumber: Slot;
   readonly prState: Slot;
   readonly headSha: Slot;
@@ -188,17 +138,6 @@ export const readPayload = (body: Uint8Array): Payload | undefined => {
     repoId: at(s, REPO_ID),
     fullName: at(s, FULL_NAME),
     defaultBranch: at(s, DEFAULT_BRANCH),
-    forced: at(s, FORCED),
-    created: at(s, CREATED),
-    deleted: at(s, DELETED),
-    commitCount: s[COMMITS_LISTED] === true ? (s[COMMIT_COUNT] as number) : undefined,
-    configTouches:
-      s[COMMITS_LISTED] === true
-        ? TOUCH.map((t) => {
-            const v = s[t];
-            return typeof v === "boolean" ? v : null;
-          })
-        : undefined,
     prNumber: at(s, PR_NUMBER),
     prState: at(s, PR_STATE),
     headSha: at(s, HEAD_SHA),

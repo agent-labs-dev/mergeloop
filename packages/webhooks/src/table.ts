@@ -1,5 +1,5 @@
 // What each event, and each action of it, does: the one table. Ported from `changed`,
-// `config_after_push`, `fork_labeled`, `labeled` and `pushed` in `crates/web/src/webhook.rs`,
+// `fork_labeled`, `labeled` and `pushed` in `crates/web/src/webhook.rs`,
 // and, not in the Rust, which events ask for an installation or a repository to be read again.
 //
 // A delivery that names an installation and a repository reaches that repository's queue, with
@@ -54,24 +54,6 @@ const value = (kind: string, of: Slot): Change | undefined => {
 const pr = (number: number | undefined): Change | undefined =>
   number === undefined ? undefined : { kind: "pr", number };
 
-/** A push to the default branch: `config_after_push`'s first test. */
-const toDefaultBranch = (p: Payload): boolean => {
-  const def = str(p.defaultBranch);
-  const ref = str(p.ref);
-  return def !== undefined && ref !== undefined && ref === `refs/heads/${def}`;
-};
-
-/**
- * Whether a push to the default branch leaves it with the config file, if the push says. It has
- * one when the last touch of either path left a file there, and none when the last touch of each
- * removed it. `config_after_push`: the Rust wrote it; here it only says when to read again.
- */
-export const configAfterPush = (p: Payload): boolean | undefined => {
-  if (!toDefaultBranch(p) || p.configTouches === undefined) return undefined;
-  if (p.configTouches.includes(true)) return true;
-  return p.configTouches.every((t) => t === false) ? false : undefined;
-};
-
 /** The PR and its new head, of a push to it. `pushed`. */
 const pushed = (p: Payload): Pushed | undefined => {
   if (str(p.action) !== "synchronize") return undefined;
@@ -120,25 +102,16 @@ const REPOSITORY_REREADS = new Set([
   "publicized",
 ]);
 
-/** GitHub's cap on a push's `commits`: a list this long may not hold every commit pushed. */
-export const PUSH_COMMITS_CAP = 2048;
-
 /**
- * The push rule, in one place: a push asks for its repository to be read again unless the payload
- * itself shows the config file untouched. It shows that for a push to another branch than the
- * default, both names readable; or for a push to the default branch that says it was not forced
- * and neither created nor deleted the branch, and lists 1 to `PUSH_COMMITS_CAP` - 1 commits,
- * none touching a config path. Anything it cannot tell asks: asking is a set, and cheap.
+ * The push rule: a push asks for its repository to be read again unless both names are readable
+ * and it is to a branch other than the default. A payload cannot show the config file untouched
+ * (a commit's lists may be absent; a merge made with `-s ours` removes the file with no commit
+ * touching it), and a re-read is a set, so it does not try.
  */
-export const pushLeavesConfig = (p: Payload): boolean => {
+const pushToAnotherBranch = (p: Payload): boolean => {
   const def = str(p.defaultBranch);
   const ref = str(p.ref);
-  if (def === undefined || ref === undefined) return false;
-  if (ref !== `refs/heads/${def}`) return true;
-  const plain = p.forced === false && p.created === false && p.deleted === false;
-  const count = p.commitCount ?? 0;
-  const untouched = p.configTouches?.every((t) => t === null) ?? false;
-  return plain && count > 0 && count < PUSH_COMMITS_CAP && untouched;
+  return def !== undefined && ref !== undefined && ref !== `refs/heads/${def}`;
 };
 
 /** The installation events that ask for the installation to be read again: all GitHub sends. */
@@ -168,9 +141,9 @@ export const TABLE: { readonly [event: string]: Row } = {
         trunk ? { kind: "repo" } : undefined,
       ];
     },
-    // Whether the repo has the config file: unless the push shows it untouched.
+    // Whether the repo has the config file, its default branch: by the push rule.
     rereads: (p, installationId, repoId) =>
-      pushLeavesConfig(p) ? [] : repository(installationId, repoId),
+      pushToAnotherBranch(p) ? [] : repository(installationId, repoId),
   },
   // A PR that joins or leaves a stack changes the stack, of whichever PR.
   pull_request: {

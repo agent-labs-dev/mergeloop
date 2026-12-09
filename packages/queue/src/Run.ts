@@ -27,29 +27,7 @@ export type Waiting =
       readonly since: number;
     }
   /** The job failed past `JOB_ERRORS_FOR`: the PR is ejected for `reason`. */
-  | { readonly kind: "eject"; readonly reason: Job.EjectReasonEncoded }
-  /**
-   * The job ended with its PRs leaving: their membership labels to write, then the lane lets
-   * them go in the same commit. Each PR's head as it left, at which a PR GitHub keeps refusing
-   * the labels of is parked. Since when it has been leaving: past `LEAVE_FOR`, it is parked.
-   */
-  | {
-      readonly kind: "leave";
-      readonly leave: Leave;
-      readonly heads: ReadonlyArray<readonly [PrNumber, string]>;
-      readonly since: number;
-    };
-
-/** How a job's PRs leave the lane, with labels to write. */
-export type Leave =
-  /** The trigger label off, the failed label on. */
-  | {
-      readonly kind: "ejected";
-      readonly reason: Job.EjectReasonEncoded;
-      readonly heads: ReadonlyArray<string>;
-    }
-  /** A person took the label off a layer: off the rest. */
-  | { readonly kind: "cancelled" };
+  | { readonly kind: "eject"; readonly reason: Job.EjectReasonEncoded };
 
 /** The unit as the job started on it: its layers' heads then. */
 export interface UnitRef {

@@ -1,6 +1,6 @@
-// The GitHub writes no step reads back, made once their step commits: the status comment, a PR's
-// body, and the labels of a PR that has merged. The trigger and failed labels of an open PR are
-// membership, read back every tick: they are never here, but written by the step that owns the PR.
+// The GitHub writes no step reads back, made once their step commits: the status comment and a
+// PR's body. Labels are never here: the step that decides them writes them before it commits, as
+// the Rust writes them before it saves.
 //
 // The rules:
 // - A flat FIFO per PR. Each PR's writes go out in the order its steps decided them; one waiting
@@ -16,7 +16,7 @@
 // Delivery is at least once: a write cut short after GitHub took it, before its row went, is made
 // again. Each is safe so on GitHub itself: the status comment is edited by the id kept from its
 // first write, and found by its marker when no id is kept yet; the PR body is never written from a
-// snapshot, as the write carries only the closing references to add; a label is a set.
+// snapshot, as the write carries only the closing references to add.
 import { Closing, type PrNumber, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -29,9 +29,7 @@ import { limitUntil, META, metaNumber } from "./Meta.ts";
 export type Op =
   | { readonly op: "comment"; readonly pr: PrNumber; readonly body: string }
   /** `closes`: a `Closes #n` line for each issue the PR's commits close, to add to its body. */
-  | { readonly op: "carryClosing"; readonly pr: PrNumber; readonly closes: string }
-  /** Only of a PR that has merged: an open PR's labels are its step's to write. */
-  | { readonly op: "removeLabel"; readonly pr: PrNumber; readonly label: string };
+  | { readonly op: "carryClosing"; readonly pr: PrNumber; readonly closes: string };
 
 export const ATTEMPTS = 5;
 
@@ -69,14 +67,6 @@ const make = (
         if (Option.isSome(next)) yield* gh.setBody(repo, op.pr, next.value);
         return Option.none();
       }
-      case "removeLabel":
-        // A label set: one GitHub has not is off already.
-        yield* Effect.catchTag(
-          gh.removeLabel(repo, op.pr, op.label),
-          "GitHubNotFound",
-          () => Effect.void,
-        );
-        return Option.none();
     }
   });
 

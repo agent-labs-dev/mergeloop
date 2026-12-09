@@ -206,8 +206,8 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   "CREATE INDEX jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL",
 
   // GitHub writes no step reads back, made once their step's transaction commits: the status
-  // comment, a PR's body, a label on a PR that has merged. A flat FIFO per PR: each PR's writes
-  // go out in `seq` order, and a row goes once its write is done or dropped. Nothing waits on it.
+  // comment, and a PR's body. A flat FIFO per PR: each PR's writes go out in `seq` order, and a
+  // row goes once its write is done or dropped. Nothing waits on it.
   `CREATE TABLE outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     pr INTEGER NOT NULL,
@@ -219,15 +219,11 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   "CREATE INDEX outbox_due ON outbox (next_at, seq)",
   "CREATE INDEX outbox_by_pr ON outbox (pr, seq)",
 
-  // A PR the queue let go without its membership labels written, GitHub refusing them past the
-  // lane's bound: it is not taken in again at `head` until its `label` comes off, a new head, or
-  // a person labels it again.
-  `CREATE TABLE parked (
+  // The PRs the queue merged, each until a few minutes on: a read of GitHub that still shows one
+  // open takes it in no lane. GitHub's replicas lag a merge by seconds, more in an incident.
+  `CREATE TABLE merged_recently (
     pr INTEGER PRIMARY KEY,
-    trunk TEXT NOT NULL,
-    head TEXT NOT NULL,
-    label TEXT NOT NULL,
-    at INTEGER NOT NULL
+    until INTEGER NOT NULL
   ) STRICT`,
 
   // Since when the job of a PR has been failing on errors outside it.

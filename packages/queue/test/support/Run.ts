@@ -545,7 +545,7 @@ export class Run {
 
   /**
    * What holds by construction after every step, checked as the driver runs: a PR is in one lane
-   * at most; a parked PR is in none; a lane's job runs on one of its lane's entries.
+   * at most; a lane's job runs on one of its lane's entries.
    */
   invariants() {
     return Effect.gen(function* () {
@@ -559,11 +559,6 @@ export class Run {
             return yield* Effect.die(new Error(`#${e.number} is in ${other} and ${trunk}`));
           }
           seen.set(e.number, trunk);
-        }
-      }
-      for (const park of yield* q.parked) {
-        if (seen.has(park.pr)) {
-          return yield* Effect.die(new Error(`#${park.pr} is parked and in ${seen.get(park.pr)}`));
         }
       }
       for (const trunk of yield* q.runs) {

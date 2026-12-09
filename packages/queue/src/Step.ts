@@ -5,13 +5,7 @@
 // Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
-import {
-  type JobRecord,
-  type Parked,
-  QueueStore,
-  RepoStore,
-  type StoreError,
-} from "@mergeloop/store";
+import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -57,7 +51,8 @@ export class Pending {
   private readonly log: Array<Logged> = [];
   private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
   private readonly ops: Array<Op> = [];
-  private readonly parks: Array<Parked | PrNumber> = [];
+  private readonly merges: Array<readonly [PrNumber, number]> = [];
+  private mergesBefore: Option.Option<number> = Option.none();
   private limit = 0;
   private readonly labelPrunes: Array<readonly [string, ReadonlyArray<PrNumber>]> = [];
   private stickyBefore: Option.Option<number> = Option.none();
@@ -165,12 +160,13 @@ export class Pending {
   write(op: Op): void {
     this.ops.push(op);
   }
-  /** Parks a PR whose membership labels could not be written: see `QueueStore.park`. */
-  park(parked: Parked): void {
-    this.parks.push(parked);
+  /** The queue merged `pr`: no read takes it in a lane before `until`. */
+  rememberMerged(pr: PrNumber, until: number): void {
+    this.merges.push([pr, until]);
   }
-  unpark(pr: PrNumber): void {
-    this.parks.push(pr);
+  /** Forgets the merges remembered until before `now`. */
+  forgetMerged(now: number): void {
+    this.mergesBefore = Option.some(now);
   }
   /** GitHub's rate limit is used up until `until`: committed with what the step decided. */
   limitUntil(until: number): void {
@@ -220,7 +216,7 @@ export class Pending {
     this.log.push(...other.log);
     this.labelHeads.push(...other.labelHeads);
     this.ops.push(...other.ops);
-    this.parks.push(...other.parks);
+    this.merges.push(...other.merges);
     this.limit = Math.max(this.limit, other.limit);
     this.arms.push(...other.arms);
     this.jobs.push(...other.jobs);
@@ -234,7 +230,7 @@ export class Pending {
     return (
       this.lanes.size + this.runs.size + this.log.length + this.labelHeads.length > 0 ||
       this.ops.length + this.jobs.length + this.failing.length + this.metas.length > 0 ||
-      this.parks.length > 0 ||
+      this.merges.length > 0 ||
       this.limit > 0
     );
   }
@@ -295,10 +291,8 @@ export class Pending {
             yield* store.setLabelHead(pr, label, head);
           }
           for (const op of self.ops) yield* q.enqueue({ pr: op.pr, op }, self.now);
-          for (const park of self.parks) {
-            if (typeof park === "number") yield* q.unpark(park);
-            else yield* q.park(park, self.now);
-          }
+          for (const [pr, until] of self.merges) yield* q.rememberMerged(pr, until);
+          if (Option.isSome(self.mergesBefore)) yield* q.forgetMerged(self.mergesBefore.value);
           if (self.limit > 0) yield* limitUntil(self.limit);
           for (const [key, at] of self.arms) yield* q.armBy(key, at);
           // The writes go out after the commit; their wakeup sees them out if that is cut short.

@@ -1,7 +1,8 @@
 // What the queue's state machine keeps between its steps: its timers, each lane's run, its
-// sandbox jobs, the GitHub writes it has yet to make, how long a PR's job has been failing, and
-// the status comment of each PR. New in the per-repo store: the Rust held all of it in a
-// long-lived task's locals. Its values are JSON the queue encodes; the store only keeps them.
+// sandbox jobs, the GitHub writes it has yet to make, how long a PR's job has been failing, the
+// status comment of each PR, and the PRs it merged a moment ago. New in the per-repo store: the
+// Rust held all of it in a long-lived task's locals. Its values are JSON the queue encodes; the
+// store only keeps them.
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -52,14 +53,6 @@ type JobRow = {
   result: string | null;
   finished_at: number | null;
 };
-
-/** A PR the queue let go with its membership labels unwritten: see `QueueStore.park`. */
-export interface Parked {
-  readonly pr: number;
-  readonly trunk: string;
-  readonly head: string;
-  readonly label: string;
-}
 
 type OutboxRow = {
   seq: number;
@@ -192,15 +185,12 @@ export class QueueStore extends Context.Service<
      */
     readonly pruneStickyComments: (before: number) => Effect.Effect<number, StoreError>;
 
-    /**
-     * Parks PR `pr` at `head`: the lane of `trunk` let it go, GitHub refusing to change its
-     * membership labels past the lane's bound. It is not taken in at `head` again until `label`
-     * comes off it, its head moves, or a person puts `label` on it again: `unpark`.
-     */
-    readonly park: (parked: Parked, now: number) => Effect.Effect<void, StoreError>;
-    readonly unpark: (pr: number) => Effect.Effect<void, StoreError>;
-    /** Every PR parked, by number. */
-    readonly parked: Effect.Effect<ReadonlyArray<Parked>, StoreError>;
+    /** The queue merged PR `pr`: no read takes it in a lane before `until`. */
+    readonly rememberMerged: (pr: number, until: number) => Effect.Effect<void, StoreError>;
+    /** The PRs the queue merged that no read takes in at `now`. */
+    readonly mergedRecently: (now: number) => Effect.Effect<ReadonlyArray<number>, StoreError>;
+    /** Forgets the merges remembered until before `now`: how many. */
+    readonly forgetMerged: (now: number) => Effect.Effect<number, StoreError>;
     /** Deletes the label heads under `prefix` of every PR but those of `keep`: how many. */
     readonly pruneLabelHeads: (
       prefix: string,
@@ -405,21 +395,22 @@ export class QueueStore extends Context.Service<
             wrap("prune sticky comments"),
           ),
 
-        park: (parked, now) =>
+        rememberMerged: (pr, until) =>
           Effect.gen(function* () {
-            yield* naturals({ pr: parked.pr, now });
-            yield* fits("parked", { trunk: parked.trunk, head: parked.head, label: parked.label });
-            yield* sql`INSERT INTO parked (pr, trunk, head, label, at)
-              VALUES (${parked.pr}, ${parked.trunk}, ${parked.head}, ${parked.label}, ${now})
-              ON CONFLICT (pr) DO UPDATE SET trunk = excluded.trunk, head = excluded.head,
-                label = excluded.label, at = excluded.at`;
-          }).pipe(wrap("park a PR")),
-        unpark: (pr) =>
-          sql`DELETE FROM parked WHERE pr = ${pr}`.pipe(Effect.asVoid, wrap("unpark a PR")),
-        parked: sql<Parked>`SELECT pr, trunk, head, label FROM parked ORDER BY pr`.pipe(
-          Effect.map((rows) => rows.map((r) => ({ ...r }))),
-          wrap("read parked PRs"),
-        ),
+            yield* naturals({ pr, until });
+            yield* sql`INSERT INTO merged_recently (pr, until) VALUES (${pr}, ${until})
+              ON CONFLICT (pr) DO UPDATE SET until = max(merged_recently.until, excluded.until)`;
+          }).pipe(wrap("remember a merge")),
+        mergedRecently: (now) =>
+          sql<{ pr: number }>`SELECT pr FROM merged_recently WHERE until > ${now} ORDER BY pr`.pipe(
+            Effect.map((rows) => rows.map((r) => r.pr)),
+            wrap("read recent merges"),
+          ),
+        forgetMerged: (now) =>
+          sql<{ pr: number }>`DELETE FROM merged_recently WHERE until <= ${now} RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("forget recent merges"),
+          ),
         pruneLabelHeads: (prefix, keep) =>
           Effect.gen(function* () {
             yield* noNul("label prefix", prefix);

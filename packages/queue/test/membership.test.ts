@@ -1,6 +1,6 @@
 // The second re-check's nine bugs, each as a scenario against the queue: every one failed on
-// 73ce92c3. Most came from the outbox's rules meeting each other; the membership labels now live
-// in the step that owns the PR, and these hold the shape to it.
+// 73ce92c3. Those of them that tested a mechanism since gone (the parks, the re-queue intents,
+// the leave state) went with it; these are the behaviours that still hold.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Queue } from "@mergeloop/queue";
@@ -11,7 +11,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
-import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
+import { FAILED, Fake } from "./support/FakeGitHub.ts";
 import { type Env, Run, WriteOutsideTransaction } from "./support/Run.ts";
 
 const MIN = 60_000;
@@ -90,8 +90,9 @@ describe("membership", () => {
     );
   });
 
-  // Bug 2: a re-queue whose label write was given up came back every tick, and held every trunk.
-  it.effect("aReQueueGitHubKeepsRefusingHoldsNoTrunkAndIsTriedBoundedTimes", () => {
+  // Bug 2: a re-queue whose label write GitHub refused held every trunk. It holds none: the PR is
+  // skipped for the tick, and tried again at the next, for as long as GitHub refuses.
+  it.effect("aReQueueGitHubKeepsRefusingHoldsNoTrunk", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
@@ -114,94 +115,20 @@ describe("membership", () => {
         yield* wake;
         yield* until(run, () => 60 * MIN);
         expect(run.merged()).toEqual([2]);
-        expect(adds.length).toBeGreaterThan(0);
-        expect(adds.length).toBeLessThanOrEqual(3);
-      }),
-    );
-  });
-
-  // Bug 3: a PR retargeted between its ejection and its label write was queued on the new trunk.
-  it.effect("aPrRetargetedBeforeItsEjectionIsWrittenIsNotQueuedOnTheOtherTrunk", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addBranch("release");
-        s.config = Option.some(RELEASE);
-        s.addPr(1);
-        s.required = ["ci"];
-        s.checks.set("ci", "Failed");
-      }),
-    );
-    let start = -1;
-    run.onCall = (_, name) =>
-      Effect.map(now, (at) => {
-        if (name === "removeLabel" && start < 0) {
-          start = at;
-          run.gh.state.failNext.push("removeLabel", "removeLabel");
-          run.gh.state.retarget(1, "release");
-        }
-      });
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* wake;
-        yield* until(run, () => (start < 0 ? -1 : start + 15 * MIN));
-        expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toEqual(["enqueued"]);
+        expect(adds.length).toBeGreaterThan(3);
         expect(run.labels(1)).toEqual([FAILED]);
       }),
     );
   });
 
-  // Bug 4: a lane syncing while its job ran let in a PR whose re-queue was half written.
-  it.effect("aHalfWrittenReQueueIsNotTakenInByARunningLane", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addPr(2);
-        s.checksOn.set("pr-2-r1", new Map([["ci", "Pending"]]));
-        s.addPr(1);
-        s.pr(1).labels = [FAILED];
-      }),
-    );
-    // #2 runs; then #1, ejected at its head, gets a new one that passes.
-    run.at(2 * MIN, (s) => {
-      s.push(1, "new-1");
-    });
-    run.at(12 * MIN, (s) => {
-      s.checksOn.set("pr-2-r1", new Map([["ci", "Passed"]]));
-    });
-    let removals = 0;
-    let takenWithFailed = false;
-    // Each time the `failed` label is to come off, the PR must not be queued yet. The hook runs
-    // in the queue's own fiber, with the store.
-    run.onCall = (_, name, args) =>
-      (name === "removeLabel" && args[1] === 1 && args[2] === FAILED
-        ? Effect.gen(function* () {
-            if (removals++ < 5) run.gh.state.failNext.push("removeLabel");
-            const events = yield* (yield* RepoStore).events(Option.some(1), 100);
-            takenWithFailed ||= events.some((e) => e.kind === "enqueued");
-          })
-        : Effect.void) as Effect.Effect<void>;
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* Effect.flatMap(RepoStore, (store) =>
-          store.transaction(store.setLabelHead(1, `retry-checks:${FAILED}`, "pr-1-v0")),
-        );
-        yield* wake;
-        yield* until(run, () => 30 * MIN);
-        expect(removals).toBeGreaterThan(0);
-        expect(takenWithFailed).toBe(false);
-        expect([...run.merged()].sort()).toEqual([1, 2]);
-      }),
-    );
-  });
-
-  // Bug 5: a PR's writes went out of the order its steps decided them in.
-  it.effect("aPrsWritesGoOutInTheOrderDecidedWhateverFails", () => {
+  // Bug 5: a PR's writes went out of the order its steps decided them in. Its comments still go
+  // out in order: one GitHub refuses holds back the PR's later ones.
+  it.effect("aPrsCommentsGoOutInTheOrderDecidedWhateverFails", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
     let failed = 0;
     run.onCall = (_, name, args) =>
       Effect.sync(() => {
-        if (name === "stickyComment" && String(args[2]).startsWith("Merged as") && failed < 2) {
+        if (name === "stickyComment" && String(args[2]).startsWith("Rebased to") && failed < 2) {
           failed += 1;
           run.gh.state.failNext.push("stickyComment");
         }
@@ -211,43 +138,14 @@ describe("membership", () => {
       Effect.gen(function* () {
         yield* wake;
         yield* run.quiet();
-        const log = run.gh.log.filter(([, pr]) => pr === 1);
-        const said = log.map(([n, , a]) => `${n}:${String(a)}`);
-        const comment = said.findLastIndex((l) => l.startsWith("stickyComment:Merged as"));
-        const removed = said.indexOf(`removeLabel:${TRIGGER}`);
+        const said = run.gh.log
+          .filter(([n, pr]) => n === "stickyComment" && pr === 1)
+          .map(([, , body]) => String(body));
+        const rebased = said.findLastIndex((b) => b.startsWith("Rebased to"));
+        const merged = said.findIndex((b) => b.startsWith("Merged as"));
         expect(failed).toBe(2);
-        expect(removed).toBeGreaterThan(comment);
-      }),
-    );
-  });
-
-  // Bug 6: a given-up ejection was ignored for ever, without a word, when its label came off and
-  // went back between two ticks.
-  it.effect("anEjectionGitHubKeepsRefusingIsParkedSaysSoAndALabeledEventLiftsIt", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.config = Option.some(FAILING_CI);
-        s.addPr(1);
-        s.required = ["ci"];
-        s.checks.set("ci", "Failed");
-        s.failingAlways = ["removeLabel"];
-      }),
-    );
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* wake;
-        yield* until(run, () => 50 * MIN);
-        expect(run.labels(1)).toEqual([TRIGGER]);
-        expect(run.commentsOn(1).at(-1)).toMatch(/could not/);
-        // Parked at its head: not queued again.
-        expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toEqual(["enqueued"]);
-        // A person takes the label off and puts it back between two ticks.
-        run.gh.state.failingAlways = [];
-        run.gh.state.checks.set("ci", "Passed");
-        yield* (yield* Queue).labeled(1, TRIGGER);
-        yield* run.alarms(() => run.merged().length > 0, 500);
-        expect(run.merged()).toEqual([1]);
+        expect(merged).toBeGreaterThan(rebased);
+        expect(run.commentsOn(1).at(-1)).toMatch(/^Merged as/);
       }),
     );
   });

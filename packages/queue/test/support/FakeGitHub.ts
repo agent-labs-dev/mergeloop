@@ -67,6 +67,11 @@ export class State {
   /** The PR API lags behind a branch update for this many reads, as GitHub's does. */
   lagReads = 0;
   stale = new Map<PrNumber, [string, number]>();
+  /**
+   * PRs the snapshot shows as they were when frozen, open, with their labels and head then, for
+   * this many snapshots: a GraphQL replica lagging behind a push, a label write or a merge.
+   */
+  frozen = new Map<PrNumber, [Pr, number]>();
   required: Array<string> = [];
   strict = false;
   /** The merge methods a ruleset allows, if one narrows them. The repo's default is `merge`. */
@@ -272,6 +277,12 @@ export class State {
     const at = layers.indexOf(number);
     if (at < 0) throw new Error(`#${number} is no layer of stack ${stack.value.number}`);
     return layers.slice(0, at + 1);
+  }
+
+  /** The next `reads` snapshots show PR `number` as it is now. */
+  freeze(number: PrNumber, reads: number): void {
+    const pr = this.pr(number);
+    this.frozen.set(number, [{ ...pr, labels: [...pr.labels] }, reads]);
   }
 
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
@@ -593,9 +604,15 @@ export class Fake {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
           }
-          const open = s
-            .sortedPrs()
-            .filter((pr) => pr.state === "OPEN" && !s.merged.includes(pr.number));
+          const open: Array<Pr> = [];
+          for (const pr of s.sortedPrs()) {
+            const frozen = s.frozen.get(pr.number);
+            if (frozen !== undefined) {
+              frozen[1] -= 1;
+              if (frozen[1] <= 0) s.frozen.delete(pr.number);
+              open.push(frozen[0]);
+            } else if (pr.state === "OPEN" && !s.merged.includes(pr.number)) open.push(pr);
+          }
           return Effect.succeed({
             id: "R",
             defaultBranch: "main",
@@ -748,9 +765,10 @@ export class Fake {
           // The Rust's fake panics on a merge of a merged PR; and a loop that waits for a pending
           // merge polls it rather than asking again.
           const done = s.mergeCommits.get(number);
+          // Never let through after an eviction: the loop saves a merge's intent before it asks,
+          // and asks GitHub whether that merge landed before it asks for it again.
           if (s.merged.includes(number) && done !== undefined && s.head(number) === sha) {
-            self.violation("merge", [number, sha, method], "a merge of a merged PR");
-            return Effect.succeed({ kind: "merged", sha: done });
+            throw new Violation(`a merge of a merged PR: #${number} at ${sha}`);
           }
           const waiting = [...self.pendingMerges].find(
             ([, m]) => m.number === number && m.sha === sha,
@@ -837,17 +855,14 @@ export class Fake {
           }
           s.repoLabels.push(label.name);
         }),
-      // GitHub's labels are a set: one put on twice is on once. The Rust's fake pushed it again,
-      // which no Rust test reached, and a write delivered twice after an eviction does.
+      // GitHub's labels are a set: one put on twice is on once, as a step tried again puts it.
+      // The Rust's fake pushed it again, which no Rust test reached. A write the loop repeats
+      // needlessly still shows in the write log the crash sweep compares.
       addLabel: (_, number, label) =>
         ok(() => {
           const pr = s.prs.get(number);
           if (pr !== undefined) {
-            if (pr.labels.includes(label)) {
-              self.violation("addLabel", [number, label], "a label added twice");
-              return;
-            }
-            pr.labels = [...pr.labels, label];
+            if (!pr.labels.includes(label)) pr.labels = [...pr.labels, label];
             return;
           }
           const labels = s.draftLabels.get(number) ?? [];

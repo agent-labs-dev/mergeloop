@@ -1512,9 +1512,8 @@ describe("loop_tests", () => {
         const run = Run.new(
           new Fake((s) => {
             s.addPr(1);
-            const pr = s.pr(1);
-            pr.labels = [label];
-            pr.headRefOid = currentHead;
+            s.pr(1).labels = [label];
+            s.push(1, currentHead);
             s.required = ["ci", "heavy"];
             s.checks.set("ci", check);
             s.checks.set("preview", "Pending");
@@ -1526,9 +1525,7 @@ describe("loop_tests", () => {
             if (oldHead !== undefined) {
               yield* seed((yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead));
             }
-            // Queued again, it joins on this tick, as the Rust's read did. Its labels are the
-            // tick's own to write, after an intent it commits first, so an eviction between them
-            // repeats them.
+            // Queued again, it joins on this tick, as the Rust's read did.
             yield* run.tick();
             // The tick then runs its job, which waits for `heavy` until it is ejected again.
             const kinds = yield* run.kinds(1);
@@ -1549,9 +1546,10 @@ describe("loop_tests", () => {
       Run.new(
         new Fake((s) => {
           s.addPr(1);
-          const pr = s.pr(1);
-          pr.labels = [FAILED];
-          pr.headRefOid = "new";
+          s.pr(1).labels = [FAILED];
+          // The Rust's fake set the PR's head alone; the re-queue reads the branch's, as a push
+          // moves both.
+          s.push(1, "new");
           s.required = ["ci", "heavy"];
           s.checks.set("ci", "Passed");
           s.queuedWorkflows.push("new");

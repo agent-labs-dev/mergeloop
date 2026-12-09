@@ -88,7 +88,7 @@ export const TABLE_COLUMNS = {
   lane_runs: ["trunk", "run", "version"],
   jobs: ["id", "trunk", "pr", "spec", "started_at", "deadline", "started", "result", "finished_at"],
   outbox: ["seq", "pr", "op", "attempts", "next_at", "at"],
-  parked: ["pr", "trunk", "head", "label", "at"],
+  merged_recently: ["pr", "until"],
   job_errors: ["trunk", "pr", "since"],
   sticky_comments: ["pr", "comment_id"],
 } as const;

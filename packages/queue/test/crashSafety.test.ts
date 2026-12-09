@@ -5,8 +5,9 @@
 // it, and once just after it, and must leave GitHub, its write log, the events, the exits and the
 // lanes as the whole run did, with no write left, no merge pending, and no wakeup but the next
 // tick. An eviction after a call may repeat that one call once, as GitHub took it and its answer
-// was lost; nothing else may repeat. The fake fails on a label created or added twice, a merge of
-// a merged PR, a merge asked again while pending, and a second status comment.
+// was lost; nothing else may repeat. The fake fails on a label created twice, a merge asked again
+// while pending, and a second status comment; and on a merge of a merged PR even after an eviction,
+// as the loop asks whether its merge landed before it asks for it again.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Queue, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -31,7 +32,35 @@ interface Scenario {
    * only each PR's own history, and its own writes, are compared in order.
    */
   readonly lanes?: boolean;
+  /**
+   * A known gap, as the Rust's: an eviction between a step's label writes and its commit leaves
+   * what the Rust's crash there leaves. A cut that `ends` so must have been cut in that window,
+   * with `write` among the calls since the last commit, and must end exactly as `check` says;
+   * every other cut ends as the whole run.
+   */
+  readonly gap?: {
+    readonly write: ReadonlyArray<unknown>;
+    readonly ends: (run: Run) => Effect.Effect<boolean, unknown, Env>;
+    readonly check: (run: Run) => Effect.Effect<void, unknown, Env>;
+  };
 }
+
+/** An ejection's labels written, its commit cut: the replay reads the PR as a person's removal. */
+const ejectedReadAsCancelled = {
+  write: ["removeLabel", 1, TRIGGER],
+  ends: (run: Run) => Effect.map(run.kinds(1), (kinds) => kinds.includes("cancelled")),
+  check: (run: Run) =>
+    Effect.gen(function* () {
+      expect(yield* run.exits()).toEqual([[1, "cancelled", "PR 1"]]);
+      expect(run.labels(1)).toEqual([FAILED]);
+      expect(run.commentsOn(1).at(-1)).toBe(
+        "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
+      );
+      // The mark committed before the labels: a green new head still queues it again.
+      const mark = yield* (yield* RepoStore).labelHead(1, `retry-checks:${FAILED}`);
+      expect(mark).toEqual(Option.some("pr-1-r1"));
+    }),
+};
 
 const MIN = 60_000;
 
@@ -88,6 +117,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         }),
       ),
     check: (run) => Effect.sync(() => expect(run.labels(1)).toEqual([FAILED])),
+    gap: ejectedReadAsCancelled,
   },
   {
     name: "aLabelRemovedWhileTheRebaseRunsCancelsTheJob",
@@ -150,6 +180,17 @@ const scenarios: ReadonlyArray<Scenario> = [
         expect(run.merged()).toEqual([1]);
         expect(run.gh.writes("addLabel")).toEqual([[1, TRIGGER]]);
       }),
+    // The trigger label on, the tick's commit cut: the next tick reads it queued, as the Rust's
+    // after a crash there, with no word of why, and the failed label still on if it was.
+    gap: {
+      write: ["addLabel", 1, TRIGGER],
+      ends: (run) => Effect.map(run.kinds(1), (kinds) => !kinds.includes("requeued")),
+      check: (run) =>
+        Effect.sync(() => {
+          expect(run.merged()).toEqual([1]);
+          expect(run.commentsOn(1).some((c) => c.startsWith("CI on the new head"))).toBe(false);
+        }),
+    },
   },
   {
     name: "aRunLostWhileItsMergeIsPendingSeesItThrough",
@@ -194,7 +235,7 @@ const scenarios: ReadonlyArray<Scenario> = [
       }),
   },
   {
-    name: "anEjectionGitHubKeepsRefusingIsParked",
+    name: "anEjectionGitHubRefusesOnceIsWrittenAtTheNextPoll",
     make: () =>
       Run.new(
         new Fake((s) => {
@@ -202,33 +243,31 @@ const scenarios: ReadonlyArray<Scenario> = [
           s.addPr(1);
           s.required = ["ci"];
           s.checks.set("ci", "Failed");
-          s.failingAlways = ["removeLabel"];
+          s.failNext = ["removeLabel"];
         }),
       ),
     check: (run) =>
       Effect.gen(function* () {
-        expect(run.labels(1)).toEqual([TRIGGER]);
-        expect(yield* run.kinds(1)).toContain("parked");
-        expect((yield* (yield* QueueStore).parked).map((p) => p.pr)).toEqual([1]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
       }),
+    gap: ejectedReadAsCancelled,
   },
   {
-    name: "aReQueueHalfWrittenIsFinished",
+    name: "aMergedPrsLabelsGitHubRefusesOnceComeOffAtTheNextPoll",
     make: () =>
       Run.new(
         new Fake((s) => {
           s.addPr(1);
-          s.pr(1).labels = [FAILED];
-          s.push(1, "new");
           s.failNext = ["removeLabel"];
         }),
       ),
-    seed: () =>
-      Effect.flatMap(RepoStore, (store) => store.setLabelHead(1, `retry-checks:${FAILED}`, "old")),
     check: (run) =>
       Effect.gen(function* () {
         expect(run.merged()).toEqual([1]);
-        expect(yield* run.kinds(1)).toContain("requeued");
+        expect(run.labels(1)).toEqual([]);
+        expect(run.gh.writes("merge")).toHaveLength(1);
+        expect((yield* run.kinds(1)).filter((k) => k === "merged")).toEqual(["merged"]);
       }),
   },
   {
@@ -296,7 +335,7 @@ const outcome = (run: Run) =>
       lane: yield* run.lane(),
       runs: yield* q.runs,
       outbox: (yield* q.outbox(100)).length,
-      parked: yield* q.parked,
+      remembered: yield* q.mergedRecently(0),
       // Every job row, started or not: one written outside its commit shows as one more.
       jobs: (yield* (yield* SqlClient.SqlClient)<{
         id: string;
@@ -351,7 +390,15 @@ const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, checked 
       yield* run.webhook();
       yield* run.quiet();
       if (checked && scenario.check !== undefined) yield* scenario.check(run);
-      return { run, outcome: yield* outcome(run) };
+      const gap = scenario.gap;
+      const gapped = gap !== undefined && (yield* gap.ends(run));
+      if (gap !== undefined && gapped) {
+        expect(run.repeatable, "a gap's outcome, cut outside its window").toContain(
+          JSON.stringify(gap.write),
+        );
+        yield* gap.check(run);
+      }
+      return { run, gapped, outcome: yield* outcome(run) };
     }),
     run.layer,
   );
@@ -359,8 +406,13 @@ const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, checked 
 
 type Played = Effect.Success<ReturnType<typeof play>>;
 
-/** `cut` against `whole`: the same, but for the calls its evictions let repeat. */
+/**
+ * `cut` against `whole`: the same, but for the calls its evictions let repeat; or, cut in a known
+ * gap's window, as `play` checked it.
+ */
 const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
+  expect(whole.gapped, "the whole run in a gap").toBe(false);
+  if (cut.gapped) return;
   const repeatable = cut.run.repeatable;
   // A status comment repeated is a comment posted again, as the fake keeps them.
   const comments = withoutRepeats(
@@ -565,27 +617,6 @@ describe("crash safety", () => {
     return Effect.provide(
       Effect.gen(function* () {
         yield* run.drain();
-        expect(run.merged()).toEqual([1, 2]);
-        expect(yield* run.kinds(1)).toContain("write-dropped");
-        expect((yield* (yield* QueueStore).outbox(10)).length).toBe(0);
-      }),
-      run.layer,
-    );
-  });
-
-  it.effect("aMergedPrsLabelWriteGitHubKeepsRefusingWedgesNothing", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addPr(1);
-        s.addPr(2);
-        s.failingAlways = ["removeLabel"];
-      }),
-    );
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* run.drain();
-        // A merged PR's labels are read back by no one: dropped, the next PR merges, and nothing
-        // is left to make.
         expect(run.merged()).toEqual([1, 2]);
         expect(yield* run.kinds(1)).toContain("write-dropped");
         expect((yield* (yield* QueueStore).outbox(10)).length).toBe(0);

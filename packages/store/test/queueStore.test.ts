@@ -132,19 +132,20 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("aParkedPrStaysUntilUnparked", () =>
+  it.effect("aMergeIsRememberedUntilItsTimeAndThenForgotten", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;
-      expect(yield* q.parked).toEqual([]);
-      yield* q.park({ pr: 2, trunk: "main", head: "h2", label: "mergeloop" }, T0);
-      yield* q.park({ pr: 1, trunk: "main", head: "h1", label: "mergeloop" }, T0);
-      yield* q.park({ pr: 2, trunk: "release", head: "h3", label: "mergeloop" }, T0 + 1);
-      expect(yield* q.parked).toEqual([
-        { pr: 1, trunk: "main", head: "h1", label: "mergeloop" },
-        { pr: 2, trunk: "release", head: "h3", label: "mergeloop" },
-      ]);
-      yield* q.unpark(1);
-      expect((yield* q.parked).map((p) => p.pr)).toEqual([2]);
+      expect(yield* q.mergedRecently(T0)).toEqual([]);
+      yield* q.rememberMerged(2, T0 + 10);
+      yield* q.rememberMerged(1, T0 + 5);
+      // Remembered again, it keeps the later time.
+      yield* q.rememberMerged(2, T0 + 3);
+      expect(yield* q.mergedRecently(T0)).toEqual([1, 2]);
+      expect(yield* q.mergedRecently(T0 + 5)).toEqual([2]);
+      expect(yield* q.forgetMerged(T0 + 5)).toBe(1);
+      expect(yield* q.mergedRecently(T0)).toEqual([2]);
+      expect(yield* q.forgetMerged(T0 + 10)).toBe(1);
+      expect(yield* q.mergedRecently(T0)).toEqual([]);
     }).pipe(Effect.provide(Stores)),
   );
 

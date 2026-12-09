@@ -9,12 +9,13 @@
 // - GitHub's rate limit is the repo's: `rate_limit_until` in meta, written in the transaction of
 //   what hit it, a step's or a delivery's. Until then nothing runs, nothing is delivered, and the
 //   alarm is no sooner.
-// - Nothing waits on the outbox: a PR's membership labels are its step's own to write.
+// - Nothing waits on the outbox: a PR's membership labels are written by the step that decides
+//   them, before it commits, as the Rust writes them before it saves.
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
-import type { PrNumber, RepoName } from "@mergeloop/core";
+import type { RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -101,11 +102,6 @@ export class Queue extends Context.Service<
     readonly wake: Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
-    /**
-     * A person put `label` on PR `pr`, as GitHub's `labeled` webhook tells: a PR parked because
-     * GitHub refused its labels is taken in again, though no tick saw the label come off.
-     */
-    readonly labeled: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -285,15 +281,6 @@ export class Queue extends Context.Service<
           wake: Effect.flatMap(Clock.currentTimeMillis, (now) =>
             store.transaction(q.armBy(WAKE, now)),
           ),
-          labeled: (pr, label) =>
-            store.transaction(
-              Effect.gen(function* () {
-                const parked = (yield* q.parked).find((p) => p.pr === pr && p.label === label);
-                if (parked === undefined) return;
-                yield* q.unpark(pr);
-                yield* q.armBy(WAKE, yield* Clock.currentTimeMillis);
-              }),
-            ),
           jobFinished: (id, result) =>
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;

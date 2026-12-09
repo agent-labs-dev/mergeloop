@@ -1649,6 +1649,78 @@
     "repo": null
   },
   {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "installation target renamed",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the zero 0e400",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the zero 0e309",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the zero 1e-2147483647",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the zero 0e-2147483648",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the zero 0.0e999",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
     "json": false,
     "name": "an empty body"
   },

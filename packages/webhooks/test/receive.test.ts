@@ -23,7 +23,8 @@ import { BASE, bytes, deliver, headers, SECRET, world } from "./support.ts";
 /** The Rust's `DELIVERY`, with the repository's id, which every delivery GitHub sends has. */
 const DELIVERY = `{"action":"labeled",${BASE}}`;
 
-const push = (ref: string, commits: string) => `{"ref":"${ref}",${BASE},"commits":[${commits}]}`;
+const push = (ref: string, commits: string) =>
+  `{"ref":"${ref}","forced":false,"created":false,"deleted":false,${BASE},"commits":[${commits}]}`;
 const ADDED = '{"added":[".mergeloop/mergeloop.yml"],"removed":[],"modified":[]}';
 const REMOVED = '{"added":[],"removed":[".mergeloop/mergeloop.yml"],"modified":[]}';
 const LEGACY_REMOVED = '{"added":[],"removed":[".mergepatrol/mergepatrol.yml"],"modified":[]}';

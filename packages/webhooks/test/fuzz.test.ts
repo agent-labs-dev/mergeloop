@@ -69,11 +69,15 @@ const at = (v: Json | undefined, ...path: ReadonlyArray<string>): Json | undefin
 /** As a slot reads it. */
 const slotOf = (v: Json | undefined): Slot => {
   if (v === undefined || v === null) return null;
-  if (typeof v === "string") return v;
+  if (typeof v === "string" || typeof v === "boolean") return v;
   if (typeof v === "number")
     return Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0) ? v : OTHER;
   return OTHER;
 };
+
+/** As a slot of no room for text reads it (ids, numbers, a push's flags): only `""` fits. */
+const numberSlotOf = (v: Json | undefined): Slot =>
+  typeof v === "string" && v !== "" ? OTHER : slotOf(v);
 
 const reference = (body: Uint8Array): Payload | undefined => {
   let text: string;
@@ -106,12 +110,16 @@ const reference = (body: Uint8Array): Payload | undefined => {
     action: slotOf(at(root, "action")),
     ref: slotOf(at(root, "ref")),
     sha: slotOf(at(root, "sha")),
-    installationId: slotOf(at(root, "installation", "id")),
-    repoId: slotOf(at(root, "repository", "id")),
+    installationId: numberSlotOf(at(root, "installation", "id")),
+    repoId: numberSlotOf(at(root, "repository", "id")),
     fullName: slotOf(at(root, "repository", "full_name")),
     defaultBranch: slotOf(at(root, "repository", "default_branch")),
+    forced: numberSlotOf(at(root, "forced")),
+    created: numberSlotOf(at(root, "created")),
+    deleted: numberSlotOf(at(root, "deleted")),
+    commitCount: Array.isArray(commits) ? commits.length : undefined,
     configTouches: touches,
-    prNumber: slotOf(at(root, "pull_request", "number")),
+    prNumber: numberSlotOf(at(root, "pull_request", "number")),
     prState: slotOf(at(root, "pull_request", "state")),
     headSha: slotOf(at(root, "pull_request", "head", "sha")),
     headRepo: slotOf(at(root, "pull_request", "head", "repo", "full_name")),
@@ -120,7 +128,7 @@ const reference = (body: Uint8Array): Payload | undefined => {
     suiteSha: slotOf(at(root, "check_suite", "head_sha")),
     suitePrs: Array.isArray(prs)
       ? prs
-          .map((p) => slotOf(at(p, "number")))
+          .map((p) => numberSlotOf(at(p, "number")))
           .filter((n): n is number => typeof n === "number")
           .slice(0, MAX_SUITE_PRS)
       : [],
@@ -138,6 +146,9 @@ const random = (seed: number) => {
 };
 
 const KEYS = [
+  "forced",
+  "created",
+  "deleted",
   "action",
   "ref",
   "sha",
@@ -235,6 +246,9 @@ const RICH = enc.encode(
     action: "labeled",
     ref: "refs/heads/main",
     sha: "abc123",
+    forced: false,
+    created: false,
+    deleted: true,
     installation: { id: 7 },
     repository: { id: 42, full_name: "o/r", default_branch: "main" },
     commits: [

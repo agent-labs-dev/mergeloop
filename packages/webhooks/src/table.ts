@@ -107,8 +107,45 @@ const forkLabeled = (p: Payload): ForkLabeled | undefined => {
 /** The repository events the queue reads its settings again for. */
 const SETTINGS_ACTIONS = new Set(["edited", "privatized", "publicized"]);
 
-/** The repository events that ask for the repository's record to be read again. */
-const REPOSITORY_REREADS = new Set(["renamed", "transferred", "deleted"]);
+/**
+ * The repository events that ask for the repository's record to be read again: its name, its
+ * installation, whether it is there, its default branch and its visibility are all stored.
+ */
+const REPOSITORY_REREADS = new Set([
+  "renamed",
+  "transferred",
+  "deleted",
+  "edited",
+  "privatized",
+  "publicized",
+]);
+
+/** GitHub's cap on a push's `commits`: a list this long may not hold every commit pushed. */
+export const PUSH_COMMITS_CAP = 2048;
+
+/**
+ * The push rule, in one place: a push asks for its repository to be read again unless the payload
+ * itself shows the config file untouched. It shows that for a push to another branch than the
+ * default, both names readable; or for a push to the default branch that says it was not forced
+ * and neither created nor deleted the branch, and lists 1 to `PUSH_COMMITS_CAP` - 1 commits,
+ * none touching a config path. Anything it cannot tell asks: asking is a set, and cheap.
+ */
+export const pushLeavesConfig = (p: Payload): boolean => {
+  const def = str(p.defaultBranch);
+  const ref = str(p.ref);
+  if (def === undefined || ref === undefined) return false;
+  if (ref !== `refs/heads/${def}`) return true;
+  return (
+    p.forced === false &&
+    p.created === false &&
+    p.deleted === false &&
+    p.commitCount !== undefined &&
+    p.commitCount > 0 &&
+    p.commitCount < PUSH_COMMITS_CAP &&
+    p.configTouches !== undefined &&
+    p.configTouches.every((t) => t === null)
+  );
+};
 
 /** The installation events that ask for the installation to be read again: all GitHub sends. */
 const INSTALLATION_REREADS = new Set([
@@ -137,11 +174,9 @@ export const TABLE: { readonly [event: string]: Row } = {
         trunk ? { kind: "repo" } : undefined,
       ];
     },
-    // A push to the default branch that touches a config path: whether the repo has the file.
+    // Whether the repo has the config file: unless the push shows it untouched.
     rereads: (p, installationId, repoId) =>
-      toDefaultBranch(p) && p.configTouches?.some((t) => t !== null) === true
-        ? repository(installationId, repoId)
-        : [],
+      pushLeavesConfig(p) ? [] : repository(installationId, repoId),
   },
   // A PR that joins or leaves a stack changes the stack, of whichever PR.
   pull_request: {
@@ -190,6 +225,11 @@ export const TABLE: { readonly [event: string]: Row } = {
       INSTALLATION_REREADS.has(str(p.action) ?? "")
         ? [{ kind: "installation", installationId }]
         : [],
+  },
+  // The account renamed: its name is in every repository's name, read again.
+  installation_target: {
+    rereads: (p, installationId) =>
+      str(p.action) === "renamed" ? [{ kind: "installation", installationId }] : [],
   },
   // Repositories added to or taken out of the installation: which it has, read again. One
   // request, however many the delivery lists.

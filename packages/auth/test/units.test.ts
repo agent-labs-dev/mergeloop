@@ -462,18 +462,15 @@ describe("seen at its cap", () => {
     }),
   );
 
-  it.effect("aStampNeverGoesBelowTheLastOneGiven", () =>
+  it.effect("aClockThatWentBackStampsFromTheNewTime", () =>
     Effect.gen(function* () {
       const r = recent<number>();
       yield* TestClock.setTime(10_000);
       yield* r.put("a", 1);
-      // The clock goes back: the next stamp is the last one, so the order stays the order of time.
+      // The clock goes back: what was known is forgotten, and the next stamp is the clock's.
       yield* TestClock.setTime(4_000);
       yield* r.put("b", 2);
-      expect(r.entries()).toEqual([
-        { key: "a", at: 10_000 },
-        { key: "b", at: 10_000 },
-      ]);
+      expect(r.entries()).toEqual([{ key: "b", at: 4_000 }]);
     }),
   );
 });

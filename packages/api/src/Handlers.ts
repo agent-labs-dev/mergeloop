@@ -12,6 +12,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type { PullsGroup, QueueGroup, ReposGroup, SettingsGroup } from "./Api/Api.ts";
 import type { AuthGroup } from "./Api/Auth.ts";
 import type { BillingGroup } from "./Api/Billing.ts";
@@ -24,7 +25,7 @@ import type { AgentReviewGroup, ReviewSettingsGroup } from "./Api/Review.ts";
 import type { ReviewStatsGroup } from "./Api/ReviewStats.ts";
 import type { V1Group } from "./Api/V1.ts";
 import type { WebhooksGroup } from "./Api/Webhook.ts";
-import { type ApiError, NotImplemented } from "./Errors.ts";
+import { type ApiError, NotFound, NotImplemented } from "./Errors.ts";
 import { RoutesApi } from "./Routes.ts";
 import type { SystemGroup } from "./System.ts";
 
@@ -139,7 +140,29 @@ interface Handlers {
 }
 
 /**
- * The group's routes, answered by its port. Typed by the port's shape, which `Port` derives
+ * The mark of a tool call: its request was made in process by the MCP server, for `tool`, not
+ * sent by a client. A handler, a rate limiter or a log reads it here, in context, where no
+ * client can set it: the request it is handed has no client's address, and as its URL the one
+ * its arguments make, for display only, never routed. `endpoint` is the route the call is for:
+ * `serve` runs a port only for it.
+ */
+export class ToolCall extends Context.Service<
+  ToolCall,
+  {
+    readonly tool: string;
+    readonly endpoint: HttpApiEndpoint.Top;
+    /** The URL the arguments make, as `percentEncode` writes each path parameter: for display. */
+    readonly url: string;
+  }
+>()("@mergeloop/api/ToolCall") {}
+
+/** The Rust's `oneshot` of a route that is not the one asked for: 404, nothing in it. */
+const notThisRoute = new NotFound({ message: "" });
+
+/**
+ * The group's routes, answered by its port. Each route's handler checks the endpoint the route
+ * was built from, which Effect hands it with the request: in a tool call, a route built for any
+ * endpoint but the call's answers 404 and runs no port. Typed by the port's shape, which `Port` derives
  * from the group: the builder's own types cannot follow a route list known only at runtime.
  */
 export const serve = <N extends GroupName>(
@@ -150,7 +173,16 @@ export const serve = <N extends GroupName>(
       PORTS[name] as unknown as Effect.Effect<Record<string, (request: unknown) => unknown>>,
       (port) =>
         endpointsOf(name).reduce(
-          (h, e) => h.handle(e.identifier, (request) => port[e.identifier]?.(request)),
+          (h, e) =>
+            h.handle(e.identifier, (request) =>
+              Effect.flatMap(Effect.serviceOption(ToolCall), (call) =>
+                Option.isSome(call) &&
+                (call.value.endpoint !== e ||
+                  (request as { readonly endpoint?: unknown }).endpoint !== e)
+                  ? Effect.fail(notThisRoute)
+                  : (port[e.identifier]?.(request) as Effect.Effect<unknown>),
+              ),
+            ),
           handlers,
         ),
     );

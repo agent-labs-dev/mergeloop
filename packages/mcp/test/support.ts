@@ -3,8 +3,8 @@
 // faked, the clock at `T0`. A group's port is a spy unless the test gives it one: each route
 // answers `spied`, and the spy keeps what it decoded.
 
-import { ApiErrors, Body } from "@mergeloop/api/errors";
-import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
+import { ApiErrors, Body, BodyLimit, bodyText } from "@mergeloop/api/errors";
+import { type GroupName, notImplemented, PORTS, ToolCall } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as Effect from "effect/Effect";
@@ -16,9 +16,10 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import { type Options, world } from "../../auth/test/support.ts";
-import { McpAuth, serving } from "../src/index.ts";
+import { handlersWithoutMcp, McpAuth, serving } from "../src/index.ts";
 
 export { bearer, session, T0 } from "../../auth/test/support.ts";
 
@@ -34,6 +35,17 @@ export interface Spied {
   readonly rawQuery: unknown;
   /** The body as the route was handed it, before decoding. */
   readonly rawBody: string;
+  /** The request as the handler saw it. */
+  readonly seen: {
+    readonly method: string;
+    readonly url: string;
+    readonly originalUrl: string;
+    readonly headers: Record<string, string>;
+    readonly remoteAddress: Option.Option<string>;
+    readonly protocol: string | undefined;
+  };
+  /** The tool call's mark, when the call is one. */
+  readonly toolCall: Option.Option<{ readonly tool: string; readonly url: string }>;
 }
 
 const platform = Layer.mergeAll(
@@ -61,7 +73,19 @@ const spyPort = (name: string, calls: Array<Spied>) =>
       }) =>
         Effect.gen(function* () {
           const rawQuery = yield* HttpServerRequest.ParsedSearchParams;
-          const rawBody = yield* Effect.orDie(request.request.text);
+          // As a handler reads a body: past the route's limit, a 413.
+          const rawBody = yield* bodyText(request.request);
+          const r = request.request;
+          const seen = {
+            method: r.method,
+            url: r.url,
+            originalUrl: r.originalUrl,
+            headers: { ...r.headers },
+            remoteAddress: r.remoteAddress,
+            protocol: (r as { readonly protocol?: string }).protocol,
+          };
+          const mark = yield* Effect.serviceOption(ToolCall);
+          const toolCall = Option.map(mark, (m) => ({ tool: m.tool, url: m.url }));
           calls.push({
             group: name,
             endpoint: e.identifier,
@@ -71,6 +95,8 @@ const spyPort = (name: string, calls: Array<Spied>) =>
             authorization: request.request.headers.authorization,
             rawQuery,
             rawBody,
+            seen,
+            toolCall,
           });
           return HttpServerResponse.text("spied");
         }),
@@ -98,7 +124,12 @@ export const app = (options: AppOptions = {}) => {
           : (Layer.succeed(PORTS[n] as never, spyPort(n, calls) as never) as Layer.Layer<never>)),
     )
     .reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
-  const middlewares = Layer.mergeAll(ApiErrors.layer, Body.layer, CallerMiddleware.layer);
+  const middlewares = Layer.mergeAll(
+    ApiErrors.layer,
+    Body.layer,
+    BodyLimit.layer,
+    CallerMiddleware.layer,
+  );
   const routes = HttpApiBuilder.layer(RoutesApi).pipe(
     Layer.provide(serving({ version: "0.1.0" })),
     Layer.provide(McpAuth.layer),
@@ -107,13 +138,18 @@ export const app = (options: AppOptions = {}) => {
     Layer.provide(platform),
   );
   /** Answers `request` as the Worker would. */
-  const fetch = (request: Request) =>
+  /** Answers `request` as the Worker would; `from` sets what the platform would of the client. */
+  const fetch = (
+    request: Request,
+    from: (r: HttpServerRequest.HttpServerRequest) => HttpServerRequest.HttpServerRequest = (r) =>
+      r,
+  ) =>
     Effect.gen(function* () {
       const handler = yield* HttpRouter.toHttpEffect(routes as Layer.Layer<never, never, never>);
       const response = yield* handler.pipe(
         Effect.provideService(
           HttpServerRequest.HttpServerRequest,
-          HttpServerRequest.fromWeb(request),
+          from(HttpServerRequest.fromWeb(request)),
         ),
         Effect.scoped,
       );
@@ -124,7 +160,12 @@ export const app = (options: AppOptions = {}) => {
         text: yield* Effect.promise(() => web.text()),
       };
     }).pipe(Effect.scoped);
-  return { ...w, calls, fetch };
+  /** The groups' handlers `Dispatch` runs, over these ports and middlewares. */
+  const handlers = handlersWithoutMcp.pipe(
+    Layer.provide(ports),
+    Layer.provide(middlewares),
+  ) as unknown as Layer.Layer<never, never, Layer.Success<typeof w.layer>>;
+  return { ...w, calls, fetch, handlers };
 };
 
 let ids = 0;

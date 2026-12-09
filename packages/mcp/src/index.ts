@@ -4,6 +4,8 @@ export * as Json from "./Json.ts";
 export * as Listing from "./Listing.ts";
 export {
   bearerOf,
+  type Callers,
+  callersFromAuth,
   Dispatch,
   handlersWithoutMcp,
   INSTRUCTIONS,

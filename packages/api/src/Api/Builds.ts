@@ -3,6 +3,7 @@
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import { group, tool } from "../Agent.ts";
 import { Body } from "../Errors.ts";
 import { BoolParam, InstallationId, U64, U64Param, WorkspaceParams } from "../Wire.ts";
@@ -114,6 +115,14 @@ const CLAIM = { claim: U64, daemon: optional(Schema.String) };
 
 /** `ClaimBuild`. */
 export const ClaimBuild = Schema.Struct({ daemon: optional(Schema.String) });
+/** No body at all, which `Option<Json<ClaimBuild>>` reads as `None`: JSON's codec reads it as `null`. */
+export const NoBody: Schema.Codec<undefined, null> = Schema.Null.pipe(
+  Schema.decodeTo(
+    Schema.Undefined,
+    SchemaTransformation.transform({ decode: () => undefined, encode: () => null }),
+  ),
+);
+
 /** `HeartbeatBuild`. */
 export const HeartbeatBuild = Schema.Struct({ ...CLAIM, stage: optional(BuildStageView) });
 /** `ReleaseBuild`. */
@@ -183,7 +192,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("claimBuild", "/api/w/:id/builds/claim", {
       params: WorkspaceParams,
-      payload: Schema.UndefinedOr(ClaimBuild),
+      payload: [ClaimBuild, NoBody],
       success: Schema.NullOr(ClaimedBuildView),
     })
       .middleware(Body)

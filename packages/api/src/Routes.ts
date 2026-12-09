@@ -15,7 +15,7 @@ import { AgentReviewGroup, ReviewSettingsGroup } from "./Api/Review.ts";
 import { ReviewStatsGroup } from "./Api/ReviewStats.ts";
 import { V1Group } from "./Api/V1.ts";
 import { WebhooksGroup } from "./Api/Webhook.ts";
-import { ApiErrors } from "./Errors.ts";
+import { ApiErrors, BodyLimit } from "./Errors.ts";
 import { SystemGroup } from "./System.ts";
 
 export * as ApiViews from "./Api/Api.ts";
@@ -70,7 +70,8 @@ export class RoutesApi extends HttpApi.make("MergeLoopApi")
   .add(ReviewSettingsGroup)
   .add(BuildsGroup)
   .add(BillingGroup)
-  .middleware(ApiErrors) {}
+  .middleware(ApiErrors)
+  .middleware(BodyLimit) {}
 
 /**
  * The typed client of `RoutesApi` at `baseUrl`, the dashboard's: each route a method, its

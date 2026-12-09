@@ -170,6 +170,17 @@ describe("the annotation is tool's and exempt's alone", () => {
       groups: { stray: HttpApiGroup.make("stray").add(forged) },
     });
     expect(rows.map((r) => Option.isNone(r.agent))).toEqual([true]);
+    // A forged tool is no tool: no listing, no call.
+    const tooled = HttpApiEndpoint.get("t", "/api/w/:id/t").annotate(Forged, {
+      _tag: "Tool",
+      name: "forged",
+      description: "",
+      effect: "reads",
+      args: {},
+      body: undefined,
+      unlisted: [],
+    });
+    expect(toolsOf({ groups: { g: HttpApiGroup.make("g").add(tooled) } })).toEqual([]);
   });
 });
 

@@ -10,7 +10,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { secureCookies } from "./config.ts";
 import { MANIFEST_COOKIE, MANIFEST_FLOW, SESSION_COOKIE, SETUP_SESSION } from "./constants.ts";
-import { constantTimeEqual, randomToken } from "./crypto.ts";
+import { constantTimeEqual, hash, randomToken } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, AuthRefused, describe, internal, refused, utcOf } from "./errors.ts";
 import {
@@ -27,6 +27,7 @@ import {
   readCookie,
   redirect,
   refusalReply,
+  sessionToken,
 } from "./http.ts";
 import { createSession, currentSession } from "./sessions.ts";
 
@@ -48,17 +49,23 @@ const isSetup = (s: Option.Option<{ readonly kind: { readonly _tag: string } }>)
 /**
  * `POST /api/setup/unlock`: the setup token, for a setup session of an hour.
  *
- * Differs on purpose: setup is done once the App exists, whatever this isolate's token. The
- * Rust forgets the token in the process that created the App; a Worker has many isolates, and
- * one that still holds it would open setup sessions to an instance that has its App.
+ * Differs on purpose: the token is the deploy's `MERGELOOP_SETUP_TOKEN`, the same on every
+ * isolate, and setup is done once the App exists in the vault, whatever the token. The Rust
+ * generates a token per process and forgets it in the one that created the App.
  */
 export const unlock = (d: Deps, body: unknown, now: number): Effect.Effect<Reply, AuthError> =>
   Effect.gen(function* () {
     const { token } = yield* decodeBody(UnlockBody, body);
-    const expected = yield* d.setupToken.expected;
-    const done = () => refused(409, "Setup is done. Sign in with GitHub.");
-    if (Option.isNone(expected)) return yield* done();
-    if (Option.isSome(yield* appCredentials(d))) return yield* done();
+    if (Option.isSome(yield* appCredentials(d))) {
+      return yield* refused(409, "Setup is done. Sign in with GitHub.");
+    }
+    const expected = d.setupToken.expected;
+    if (Option.isNone(expected)) {
+      return yield* refused(
+        409,
+        "Setup is off: set MERGELOOP_SETUP_TOKEN to a secret of your own and deploy again, then enter it here.",
+      );
+    }
     if (!constantTimeEqual(Str.trim(token), Redacted.value(expected.value))) {
       return yield* refused(403, "That is not the setup token.");
     }
@@ -140,16 +147,36 @@ export const manifestCallback = (
       return yield* bounce("the GitHub App already exists");
     const creds = yield* User.convertManifest(d.http, code).pipe(Effect.mapError(internal));
     const stored = Schema.encodeSync(Schema.fromJsonString(User.AppCredentials))(creds);
-    yield* d.vault
-      .set(Scope.instance, GITHUB_APP, Redacted.make(stored))
+    // The check above and this write are not one step: of two callbacks at once, both may pass
+    // it. The write is, and only the first stores its App.
+    const first = yield* d.vault
+      .setIfAbsent(Scope.instance, GITHUB_APP, Redacted.make(stored))
       .pipe(Effect.mapError(internal));
-    yield* d.setupToken.clear;
+    // Setup is over either way: the session that unlocked it ends.
+    yield* endSetupSession(d, headers);
+    if (!first) {
+      return yield* bounce(
+        `the GitHub App already exists: the one GitHub just created, ${creds.slug}, is unused and can be deleted in its owner's GitHub settings (${creds.htmlUrl})`,
+      );
+    }
     yield* Effect.logInfo("GitHub App created").pipe(Effect.annotateLogs({ app: creds.slug }));
+    const secure = secureCookies(d.config.publicUrl);
     return redirect(User.installUrl(creds), [
-      clearCookie(MANIFEST_COOKIE, secureCookies(d.config.publicUrl)),
+      clearCookie(MANIFEST_COOKIE, secure),
+      clearCookie(SESSION_COOKIE, secure),
     ]);
   }).pipe(Effect.catch((e: AuthError) => failed(e, now)));
 };
+
+/** Deletes the request's setup session: setup is over. */
+const endSetupSession = (d: Deps, headers: Headers): Effect.Effect<void, AuthError> =>
+  Option.match(sessionToken(headers), {
+    onNone: () => Effect.void,
+    onSome: (t) =>
+      Effect.flatMap(hash(Redacted.value(t)), (h) =>
+        d.sessions.delete(h).pipe(Effect.mapError(internal)),
+      ),
+  });
 
 /** Why a sign-in or the setup stopped, for the dashboard to show. */
 export const bounce = (message: string): AuthRefused => new AuthRefused({ status: 400, message });

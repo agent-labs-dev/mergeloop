@@ -4,8 +4,9 @@
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { User } from "@mergeloop/github";
-import { Vault } from "@mergeloop/vault";
+import { Vault, type VaultShape } from "@mergeloop/vault";
 import { Batch, migrate, primaryServices, type Session, Sessions } from "@mergeloop/workspace";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -56,7 +57,10 @@ export interface Options {
   /** The hosted App; `false` for none, self-hosted. Default: the App above. */
   readonly hostedApp?: User.AppCredentials | false;
   readonly publicUrl?: string;
+  /** `MERGELOOP_SETUP_TOKEN`, as the deploy sets it. Unset by default: setup is off. */
   readonly setupToken?: string;
+  /** Wraps the vault the flows see: to show them a store as another isolate left it. */
+  readonly vault?: (vault: VaultShape) => VaultShape;
   readonly pricing?: PricingView;
   /** GitHub's answer to each request. Default: 404. */
   readonly github?: (call: Call) => Scripted;
@@ -74,13 +78,21 @@ export const world = (options: Options = {}) => {
   );
   const db = Layer.effectDiscard(migrate).pipe(Layer.provideMerge(sqlite));
   const stores = primaryServices.pipe(Layer.provideMerge(db));
-  const vault = Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provideMerge(stores));
+  const real = Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provideMerge(stores));
+  const wrap = options.vault;
+  const vault =
+    wrap === undefined
+      ? real
+      : Layer.effect(Vault, Effect.map(Vault, wrap)).pipe(Layer.provideMerge(real));
+  const env = ConfigProvider.layer(
+    ConfigProvider.fromEnv({
+      env: options.setupToken === undefined ? {} : { MERGELOOP_SETUP_TOKEN: options.setupToken },
+    }),
+  );
   const hosted = options.hostedApp === undefined ? app : options.hostedApp;
   const base = Layer.mergeAll(
     Layer.fresh(Seen.layerMemory),
-    SetupToken.layerMemory(
-      Option.map(Option.fromNullishOr(options.setupToken), (t) => Redacted.make(t)),
-    ),
+    Layer.fresh(SetupToken.layerConfig),
     AuthConfig.make({
       publicUrl: options.publicUrl ?? "http://localhost:8080",
       ...(hosted === false ? {} : { hostedApp: hosted }),
@@ -92,6 +104,7 @@ export const world = (options: Options = {}) => {
   const layer = Layer.fresh(Auth.layer).pipe(
     Layer.provideMerge(base),
     Layer.provideMerge(Logger.layer([collect])),
+    Layer.provideMerge(env),
   );
   /** Runs `self` in this world at `T0`. */
   const run = <A, E>(self: Effect.Effect<A, E, Layer.Success<typeof layer>>) =>

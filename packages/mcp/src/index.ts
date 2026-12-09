@@ -1,0 +1,16 @@
+// The MCP server at `/mcp`, derived from `RoutesApi`: `crates/web/src/mcp.rs`.
+export * as Call from "./Call.ts";
+export * as Json from "./Json.ts";
+export * as Listing from "./Listing.ts";
+export {
+  appWithoutMcp,
+  bearerOf,
+  Dispatch,
+  INSTRUCTIONS,
+  layer,
+  type McpOptions,
+  make,
+  TOOLS,
+  toolList,
+  VERSIONS,
+} from "./Server.ts";

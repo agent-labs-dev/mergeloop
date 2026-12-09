@@ -7,13 +7,12 @@
 // answering 401 with where to sign in. Both go when the Worker builds `Auth` over its stores.
 import { Health } from "@mergeloop/api";
 import { MergeLoopDevApi, QueueStatus, StoreProbe } from "@mergeloop/api/dev";
-import { ApiErrors, Body } from "@mergeloop/api/errors";
+import { ApiErrors, Body, BodyLimit } from "@mergeloop/api/errors";
 import { notImplementedExcept, SystemHandlers } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { AuthRefused, CallerMiddleware, refusalReply, toResponse } from "@mergeloop/auth";
 import { RepoKey, RepoName } from "@mergeloop/core";
-import { McpAuth, serving } from "@mergeloop/mcp";
-import * as Config from "effect/Config";
+import { type Callers, McpAuth, serving } from "@mergeloop/mcp";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiError from "effect/http-api/HttpApiError";
@@ -43,6 +42,14 @@ const SystemLive = Layer.effect(
     }),
   ),
 );
+
+/**
+ * Who calls, while the Worker holds no sessions: no one. The route's caller and MCP's bearer
+ * come together (`Callers`), so real auth replaces both at once: `callersFromAuth`, over the
+ * Worker's `Auth`.
+ */
+export const NoSessions = (publicUrl: string): Layer.Layer<Callers> =>
+  Layer.mergeAll(NoCaller, NoBearer(publicUrl));
 
 /** No sessions yet: every request is one with no caller, refused as the Rust refuses it. */
 const NoCaller = Layer.succeed(
@@ -104,15 +111,6 @@ const DevLive = HttpApiBuilder.group(
   }),
 );
 
-/**
- * Where users reach MergeLoop: `MERGEPATROL_PUBLIC_URL` of the Rust, under the new name, with the
- * Rust's default; trailing slashes trimmed, as `AuthConfig` trims them.
- */
-export const publicUrlAtRuntime = Config.String("MERGELOOP_PUBLIC_URL").pipe(
-  Config.withDefault("http://localhost:8080"),
-  Config.map((url) => url.replace(/\/+$/, "")),
-);
-
 export interface ApiOptions {
   /** Whether `/api/dev/*` is served: only on a dev stack. */
   readonly devRoutes: boolean;
@@ -123,9 +121,9 @@ export interface ApiOptions {
 /** Every production group's routes, with the ports and middlewares they need but `Workspaces`. */
 export const Handlers = (options: ApiOptions) =>
   serving({ version: pkg.version }).pipe(
-    Layer.provide(NoBearer(options.publicUrl)),
     Layer.provide(Layer.mergeAll(SystemLive, notImplementedExcept("system", "mcp"))),
-    Layer.provide(Layer.mergeAll(ApiErrors.layer, Body.layer, NoCaller)),
+    Layer.provide(Layer.mergeAll(ApiErrors.layer, Body.layer, BodyLimit.layer)),
+    Layer.provide(NoSessions(options.publicUrl)),
   );
 
 /**

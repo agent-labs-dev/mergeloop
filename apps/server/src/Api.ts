@@ -9,7 +9,8 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Database } from "./Database.ts";
 import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
-import { ApiLive, publicUrlAtRuntime } from "./Http.ts";
+import { ApiLive } from "./Http.ts";
+import { PUBLIC_URL, publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
 import { Workspaces } from "./Workspaces.ts";
@@ -29,6 +30,12 @@ const devRoutes = Effect.gen(function* () {
   return yield* devRoutesAtRuntime;
 });
 
+/** As `devRoutes`: at plan, what the plan binds; running, what it bound. */
+const publicUrl = Effect.gen(function* () {
+  if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* publicUrlForStack(yield* stackIsDev);
+  return yield* publicUrlAtRuntime;
+});
+
 /**
  * The Worker: the API, and later MCP and webhooks. Its constructor runs at plan time and once
  * per isolate: it binds resources and builds the services and the HTTP app, so a request only
@@ -36,10 +43,16 @@ const devRoutes = Effect.gen(function* () {
  */
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
-  Effect.map(stackIsDev, (dev) => ({
-    main: import.meta.url,
-    env: { [DEV_ROUTES]: dev ? "true" : "false" },
-  })),
+  Effect.gen(function* () {
+    const dev = yield* stackIsDev;
+    return {
+      main: import.meta.url,
+      env: {
+        [DEV_ROUTES]: dev ? "true" : "false",
+        [PUBLIC_URL]: yield* publicUrlForStack(dev),
+      },
+    };
+  }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
     const sql = yield* SQL.D1(d1);
@@ -54,7 +67,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // Effect producing the handler would be run, and the app rebuilt, on every request.
     const fetch = yield* ApiLive({
       devRoutes: yield* devRoutes,
-      publicUrl: yield* publicUrlAtRuntime,
+      publicUrl: yield* publicUrl,
     }).pipe(Layer.provide(services), Layer.provide(Http.Platform), HttpRouter.toHttpEffect);
     return { fetch };
   }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),

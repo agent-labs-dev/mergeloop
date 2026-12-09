@@ -5,6 +5,7 @@ import { Health } from "@mergeloop/api";
 import { MergeLoopDevApi, type QueueStatus } from "@mergeloop/api/dev";
 import { RoutesApi } from "@mergeloop/api/routes";
 import * as Effect from "effect/Effect";
+import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Schedule from "effect/Schedule";
@@ -34,6 +35,16 @@ test(
     const prod = yield* HttpApiClient.make(RoutesApi, { baseUrl: url });
     const health = yield* prod.system.health();
     expect(health).toEqual(new Health({ version: pkg.version, workspaces: 0 }));
+
+    // The plan bound the dev stack's public URL, and the running Worker reads it: MCP's sign-in.
+    const mcp = yield* HttpClient.post(`${url}/mcp`, {
+      headers: { "content-type": "application/json" },
+      body: HttpBody.text('{"jsonrpc":"2.0","id":1,"method":"ping"}', "application/json"),
+    });
+    expect(mcp.status).toBe(401);
+    expect(mcp.headers["www-authenticate"]).toBe(
+      'Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource/mcp"',
+    );
 
     // A dev stack serves the dev routes.
     const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });

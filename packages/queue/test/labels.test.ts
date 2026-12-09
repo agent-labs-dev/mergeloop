@@ -174,7 +174,7 @@ describe("who is in the queue", () => {
   });
 
   // The Rust's way with a re-queue half written: the trigger label went on, the failed one did not
-  // come off. The PR is queued as GitHub shows it, with both, and the failed label stays.
+  // come off. The PR is queued as GitHub shows it, with both, until it merges.
   it.effect("aReQueueHalfWrittenIsQueuedAsGitHubShowsIt", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -193,7 +193,8 @@ describe("who is in the queue", () => {
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1]);
-        expect(run.labels(1)).toEqual([FAILED]);
+        // The merge takes the failed label off with the others.
+        expect(run.labels(1)).toEqual([]);
         expect(yield* run.kinds(1)).not.toContain("requeued");
       }),
     );

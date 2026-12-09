@@ -113,9 +113,11 @@ describe("QueueStore", () => {
       yield* q.enqueue({ pr: 1, op: "body" }, T0);
       yield* q.enqueue({ pr: 1, op: "b", replaces: "comment" }, T0);
       yield* q.enqueue({ pr: 2, op: "other", replaces: "comment" }, T0);
-      // `a` failed and waits; `b` was never tried: only `a` gives way to `c`.
-      const [first] = yield* q.outbox(1);
-      yield* q.retry(first?.seq ?? 0, T0 + 30);
+      // `a`, `body` and #2's `other` failed and wait; `b` was never tried. Only `a` is #1's of the
+      // key that failed: it alone gives way to `c`.
+      for (const e of yield* q.outbox(10)) {
+        if (e.op !== "b") yield* q.retry(e.seq, T0 + 30);
+      }
       yield* q.enqueue({ pr: 1, op: "c", replaces: "comment" }, T0 + 1);
       expect((yield* q.outbox(10)).map((o) => [o.pr, o.op])).toEqual([
         [1, "body"],
@@ -186,20 +188,6 @@ describe("QueueStore", () => {
       expect(yield* q.stickyComment(1)).toEqual(Option.none());
       expect(yield* q.stickyComment(2)).toEqual(Option.some(102));
       expect(yield* q.stickyComment(3)).toEqual(Option.some(103));
-    }).pipe(Effect.provide(Stores)),
-  );
-
-  it.effect("labelHeadsUnderAPrefixGoForPrsNotKept", () =>
-    Effect.gen(function* () {
-      const q = yield* QueueStore;
-      const store = yield* RepoStore;
-      yield* store.setLabelHead(1, "retry-checks:f", "a");
-      yield* store.setLabelHead(2, "retry-checks:f", "b");
-      yield* store.setLabelHead(2, "mergeloop", "c");
-      expect(yield* q.pruneLabelHeads("retry-checks:", [1])).toBe(1);
-      expect(yield* store.labelHead(1, "retry-checks:f")).toEqual(Option.some("a"));
-      expect(yield* store.labelHead(2, "retry-checks:f")).toEqual(Option.none());
-      expect(yield* store.labelHead(2, "mergeloop")).toEqual(Option.some("c"));
     }).pipe(Effect.provide(Stores)),
   );
 

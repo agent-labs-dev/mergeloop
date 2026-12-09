@@ -8,13 +8,14 @@
 // a repo because its lanes shared a git cache on disk, which a Durable Object has not.
 //
 // Who is in the queue is the Rust's to say: GitHub's labels, read fresh at each read of the repo.
-// Every open PR with the trigger label is in, whatever else it carries, but one the queue merged
-// within `MERGED_FOR`, as a read may lag the merge. The queue writes its labels where the Rust
-// does, before the step commits as the Rust's before it saves: an ejection's, a merge's clean-up,
-// a cancel's, a re-queue's. A write GitHub refuses fails the step, which commits nothing, and its
-// lane tries the step again at its next poll from what the last step committed (`LabelsRefused`):
-// what the job found is kept, and the step decides again from GitHub as it is then. A re-queue's
-// write GitHub refuses skips its PR for that tick. GitHub's rate limit is the repo's, as ever.
+// Every open PR with the trigger label is in, whatever else it carries, but one the queue saw
+// merged within `MERGED_FOR`, as a read may lag a merge: nothing reads that PR's labels. The queue
+// writes its labels where the Rust does, before the step commits as the Rust's before it saves: an
+// ejection's, a merge's clean-up, a cancel's, a re-queue's. A write GitHub refuses fails the step,
+// which commits nothing, and its lane tries the step again at its next poll from what the last
+// step committed (`LabelsRefused`): what the job found is kept, and the step decides again from
+// GitHub as it is then. A re-queue's read or write GitHub fails skips its PR for that tick. A head
+// a decision is made on is read as Rust's `pr_head` reads it. GitHub's rate limit is the repo's.
 //
 // Known gaps, as the Rust's, each shown by a test:
 // - An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again each
@@ -22,15 +23,29 @@
 // - So does a merge whose clean-up GitHub keeps refusing (`labels.test.ts`, gap 2).
 // - A re-queue GitHub keeps refusing is tried at every tick for as long as it refuses, and nobody
 //   is told (`labels.test.ts`, gap 3). The Rust failed the tick for every trunk.
-// - A re-queue half written, the trigger label on and the failed one not off, is queued with both,
-//   and the failed label stays (`labels.test.ts`).
+// - A re-queue half written, the trigger label on and the failed one not off, is queued with both
+//   until it merges (`labels.test.ts`).
 // - An eviction between an ejection's labels and its commit: the step's replay finds the trigger
 //   label off and takes it for a person's, so the PR leaves cancelled, saying its label was
 //   removed. The Rust's crash there leaves it dequeued, saying the same. Its retry mark is kept
 //   (`crashSafety.test.ts`, `ejectedReadAsCancelled`).
 // - An eviction between a re-queue's labels and the tick's commit: queued without the comment
-//   that says why, with the failed label on if it was cut between the two (`crashSafety.test.ts`,
-//   `aFailedPrIsQueuedAgain`'s gap).
+//   that says why (`crashSafety.test.ts`, `requeuedUnsaid`).
+// - A rejected merge whose ejection labels GitHub refuses polls the ended merge until the pending
+//   bound, then runs the job again, half an hour on; the Rust ran it again at the next tick
+//   (`recheck.test.ts`, F8).
+// - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
+//   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - An ejection tried again does not see a push since its first try: the Rust's next tick ran the
+//   job again on the new head (`recheck.test.ts`, a `fails` test). Its first try may not see one,
+//   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
+//   tell itself from the first without state.
+//
+// Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
+// labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
+// its failed label too; an ejection's failed label goes on before any trigger label comes off; an
+// ejection decided without a read of the PR reads it first; a cancel writes no label a PR lacks; a
+// re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick.
 import {
   Closing,
   Hold,
@@ -111,10 +126,11 @@ export const KEEP_STATUS_FOR = Duration.days(7);
 /** How many failed PRs with new heads a tick reads, at most: the rest wait for the next. */
 export const REQUEUE_CHUNK = 10;
 /**
- * How long the queue remembers a PR it merged: a read that still shows it open meanwhile takes it
- * in no lane. GitHub's replicas lag a merge by seconds, longer in an incident.
+ * How long the queue remembers a PR it saw merged: a read that still shows it open meanwhile takes
+ * it in no lane. GitHub's replicas lag a merge by seconds, longer in an incident; a merged PR
+ * never reopens, so a long memory costs nothing.
  */
-export const MERGED_FOR = Duration.minutes(5);
+export const MERGED_FOR = Duration.days(1);
 /** How many PRs a sync lets leave the queue, at most: each costs reads of GitHub. */
 export const DEQUEUE_CHUNK = 10;
 
@@ -248,7 +264,12 @@ const unitRef = (u: Unit): UnitRef => ({
   number: u.number,
   base: u.base,
   stacked: u.stacked,
-  layers: u.layers.map((pr) => ({ number: pr.number, head: pr.headRefOid })),
+  layers: u.layers.map((pr) => ({
+    number: pr.number,
+    head: pr.headRefOid,
+    headRefName: pr.headRefName,
+    isCrossRepository: pr.isCrossRepository,
+  })),
 });
 
 /**
@@ -328,9 +349,10 @@ const retryKey = (labels: RepoConfig.Labels): string => `retry-checks:${labels.f
 /**
  * Rust's `read_repo`. `None` while the config file does not parse: the queue is paused. GitHub's
  * labels, read fresh, say who is in the queue: every open PR with the trigger label, whatever else
- * it carries, but one the queue merged a moment ago (`MERGED_FOR`), which a lagging read may still
- * show open. As a tick reads it (`tick`), it also queues again the failed PRs whose new head passed
- * its checks, then reads GitHub again, as the Rust does, and creates the labels the repo lacks.
+ * it carries, but one seen merged within `MERGED_FOR`, which a lagging read may still show open:
+ * nothing reads such a PR's labels, here or in the re-queue. As a tick reads it (`tick`), it also
+ * queues again the failed PRs whose new head passed its checks, then reads GitHub again, as the
+ * Rust does, and creates the labels the repo lacks.
  */
 export const readRepo = (
   repo: RepoName,
@@ -354,9 +376,11 @@ export const readRepo = (
     const settings = parsed.success;
     const labels = RepoConfig.labels(settings);
     let snap = yield* gh.snapshot(repo, labels);
+    const merged = yield* (yield* QueueStore).mergedRecently(p.now);
     let moreToRequeue = false;
     if (tick) {
-      const pass = yield* requeue(repo, snap, labels, p);
+      const failed = snap.failed.filter((pr) => !merged.includes(pr.number));
+      const pass = yield* requeue(repo, failed, labels, p);
       moreToRequeue = pass.more;
       // So a PR queued again joins on this tick, read with its new labels, and not on the next.
       if (pass.requeued) snap = yield* gh.snapshot(repo, labels);
@@ -364,14 +388,8 @@ export const readRepo = (
       for (const spec of RepoConfig.labelSpecs(labels)) {
         if (snap.missingLabels.includes(spec.name)) yield* gh.createLabel(repo, spec);
       }
-      // A mark goes once its PR has neither label: the Rust's stays for good.
-      p.pruneLabelHeads("retry-checks:", [
-        ...snap.labeled.map((pr) => pr.number),
-        ...snap.failed.map((pr) => pr.number),
-      ]);
       p.forgetMerged(p.now);
     }
-    const merged = yield* (yield* QueueStore).mergedRecently(p.now);
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
     const lanes = yield* p.allLanes;
     const us = units(labeled);
@@ -398,12 +416,13 @@ export const readRepo = (
  * behind a push: a re-queue on an older head's green checks would queue what was not checked. The
  * Rust reads every failed PR each tick; a Worker's calls are counted, so a tick reads at most
  * `REQUEUE_CHUNK`, in number order from the one after the last read, and goes on at once with the
- * rest. A write GitHub refuses skips its PR for this tick, and nothing remembers it: the next tick
- * decides again from what GitHub shows. The Rust fails the tick there. Any other failure fails it.
+ * rest. A read or a write GitHub fails skips its PR for this tick, and nothing remembers it: the
+ * next tick decides again from what GitHub shows. The Rust fails the tick there. GitHub's rate
+ * limit fails it here too.
  */
 const requeue = (
   repo: RepoName,
-  snap: PullRequest.RepoSnapshot,
+  failed: ReadonlyArray<PullRequest.PullRequest>,
   labels: RepoConfig.Labels,
   p: Pending,
 ): Effect.Effect<{ readonly requeued: boolean; readonly more: boolean }, LoopError, LoopEnv> =>
@@ -414,7 +433,7 @@ const requeue = (
     let last = after;
     let more = false;
     let requeued = false;
-    for (const pr of [...snap.failed].sort((a, b) => a.number - b.number)) {
+    for (const pr of [...failed].sort((a, b) => a.number - b.number)) {
       if (pr.number <= after) continue;
       const trigger = PullRequest.hasLabel(pr, labels.trigger);
       if (trigger || pr.isCrossRepository || Option.isSome(PullRequest.holdReason(pr))) continue;
@@ -426,19 +445,21 @@ const requeue = (
       }
       read += 1;
       last = pr.number;
-      const head = yield* gh.pullHead(repo, pr.number);
-      if (head === ejected || !(yield* passed(repo, pr.baseRefName, head))) continue;
-      const written = yield* Effect.result(
+      const done = yield* Effect.result(
         Effect.gen(function* () {
+          const head = yield* prHead(repo, pr);
+          if (head === ejected || !(yield* passed(repo, pr.baseRefName, head))) return false;
           yield* gh.addLabel(repo, pr.number, labels.trigger);
-          yield* written404(gh.removeLabel(repo, pr.number, labels.failed));
+          yield* gh.removeLabel(repo, pr.number, labels.failed);
+          return true;
         }),
       );
-      if (Result.isFailure(written)) {
-        if (written.failure._tag === "GitHubRateLimited") return yield* written.failure;
-        yield* Effect.logWarning("GitHub refused to queue a failed PR again", pr.number);
+      if (Result.isFailure(done)) {
+        if (done.failure._tag === "GitHubRateLimited") return yield* done.failure;
+        yield* Effect.logWarning("could not queue a failed PR again", pr.number, done.failure);
         continue;
       }
+      if (!done.success) continue;
       requeued = true;
       p.record(pr.number, "requeued", "its new head passed its checks");
       p.write({
@@ -474,12 +495,6 @@ const passed = (
       : yield* gh.workflowsRunning(repo, head);
     return !running;
   });
-
-/** A label write GitHub answers with not found: the label is not there, or the PR is gone. */
-const written404 = <A, R>(
-  write: Effect.Effect<A, GitHubError, R>,
-): Effect.Effect<void, GitHubError, R> =>
-  Effect.catchTag(Effect.asVoid(write), "GitHubNotFound", () => Effect.void);
 
 /**
  * The membership labels a step writes before it commits, as the Rust writes them before it saves:
@@ -565,6 +580,7 @@ const exitLeft = (
       if (yield* p.hasLeft(n)) continue;
       const pr = yield* gh.pullRequest(repo, n);
       if (pr.state === "MERGED") {
+        p.rememberMerged(n, p.now + ms(MERGED_FOR));
         const sha = yield* gh.mergedAs(repo, n, pr.headRefOid);
         exit(
           p,
@@ -626,9 +642,9 @@ const commentLeft = (
 /**
  * Rust's `eject`: each PR's retry mark, its labels, then its comment and exit. The marks commit
  * first, on their own, as the Rust saves them before it writes the labels: an eviction after the
- * labels keeps them. The failed label goes on before the trigger label comes off, where the Rust
- * takes it off first: no read between the two shows the PR with neither, which would read as a
- * person taking it out of the queue.
+ * labels keeps them. The failed label goes on every PR before the trigger label comes off any,
+ * where the Rust takes it off first: no read between shows a PR with neither, nor a stack with a
+ * layer unlabeled, which would read as a person taking it out of the queue.
  */
 const eject = (
   repo: RepoName,
@@ -650,13 +666,9 @@ const eject = (
       marks.setLabelHead(n, retryKey(labels), judged);
     }
     yield* marks.commit(Option.none());
+    for (const [n] of prs) yield* labelWrites(gh.addLabel(repo, n, labels.failed));
+    for (const [n] of prs) yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
     for (const [n, head] of prs) {
-      yield* labelWrites(
-        Effect.andThen(
-          gh.addLabel(repo, n, labels.failed),
-          written404(gh.removeLabel(repo, n, labels.trigger)),
-        ),
-      );
       comment(p, n, `${why}\n\nAdd \`${labels.trigger}\` again to retry.`);
       exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
     }
@@ -664,8 +676,9 @@ const eject = (
 
 /**
  * Rust's `merged`, with `exit_once`. The PRs' labels come off before the step commits, as the
- * Rust's before it saves; their comments go after it. The queue remembers each merge for
- * `MERGED_FOR`, for the reads that still show it open.
+ * Rust's before it saves, the failed label too, which an ejection half written and overtaken may
+ * have left: a merged PR carries none. Their comments go after the commit. The queue remembers
+ * each merge for `MERGED_FOR`, for the reads that still show it open.
  */
 const merged = (
   repo: RepoName,
@@ -700,12 +713,9 @@ const merged = (
     const gh = yield* GitHub;
     const labels = RepoConfig.labels(settings);
     for (const n of prs) {
-      yield* labelWrites(
-        Effect.andThen(
-          written404(gh.removeLabel(repo, n, labels.trigger)),
-          written404(gh.removeLabel(repo, n, labels.priority)),
-        ),
-      );
+      for (const label of [labels.trigger, labels.priority, labels.failed]) {
+        yield* labelWrites(gh.removeLabel(repo, n, label));
+      }
     }
   });
 
@@ -1224,12 +1234,28 @@ interface Ctx {
   lane: Lane.Lane;
 }
 
-/** Each layer's branch head on GitHub, bottom to top: Rust's `Unit::branch_heads`. */
+/** Where a PR's head is read: its branch, or a fork's pull ref. */
+interface Headed {
+  readonly number: PrNumber;
+  readonly headRefName: string;
+  readonly isCrossRepository: boolean;
+}
+
+/**
+ * Rust's `pr_head`: a PR's head as its branch has it now. A fork's branch is not in the repo: its
+ * pull ref is read, which GitHub updates up to half a minute after a push.
+ */
+const prHead = (repo: RepoName, pr: Headed): Effect.Effect<string, GitHubError, GitHub> =>
+  Effect.flatMap(GitHub, (gh) =>
+    pr.isCrossRepository ? gh.pullHead(repo, pr.number) : gh.branchSha(repo, pr.headRefName),
+  );
+
+/** Each layer's head, bottom to top: Rust's `Unit::branch_heads`. */
 const branchHeads = (
   repo: RepoName,
-  layers: ReadonlyArray<{ readonly number: PrNumber }>,
+  layers: ReadonlyArray<Headed>,
 ): Effect.Effect<Array<string>, GitHubError, GitHub> =>
-  Effect.flatMap(GitHub, (gh) => Effect.forEach(layers, (l) => gh.pullHead(repo, l.number)));
+  Effect.forEach(layers, (l) => prHead(repo, l));
 
 /** The summaries a job's exits keep: its lane's entries, and the PRs as last read. */
 const runSummaries = (
@@ -1370,17 +1396,30 @@ const save = (c: Ctx, changes: Partial<JobRun>, at: number): StepResult => {
  * job ended. With a merge in `lane.merging`, a PR found merged at its head is that merge.
  */
 const screen = (c: Ctx): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.flatMap(readUnit(c), (now) => judge(c, now));
+
+/** The job's unit as GitHub shows it now. */
+const readUnit = (c: Ctx): Effect.Effect<Unit, GitHubError, GitHub> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     const layers = yield* Effect.forEach(c.run.unit.layers, (l) =>
       gh.pullRequest(c.repo, l.number),
     );
-    const now: Unit = {
+    return {
       number: c.run.unit.number,
       base: c.run.unit.base,
       stacked: c.run.unit.stacked,
       layers,
     };
+  });
+
+/** What ends the job before its phase, of the unit as read: `screen`'s judgement. */
+const judge = (
+  c: Ctx,
+  now: Unit,
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
     const ended = (outcome: Outcome) =>
       Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
     // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
@@ -1855,8 +1894,10 @@ const holdsBeforeMerge = (
   });
 
 /**
- * Rust's `carry_closing_issues`: never holds up the merge. The write carries the references, not
- * a body: it adds them to the body as GitHub has it when it is made.
+ * Rust's `carry_closing_issues`, before the merge's intent as the Rust's before `start_merge`:
+ * each layer's body names the issues its commits close, so the merge closes them. GitHub closes
+ * them only for what a body says as it merges. It never holds up the merge: a failure leaves the
+ * issues to close by hand. The body is read fresh, so an edit made while the PR waited stays.
  */
 const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
@@ -1867,11 +1908,10 @@ const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, GitHubRateLi
       if (tested === undefined) break;
       yield* Effect.gen(function* () {
         const messages = yield* gh.commitMessages(c.repo, pr.number);
-        if ((yield* gh.pullHead(c.repo, pr.number)) !== tested) return;
-        const closes = Closing.bodyClosingCommitIssues("", messages, c.repo.toString());
-        if (Option.isSome(closes)) {
-          c.p.write({ op: "carryClosing", pr: pr.number, closes: closes.value });
-        }
+        if ((yield* prHead(c.repo, pr)) !== tested) return;
+        const body = yield* gh.prBody(c.repo, pr.number);
+        const carried = Closing.bodyClosingCommitIssues(body, messages, c.repo.toString());
+        if (Option.isSome(carried)) yield* gh.setBody(c.repo, pr.number, carried.value);
       }).pipe((carried) =>
         bestEffort(carried, undefined, "could not name the issues its commits close"),
       );
@@ -2029,6 +2069,23 @@ const finish = (
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const { p, trunk, repo, settings } = c;
+    if (outcome.kind === "ejected" && Option.isNone(now)) {
+      // An ejection decided without a read of the PR, as after a sandbox's result, at the job's
+      // error bound or on a rejected merge, and every such ejection tried again: the PR as GitHub
+      // shows it now, as the Rust's next tick would read it. One a person took out, closed or
+      // merged meanwhile, or retargeted, leaves so. A read that fails holds the ejection up no
+      // more than the Rust's, which made none.
+      const read = yield* bestEffort(
+        Effect.map(readUnit(c), Option.some),
+        Option.none<Unit>(),
+        "could not read an ejected PR again",
+      );
+      if (Option.isSome(read)) {
+        const judged = yield* judge(c, read.value);
+        if (Result.isFailure(judged)) return judged.failure;
+        return yield* finish(c, read, outcome);
+      }
+    }
     // A job the run still waits for ends with it, finished, so it is pruned with the rest.
     if (c.run.waiting.kind === "sandbox") {
       p.finishJob(c.run.waiting.id, {
@@ -2081,7 +2138,7 @@ const finish = (
               .map((pr) => pr.number),
         });
         yield* labelWrites(
-          Effect.forEach(carrying, (n) => written404(gh.removeLabel(repo, n, settings.label)), {
+          Effect.forEach(carrying, (n) => gh.removeLabel(repo, n, settings.label), {
             discard: true,
           }),
         );

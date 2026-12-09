@@ -1,5 +1,5 @@
-// The GitHub writes no step reads back, made once their step commits: the status comment and a
-// PR's body. Labels are never here: the step that decides them writes them before it commits, as
+// The GitHub writes no step reads back, made once their step commits: the status comment. Labels
+// and a PR's body are never here: the step that decides them writes them before it commits, as
 // the Rust writes them before it saves.
 //
 // The rules:
@@ -14,10 +14,9 @@
 //   transaction; and one alarm makes at most its write budget.
 //
 // Delivery is at least once: a write cut short after GitHub took it, before its row went, is made
-// again. Each is safe so on GitHub itself: the status comment is edited by the id kept from its
-// first write, and found by its marker when no id is kept yet; the PR body is never written from a
-// snapshot, as the write carries only the closing references to add.
-import { Closing, type PrNumber, type RepoName } from "@mergeloop/core";
+// again, which is safe on GitHub itself: the status comment is edited by the id kept from its first
+// write, and found by its marker when no id is kept yet.
+import type { PrNumber, RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -26,10 +25,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { limitUntil, META, metaNumber } from "./Meta.ts";
 
-export type Op =
-  | { readonly op: "comment"; readonly pr: PrNumber; readonly body: string }
-  /** `closes`: a `Closes #n` line for each issue the PR's commits close, to add to its body. */
-  | { readonly op: "carryClosing"; readonly pr: PrNumber; readonly closes: string };
+export type Op = { readonly op: "comment"; readonly pr: PrNumber; readonly body: string };
 
 export const ATTEMPTS = 5;
 
@@ -48,26 +44,16 @@ const describe = (e: GitHubError): string => {
   }
 };
 
-/** Makes `op`: the status comment's id, when it is one. */
+/** Makes `op`: the status comment's id, when it is a new one. */
 const make = (
   repo: RepoName,
   op: Op,
 ): Effect.Effect<Option.Option<number>, GitHubError | StoreError, GitHub | QueueStore> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
-    switch (op.op) {
-      case "comment": {
-        const known = yield* (yield* QueueStore).stickyComment(op.pr);
-        const id = yield* gh.stickyComment(repo, op.pr, op.body, known);
-        return Option.contains(known, id) ? Option.none() : Option.some(id);
-      }
-      case "carryClosing": {
-        const body = yield* gh.prBody(repo, op.pr);
-        const next = Closing.bodyClosingCommitIssues(body, [op.closes], repo.toString());
-        if (Option.isSome(next)) yield* gh.setBody(repo, op.pr, next.value);
-        return Option.none();
-      }
-    }
+    const known = yield* (yield* QueueStore).stickyComment(op.pr);
+    const id = yield* gh.stickyComment(repo, op.pr, op.body, known);
+    return Option.contains(known, id) ? Option.none() : Option.some(id);
   });
 
 /** What an alarm may still make: one budget, shared by every delivery of the alarm. */

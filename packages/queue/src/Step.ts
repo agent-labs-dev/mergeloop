@@ -54,7 +54,6 @@ export class Pending {
   private readonly merges: Array<readonly [PrNumber, number]> = [];
   private mergesBefore: Option.Option<number> = Option.none();
   private limit = 0;
-  private readonly labelPrunes: Array<readonly [string, ReadonlyArray<PrNumber>]> = [];
   private stickyBefore: Option.Option<number> = Option.none();
   private readonly arms: Array<readonly [string, number]> = [];
   private readonly jobs: Array<JobWrite> = [];
@@ -204,12 +203,8 @@ export class Pending {
   pruneStickyComments(before: number): void {
     this.stickyBefore = Option.some(before);
   }
-  /** Deletes the label heads under `prefix` of every PR but those of `keep`. */
-  pruneLabelHeads(prefix: string, keep: ReadonlyArray<PrNumber>): void {
-    this.labelPrunes.push([prefix, keep]);
-  }
 
-  /** Takes in what `other` holds, as if this had written it: a part that succeeded. */
+  /** Takes in all that `other` holds, as if this had written it: a part that succeeded. */
   absorb(other: Pending): void {
     for (const [trunk, lane] of other.lanes) this.lanes.set(trunk, lane);
     for (const [trunk, run] of other.runs) this.runs.set(trunk, run);
@@ -222,17 +217,18 @@ export class Pending {
     this.jobs.push(...other.jobs);
     this.failing.push(...other.failing);
     this.metas.push(...other.metas);
-    this.labelPrunes.push(...other.labelPrunes);
-  }
-
-  /** Whether it holds anything to commit but its wakeups. */
-  get writes(): boolean {
-    return (
-      this.lanes.size + this.runs.size + this.log.length + this.labelHeads.length > 0 ||
-      this.ops.length + this.jobs.length + this.failing.length + this.metas.length > 0 ||
-      this.merges.length > 0 ||
-      this.limit > 0
-    );
+    const later = (a: Option.Option<number>, b: Option.Option<number>) =>
+      Option.isNone(b)
+        ? a
+        : Option.some(
+            Math.max(
+              Option.getOrElse(a, () => 0),
+              b.value,
+            ),
+          );
+    this.mergesBefore = later(this.mergesBefore, other.mergesBefore);
+    this.pruneBefore = later(this.pruneBefore, other.pruneBefore);
+    this.stickyBefore = later(this.stickyBefore, other.stickyBefore);
   }
 
   /**
@@ -292,9 +288,7 @@ export class Pending {
           }
           // A status comment shows its last write only: one GitHub refused gives way to the next.
           for (const op of self.ops) {
-            const write =
-              op.op === "comment" ? { pr: op.pr, op, replaces: "comment" } : { pr: op.pr, op };
-            yield* q.enqueue(write, self.now);
+            yield* q.enqueue({ pr: op.pr, op, replaces: "comment" }, self.now);
           }
           for (const [pr, until] of self.merges) yield* q.rememberMerged(pr, until);
           if (Option.isSome(self.mergesBefore)) yield* q.forgetMerged(self.mergesBefore.value);
@@ -313,7 +307,6 @@ export class Pending {
           }
           if (Option.isSome(self.stickyBefore))
             yield* q.pruneStickyComments(self.stickyBefore.value);
-          for (const [prefix, keep] of self.labelPrunes) yield* q.pruneLabelHeads(prefix, keep);
         }),
       );
       for (const l of self.log) {

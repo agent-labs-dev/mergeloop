@@ -34,7 +34,13 @@ export interface UnitRef {
   readonly number: PrNumber;
   readonly base: string;
   readonly stacked: boolean;
-  readonly layers: ReadonlyArray<{ readonly number: PrNumber; readonly head: string }>;
+  /** Each layer: its head then, and where its head is read, as Rust's `pr_head` reads it. */
+  readonly layers: ReadonlyArray<{
+    readonly number: PrNumber;
+    readonly head: string;
+    readonly headRefName: string;
+    readonly isCrossRepository: boolean;
+  }>;
 }
 
 /** What the job read of the repo as it started: the Rust's `LaneRead.snap`. */

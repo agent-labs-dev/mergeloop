@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { naturals, noNul, option, parseJson, rowFits, stringify } from "./internal.ts";
+import { naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
 
 export interface Wakeup {
@@ -195,11 +195,6 @@ export class QueueStore extends Context.Service<
     readonly mergedRecently: (now: number) => Effect.Effect<ReadonlyArray<number>, StoreError>;
     /** Forgets the merges remembered until before `now`: how many. */
     readonly forgetMerged: (now: number) => Effect.Effect<number, StoreError>;
-    /** Deletes the label heads under `prefix` of every PR but those of `keep`: how many. */
-    readonly pruneLabelHeads: (
-      prefix: string,
-      keep: ReadonlyArray<number>,
-    ) => Effect.Effect<number, StoreError>;
   }
 >()("@mergeloop/store/QueueStore") {
   static readonly layer = Layer.effect(
@@ -420,15 +415,6 @@ export class QueueStore extends Context.Service<
             Effect.map((rows) => rows.length),
             wrap("forget recent merges"),
           ),
-        pruneLabelHeads: (prefix, keep) =>
-          Effect.gen(function* () {
-            yield* noNul("label prefix", prefix);
-            const rows = yield* sql<{ pr: number }>`DELETE FROM label_heads
-              WHERE substr(label, 1, length(${prefix})) = ${prefix}
-                AND pr NOT IN (SELECT value FROM json_each(${JSON.stringify(keep)}))
-              RETURNING pr`;
-            return rows.length;
-          }).pipe(wrap("prune label heads")),
       });
     }),
   );

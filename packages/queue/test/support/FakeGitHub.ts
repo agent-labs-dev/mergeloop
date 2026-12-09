@@ -69,9 +69,15 @@ export class State {
   stale = new Map<PrNumber, [string, number]>();
   /**
    * PRs the snapshot shows as they were when frozen, open, with their labels and head then, for
-   * this many snapshots: a GraphQL replica lagging behind a push, a label write or a merge.
+   * this many snapshots: a GraphQL replica lagging behind a push, a label write or a merge. The
+   * snapshot is two queries, of the trigger label and of the failed one, each of which may lag.
    */
-  frozen = new Map<PrNumber, [Pr, number]>();
+  frozen = new Map<PrNumber, [Pr, number, "both" | "labeled" | "failed"]>();
+  /** The next snapshots list their PRs in reverse order: GitHub promises none. */
+  unsortedSnapshots = 0;
+  /** The pull ref lags behind a branch update for this many reads, as GitHub's may for 30s. */
+  pullRefLagReads = 0;
+  stalePullRefs = new Map<PrNumber, [string, number]>();
   required: Array<string> = [];
   strict = false;
   /** The merge methods a ruleset allows, if one narrows them. The repo's default is `merge`. */
@@ -279,10 +285,10 @@ export class State {
     return layers.slice(0, at + 1);
   }
 
-  /** The next `reads` snapshots show PR `number` as it is now. */
-  freeze(number: PrNumber, reads: number): void {
+  /** The next `reads` snapshots show PR `number` as it is now, open, in `query` or both. */
+  freeze(number: PrNumber, reads: number, query: "both" | "labeled" | "failed" = "both"): void {
     const pr = this.pr(number);
-    this.frozen.set(number, [{ ...pr, labels: [...pr.labels] }, reads]);
+    this.frozen.set(number, [{ ...pr, state: "OPEN", labels: [...pr.labels] }, reads, query]);
   }
 
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
@@ -290,6 +296,9 @@ export class State {
     const pr = this.pr(number);
     this.branches.set(pr.headRefName, sha);
     if (this.lagReads > 0) this.stale.set(number, [pr.headRefOid, this.lagReads]);
+    if (this.pullRefLagReads > 0) {
+      this.stalePullRefs.set(number, [pr.headRefOid, this.pullRefLagReads]);
+    }
     pr.headRefOid = sha;
   }
 
@@ -510,7 +519,10 @@ export class Fake {
     if (base === "main") s.trunk = trunk;
     else s.branches.set(base, trunk);
     s.trees.set(trunk, tree);
-    for (const n of layers) s.mergeCommits.set(n, trunk);
+    for (const n of layers) {
+      s.mergeCommits.set(n, trunk);
+      s.pr(n).state = "MERGED";
+    }
     s.merged.push(...layers);
     return { kind: "merged", sha: trunk };
   }
@@ -604,14 +616,25 @@ export class Fake {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
           }
-          const open: Array<Pr> = [];
-          for (const pr of s.sortedPrs()) {
-            const frozen = s.frozen.get(pr.number);
-            if (frozen !== undefined) {
-              frozen[1] -= 1;
-              if (frozen[1] <= 0) s.frozen.delete(pr.number);
-              open.push(frozen[0]);
-            } else if (pr.state === "OPEN" && !s.merged.includes(pr.number)) open.push(pr);
+          const live = (pr: Pr) => pr.state === "OPEN" && !s.merged.includes(pr.number);
+          const query = (which: "labeled" | "failed", label: string) =>
+            s.sortedPrs().flatMap((pr) => {
+              const frozen = s.frozen.get(pr.number);
+              const seen =
+                frozen !== undefined && frozen[2] !== (which === "labeled" ? "failed" : "labeled");
+              const shown = seen ? frozen[0] : pr;
+              return (seen || live(pr)) && PullRequest.hasLabel(shown, label) ? [copy(shown)] : [];
+            });
+          let labeled = query("labeled", labels.trigger);
+          let failed = query("failed", labels.failed);
+          for (const [n, frozen] of [...s.frozen]) {
+            frozen[1] -= 1;
+            if (frozen[1] <= 0) s.frozen.delete(n);
+          }
+          if (s.unsortedSnapshots > 0) {
+            s.unsortedSnapshots -= 1;
+            labeled = labeled.reverse();
+            failed = failed.reverse();
           }
           return Effect.succeed({
             id: "R",
@@ -620,8 +643,8 @@ export class Fake {
             private: s.private,
             mergeMethod: "merge",
             mergeMethods: Option.getOrElse(s.repoMergeMethods, () => ["squash", "rebase", "merge"]),
-            labeled: open.filter((pr) => PullRequest.hasLabel(pr, labels.trigger)).map(copy),
-            failed: open.filter((pr) => PullRequest.hasLabel(pr, labels.failed)).map(copy),
+            labeled,
+            failed,
             missingLabels: [labels.trigger, labels.priority, labels.failed].filter(
               (l) => !s.repoLabels.includes(l),
             ),
@@ -647,7 +670,14 @@ export class Fake {
       stackLayers: (_, stack) =>
         ok(() => (s.stacks.get(stack) ?? []).filter((n) => !s.merged.includes(n))),
       branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
-      pullHead: (_, number) => ok(() => s.head(number)),
+      pullHead: (_, number) =>
+        ok(() => {
+          const stale = s.stalePullRefs.get(number);
+          if (stale === undefined) return s.head(number);
+          stale[1] -= 1;
+          if (stale[1] <= 0) s.stalePullRefs.delete(number);
+          return stale[0];
+        }),
       behind: (_, _base, head) => ok(() => s.behind.includes(head)),
       diffId: (_, base, head) => ok(() => Option.fromNullishOr(s.diffIds.get(`${base}\n${head}`))),
       commits: (_, base, head) => ok(() => Option.fromNullishOr(s.commits.get(`${base}\n${head}`))),
@@ -858,16 +888,21 @@ export class Fake {
       // GitHub's labels are a set: one put on twice is on once, as a step tried again puts it.
       // The Rust's fake pushed it again, which no Rust test reached. A write the loop repeats
       // needlessly still shows in the write log the crash sweep compares.
+      // A PR GitHub has not answers not found; a batch's draft PRs are the fake's own.
       addLabel: (_, number, label) =>
-        ok(() => {
+        Effect.suspend((): Effect.Effect<void, GitHubError> => {
           const pr = s.prs.get(number);
           if (pr !== undefined) {
             if (!pr.labels.includes(label)) pr.labels = [...pr.labels, label];
-            return;
+            return Effect.void;
+          }
+          if (number <= 1000 || number > 1000 + s.drafts.length) {
+            return notFound(`issue ${number}`);
           }
           const labels = s.draftLabels.get(number) ?? [];
           if (!labels.includes(label)) labels.push(label);
           s.draftLabels.set(number, labels);
+          return Effect.void;
         }),
       removeLabel: (_, number, label) =>
         Effect.suspend(() => {
@@ -875,10 +910,10 @@ export class Fake {
             s.failingLabelRemovals -= 1;
             return fail(`DELETE /issues/${number}/labels/${label}: 502 Bad Gateway`);
           }
-          const pr = s.pr(number);
-          // GitHub answers a label the PR does not have with a 404.
-          if (!pr.labels.includes(label)) return notFound(`label ${label} on #${number}`);
-          pr.labels = pr.labels.filter((l) => l !== label);
+          // GitHub answers a label the PR does not have, or a PR it has not, with a 404, which
+          // the client answers as done: the label is off.
+          const pr = s.prs.get(number);
+          if (pr !== undefined) pr.labels = pr.labels.filter((l) => l !== label);
           return Effect.void;
         }),
       dismissReviewsMarked: (_, number) =>

@@ -364,7 +364,7 @@ describe("mutants", () => {
         expect(run.merged()).toEqual([1]);
         expect(yield* run.kinds(1)).not.toContain("requeued");
         expect(run.commentsOn(1).some((c) => c.startsWith("CI on the new head"))).toBe(false);
-        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.labels(1)).toEqual([]);
       }),
     );
   });
@@ -451,24 +451,6 @@ describe("mutants", () => {
         const refused = calls.findIndex(([, n]) => n === "snapshot");
         const during = calls.slice(refused + 1).filter(([t]) => t < limitedAt + 10 * MIN);
         expect(during).toEqual([]);
-      }),
-    );
-  });
-
-  it.effect("aRetryMarkGoesOnceItsPrHasNeitherLabel", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addPr(1);
-        s.pr(1).labels = [];
-      }),
-    );
-    return against(
-      run,
-      Effect.gen(function* () {
-        const store = yield* RepoStore;
-        yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "old"));
-        yield* run.tick();
-        expect(yield* store.labelHead(1, `retry-checks:${FAILED}`)).toEqual(Option.none());
       }),
     );
   });

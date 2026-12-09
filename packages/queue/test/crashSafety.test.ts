@@ -8,6 +8,7 @@
 // was lost; nothing else may repeat. The fake fails on a label created twice, a merge asked again
 // while pending, and a second status comment; and on a merge of a merged PR even after an eviction,
 // as the loop asks whether its merge landed before it asks for it again.
+import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Queue, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -34,32 +35,90 @@ interface Scenario {
   readonly lanes?: boolean;
   /**
    * A known gap, as the Rust's: an eviction between a step's label writes and its commit leaves
-   * what the Rust's crash there leaves. A cut that `ends` so must have been cut in that window,
-   * with `write` among the calls since the last commit, and must end exactly as `check` says;
-   * every other cut ends as the whole run.
+   * what the Rust's crash there leaves. A cut with `write` among the calls GitHub took since the
+   * last commit may end as one of `ends` makes of the whole run, which differ from it in the gap's
+   * named difference alone; every other cut ends as the whole run.
    */
   readonly gap?: {
     readonly write: ReadonlyArray<unknown>;
-    readonly ends: (run: Run) => Effect.Effect<boolean, unknown, Env>;
-    readonly check: (run: Run) => Effect.Effect<void, unknown, Env>;
+    readonly ends: (whole: Ended) => ReadonlyArray<Ended>;
   };
 }
 
-/** An ejection's labels written, its commit cut: the replay reads the PR as a person's removal. */
+/** What a play leaves, and GitHub's write log. */
+interface Ended {
+  readonly outcome: Outcome;
+  readonly log: ReadonlyArray<ReadonlyArray<unknown>>;
+}
+
+const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
+
+/**
+ * An ejection's labels written, its commit cut: the replay reads #1 as a person's removal. It
+ * leaves cancelled, with the comment that says so, and the step's own records (its check listing,
+ * the exit's head) are not written. Its labels, its retry mark and all else are the whole run's.
+ */
 const ejectedReadAsCancelled = {
   write: ["removeLabel", 1, TRIGGER],
-  ends: (run: Run) => Effect.map(run.kinds(1), (kinds) => kinds.includes("cancelled")),
-  check: (run: Run) =>
-    Effect.gen(function* () {
-      expect(yield* run.exits()).toEqual([[1, "cancelled", "PR 1"]]);
-      expect(run.labels(1)).toEqual([FAILED]);
-      expect(run.commentsOn(1).at(-1)).toBe(
-        "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
-      );
-      // The mark committed before the labels: a green new head still queues it again.
-      const mark = yield* (yield* RepoStore).labelHead(1, `retry-checks:${FAILED}`);
-      expect(mark).toEqual(Option.some("pr-1-r1"));
-    }),
+  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
+    const said = (b: unknown) => typeof b === "string" && b.startsWith("Ejected");
+    return [
+      {
+        outcome: {
+          ...o,
+          comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
+          statusComments: o.statusComments.map((c) =>
+            c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
+          ),
+          events: o.events
+            .filter(([n, k]) => !(n === 1 && k === "checks-read"))
+            .map(([n, k, m]) =>
+              n === 1 && k === "ejected"
+                ? ([n, "cancelled", "the label was removed"] as const)
+                : ([n, k, m] as const),
+            ),
+          exits: o.exits.map(([n, k, t]) => [n, n === 1 ? "cancelled" : k, t] as const),
+          exitHeads: o.exitHeads.map(([n, h]) => [n, n === 1 ? undefined : h] as const),
+        },
+        log: log.map((e) =>
+          e[0] === "stickyComment" && e[1] === 1 && said(e[2])
+            ? [e[0], e[1], LEFT, ...e.slice(3)]
+            : e,
+        ),
+      },
+    ];
+  },
+};
+
+/**
+ * A re-queue's trigger label on, the tick's commit cut: the next tick reads #1 queued, as the
+ * Rust's after a crash there, with no event or comment of why, so its next comment is the first;
+ * and, cut before the failed label came off, that label comes off with the merge's clean-up.
+ */
+const requeuedUnsaid = {
+  write: ["addLabel", 1, TRIGGER],
+  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
+    const said = (b: unknown) => typeof b === "string" && b.startsWith("CI on the new head");
+    const outcome: Outcome = {
+      ...o,
+      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
+      events: o.events.filter(([n, k]) => !(n === 1 && k === "requeued")),
+    };
+    // The status comment is then first made by the PR's next comment, with no id to edit yet.
+    let posted = false;
+    const unsaid = log
+      .filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])))
+      .map((e) => {
+        if (e[0] !== "stickyComment" || e[1] !== 1 || posted) return e;
+        posted = true;
+        return [e[0], e[1], e[2], Option.none()];
+      });
+    const first = unsaid.findIndex((e) => e[0] === "removeLabel" && e[1] === 1 && e[2] === FAILED);
+    return [
+      { outcome, log: unsaid },
+      { outcome, log: unsaid.filter((_, i) => i !== first) },
+    ];
+  },
 };
 
 const MIN = 60_000;
@@ -180,17 +239,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         expect(run.merged()).toEqual([1]);
         expect(run.gh.writes("addLabel")).toEqual([[1, TRIGGER]]);
       }),
-    // The trigger label on, the tick's commit cut: the next tick reads it queued, as the Rust's
-    // after a crash there, with no word of why, and the failed label still on if it was.
-    gap: {
-      write: ["addLabel", 1, TRIGGER],
-      ends: (run) => Effect.map(run.kinds(1), (kinds) => !kinds.includes("requeued")),
-      check: (run) =>
-        Effect.sync(() => {
-          expect(run.merged()).toEqual([1]);
-          expect(run.commentsOn(1).some((c) => c.startsWith("CI on the new head"))).toBe(false);
-        }),
-    },
+    gap: requeuedUnsaid,
   },
   {
     name: "aRunLostWhileItsMergeIsPendingSeesItThrough",
@@ -390,15 +439,7 @@ const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, checked 
       yield* run.webhook();
       yield* run.quiet();
       if (checked && scenario.check !== undefined) yield* scenario.check(run);
-      const gap = scenario.gap;
-      const gapped = gap !== undefined && (yield* gap.ends(run));
-      if (gap !== undefined && gapped) {
-        expect(run.repeatable, "a gap's outcome, cut outside its window").toContain(
-          JSON.stringify(gap.write),
-        );
-        yield* gap.check(run);
-      }
-      return { run, gapped, outcome: yield* outcome(run) };
+      return { run, outcome: yield* outcome(run) };
     }),
     run.layer,
   );
@@ -408,11 +449,9 @@ type Played = Effect.Success<ReturnType<typeof play>>;
 
 /**
  * `cut` against `whole`: the same, but for the calls its evictions let repeat; or, cut in a known
- * gap's window, as `play` checked it.
+ * gap's window, the same but for the gap's named difference.
  */
 const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
-  expect(whole.gapped, "the whole run in a gap").toBe(false);
-  if (cut.gapped) return;
   const repeatable = cut.run.repeatable;
   // A status comment repeated is a comment posted again, as the fake keeps them.
   const comments = withoutRepeats(
@@ -428,8 +467,20 @@ const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
     expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
     expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
   } else {
-    expect({ ...cut.outcome, comments }, what).toEqual(whole.outcome);
-    expect(log, what).toEqual(whole.run.gh.log);
+    const ended: Ended = { outcome: { ...cut.outcome, comments }, log };
+    const wholly: Ended = { outcome: whole.outcome, log: whole.run.gh.log };
+    const gap = scenario.gap;
+    if (
+      gap !== undefined &&
+      !isDeepStrictEqual(ended, wholly) &&
+      repeatable.includes(JSON.stringify(gap.write))
+    ) {
+      const ways = gap.ends(wholly);
+      if (ways.some((way) => isDeepStrictEqual(ended, way))) return;
+      expect(ended, `${what}, in the gap`).toEqual(ways[0]);
+    }
+    expect(ended.outcome, what).toEqual(wholly.outcome);
+    expect(ended.log, what).toEqual(wholly.log);
   }
 };
 

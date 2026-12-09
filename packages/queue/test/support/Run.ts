@@ -124,7 +124,7 @@ export class Run {
   readonly statements: Array<string> = [];
   /** The transactions that committed. */
   committed = 0;
-  /** The calls since the last commit, as the write log has them: what a replay may repeat. */
+  /** The calls GitHub took since the last commit, as the write log has them: what a replay may repeat. */
   private sinceCommit: Array<ReadonlyArray<unknown>> = [];
 
   constructor(readonly gh: Fake) {
@@ -160,13 +160,21 @@ export class Run {
         const logged = [name, ...args.slice(1)];
         const fault = faults.find((f) => f.at === n);
         if (fault?.when === "before") return this.evict(n);
-        this.sinceCommit.push(logged);
+        // Only a call GitHub took is made: one it refused may be made again by anyone.
+        const made = Effect.tap(call, () =>
+          Effect.sync(() => {
+            this.sinceCommit.push(logged);
+          }),
+        );
         if (fault?.when === "after") {
-          // GitHub took the call, whose answer the eviction lost.
+          // GitHub took the call, or refused it, and the eviction lost the answer.
           this.evictedCall = logged;
-          return Effect.andThen(Effect.exit(call), this.evict(n));
+          return Effect.andThen(
+            Effect.exit(made),
+            Effect.suspend(() => this.evict(n)),
+          );
         }
-        return call;
+        return made;
       });
       return Effect.andThen(hook, decide);
     });

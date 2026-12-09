@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
+import { escapeHtml } from "../src/consent.ts";
 import { CONSENT, LOGIN_CODE } from "../src/constants.ts";
 import { hash, pkce } from "../src/crypto.ts";
 import { percentEncode, type Reply, toResponse } from "../src/http.ts";
@@ -20,7 +21,9 @@ import {
   params,
   queryParam,
   redirectOf,
+  session,
   statusOf,
+  stored,
   withCookies,
   world,
 } from "./support.ts";
@@ -358,7 +361,79 @@ describe("the consent page", () => {
           login: "ana",
           expiresAt: Date.UTC(2026, 11, 8, 13),
         });
+        yield* session("tok");
         refused(yield* answerAs(`mp_consent=${browser}`, request, "allow"));
+        // The session the row would have handed over goes with it.
+        expect(yield* stored("tok")).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  it.effect("aConsentSecretOfAnotherLengthIsReplacedNotReused", () =>
+    world({ github }).run(
+      Effect.gen(function* () {
+        // A cookie a sibling site planted, or an old one: the browser gets a secret of its own.
+        const auth = yield* Auth;
+        const p = yield* pkce;
+        const toGithub = redirectOf(
+          yield* auth.authorize(
+            params(
+              `response_type=code&redirect_uri=${percentEncode(REDIRECT)}&code_challenge=${p.challenge}&code_challenge_method=S256`,
+            ),
+          ),
+        );
+        for (const planted of ["x", "y".repeat(31), "z".repeat(33)]) {
+          const back = redirectOf(
+            yield* auth.loginCallback(
+              withCookies(...toGithub.cookies, `mp_consent=${planted}`),
+              params(`code=gh&state=${queryParam(toGithub.location, "state")}`),
+            ),
+          );
+          const secret = back.cookies
+            .find((c) => c.startsWith("mp_consent="))
+            ?.slice("mp_consent=".length);
+          expect(secret).toMatch(/^[A-Za-z0-9_-]{32}$/);
+          expect(secret).not.toBe(planted);
+        }
+      }),
+    ),
+  );
+
+  it.effect("aQuoteInANameNeverLeavesItsText", () =>
+    world({ github }).run(
+      Effect.gen(function* () {
+        expect(escapeHtml(`"'<>&`)).toBe("&quot;'&lt;&gt;&amp;");
+        const s = yield* start('Claude" onmouseover="x');
+        const html = bodyOf(yield* pageAs(s, s.cookies));
+        expect(html).toContain("Claude&quot; onmouseover=&quot;x");
+        expect(html).not.toContain('" onmouseover="');
+      }),
+    ),
+  );
+
+  it.effect("aNameThatIsBlankOrReordersThePageIsRefused", () =>
+    world().run(
+      Effect.gen(function* () {
+        const auth = yield* Auth;
+        for (const name of [
+          "",
+          "   ",
+          "\u00a0",
+          "Claude\u202eedoC",
+          "a\u2066b\u2069",
+          "a\u200fb",
+          "a\u2028b",
+          "a\u2029b",
+          "a\u0000b",
+          "a\u00adb",
+        ]) {
+          const r = yield* auth.register({ client_name: name, redirect_uris: [REDIRECT] });
+          expect(statusOf(r), name).toBe(400);
+          expect(JSON.parse(bodyOf(r)).error).toBe("invalid_client_metadata");
+        }
+        expect(
+          statusOf(yield* auth.register({ client_name: "Claude Code", redirect_uris: [REDIRECT] })),
+        ).toBe(201);
       }),
     ),
   );

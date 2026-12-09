@@ -9,7 +9,7 @@ import { secureCookies } from "./config.ts";
 import { CONSENT, CONSENT_COOKIE } from "./constants.ts";
 import { hash, randomToken } from "./crypto.ts";
 import type { Deps } from "./deps.ts";
-import { type AuthInternal, type AuthLimited, internal } from "./errors.ts";
+import { AuthInternal, type AuthLimited, internal } from "./errors.ts";
 import {
   badForm,
   badQuery,
@@ -81,7 +81,7 @@ export const consentPage = (
   Effect.gen(function* () {
     const q = fields(query, ["request"]);
     if ("duplicate" in q) {
-      return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
+      return yield* refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
     }
     const request = q.request ?? "";
     const browser = yield* browserHash(headers);
@@ -89,10 +89,12 @@ export const consentPage = (
     const found = yield* Effect.result(
       d.sessions.consent(yield* hash(request), browser.value, now),
     );
-    if (found._tag === "Failure") return yield* internalError(found.failure.message);
+    if (found._tag === "Failure") return yield* internalError(found.failure.message, now);
     if (Option.isNone(found.success)) return unanswerable;
     const client = decodeClient(found.success.value.client);
-    if (Option.isNone(client)) return yield* internalError("a consent's client does not parse");
+    if (Option.isNone(client)) {
+      return yield* internalError("a consent's client does not parse", now);
+    }
     return page(200, askPage(client.value, found.success.value.login, request));
   });
 
@@ -108,12 +110,15 @@ export const answer = (
 ): Effect.Effect<Reply> =>
   Effect.gen(function* () {
     const f = fields(form, ["request", "decision"]);
-    if ("duplicate" in f) return refusalReply(badForm(`duplicate field \`${f.duplicate}\``), now);
-    if (f.request === undefined) return refusalReply(badForm("missing field `request`"), now);
-    if (f.decision === undefined) return refusalReply(badForm("missing field `decision`"), now);
+    if ("duplicate" in f)
+      return yield* refusalReply(badForm(`duplicate field \`${f.duplicate}\``), now);
+    if (f.request === undefined)
+      return yield* refusalReply(badForm("missing field `request`"), now);
+    if (f.decision === undefined)
+      return yield* refusalReply(badForm("missing field `decision`"), now);
     const decision = f.decision;
     if (decision !== "allow" && decision !== "deny") {
-      return refusalReply(
+      return yield* refusalReply(
         badForm(`unknown variant \`${decision}\`, expected \`allow\` or \`deny\``),
         now,
       );
@@ -148,7 +153,7 @@ export const answer = (
     );
     if (outcome._tag === "Failure") {
       const e = outcome.failure;
-      return yield* internalError(e._tag === "AuthInternal" ? e.reason : e._tag);
+      return yield* internalError(e._tag === "AuthInternal" ? e.reason : e._tag, now);
     }
     return Option.match(outcome.success, {
       onNone: () => unanswerable,
@@ -172,13 +177,8 @@ const unanswerable: Reply = page(
 );
 
 /** A 500 that says `internal error`, its reason in the log alone. */
-const internalError = (reason: string): Effect.Effect<Reply> =>
-  Effect.as(Effect.logError("consent error").pipe(Effect.annotateLogs({ error: reason })), {
-    _tag: "Text",
-    status: 500,
-    body: "internal error",
-    headers: {},
-  } as const);
+const internalError = (reason: string, now: number): Effect.Effect<Reply> =>
+  refusalReply(new AuthInternal({ reason }), now);
 
 /** HTML text: `escape` of `crates/web/src/blog.rs`. */
 export const escapeHtml = (s: string): string =>

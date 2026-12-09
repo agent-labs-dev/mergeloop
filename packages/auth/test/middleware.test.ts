@@ -48,4 +48,18 @@ describe("CallerMiddleware", () => {
       }),
     ),
   );
+
+  it.effect("aFiveHundredLeavesItsReasonInTheLog", () => {
+    const w = world({ github: () => [500, "", "{}"] });
+    return w.run(
+      Effect.gen(function* () {
+        const failed = yield* through(bearer("ghp_y"));
+        expect(failed.ran).toBe(false);
+        expect(failed.res.status).toBe(500);
+        expect(
+          w.logs.some((l) => l.includes("level=ERROR") && l.includes("GET /rate_limit: 500")),
+        ).toBe(true);
+      }),
+    );
+  });
 });

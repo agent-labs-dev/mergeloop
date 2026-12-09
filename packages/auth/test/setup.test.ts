@@ -171,4 +171,24 @@ describe("setup across isolates", () => {
       }),
     );
   });
+
+  it.effect("aFiveHundredOfAFlowLeavesItsReasonInTheLog", () => {
+    const w = world({ hostedApp: false, setupToken: TOKEN });
+    return w.run(
+      Effect.gen(function* () {
+        const vault = yield* Vault;
+        yield* vault.set(Scope.instance, GITHUB_APP, '{"id":1}');
+        yield* setupSession("setup");
+        const reply = yield* Effect.flatMap(Auth, (a) =>
+          a.startManifest(withCookies("mp_session=setup"), { owner: "acme", organization: true }),
+        );
+        expect(reply).toMatchObject({ status: 500, body: "internal error" });
+        expect(
+          w.logs.some(
+            (l) => l.includes("level=ERROR") && l.includes("the stored GitHub App does not parse"),
+          ),
+        ).toBe(true);
+      }),
+    );
+  });
 });

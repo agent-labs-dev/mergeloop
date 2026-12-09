@@ -81,11 +81,13 @@ export const world = (options: Options = {}) => {
   const collect = Logger.make((o) => {
     logs.push(Logger.formatLogFmt.log(o));
   });
-  const sqlite = Batch.sqlite.pipe(
+  // Fresh, every layer a world builds: static layers are shared by a world nested in another,
+  // which would then write to the outer world's database.
+  const sqlite = Layer.fresh(Batch.sqlite).pipe(
     Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
   );
   const db = Layer.effectDiscard(migrate).pipe(Layer.provideMerge(sqlite));
-  const realStores = primaryServices.pipe(Layer.provideMerge(db));
+  const realStores = Layer.fresh(primaryServices).pipe(Layer.provideMerge(db));
   const wrapSessions = options.sessions;
   const stores =
     wrapSessions === undefined

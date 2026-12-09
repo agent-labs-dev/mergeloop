@@ -79,14 +79,12 @@ export const startLogin = (
 export const login = (d: Deps, query: URLSearchParams, now: number): Effect.Effect<Reply> => {
   const q = fields(query, ["installation_id"]);
   if ("duplicate" in q) {
-    return Effect.succeed(refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now));
+    return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
   }
   if (q.installation_id === undefined) return startLogin(d, Option.none(), Option.none(), now);
   const id = parseU64(q.installation_id);
   if (id === undefined) {
-    return Effect.succeed(
-      refusalReply(badQuery("installation_id: invalid digit found in string"), now),
-    );
+    return refusalReply(badQuery("installation_id: invalid digit found in string"), now);
   }
   return startLogin(d, Option.none(), Option.some(id), now);
 };
@@ -152,7 +150,7 @@ export const loginCallback = (
 ): Effect.Effect<Reply> => {
   const q = fields(query, ["code", "state", "error"]);
   if ("duplicate" in q) {
-    return Effect.succeed(refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now));
+    return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
   }
   // Differs on purpose: the state is checked first, always. Any page can send a signed-in
   // visitor here; until the state is their own sign-in's, nothing of the query is acted on,

@@ -21,6 +21,7 @@ import {
   MIN,
   type Scripted,
   session,
+  setupSession,
   statusOf,
   stored,
   T0,
@@ -228,13 +229,15 @@ describe("lib.rs sessions", () => {
           status: 401,
         });
         expect(statusOf(yield* Effect.flatMap(Auth, (a) => a.session({})))).toBe(200);
-        // A setup session is no user.
-        expect(
-          yield* refusal(Effect.flatMap(Auth, (a) => a.signedIn(withCookies("mp_session=nope")))),
-        ).toEqual({
-          status: 401,
-          message: "sign in first",
-        });
+        // A setup session, live, is no user: not signed in, no caller, nobody's bearer.
+        yield* setupSession("setup");
+        const auth = yield* Auth;
+        const firstSignIn = { status: 401, message: "sign in first" };
+        for (const h of [withCookies("mp_session=setup"), bearer("setup")]) {
+          expect(yield* refusal(auth.signedIn(h))).toEqual(firstSignIn);
+          expect(yield* refusal(auth.caller(h))).toEqual(firstSignIn);
+        }
+        expect(yield* auth.bearerCaller(Redacted.make("setup"))).toEqual(Option.none());
       }),
     ),
   );
@@ -469,7 +472,7 @@ describe("lib.rs workspaces and repos", () => {
         const e = yield* Effect.flip(c.workspaceOf(repo("o/r")));
         expect(e._tag).toBe("AuthLimited");
         const { refusalReply } = yield* Effect.promise(() => import("../src/http.ts"));
-        const reply = refusalReply(e, T0);
+        const reply = yield* refusalReply(e, T0);
         expect(statusOf(reply)).toBe(503);
         expect(bodyOf(reply)).toContain("rate limit is used up");
         expect(bodyOf(reply)).toContain("resets at");

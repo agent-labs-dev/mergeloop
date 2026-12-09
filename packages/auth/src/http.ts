@@ -2,6 +2,7 @@
 // form fields, and a `Reply` the router turns into a response. `cookie`, `read_cookie`,
 // `session_token`, `percent_encode` and `error_redirect` of the Rust.
 import { Str } from "@mergeloop/core";
+import * as Effect from "effect/Effect";
 import { HttpServerResponse } from "effect/http";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -118,8 +119,20 @@ export const text = (status: number, body: string): Reply => ({
 /** Back to the dashboard, which shows `error`. */
 export const errorRedirect = (error: string): Reply => redirect(`/?error=${percentEncode(error)}`);
 
-/** A refusal as the Rust answers it: its status and text; a rate limit with `Retry-After`. */
-export const refusalReply = (e: AuthError, nowMs: number): Reply => {
+/**
+ * A refusal as the Rust answers it: its status and text; a rate limit with `Retry-After`. The
+ * one place a refusal becomes a reply, so the one place an internal error's reason is logged:
+ * its 500 says only `internal error`.
+ */
+export const refusalReply = (e: AuthError, nowMs: number): Effect.Effect<Reply> =>
+  e._tag === "AuthInternal"
+    ? Effect.as(
+        Effect.logError("internal error").pipe(Effect.annotateLogs({ error: e.reason })),
+        replyOf(e, nowMs),
+      )
+    : Effect.succeed(replyOf(e, nowMs));
+
+const replyOf = (e: AuthError, nowMs: number): Reply => {
   switch (e._tag) {
     case "AuthRefused":
       return text(e.status, e.message);

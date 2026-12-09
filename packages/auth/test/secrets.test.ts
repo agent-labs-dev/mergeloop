@@ -2,9 +2,11 @@
 // refresh token, a session token, the App's client secret and private key, a one-time code and a
 // PKCE verifier are planted where a failure could quote them, and GitHub echoes them back in every
 // answer. None may reach a reply's body, location or headers, an error, or a log line.
+import { randomBytes } from "node:crypto";
 import { inspect } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
+import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { Sessions } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -29,15 +31,38 @@ import {
   world,
 } from "./support.ts";
 
-const ACCESS = "ghu_PLANTED0access0token0zq7";
-const REFRESH = "ghr_PLANTED0refresh0token0zq7";
-const SESSION = "PLANTED0session0token0zq7";
-const BEARER_GH = "ghp_PLANTED0pat0zq7";
-const CODE = "PLANTED0one0time0code0zq7";
-const VERIFIER = "PLANTED0verifier0zq7";
-const SETUP = "PLANTED0setup0guess0zq7";
-const PEM = Redacted.value(app.pem).split("\n")[1] ?? "";
-const SECRETS = [ACCESS, REFRESH, SESSION, BEARER_GH, CODE, VERIFIER, SETUP, CLIENT_SECRET, PEM];
+/** A secret at full entropy, as each is made: 32 random bytes, base64url. */
+const planted = (prefix = "") => `${prefix}${randomBytes(32).toString("base64url")}`;
+
+const ACCESS = planted("ghu_");
+const REFRESH = planted("ghr_");
+const SESSION = planted();
+const BEARER_GH = planted("ghp_");
+const CODE = planted();
+const VERIFIER = planted();
+/** The deploy's `MERGELOOP_SETUP_TOKEN`, and a guess that shares all but its last character. */
+const SETUP_TOKEN = planted("st_");
+const SETUP = `${SETUP_TOKEN.slice(0, -1)}${SETUP_TOKEN.endsWith("A") ? "B" : "A"}`;
+const WEBHOOK = planted("whsec_");
+const PEM_LINES = Redacted.value(app.pem)
+  .split("\n")
+  .filter((l) => l.length > 0 && !l.startsWith("-----"));
+const SECRETS = [
+  ACCESS,
+  REFRESH,
+  SESSION,
+  BEARER_GH,
+  CODE,
+  VERIFIER,
+  SETUP_TOKEN,
+  SETUP,
+  WEBHOOK,
+  CLIENT_SECRET,
+  ...PEM_LINES,
+];
+
+/** The App, with a webhook secret too. */
+const withWebhook = { ...app, webhookSecret: Option.some(Redacted.make(WEBHOOK)) };
 
 /** GitHub, failing every way, with every secret in its answer. */
 const echo = `${ACCESS} ${REFRESH} ${CLIENT_SECRET} ${SESSION} ${BEARER_GH}`;
@@ -64,7 +89,7 @@ const sweep = (what: string, text: string) => {
 describe("no secret in any failure", () => {
   for (const [i, answer] of answers.entries()) {
     it.effect(`everyFailurePathIsSweptForPlantedSecrets${i}`, () => {
-      const w = world({ github: () => answer });
+      const w = world({ github: () => answer, hostedApp: withWebhook, setupToken: SETUP_TOKEN });
       return w.run(
         Effect.gen(function* () {
           const auth = yield* Auth;
@@ -150,7 +175,11 @@ describe("no secret in any failure", () => {
           );
           // The setup token guessed, and a manifest conversion that fails.
           yield* reply("unlock", auth.unlock({ token: SETUP }));
-          const selfHosted = world({ hostedApp: false, setupToken: "t", github: () => answer });
+          const selfHosted = world({
+            hostedApp: false,
+            setupToken: SETUP_TOKEN,
+            github: () => answer,
+          });
           yield* reply(
             "unlock, self-hosted",
             selfHosted
@@ -173,6 +202,40 @@ describe("no secret in any failure", () => {
           );
           for (const line of selfHosted.logs) sweep("a log", line);
           expect(selfHosted.calls.length).toBe(1);
+          // An App stored that does not parse, holding every secret it would: a 500 whose reason
+          // is logged.
+          const corrupt = world({
+            hostedApp: false,
+            setupToken: SETUP_TOKEN,
+            github: () => answer,
+          });
+          yield* corrupt
+            .run(
+              Effect.gen(function* () {
+                const vault = yield* Vault;
+                yield* vault.set(
+                  Scope.instance,
+                  GITHUB_APP,
+                  JSON.stringify({
+                    client_secret: CLIENT_SECRET,
+                    webhook_secret: WEBHOOK,
+                    pem: Redacted.value(app.pem),
+                  }),
+                );
+                yield* setupSession("setup");
+                const a = yield* Auth;
+                const r = yield* a.startManifest(withCookies("mp_session=setup"), {
+                  owner: "acme",
+                  organization: true,
+                });
+                seen.push(["corrupt app", r]);
+                seen.push(["corrupt app, login", yield* a.login(params(""))]);
+                seen.push(["corrupt app, unlock", yield* a.unlock({ token: SETUP_TOKEN })]);
+              }),
+            )
+            .pipe(Effect.orDie);
+          expect(corrupt.logs.some((l) => l.includes("does not parse"))).toBe(true);
+          for (const line of corrupt.logs) sweep("a log", line);
           yield* reply("logout", auth.logout(withCookies(`mp_session=${CODE}`)));
 
           for (const [what, x] of seen) sweep(what, shown(x));

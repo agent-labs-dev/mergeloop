@@ -2,10 +2,12 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "../src/Batch.ts";
 import { primaryServices } from "../src/index.ts";
 import { migrate, migrateWith, WORKSPACE_DDL } from "../src/Migrations.ts";
+import { Redeliveries } from "../src/Redeliveries.ts";
 import { D1_MAX_STATEMENT_BYTES, exec, Sqlite, seen } from "./support.ts";
 
 const many = (n: number) =>
@@ -21,7 +23,7 @@ describe("Migrations", () => {
     Effect.gen(function* () {
       expect(yield* migrate).toEqual([
         [1, "workspace"],
-        [2, "redelivery_place"],
+        [2, "redelivery_rotation"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
@@ -177,5 +179,27 @@ describe("migrate, concurrently", () => {
       );
       expect(failed.message).toContain('"1_mine"');
     }).pipe(Effect.provide(Sqlite)),
+  );
+  // Migration 2 on a database at migration 1 with rows: they stay, and rotate from never tried.
+  it.effect("migrationTwoKeepsTheRowsOfOne", () =>
+    Effect.gen(function* () {
+      expect(yield* migrateWith({ "1_workspace": WORKSPACE_DDL })).toEqual([[1, "workspace"]]);
+      yield* exec(
+        "INSERT INTO redeliveries (guid, delivery_id, tries, given_up, updated_at) VALUES ('a', 9, 1, 0, 5), ('b', 3, 0, 0, 5), ('c', 1, 3, 1, 5)",
+      );
+      yield* exec("INSERT INTO redelivery_cursor (id, last) VALUES (1, 9)");
+      expect(yield* migrate).toEqual([[2, "redelivery_rotation"]]);
+      const rows = yield* exec(
+        "SELECT guid, delivery_id, tries, given_up, updated_at, attempted_at FROM redeliveries ORDER BY guid",
+      );
+      expect(rows).toEqual([
+        { guid: "a", delivery_id: 9, tries: 1, given_up: 0, updated_at: 5, attempted_at: 0 },
+        { guid: "b", delivery_id: 3, tries: 0, given_up: 0, updated_at: 5, attempted_at: 0 },
+        { guid: "c", delivery_id: 1, tries: 3, given_up: 1, updated_at: 5, attempted_at: 0 },
+      ]);
+      const r = yield* Redeliveries;
+      expect(yield* r.last).toEqual(Option.some(9));
+      expect((yield* r.take([], 10, 10)).redeliver.map((d) => d.guid)).toEqual(["b", "a"]);
+    }).pipe(Effect.provide(Redeliveries.layer.pipe(Layer.provideMerge(Sqlite)))),
   );
 });

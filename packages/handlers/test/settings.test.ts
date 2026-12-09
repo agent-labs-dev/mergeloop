@@ -2,6 +2,7 @@
 // write a call, what a cut between two writes leaves, and the request's one clock.
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "@effect/vitest";
+import { RepoName } from "@mergeloop/core";
 import {
   apiKeySecret,
   CHATGPT_DEVICE_LOGIN,
@@ -11,6 +12,7 @@ import {
   Vault,
   type VaultShape,
 } from "@mergeloop/vault";
+import { Projection, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -358,6 +360,66 @@ describe("the review settings", () => {
           }),
         );
         expect(writes).toEqual(["settings review", "settings review"]);
+      }),
+    );
+  });
+});
+
+describe("the review track record", () => {
+  it.effect("counts every review of the 90 days, past one page of them, and no older one", () => {
+    const { a, run } = world();
+    return run(
+      Effect.gen(function* () {
+        const workspaces = yield* Workspaces;
+        yield* workspaces.setEnabled(
+          1,
+          { repoId: 10, name: Option.getOrThrow(RepoName.parse("o/r")) },
+          Option.some(true),
+          T0,
+        );
+        const review = (id: number, createdAt: number, lean: "fine" | "change") => ({
+          _tag: "Review" as const,
+          installationId: 1,
+          repoId: 10,
+          reviewId: id,
+          number: id,
+          status: "approved" as const,
+          answered: true,
+          waitedSecs: Option.none(),
+          findings: [
+            {
+              id: "f",
+              kind: "security",
+              confidence: 97,
+              lean,
+              asked: true,
+              sentBack: false,
+              withdrawn: false,
+              outcome: null,
+            },
+          ],
+          answers: { f: "fine" as const },
+          createdAt,
+          version: 1,
+        });
+        const projection = yield* Projection;
+        // 1,001 reviews in the window, a page and one more; every tenth the human overruled.
+        const rows = Array.from({ length: 1001 }, (_, i) =>
+          review(i + 1, T0 - HOUR - i, i % 10 === 0 ? "change" : "fine"),
+        );
+        for (let i = 0; i < rows.length; i += 100) {
+          expect((yield* projection.apply(rows.slice(i, i + 100))).refused).toEqual([]);
+        }
+        // One just past the window.
+        yield* projection.apply([review(5000, T0 - 90 * 24 * HOUR, "fine")]);
+        const view = JSON.parse((yield* call(a, "GET", "/api/w/1/settings/review")).text);
+        expect(view.history[0].bands[9]).toEqual({
+          from: 95,
+          findings: 1001,
+          changes: 101,
+          answered: 1001,
+          overruled: 101,
+        });
       }),
     );
   });

@@ -96,15 +96,34 @@ export const signedInOf = (session: Session, tokenHash: string): Option.Option<S
 /** A check's step that ran past its bound. */
 const late = () => new AuthInternal({ reason: "a step of the check ran past its bound" });
 
-/** `self`, ended at the instant `until`: a step must have begun before it, and ends by it. */
-export const within =
-  (until: number) =>
-  <A, E, R>(self: Effect.Effect<A, E | AuthInternal, R>): Effect.Effect<A, E | AuthInternal, R> =>
-    Effect.flatMap(Clock.currentTimeMillis, (now) =>
-      now >= until
-        ? Effect.fail(late())
-        : Effect.timeoutOrElse(self, { duration: until - now, orElse: () => Effect.fail(late()) }),
-    );
+/**
+ * A bound on elapsed time, `ms` from now: each step run `within` it must begin before it runs
+ * out, and is cut where it does. Measured on the monotonic clock, never the wall clock: a
+ * request reads its wall clock once and holds it (the Worker's `oneClock`), and a bound on that
+ * would hand every step its whole time again. The instant a request is at is for what is
+ * stored and compared; how long it has taken is the monotonic clock's.
+ */
+export interface Deadline {
+  readonly within: <A, E, R>(
+    self: Effect.Effect<A, E | AuthInternal, R>,
+  ) => Effect.Effect<A, E | AuthInternal, R>;
+}
+
+const elapsedMs = (since: bigint) =>
+  Effect.map(Clock.monotonicTimeNanos, (n) => Number(n - since) / 1_000_000);
+
+export const deadline = (ms: number): Effect.Effect<Deadline> =>
+  Effect.map(Clock.monotonicTimeNanos, (start) => ({
+    within: (self) =>
+      Effect.flatMap(elapsedMs(start), (elapsed) =>
+        elapsed >= ms
+          ? Effect.fail(late())
+          : Effect.timeoutOrElse(self, {
+              duration: ms - elapsed,
+              orElse: () => Effect.fail(late()),
+            }),
+      ),
+  }));
 
 /** `self`, ended `ms` after it begins: a write's own bound. */
 const bounded =
@@ -152,7 +171,8 @@ export const sessionOf = (
     if (!checkDue(found.value, now)) return found;
     // The hold, and the bound of what comes before the refresh, count from this instant.
     const claimAt = yield* Clock.currentTimeMillis;
-    const prep = within(claimAt + PREP_BOUND);
+    const prepBound = yield* deadline(PREP_BOUND);
+    const prep = prepBound.within;
     const claimed = yield* Effect.result(
       prep(
         d.sessions
@@ -172,7 +192,7 @@ export const sessionOf = (
         if (Option.isNone(again)) return Option.none<Session>();
         if (!checkDue(again.value, claimAt)) return again;
         progress.sealed = again.value.github;
-        return Option.some(yield* recheck(d, tokenHash, again.value, claimAt, progress));
+        return Option.some(yield* recheck(d, tokenHash, again.value, claimAt, prepBound, progress));
       }),
     );
     if (Result.isSuccess(checked)) return checked.success;
@@ -215,7 +235,8 @@ export const currentSession = (
 
 /**
  * Reads the user's installations from GitHub again, refreshing their token first if it would
- * expire before the next check, and saves the session with them for another 30 days.
+ * expire before the next check, and saves the session with them for another 30 days. Its steps
+ * before the refresh run within `prepBound`, the claim's.
  * `GitHubRevoked` when GitHub no longer takes the token. `progress` is told of each token it
  * writes. See `sessionOf` for the bounds of its steps.
  */
@@ -224,10 +245,11 @@ export const recheck = (
   tokenHash: string,
   session: Session,
   claimAt: number,
+  prepBound: Deadline,
   progress: Progress,
 ): Effect.Effect<Session, User.GitHubRevoked | AuthInternal | AuthLimited> =>
   Effect.gen(function* () {
-    const prep = within(claimAt + PREP_BOUND);
+    const prep = prepBound.within;
     const kind = session.kind;
     if (kind._tag !== "User" || Option.isNone(session.github)) {
       return yield* new AuthInternal({

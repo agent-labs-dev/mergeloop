@@ -31,6 +31,7 @@ import {
   type KeyCheck,
   ModelProviders,
   OAuthLive,
+  oneClock,
   ProviderFailed,
   ReviewSettingsLive,
   SettingsLive,
@@ -234,7 +235,7 @@ export const app = (options: AppOptions = {}) => {
     callerOnOneClock.pipe(Layer.provideMerge(callersFromAuth)),
   );
   const routes = HttpApiBuilder.layer(RoutesApi).pipe(
-    Layer.provide(serving({ version: "0.1.0" })),
+    Layer.provide(serving({ version: "0.1.0", around: oneClock })),
     Layer.provide(Layer.mergeAll(own, others)),
     Layer.provide(services),
     Layer.provide(middlewares),

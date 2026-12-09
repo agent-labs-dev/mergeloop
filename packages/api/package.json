@@ -6,12 +6,24 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./dev": "./src/Dev.ts"
+    "./dev": "./src/Dev.ts",
+    "./routes": "./src/Routes.ts",
+    "./handlers": "./src/Handlers.ts",
+    "./errors": "./src/Errors.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run"
   },
   "dependencies": {
+    "@mergeloop/auth": "workspace:*",
     "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@effect/vitest": "4.2.1",
+    "@types/node": "^24.19.4",
+    "vitest": "^5.1.2",
+    "@effect/sql-sqlite-node": "4.2.1"
   }
 }

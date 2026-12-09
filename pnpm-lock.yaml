@@ -370,6 +370,9 @@ importers:
       '@mergeloop/core':
         specifier: workspace:*
         version: link:../core
+      '@mergeloop/mcp':
+        specifier: workspace:*
+        version: link:../mcp
       '@mergeloop/store':
         specifier: workspace:*
         version: link:../store
@@ -395,9 +398,6 @@ importers:
       '@mergeloop/github':
         specifier: workspace:*
         version: link:../github
-      '@mergeloop/mcp':
-        specifier: workspace:*
-        version: link:../mcp
       '@types/node':
         specifier: ^24.19.4
         version: 24.19.4

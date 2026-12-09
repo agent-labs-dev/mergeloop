@@ -2,12 +2,10 @@
 // MCP server, the callers from `Auth`, one clock a request, this package's ports for its groups
 // and 501 for the rest. Over auth's test world: the stores on SQLite in memory, the vault with a
 // test key, GitHub faked, the clock at `T0`, every log line kept.
-import { ApiErrors, Body, BodyLimit } from "@mergeloop/api/errors";
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoConfig } from "@mergeloop/core";
-import { callersFromAuth, serving } from "@mergeloop/mcp";
 import { Settings } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -24,15 +22,14 @@ import { type Call, type Options, type Scripted, world } from "../../auth/test/s
 import {
   AuthLive,
   type ChatGptLogin,
-  callerOnOneClock,
   type DeviceLogin,
   GROUPS,
   Guards,
   InstanceDefaults,
   type KeyCheck,
   ModelProviders,
+  mounted,
   OAuthLive,
-  oneClock,
   ProviderFailed,
   ReviewSettingsLive,
   SettingsLive,
@@ -239,17 +236,9 @@ export const app = (options: AppOptions = {}) => {
       ? Layer.empty
       : Layer.effect(Settings, Effect.map(Settings, wrapSettings)),
   );
-  const middlewares = Layer.mergeAll(
-    ApiErrors.layer,
-    Body.layer,
-    BodyLimit.layer,
-    callerOnOneClock.pipe(Layer.provideMerge(callersFromAuth)),
-  );
   const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(
-    Layer.provide(serving({ version: "0.1.0", around: oneClock })),
-    Layer.provide(Layer.mergeAll(own, others)),
+    Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others))),
     Layer.provide(services),
-    Layer.provide(middlewares),
     Layer.provide(platform),
   );
   /** Answers `request` as the Worker would. */

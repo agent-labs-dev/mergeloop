@@ -16,14 +16,17 @@
 // - The rereads fail: 503. The records wait for the redelivery, or the periodic scan.
 // - `BUDGET` ends first, wherever: 503. The work in flight is interrupted, and not waited for.
 // - The repository is unknown: nothing differs. The door takes any repository.
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import type * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import { NoSecret } from "./errors.ts";
 import { readPayload } from "./payload.ts";
 import { type DoorMessage, QueueDoor } from "./QueueDoor.ts";
-import { Rereads } from "./Rereads.ts";
+import { type Reread, Rereads } from "./Rereads.ts";
 import { signed } from "./signature.ts";
 import { plan } from "./table.ts";
 import { WebhookSecret } from "./WebhookSecret.ts";
@@ -35,7 +38,7 @@ export const MAX_BODY_BYTES = 25 * 1024 * 1024;
  * The whole of `receive`, from the secret to the door: half of the 10 seconds GitHub waits, for
  * the Worker's own start and the answer's way back.
  */
-export const BUDGET = "5 seconds";
+export const BUDGET = Duration.seconds(5);
 
 /** What GitHub is answered, and why. */
 export type Outcome =
@@ -68,17 +71,29 @@ const unavailable = (what: "queue" | "rereads" | "budget"): Outcome => ({
   what,
 });
 
-/** Everything after the size check, without a deadline. */
-const handle = (
+/**
+ * What a delivery asks of the queue and of the rereads, once read: all that outlives its body.
+ * A few hundred bytes, whatever the body was.
+ */
+interface Dispatch {
+  readonly event: string | undefined;
+  readonly delivery: string;
+  readonly message: Option.Option<DoorMessage>;
+  readonly rereads: ReadonlyArray<Reread>;
+}
+
+/** The secret: on a fiber of its own, so a vault that hangs holds nothing of the delivery. */
+const secretOf = WebhookSecret.use((s) => s.get);
+
+/** The signature and the JSON's few fields: the only step that reads the body. */
+const read = (
+  secret: Redacted.Redacted<string>,
   headers: HeaderReader,
   body: Uint8Array,
-): Effect.Effect<Outcome, never, WebhookSecret | QueueDoor | Rereads> =>
+): Effect.Effect<Outcome | Dispatch> =>
   Effect.gen(function* () {
-    const secret = yield* Effect.result(WebhookSecret.use((s) => s.get));
-    if (Result.isFailure(secret)) return failed(secret.failure.reason);
-    if (Option.isNone(secret.success)) return { _tag: "NotSetUp", status: 404 } as const;
     const ok = yield* Effect.result(
-      signed(secret.success.value, body, headers.get("x-hub-signature-256") ?? undefined),
+      signed(secret, body, headers.get("x-hub-signature-256") ?? undefined),
     );
     if (Result.isFailure(ok)) {
       return ok.failure instanceof NoSecret
@@ -86,39 +101,48 @@ const handle = (
         : failed(`the HMAC: ${ok.failure.reason}`);
     }
     if (!ok.success) return { _tag: "BadSignature", status: 401 } as const;
-
     const payload = readPayload(body);
     if (payload === undefined) return { _tag: "NotJson", status: 400 } as const;
     const event = headers.get("x-github-event") ?? undefined;
     const delivery = headers.get("x-github-delivery") ?? "";
     const { door, rereads } = plan(event, payload);
-
-    const asked = rereads.length === 0 ? Effect.void : Rereads.use((r) => r.ask(rereads));
-    const knocked = Option.match(door, {
-      onNone: () => Effect.void,
-      onSome: ({ target, ...heard }) => {
-        const message: DoorMessage = {
+    return {
+      event,
+      delivery,
+      rereads,
+      message: Option.map(
+        door,
+        ({ target, ...heard }): DoorMessage => ({
           delivery,
           repoId: target.repoId,
           repo: target.repo,
           installationId: target.installationId,
           ...heard,
-        };
-        return QueueDoor.use((d) => d.deliver(message));
-      },
+        }),
+      ),
+    };
+  });
+
+/** The door and the rereads, side by side: it holds the dispatch, and nothing of the body. */
+const dispatch = (d: Dispatch): Effect.Effect<Outcome, never, QueueDoor | Rereads> =>
+  Effect.gen(function* () {
+    const asked = d.rereads.length === 0 ? Effect.void : Rereads.use((r) => r.ask(d.rereads));
+    const knocked = Option.match(d.message, {
+      onNone: () => Effect.void,
+      onSome: (message) => QueueDoor.use((door) => door.deliver(message)),
     });
     const [a, k] = yield* Effect.all([Effect.result(asked), Effect.result(knocked)], {
       concurrency: 2,
     });
     if (Result.isFailure(k)) {
       yield* Effect.logWarning("the queue's door failed").pipe(
-        Effect.annotateLogs({ event, delivery, error: k.failure.reason }),
+        Effect.annotateLogs({ event: d.event, delivery: d.delivery, error: k.failure.reason }),
       );
       return unavailable("queue");
     }
     if (Result.isFailure(a)) {
       yield* Effect.logWarning("the rereads failed").pipe(
-        Effect.annotateLogs({ event, delivery, error: a.failure.reason }),
+        Effect.annotateLogs({ event: d.event, delivery: d.delivery, error: a.failure.reason }),
       );
       return unavailable("rereads");
     }
@@ -126,9 +150,38 @@ const handle = (
   });
 
 /**
- * Answers one delivery, within `BUDGET`. Never fails: every failure is an outcome, with its
- * status. The work runs on a fiber of its own, so a dependency that will not stop (a promise
- * that ignores its interruption) cannot hold the answer past the deadline.
+ * `work` on a fiber of its own, until `ms` have passed: its value, or `None` at the deadline. At
+ * the deadline, or when the caller is interrupted first, the fiber is interrupted and not waited
+ * for: a dependency that ignores its interruption cannot hold the answer. Effect 4.2.1 has no
+ * `disconnect`, which would do this; this is it, by hand.
+ */
+const bounded = <A, R>(work: Effect.Effect<A, never, R>, ms: number) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkDetach(work);
+    const stop = Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber)));
+    const done = yield* Fiber.join(fiber).pipe(
+      Effect.timeoutOption(Duration.millis(Math.max(0, ms))),
+      Effect.onInterrupt(() => stop),
+    );
+    if (Option.isNone(done)) yield* stop;
+    return done;
+  });
+
+/** The answer when the deadline passes first. */
+const outOfTime = Effect.as(
+  Effect.logWarning("a delivery ran out of time").pipe(
+    Effect.annotateLogs({ budgetMs: Duration.toMillis(BUDGET) }),
+  ),
+  unavailable("budget"),
+);
+
+const isDispatch = (r: Outcome | Dispatch): r is Dispatch => !("_tag" in r);
+
+/**
+ * Answers one delivery, within `BUDGET`, one deadline for all of it. Never fails: every failure
+ * is an outcome, with its status. The body is read in one step; what outlives the answer (a
+ * dependency that does not stop) holds only the secret's read or the dispatch, never the body.
+ * Interrupting `receive` interrupts its work.
  */
 export const receive = (
   headers: HeaderReader,
@@ -136,12 +189,21 @@ export const receive = (
 ): Effect.Effect<Outcome, never, WebhookSecret | QueueDoor | Rereads> =>
   Effect.gen(function* () {
     if (body.length > MAX_BODY_BYTES) return { _tag: "TooLarge", status: 413 } as const;
-    const work = yield* Effect.forkDetach(handle(headers, body));
-    const outcome = yield* Fiber.join(work).pipe(Effect.timeoutOption(BUDGET));
-    if (Option.isSome(outcome)) return outcome.value;
-    yield* Effect.forkDetach(Fiber.interrupt(work));
-    yield* Effect.logWarning("a delivery ran out of time").pipe(
-      Effect.annotateLogs({ budget: BUDGET }),
+    const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(BUDGET);
+    const left = Effect.map(Clock.currentTimeMillis, (now) => deadline - now);
+
+    const secret = yield* bounded(Effect.result(secretOf), yield* left);
+    if (Option.isNone(secret)) return yield* outOfTime;
+    if (Result.isFailure(secret.value)) return failed(secret.value.failure.reason);
+    if (Option.isNone(secret.value.success)) return { _tag: "NotSetUp", status: 404 } as const;
+
+    // WebCrypto and the scan: bounded work that cannot hang, still within the deadline.
+    const r = yield* read(secret.value.success.value, headers, body).pipe(
+      Effect.timeoutOption(Duration.millis(Math.max(0, yield* left))),
     );
-    return unavailable("budget");
+    if (Option.isNone(r)) return yield* outOfTime;
+    if (!isDispatch(r.value)) return r.value;
+
+    const outcome = yield* bounded(dispatch(r.value), yield* left);
+    return Option.isSome(outcome) ? outcome.value : yield* outOfTime;
   });

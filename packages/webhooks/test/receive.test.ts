@@ -4,6 +4,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -381,7 +382,7 @@ describe("receive, not in the Rust", () => {
           what: "budget",
         });
       }
-      expect(BUDGET).toBe("5 seconds");
+      expect(Duration.toMillis(BUDGET)).toBe(5000);
     }),
   );
 
@@ -410,6 +411,73 @@ describe("receive, not in the Rust", () => {
         status: 503,
         what: "budget",
       });
+    }),
+  );
+
+  // The door and the rereads run side by side: each taking three seconds, the answer comes at
+  // three, inside the budget, where one after the other would pass it.
+  it.effect("theDoorAndTheRereadsRunSideBySide", () =>
+    Effect.gen(function* () {
+      const door = yield* Deferred.make<void>();
+      const asked = yield* Deferred.make<void>();
+      const slow = (entered: Deferred.Deferred<void>) =>
+        Effect.andThen(Deferred.succeed(entered, undefined), Effect.sleep("3 seconds"));
+      const layer = Layer.mergeAll(
+        Layer.succeed(QueueDoor, QueueDoor.of({ deliver: () => slow(door) })),
+        Layer.succeed(Rereads, Rereads.of({ ask: () => slow(asked) })),
+        WebhookSecret.layerOf(Option.some(SECRET)),
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("push", push("refs/heads/main", ADDED)).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(door);
+      yield* Deferred.await(asked);
+      yield* TestClock.adjust("3 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual(HEARD);
+    }),
+  );
+
+  // Rereads that never answer do not keep the door from being knocked.
+  it.effect("theDoorIsKnockedWhenTheRereadsHang", () => {
+    const { door, rereads, layer } = world();
+    return Effect.gen(function* () {
+      rereads.set("hang");
+      const fiber = yield* Effect.forkChild(deliver("push", push("refs/heads/main", ADDED)));
+      while (door.calls() === 0 || rereads.calls.length === 0) yield* Effect.yieldNow;
+      yield* TestClock.adjust(BUDGET);
+      expect(yield* Fiber.join(fiber)).toEqual({
+        _tag: "Unavailable",
+        status: 503,
+        what: "budget",
+      });
+      expect(door.sent.length).toBe(1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  // Interrupting `receive` interrupts its work: nothing runs on behind a caller that went away.
+  it.effect("interruptingReceiveInterruptsItsWork", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const layer = Layer.mergeAll(
+        Layer.succeed(
+          QueueDoor,
+          QueueDoor.of({
+            deliver: () =>
+              Effect.andThen(Deferred.succeed(entered, undefined), Effect.never).pipe(
+                Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+              ),
+          }),
+        ),
+        recordingRereads().layer,
+        WebhookSecret.layerOf(Option.some(SECRET)),
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("pull_request", DELIVERY).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(entered);
+      yield* Fiber.interrupt(fiber);
+      yield* Deferred.await(interrupted);
     }),
   );
 

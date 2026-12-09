@@ -1,24 +1,198 @@
 [
   {
-    "id": "V01",
-    "what": "attempts cap ignores the warning",
-    "file": "src/Membership.ts",
-    "edits": [["  return Math.max(n, t.warnAfter);", "  return n;"]]
-  },
-  {
-    "id": "V02",
-    "what": "pending only when every label is",
+    "id": "W1",
+    "what": "an older decision's answer of the same value counts for the newer one",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "ROLES.some((role) => d.labels[role]?.landedAt === null)",
-        "ROLES.every((role) => d.labels[role]?.landedAt === null)"
+        "  if (d === null || i === undefined || d.id !== w.id) {",
+        "  if (d === null || i === undefined || (d.id !== w.id && i.value !== w.value)) {"
       ]
     ]
   },
   {
-    "id": "V03",
-    "what": "admission only while its trigger is held",
+    "id": "W2",
+    "what": "no hold after a merge or close",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "    return record(null, r.sending, shut(r, o.readAt));\n  }",
+        "    return record(null, r.sending, null);\n  }"
+      ],
+      [
+        "      return { record: record(null, sending, shut(r, now)), say: [] };",
+        "      return { record: record(null, sending, null), say: [] };"
+      ]
+    ]
+  },
+  {
+    "id": "W3",
+    "what": "retries never end",
+    "file": "src/Membership.ts",
+    "edits": [["  if (attempts >= t.tries) return giveUp(", "  if (false) return giveUp("]]
+  },
+  {
+    "id": "W4",
+    "what": "a re-queue a person took out after settle is not cancelled",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      if (role === \"trigger\" && admits(d) && !labels.trigger) {\n        d = null;\n        continue;\n      }\n",
+        ""
+      ]
+    ]
+  },
+  {
+    "id": "W5",
+    "what": "a fork's accepted heads kept across a drop and a join",
+    "file": "src/ForkPin.ts",
+    "edits": [
+      [
+        "  const drop = { verdict: \"drop\" as const, pin: { ...pin, accepted: [], waitingSince: null } };",
+        "  const drop = { verdict: \"drop\" as const, pin: { ...pin, waitingSince: null } };"
+      ],
+      [
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, labeled: null, accepted: [at.head], waitingSince: null },\n    };",
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, labeled: null, accepted: [...pin.accepted, at.head], waitingSince: null },\n    };"
+      ]
+    ]
+  },
+  {
+    "id": "N02",
+    "what": "backoff ignores the ceiling",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  Math.min(t.firstBackoff * 2 ** Math.max(0, attempts - 1), t.ceiling);",
+        "  t.firstBackoff * 2 ** Math.max(0, attempts - 1);"
+      ]
+    ]
+  },
+  {
+    "id": "N22",
+    "what": "awaitsChecks ignores failed",
+    "file": "src/Membership.ts",
+    "edits": [["  return labels.failed && !labels.trigger;", "  return !labels.trigger;"]]
+  },
+  {
+    "id": "N23",
+    "what": "an older opposite answer resets the backoff",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "        record: record(r.failedAt, null, withIntent(d, w.role, { ...i, landedAt: null })),",
+        "        record: record(r.failedAt, null, withIntent(d, w.role, { ...i, landedAt: null, attempts: 0, nextAt: 0 })),"
+      ]
+    ]
+  },
+  {
+    "id": "N26",
+    "what": "a ref read in the re-queue's instant takes it back",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      if (event.head === d.head || event.readAt <= d.at) return same;",
+        "      if (event.head === d.head || event.readAt < d.at) return same;"
+      ]
+    ]
+  },
+  {
+    "id": "N35",
+    "what": "a refusal not for the write in flight counts",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  if (s === null || s.id !== w.id || s.role !== w.role || s.value !== w.value)\n    return { record: r, say: [] };",
+        "  if (s !== null && kind === \"written\" && (s.id !== w.id || s.role !== w.role || s.value !== w.value))\n    return { record: r, say: [] };"
+      ]
+    ]
+  },
+  {
+    "id": "N40",
+    "what": "an answer for an already answered label counts again",
+    "file": "src/Membership.ts",
+    "edits": [["  if (!pending(i)) return { record: record(r.failedAt, null, d), say: [] };\n", ""]]
+  },
+  {
+    "id": "N44",
+    "what": "a re-queue writes failed first",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "    if (d.labels.trigger !== undefined) return pending(d.labels.trigger) ? [\"trigger\"] : [];\n    return pending(d.labels.failed) ? [\"failed\"] : [];",
+        "    return [\"failed\", \"trigger\"].filter((role) => pending(d.labels[role as Role])) as Array<Role>;"
+      ]
+    ]
+  },
+  {
+    "id": "N46",
+    "what": "nextWriteAt may be in the past",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  return at.length === 0 ? null : Math.max(now, Math.min(...at));",
+        "  return at.length === 0 ? null : Math.min(...at);"
+      ]
+    ]
+  },
+  {
+    "id": "N48",
+    "what": "a join keeps the wait",
+    "file": "src/ForkPin.ts",
+    "edits": [
+      [
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, labeled: null, accepted: [at.head], waitingSince: null },\n    };",
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, labeled: null, accepted: [at.head] },\n    };"
+      ]
+    ]
+  },
+  {
+    "id": "N49",
+    "what": "a timed-out drop keeps the wait",
+    "file": "src/ForkPin.ts",
+    "edits": [
+      [
+        "  const drop = { verdict: \"drop\" as const, pin: { ...pin, accepted: [], waitingSince: null } };",
+        "  const drop = { verdict: \"drop\" as const, pin: { ...pin, accepted: [] } };"
+      ]
+    ]
+  },
+  {
+    "id": "X01",
+    "what": "a pending label not held",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  if (i.gaveUp || i.landedAt === null || readAt < i.landedAt + t.settle) return i.value;",
+        "  if (i.gaveUp || (i.landedAt !== null && readAt < i.landedAt + t.settle)) return i.value;"
+      ]
+    ]
+  },
+  {
+    "id": "X02",
+    "what": "a given-up label not held",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  if (i.gaveUp || i.landedAt === null || readAt < i.landedAt + t.settle) return i.value;",
+        "  if (i.landedAt === null && !i.gaveUp || (i.landedAt !== null && readAt < i.landedAt + t.settle)) return i.value;"
+      ]
+    ]
+  },
+  {
+    "id": "X03",
+    "what": "held through the settle boundary",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  if (i.gaveUp || i.landedAt === null || readAt < i.landedAt + t.settle) return i.value;",
+        "  if (i.gaveUp || i.landedAt === null || readAt <= i.landedAt + t.settle) return i.value;"
+      ]
+    ]
+  },
+  {
+    "id": "X04",
+    "what": "admission only by the trigger",
     "file": "src/Membership.ts",
     "edits": [
       [
@@ -28,214 +202,98 @@
     ]
   },
   {
-    "id": "V04",
-    "what": "admission only by failed off",
+    "id": "X05",
+    "what": "decision ids not increasing",
+    "file": "src/Membership.ts",
+    "edits": [["  Math.max(now, (r?.decision?.id ?? 0) + 1, (r?.sending?.id ?? 0) + 1);", "  now;"]]
+  },
+  {
+    "id": "X06",
+    "what": "a closed read from before the decision ends it",
+    "file": "src/Membership.ts",
+    "edits": [
+      ["    if (d !== null && o.readAt <= d.at) return r;\n    // Held off", "    // Held off"]
+    ]
+  },
+  {
+    "id": "X07",
+    "what": "a merge hold never ends",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  d?.labels.trigger?.value === true || d?.labels.failed?.value === false;",
-        "  d?.labels.failed?.value === false;"
+        "      return record(null, r.sending, o.readAt >= kept.landedAt + t.settle ? null : d);",
+        "      return record(null, r.sending, d);"
       ]
     ]
   },
   {
-    "id": "V05",
-    "what": "a pending label not held",
+    "id": "X08",
+    "what": "a merge or close keeps the retry mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (intent.landedAt === null || readAt < intent.landedAt + t.settle) return intent.value;",
-        "  if (intent.landedAt !== null && readAt < intent.landedAt + t.settle) return intent.value;"
+        "      return record(null, r.sending, o.readAt >= kept.landedAt + t.settle ? null : d);\n    }\n    return record(null, r.sending, shut(r, o.readAt));",
+        "      return record(r.failedAt, r.sending, o.readAt >= kept.landedAt + t.settle ? null : d);\n    }\n    return record(r.failedAt, r.sending, shut(r, o.readAt));"
       ]
     ]
   },
   {
-    "id": "V06",
-    "what": "held through the settle boundary",
+    "id": "X09",
+    "what": "a given-up label never freed",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (intent.landedAt === null || readAt < intent.landedAt + t.settle) return intent.value;",
-        "  if (intent.landedAt === null || readAt <= intent.landedAt + t.settle) return intent.value;"
+        "      if (i.gaveUp && labels[role] === i.value) {",
+        "      if (false && i.gaveUp && labels[role] === i.value) {"
       ]
     ]
   },
   {
-    "id": "V07",
-    "what": "held without settle",
+    "id": "X10",
+    "what": "a label never released",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (intent.landedAt === null || readAt < intent.landedAt + t.settle) return intent.value;",
-        "  if (intent.landedAt === null || readAt < intent.landedAt) return intent.value;"
+        "      if (i.landedAt === null || i.gaveUp || o.readAt < i.landedAt + t.settle) continue;",
+        "      continue;"
       ]
     ]
   },
   {
-    "id": "V08",
-    "what": "the trigger never held",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  trigger: held(r?.decision ?? null, \"trigger\", o.readAt, t) ?? o.labels.trigger,",
-        "  trigger: o.labels.trigger,"
-      ]
-    ]
-  },
-  {
-    "id": "V09",
-    "what": "failed never held",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  failed: held(r?.decision ?? null, \"failed\", o.readAt, t) ?? o.labels.failed,",
-        "  failed: o.labels.failed,"
-      ]
-    ]
-  },
-  {
-    "id": "V10",
-    "what": "a decision starts landed",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "    if (value !== undefined) labels[role] = { value, landedAt: null };",
-        "    if (value !== undefined) labels[role] = { value, landedAt: now };"
-      ]
-    ]
-  },
-  {
-    "id": "V11",
-    "what": "out always writes failed on",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  decide(now, null, failedAt === null ? { trigger: false } : { trigger: false, failed: true });",
-        "  decide(now, null, { trigger: false, failed: true });"
-      ]
-    ]
-  },
-  {
-    "id": "V12",
-    "what": "out never writes failed",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  decide(now, null, failedAt === null ? { trigger: false } : { trigger: false, failed: true });",
-        "  decide(now, null, { trigger: false });"
-      ]
-    ]
-  },
-  {
-    "id": "V13",
-    "what": "merged keeps the record",
-    "file": "src/Membership.ts",
-    "edits": [
-      ["  if (o.state === \"merged\") return null;\n  let d = r.decision;", "  let d = r.decision;"]
-    ]
-  },
-  {
-    "id": "V14",
-    "what": "closed keeps the decision",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  if (o.state === \"closed\" && (d === null || o.readAt > d.at)) d = null;",
-        "  if (o.state === \"closed\" && d === null) d = null;"
-      ]
-    ]
-  },
-  {
-    "id": "V15",
-    "what": "closed drops the decision whenever read",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  if (o.state === \"closed\" && (d === null || o.readAt > d.at)) d = null;",
-        "  if (o.state === \"closed\") d = null;"
-      ]
-    ]
-  },
-  {
-    "id": "V16",
-    "what": "closed in the decision's instant drops it",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  if (o.state === \"closed\" && (d === null || o.readAt > d.at)) d = null;",
-        "  if (o.state === \"closed\" && (d === null || o.readAt >= d.at)) d = null;"
-      ]
-    ]
-  },
-  {
-    "id": "V17",
-    "what": "a label ends only after settle",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "      o.readAt >= intent.landedAt + t.settle",
-        "      o.readAt > intent.landedAt + t.settle"
-      ]
-    ]
-  },
-  {
-    "id": "V18",
-    "what": "a label never ends",
-    "file": "src/Membership.ts",
-    "edits": [["      o.readAt >= intent.landedAt + t.settle", "      false"]]
-  },
-  {
-    "id": "V19",
-    "what": "an empty decision kept",
-    "file": "src/Membership.ts",
-    "edits": [["  if (d !== null && Object.keys(d.labels).length === 0) d = null;\n", ""]]
-  },
-  {
-    "id": "V20",
+    "id": "X11",
     "what": "opt-out while held",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  const optedOut = !admits(d) && !holds && !o.labels.failed && !o.labels.trigger;",
-        "  const optedOut = !admits(d) && !o.labels.failed && !o.labels.trigger;"
+        "  if (!admits(d) && !holds && !labels.failed && !labels.trigger) failedAt = null;",
+        "  if (!admits(d) && !labels.failed && !labels.trigger) failedAt = null;"
       ]
     ]
   },
   {
-    "id": "V21",
-    "what": "opt-out while taken in",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  const optedOut = !admits(d) && !holds && !o.labels.failed && !o.labels.trigger;",
-        "  const optedOut = !holds && !o.labels.failed && !o.labels.trigger;"
-      ]
-    ]
-  },
-  {
-    "id": "V22",
+    "id": "X12",
     "what": "opt-out on failed off alone",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  const optedOut = !admits(d) && !holds && !o.labels.failed && !o.labels.trigger;",
-        "  const optedOut = !admits(d) && !holds && !o.labels.failed;"
+        "  if (!admits(d) && !holds && !labels.failed && !labels.trigger) failedAt = null;",
+        "  if (!admits(d) && !holds && !labels.failed) failedAt = null;"
       ]
     ]
   },
   {
-    "id": "V23",
+    "id": "X13",
     "what": "never opts out",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  const optedOut = !admits(d) && !holds && !o.labels.failed && !o.labels.trigger;",
-        "  const optedOut = false && !holds;"
+        "  if (!admits(d) && !holds && !labels.failed && !labels.trigger) failedAt = null;",
+        "  if (false && !holds) failedAt = null;"
       ]
     ]
   },
   {
-    "id": "V24",
+    "id": "X14",
     "what": "awaits checks on a fork",
     "file": "src/Membership.ts",
     "edits": [
@@ -246,112 +304,178 @@
     ]
   },
   {
-    "id": "V25",
+    "id": "X15",
     "what": "awaits checks on the failed head",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (head === r.failedAt || admits(r.decision)) return false;",
+        "  if (head === r.failedAt.head || admits(r.decision)) return false;",
         "  if (admits(r.decision)) return false;"
       ]
     ]
   },
   {
-    "id": "V26",
-    "what": "awaits checks while taken in",
+    "id": "X16",
+    "what": "admission's trigger given up keeps the decision",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (head === r.failedAt || admits(r.decision)) return false;",
-        "  if (head === r.failedAt) return false;"
+        "    if (role === \"trigger\") return { record: record(r.failedAt, null, null), say };",
+        "    if (role === \"trigger\") return { record: record(r.failedAt, null, withIntent({ ...d, told }, role, { ...i, gaveUp: true })), say };"
       ]
     ]
   },
   {
-    "id": "V27",
-    "what": "awaits checks not open",
+    "id": "X17",
+    "what": "admission's failed given up keeps the mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (r === null || r.failedAt === null || o.state !== \"open\" || o.fork) return false;",
-        "  if (r === null || r.failedAt === null || o.fork) return false;"
+        "      record: record(\n        null,\n        null,\n        withIntent({ ...d, told: done",
+        "      record: record(\n        r.failedAt,\n        null,\n        withIntent({ ...d, told: done"
       ]
     ]
   },
   {
-    "id": "V28",
-    "what": "awaits checks with the trigger on",
-    "file": "src/Membership.ts",
-    "edits": [["  return labels.failed && !labels.trigger;", "  return labels.failed;"]]
-  },
-  {
-    "id": "V29",
-    "what": "awaits checks on the read, nothing held",
+    "id": "X18",
+    "what": "an ejection's failed given up keeps the mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  const labels = effective(r, o, t);\n  return labels.failed && !labels.trigger;",
-        "  const labels = o.labels;\n  return labels.failed && !labels.trigger;"
+        "    return { record: record(null, null, withIntent({ ...d, told }, role, undefined)), say };",
+        "    return { record: record(r.failedAt, null, withIntent({ ...d, told }, role, undefined)), say };"
       ]
     ]
   },
   {
-    "id": "V30",
-    "what": "an older decision's answer ignored",
+    "id": "X19",
+    "what": "an ejection's trigger given up is let go",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (intent.value !== value) return withIntent(d, role, { value: intent.value, landedAt: null });",
-        "  if (intent.value !== value) return null;"
+        "    record: record(r.failedAt, null, withIntent({ ...d, told }, role, { ...i, gaveUp: true })),",
+        "    record: record(r.failedAt, null, withIntent({ ...d, told }, role, undefined)),"
       ]
     ]
   },
   {
-    "id": "V31",
-    "what": "a second answer moves the landing",
+    "id": "X20",
+    "what": "giving up says nothing",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (intent.landedAt !== null) return null;\n  return { ...withIntent",
-        "  return { ...withIntent"
+        "  const say: Array<Say> = d.told.includes(\"refused\") ? [] : [\"refused\"];",
+        "  const say: Array<Say> = [];"
       ]
     ]
   },
   {
-    "id": "V32",
-    "what": "an answer keeps the refusals",
+    "id": "X21",
+    "what": "an older written answer never puts a label back to pending",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  return { ...withIntent(d, role, { value, landedAt: now }), attempts: 0, nextAt: 0 };",
-        "  return { ...withIntent(d, role, { value, landedAt: now }), nextAt: 0 };"
+        "    if (\n      kind === \"written\" &&\n      d !== null &&",
+        "    if (\n      false &&\n      d !== null &&"
       ]
     ]
   },
   {
-    "id": "V33",
-    "what": "an answer keeps the wait",
+    "id": "X22",
+    "what": "a completed re-queue keeps the mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  return { ...withIntent(d, role, { value, landedAt: now }), attempts: 0, nextAt: 0 };",
-        "  return { ...withIntent(d, role, { value, landedAt: now }), attempts: 0 };"
+        "        record: record(null, null, said ? { ...next, told: [...next.told, \"requeued\"] } : next),",
+        "        record: record(r.failedAt, null, said ? { ...next, told: [...next.told, \"requeued\"] } : next),"
       ]
     ]
   },
   {
-    "id": "V34",
-    "what": "a push takes back a re-queue answered",
+    "id": "X23",
+    "what": "a join said as a re-queue",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "      if (d === null || d.head === null || !pending(d)) return same;",
-        "      if (d === null || d.head === null) return same;"
+        "      const said = next.head !== null && !next.told.includes(\"requeued\");",
+        "      const said = !next.told.includes(\"requeued\");"
       ]
     ]
   },
   {
-    "id": "V35",
+    "id": "X24",
+    "what": "re-queued said at every answer",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      const said = next.head !== null && !next.told.includes(\"requeued\");",
+        "      const said = next.head !== null;"
+      ]
+    ]
+  },
+  {
+    "id": "X25",
+    "what": "a lost answer waits no longer than a refusal",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  const wait = kind === \"lost\" ? Math.max(t.settle, backoff(attempts, t)) : backoff(attempts, t);",
+        "  const wait = backoff(attempts, t);"
+      ]
+    ]
+  },
+  {
+    "id": "X26",
+    "what": "a lost answer is not counted",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  const attempts = i.attempts + 1;",
+        "  const attempts = kind === \"lost\" ? i.attempts : i.attempts + 1;"
+      ]
+    ]
+  },
+  {
+    "id": "X27",
+    "what": "warned every time past the warning",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  const warn = attempts >= t.warnAfter && !d.told.includes(\"refused\");",
+        "  const warn = attempts >= t.warnAfter;"
+      ]
+    ]
+  },
+  {
+    "id": "X28",
+    "what": "warned a refusal late",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  const warn = attempts >= t.warnAfter && !d.told.includes(\"refused\");",
+        "  const warn = attempts > t.warnAfter && !d.told.includes(\"refused\");"
+      ]
+    ]
+  },
+  {
+    "id": "X29",
+    "what": "a refusal retried at once",
+    "file": "src/Membership.ts",
+    "edits": [["    nextAt: now + wait,", "    nextAt: now,"]]
+  },
+  {
+    "id": "X30",
+    "what": "a push takes back a re-queue written in full",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      if (d === null || d.head === null || !admits(d) || !pending(d.labels.failed)) return same;",
+        "      if (d === null || d.head === null || !admits(d)) return same;"
+      ]
+    ]
+  },
+  {
+    "id": "X31",
     "what": "a push to the same head takes it back",
     "file": "src/Membership.ts",
     "edits": [
@@ -362,254 +486,228 @@
     ]
   },
   {
-    "id": "V36",
-    "what": "a ref read before the re-queue takes it back",
+    "id": "X32",
+    "what": "taking a re-queue back writes failed off",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "      if (event.head === d.head || event.readAt <= d.at) return same;",
-        "      if (event.head === d.head) return same;"
+        "      if (event.head === d.head || event.readAt <= d.at) return same;\n      return {\n        record: record(failedAt, sending, decide(r, now, null, { trigger: false, failed: true })),",
+        "      if (event.head === d.head || event.readAt <= d.at) return same;\n      return {\n        record: record(failedAt, sending, decide(r, now, null, { trigger: false })),"
       ]
     ]
   },
   {
-    "id": "V37",
-    "what": "taking a re-queue back drops the mark",
+    "id": "X33",
+    "what": "a fork ejected for checks keeps a mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "      return { record: { failedAt, decision: out(now, failedAt) }, say: [] };\n    }\n    case \"ejected\":",
-        "      return { record: { failedAt: null, decision: out(now, null) }, say: [] };\n    }\n    case \"ejected\":"
+        "        event.fork || event.checksFailedAt === null\n          ? null",
+        "        event.checksFailedAt === null\n          ? null"
       ]
     ]
   },
   {
-    "id": "V38",
-    "what": "an ejection keeps the mark before it",
+    "id": "X34",
+    "what": "an ejection not for checks keeps the mark before it",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "          failedAt: event.checksFailedAt,",
-        "          failedAt: event.checksFailedAt ?? failedAt,"
+        "        event.fork || event.checksFailedAt === null\n          ? null",
+        "        event.fork\n          ? null\n          : event.checksFailedAt === null\n          ? failedAt"
       ]
     ]
   },
   {
-    "id": "V39",
-    "what": "an ejection never marks",
-    "file": "src/Membership.ts",
-    "edits": [["          failedAt: event.checksFailedAt,", "          failedAt: null,"]]
-  },
-  {
-    "id": "V40",
-    "what": "a drop ends the mark",
+    "id": "X35",
+    "what": "a drop ends the mark always",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "    case \"dropped\":\n      return { record: { failedAt, decision: out(now, failedAt) }, say: [] };",
-        "    case \"dropped\":\n      return { record: { failedAt: null, decision: out(now, null) }, say: [] };"
+        "      const mark = (own ?? event.observed.labels.failed) ? failedAt : null;",
+        "      const mark = null;"
       ]
     ]
   },
   {
-    "id": "V41",
+    "id": "X36",
+    "what": "a drop keeps the mark always",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      const mark = (own ?? event.observed.labels.failed) ? failedAt : null;",
+        "      const mark = failedAt;"
+      ]
+    ]
+  },
+  {
+    "id": "X37",
+    "what": "a drop writes failed back",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      const next = decide(r, now, null, { trigger: false });",
+        "      const next = decide(r, now, null, failedAt === null ? { trigger: false } : { trigger: false, failed: true });"
+      ]
+    ]
+  },
+  {
+    "id": "X38",
+    "what": "a drop drops a pending failed write",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "      const carried = i?.value === true && pending(i) ? withIntent(next, \"failed\", i) : next;",
+        "      const carried = next;"
+      ]
+    ]
+  },
+  {
+    "id": "X39",
     "what": "a join ends the mark at once",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "        record: { failedAt, decision: decide(now, null, { trigger: true, failed: false }) },",
-        "        record: { failedAt: null, decision: decide(now, null, { trigger: true, failed: false }) },"
+        "    case \"joined\":\n      return {\n        record: record(failedAt, sending,",
+        "    case \"joined\":\n      return {\n        record: record(null, sending,"
       ]
     ]
   },
   {
-    "id": "V42",
-    "what": "a verdict on a ref read before the decision",
+    "id": "X40",
+    "what": "a verdict before the mark's ejection",
     "file": "src/Membership.ts",
-    "edits": [["      if (d !== null && event.readAt <= d.at) return same;\n", ""]]
+    "edits": [
+      [
+        "        (d !== null && event.readAt <= d.at) ||\n        (failedAt !== null && event.readAt <= failedAt.at)",
+        "        (d !== null && event.readAt <= d.at)"
+      ]
+    ]
   },
   {
-    "id": "V43",
+    "id": "X41",
+    "what": "a verdict before the decision",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "        (d !== null && event.readAt <= d.at) ||\n        (failedAt !== null && event.readAt <= failedAt.at)",
+        "        (failedAt !== null && event.readAt <= failedAt.at)"
+      ]
+    ]
+  },
+  {
+    "id": "X42",
     "what": "a verdict without awaiting checks",
     "file": "src/Membership.ts",
     "edits": [["      if (!awaitsChecks(r, event.observed, event.head, t)) return same;\n", ""]]
   },
   {
-    "id": "V44",
-    "what": "an admission answered keeps the mark",
+    "id": "X43",
+    "what": "the queue's merge keeps the mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "          record: { failedAt: null, decision: { ...next, told: [...next.told, ...say] } },",
-        "          record: { failedAt, decision: { ...next, told: [...next.told, ...say] } },"
+        "      return { record: record(null, sending, shut(r, now)), say: [] };",
+        "      return { record: record(failedAt, sending, shut(r, now)), say: [] };"
       ]
     ]
   },
   {
-    "id": "V45",
-    "what": "re-queued said at every answer",
+    "id": "X44",
+    "what": "sent not recorded",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "          next.head !== null && !next.told.includes(\"requeued\") ? [\"requeued\"] : [];",
-        "          next.head !== null ? [\"requeued\"] : [];"
+        "      return r === null ? same : { record: { ...r, sending: event.write }, say: [] };",
+        "      return same;"
       ]
     ]
   },
   {
-    "id": "V46",
-    "what": "a join said as a re-queue",
+    "id": "X45",
+    "what": "in while an admission is pending",
     "file": "src/Membership.ts",
-    "edits": [
-      [
-        "          next.head !== null && !next.told.includes(\"requeued\") ? [\"requeued\"] : [];",
-        "          !next.told.includes(\"requeued\") ? [\"requeued\"] : [];"
-      ]
-    ]
+    "edits": [["  if (d !== null && admits(d) && anyPending(d)) return null;\n", ""]]
   },
   {
-    "id": "V47",
-    "what": "an older decision's refusal counted",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "      if (r === null || d === null || intent?.value !== event.value || intent.landedAt !== null)\n        return same;\n      const attempts",
-        "      if (r === null || d === null)\n        return same;\n      const attempts"
-      ]
-    ]
-  },
-  {
-    "id": "V48",
-    "what": "warned at every refusal past the warning",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "        attempts >= t.warnAfter && !d.told.includes(\"refused\") ? [\"refused\"] : [];",
-        "        attempts >= t.warnAfter ? [\"refused\"] : [];"
-      ]
-    ]
-  },
-  {
-    "id": "V49",
-    "what": "warned a refusal late",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "        attempts >= t.warnAfter && !d.told.includes(\"refused\") ? [\"refused\"] : [];",
-        "        attempts > t.warnAfter && !d.told.includes(\"refused\") ? [\"refused\"] : [];"
-      ]
-    ]
-  },
-  {
-    "id": "V50",
-    "what": "a refusal retried at once",
-    "file": "src/Membership.ts",
-    "edits": [["        nextAt: now + backoff(attempts, t),", "        nextAt: now,"]]
-  },
-  {
-    "id": "V51",
-    "what": "a lost answer retried at once",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "        record: { failedAt, decision: { ...d, nextAt: Math.max(d.nextAt, now + t.settle) } },",
-        "        record: { failedAt, decision: { ...d, nextAt: d.nextAt } },"
-      ]
-    ]
-  },
-  {
-    "id": "V52",
-    "what": "a rate limit shortens the wait",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "        record: { failedAt, decision: { ...d, nextAt: Math.max(d.nextAt, event.until) } },",
-        "        record: { failedAt, decision: { ...d, nextAt: event.until } },"
-      ]
-    ]
-  },
-  {
-    "id": "V53",
+    "id": "X46",
     "what": "in, not open",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (o.state !== \"open\") return null;\n  const d = r?.decision ?? null;\n  if (admits(d) && pending(d)) return null;",
-        "  const d = r?.decision ?? null;\n  if (admits(d) && pending(d)) return null;"
+        "  if (o.state !== \"open\") return null;\n  const d = r?.decision ?? null;\n  if (d !== null && admits",
+        "  const d = r?.decision ?? null;\n  if (d !== null && admits"
       ]
     ]
   },
   {
-    "id": "V54",
-    "what": "in before the admission is answered",
-    "file": "src/Membership.ts",
-    "edits": [
-      ["  if (admits(d) && pending(d)) return null;\n  return effective", "  return effective"]
-    ]
-  },
-  {
-    "id": "V55",
-    "what": "writes ignore the wait",
+    "id": "X47",
+    "what": "a re-queue's failed written before the trigger is read on",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (d === null || o.state !== \"open\" || now < d.nextAt) return [];",
-        "  if (d === null || o.state !== \"open\") return [];"
+        "    if (d.labels.trigger !== undefined) return pending(d.labels.trigger) ? [\"trigger\"] : [];",
+        "    if (pending(d.labels.trigger)) return [\"trigger\"];"
       ]
     ]
   },
   {
-    "id": "V56",
-    "what": "writes to a PR not open",
+    "id": "X48",
+    "what": "an ejection's trigger waits for failed",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (d === null || o.state !== \"open\" || now < d.nextAt) return [];",
-        "  if (d === null || now < d.nextAt) return [];"
+        "  const order: ReadonlyArray<Role> = [\"failed\", \"trigger\"];\n  return order.filter((role) => pending(d.labels[role]));",
+        "  return pending(d.labels.failed) ? [\"failed\"] : pending(d.labels.trigger) ? [\"trigger\"] : [];"
       ]
     ]
   },
   {
-    "id": "V57",
-    "what": "writes always the trigger first",
+    "id": "X49",
+    "what": "a write while one is in flight",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  const order: ReadonlyArray<Role> = admits(d) ? [\"trigger\", \"failed\"] : [\"failed\", \"trigger\"];",
-        "  const order: ReadonlyArray<Role> = [\"trigger\", \"failed\"];"
+        "  if (r === null || d === null || r.sending !== null || o.state !== \"open\") return null;",
+        "  if (r === null || d === null || o.state !== \"open\") return null;"
       ]
     ]
   },
   {
-    "id": "V58",
-    "what": "writes a landed label again",
+    "id": "X50",
+    "what": "a write to a PR not open",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "    return intent !== undefined && intent.landedAt === null ? [{ role, value: intent.value }] : [];",
-        "    return intent !== undefined ? [{ role, value: intent.value }] : [];"
+        "  if (r === null || d === null || r.sending !== null || o.state !== \"open\") return null;",
+        "  if (r === null || d === null || r.sending !== null) return null;"
       ]
     ]
   },
   {
-    "id": "V59",
-    "what": "nextWriteAt ignores the wait",
-    "file": "src/Membership.ts",
-    "edits": [["  return Math.max(now, d.nextAt);", "  return now;"]]
-  },
-  {
-    "id": "V60",
-    "what": "nextWriteAt on a PR not open",
+    "id": "X51",
+    "what": "a write before its wait",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  if (d === null || o.state !== \"open\" || !pending(d)) return null;",
-        "  if (d === null || !pending(d)) return null;"
+        "    if (i !== undefined && i.nextAt <= now) return { id: d.id, role, value: i.value };",
+        "    if (i !== undefined) return { id: d.id, role, value: i.value };"
       ]
     ]
   },
   {
-    "id": "V61",
+    "id": "X52",
+    "what": "nextWriteAt while one is in flight",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  if (r === null || d === null || r.sending !== null) return null;\n  const at",
+        "  if (r === null || d === null) return null;\n  const at"
+      ]
+    ]
+  },
+  {
+    "id": "X53",
     "what": "settlesAt the last label",
     "file": "src/Membership.ts",
     "edits": [
@@ -620,46 +718,46 @@
     ]
   },
   {
-    "id": "V62",
-    "what": "settlesAt never",
+    "id": "X54",
+    "what": "settlesAt a given-up label",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  return ends.length === 0 ? null : Math.min(...ends);",
-        "  return ends.length === 0 ? null : null;"
+        "    return i === undefined || i.gaveUp || i.landedAt === null ? [] : [i.landedAt + t.settle];",
+        "    return i === undefined || i.landedAt === null ? [] : [i.landedAt + t.settle];"
       ]
     ]
   },
   {
-    "id": "V63",
+    "id": "X55",
+    "what": "prunable with a write in flight",
+    "file": "src/Membership.ts",
+    "edits": [
+      [
+        "  r === null || (r.decision === null && r.failedAt === null && r.sending === null);",
+        "  r === null || (r.decision === null && r.failedAt === null);"
+      ]
+    ]
+  },
+  {
+    "id": "X56",
     "what": "prunable with a mark",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  r === null || (r.decision === null && r.failedAt === null);",
-        "  r === null || r.decision === null;"
+        "  r === null || (r.decision === null && r.failedAt === null && r.sending === null);",
+        "  r === null || (r.decision === null && r.sending === null);"
       ]
     ]
   },
   {
-    "id": "V64",
-    "what": "prunable with a decision",
+    "id": "X57",
+    "what": "a closed read with no record holds nothing",
     "file": "src/Membership.ts",
     "edits": [
       [
-        "  r === null || (r.decision === null && r.failedAt === null);",
-        "  r === null || r.failedAt === null;"
-      ]
-    ]
-  },
-  {
-    "id": "V65",
-    "what": "backoff never doubles",
-    "file": "src/Membership.ts",
-    "edits": [
-      [
-        "  Math.min(t.firstBackoff * 2 ** Math.max(0, attempts - 1), t.ceiling);",
-        "  Math.min(t.firstBackoff, t.ceiling);"
+        "      if (r === null && event.observed.state !== \"open\") {\n        return { record: record(null, null, shut(null, event.observed.readAt)), say: [] };\n      }\n",
+        ""
       ]
     ]
   },
@@ -669,7 +767,7 @@
     "file": "src/ForkPin.ts",
     "edits": [
       [
-        "  if (at.inLane) return { verdict: pin.accepted.includes(at.head) ? \"keep\" : \"drop\", pin };",
+        "  if (at.inLane) return pin.accepted.includes(at.head) ? { verdict: \"keep\", pin } : drop;",
         "  if (at.inLane) return { verdict: \"keep\", pin };"
       ]
     ]
@@ -698,12 +796,12 @@
   },
   {
     "id": "P04",
-    "what": "a join accepts no head",
+    "what": "a join keeps the labeled head",
     "file": "src/ForkPin.ts",
     "edits": [
       [
-        "    return { verdict: \"join\", pin: { ...pinPublished(pin, at.head), waitingSince: null } };",
-        "    return { verdict: \"join\", pin: { ...pin, waitingSince: null } };"
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, labeled: null, accepted: [at.head], waitingSince: null },\n    };",
+        "    return {\n      verdict: \"join\",\n      pin: { ...pin, accepted: [at.head], waitingSince: null },\n    };"
       ]
     ]
   },
@@ -736,15 +834,42 @@
     "file": "src/ForkPin.ts",
     "edits": [
       [
-        "export const pinLabeled = (pin: ForkPin, head: string): ForkPin => ({ ...pin, labeled: head });",
-        "export const pinLabeled = (pin: ForkPin, _head: string): ForkPin => pin;"
+        "  labeled: head,\n  labeledAt: now,\n});",
+        "  labeled: pin.labeled,\n  labeledAt: now,\n});"
       ]
     ]
   },
   {
     "id": "P09",
-    "what": "never let go for want of a pin",
+    "what": "a leave forgets a webhook that raced it",
     "file": "src/ForkPin.ts",
-    "edits": [["  if (at.now - since < t.pinWait)", "  if (true)"]]
+    "edits": [
+      [
+        "  labeled: pin.labeled !== null && pin.labeledAt + t.settle > readAt ? pin.labeled : null,",
+        "  labeled: null,"
+      ]
+    ]
+  },
+  {
+    "id": "P10",
+    "what": "a leave keeps an old webhook",
+    "file": "src/ForkPin.ts",
+    "edits": [
+      [
+        "  labeled: pin.labeled !== null && pin.labeledAt + t.settle > readAt ? pin.labeled : null,",
+        "  labeled: pin.labeled,"
+      ]
+    ]
+  },
+  {
+    "id": "P11",
+    "what": "a leave keeps the accepted heads",
+    "file": "src/ForkPin.ts",
+    "edits": [
+      [
+        "  accepted: [],\n  waitingSince: null,\n});",
+        "  accepted: pin.accepted,\n  waitingSince: null,\n});"
+      ]
+    ]
   }
 ]

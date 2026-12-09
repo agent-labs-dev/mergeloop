@@ -4,51 +4,53 @@
 // DESIGN. GitHub's labels are the truth about who asked for what, read fresh. The record keeps
 // only what a fresh read cannot say:
 //
-//   failedAt          The head whose checks failed. GitHub has no retry mark; a person taking
-//                     `failed` off (both labels read off) ends it.
-//   decision.at       When the queue decided. A read, ref read or verdict started before it, or
-//                     in the same instant (a step reads first, W1), is older than it (H2b, H2).
-//   decision.head     The head a re-queue is for. A push before the re-queue lands takes it back.
-//   decision.labels   Each label the decision writes: its value, and when its own write was
-//                     answered (`landedAt`, null while pending). GitHub cannot tell the queue's
-//                     write from a person's, nor a replica from the primary: until a read started
-//                     `settle` after the answer, the decided value stands; after it, the read alone.
-//   decision.attempts Refusals in a row, for the backoff: GitHub keeps no count.
-//   decision.nextAt   No write before then: a backoff, a rate limit, or `settle` after a lost answer.
-//   decision.told     What was said for this decision: said once, whatever the retries.
+//   failedAt.head      The head whose checks failed. GitHub has no retry mark.
+//   failedAt.at        When the ejection that set it was decided: a ref read or verdict started
+//                      then or before says nothing of the head since, however late it comes.
+//   sending            The write sent and not yet answered. GitHub does not show a request in
+//                      flight; while one is, no other is sent, so writes land in the order sent.
+//   decision.id        Which decision a write was for. GitHub's answer does not say who asked, and
+//                      an older decision's answer must not count for a newer one's write.
+//   decision.at        When the queue decided. A read, ref read or verdict started before it, or
+//                      in that instant (a step reads first), is older than it.
+//   decision.head      The head a re-queue is for: a push before it is written takes it back.
+//   decision.labels    Each label the decision writes, as an intent:
+//     .value             what it writes;
+//     .landedAt          when GitHub answered its write. Until a read started `settle` after that,
+//                        the decided value holds against any read; after it, the read alone;
+//     .attempts, .nextAt refusals and lost answers in a row, and no write before then: GitHub
+//                        keeps no count;
+//     .gaveUp            the queue stopped writing it: held until GitHub shows the value.
+//   decision.told      What was said for the decision: said once.
 //
-// v2 kept, and this drops: `why`/`seen` (a mirror of GitHub's labels: a fresh read is the mirror,
-// and it cannot go stale), `asOf`, `decidedAt`, `changedAt`, `wroteAt`, `readUpdatedAt`,
-// `hookUpdatedAt`, `knownAt` (ordering reads by GitHub's one-second `updatedAt`, which reads no
-// longer carry), `head`/`headAt` (the ref head is passed in by the caller), `fork`/`pin`/
-// `unpinnedSince` (the lane's, ForkPin.ts), `said`/`warned` (now `told`), and the labeled/unlabeled
-// events (webhooks only wake the DO and pin forks). What each removal reopens:
-//   - No `asOf`: a read older than one already applied is applied anyway. Membership is a function
-//     of the newest read, so the store must apply a step's reads in the order they started (W1).
-//   - No ordering by `updatedAt`: a replica lagging more than `settle` past the queue's answer is
-//     taken as GitHub for that one read; the next read heals membership. The retry mark survives
-//     it unless the stale read shows both labels off, which no state between an ejection's two
-//     writes does (failed is written first).
-//   - No record on a merged PR: a read of it, started before the merge and applied after the read
-//     that saw the merge, would say "in" (W1 forbids it).
-//   - No labeled/unlabeled membership: a person's change counts one read later, not at the webhook.
+// A merge or close the queue made or read is held as a decision already answered (`trigger` off)
+// for `settle`, so a replica still showing the PR open and labelled cannot bring it back. That is
+// as long as any decision holds against lag, and it ends at the first read `settle` later.
 //
-// The store's API must make three things impossible; not implemented here, the types to do it:
-//   1. Writing `trigger` or `failed` outside the membership writer. `Write` values come only from
-//      `writes()`; the GitHub adapter's label methods take a `MembershipWrite` brand that only the
-//      writer can mint, and `Outbox.Op` loses its raw `removeLabel` for those two labels.
-//   2. Applying a read out of order or across steps (H1a, H1c, NEW-9). `Observed` carries a step
-//      token minted by `Queue.ts`'s serial step; the store refuses a token from an earlier step and
-//      applies a step's reads sorted by `readAt`, before any decision or write of that step.
-//   3. Reading membership any other way. `MembershipRecord` is opaque outside this file and the
-//      store (`applyMembership(pr, event)`); callers get `inQueue`, `writes`, `nextWriteAt`,
-//      `settlesAt`, `awaitsChecks`, `prunable` only, so no `hasLabel(trigger)` and no field read.
+// THE CALLER'S RULES. W1, W3 and W5 are kept by the types the store should have; W2 and W4 by the
+// module itself.
+//   W1 Reads are applied in the order they started, each in the step that took it. Types: an
+//      `Observed` minted only by the GitHub adapter, stamped `readAt` before the request and
+//      carrying the step's token; the store sorts a step's reads and refuses an earlier step's.
+//      Convention without them. A late read can no longer bring back a merged or closed PR: the
+//      record holds it for `settle`.
+//   W2 Prune at the end of a step. The store's commit deletes a record when `prunable` says so.
+//   W3 The head passed to `awaitsChecks`, `checksPassed` and `headRead` is the git ref's, with the
+//      time its read started. Types: a `RefHead` minted only by the ref read. Convention without.
+//   W4 One membership write in flight per PR, in the module's order. Kept by the module: `nextWrite`
+//      gives one write, none while one is `sending`, and the caller commits `sent` before the
+//      request. A write committed as sent and never answered (the DO restarted) is answered `lost`.
+//   W5 Arm the wakeup at the earlier of `nextWriteAt(record, now)` and `settlesAt(record)`: both
+//      need only the record and the clock, so the store's commit arms it on every write.
+// Rate limits are not the module's: `Queue.ts`'s repo-wide `rateLimitUntil` gates every write.
 //
-// Wiring requirements the module rests on: W1 above; W2 prune at the end of a step; W3 the head
-// passed to `awaitsChecks`/`checksPassed`/`headRead` is the git ref's, with the time its read
-// started; W4 per PR, one membership write in flight, sent in the order `writes()` gives, and
-// after a lost answer the next waits for `nextWriteAt`; W5 arm the next wakeup at the earliest of
-// `nextWriteAt` and `settlesAt`.
+// A PR NOT IN A READ. The wiring's snapshot lists only open PRs with one of the two labels. For a
+// PR with a record that a snapshot started at `readAt` does not list, the caller sends
+// `absent(readAt)`: GitHub shows it with neither label, or not open. That counts as a read showing
+// both labels off: what it settles ends, an opt-out is seen, a re-queue a person took out is
+// cancelled, a closed PR's retry mark ends (a reopened PR is a new one). Writes still pending stay:
+// before each write the writer reads that one PR (`nextWrite` needs its `Observed`), and a read of
+// a PR not open drops them. So an absent PR costs one request per write, none per tick.
 
 export type Role = "trigger" | "failed";
 export const ROLES: ReadonlyArray<Role> = ["trigger", "failed"];
@@ -68,35 +70,52 @@ export interface Observed {
   readonly readAt: number;
 }
 
-/** A label the queue decided, and when its own write of it was answered. */
 interface Intent {
   readonly value: boolean;
   readonly landedAt: number | null;
+  readonly attempts: number;
+  readonly nextAt: number;
+  readonly gaveUp: boolean;
 }
 
 interface Decision {
+  readonly id: number;
   readonly at: number;
   readonly head: string | null;
   readonly labels: Partial<Record<Role, Intent>>;
-  readonly attempts: number;
-  readonly nextAt: number;
   readonly told: ReadonlyArray<Say>;
 }
 
+/** The retry mark: the head whose checks failed, and when the ejection that set it was decided. */
+export interface Mark {
+  readonly head: string;
+  readonly at: number;
+}
+
 export interface MembershipRecord {
-  readonly failedAt: string | null;
+  readonly failedAt: Mark | null;
+  readonly sending: Write | null;
   readonly decision: Decision | null;
 }
 
+/** A label write: one at a time, for the decision `id`. */
+export interface Write {
+  readonly id: number;
+  readonly role: Role;
+  readonly value: boolean;
+}
+
 export type MembershipEvent =
-  /** A read of the PR. Only the store's step applies it, in the order reads started (W1). */
+  /** A read of the PR. */
   | { readonly kind: "observed"; readonly observed: Observed }
+  /** A snapshot started at `readAt` did not list the PR. */
+  | { readonly kind: "absent"; readonly readAt: number }
   /** The git ref's head, read at `readAt`. */
   | { readonly kind: "headRead"; readonly head: string; readonly readAt: number }
   /** The queue ejected it: for its checks at `checksFailedAt`, or for anything else (null). */
-  | { readonly kind: "ejected"; readonly checksFailedAt: string | null }
-  /** The lane let it go: a stack layer whose sibling left, or a fork off its pin. */
-  | { readonly kind: "dropped" }
+  | { readonly kind: "ejected"; readonly checksFailedAt: string | null; readonly fork: boolean }
+  /** The lane let it go: a stack layer whose sibling left, or a fork off its pin, on this read. */
+  | { readonly kind: "dropped"; readonly observed: Observed }
   /** The lane took it in as a stack layer. */
   | { readonly kind: "joined" }
   /** The re-queue pass: checks passed on `head`, its ref read at `readAt`, on the read `observed`. */
@@ -106,23 +125,18 @@ export type MembershipEvent =
       readonly readAt: number;
       readonly observed: Observed;
     }
-  /** GitHub's answer to a label write. */
-  | { readonly kind: "written"; readonly role: Role; readonly value: boolean }
-  | { readonly kind: "refused"; readonly role: Role; readonly value: boolean }
-  /** No answer: the write may or may not have landed. */
-  | { readonly kind: "lost"; readonly role: Role; readonly value: boolean }
-  | { readonly kind: "limited"; readonly until: number };
+  /** The queue merged it. */
+  | { readonly kind: "merged" }
+  /** The writer is about to send `write` (committed before the request). */
+  | { readonly kind: "sent"; readonly write: Write }
+  /** GitHub's answer to the write sent. */
+  | { readonly kind: "written" | "refused" | "lost"; readonly write: Write };
 
 export type Say =
   /** Queued again, once GitHub shows it. */
   | "requeued"
   /** GitHub keeps refusing the labels the queue decided. */
   | "refused";
-
-export interface Write {
-  readonly role: Role;
-  readonly value: boolean;
-}
 
 export interface Next {
   readonly record: MembershipRecord | null;
@@ -135,45 +149,54 @@ export interface Timing {
   /** The first retry after a refusal, doubling to `ceiling`. */
   readonly firstBackoff: number;
   readonly ceiling: number;
-  /** After this many refusals in a row, the PR is told, once a decision. */
+  /** After this many refusals or lost answers of one label in a row, the PR is told, once. */
   readonly warnAfter: number;
+  /** After this many, the queue gives that label up. */
+  readonly tries: number;
   /** How long a fork waits for its pin before it leaves (ForkPin.ts): the Rust's. */
   readonly pinWait: number;
 }
 
+/**
+ * With these, a write is retried for at most 60 + 120 + 240 + 480 s = 15 minutes after its
+ * decision, so a person's change is overwritten only by a write sent within that, or landing
+ * `settle` after a lost answer.
+ */
 export const TIMING: Timing = {
   settle: 10_000,
   firstBackoff: 60_000,
   ceiling: 3_600_000,
   warnAfter: 3,
+  tries: 5,
   pinWait: 300_000,
 };
 
 export const backoff = (attempts: number, t: Timing = TIMING): number =>
   Math.min(t.firstBackoff * 2 ** Math.max(0, attempts - 1), t.ceiling);
 
-/** Refusals past which more change nothing: the backoff at its ceiling, the warning given. */
-const attemptsCap = (t: Timing): number => {
-  let n = 1;
-  while (backoff(n, t) < t.ceiling) n += 1;
-  return Math.max(n, t.warnAfter);
-};
-
-const pending = (d: Decision): boolean => ROLES.some((role) => d.labels[role]?.landedAt === null);
+const intent = (value: boolean): Intent => ({
+  value,
+  landedAt: null,
+  attempts: 0,
+  nextAt: 0,
+  gaveUp: false,
+});
+const pending = (i: Intent | undefined): boolean =>
+  i !== undefined && i.landedAt === null && !i.gaveUp;
+const anyPending = (d: Decision): boolean => ROLES.some((role) => pending(d.labels[role]));
 
 /**
- * Whether the decision takes the PR in: it is in only once every write of it is answered. Every
- * admission writes the trigger on and failed off, and no other decision writes either, so what
- * is left of it after the trigger is released still says so.
+ * Whether the decision takes the PR in. Every admission writes the trigger on and failed off,
+ * and no other decision writes either, so what is left of it still says so.
  */
-const admits = (d: Decision | null): d is Decision =>
+const admits = (d: Decision | null): boolean =>
   d?.labels.trigger?.value === true || d?.labels.failed?.value === false;
 
 /** The decided value of `role` a read started at `readAt` cannot overturn, if any. */
 const held = (d: Decision | null, role: Role, readAt: number, t: Timing): boolean | undefined => {
-  const intent = d?.labels[role];
-  if (intent === undefined) return undefined;
-  if (intent.landedAt === null || readAt < intent.landedAt + t.settle) return intent.value;
+  const i = d?.labels[role];
+  if (i === undefined) return undefined;
+  if (i.gaveUp || i.landedAt === null || readAt < i.landedAt + t.settle) return i.value;
   return undefined;
 };
 
@@ -182,49 +205,97 @@ const effective = (r: MembershipRecord | null, o: Observed, t: Timing): Labels =
   failed: held(r?.decision ?? null, "failed", o.readAt, t) ?? o.labels.failed,
 });
 
-const decide = (now: number, head: string | null, want: Partial<Labels>): Decision => {
+const nextId = (r: MembershipRecord | null, now: number): number =>
+  Math.max(now, (r?.decision?.id ?? 0) + 1, (r?.sending?.id ?? 0) + 1);
+
+const decide = (
+  r: MembershipRecord | null,
+  now: number,
+  head: string | null,
+  want: Partial<Labels>,
+): Decision => {
   const labels: Partial<Record<Role, Intent>> = {};
   for (const role of ROLES) {
     const value = want[role];
-    if (value !== undefined) labels[role] = { value, landedAt: null };
+    if (value !== undefined) labels[role] = intent(value);
   }
-  return { at: now, head, labels, attempts: 0, nextAt: 0, told: [] };
+  return { id: nextId(r, now), at: now, head, labels, told: [] };
 };
 
-/** Out of the queue, and failed on while a retry mark stands. */
-const out = (now: number, failedAt: string | null): Decision =>
-  decide(now, null, failedAt === null ? { trigger: false } : { trigger: false, failed: true });
+/** A merge or close: the trigger held off for `settle` from `at`, nothing to write. */
+const shut = (r: MembershipRecord | null, at: number): Decision => ({
+  id: nextId(r, at),
+  at,
+  head: null,
+  labels: { trigger: { ...intent(false), landedAt: at } },
+  told: [],
+});
 
-const withIntent = (d: Decision, role: Role, intent: Intent | undefined): Decision => {
+const withIntent = (d: Decision, role: Role, i: Intent | undefined): Decision => {
   const labels = { ...d.labels };
-  if (intent === undefined) delete labels[role];
-  else labels[role] = intent;
+  if (i === undefined) delete labels[role];
+  else labels[role] = i;
   return { ...d, labels };
 };
 
-/** The record after a read: what the read ends, and a person's opt-out. */
-const observe = (r: MembershipRecord, o: Observed, t: Timing): MembershipRecord | null => {
-  if (o.state === "merged") return null;
+const tidy = (d: Decision | null): Decision | null =>
+  d !== null && Object.keys(d.labels).length === 0 ? null : d;
+
+const record = (
+  failedAt: Mark | null,
+  sending: Write | null,
+  decision: Decision | null,
+): MembershipRecord => ({ failedAt, sending, decision: tidy(decision) });
+
+/** The record after a read, or after a snapshot that did not list the PR (`absent`). */
+const observe = (
+  r: MembershipRecord,
+  o: Observed | { readonly absent: true; readonly readAt: number },
+  t: Timing,
+): MembershipRecord => {
+  const labels: Labels = "absent" in o ? { trigger: false, failed: false } : o.labels;
   let d = r.decision;
-  // Closed, its writes are dropped; a read from before the decision says nothing of it.
-  if (o.state === "closed" && (d === null || o.readAt > d.at)) d = null;
-  // A read started `settle` after a write's answer is GitHub's word on that label from now on.
-  for (const role of ROLES) {
-    const intent = d?.labels[role];
+  let failedAt = r.failedAt;
+  // Merged or closed: pending writes dropped, the trigger held off for `settle`, the retry mark
+  // gone (a reopened PR is a new one). A read from before the decision says nothing of it.
+  if (!("absent" in o) && o.state !== "open") {
+    if (d !== null && o.readAt <= d.at) return r;
+    // Held off already: kept until a read `settle` later ends it. Else held from this read.
+    const kept = d?.labels.trigger;
     if (
       d !== null &&
-      intent !== undefined &&
-      intent.landedAt !== null &&
-      o.readAt >= intent.landedAt + t.settle
+      d.labels.failed === undefined &&
+      kept?.value === false &&
+      kept.landedAt !== null
     ) {
+      return record(null, r.sending, o.readAt >= kept.landedAt + t.settle ? null : d);
+    }
+    return record(null, r.sending, shut(r, o.readAt));
+  }
+  if (d !== null) {
+    for (const role of ROLES) {
+      const i = d?.labels[role];
+      if (d === null || i === undefined) continue;
+      // Given up, until GitHub shows the value: then, as though answered now.
+      if (i.gaveUp && labels[role] === i.value) {
+        d = withIntent(d, role, { ...i, gaveUp: false, landedAt: o.readAt });
+        continue;
+      }
+      if (i.landedAt === null || i.gaveUp || o.readAt < i.landedAt + t.settle) continue;
+      // A re-queue or join whose trigger a person took off, read `settle` after it landed: cancelled,
+      // failed never written, the mark kept, nothing said.
+      if (role === "trigger" && admits(d) && !labels.trigger) {
+        d = null;
+        continue;
+      }
       d = withIntent(d, role, undefined);
     }
   }
-  if (d !== null && Object.keys(d.labels).length === 0) d = null;
+  d = tidy(d);
   // Both labels read off, neither held, nothing being taken in: a person took failed off.
   const holds = ROLES.some((role) => held(d, role, o.readAt, t) !== undefined);
-  const optedOut = !admits(d) && !holds && !o.labels.failed && !o.labels.trigger;
-  return { failedAt: optedOut ? null : r.failedAt, decision: d };
+  if (!admits(d) && !holds && !labels.failed && !labels.trigger) failedAt = null;
+  return record(failedAt, r.sending, d);
 };
 
 /**
@@ -238,107 +309,181 @@ export const awaitsChecks = (
   t: Timing = TIMING,
 ): boolean => {
   if (r === null || r.failedAt === null || o.state !== "open" || o.fork) return false;
-  if (head === r.failedAt || admits(r.decision)) return false;
+  if (head === r.failedAt.head || admits(r.decision)) return false;
   const labels = effective(r, o, t);
   return labels.failed && !labels.trigger;
 };
 
-const answered = (d: Decision, role: Role, value: boolean, now: number): Decision | null => {
-  const intent = d.labels[role];
-  if (intent === undefined) return null;
-  // The answer to an older decision's write: GitHub may now show that value, so write again.
-  if (intent.value !== value) return withIntent(d, role, { value: intent.value, landedAt: null });
-  if (intent.landedAt !== null) return null;
-  return { ...withIntent(d, role, { value, landedAt: now }), attempts: 0, nextAt: 0 };
+/** The queue gives `role` up: what each kind of decision ends as. */
+const giveUp = (r: MembershipRecord, d: Decision, role: Role, i: Intent): Next => {
+  const told = d.told.includes("refused") ? d.told : [...d.told, "refused" as const];
+  const say: Array<Say> = d.told.includes("refused") ? [] : ["refused"];
+  if (admits(d)) {
+    // A re-queue or join whose trigger GitHub refuses: cancelled, failed never written. One whose
+    // failed GitHub refuses: it is in, with failed on, and the mark is done with.
+    if (role === "trigger") return { record: record(r.failedAt, null, null), say };
+    const done = d.head !== null && !told.includes("requeued");
+    return {
+      record: record(
+        null,
+        null,
+        withIntent({ ...d, told: done ? [...told, "requeued"] : told }, role, undefined),
+      ),
+      say: done ? [...say, "requeued"] : say,
+    };
+  }
+  // Taking it out: failed refused, the mark is no use without it; the trigger refused, it stays
+  // out, held until GitHub shows the trigger off (a person taking it off).
+  if (role === "failed")
+    return { record: record(null, null, withIntent({ ...d, told }, role, undefined)), say };
+  return {
+    record: record(r.failedAt, null, withIntent({ ...d, told }, role, { ...i, gaveUp: true })),
+    say,
+  };
+};
+
+/** GitHub's answer to the write in flight. */
+const answer = (
+  r: MembershipRecord,
+  kind: "written" | "refused" | "lost",
+  w: Write,
+  now: number,
+  t: Timing,
+): Next => {
+  const s = r.sending;
+  if (s === null || s.id !== w.id || s.role !== w.role || s.value !== w.value)
+    return { record: r, say: [] };
+  const d = r.decision;
+  const i = d?.labels[w.role];
+  // An older decision's write: if GitHub now shows a value the newer one wrote otherwise, write it
+  // again. It counts for nothing else.
+  if (d === null || i === undefined || d.id !== w.id) {
+    if (
+      kind === "written" &&
+      d !== null &&
+      i !== undefined &&
+      i.value !== w.value &&
+      i.landedAt !== null
+    ) {
+      return {
+        record: record(r.failedAt, null, withIntent(d, w.role, { ...i, landedAt: null })),
+        say: [],
+      };
+    }
+    return { record: record(r.failedAt, null, d), say: [] };
+  }
+  if (!pending(i)) return { record: record(r.failedAt, null, d), say: [] };
+  if (kind === "written") {
+    const next = withIntent(d, w.role, { ...i, landedAt: now, attempts: 0, nextAt: 0 });
+    // A re-queue or join is done when its failed write, sent after the trigger was read on, lands.
+    if (admits(next) && w.role === "failed") {
+      const said = next.head !== null && !next.told.includes("requeued");
+      return {
+        record: record(null, null, said ? { ...next, told: [...next.told, "requeued"] } : next),
+        say: said ? ["requeued"] : [],
+      };
+    }
+    return { record: record(r.failedAt, null, next), say: [] };
+  }
+  const attempts = i.attempts + 1;
+  if (attempts >= t.tries) return giveUp({ ...r, sending: null }, d, w.role, i);
+  const wait = kind === "lost" ? Math.max(t.settle, backoff(attempts, t)) : backoff(attempts, t);
+  const warn = attempts >= t.warnAfter && !d.told.includes("refused");
+  const next = withIntent({ ...d, told: warn ? [...d.told, "refused"] : d.told }, w.role, {
+    ...i,
+    attempts,
+    nextAt: now + wait,
+  });
+  return { record: record(r.failedAt, null, next), say: warn ? ["refused"] : [] };
 };
 
 export const step = (
-  record: MembershipRecord | null,
+  record_: MembershipRecord | null,
   event: MembershipEvent,
   now: number,
   t: Timing = TIMING,
 ): Next => {
-  const r = record;
+  const r = record_;
   const d = r?.decision ?? null;
   const failedAt = r?.failedAt ?? null;
+  const sending = r?.sending ?? null;
   const same: Next = { record: r, say: [] };
   switch (event.kind) {
-    case "observed":
+    case "observed": {
+      // A read of a PR merged or closed makes the hold even with no record: a later replica may
+      // still show it open.
+      if (r === null && event.observed.state !== "open") {
+        return { record: record(null, null, shut(null, event.observed.readAt)), say: [] };
+      }
       return { record: r === null ? null : observe(r, event.observed, t), say: [] };
-    case "headRead": {
-      // A re-queue not yet answered, and the PR pushed since: back out, failed on again.
-      if (d === null || d.head === null || !pending(d)) return same;
-      if (event.head === d.head || event.readAt <= d.at) return same;
-      return { record: { failedAt, decision: out(now, failedAt) }, say: [] };
     }
-    case "ejected":
+    case "absent":
       return {
-        record: {
-          failedAt: event.checksFailedAt,
-          decision: decide(now, null, { trigger: false, failed: true }),
-        },
+        record: r === null ? null : observe(r, { absent: true, readAt: event.readAt }, t),
         say: [],
       };
-    case "dropped":
-      return { record: { failedAt, decision: out(now, failedAt) }, say: [] };
+    case "headRead": {
+      // A re-queue not yet written in full, and the PR pushed since: back out, failed on again.
+      if (d === null || d.head === null || !admits(d) || !pending(d.labels.failed)) return same;
+      if (event.head === d.head || event.readAt <= d.at) return same;
+      return {
+        record: record(failedAt, sending, decide(r, now, null, { trigger: false, failed: true })),
+        say: [],
+      };
+    }
+    case "ejected": {
+      const mark =
+        event.fork || event.checksFailedAt === null
+          ? null
+          : { head: event.checksFailedAt, at: now };
+      return {
+        record: record(mark, sending, decide(r, now, null, { trigger: false, failed: true })),
+        say: [],
+      };
+    }
+    case "dropped": {
+      // The trigger off. Failed is never written back: it is on unless a person took it off, but
+      // an ejection's failed write still pending is carried over. The mark stands while failed is
+      // on, as the queue holds it (its own write, within `settle`) or else as read.
+      const i = d?.labels.failed;
+      const own =
+        i !== undefined && (i.value || i.landedAt !== null)
+          ? held(d, "failed", event.observed.readAt, t)
+          : undefined;
+      const mark = (own ?? event.observed.labels.failed) ? failedAt : null;
+      const next = decide(r, now, null, { trigger: false });
+      const carried = i?.value === true && pending(i) ? withIntent(next, "failed", i) : next;
+      return { record: record(mark, sending, carried), say: [] };
+    }
     case "joined":
       return {
-        record: { failedAt, decision: decide(now, null, { trigger: true, failed: false }) },
+        record: record(failedAt, sending, decide(r, now, null, { trigger: true, failed: false })),
         say: [],
       };
     case "checksPassed": {
       if (!awaitsChecks(r, event.observed, event.head, t)) return same;
-      if (d !== null && event.readAt <= d.at) return same;
-      return {
-        record: { failedAt, decision: decide(now, event.head, { trigger: true, failed: false }) },
-        say: [],
-      };
-    }
-    case "written": {
-      if (r === null || d === null) return same;
-      const next = answered(d, event.role, event.value, now);
-      if (next === null) return same;
-      // Taken in, every write answered: GitHub shows it, and the retry mark is done with.
-      if (admits(next) && !pending(next)) {
-        const say: Array<Say> =
-          next.head !== null && !next.told.includes("requeued") ? ["requeued"] : [];
-        return {
-          record: { failedAt: null, decision: { ...next, told: [...next.told, ...say] } },
-          say,
-        };
-      }
-      return { record: { failedAt, decision: next }, say: [] };
-    }
-    case "refused": {
-      const intent = d?.labels[event.role];
-      if (r === null || d === null || intent?.value !== event.value || intent.landedAt !== null)
-        return same;
-      const attempts = Math.min(d.attempts + 1, attemptsCap(t));
-      const say: Array<Say> =
-        attempts >= t.warnAfter && !d.told.includes("refused") ? ["refused"] : [];
-      const next = {
-        ...d,
-        attempts,
-        nextAt: now + backoff(attempts, t),
-        told: [...d.told, ...say],
-      };
-      return { record: { failedAt, decision: next }, say };
-    }
-    case "lost": {
-      const intent = d?.labels[event.role];
-      if (r === null || d === null || intent?.value !== event.value || intent.landedAt !== null)
+      if (
+        (d !== null && event.readAt <= d.at) ||
+        (failedAt !== null && event.readAt <= failedAt.at)
+      )
         return same;
       return {
-        record: { failedAt, decision: { ...d, nextAt: Math.max(d.nextAt, now + t.settle) } },
+        record: record(
+          failedAt,
+          sending,
+          decide(r, now, event.head, { trigger: true, failed: false }),
+        ),
         say: [],
       };
     }
-    case "limited":
-      if (r === null || d === null) return same;
-      return {
-        record: { failedAt, decision: { ...d, nextAt: Math.max(d.nextAt, event.until) } },
-        say: [],
-      };
+    case "merged":
+      return { record: record(null, sending, shut(r, now)), say: [] };
+    case "sent":
+      return r === null ? same : { record: { ...r, sending: event.write }, say: [] };
+    case "written":
+    case "refused":
+    case "lost":
+      return r === null ? same : answer(r, event.kind, event.write, now, t);
   }
 };
 
@@ -350,37 +495,40 @@ export const inQueue = (
 ): string | null => {
   if (o.state !== "open") return null;
   const d = r?.decision ?? null;
-  if (admits(d) && pending(d)) return null;
+  if (d !== null && admits(d) && anyPending(d)) return null;
   return effective(r, o, t).trigger ? o.base : null;
 };
 
-/**
- * The writes due now, in the order to send them (W4): taking a PR out writes failed first, so no
- * state between the two shows both labels off; taking it in writes the trigger first.
- */
-export const writes = (
-  r: MembershipRecord | null,
-  o: Observed,
-  now: number,
-): ReadonlyArray<Write> => {
-  const d = r?.decision ?? null;
-  if (d === null || o.state !== "open" || now < d.nextAt) return [];
-  const order: ReadonlyArray<Role> = admits(d) ? ["trigger", "failed"] : ["failed", "trigger"];
-  return order.flatMap((role) => {
-    const intent = d.labels[role];
-    return intent !== undefined && intent.landedAt === null ? [{ role, value: intent.value }] : [];
-  });
+/** The labels it may write now, in the module's order. */
+const due = (d: Decision): ReadonlyArray<Role> => {
+  if (admits(d)) {
+    // The trigger first; failed once a read `settle` after its answer showed the trigger on.
+    if (d.labels.trigger !== undefined) return pending(d.labels.trigger) ? ["trigger"] : [];
+    return pending(d.labels.failed) ? ["failed"] : [];
+  }
+  // Out: failed first, so no state between the two shows both labels off; the trigger as soon
+  // as failed is answered, given up, or backing off.
+  const order: ReadonlyArray<Role> = ["failed", "trigger"];
+  return order.filter((role) => pending(d.labels[role]));
 };
 
-/** When the next write is due, whether or not it is due now; null when none is. */
-export const nextWriteAt = (
-  r: MembershipRecord | null,
-  o: Observed,
-  now: number,
-): number | null => {
+/** The one write to send now, if any: none while one is in flight or the PR is not open. */
+export const nextWrite = (r: MembershipRecord | null, o: Observed, now: number): Write | null => {
   const d = r?.decision ?? null;
-  if (d === null || o.state !== "open" || !pending(d)) return null;
-  return Math.max(now, d.nextAt);
+  if (r === null || d === null || r.sending !== null || o.state !== "open") return null;
+  for (const role of due(d)) {
+    const i = d.labels[role];
+    if (i !== undefined && i.nextAt <= now) return { id: d.id, role, value: i.value };
+  }
+  return null;
+};
+
+/** When the next write is due, never before `now`; null when none is, or one is in flight. */
+export const nextWriteAt = (r: MembershipRecord | null, now: number): number | null => {
+  const d = r?.decision ?? null;
+  if (r === null || d === null || r.sending !== null) return null;
+  const at = due(d).map((role) => d.labels[role]?.nextAt ?? Number.POSITIVE_INFINITY);
+  return at.length === 0 ? null : Math.max(now, Math.min(...at));
 };
 
 /** When a read would first end a label the record holds; null when none is answered yet. */
@@ -388,12 +536,12 @@ export const settlesAt = (r: MembershipRecord | null, t: Timing = TIMING): numbe
   const d = r?.decision ?? null;
   if (d === null) return null;
   const ends = ROLES.flatMap((role) => {
-    const at = d.labels[role]?.landedAt;
-    return at === null || at === undefined ? [] : [at + t.settle];
+    const i = d.labels[role];
+    return i === undefined || i.gaveUp || i.landedAt === null ? [] : [i.landedAt + t.settle];
   });
   return ends.length === 0 ? null : Math.min(...ends);
 };
 
-/** Whether the record can go: nothing pending or held, and no retry mark. */
+/** Whether the record can go: nothing pending, held or in flight, and no retry mark. */
 export const prunable = (r: MembershipRecord | null): boolean =>
-  r === null || (r.decision === null && r.failedAt === null);
+  r === null || (r.decision === null && r.failedAt === null && r.sending === null);

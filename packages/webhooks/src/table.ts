@@ -248,7 +248,7 @@ export const TABLE: { readonly [event: string]: Row } = {
       const out: Array<Record> = [];
       for (const r of items(at(p, "repositories_removed")) ?? []) {
         const repoId = u64(at(r, "id"));
-        if (repoId === undefined || repoId === 0) continue;
+        if (repoId === undefined) continue;
         if (out.length === MAX_REMOVED) break;
         out.push({ kind: "forget", installationId, repoId });
       }

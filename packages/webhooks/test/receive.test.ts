@@ -14,7 +14,7 @@ import * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import { TestClock } from "effect/testing";
 import { exec, Services, T0 } from "../../workspace/test/support.ts";
-import { recordingDoor } from "../src/QueueDoor.ts";
+import { QueueDoor, recordingDoor } from "../src/QueueDoor.ts";
 import {
   DOOR_TIMEOUT,
   FORGET_CHUNK,
@@ -419,6 +419,33 @@ describe("receive, not in the Rust", () => {
         _tag: "Failed",
         status: 500,
       });
+    }).pipe(Effect.provide(layer));
+  });
+
+  // The records are written before the door is knocked, as the Rust stores before it wakes: the
+  // queue, woken by a config push, finds its repo on.
+  it.effect("theRecordsAreWrittenBeforeTheDoor", () => {
+    const seen: Array<ReadonlyArray<string>> = [];
+    const door = Layer.effect(
+      QueueDoor,
+      Effect.gen(function* () {
+        const w = yield* Workspaces;
+        return QueueDoor.of({
+          deliver: () =>
+            Effect.orDie(
+              Effect.map(w.repos(10, Option.none()), (p) => {
+                seen.push(p.rows.map((r) => `${r.repo}:${isOn(r)}`));
+              }),
+            ),
+        });
+      }),
+    );
+    const layer = Layer.mergeAll(door, WebhookSecret.layerOf(Option.some(SECRET))).pipe(
+      Layer.provideMerge(Services),
+    );
+    return Effect.gen(function* () {
+      expect((yield* deliver("push", push("refs/heads/main", ADDED))).status).toBe(204);
+      expect(seen).toEqual([["o/r:true"]]);
     }).pipe(Effect.provide(layer));
   });
 

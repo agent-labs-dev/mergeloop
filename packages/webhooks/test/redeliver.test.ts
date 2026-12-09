@@ -2,7 +2,7 @@
 // `crates/mergepatrol/src/redeliver.rs` name themselves; the rest are not in the Rust suite.
 import { describe, expect, it } from "@effect/vitest";
 import { Hooks } from "@mergeloop/github";
-import { Redeliveries } from "@mergeloop/workspace";
+import { MAX_DELIVERIES, Redeliveries } from "@mergeloop/workspace";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -260,5 +260,26 @@ describe("sweep", () => {
       expect(pruned.report.pruned).toBe(1);
       expect((yield* run(gh)).sent).toEqual([]);
     }).pipe(Effect.provide(gh.layer));
+  });
+  // Mutation pass: a listing past what one take takes in is cut to its newest, not refused.
+  it.effect("aListingPastWhatATakeTakesIsCut", () => {
+    const listed: Array<D> = [];
+    for (let id = MAX_DELIVERIES + 1; id >= 1; id--) listed.push([id, `g${id}`, 204]);
+    const one = answeredBy(
+      (): Scripted => [
+        200,
+        "",
+        JSON.stringify(
+          listed.map(([id, guid, status_code]) => ({ id, guid, status_code, event: "push" })),
+        ),
+      ],
+    );
+    const hooks = Hooks.layer.pipe(Layer.provide(appLayer(one.http)), Layer.provide(one.http));
+    const layer = Layer.mergeAll(hooks, Services, WebhookSecret.layerOf(Option.some("hush")));
+    return Effect.gen(function* () {
+      const report = yield* sweep;
+      expect(report.listed).toBe(MAX_DELIVERIES);
+      expect(yield* Redeliveries.use((r) => r.last)).toEqual(Option.some(MAX_DELIVERIES + 1));
+    }).pipe(Effect.provide(layer));
   });
 });

@@ -122,4 +122,27 @@ describe("pick", () => {
     ]);
     expect(held(at(commits[0] ?? null, "added"))?.size).toBe(0);
   });
+  // Mutation pass: each below killed a survivor.
+  it("refusesEveryControlCharacterInAString", () => {
+    for (let c = 0; c < 0x20; c++) {
+      const body = bytes(`{"a":"x${String.fromCharCode(c)}y"}`);
+      expect(pick(body, keep), String(c)).toBeUndefined();
+      expect(pick(body, object({})), String(c)).toBeUndefined();
+    }
+    expect(pick(bytes('{"a":"x\\u001fy"}'), keep)).toBeDefined();
+  });
+
+  it("refusesAListWithoutCommas", () => {
+    expect(pick(bytes('{"l":[1 2]}'), keep)).toBeUndefined();
+    expect(pick(bytes('{"z":[1 2]}'), keep)).toBeUndefined();
+    expect(pick(bytes('{"f":["x" "y"]}'), keep)).toBeUndefined();
+  });
+
+  // A key named as an inherited property of an object is no field of the shape.
+  it("anInheritedNameIsNoField", () => {
+    const p = pick(bytes('{"constructor":1,"toString":"x","hasOwnProperty":{}}'), SHAPE);
+    expect(Object.keys(p ?? {})).toEqual([]);
+    expect(at(pick(bytes("[]"), keep), "constructor")).toBeNull();
+    expect(at(pick(bytes('"x"'), keep), "toString")).toBeNull();
+  });
 });

@@ -1,18 +1,57 @@
-// A world set by hand, the fake GitHub over it, and the drain and scan run against it: for the
-// example tests, which say exactly what they set up.
+// A world set by hand, GitHub over HTTP from it under the real `Installations` layer, and the
+// drain and scan run against it at the model's time: for the example tests, which say exactly
+// what they set up.
+import {
+  INSTALLATIONS_DEFAULTS,
+  Installations,
+  type InstallationsOptions,
+} from "@mergeloop/github";
 import { Discovered } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { type DrainOptions, drainWith } from "../../src/drain.ts";
+import { DEFAULTS, type DrainOptions, drainWith, SERVE, type Serve } from "../../src/drain.ts";
 import { scanWith } from "../../src/scan.ts";
-import { type Faults, fakeGitHub, type Ledger, newLedger } from "../model/fake.ts";
-import { type Inst, type Repo, Rng, World } from "../model/world.ts";
+import {
+  appLayer,
+  type Fault,
+  githubHttp,
+  type Kind,
+  type Ledger,
+  modelClock,
+  newLedger,
+  type Plan,
+} from "../model/github.ts";
+import { APP_ID, type Inst, type Repo, Rng, World } from "../model/world.ts";
 import { exec, T0 } from "./db.ts";
 
-export const harness = () => {
+/** A plan that answers the first request of `kind` (or each, with `every`) with `fault`. */
+export const on = (kind: Kind, fault: Fault, every = false): Plan => {
+  let done = false;
+  return {
+    at: (r) => {
+      if (r.kind !== kind || (done && !every)) return undefined;
+      done = true;
+      return fault;
+    },
+  };
+};
+
+/** A 5xx for all five attempts of a call. */
+export const FAILS: Fault = { status: 502, times: 5 };
+
+export const harness = (
+  options: { readonly sizes?: InstallationsOptions; readonly appId?: number } = {},
+) => {
   const world = new World(new Rng(1));
-  const state: { ledger: Ledger; faults: Faults } = { ledger: newLedger(), faults: {} };
-  const gh = fakeGitHub(world, state, () => Effect.succeed([]));
+  const state: { ledger: Ledger; plan: Plan } = { ledger: newLedger(), plan: {} };
+  const http = githubHttp(world, state);
+  const layerFor = (appId: number) =>
+    Installations.layerWith(options.sizes ?? INSTALLATIONS_DEFAULTS).pipe(
+      Layer.provide(appLayer(http, appId)),
+      Layer.provide(http),
+    );
+  const gh = layerFor(options.appId ?? APP_ID);
   let nextRepo = 1;
 
   const account = (login: string) => {
@@ -47,27 +86,44 @@ export const harness = () => {
     return r;
   };
 
-  const options = (over: Partial<DrainOptions> = {}): DrainOptions => ({
-    budget: 400,
-    d1Budget: 100,
-    holdMs: 20 * 60_000,
-    holder: "run",
-    ...over,
-  });
+  const clocked = <A, E, R>(self: Effect.Effect<A, E, R>, now: number) =>
+    Effect.provideService(
+      self,
+      Clock.Clock,
+      modelClock(() => now),
+    );
 
-  /** One drain at `now`, under `faults`. */
-  const drain = (faults: Faults = {}, over: Partial<DrainOptions> = {}, now = T0) =>
+  /** One drain at `now`, under `plan`, as `appId`. */
+  const drain = (
+    plan: Plan = {},
+    over: Partial<DrainOptions> = {},
+    now = T0,
+    serve: Serve = SERVE,
+    appId?: number,
+  ) =>
     Effect.gen(function* () {
       state.ledger = newLedger();
-      state.faults = faults;
-      return yield* Effect.provide(drainWith(now, options(over)), gh);
+      state.plan = plan;
+      return yield* clocked(
+        Effect.provide(
+          drainWith(now, { ...DEFAULTS, holder: `run-${now}`, ...over }, serve),
+          appId === undefined ? gh : layerFor(appId),
+        ),
+        now,
+      );
     });
 
-  const scan = (faults: Faults = {}, budget = 100, now = T0) =>
+  const scan = (plan: Plan = {}, budget = 100, now = T0, appId?: number) =>
     Effect.gen(function* () {
       state.ledger = newLedger();
-      state.faults = faults;
-      return yield* Effect.provide(scanWith(now, { budget, pages: 50 }), gh);
+      state.plan = plan;
+      return yield* clocked(
+        Effect.provide(
+          scanWith(now, { budget, pages: 50, holder: `scan-${now}` }),
+          appId === undefined ? gh : layerFor(appId),
+        ),
+        now,
+      );
     });
 
   const ask = (installationId: number, repoId = 0, now = T0) =>
@@ -110,7 +166,19 @@ export const harness = () => {
   return {
     world,
     state,
-    gh: Layer.mergeAll(gh),
+    /** The world's installation of `id`, which the test made. */
+    inst: (id: number) => {
+      const i = world.inst(id);
+      if (i === undefined) throw new Error(`no installation ${id}`);
+      return i;
+    },
+    /** The world's repository of `id`, which the test made. */
+    repoOf: (id: number) => {
+      const r = world.repo(id);
+      if (r === undefined) throw new Error(`no repository ${id}`);
+      return r;
+    },
+    gh,
     account,
     install,
     repo,
@@ -122,6 +190,7 @@ export const harness = () => {
     asks,
     secret,
     secrets,
-    lines: () => state.ledger.attempts.map((a) => a.kind),
+    /** The kinds of request the last run sent, but token mints. */
+    kinds: () => state.ledger.seen.filter((r) => r.kind !== "mint").map((r) => r.kind),
   };
 };

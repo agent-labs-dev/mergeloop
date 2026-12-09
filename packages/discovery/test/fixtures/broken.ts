@@ -1,202 +1,149 @@
-// The drain broken eight ways, for the model to catch: the review's four (retire on a 5xx, swallow
-// an ask that arrives mid-read, skip the budget, write a payload's name), and four more. Each is
-// the real code with one thing wrong: `serveInstallation` and `serveRepository` copied from
-// `src/drain.ts` with a flag at the one place, or the store's statement with one clause gone.
-
+// The drain broken thirteen ways, for the model to catch: the first review's four (retire on a
+// 5xx, swallow an ask that arrives mid-read, skip the budget, write a payload's name), four more
+// of the author's, and the second review's five (escalate every repository's ask, wipe what
+// people set, no lease, no backoff, retire on another owner's word). Each is the real drain with
+// one thing wrong: what one of its reads answers it, or one statement of the store, changed in
+// one place.
 import { RepoName } from "@mergeloop/core";
-import { type GitHubError, isBudgetExceeded } from "@mergeloop/github";
-import type { StoreError } from "@mergeloop/store/errors";
-import { Discovered, type Shown, type Unit } from "@mergeloop/workspace";
+import { GitHubFailed, isBudgetExceeded } from "@mergeloop/github";
+import { Discovered } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
-import {
-  FORGET_LIMIT,
-  failed,
-  type Run,
-  type Serve,
-  type Served,
-  UNIT_D1,
-} from "../../src/drain.ts";
+import { type Run, SERVE, type Serve } from "../../src/drain.ts";
 import type { Variant } from "../model/explore.ts";
 import { probe } from "../support/db.ts";
 
-interface Breaks {
-  /** An installation's read that fails with a 5xx forgets it. */
-  readonly retireOn5xx?: boolean;
-  /** A suspended installation is written as one with no repositories. */
-  readonly suspendedEmpty?: boolean;
-  /** The asks are settled before the read is written, in a call of their own. */
-  readonly settleFirst?: boolean;
-  /** One repository's read writes the name the delivery's payload carried. */
-  readonly payloadName?: Map<string, string>;
-  /** One repository's read skips asking GitHub which installation has it. */
-  readonly noMembership?: boolean;
-}
+/** The real drain, its reads changed by `gh` before it sees them. */
+const reading = (gh: (run: Run) => Partial<Run["gh"]>): Serve => {
+  const changed = (run: Run): Run => ({ ...run, gh: { ...run.gh, ...gh(run) } });
+  return {
+    installation: (run, unit) => SERVE.installation(changed(run), unit),
+    repository: (run, unit) => SERVE.repository(changed(run), unit),
+  };
+};
 
-const workspace = (info: {
-  readonly id: number;
-  readonly account: string;
-  readonly accountType: string;
-  readonly avatarUrl: string;
-}) => ({
-  installationId: info.id,
-  account: info.account,
-  accountType: info.accountType,
-  avatarUrl: info.avatarUrl,
-});
+/** The fixture's own statement: not one of the drain's calls. */
+const uncounted = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.tap(self, () =>
+    Effect.sync(() => {
+      probe.calls--;
+    }),
+  );
 
-const brokenInstallation =
-  (b: Breaks) =>
-  (run: Run, unit: Unit): Effect.Effect<Served, StoreError> =>
-    Effect.gen(function* () {
-      const id = unit.ask.installationId;
-      const asks = [unit.ask, ...unit.covered];
-      const found = yield* Effect.result(run.gh.installation(id));
-      if (Result.isFailure(found)) {
-        const e: GitHubError = found.failure;
-        if (b.retireOn5xx && e._tag === "GitHubFailed" && !isBudgetExceeded(e)) {
-          yield* run.d1.call(run.retention.forgetInstallation(id, run.now, FORGET_LIMIT));
-          yield* run.d1.call(run.store.settle(asks, run.now));
-          return { _tag: "Forgotten" } as const;
-        }
-        return yield* failed(run, asks, e);
-      }
-      if (Option.isNone(found.success)) {
-        while (true) {
-          if (run.d1.left < UNIT_D1) return { _tag: "Stop", until: Option.none() } as const;
-          const swept = yield* run.d1.call(
-            run.retention.forgetInstallation(id, run.now, FORGET_LIMIT),
-          );
-          if (swept.remaining === 0) break;
-        }
-        yield* run.d1.call(run.store.settle(asks, run.now));
-        return { _tag: "Forgotten" } as const;
-      }
-      const info = found.success.value;
-      if (info.suspended) {
-        const listing = b.suspendedEmpty ? Option.some([]) : Option.none();
-        yield* run.d1.call(run.store.writeInstallation(workspace(info), listing, asks, run.now));
-        return { _tag: "Written" } as const;
-      }
-      const repos = yield* Effect.result(run.gh.repositories(id));
-      if (Result.isFailure(repos)) return yield* failed(run, asks, repos.failure);
-      const configured = yield* Effect.result(run.gh.configured(id, repos.success));
-      if (Result.isFailure(configured)) return yield* failed(run, asks, configured.failure);
-      const listing = repos.success.map((r) => ({
-        repoId: r.repoId,
-        name: r.name,
-        private: r.private,
-        hasConfig: configured.success.withConfig.has(r.repoId),
-      }));
-      if (b.settleFirst) {
-        yield* run.d1.call(run.store.settle(asks, run.now));
-        yield* run.d1.call(
-          run.store.writeInstallation(workspace(info), Option.some(listing), [], run.now),
-        );
-        return { _tag: "Written" } as const;
-      }
-      yield* run.d1.call(
-        run.store.writeInstallation(workspace(info), Option.some(listing), asks, run.now),
-      );
-      return { _tag: "Written" } as const;
-    });
+/** The store, with `f` changing what it does. */
+const storeWith =
+  (f: (d: Discovered["Service"], sql: SqlClient.SqlClient) => Partial<Discovered["Service"]>) =>
+  (d: Discovered["Service"]) =>
+    Effect.map(SqlClient.SqlClient, (sql) => Discovered.of({ ...d, ...f(d, sql) }));
 
-const brokenRepository =
-  (b: Breaks) =>
-  (run: Run, unit: Unit): Effect.Effect<Served, StoreError> =>
-    Effect.gen(function* () {
-      const { installationId, repoId } = unit.ask;
-      const escalate = Effect.as(run.d1.call(run.store.escalate(unit.ask, run.now)), {
-        _tag: "Escalated",
-      } as const);
-      const stopOrEscalate = (e: GitHubError) =>
-        e._tag === "GitHubRateLimited" || isBudgetExceeded(e)
-          ? failed(run, [unit.ask], e)
-          : escalate;
-      if (!b.noMembership) {
-        const owner = yield* Effect.result(run.gh.installationOf(repoId));
-        if (Result.isFailure(owner)) return yield* stopOrEscalate(owner.failure);
-        if (Option.getOrUndefined(owner.success) !== installationId) return yield* escalate;
-      }
-      const repo = yield* Effect.result(run.gh.repository(installationId, repoId));
-      if (Result.isFailure(repo)) return yield* stopOrEscalate(repo.failure);
-      const configured = yield* Effect.result(run.gh.configured(installationId, [repo.success]));
-      if (Result.isFailure(configured)) return yield* stopOrEscalate(configured.failure);
-      if (configured.success.missing.has(repoId)) return yield* escalate;
-      const payload = b.payloadName?.get(`${installationId}/${repoId}`);
-      const name =
-        payload === undefined
-          ? repo.success.name
-          : Option.getOrElse(RepoName.parse(payload), () => repo.success.name);
-      const shown: Shown = {
-        repoId,
-        name,
-        private: repo.success.private,
-        hasConfig: configured.success.withConfig.has(repoId),
-      };
-      const wrote = yield* run.d1.call(
-        run.store.writeRepository(installationId, shown, unit.ask, run.now),
-      );
-      return { _tag: wrote ? "Written" : "Escalated" } as const;
-    });
-
-const serve = (b: Breaks): Serve => ({
-  installation: brokenInstallation(b),
-  repository: brokenRepository(b),
-});
-
-/** The store with each served ask's generation read anew: an ask asked mid-read is settled too. */
-const swallowInFlight = (d: Discovered["Service"]) =>
-  Effect.map(SqlClient.SqlClient, (sql) => {
-    const current = <A extends { installationId: number; repoId: number; gen: number }>(
-      asks: ReadonlyArray<A>,
-    ) =>
-      Effect.forEach(asks, (a) =>
-        Effect.map(
+/** Each served ask's generation read anew: one asked mid-read is settled too. */
+const swallowInFlight = storeWith((d, sql) => {
+  const current = <A extends { installationId: number; repoId: number; gen: number }>(
+    asks: ReadonlyArray<A>,
+  ) =>
+    Effect.forEach(asks, (a) =>
+      Effect.map(
+        uncounted(
           sql<{ gen: number }>`SELECT gen FROM reread_asks
             WHERE installation = ${a.installationId} AND repository = ${a.repoId}`.pipe(
             Effect.orDie,
           ),
-          (rows) => {
-            // The fixture's own read: not one of the drain's calls.
-            probe.calls--;
-            return { ...a, gen: rows[0]?.gen ?? a.gen };
-          },
         ),
-      );
-    return Discovered.of({
-      ...d,
-      writeInstallation: (w, l, served, now) =>
-        Effect.flatMap(current(served), (s) => d.writeInstallation(w, l, s, now)),
-      writeRepository: (i, r, served, now) =>
-        Effect.flatMap(current([served]), ([s]) => d.writeRepository(i, r, s ?? served, now)),
-      settle: (served, now) => Effect.flatMap(current(served), (s) => d.settle(s, now)),
-      escalate: (served, now) =>
-        Effect.flatMap(current([served]), ([s]) => d.escalate(s ?? served, now)),
-    });
-  });
+        (rows) => ({ ...a, gen: rows[0]?.gen ?? a.gen }),
+      ),
+    );
+  return {
+    writeInstallation: (h, w, susp, l, served, now, again) =>
+      Effect.flatMap(current(served), (s) => d.writeInstallation(h, w, susp, l, s, now, again)),
+    writeRepository: (h, i, r, served, now) =>
+      Effect.flatMap(current([served]), ([s]) => d.writeRepository(h, i, r, s ?? served, now)),
+    settle: (h, served, now) => Effect.flatMap(current(served), (s) => d.settle(h, s, now)),
+    escalate: (h, served, now) =>
+      Effect.flatMap(current([served]), ([s]) => d.escalate(h, s ?? served, now)),
+    markGone: (h, i, served, now) =>
+      Effect.flatMap(current(served), (s) => d.markGone(h, i, s, now)),
+  };
+});
 
 /** `ask` with its `ON CONFLICT ... gen = gen + 1` gone: a repeat changes nothing. */
-const askNoBump = (d: Discovered["Service"]) =>
-  Effect.map(SqlClient.SqlClient, (sql) =>
-    Discovered.of({
-      ...d,
-      ask: (asks, now) =>
-        Effect.forEach(
-          asks,
-          (a) =>
-            sql`INSERT OR IGNORE INTO reread_asks (installation, repository, due_at)
-              VALUES (${a.installationId}, ${a.repoId}, ${now})`,
-          { discard: true },
-        ).pipe(Effect.orDie),
-    }),
-  );
+const askNoBump = storeWith((_, sql) => ({
+  ask: (asks, now) =>
+    Effect.forEach(
+      asks,
+      (a) =>
+        sql`INSERT OR IGNORE INTO reread_asks (installation, repository, due_at)
+          VALUES (${a.installationId}, ${a.repoId}, ${now})`,
+      { discard: true },
+    ).pipe(Effect.orDie),
+}));
+
+/** The asks settled before the read is written, in a call of their own. */
+const settleFirst = storeWith((d) => ({
+  writeInstallation: (h, w, susp, l, served, now, again) =>
+    Effect.andThen(
+      uncounted(d.settle(h, served, now)),
+      d.writeInstallation(h, w, susp, l, [], now, again),
+    ),
+}));
+
+/** What people set wiped by every installation's write. */
+const wipeUserSettings = storeWith((d, sql) => ({
+  writeInstallation: (h, w, susp, l, served, now, again) =>
+    Effect.andThen(
+      d.writeInstallation(h, w, susp, l, served, now, again),
+      uncounted(
+        sql`UPDATE repos SET enabled = NULL, config_error = NULL
+          WHERE installation_id = ${w.installationId}`.pipe(Effect.orDie),
+      ),
+    ),
+}));
+
+/** No lease: every run takes it, whoever holds it. */
+const noLease = storeWith((_, sql) => ({
+  // Two statements, counted as the one call a hold is.
+  hold: (holder, appId) =>
+    Effect.andThen(
+      uncounted(
+        sql`INSERT INTO reread_app (id, app_id) VALUES (1, ${appId}) ON CONFLICT (id) DO NOTHING`,
+      ),
+      sql`INSERT INTO reread_runs (id, holder, held_until) VALUES (1, ${holder}, 0)
+        ON CONFLICT (id) DO UPDATE SET holder = excluded.holder`,
+    ).pipe(Effect.orDie, Effect.as({ _tag: "Held" } as const)),
+}));
+
+/** No backoff: a failed read is due again at once, and no try counted. */
+const noBackoff = storeWith(() => ({ retry: () => Effect.void }));
+
+/** A repository's ask that asks for its installation retires its row first, on its own word. */
+const retireOnOwnerMismatch = storeWith((d, sql) => ({
+  escalate: (h, served, now) =>
+    Effect.andThen(
+      uncounted(
+        sql`UPDATE repos SET gone_at = ${now} WHERE installation_id = ${served.installationId}
+          AND repo_id = ${served.repoId} AND gone_at IS NULL`.pipe(Effect.orDie),
+      ),
+      d.escalate(h, served, now),
+    ),
+}));
 
 /** Each broken drain, by name. */
 export const BREAKS: Readonly<Record<string, () => Variant>> = {
-  retireOn5xx: () => ({ serve: serve({ retireOn5xx: true }) }),
+  // A 5xx read as GitHub saying the installation does not exist.
+  retireOn5xx: () => ({
+    serve: reading((run) => ({
+      installation: (id) =>
+        run.gh
+          .installation(id)
+          .pipe(
+            Effect.catch((e) =>
+              e instanceof GitHubFailed && !isBudgetExceeded(e)
+                ? Effect.succeed(Option.none())
+                : Effect.fail(e),
+            ),
+          ),
+    })),
+  }),
   swallowInFlight: () => ({ store: swallowInFlight }),
   skipTheBudget: () => ({
     options: (o) => ({
@@ -205,15 +152,72 @@ export const BREAKS: Readonly<Record<string, () => Variant>> = {
       d1Budget: Number.POSITIVE_INFINITY,
     }),
   }),
+  // One repository's read writes the name its delivery's payload carried.
   payloadName: () => {
     const payloadNames = new Map<string, string>();
-    return { serve: serve({ payloadName: payloadNames }), payloadNames };
+    return {
+      payloadNames,
+      serve: reading((run) => ({
+        repository: (installationId, name) =>
+          Effect.map(run.gh.repository(installationId, name), (r) => {
+            const payload = payloadNames.get(`${installationId}/${r.repoId}`);
+            return payload === undefined
+              ? r
+              : { ...r, name: Option.getOrElse(RepoName.parse(payload), () => r.name) };
+          }),
+      })),
+    };
   },
-  noMembership: () => ({ serve: serve({ noMembership: true }) }),
-  suspendedEmpty: () => ({ serve: serve({ suspendedEmpty: true }) }),
+  // One repository's read takes the installation asked for to be the one that has it.
+  noMembership: () => ({
+    serve: (() => {
+      let asked = 0;
+      const serve = reading((run) => ({
+        installationOf: (name) => Effect.map(run.gh.installationOf(name), () => Option.some(asked)),
+      }));
+      return {
+        installation: serve.installation,
+        repository: (run, unit) => {
+          asked = unit.ask.installationId;
+          return serve.repository(run, unit);
+        },
+      };
+    })(),
+  }),
+  // A suspended installation read as one with no repositories.
+  suspendedEmpty: () => {
+    const suspended = new Set<number>();
+    return {
+      serve: reading((run) => ({
+        installation: (id) =>
+          Effect.map(run.gh.installation(id), (found) =>
+            Option.map(found, (info) => {
+              if (info.suspended) suspended.add(id);
+              else suspended.delete(id);
+              return { ...info, suspended: false };
+            }),
+          ),
+        repositories: (id) =>
+          suspended.has(id)
+            ? Effect.succeed({ _tag: "Listed" as const, repos: [], pages: 1 })
+            : run.gh.repositories(id),
+      })),
+    };
+  },
   askNoBump: () => ({ store: askNoBump }),
-  settleFirst: () => ({ serve: serve({ settleFirst: true }) }),
+  settleFirst: () => ({ store: settleFirst }),
+  // The second review's.
+  alwaysEscalate: () => ({
+    serve: {
+      installation: SERVE.installation,
+      repository: (run, unit) =>
+        Effect.as(run.d1.call(run.store.escalate(run.options.holder, unit.ask, run.now)), {
+          _tag: "Escalated",
+        } as const),
+    },
+  }),
+  wipeUserSettings: () => ({ store: wipeUserSettings }),
+  noLease: () => ({ store: noLease }),
+  noBackoff: () => ({ store: noBackoff }),
+  retireOnOwnerMismatch: () => ({ store: retireOnOwnerMismatch }),
 };
-
-/** The real drain, through the same fixture: what the model must find nothing wrong with. */
-export const unbroken = (): Variant => ({ serve: serve({}) });

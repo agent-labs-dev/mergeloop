@@ -361,9 +361,11 @@ export const migrateWith = (records: Readonly<Record<string, ReadonlyArray<strin
   });
 
 /**
- * Brings the database up to date: the one entry point that migrates. Run it once per deploy, or at
- * a Worker's first request before any service call; no service layer runs it. Safe to run from
- * several Workers at once: each migration is one batch, and one that another applied first counts
- * as applied.
+ * Brings the database up to date: the one entry point that migrates, for tests and for nothing
+ * deployed. On D1 the deploy applies `apps/server/migrations/`, which
+ * `apps/server/scripts/migrations.mts` writes from `migrations` above and a test holds to them;
+ * this migrator keeps its own `migrations` table, so running both against one database fails the
+ * second. No service layer runs it. Safe to run from several processes at once: each migration
+ * is one batch, and one that another applied first counts as applied.
  */
 export const migrate = migrateWith(migrations);

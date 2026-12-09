@@ -113,22 +113,25 @@ describe("Installations, round two", () => {
               { databaseId: 1, defaultBranchRef: { target: { f0: { oid: "a" }, f1: null } } },
               null,
               null,
+              // Shown, with an error on it: what it shows is not to be trusted.
+              { databaseId: 4, defaultBranchRef: { target: { f0: { oid: "a" }, f1: null } } },
             ],
           },
           errors: [
             { type: "FORBIDDEN", path: ["nodes", 1], message: "SAML" },
             { type: "NOT_FOUND", path: ["nodes", 2], message: "gone" },
+            { type: "FORBIDDEN", path: ["nodes", 3, "defaultBranchRef"], message: "SAML" },
           ],
         }),
       ]);
       const found = yield* Effect.provide(
         Installations.use((i) =>
-          i.configured(7, [listed(1, "o/a"), listed(2, "o/b"), listed(3, "o/c")]),
+          i.configured(7, [listed(1, "o/a"), listed(2, "o/b"), listed(3, "o/c"), listed(4, "o/d")]),
         ),
         gh.layer,
       );
       expect([...found.withConfig]).toEqual([1]);
-      expect([...found.unreadable]).toEqual([2]);
+      expect([...found.unreadable]).toEqual([2, 4]);
       expect([...found.missing]).toEqual([3]);
       // An error that names no node fails the query.
       const whole = installations(() => [

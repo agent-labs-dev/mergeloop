@@ -575,6 +575,7 @@ describe("drain", () => {
       yield* Discovered.use((d) => d.hold("other", 42, T0, T0 + 1000));
       const held = yield* h.drain();
       expect(held.held).toBe(true);
+      expect(held.more).toBe(false);
       expect(h.kinds()).toEqual([]);
       expect(yield* h.asks()).toEqual(["1/0"]);
       const after = yield* h.drain({}, {}, T0 + 1000);
@@ -774,8 +775,50 @@ describe("drain", () => {
       expect((yield* Effect.flip(h.drain({}, { unitsPerCall: 0 })))._tag).toBe("DrainFailed");
       expect((yield* Effect.flip(h.drain({}, { unitsPerCall: 101 })))._tag).toBe("DrainFailed");
       expect((yield* Effect.flip(h.drain({}, { covered: -1 })))._tag).toBe("DrainFailed");
-      expect((yield* Effect.flip(h.drain({}, { covered: 1000 })))._tag).toBe("DrainFailed");
+      expect((yield* Effect.flip(h.drain({}, { covered: 1000 }))).reason).toContain(
+        "past what the store takes",
+      );
       yield* h.drain({}, { unitsPerCall: 100, covered: 999 });
+    }).pipe(Effect.provide(Db)),
+  );
+
+  // From the mutation pass: a second failure of a repository's read asks for its installation,
+  // and a budget spent on one is a try, never an installation read.
+  it.effect("aRepositoryReadFailingTwiceAsksForItsInstallation", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const o = h.account("o");
+      h.install(o.id, 1);
+      h.repo(o.id, "a");
+      yield* h.ask(1);
+      yield* h.drain();
+      let now = T0;
+      for (const kind of ["owner", "graphql"] as const) {
+        now += 2 * 3600_000;
+        yield* h.ask(1, 1, now);
+        const first = yield* h.drain(on(kind, FAILS), {}, now);
+        expect(first.retried, kind).toBe(1);
+        now += 2 * 3600_000;
+        const second = yield* h.drain(on(kind, FAILS), {}, now);
+        expect([second.retried, second.escalated], kind).toEqual([0, 1]);
+        now += 2 * 3600_000;
+        yield* h.drain({}, {}, now);
+      }
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("aBudgetSpentOnARepositorysReadIsATry", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const o = h.account("o");
+      h.install(o.id, 1);
+      h.repo(o.id, "a");
+      yield* h.ask(1);
+      yield* h.drain();
+      yield* h.ask(1, 1, T0 + 1);
+      const drained = yield* h.drain({}, { budget: 2 }, T0 + 1);
+      expect([drained.retried, drained.escalated]).toEqual([1, 0]);
+      expect(yield* h.asks()).toEqual(["1/1 tries 1"]);
     }).pipe(Effect.provide(Db)),
   );
 });

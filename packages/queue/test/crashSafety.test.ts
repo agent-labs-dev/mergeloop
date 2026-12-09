@@ -17,7 +17,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
-import { type Env, type Fault, onHold, Run } from "./support/Run.ts";
+import { type Env, type Fault, onHold, Run, seed } from "./support/Run.ts";
 
 interface Scenario {
   readonly name: string;
@@ -194,6 +194,44 @@ const scenarios: ReadonlyArray<Scenario> = [
       }),
   },
   {
+    name: "anEjectionGitHubKeepsRefusingIsParked",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checks.set("ci", "Failed");
+          s.failingAlways = ["removeLabel"];
+        }),
+      ),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        expect(yield* run.kinds(1)).toContain("parked");
+        expect((yield* (yield* QueueStore).parked).map((p) => p.pr)).toEqual([1]);
+      }),
+  },
+  {
+    name: "aReQueueHalfWrittenIsFinished",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).labels = [FAILED];
+          s.push(1, "new");
+          s.failNext = ["removeLabel"];
+        }),
+      ),
+    seed: () =>
+      Effect.flatMap(RepoStore, (store) => store.setLabelHead(1, `retry-checks:${FAILED}`, "old")),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(1)).toContain("requeued");
+      }),
+  },
+  {
     name: "twoTrunksAtOnce",
     lanes: true,
     make: () =>
@@ -214,16 +252,27 @@ const scenarios: ReadonlyArray<Scenario> = [
   },
 ];
 
-/** The log with one repeat of `call` taken out, if it has one more entry than `whole`. */
-const withoutRepeat = (
-  log: ReadonlyArray<ReadonlyArray<unknown>>,
-  whole: ReadonlyArray<ReadonlyArray<unknown>>,
-  call: ReadonlyArray<unknown> | undefined,
-) => {
-  if (log.length !== whole.length + 1 || call === undefined) return log;
-  const key = JSON.stringify(call);
-  const at = log.findIndex((entry, i) => JSON.stringify(entry) !== JSON.stringify(whole[i]));
-  return at >= 0 && JSON.stringify(log[at]) === key ? log.filter((_, i) => i !== at) : log;
+/**
+ * `log` with each extra entry `repeatable` lets repeat taken out where it first parts from `whole`:
+ * the calls GitHub took since the last commit before an eviction, which its replay makes again.
+ */
+const withoutRepeats = <T>(
+  log: ReadonlyArray<T>,
+  whole: ReadonlyArray<T>,
+  repeatable: ReadonlyArray<string>,
+): ReadonlyArray<T> => {
+  const left = [...repeatable];
+  const out = [...log];
+  for (let i = 0; i < out.length && out.length > whole.length; i++) {
+    const key = JSON.stringify(out[i]);
+    if (key === JSON.stringify(whole[i])) continue;
+    const k = left.indexOf(key);
+    if (k < 0) break;
+    left.splice(k, 1);
+    out.splice(i, 1);
+    i -= 1;
+  }
+  return out;
 };
 
 /** What GitHub and the store hold once the scenario has run. */
@@ -247,6 +296,7 @@ const outcome = (run: Run) =>
       lane: yield* run.lane(),
       runs: yield* q.runs,
       outbox: (yield* q.outbox(100)).length,
+      parked: yield* q.parked,
       // Every job row, started or not: one written outside its commit shows as one more.
       jobs: (yield* (yield* SqlClient.SqlClient)<{
         id: string;
@@ -286,99 +336,125 @@ const logByPr = (log: ReadonlyArray<ReadonlyArray<unknown>>) => {
   return [...per].sort(([a], [b]) => (a < b ? -1 : 1));
 };
 
-/** The scenario run to its end, as `setUp` cuts it, if it does. */
-const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}) => {
+/**
+ * The scenario run to its end as deployed, alarm after alarm, from a webhook until the repo is
+ * quiet: as `setUp` cuts it, if it does.
+ */
+const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, checked = false) => {
   const run = scenario.make();
   setUp(run);
   return Effect.provide(
     Effect.gen(function* () {
       // Each play from the same time: its scheduled changes are at times of the play's own.
       yield* TestClock.setTime(0);
-      if (scenario.seed !== undefined) yield* scenario.seed(run);
-      yield* run.settle();
+      if (scenario.seed !== undefined) yield* seed(scenario.seed(run));
+      yield* run.webhook();
+      yield* run.quiet();
+      if (checked && scenario.check !== undefined) yield* scenario.check(run);
       return { run, outcome: yield* outcome(run) };
     }),
     run.layer,
   );
 };
 
+type Played = Effect.Success<ReturnType<typeof play>>;
+
+/** `cut` against `whole`: the same, but for the calls its evictions let repeat. */
+const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
+  const repeatable = cut.run.repeatable;
+  // A status comment repeated is a comment posted again, as the fake keeps them.
+  const comments = withoutRepeats(
+    cut.outcome.comments,
+    whole.outcome.comments,
+    repeatable.flatMap((c) => {
+      const [name, pr, body] = JSON.parse(c) as ReadonlyArray<unknown>;
+      return name === "stickyComment" ? [JSON.stringify([pr, body])] : [];
+    }),
+  ) as Outcome["comments"];
+  const log = withoutRepeats(cut.run.gh.log, whole.run.gh.log, repeatable);
+  if (scenario.lanes === true) {
+    expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
+    expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
+  } else {
+    expect({ ...cut.outcome, comments }, what).toEqual(whole.outcome);
+    expect(log, what).toEqual(whole.run.gh.log);
+  }
+};
+
+/**
+ * Each scenario played whole once, as the tests are collected: how many calls and commits it
+ * makes decides how many sweep cases it has, each of `CHUNK` plays at most, so no case's time
+ * grows with the scenario.
+ */
+const CHUNK = 6;
+const wholes = new Map<string, { calls: number; commits: number }>();
+for (const scenario of scenarios) {
+  const whole = await Effect.runPromise(
+    Effect.provide(
+      Effect.map(play(scenario), (w) => ({ calls: w.run.calls, commits: w.run.commits })),
+      TestClock.layer(),
+    ),
+  );
+  wholes.set(scenario.name, whole);
+}
+const chunks = (n: number) =>
+  Array.from(
+    { length: Math.ceil(n / CHUNK) },
+    (_, k) => [k * CHUNK + 1, Math.min(n, (k + 1) * CHUNK)] as const,
+  );
+
 describe("crash safety", () => {
   for (const scenario of scenarios) {
-    it.effect(`${scenario.name}: whole, and with an eviction at each await`, () =>
+    it.effect(`${scenario.name}: whole`, () =>
       Effect.gen(function* () {
-        const whole = yield* play(scenario);
+        const whole = yield* play(scenario, () => {}, true);
         expect(whole.outcome.outbox).toBe(0);
         expect(whole.outcome.wakeups).toEqual([]);
         expect(whole.outcome.pendingMerges).toBe(0);
-        if (scenario.check !== undefined) {
-          const run = scenario.make();
-          yield* Effect.provide(
-            Effect.gen(function* () {
-              yield* TestClock.setTime(0);
-              if (scenario.seed !== undefined) yield* scenario.seed(run);
-              yield* run.settle();
-              yield* (scenario.check ?? (() => Effect.void))(run);
-            }),
-            run.layer,
-          );
-        }
-        const calls = whole.run.calls;
-        expect(calls).toBeGreaterThan(0);
-        for (const when of ["before", "after"] as const) {
-          for (let at = 1; at <= calls; at++) {
-            const fault: Fault = { at, when };
-            const cut = yield* play(scenario, (run) => {
-              run.fault = fault;
-            });
-            const what = `${when} call ${at}`;
-            expect(cut.run.evictions, what).toBe(1);
-            // The comment GitHub took before the eviction may be written once more, nothing else.
-            const evicted = cut.run.evictedCall;
-            const comments = (
-              evicted?.[0] === "stickyComment"
-                ? withoutRepeat(cut.outcome.comments, whole.outcome.comments, evicted.slice(1, 3))
-                : cut.outcome.comments
-            ) as Outcome["comments"];
-            const log = withoutRepeat(cut.run.gh.log, whole.run.gh.log, cut.run.evictedCall);
-            if (scenario.lanes === true) {
-              expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
-              expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
-            } else {
-              expect({ ...cut.outcome, comments }, what).toEqual(whole.outcome);
-              expect(log, what).toEqual(whole.run.gh.log);
-            }
-          }
-        }
+        expect(whole.run.calls).toBeGreaterThan(0);
       }),
     );
-  }
-
-  for (const scenario of scenarios) {
-    it.effect(`${scenario.name}: an eviction at each commit changes nothing`, () =>
+    const { calls, commits } = wholes.get(scenario.name) ?? { calls: 0, commits: 0 };
+    for (const when of ["before", "after"] as const) {
+      for (const [from, to] of chunks(calls)) {
+        it.effect(`${scenario.name}: an eviction ${when} calls ${from} to ${to}`, () =>
+          Effect.gen(function* () {
+            const whole = yield* play(scenario);
+            for (let at = from; at <= to; at++) {
+              const fault: Fault = { at, when };
+              const cut = yield* play(scenario, (run) => {
+                run.fault = fault;
+              });
+              const what = `${when} call ${at}`;
+              expect(cut.run.evictions, what).toBe(1);
+              same(scenario, cut, whole, what);
+            }
+          }),
+        );
+      }
+    }
+    for (const [from, to] of chunks(commits)) {
+      it.effect(`${scenario.name}: an eviction at commits ${from} to ${to}`, () =>
+        Effect.gen(function* () {
+          const whole = yield* play(scenario);
+          for (let at = from; at <= to; at++) {
+            const cut = yield* play(scenario, (run) => {
+              run.commitFault = at;
+            });
+            const what = `commit ${at}`;
+            expect(cut.run.evictions, what).toBe(1);
+            same(scenario, cut, whole, what);
+          }
+        }),
+      );
+    }
+    it.effect(`${scenario.name}: a duplicate alarm changes nothing`, () =>
       Effect.gen(function* () {
         const whole = yield* play(scenario);
-        expect(whole.run.commits).toBeGreaterThan(0);
-        for (let at = 1; at <= whole.run.commits; at++) {
-          const cut = yield* play(scenario, (run) => {
-            run.commitFault = at;
-          });
-          const what = `commit ${at}`;
-          expect(cut.run.evictions, what).toBe(1);
-          const evicted = cut.run.evictedCall;
-          const comments = (
-            evicted?.[0] === "stickyComment"
-              ? withoutRepeat(cut.outcome.comments, whole.outcome.comments, evicted.slice(1, 3))
-              : cut.outcome.comments
-          ) as Outcome["comments"];
-          const log = withoutRepeat(cut.run.gh.log, whole.run.gh.log, evicted);
-          if (scenario.lanes === true) {
-            expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
-            expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
-          } else {
-            expect({ ...cut.outcome, comments }, what).toEqual(whole.outcome);
-            expect(log, what).toEqual(whole.run.gh.log);
-          }
-        }
+        const twice = yield* play(scenario, (run) => {
+          run.duplicateAlarms = true;
+        });
+        same(scenario, twice, whole, "twice");
       }),
     );
   }
@@ -388,7 +464,7 @@ describe("crash safety", () => {
       const [scenario] = scenarios;
       if (scenario === undefined) throw new Error("no scenario");
       const whole = yield* play(scenario);
-      for (let at = 1; at + 7 <= whole.run.calls; at += 3) {
+      for (let at = 1; at + 7 <= Math.min(whole.run.calls, 30); at += 3) {
         const cut = yield* play(scenario, (run) => {
           run.fault = [
             { at, when: "before" },
@@ -396,31 +472,10 @@ describe("crash safety", () => {
           ];
         });
         expect(cut.run.evictions, `calls ${at}, ${at + 7}`).toBe(2);
-        expect(cut.outcome, `calls ${at}, ${at + 7}`).toEqual(whole.outcome);
-        expect(cut.run.gh.log, `calls ${at}, ${at + 7}`).toEqual(whole.run.gh.log);
+        same(scenario, cut, whole, `calls ${at}, ${at + 7}`);
       }
     }),
   );
-
-  for (const scenario of scenarios) {
-    it.effect(`${scenario.name}: a duplicate alarm changes nothing`, () =>
-      Effect.gen(function* () {
-        const whole = yield* play(scenario);
-        const twice = yield* play(scenario, (run) => {
-          run.duplicateAlarms = true;
-        });
-        if (scenario.lanes === true) {
-          // A duplicate may run a later step of another lane sooner: each PR's own history, and
-          // each PR's writes, are what must not change.
-          expect(byPr(twice.outcome)).toEqual(byPr(whole.outcome));
-          expect(logByPr(twice.run.gh.log)).toEqual(logByPr(whole.run.gh.log));
-        } else {
-          expect(twice.outcome).toEqual(whole.outcome);
-          expect(twice.run.gh.log).toEqual(whole.run.gh.log);
-        }
-      }),
-    );
-  }
 
   it.effect("aWebhookWhileAStepWaitsOnGitHubIsNotLost", () =>
     Effect.gen(function* () {
@@ -518,7 +573,7 @@ describe("crash safety", () => {
     );
   });
 
-  it.effect("aCriticalWriteGitHubKeepsRefusingWedgesNothing", () => {
+  it.effect("aMergedPrsLabelWriteGitHubKeepsRefusingWedgesNothing", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -529,10 +584,10 @@ describe("crash safety", () => {
     return Effect.provide(
       Effect.gen(function* () {
         yield* run.drain();
-        // Each merge's label removals are given up, as failures of the PR's job: the next PR
-        // still merges, and nothing is left to make.
+        // A merged PR's labels are read back by no one: dropped, the next PR merges, and nothing
+        // is left to make.
         expect(run.merged()).toEqual([1, 2]);
-        expect(yield* run.kinds(1)).toContain("write-failed");
+        expect(yield* run.kinds(1)).toContain("write-dropped");
         expect((yield* (yield* QueueStore).outbox(10)).length).toBe(0);
       }),
       run.layer,

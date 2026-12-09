@@ -193,4 +193,56 @@ describe("Installations, round two", () => {
       expect(listing._tag === "Listed" && listing.repos.map((r) => r.repoId)).toEqual([1, 2, 3]);
     }),
   );
+
+  // Round three: a null node GitHub says nothing of is unknown; an error past the chunk fails
+  // it; a name shown twice fails the listing.
+  it.effect("aNullNodeWithNoErrorIsUnknownAndAnErrorPastTheChunkFailsIt", () =>
+    Effect.gen(function* () {
+      const gh = installations(() => [200, "", JSON.stringify({ data: { nodes: [null] } })]);
+      const found = yield* Effect.provide(
+        Installations.use((i) => i.configured(7, [listed(1, "o/a")])),
+        gh.layer,
+      );
+      expect([...found.unreadable]).toEqual([1]);
+      expect([...found.missing]).toEqual([]);
+      const past = installations(() => [
+        200,
+        "",
+        JSON.stringify({
+          data: { nodes: [null] },
+          errors: [{ type: "FORBIDDEN", path: ["nodes", 1], message: "x" }],
+        }),
+      ]);
+      const e = yield* Effect.flip(
+        Effect.provide(
+          Installations.use((i) => i.configured(7, [listed(1, "o/a")])),
+          past.layer,
+        ),
+      );
+      expect(e._tag).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("aListingThatShowsANameTwiceFails", () =>
+    Effect.gen(function* () {
+      const gh = installations(
+        (c) =>
+          c.path.endsWith("page=1")
+            ? [
+                200,
+                "",
+                `{"total_count":3,"repositories":[${repoJson(1, "o/a")},${repoJson(2, "o/b")}]}`,
+              ]
+            : [200, "", `{"total_count":3,"repositories":[${repoJson(3, "o/a")}]}`],
+        { perPage: 2, maxListingPages: 3, configPerQuery: 2, appPerPage: 2 },
+      );
+      const e = yield* Effect.flip(
+        Effect.provide(
+          Installations.use((i) => i.repositories(7)),
+          gh.layer,
+        ),
+      );
+      expect(e._tag === "GitHubFailed" && e.reason).toContain("o/a twice");
+    }),
+  );
 });

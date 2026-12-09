@@ -329,25 +329,60 @@ interface Run {
   readonly rows: Array<{ readonly index: number; readonly pair: string }>;
 }
 
-/** Units packed into batches of at most `BATCH_STATEMENTS` and `BATCH_BYTES`; a larger unit alone. */
+/** `installation/repo` as the check of a batch's repositories binds it: `[installation, repo]`. */
+const pairOf = (pair: string): Array<number> => pair.split("/").map(Number);
+
+/** The bytes a pair takes in the list a check binds. */
+const pairBytes = (pair: string): number => utf8Bytes(JSON.stringify(pairOf(pair))) + 1;
+
+/**
+ * The lists a batch's check binds, each within `LIST_BYTES`: one statement a list. A batch of
+ * many repositories names more than one value may hold.
+ */
+const pairLists = (pairs: ReadonlyArray<string>): Array<Array<Array<number>>> =>
+  chunksOf(pairs.map(pairOf), (p) => utf8Bytes(JSON.stringify(p)), LIST_BYTES);
+
+/**
+ * At most this many lists hold `bytes` of pairs: `chunksOf` closes a list only when the next pair
+ * would pass `LIST_BYTES`, and a pair is a few dozen bytes, so every list but the last is over
+ * half full.
+ */
+const listsFor = (bytes: number): number => 1 + Math.floor(bytes / (LIST_BYTES / 2));
+
+/**
+ * Units packed into batches of at most `BATCH_STATEMENTS` and `BATCH_BYTES`, the check of the
+ * batch's repositories counted: its statements and the bytes of the pairs it binds. A larger unit
+ * goes alone.
+ */
 const batches = (units: ReadonlyArray<Unit>): Array<Run> => {
   const out: Array<Run> = [];
   let run: Run = { statements: [], rows: [] };
   let bytes = 0;
+  let pairs = new Set<string>();
+  let listed = 0;
   for (const u of units) {
+    const own = [...new Set(u.rows.map((r) => r.pair))];
+    const more = own.reduce((n, p) => (pairs.has(p) ? n : n + pairBytes(p)), 0);
     if (
       run.statements.length > 0 &&
-      // One statement more: the check of the batch's repositories.
-      (run.statements.length + u.statements.length + 1 > BATCH_STATEMENTS ||
-        bytes + u.bytes > BATCH_BYTES)
+      (run.statements.length + u.statements.length + listsFor(listed + more) > BATCH_STATEMENTS ||
+        bytes + u.bytes + listed + more > BATCH_BYTES)
     ) {
       out.push(run);
       run = { statements: [], rows: [] };
       bytes = 0;
+      pairs = new Set();
+      listed = 0;
     }
     run.statements.push(...u.statements);
     run.rows.push(...u.rows);
     bytes += u.bytes;
+    for (const p of own) {
+      if (!pairs.has(p)) {
+        pairs.add(p);
+        listed += pairBytes(p);
+      }
+    }
   }
   if (run.statements.length > 0) out.push(run);
   return out;
@@ -522,16 +557,22 @@ export class Projection extends Context.Service<
             // one transaction, what its inserts' own checks saw. A row whose repository went
             // between the read above and the batch landed nothing, and is said so.
             for (const run of batches(units)) {
-              const pairsOf = JSON.stringify(
-                [...new Set(run.rows.map((r) => r.pair))].map((p) => p.split("/").map(Number)),
-              );
-              const [stillKnown] = (yield* batch.run([
-                sql<{ pair: string }>`SELECT installation_id || '/' || repo_id AS pair FROM repos
-                  WHERE (installation_id, repo_id) IN (SELECT json_extract(value, '$[0]'),
-                    json_extract(value, '$[1]') FROM json_each(${pairsOf}))`,
+              // The check, a statement a list: one value cannot name every repository of a
+              // large batch.
+              const lists = pairLists([...new Set(run.rows.map((r) => r.pair))]);
+              const results = (yield* batch.run([
+                ...lists.map(
+                  (list) =>
+                    sql<{ pair: string }>`SELECT installation_id || '/' || repo_id AS pair
+                      FROM repos
+                      WHERE (installation_id, repo_id) IN (SELECT json_extract(value, '$[0]'),
+                        json_extract(value, '$[1]') FROM json_each(${JSON.stringify(list)}))`,
+                ),
                 ...run.statements,
-              ])) as unknown as [ReadonlyArray<{ pair: string }>];
-              const held = new Set(stillKnown.map((k) => k.pair));
+              ])) as unknown as ReadonlyArray<ReadonlyArray<{ pair: string }>>;
+              const held = new Set(
+                results.slice(0, lists.length).flatMap((known) => known.map((k) => k.pair)),
+              );
               for (const r of run.rows) {
                 if (!held.has(r.pair)) {
                   refused.push({

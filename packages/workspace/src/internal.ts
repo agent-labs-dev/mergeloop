@@ -92,8 +92,15 @@ export const TABLES = {
   },
   seats: { installation_id: 0, login: 256, added_at: 0 },
   fair_use: { installation_id: 0, kind: 8, at: 0 },
-  redeliveries: { guid: 256, delivery_id: 0, tries: 0, given_up: 0, updated_at: 0 },
-  redelivery_cursor: { id: 0, last: 0 },
+  redeliveries: {
+    guid: 256,
+    delivery_id: 0,
+    tries: 0,
+    given_up: 0,
+    updated_at: 0,
+    attempted_at: 0,
+  },
+  redelivery_cursor: { id: 0, last: 0, catch_up_top: 0, catch_up_next: 512 },
   events: {
     id: 0,
     installation_id: 0,

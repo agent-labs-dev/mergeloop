@@ -19,7 +19,10 @@ const many = (n: number) =>
 describe("Migrations", () => {
   it.effect("applyOnceAndAgainSafely", () =>
     Effect.gen(function* () {
-      expect(yield* migrate).toEqual([[1, "workspace"]]);
+      expect(yield* migrate).toEqual([
+        [1, "workspace"],
+        [2, "redelivery_place"],
+      ]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'sqlite_schema' ORDER BY name",
@@ -130,7 +133,9 @@ describe("migrate, concurrently", () => {
                 ),
         }),
       );
-      expect(yield* Effect.provide(migrate, racing)).toEqual([]);
+      expect(yield* Effect.provide(migrateWith({ "1_workspace": WORKSPACE_DDL }), racing)).toEqual(
+        [],
+      );
       const ids = yield* exec("SELECT migration_id FROM migrations");
       expect(ids.map((r) => r.migration_id)).toEqual([1]);
       // A migration that fails for its own reason still fails.

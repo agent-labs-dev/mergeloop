@@ -103,4 +103,83 @@ describe("Redeliveries", () => {
       expect(yield* r.prune(T0 + 1, 2)).toEqual({ deleted: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),
   );
+  // Differs from the Rust on purpose: a refused redelivery goes to the back, so a run's limit is
+  // not spent on the same refusals for ever, and the newer pending are reached.
+  it.effect("aRefusedRedeliveryGoesToTheBack", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      const listed = [
+        delivery(4, "d", 500),
+        delivery(3, "c", 500),
+        delivery(2, "b", 500),
+        delivery(1, "a", 500),
+      ];
+      const first = yield* r.take(listed, T0, 2);
+      expect(first.redeliver.map((d) => d.id)).toEqual([1, 2]);
+      for (const d of first.redeliver) yield* r.refused(d.guid, T0 + 1);
+      const second = yield* r.take([], T0 + 2, 2);
+      expect(second.redeliver.map((d) => d.id)).toEqual([3, 4]);
+      yield* r.sent("c", T0 + 3);
+      yield* r.refused("d", T0 + 4);
+      // A refusal is no try: `a` and `b` go again as often as they come round.
+      expect((yield* r.take([], T0 + 5, 4)).redeliver.map((d) => d.id)).toEqual([1, 2, 3, 4]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // A refusal keeps the delivery's age: `prune` still forgets it three days on.
+  it.effect("aRefusalKeepsItsAge", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(1, "a", 500)], T0, 10);
+      yield* r.refused("a", T0 + 10);
+      expect(yield* r.prune(T0 + 1, 10)).toEqual({ deleted: 1, remaining: 0 });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Differs from the Rust on purpose: a delivery GitHub no longer has is given up at once.
+  it.effect("aGoneDeliveryIsGivenUpAtOnce", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      yield* r.take([delivery(2, "b", 500), delivery(1, "a", 500)], T0, 10);
+      yield* r.gone("a", T0);
+      expect((yield* r.take([], T0, 10)).redeliver.map((d) => d.id)).toEqual([2]);
+      // A later failure of it does not bring it back.
+      expect((yield* r.take([delivery(3, "a", 500)], T0, 10)).redeliver.map((d) => d.id)).toEqual([
+        2,
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // The place is written with what was taken in, in one batch; without one, `last` as before.
+  it.effect("thePlaceIsKeptWithWhatWasTakenIn", () =>
+    Effect.gen(function* () {
+      const r = yield* Redeliveries;
+      expect(yield* r.place).toEqual({ last: Option.none(), catchUp: Option.none() });
+      yield* r.take([delivery(10, "a", 500)], T0, 10);
+      expect(yield* r.place).toEqual({ last: Option.some(10), catchUp: Option.none() });
+      const catchUp = Option.some({
+        top: 900,
+        next: "/app/hook/deliveries?per_page=100&cursor=v1_800",
+      });
+      yield* r.take([delivery(900, "b", 500)], T0, 10, { last: Option.some(10), catchUp });
+      expect(yield* r.place).toEqual({ last: Option.some(10), catchUp });
+      expect(yield* r.last).toEqual(Option.some(10));
+      yield* r.take([], T0, 10, { last: Option.some(900), catchUp: Option.none() });
+      expect(yield* r.place).toEqual({ last: Option.some(900), catchUp: Option.none() });
+      // A place without a last delivery writes nothing; a catch-up without one is refused.
+      yield* r.take([], T0, 10, { last: Option.none(), catchUp: Option.none() });
+      expect(yield* r.last).toEqual(Option.some(900));
+      const refused = yield* Effect.flip(r.take([], T0, 10, { last: Option.none(), catchUp }));
+      expect(refused.message).toContain("catch-up");
+      // A page's name past its cap is refused, and nothing of the batch is written.
+      const long = yield* Effect.flip(
+        r.take([delivery(901, "c", 500)], T0, 10, {
+          last: Option.some(901),
+          catchUp: Option.some({ top: 902, next: "x".repeat(513) }),
+        }),
+      );
+      expect(long.message).toContain("catch_up_next");
+      expect(yield* r.last).toEqual(Option.some(900));
+    }).pipe(Effect.provide(Services)),
+  );
 });

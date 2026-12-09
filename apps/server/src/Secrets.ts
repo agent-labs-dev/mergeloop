@@ -7,6 +7,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import { devRoutesAtRuntime } from "./DevRoutes.ts";
 
 export { SECRET_KEY_ENV as SECRET_KEY, SETUP_TOKEN_ENV as SETUP_TOKEN };
 
@@ -23,10 +24,24 @@ const missing = () =>
     }),
   );
 
+/** The dev stack's own key, given to anything else: it is in the source, so it is no secret. */
+const devKeyOutsideDev = () =>
+  new Config.ConfigError(
+    new ConfigProvider.SourceError({
+      message: `${SECRET_KEY_ENV} is the dev stack's own key, which is in the source: generate one with \`openssl rand -base64 32\`.`,
+    }),
+  );
+
 const readKey = (dev: boolean): Effect.Effect<Redacted.Redacted<string>, Config.ConfigError> =>
   Effect.gen(function* () {
     const set = yield* Config.option(Config.Redacted(SECRET_KEY_ENV));
-    if (Option.isSome(set)) return set.value;
+    if (Option.isSome(set)) {
+      const isDevKey = Redacted.value(set.value)
+        .split(",")
+        .some((k) => k.trim() === DEV_SECRET_KEY);
+      if (isDevKey && !dev) return yield* Effect.fail(devKeyOutsideDev());
+      return set.value;
+    }
     if (dev) return Redacted.make(DEV_SECRET_KEY, { label: SECRET_KEY_ENV });
     return yield* Effect.fail(missing());
   });
@@ -34,8 +49,15 @@ const readKey = (dev: boolean): Effect.Effect<Redacted.Redacted<string>, Config.
 /** At plan time, what the Worker is bound: the deployer's key, else, on a dev stack alone, its own. */
 export const secretKeyForStack = (dev: boolean) => readKey(dev);
 
-/** At run time, as the plan bound it: unset, the Worker does not start. */
-export const secretKeyAtRuntime = readKey(false);
+/**
+ * At run time, as the plan bound it: unset, the Worker does not start. A dev stack is one the
+ * plan bound its dev routes to: only there may the key be its own.
+ */
+export const secretKeyAtRuntime = Effect.flatMap(devRoutesAtRuntime, (dev) =>
+  Effect.flatMap(Config.option(Config.Redacted(SECRET_KEY_ENV)), (set) =>
+    Option.isSome(set) ? readKey(dev) : Effect.fail(missing()),
+  ),
+);
 
 /**
  * At plan time, the deployer's setup token, to bind as a secret; `None` binds nothing, and setup

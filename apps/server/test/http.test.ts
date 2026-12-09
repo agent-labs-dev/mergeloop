@@ -118,6 +118,23 @@ describe("the public URL", () => {
     expect(run(publicUrlAtRuntime, set)).toEqual(Result.succeed("https://mergeloop.ai"));
   });
 
+  it("is a URL MergeLoop can be reached at: http or https, https outside dev", () => {
+    for (const bad of ["///", "   ", "mergeloop.ai", "ftp://mergeloop.ai", "javascript:alert(1)"]) {
+      for (const effect of [publicUrlForStack(true), publicUrlForStack(false)]) {
+        const result = run(effect, { MERGELOOP_PUBLIC_URL: bad });
+        expect([bad, Result.isFailure(result)]).toEqual([bad, true]);
+      }
+    }
+    const http = { MERGELOOP_PUBLIC_URL: "http://mergeloop.example" };
+    expect(Result.isFailure(run(publicUrlForStack(false), http))).toBe(true);
+    expect(Result.isFailure(run(publicUrlAtRuntime, http))).toBe(true);
+    expect(run(publicUrlForStack(true), http)).toEqual(Result.succeed("http://mergeloop.example"));
+    // Running, a dev stack is one that bound its dev routes.
+    expect(run(publicUrlAtRuntime, { ...http, MERGELOOP_DEV_ROUTES: "true" })).toEqual(
+      Result.succeed("http://mergeloop.example"),
+    );
+  });
+
   it("defaults to localhost on a dev stack alone", () => {
     expect(run(publicUrlForStack(true), {})).toEqual(Result.succeed("http://localhost:8080"));
   });
@@ -148,6 +165,16 @@ describe("the secrets", () => {
     const set = { MERGELOOP_SECRET_KEY: KEY };
     expect(value(run(secretKeyForStack(false), set))).toEqual(Result.succeed(KEY));
     expect(value(run(secretKeyAtRuntime, set))).toEqual(Result.succeed(KEY));
+  });
+
+  it("refuse the dev stack's own key to anything but a dev stack, even given outright", () => {
+    const given = { MERGELOOP_SECRET_KEY: DEV_SECRET_KEY };
+    expect(Result.isFailure(run(secretKeyForStack(false), given))).toBe(true);
+    expect(Result.isFailure(run(secretKeyAtRuntime, given))).toBe(true);
+    expect(value(run(secretKeyForStack(true), given))).toEqual(Result.succeed(DEV_SECRET_KEY));
+    expect(value(run(secretKeyAtRuntime, { ...given, MERGELOOP_DEV_ROUTES: "true" }))).toEqual(
+      Result.succeed(DEV_SECRET_KEY),
+    );
   });
 
   it("give a dev stack a key of its own, and nothing else one", () => {

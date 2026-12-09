@@ -87,7 +87,10 @@ describe.runIf(process.env.BENCH === "1")("statistics at scale", () => {
         expect(steps.length).toBe(5);
         const days = yield* time("mergedByDay", h.mergedByDay(1, everything, 30, now));
         expect(days.reduce((a, b) => a + b, 0)).toBeGreaterThan(90_000);
-        const spends = yield* time("spendStats", h.spendStats(1, everything, 30, now));
+        const spends = yield* time(
+          "spendStats",
+          Effect.map(h.spendStats(1, everything, 30, now), (g) => g.rows),
+        );
         expect(spends.reduce((n, s) => n + s.runs, 0)).toBe(100_000);
         const reviews = yield* time("reviewStats", h.reviewStats(1, everything, 30, now));
         expect(reviews.prs).toBeGreaterThan(0);

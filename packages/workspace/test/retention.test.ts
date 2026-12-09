@@ -157,20 +157,25 @@ describe("Retention", () => {
         });
       }
       yield* (yield* Projection).apply([exit(1, 1, 1, "merged", { at: T0 })]);
-      expect(yield* r.forgetInstallation(1, T0, 2)).toMatchObject({ remaining: 1 });
-      expect(yield* r.forgetInstallation(1, T0, 2)).toMatchObject({ remaining: 0 });
+      // A row of each kind a call: secrets, settings, fair use, the account, the repo.
+      expect(yield* r.forgetInstallation(1, T0, 1)).toEqual({ deleted: 5, remaining: 0 });
       const of = (table: string, where = "installation_id = ?") =>
         Effect.map(exec(`SELECT count(*) AS n FROM ${table} WHERE ${where}`, 1), (x) => x[0]?.n);
       expect([
         yield* of("workspaces"),
         yield* of("workspace_settings"),
-        yield* of("seats"),
         yield* of("fair_use"),
         yield* of("secrets", "scope = 'installation:' || ?"),
         yield* of("repos", "installation_id = ? AND gone_at IS NULL"),
-      ]).toEqual([0, 0, 0, 0, 0, 0]);
-      // Kept: billing, history, the former repository; and the other installation untouched.
-      expect([yield* of("billing"), yield* of("exits"), yield* of("repos")]).toEqual([1, 1, 1]);
+      ]).toEqual([0, 0, 0, 0, 0]);
+      // Kept: billing and seats, as in Rust; history; the former repository; and the other
+      // installation untouched.
+      expect([
+        yield* of("billing"),
+        yield* of("seats"),
+        yield* of("exits"),
+        yield* of("repos"),
+      ]).toEqual([1, 3, 1, 1]);
       expect(Option.isSome(yield* s.get(2, "build"))).toBe(true);
       expect((yield* b.seats(2, 10, Option.none())).rows.length).toBe(3);
       expect(Option.isSome(yield* rows.get(Scope.installation(2), "k"))).toBe(true);

@@ -117,7 +117,10 @@ export class Workspaces extends Context.Service<
       workspaces: ReadonlyArray<Workspace>,
       now: number,
     ) => Effect.Effect<void, StoreError>;
-    /** Those of `installationIds` known, by account name, ignoring ASCII case. */
+    /**
+     * Those of `installationIds` known, by account name, ignoring ASCII case. Bounded by its
+     * input: one row an id at most, and the ids within `LIST_BYTES`.
+     */
     readonly workspaces: (
       installationIds: ReadonlyArray<number>,
     ) => Effect.Effect<ReadonlyArray<Workspace>, StoreError>;
@@ -215,14 +218,14 @@ export class Workspaces extends Context.Service<
       const batch = yield* Batch;
 
       /** The list's checks: GitHub's ids, each once, each name once, each within its cap. */
-      const checked = (repos: ReadonlyArray<RepoRef>) =>
+      const checked = (repos: ReadonlyArray<RepoRef>, token: string) =>
         Effect.gen(function* () {
           const ids = new Set<number>();
           const names = new Set<string>();
           for (const r of repos) {
             yield* naturals({ repoId: r.repoId });
             const name = r.name.toString();
-            yield* recordFits("repo_moves", { token: "", name });
+            yield* recordFits("repo_moves", { token, name });
             if (ids.has(r.repoId)) {
               return yield* new StoreError({ message: `repo id ${r.repoId} given twice` });
             }
@@ -288,8 +291,8 @@ export class Workspaces extends Context.Service<
       ) =>
         Effect.gen(function* () {
           yield* naturals({ installationId, now });
-          const list = yield* checked([repo]);
           const token = crypto.randomUUID();
+          const list = yield* checked([repo], token);
           const m = moves(installationId, list, now, token);
           yield* batch.run([
             ...m.fill,
@@ -415,8 +418,8 @@ export class Workspaces extends Context.Service<
         replaceHasConfig: (installationId, withConfig, now) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, now });
-            const list = yield* checked(withConfig);
             const token = crypto.randomUUID();
+            const list = yield* checked(withConfig, token);
             const m = moves(installationId, list, now, token);
             yield* batch.run([
               ...m.fill,

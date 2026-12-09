@@ -10,7 +10,8 @@ import type * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
 import { recordFits } from "./internal.ts";
-import { REMAINING_CAP, type Swept } from "./Sessions.ts";
+import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
+import { pageSize } from "./Workspaces.ts";
 
 /** A delivery fails this often for a reason a redelivery does not fix. */
 export const TRIES = 3;
@@ -42,7 +43,7 @@ export class Redeliveries extends Context.Service<
     readonly last: Effect.Effect<Option.Option<number>, StoreError>;
     /**
      * Takes in the deliveries since the last call, newest first, at most `MAX_DELIVERIES`, as one
-     * batch: the ones to send again, oldest first, up to `limit`.
+     * batch: the ones to send again, oldest first, up to `limit` (1 to `MAX_PAGE`).
      */
     readonly take: (
       deliveries: ReadonlyArray<Delivery>,
@@ -70,7 +71,8 @@ export class Redeliveries extends Context.Service<
         ),
         take: (deliveries, now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ now, limit });
+            yield* naturals({ now });
+            yield* pageSize(limit);
             if (deliveries.length > MAX_DELIVERIES) {
               return yield* new StoreError({
                 message: `${deliveries.length} deliveries pass the ${MAX_DELIVERIES} one take takes`,
@@ -133,7 +135,8 @@ export class Redeliveries extends Context.Service<
           }).pipe(wrap("count redelivery")),
         prune: (before, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ before, limit });
+            yield* naturals({ before });
+            yield* sweepSize(limit);
             const [gone, left] = yield* batch.run([
               sql<{ guid: string }>`DELETE FROM redeliveries WHERE guid IN (SELECT guid
                 FROM redeliveries WHERE updated_at < ${before} LIMIT ${limit}) RETURNING guid`,

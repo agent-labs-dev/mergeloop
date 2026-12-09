@@ -133,6 +133,34 @@ describe("Projection", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  it.effect("lanesTooLargeForOneBatchTogetherGoInTwo", () =>
+    Effect.gen(function* () {
+      const real = yield* Batch;
+      const batches: Array<number> = [];
+      const counting = Layer.succeed(
+        Batch,
+        Batch.of({
+          run: (statements) => {
+            batches.push(statements.length);
+            return real.run(statements);
+          },
+        }),
+      );
+      yield* repo(1, 1, "o/a");
+      // Two lanes of about 5 MB, 12 statements each: few statements, past `BATCH_BYTES` together.
+      const big = (trunk: string) =>
+        laneRow(1, Option.some(laneOf(10, "t".repeat(500_000))), trunk);
+      const r = yield* Effect.provide(
+        Effect.gen(function* () {
+          return yield* (yield* Projection).apply([big("a"), big("b")]);
+        }),
+        Layer.fresh(Projection.layer).pipe(Layer.provide(counting)),
+      );
+      expect(r).toEqual({ applied: 2, refused: [] });
+      expect(batches).toEqual([13, 13]);
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aLargeApplyGoesInSeveralBatchesEachLaneWhole", () =>
     Effect.gen(function* () {
       const real = yield* Batch;

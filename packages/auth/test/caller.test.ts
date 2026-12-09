@@ -212,6 +212,8 @@ describe("lib.rs sessions", () => {
           status: 401,
           message: "GitHub does not take this token.",
         });
+        // A no is not kept as a yes.
+        expect(yield* refusal(caller(bearer("ghp_dead")))).toMatchObject({ status: 401 });
       }),
     ),
   );
@@ -430,6 +432,8 @@ describe("lib.rs workspaces and repos", () => {
         yield* session("tok");
         const user = yield* Effect.flatMap(Auth, (a) => a.signedIn(withCookies("mp_session=tok")));
         expect(yield* user.mayPush(repo("o/r"))).toBe(true);
+        expect(yield* user.mayPush(repo("o/private"))).toBe(false);
+        // Only a yes is kept: a no is asked again, and is still no.
         expect(yield* user.mayPush(repo("o/private"))).toBe(false);
       }),
     ),

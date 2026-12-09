@@ -1,10 +1,11 @@
 // The App webhook's deliveries, read and sent again as the App itself: `HookDelivery`,
 // `hook_deliveries` and `redeliver` in `crates/github/src/app.rs`.
 //
-// Worst case, in HTTP requests: `deliveries` reads at most `MAX_DELIVERY_PAGES` pages, each
-// retried up to `ATTEMPTS` times on a 5xx, and a redirect hop counts too; so 10 pages are 10
-// requests when GitHub answers, 50 at most when every page fails four times first. `redeliver`
-// is one request: it is never retried, as a repeat makes another delivery.
+// Worst case, in HTTP requests: `deliveries` reads at most `MAX_DELIVERY_PAGES` pages; each page
+// is one request when GitHub answers, and up to 30 when it is retried 5 times on a 5xx, each
+// through 5 redirects. A caller bounds it with `countRequests`. `redeliver` is sent once, never
+// retried, as a repeat makes another delivery: one request, and one more a redirect hop on
+// GitHub's API, up to 6; a redirect of it off GitHub's API is refused.
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";

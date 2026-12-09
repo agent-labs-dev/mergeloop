@@ -164,4 +164,14 @@ describe("scan", () => {
       read(`{"l":[${"[".repeat(MAX_DEPTH - 1)}${"]".repeat(MAX_DEPTH - 1)}]}`),
     ).toBeUndefined();
   });
+  // Mutation pass: a character outside the BMP, written raw, read as its two UTF-16 units, an
+  // odd low one too.
+  it("readsRawCharactersOutsideTheBmp", () => {
+    expect(slot('{"w":"😁 😀"}', W)).toBe("😁 😀");
+    const odd = new Layout();
+    const set = odd.among(["😁"]);
+    const root = odd.object({ f: set });
+    expect(scan(bytes('{"f":["😀","😁"]}'), root, odd.size)?.[set.slot]).toBe(1);
+    expect(scan(bytes('{"f":["😀"]}'), root, odd.size)?.[set.slot]).toBe(0);
+  });
 });

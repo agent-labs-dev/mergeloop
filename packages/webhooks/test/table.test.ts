@@ -5,7 +5,7 @@
 
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
-import { readPayload } from "../src/payload.ts";
+import { MAX_SUITE_PRS, readPayload } from "../src/payload.ts";
 import { configAfterPush, plan, TABLE } from "../src/table.ts";
 import rust from "./fixtures/rust-table.json" with { type: "json" };
 import cases from "./fixtures/table-cases.json" with { type: "json" };
@@ -178,6 +178,41 @@ describe("the event table, against the Rust", () => {
     );
     expect(Option.isNone(p.door)).toBe(true);
     expect(p.rereads).toEqual([]);
+  });
+
+  // Mutation pass: a repository id of 0 is none, for the rereads too.
+  it("repositoryIdZeroAsksNothing", () => {
+    const p = plan(
+      "repository",
+      of('{"action":"deleted","installation":{"id":7},"repository":{"id":0,"full_name":"o/r"}}'),
+    );
+    expect(p.rereads).toEqual([]);
+  });
+
+  // Mutation pass: the config file's last touch, folded. A second list of commits starts over; a
+  // commit that adds and removes a path adds it, as `config_after_push` reads added first.
+  it("theConfigFilesLastTouchFolds", () => {
+    const push = (commits: string) =>
+      of(
+        `{"ref":"refs/heads/main","installation":{"id":7},"repository":{"id":42,"full_name":"o/r","default_branch":"main"},${commits}}`,
+      );
+    const C = '".mergeloop/mergeloop.yml"';
+    expect(push(`"commits":[{"added":[${C}]}],"commits":[]`).configTouches).toEqual([null, null]);
+    expect(configAfterPush(push(`"commits":[{"added":[${C}],"removed":[${C}]}]`))).toBe(true);
+  });
+
+  // Mutation pass: a suite's first `MAX_SUITE_PRS` PRs are marked, no more.
+  it("aSuitesPrsAreMarkedUpToTheirCap", () => {
+    const prs = Array.from({ length: MAX_SUITE_PRS + 1 }, (_, i) => `{"number":${i + 1}}`).join(
+      ",",
+    );
+    const p = plan(
+      "check_suite",
+      of(`{"action":"completed",${BASE7},"check_suite":{"head_sha":"s","pull_requests":[${prs}]}}`),
+    );
+    const marked = Option.getOrThrow(p.door).changes.filter((c) => c.kind === "pr");
+    expect(marked.length).toBe(MAX_SUITE_PRS);
+    expect(marked.at(-1)).toEqual({ kind: "pr", number: MAX_SUITE_PRS });
   });
 
   // Not in the Rust: the queue it reaches is the payload's own repository, under the payload's

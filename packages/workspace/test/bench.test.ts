@@ -73,9 +73,15 @@ describe.runIf(process.env.BENCH === "1")("statistics at scale", () => {
         expect({ ...n }).toEqual({ e: 200_000, s: 500_000 });
         const h = yield* History;
         const now = T0 + 1;
-        const stats = yield* time("exitStats", h.exitStats(1, everything, 30, 0, now));
+        const stats = yield* time(
+          "exitStats",
+          Effect.map(h.exitStats(1, everything, 30, 0, now), (g) => g.rows),
+        );
         expect(stats.length).toBe(51);
-        const devs = yield* time("developerStats", h.developerStats(1, everything, 30, now));
+        const devs = yield* time(
+          "developerStats",
+          Effect.map(h.developerStats(1, everything, 30, now), (g) => g.rows),
+        );
         expect(devs.length).toBe(200);
         const steps = yield* time("stepStats", h.stepStats(1, everything, 30, now));
         expect(steps.length).toBe(5);

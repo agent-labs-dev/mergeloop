@@ -5,8 +5,8 @@
 // installation, or whose name another repo took, stays as a former repository (`gone_at`), so
 // the history written under it keeps its name and its installation.
 import { Provider, RepoName, Spend } from "@mergeloop/core";
-import { type StoreError, wrap } from "@mergeloop/store/errors";
-import { bit, naturals, option } from "@mergeloop/store/internal";
+import { StoreError, wrap } from "@mergeloop/store/errors";
+import { bit, naturals, option, utf8Bytes } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,7 +14,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import { boundedList, rowFits } from "./internal.ts";
+import { boundedList, chunksOf, cutText, LIST_BYTES, recordFits } from "./internal.ts";
 
 /** One installation of the GitHub App, on an organization or a user account. */
 export interface Workspace {
@@ -83,6 +83,32 @@ const repoState = (row: RepoRow): Option.Option<RepoState> =>
 
 const COLUMNS = "installation_id, repo_id, name, enabled, has_config, config_error, private, agent";
 
+/** The most repositories a read returns at once: page on with its `next`. */
+export const MAX_PAGE = 1000;
+
+/** A page of a list, and where the next one starts: `None` when this one ended it. */
+export interface Page<A, C> {
+  readonly rows: ReadonlyArray<A>;
+  readonly next: Option.Option<C>;
+}
+
+/** Refuses a page size below 1 or past `MAX_PAGE`. */
+export const pageSize = (limit: number): Effect.Effect<void, StoreError> =>
+  Effect.flatMap(naturals({ limit }), () =>
+    limit < 1 || limit > MAX_PAGE
+      ? Effect.fail(new StoreError({ message: `a page of ${limit}: 1 to ${MAX_PAGE}` }))
+      : Effect.void,
+  );
+
+/** Where a page of repositories starts: after this installation and name. */
+export interface RepoCursor {
+  readonly installationId: number;
+  readonly name: string;
+}
+
+/** `config_error` is cut to this many bytes, ending `CUT_MARKER`: a parser's message, read by people. */
+export const CONFIG_ERROR_CAP = 16 * 1024 - 64;
+
 export class Workspaces extends Context.Service<
   Workspaces,
   {
@@ -96,12 +122,20 @@ export class Workspaces extends Context.Service<
       installationIds: ReadonlyArray<number>,
     ) => Effect.Effect<ReadonlyArray<Workspace>, StoreError>;
 
-    /** Every live repository, by installation and name: what the queues run over. */
-    readonly repos: Effect.Effect<ReadonlyArray<RepoState>, StoreError>;
-    /** One installation's live repositories, by name. */
+    /**
+     * Live repositories, by installation and name, up to `limit` (at most `MAX_PAGE`) after
+     * `after`: what the queues run over, a page at a time.
+     */
+    readonly repos: (
+      limit: number,
+      after: Option.Option<RepoCursor>,
+    ) => Effect.Effect<Page<RepoState, RepoCursor>, StoreError>;
+    /** One installation's live repositories, by name, a page at a time. */
     readonly reposOf: (
       installationId: number,
-    ) => Effect.Effect<ReadonlyArray<RepoState>, StoreError>;
+      limit: number,
+      after: Option.Option<RepoCursor>,
+    ) => Effect.Effect<Page<RepoState, RepoCursor>, StoreError>;
     /** `None` for a repo without a live row in that installation: it is off. */
     readonly repoState: (
       installationId: number,
@@ -112,13 +146,20 @@ export class Workspaces extends Context.Service<
       installationId: number,
       name: RepoName,
     ) => Effect.Effect<Option.Option<number>, StoreError>;
-    /** `None` follows the config file. */
+    /**
+     * `None` follows the config file. Makes the repo live in the installation, under its name,
+     * and retires any live row of its id in another installation: that is how a transfer is
+     * recorded. So the caller must have the id from GitHub, for this installation (a webhook's,
+     * or the installation's own listing): an id it did not verify would switch off another
+     * tenant's repository.
+     */
     readonly setEnabled: (
       installationId: number,
       repo: RepoRef,
       enabled: Option.Option<boolean>,
       now: number,
     ) => Effect.Effect<void, StoreError>;
+    /** As `setEnabled`, for whether the default branch has the config file; the same caution. */
     readonly setHasConfig: (
       installationId: number,
       repo: RepoRef,
@@ -126,21 +167,24 @@ export class Workspaces extends Context.Service<
       now: number,
     ) => Effect.Effect<void, StoreError>;
     /**
-     * All the repos of an installation that have the config file, as GitHub names them now. The
-     * rest have not. One batch; renames among them, swaps too, keep every repo's settings.
+     * All the repos of an installation that have the config file, as GitHub names them now: the
+     * rest have not. One batch, however many: renames among them, chains and swaps too, keep
+     * every repo's settings. Refuses an id or a name given twice. Retires other installations'
+     * live rows of these ids, as `setEnabled` does: the ids must be GitHub's, for this
+     * installation.
      */
     readonly replaceHasConfig: (
       installationId: number,
       withConfig: ReadonlyArray<RepoRef>,
       now: number,
     ) => Effect.Effect<void, StoreError>;
-    /** `None` clears it. */
+    /** `None` clears it. On the live repo only; cut to `CONFIG_ERROR_CAP`. */
     readonly setConfigError: (
       installationId: number,
       repoId: number,
       error: Option.Option<string>,
     ) => Effect.Effect<void, StoreError>;
-    /** What the queue read of the repo: whether it is private, and the tasks its agent runs. */
+    /** What the queue read of the live repo: whether it is private, the tasks its agent runs. */
     readonly setRepoRead: (
       installationId: number,
       repoId: number,
@@ -170,30 +214,69 @@ export class Workspaces extends Context.Service<
       const sql = yield* SqlClient.SqlClient;
       const batch = yield* Batch;
 
+      /** The list's checks: GitHub's ids, each once, each name once, each within its cap. */
+      const checked = (repos: ReadonlyArray<RepoRef>) =>
+        Effect.gen(function* () {
+          const ids = new Set<number>();
+          const names = new Set<string>();
+          for (const r of repos) {
+            yield* naturals({ repoId: r.repoId });
+            const name = r.name.toString();
+            yield* recordFits("repo_moves", { token: "", name });
+            if (ids.has(r.repoId)) {
+              return yield* new StoreError({ message: `repo id ${r.repoId} given twice` });
+            }
+            if (names.has(name)) {
+              return yield* new StoreError({ message: `repo name ${name} given twice` });
+            }
+            ids.add(r.repoId);
+            names.add(name);
+          }
+          return repos.map((r) => [r.repoId, r.name.toString()] as const);
+        });
+
       /**
-       * What makes room for live repos `json` (`[[id, name], …]`) in the installation: the same
-       * ids live in another installation move out (transferred), and live repos not among them
-       * that hold one of their names become former ones (the name went to another repo).
+       * The statements that make the repos of `list` live in the installation under their names,
+       * as one batch's part: the list goes into `repo_moves` under a token of its own, a chunk
+       * per statement, so a list of any size is one atomic batch; then the same ids live in
+       * another installation are retired (transferred); live repos outside the list that hold
+       * one of its names are retired (the name went to another repo); and names move among the
+       * list's own repos through a placeholder no repository can have (GitHub's names all hold a
+       * slash), matched exactly, so no chain or swap collides. Each step joins the list once.
        */
-      const makeRoom = (installationId: number, json: string, now: number) => [
-        sql`UPDATE repos SET gone_at = ${now}
-          WHERE gone_at IS NULL AND installation_id <> ${installationId}
-            AND repo_id IN (SELECT json_extract(value, '$[0]') FROM json_each(${json}))`,
-        sql`UPDATE repos SET gone_at = ${now}
-          WHERE gone_at IS NULL AND installation_id = ${installationId}
-            AND repo_id NOT IN (SELECT json_extract(value, '$[0]') FROM json_each(${json}))
-            AND name IN (SELECT json_extract(value, '$[1]') FROM json_each(${json}))`,
-        // Names move among the repos themselves last: each first to a name no repo can have
-        // (GitHub's all hold a slash), so no swap or chain collides on the way.
-        sql`UPDATE repos SET name = '~' || repo_id
-          WHERE gone_at IS NULL AND installation_id = ${installationId}
-            AND EXISTS (SELECT 1 FROM json_each(${json})
-              WHERE json_extract(value, '$[0]') = repos.repo_id
-                AND json_extract(value, '$[1]') <> repos.name)`,
-        sql`UPDATE repos SET name = (SELECT json_extract(value, '$[1]') FROM json_each(${json})
-              WHERE json_extract(value, '$[0]') = repos.repo_id)
-          WHERE gone_at IS NULL AND installation_id = ${installationId} AND name GLOB '~*'`,
-      ];
+      const moves = (
+        installationId: number,
+        list: ReadonlyArray<readonly [number, string]>,
+        now: number,
+        token: string,
+      ) => {
+        const listed = sql`SELECT repo_id FROM repo_moves WHERE token = ${token}`;
+        return {
+          fill: chunksOf(list, (r) => utf8Bytes(JSON.stringify(r)), LIST_BYTES).map(
+            (run) => sql`INSERT INTO repo_moves (token, repo_id, name)
+              SELECT ${token}, json_extract(value, '$[0]'), json_extract(value, '$[1]')
+              FROM json_each(${JSON.stringify(run)})`,
+          ),
+          room: [
+            sql`UPDATE repos SET gone_at = ${now}
+              WHERE gone_at IS NULL AND installation_id <> ${installationId}
+                AND repo_id IN (${listed})`,
+            sql`UPDATE repos SET gone_at = ${now}
+              WHERE gone_at IS NULL AND installation_id = ${installationId}
+                AND repo_id NOT IN (${listed})
+                AND name IN (SELECT name FROM repo_moves WHERE token = ${token})`,
+            sql`UPDATE repos SET name = '~' || repos.repo_id FROM repo_moves m
+              WHERE m.token = ${token} AND repos.installation_id = ${installationId}
+                AND repos.repo_id = m.repo_id AND repos.gone_at IS NULL AND repos.name <> m.name`,
+            sql`UPDATE repos SET name = m.name FROM repo_moves m
+              WHERE m.token = ${token} AND repos.installation_id = ${installationId}
+                AND repos.repo_id = m.repo_id AND repos.gone_at IS NULL
+                AND repos.name = '~' || m.repo_id`,
+          ],
+          listed,
+          empty: sql`DELETE FROM repo_moves WHERE token = ${token}`,
+        };
+      };
 
       /** Makes the repo live under its name, then sets `column`; the rest of its row stays. */
       const claim = (
@@ -204,22 +287,33 @@ export class Workspaces extends Context.Service<
         now: number,
       ) =>
         Effect.gen(function* () {
-          yield* naturals({ installationId, repoId: repo.repoId, now });
-          const name = repo.name.toString();
-          yield* rowFits("repos", 9, [name]);
-          const json = JSON.stringify([[repo.repoId, name]]);
+          yield* naturals({ installationId, now });
+          const list = yield* checked([repo]);
+          const token = crypto.randomUUID();
+          const m = moves(installationId, list, now, token);
           yield* batch.run([
-            ...makeRoom(installationId, json, now),
+            ...m.fill,
+            ...m.room,
             sql`INSERT INTO repos (installation_id, repo_id, name, ${sql.literal(column)})
-              VALUES (${installationId}, ${repo.repoId}, ${name}, ${value})
+              SELECT ${installationId}, repo_id, name, ${value} FROM repo_moves
+              WHERE token = ${token}
               ON CONFLICT (installation_id, repo_id) DO UPDATE
               SET ${sql.literal(column)} = excluded.${sql.literal(column)}, name = excluded.name,
                 gone_at = NULL`,
+            m.empty,
           ]);
         });
 
-      const states = (rows: ReadonlyArray<RepoRow>) =>
-        rows.flatMap((r) => Option.toArray(repoState(r)));
+      const page = (rows: ReadonlyArray<RepoRow>, limit: number): Page<RepoState, RepoCursor> => {
+        const last = rows[limit - 1];
+        return {
+          rows: rows.slice(0, limit).flatMap((r) => Option.toArray(repoState(r))),
+          next:
+            rows.length > limit && last !== undefined
+              ? Option.some({ installationId: last.installation_id, name: last.name })
+              : Option.none(),
+        };
+      };
 
       return Workspaces.of({
         saveWorkspaces: (workspaces, now) =>
@@ -227,21 +321,30 @@ export class Workspaces extends Context.Service<
             yield* naturals({ now });
             for (const w of workspaces) {
               yield* naturals({ installationId: w.installationId });
-              yield* rowFits("workspaces", 5, [w.account, w.accountType, w.avatarUrl]);
+              yield* recordFits("workspaces", {
+                account: w.account,
+                account_type: w.accountType,
+                avatar_url: w.avatarUrl,
+              });
             }
             if (workspaces.length === 0) return;
-            const json = yield* boundedList(
-              "workspaces",
+            const runs = chunksOf(
               workspaces.map((w) => [w.installationId, w.account, w.accountType, w.avatarUrl]),
+              (w) => utf8Bytes(JSON.stringify(w)),
+              LIST_BYTES,
             );
-            yield* sql`INSERT INTO workspaces
-                (installation_id, account, account_type, avatar_url, updated_at)
-              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
-                json_extract(value, '$[2]'), json_extract(value, '$[3]'), ${now}
-              FROM json_each(${json}) WHERE true
-              ON CONFLICT (installation_id) DO UPDATE SET account = excluded.account,
-                account_type = excluded.account_type, avatar_url = excluded.avatar_url,
-                updated_at = excluded.updated_at`;
+            yield* batch.run(
+              runs.map(
+                (run) => sql`INSERT INTO workspaces
+                    (installation_id, account, account_type, avatar_url, updated_at)
+                  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
+                    json_extract(value, '$[2]'), json_extract(value, '$[3]'), ${now}
+                  FROM json_each(${JSON.stringify(run)}) WHERE true
+                  ON CONFLICT (installation_id) DO UPDATE SET account = excluded.account,
+                    account_type = excluded.account_type, avatar_url = excluded.avatar_url,
+                    updated_at = excluded.updated_at`,
+              ),
+            );
           }).pipe(wrap("save workspaces")),
         workspaces: (ids) =>
           Effect.gen(function* () {
@@ -262,14 +365,29 @@ export class Workspaces extends Context.Service<
             }));
           }).pipe(wrap("read workspaces")),
 
-        repos: sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos WHERE gone_at IS NULL
-          ORDER BY installation_id, name`.pipe(Effect.map(states), wrap("read repos")),
-        reposOf: (installationId) =>
-          sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
-            WHERE installation_id = ${installationId} AND gone_at IS NULL ORDER BY name`.pipe(
-            Effect.map(states),
-            wrap("read repos"),
-          ),
+        repos: (limit, after) =>
+          Effect.gen(function* () {
+            yield* pageSize(limit);
+            const past = Option.match(after, {
+              onNone: () => sql`1 = 1`,
+              onSome: (c) => sql`(installation_id, name) > (${c.installationId}, ${c.name})`,
+            });
+            const rows = yield* sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
+              WHERE gone_at IS NULL AND ${past} ORDER BY installation_id, name LIMIT ${limit + 1}`;
+            return page(rows, limit);
+          }).pipe(wrap("read repos")),
+        reposOf: (installationId, limit, after) =>
+          Effect.gen(function* () {
+            yield* pageSize(limit);
+            const past = Option.match(after, {
+              onNone: () => sql`1 = 1`,
+              onSome: (c) => sql`name > ${c.name}`,
+            });
+            const rows = yield* sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
+              WHERE installation_id = ${installationId} AND gone_at IS NULL AND ${past}
+              ORDER BY name LIMIT ${limit + 1}`;
+            return page(rows, limit);
+          }).pipe(wrap("read repos")),
         repoState: (installationId, repoId) =>
           sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
             WHERE installation_id = ${installationId} AND repo_id = ${repoId}
@@ -297,48 +415,43 @@ export class Workspaces extends Context.Service<
         replaceHasConfig: (installationId, withConfig, now) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, now });
-            for (const r of withConfig) {
-              yield* naturals({ repoId: r.repoId });
-              yield* rowFits("repos", 9, [r.name.toString()]);
-            }
-            const json = yield* boundedList(
-              "repos",
-              withConfig.map((r) => [r.repoId, r.name.toString()]),
-            );
+            const list = yield* checked(withConfig);
+            const token = crypto.randomUUID();
+            const m = moves(installationId, list, now, token);
             yield* batch.run([
-              ...makeRoom(installationId, json, now),
-              sql`UPDATE repos
-                SET has_config = (repo_id IN (SELECT json_extract(value, '$[0]') FROM json_each(${json})))
+              ...m.fill,
+              ...m.room,
+              sql`UPDATE repos SET has_config = (repo_id IN (${m.listed}))
                 WHERE installation_id = ${installationId} AND gone_at IS NULL
-                  AND has_config <> (repo_id IN
-                    (SELECT json_extract(value, '$[0]') FROM json_each(${json})))`,
+                  AND has_config <> (repo_id IN (${m.listed}))`,
               sql`INSERT INTO repos (installation_id, repo_id, name, has_config)
-                SELECT ${installationId}, json_extract(value, '$[0]'), json_extract(value, '$[1]'), 1
-                FROM json_each(${json}) WHERE true
+                SELECT ${installationId}, repo_id, name, 1 FROM repo_moves WHERE token = ${token}
                 ON CONFLICT (installation_id, repo_id) DO UPDATE SET has_config = 1,
                   name = excluded.name, gone_at = NULL`,
+              m.empty,
             ]);
           }).pipe(wrap("replace repos with config")),
         setConfigError: (installationId, repoId, error) =>
           Effect.gen(function* () {
-            const text = Option.getOrNull(error);
-            yield* rowFits("repos", 9, [text]);
+            const text = Option.getOrNull(Option.map(error, (e) => cutText(e, CONFIG_ERROR_CAP)));
+            yield* recordFits("repos", { config_error: text });
             yield* sql`UPDATE repos SET config_error = ${text}
               WHERE installation_id = ${installationId} AND repo_id = ${repoId}
-                AND config_error IS NOT ${text}`;
+                AND gone_at IS NULL AND config_error IS NOT ${text}`;
           }).pipe(wrap("save config error")),
         setRepoRead: (installationId, repoId, isPrivate, agent) =>
           Effect.gen(function* () {
             const json = JSON.stringify(Schema.encodeSync(Schema.Array(AgentTask))(agent));
+            yield* recordFits("repos", { agent: json });
             yield* sql`UPDATE repos SET private = ${bit(isPrivate)}, agent = ${json}
               WHERE installation_id = ${installationId} AND repo_id = ${repoId}
-                AND (private IS NOT ${bit(isPrivate)} OR agent <> ${json})`;
+                AND gone_at IS NULL AND (private IS NOT ${bit(isPrivate)} OR agent <> ${json})`;
           }).pipe(wrap("save repo read")),
         rename: (installationId, repo, now) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, repoId: repo.repoId, now });
             const name = repo.name.toString();
-            yield* rowFits("repos", 9, [name]);
+            yield* recordFits("repos", { name });
             const owned = sql`EXISTS (SELECT 1 FROM repos o WHERE o.installation_id = ${installationId}
               AND o.repo_id = ${repo.repoId} AND o.gone_at IS NULL)`;
             yield* batch.run([

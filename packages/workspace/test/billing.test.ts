@@ -35,10 +35,13 @@ describe("Billing", () => {
       expect(yield* b.addSeat(1, "bob", 6)).toBe(false);
       expect(yield* b.addSeat(1, "Ada", 7)).toBe(true);
       expect(yield* b.addSeat(2, "cy", 7)).toBe(true);
-      expect(yield* b.seats(1)).toEqual(["Ada", "bob"]);
+      expect(yield* Effect.map(b.seats(1, 1000, Option.none()), (p) => p.rows)).toEqual([
+        "Ada",
+        "bob",
+      ]);
       expect(yield* b.removeSeat(1, "bob")).toBe(true);
       expect(yield* b.removeSeat(1, "bob")).toBe(false);
-      expect(yield* b.seats(1)).toEqual(["Ada"]);
+      expect(yield* Effect.map(b.seats(1, 1000, Option.none()), (p) => p.rows)).toEqual(["Ada"]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -55,11 +58,11 @@ describe("Billing", () => {
       yield* b.setSubscription(3, sub("canceled", 1));
       yield* b.addSeat(3, "ada", 0);
       yield* b.addSeat(3, "bob", 0);
-      const unsynced = yield* b.unsynced;
+      const unsynced = yield* Effect.map(b.unsynced(1000, Option.none()), (p) => p.rows);
       expect(unsynced.map((u) => [u.installationId, u.seats])).toEqual([[2, 2]]);
       expect(unsynced[0]?.subscription).toEqual(sub("active", 1));
       yield* b.setQuantity(2, 2);
-      expect(yield* b.unsynced).toEqual([]);
+      expect(yield* Effect.map(b.unsynced(1000, Option.none()), (p) => p.rows)).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 

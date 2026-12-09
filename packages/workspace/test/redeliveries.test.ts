@@ -15,7 +15,7 @@ const delivery = (id: number, guid: string, status: number): Delivery => ({
 const redeliver = (deliveries: ReadonlyArray<Delivery>, ok: (id: number) => boolean = () => true) =>
   Effect.gen(function* () {
     const r = yield* Redeliveries;
-    const taken = yield* r.take(deliveries, T0);
+    const taken = yield* r.take(deliveries, T0, 1000);
     for (const { guid, id } of taken.redeliver) if (ok(id)) yield* r.sent(guid, T0);
     return taken.redeliver.map((d) => d.id);
   });
@@ -94,7 +94,11 @@ describe("Redeliveries", () => {
   it.effect("pruningIsBounded", () =>
     Effect.gen(function* () {
       const r = yield* Redeliveries;
-      yield* r.take([delivery(3, "c", 500), delivery(2, "b", 500), delivery(1, "a", 500)], T0);
+      yield* r.take(
+        [delivery(3, "c", 500), delivery(2, "b", 500), delivery(1, "a", 500)],
+        T0,
+        1000,
+      );
       expect(yield* r.prune(T0 + 1, 2)).toEqual({ deleted: 2, remaining: 1 });
       expect(yield* r.prune(T0 + 1, 2)).toEqual({ deleted: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),

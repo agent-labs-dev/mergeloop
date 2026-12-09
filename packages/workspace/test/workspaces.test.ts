@@ -30,7 +30,11 @@ describe("Workspaces", () => {
       // As `PUT /api/w/9/repos/o%2Fx/y` stored it.
       const bad = { repoId: 3, name: new RepoName({ owner: "o/x", name: "y" }) };
       yield* w.setEnabled(9, bad, Option.some(true), T0);
-      expect((yield* w.repos).map((s) => s.repo.toString())).toEqual(["o/a"]);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) =>
+          s.repo.toString(),
+        ),
+      ).toEqual(["o/a"]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -41,7 +45,7 @@ describe("Workspaces", () => {
       yield* w.setEnabled(9, b, Option.some(false), T0);
       // The same repo name under another installation is its own row: another repo there.
       yield* w.setEnabled(10, { repoId: 11, name: name("o/a") }, Option.some(true), T0);
-      expect(on(yield* w.repos)).toEqual([
+      expect(on(yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows))).toEqual([
         [9, "o/a", true],
         [9, "o/b", false],
         [10, "o/a", true],
@@ -51,7 +55,7 @@ describe("Workspaces", () => {
       yield* w.replaceHasConfig(9, [b], T0);
       yield* w.setEnabled(9, b, Option.none(), T0);
       yield* w.setConfigError(9, b.repoId, Option.some("bad"));
-      const states = yield* w.repos;
+      const states = yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows);
       expect(on(states)).toEqual([
         [9, "o/a", false],
         [9, "o/b", true],
@@ -82,7 +86,9 @@ describe("Workspaces", () => {
       yield* w.setRepoRead(9, a.repoId, true, agent);
       const again = Option.getOrThrow(yield* w.repoState(9, a.repoId));
       expect([again.private, again.agent]).toEqual([Option.some(true), agent]);
-      expect((yield* w.repos)[0]?.agent).toEqual(agent);
+      expect((yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows))[0]?.agent).toEqual(
+        agent,
+      );
       // One a newer MergeLoop wrote reads as none, rather than stopping every queue.
       yield* exec("UPDATE repos SET agent = ?", '[{"task":"dance","provider":"anthropic"}]');
       expect(Option.map(yield* w.repoState(9, a.repoId), (s) => s.agent)).toEqual(Option.some([]));
@@ -122,6 +128,7 @@ describe("Workspaces", () => {
         exit(7, 1, 7, "merged", { detail: "s", enqueuedAt: T0 - 1, at: T0 }),
         {
           _tag: "Lane",
+          at: T0,
           installationId: 1,
           repoId: 7,
           trunk: "main",
@@ -131,12 +138,16 @@ describe("Workspaces", () => {
       ]);
 
       yield* w.rename(1, { repoId: 7, name: name("o/new") }, T0);
-      expect((yield* w.repos).map((s) => [s.installationId, s.repo.toString(), s.enabled])).toEqual(
-        [
-          [1, "o/new", Option.some(false)],
-          [2, "o/old", Option.some(true)],
-        ],
-      );
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) => [
+          s.installationId,
+          s.repo.toString(),
+          s.enabled,
+        ]),
+      ).toEqual([
+        [1, "o/new", Option.some(false)],
+        [2, "o/old", Option.some(true)],
+      ]);
       const exits = yield* history.exits(
         {
           installationId: 1,
@@ -150,12 +161,17 @@ describe("Workspaces", () => {
         T0,
       );
       expect(exits.map((e) => [e.pr, e.repo])).toEqual([[7, "o/new"]]);
-      expect((yield* history.lanes(1)).map((l) => [l.repo, l.trunk])).toEqual([["o/new", "main"]]);
+      expect(
+        (yield* Effect.map(history.lanes(1, 5, Option.none()), (p) => p.rows)).map((l) => [
+          l.repo,
+          l.trunk,
+        ]),
+      ).toEqual([["o/new", "main"]]);
       expect(yield* w.repoId(1, name("o/new"))).toEqual(Option.some(7));
       expect(yield* w.repoId(1, name("o/old"))).toEqual(Option.none());
       // Doing it again does nothing.
       yield* w.rename(1, { repoId: 7, name: name("o/new") }, T0);
-      expect((yield* w.repos).length).toBe(2);
+      expect((yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).length).toBe(2);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -178,16 +194,30 @@ describe("Workspaces", () => {
       // `o/a` was deleted, and a new repo of that name made: another id.
       yield* w.setEnabled(1, a, Option.some(true), T0);
       yield* w.setHasConfig(1, { repoId: 50, name: name("o/a") }, true, T0);
-      expect((yield* w.repos).map((s) => [s.repoId, s.repo.toString(), s.enabled])).toEqual([
-        [50, "o/a", Option.none()],
-      ]);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) => [
+          s.repoId,
+          s.repo.toString(),
+          s.enabled,
+        ]),
+      ).toEqual([[50, "o/a", Option.none()]]);
       // A rename onto a name another row holds takes it too.
       yield* w.setHasConfig(1, b, true, T0);
       yield* w.rename(1, { repoId: 2, name: name("o/a") }, T0);
-      expect((yield* w.repos).map((s) => [s.repoId, s.repo.toString()])).toEqual([[2, "o/a"]]);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) => [
+          s.repoId,
+          s.repo.toString(),
+        ]),
+      ).toEqual([[2, "o/a"]]);
       // And `replaceHasConfig` as well.
       yield* w.replaceHasConfig(1, [{ repoId: 60, name: name("o/a") }], T0);
-      expect((yield* w.repos).map((s) => [s.repoId, s.hasConfig])).toEqual([[60, true]]);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) => [
+          s.repoId,
+          s.hasConfig,
+        ]),
+      ).toEqual([[60, true]]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -197,7 +227,7 @@ describe("Workspaces", () => {
       yield* w.setEnabled(1, a, Option.some(false), T0);
       yield* w.setConfigError(1, a.repoId, Option.some("bad"));
       yield* w.setHasConfig(2, { repoId: 1, name: name("p/a") }, true, T0);
-      const states = yield* w.repos;
+      const states = yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows);
       expect(
         states.map((s) => [
           s.installationId,
@@ -221,11 +251,20 @@ describe("Workspaces", () => {
         name: name(`o/r${i + 1}`),
       }));
       yield* w.replaceHasConfig(1, many, T0);
-      expect((yield* w.repos).filter((s) => s.hasConfig).length).toBe(250);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).filter((s) => s.hasConfig)
+          .length,
+      ).toBe(250);
       yield* w.replaceHasConfig(1, many.slice(0, 10), T0);
-      expect((yield* w.repos).filter((s) => s.hasConfig).length).toBe(10);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).filter((s) => s.hasConfig)
+          .length,
+      ).toBe(10);
       yield* w.replaceHasConfig(1, [], T0);
-      expect((yield* w.repos).filter((s) => s.hasConfig).length).toBe(0);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).filter((s) => s.hasConfig)
+          .length,
+      ).toBe(0);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -254,7 +293,9 @@ describe("Workspaces", () => {
         ],
         T0,
       );
-      expect((yield* w.reposOf(1)).map(kept)).toEqual([
+      expect(
+        (yield* Effect.map(w.reposOf(1, 1000, Option.none()), (p) => p.rows)).map(kept),
+      ).toEqual([
         [3, "o/a", Option.none(), Option.none(), Option.none()],
         [1, "o/b", Option.none(), Option.none(), Option.none()],
         [2, "o/c", Option.some(false), Option.some("bad"), Option.some(true)],
@@ -268,9 +309,13 @@ describe("Workspaces", () => {
       yield* w.setEnabled(1, a, Option.some(false), T0);
       yield* w.rename(1, { repoId: 99, name: name("o/a") }, T0);
       yield* w.rename(2, { repoId: 1, name: name("o/z") }, T0);
-      expect((yield* w.repos).map((s) => [s.repoId, s.repo.toString(), s.enabled])).toEqual([
-        [1, "o/a", Option.some(false)],
-      ]);
+      expect(
+        (yield* Effect.map(w.repos(1000, Option.none()), (p) => p.rows)).map((s) => [
+          s.repoId,
+          s.repo.toString(),
+          s.enabled,
+        ]),
+      ).toEqual([[1, "o/a", Option.some(false)]]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -279,8 +324,10 @@ describe("Workspaces", () => {
       const w = yield* Workspaces;
       yield* w.setHasConfig(1, a, true, T0);
       yield* w.setHasConfig(2, b, true, T0);
-      expect((yield* w.reposOf(1)).map((s) => s.repoId)).toEqual([1]);
-      expect((yield* w.reposOf(3)).length).toBe(0);
+      expect(
+        (yield* Effect.map(w.reposOf(1, 1000, Option.none()), (p) => p.rows)).map((s) => s.repoId),
+      ).toEqual([1]);
+      expect((yield* Effect.map(w.reposOf(3, 1000, Option.none()), (p) => p.rows)).length).toBe(0);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -297,5 +344,91 @@ describe("Workspaces", () => {
       const [row] = yield* exec("SELECT name, gone_at FROM repos WHERE repo_id = 1");
       expect({ ...row }).toEqual({ name: "o/a", gone_at: T0 });
     }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aGoneRepoTakesNoWriteThatWouldResurface", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      yield* w.setHasConfig(1, a, true, T0);
+      yield* w.forget(1, a.repoId, T0);
+      yield* w.setConfigError(1, a.repoId, Option.some("stale"));
+      yield* w.setRepoRead(1, a.repoId, true, [{ task: "fix", provider: "anthropic" }]);
+      // Back: none of it.
+      yield* w.setHasConfig(1, a, true, T0 + 1);
+      const s = Option.getOrThrow(yield* w.repoState(1, a.repoId));
+      expect([s.configError, s.private, s.agent]).toEqual([Option.none(), Option.none(), []]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("anOwnerNameThatStartsLikeThePlaceholderIsJustAName", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      const tilde = { repoId: 1, name: new RepoName({ owner: "~x", name: "y" }) };
+      const tildeId = { repoId: 5, name: new RepoName({ owner: "~3", name: "z" }) };
+      yield* w.replaceHasConfig(1, [tilde, tildeId, b], T0);
+      // `~x/y` loses its file; `o/b` is renamed: every later write still goes through.
+      yield* w.replaceHasConfig(
+        1,
+        [tildeId, { repoId: 3, name: name("o/c") }, { ...b, repoId: 4 }],
+        T0,
+      );
+      yield* w.replaceHasConfig(1, [{ repoId: 3, name: name("~3/z") }], T0);
+      expect(
+        (yield* Effect.map(w.reposOf(1, 1000, Option.none()), (p) => p.rows)).map((r) => [
+          r.repoId,
+          r.repo.toString(),
+          r.hasConfig,
+        ]),
+      ).toEqual([
+        [4, "o/b", false],
+        [3, "~3/z", true],
+        [1, "~x/y", false],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aListWithAnIdOrANameTwiceIsRefusedWholeAndChangesNothing", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      yield* w.setHasConfig(1, { repoId: 3, name: name("o/z") }, true, T0);
+      for (const list of [
+        [a, { repoId: 1, name: name("o/z") }],
+        [a, { repoId: 2, name: name("o/a") }],
+      ]) {
+        const e = yield* Effect.flip(w.replaceHasConfig(1, list, T0));
+        expect(e.message).toContain("given twice");
+      }
+      expect(
+        (yield* Effect.map(w.reposOf(1, 1000, Option.none()), (p) => p.rows)).map((r) => r.repoId),
+      ).toEqual([3]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect(
+    "twentyThousandReposRenamedInOneAtomicBatch",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* Workspaces;
+        // Long names: the list passes one bound value, so it goes in chunks.
+        const long = "r".repeat(90);
+        const N = 20_000;
+        const nameAt = (i: number) => name(`owner-${i % 7}/${long}-${i % N}`);
+        const list = (shift: number) =>
+          Array.from({ length: N }, (_, i) => ({ repoId: i + 1, name: nameAt(i + shift) }));
+        yield* w.replaceHasConfig(1, list(0), T0);
+        yield* w.setEnabled(1, { repoId: 5, name: nameAt(4) }, Option.some(false), T0);
+        const start = performance.now();
+        // Every name moves: each repo takes the next one's name.
+        yield* w.replaceHasConfig(1, list(1), T0 + 1);
+        const ms = performance.now() - start;
+        expect(ms).toBeLessThan(10_000);
+        process.stderr.write(`\n20,000 repos renamed in ${ms.toFixed(0)} ms`);
+        const s = Option.getOrThrow(yield* w.repoState(1, 5));
+        expect([s.repo.toString(), s.enabled]).toEqual([nameAt(5).toString(), Option.some(false)]);
+        const [n] = yield* exec("SELECT count(*) AS n FROM repos WHERE gone_at IS NULL");
+        expect(n?.n).toBe(20_000);
+        expect(yield* exec("SELECT * FROM repo_moves")).toEqual([]);
+      }).pipe(Effect.provide(Services)),
+    60_000,
   );
 });

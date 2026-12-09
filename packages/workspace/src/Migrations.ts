@@ -4,8 +4,9 @@
 //
 // Conventions, as in `@mergeloop/store`: times are INTEGER unix milliseconds; JSON is TEXT;
 // booleans are INTEGER 0 or 1; tables are STRICT. A repository is keyed by GitHub's numeric id,
-// which survives renames and transfers. No foreign keys: projections arrive from repository
-// objects in any order relative to `repos`, and reads join on `repos` instead.
+// which survives renames and transfers. No foreign keys, which D1 would check on every write:
+// `Projection` refuses, as "not yet", a row whose installation has no `repos` row of its
+// repository, live or former, so every projection row has one.
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -42,6 +43,14 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
   "CREATE UNIQUE INDEX repos_live_id ON repos (repo_id) WHERE gone_at IS NULL",
   "CREATE UNIQUE INDEX repos_live_name ON repos (installation_id, name) WHERE gone_at IS NULL",
   "CREATE INDEX repos_gone ON repos (gone_at) WHERE gone_at IS NOT NULL",
+  // A list of repositories a write of `repos` moves names among, under the write's own token:
+  // filled, used and emptied in that write's one batch.
+  `CREATE TABLE repo_moves (
+    token TEXT NOT NULL,
+    repo_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (token, repo_id)
+  ) STRICT`,
 
   // A workspace's settings of each kind: `repo_defaults` (`WorkspaceDefaults`), `review`
   // (`ReviewSettings`), `build` (`BuildSettings`). No row: the defaults.
@@ -216,16 +225,21 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
   ) STRICT, WITHOUT ROWID`,
   // Each step's times in order, as the statistics number them: no sort.
   "CREATE INDEX exit_steps_by_step ON exit_steps (installation_id, step, secs, at)",
+  "CREATE INDEX exit_steps_age ON exit_steps (at)",
   // Each lane as its object last saved it: the lane without its entries, NULL once deleted, and
-  // its entries, one row each, all of `version`. A write lands only with a higher `version`.
+  // its entries, one row each, all of `version`. A write lands only with a higher `version`;
+  // `writer` names the write that landed, so only its entries follow. `at`: when it was saved.
   `CREATE TABLE lane_views (
     installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     trunk TEXT NOT NULL,
     header TEXT,
     version INTEGER NOT NULL,
+    writer TEXT NOT NULL,
+    at INTEGER NOT NULL,
     PRIMARY KEY (installation_id, repo_id, trunk)
   ) STRICT`,
+  "CREATE INDEX lane_views_deleted ON lane_views (at) WHERE header IS NULL",
   `CREATE TABLE lane_entries (
     installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
@@ -308,11 +322,13 @@ export const migrateWith = (records: Readonly<Record<string, ReadonlyArray<strin
         ])
         .pipe(
           Effect.as(true),
-          // Another migrator that read the same state applied it first: its batch committed,
-          // ours rolled back whole. Applied is applied.
+          // Another migrator that read the same state applied this same migration first: its
+          // batch committed, ours rolled back whole. Applied is applied; only the same id and
+          // name is the same migration.
           Effect.catch((cause) =>
             Effect.flatMap(
-              sql<{ n: number }>`SELECT count(*) AS n FROM migrations WHERE migration_id = ${id}`,
+              sql<{ n: number }>`SELECT count(*) AS n FROM migrations
+                WHERE migration_id = ${id} AND name = ${name}`,
               (rows) =>
                 rows[0]?.n === 1
                   ? Effect.succeed(false)

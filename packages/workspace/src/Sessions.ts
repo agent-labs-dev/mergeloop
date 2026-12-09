@@ -12,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import { bytesOf, rowFits } from "./internal.ts";
+import { bytesOf, recordFits } from "./internal.ts";
 
 /** A value the vault encrypted. */
 export interface Sealed {
@@ -70,10 +70,23 @@ export type Taken<A> =
   | { readonly _tag: "Expired" }
   | { readonly _tag: "Missing" };
 
-/** What a bounded sweep did: how many it deleted, and how many are still due. */
+/**
+ * What a bounded sweep did: how many rows it deleted, and how many are still due, counted up to
+ * `REMAINING_CAP` so the count stays as cheap as the sweep: call again while it is not 0.
+ */
 export interface Swept {
   readonly deleted: number;
   readonly remaining: number;
+}
+
+/** How far a sweep counts what is still due. */
+export const REMAINING_CAP = 10_000;
+
+/** What `deleteExpired` deleted, of each kind. `deleted` is their sum. */
+export interface SweptSessions extends Swept {
+  readonly sessions: number;
+  readonly codes: number;
+  readonly consents: number;
 }
 
 type SessionRow = {
@@ -157,16 +170,19 @@ const kindColumns = (kind: SessionKind) =>
     ? (["user", kind.login, kind.avatarUrl, JSON.stringify(kind.installations)] as const)
     : (["setup", null, null, "[]"] as const);
 
-const sessionTexts = (s: Session) =>
-  s.kind._tag === "User"
-    ? [s.kind.login, s.kind.avatarUrl, JSON.stringify(s.kind.installations)]
-    : [];
-
-const sealedBytes = (s: Session) =>
-  Option.match(s.github, {
-    onNone: () => 0,
-    onSome: (g) => g.nonce.length + g.ciphertext.length,
-  });
+/** A session's whole record, as `recordFits` counts it. */
+const sessionRecord = (tokenHash: string, s: Session) => {
+  const [kind, login, avatar, installations] = kindColumns(s.kind);
+  return {
+    token_hash: tokenHash,
+    kind,
+    login,
+    avatar_url: avatar,
+    installations,
+    github_nonce: Option.getOrNull(Option.map(s.github, (g) => g.nonce)),
+    github_ciphertext: Option.getOrNull(Option.map(s.github, (g) => g.ciphertext)),
+  };
+};
 
 export class Sessions extends Context.Service<
   Sessions,
@@ -183,7 +199,10 @@ export class Sessions extends Context.Service<
      * Deletes up to `limit` sessions expired by `now`, and up to `limit` codes and consents nobody
      * took in time with their sessions, in one batch. Call again while `remaining` is not 0.
      */
-    readonly deleteExpired: (now: number, limit: number) => Effect.Effect<Swept, StoreError>;
+    readonly deleteExpired: (
+      now: number,
+      limit: number,
+    ) => Effect.Effect<SweptSessions, StoreError>;
     /**
      * Holds the session until `until`, which must be after `now`, to read its installations
      * again, unless another request holds it at `now`. Whether this one got it: one conditional
@@ -243,13 +262,13 @@ export class Sessions extends Context.Service<
           onNone: () => [null, null] as const,
           onSome: (g) => [g.nonce, g.ciphertext] as const,
         });
-      const checked = (s: Session) =>
+      const checked = (tokenHash: string, s: Session) =>
         Effect.gen(function* () {
           yield* naturals({ expiresAt: s.expiresAt, checkedAt: s.checkedAt });
           if (s.kind._tag === "User") {
             for (const i of s.kind.installations) yield* naturals({ installation: i });
           }
-          yield* rowFits("sessions", 10, sessionTexts(s), sealedBytes(s));
+          yield* recordFits("sessions", sessionRecord(tokenHash, s));
         });
       const taken = <R, A>(
         rows: ReadonlyArray<R>,
@@ -265,7 +284,7 @@ export class Sessions extends Context.Service<
       return Sessions.of({
         create: (tokenHash, s) =>
           Effect.gen(function* () {
-            yield* checked(s);
+            yield* checked(tokenHash, s);
             const [kind, login, avatar, installations] = kindColumns(s.kind);
             const [nonce, ciphertext] = github(s);
             yield* sql`INSERT INTO sessions (token_hash, kind, login, avatar_url, installations,
@@ -292,22 +311,30 @@ export class Sessions extends Context.Service<
             const codes = sql`SELECT rowid FROM login_codes WHERE expires_at <= ${now} LIMIT ${limit}`;
             const asks = sql`SELECT rowid FROM consents WHERE expires_at <= ${now} LIMIT ${limit}`;
             // The sessions of the codes and requests first, while those still name them.
-            const [ofCodes, ofAsks, , , expired, left] = yield* batch.run([
+            const due = (table: string) =>
+              sql`(SELECT count(*) FROM (SELECT 1 FROM ${sql.literal(table)}
+                WHERE expires_at <= ${now} LIMIT ${REMAINING_CAP}))`;
+            const [ofCodes, ofAsks, codesGone, asksGone, expired, left] = yield* batch.run([
               sql<{ token_hash: string }>`DELETE FROM sessions WHERE token_hash IN
                 (SELECT token_hash FROM login_codes WHERE rowid IN (${codes})) RETURNING token_hash`,
               sql<{ token_hash: string }>`DELETE FROM sessions WHERE token_hash IN
                 (SELECT token_hash FROM consents WHERE rowid IN (${asks})) RETURNING token_hash`,
-              sql`DELETE FROM login_codes WHERE rowid IN (${codes})`,
-              sql`DELETE FROM consents WHERE rowid IN (${asks})`,
+              sql<{
+                n: number;
+              }>`DELETE FROM login_codes WHERE rowid IN (${codes}) RETURNING 1 AS n`,
+              sql<{ n: number }>`DELETE FROM consents WHERE rowid IN (${asks}) RETURNING 1 AS n`,
               sql<{ token_hash: string }>`DELETE FROM sessions WHERE rowid IN
                 (SELECT rowid FROM sessions WHERE expires_at <= ${now} LIMIT ${limit})
                 RETURNING token_hash`,
-              sql<{ n: number }>`SELECT (SELECT count(*) FROM sessions WHERE expires_at <= ${now})
-                + (SELECT count(*) FROM login_codes WHERE expires_at <= ${now})
-                + (SELECT count(*) FROM consents WHERE expires_at <= ${now}) AS n`,
+              sql<{ n: number }>`SELECT min(${due("sessions")} + ${due("login_codes")}
+                + ${due("consents")}, ${REMAINING_CAP}) AS n`,
             ]);
+            const sessions = ofCodes.length + ofAsks.length + expired.length;
             return {
-              deleted: ofCodes.length + ofAsks.length + expired.length,
+              sessions,
+              codes: codesGone.length,
+              consents: asksGone.length,
+              deleted: sessions + codesGone.length + asksGone.length,
               remaining: left[0]?.n ?? 0,
             };
           }).pipe(wrap("delete expired sessions")),
@@ -327,7 +354,7 @@ export class Sessions extends Context.Service<
           }).pipe(wrap("claim session check")),
         update: (tokenHash, s) =>
           Effect.gen(function* () {
-            yield* checked(s);
+            yield* checked(tokenHash, s);
             const installations =
               s.kind._tag === "User" ? JSON.stringify(s.kind.installations) : "[]";
             const [nonce, ciphertext] = github(s);
@@ -340,12 +367,13 @@ export class Sessions extends Context.Service<
         createLoginCode: (codeHash, code) =>
           Effect.gen(function* () {
             yield* naturals({ expiresAt: code.expiresAt });
-            yield* rowFits(
-              "login_codes",
-              6,
-              [codeHash, code.tokenHash, code.challenge],
-              code.token.nonce.length + code.token.ciphertext.length,
-            );
+            yield* recordFits("login_codes", {
+              code_hash: codeHash,
+              token_hash: code.tokenHash,
+              challenge: code.challenge,
+              token_nonce: code.token.nonce,
+              token_ciphertext: code.token.ciphertext,
+            });
             yield* sql`INSERT INTO login_codes
                 (code_hash, token_hash, challenge, token_nonce, token_ciphertext, expires_at)
               VALUES (${codeHash}, ${code.tokenHash}, ${code.challenge}, ${code.token.nonce},
@@ -367,12 +395,15 @@ export class Sessions extends Context.Service<
         createConsent: (requestHash, c) =>
           Effect.gen(function* () {
             yield* naturals({ expiresAt: c.expiresAt });
-            yield* rowFits(
-              "consents",
-              8,
-              [requestHash, c.browserHash, c.tokenHash, c.client, c.login],
-              c.token.nonce.length + c.token.ciphertext.length,
-            );
+            yield* recordFits("consents", {
+              request_hash: requestHash,
+              browser_hash: c.browserHash,
+              token_hash: c.tokenHash,
+              token_nonce: c.token.nonce,
+              token_ciphertext: c.token.ciphertext,
+              client: c.client,
+              login: c.login,
+            });
             yield* sql`INSERT INTO consents (request_hash, browser_hash, token_hash, token_nonce,
                 token_ciphertext, client, login, expires_at)
               VALUES (${requestHash}, ${c.browserHash}, ${c.tokenHash}, ${c.token.nonce},

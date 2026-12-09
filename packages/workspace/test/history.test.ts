@@ -126,7 +126,10 @@ describe("History", () => {
       expect(yield* prs({ ...query, installationId: 2 })).toEqual([]);
       expect(yield* prs({ ...query, slice: inRepo(B), pr: Option.some(3) })).toEqual([3]);
 
-      const stats = yield* history.exitStats(1, everything, 30, 0, T0 + 10);
+      const stats = yield* Effect.map(
+        history.exitStats(1, everything, 30, 0, T0 + 10),
+        (g) => g.rows,
+      );
       expect(
         stats.map((s) => [
           Option.getOrNull(Option.map(s.repo, (r) => r.name)),
@@ -142,7 +145,10 @@ describe("History", () => {
       expect(stats[0]?.p50Secs).toEqual(Option.some(3600));
       expect(stats[1]?.p50Secs).toEqual(Option.none());
       // Nothing the 30 days before: only the row for every repo, empty.
-      const before = yield* history.exitStats(1, everything, 60, 30, T0 + 10);
+      const before = yield* Effect.map(
+        history.exitStats(1, everything, 60, 30, T0 + 10),
+        (g) => g.rows,
+      );
       expect(before.map((s) => [s.repo, s.merged])).toEqual([[Option.none(), 0]]);
 
       expect(yield* history.mergedByDay(1, everything, 3, T0 + 10)).toEqual([0, 0, 1]);
@@ -151,7 +157,7 @@ describe("History", () => {
       // Only the repos a user can read.
       const withinB: Slice = { ...everything, within: Option.some([B]) };
       expect(yield* prs({ ...query, slice: withinB })).toEqual([4, 3, 2]);
-      const inB = yield* history.exitStats(1, withinB, 30, 0, T0 + 10);
+      const inB = yield* Effect.map(history.exitStats(1, withinB, 30, 0, T0 + 10), (g) => g.rows);
       expect(
         inB.map((s) => [Option.getOrNull(Option.map(s.repo, (r) => r.name)), s.merged]),
       ).toEqual([
@@ -206,18 +212,21 @@ describe("History", () => {
         event(B, 5, 5, "fix", `1 turns${run}`),
       ]);
       const now = T0 + 10;
-      const devs = yield* history.developerStats(1, everything, 30, now);
+      const devs = yield* Effect.map(history.developerStats(1, everything, 30, now), (g) => g.rows);
       expect(devs.map((d) => [d.author.login, d.merged, d.ejected, d.removed])).toEqual([
         ["ann", 1, 1, 0],
         ["bob", 1, 0, 0],
       ]);
       expect(devs[0]?.author.avatarUrl).toBe("new");
-      const inB = yield* history.developerStats(1, inRepo(B), 30, now);
+      const inB = yield* Effect.map(history.developerStats(1, inRepo(B), 30, now), (g) => g.rows);
       expect(inB.map((d) => [d.author.login, d.merged])).toEqual([
         ["ann", 0],
         ["bob", 1],
       ]);
-      const anns = yield* history.exitStats(1, byLogin("ann"), 30, 0, now);
+      const anns = yield* Effect.map(
+        history.exitStats(1, byLogin("ann"), 30, 0, now),
+        (g) => g.rows,
+      );
       expect(
         anns.map((s) => [Option.getOrNull(Option.map(s.repo, (r) => r.name)), s.merged, s.ejected]),
       ).toEqual([
@@ -246,10 +255,11 @@ describe("History", () => {
     expect(of([], 0.5)).toBeNull();
     expect(of([7], 0.95)).toBe(7);
     expect(of([1, 2, 3, 4], 0.5)).toBe(2.5);
-    // Postgres 17's `float8_lerp`, `lo + pct * (hi - lo)` for p95 too: `0.95 * 3` is
-    // 2.8499999999999996 in a double, and `3 + 0.8499999999999996 * 1` is what Postgres returns.
+    // Postgres 17's `float8_lerp` source, `lo + pct * (hi - lo)`, for p95 too: `0.95 * 3` is
+    // 2.8499999999999996 in a double. Postgres's result can differ in the last digit where its
+    // build fuses the multiply and add (arm64 does): that is the build, not the formula.
     expect(of([1, 2, 3, 4], 0.95)).toBe(3.8499999999999996);
-    // Where `hi - (1 - pct) * (hi - lo)` would differ in the last digit: the form is pinned.
+    // Where `hi - (1 - pct) * (hi - lo)` would differ in the last digit: the formula is pinned.
     expect(of([0.1, 2.2], 0.95)).toBe(2.0949999999999998);
     expect(of([0.3, 0.9], 0.95)).toBe(0.8700000000000001);
   });
@@ -258,7 +268,7 @@ describe("History", () => {
     Effect.gen(function* () {
       const history = yield* History;
       yield* repo(1, A, "o/a");
-      const empty = yield* history.exitStats(1, everything, 30, 0, T0);
+      const empty = yield* Effect.map(history.exitStats(1, everything, 30, 0, T0), (g) => g.rows);
       expect(empty).toEqual([
         {
           repo: Option.none(),
@@ -269,7 +279,9 @@ describe("History", () => {
           p95Secs: Option.none(),
         },
       ]);
-      expect(yield* history.developerStats(1, everything, 30, T0)).toEqual([]);
+      expect(
+        yield* Effect.map(history.developerStats(1, everything, 30, T0), (g) => g.rows),
+      ).toEqual([]);
       expect(yield* history.stepStats(1, everything, 30, T0)).toEqual([]);
       expect(yield* history.mergedByDay(1, everything, 0, T0)).toEqual([]);
       expect(yield* history.spendStats(1, everything, 30, T0)).toEqual([]);
@@ -282,7 +294,7 @@ describe("History", () => {
           at: T0,
         }),
       ]);
-      const one = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      const one = yield* Effect.map(history.exitStats(1, everything, 30, 0, T0 + 1), (g) => g.rows);
       expect(one.map((s) => [s.p50Secs, s.p95Secs])).toEqual([
         [Option.some(90.5), Option.some(90.5)],
         [Option.some(90.5), Option.some(90.5)],
@@ -302,7 +314,10 @@ describe("History", () => {
         exit(A, 1, 1, "merged", { at: T0 }),
         exit(A, 2, 2, "merged", { enqueuedAt: T0 - 10_000, at: T0 }),
       ]);
-      const [repoStats] = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      const [repoStats] = yield* Effect.map(
+        history.exitStats(1, everything, 30, 0, T0 + 1),
+        (g) => g.rows,
+      );
       expect([repoStats?.merged, repoStats?.p50Secs]).toEqual([2, Option.some(10)]);
     }).pipe(Effect.provide(Services)),
   );
@@ -369,7 +384,10 @@ describe("History", () => {
       yield* (yield* Projection).apply(
         names.map((n, i) => exit(200 + i, 1, 1, "merged", { summary: by(n.slice(2)) })),
       );
-      const stats = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      const stats = yield* Effect.map(
+        history.exitStats(1, everything, 30, 0, T0 + 1),
+        (g) => g.rows,
+      );
       expect(stats.map((s) => Option.getOrNull(Option.map(s.repo, (r) => r.name)))).toEqual([
         "o/B",
         "o/a",
@@ -377,7 +395,10 @@ describe("History", () => {
         "o/é",
         null,
       ]);
-      const devs = yield* history.developerStats(1, everything, 30, T0 + 1);
+      const devs = yield* Effect.map(
+        history.developerStats(1, everything, 30, T0 + 1),
+        (g) => g.rows,
+      );
       expect(devs.map((d) => d.author.login)).toEqual(["B", "a", "b", "é"]);
     }).pipe(Effect.provide(Services)),
   );
@@ -392,7 +413,7 @@ describe("History", () => {
         exit(A, 2, 2, "merged", { at: T0 - 30 * DAY + 1 }),
       ]);
       expect((yield* history.exits(query, T0)).map((e) => e.pr)).toEqual([2]);
-      const [all] = yield* history.exitStats(1, everything, 30, 0, T0);
+      const [all] = yield* Effect.map(history.exitStats(1, everything, 30, 0, T0), (g) => g.rows);
       expect(all?.merged).toBe(1);
     }).pipe(Effect.provide(Services)),
   );

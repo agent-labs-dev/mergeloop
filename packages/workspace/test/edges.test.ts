@@ -45,15 +45,28 @@ describe("windows", () => {
         event(A, 4, 2, "fix", "2 turns", EDGE + 1),
       ]);
       // `at > now - days`: the edge is out.
-      expect((yield* h.exitStats(1, everything, 30, 0, T0)).at(-1)?.merged).toBe(1);
-      expect((yield* h.developerStats(1, everything, 30, T0)).map((d) => d.merged)).toEqual([1]);
+      expect(
+        (yield* Effect.map(h.exitStats(1, everything, 30, 0, T0), (g) => g.rows)).at(-1)?.merged,
+      ).toBe(1);
+      expect(
+        (yield* Effect.map(h.developerStats(1, everything, 30, T0), (g) => g.rows)).map(
+          (d) => d.merged,
+        ),
+      ).toEqual([1]);
       expect((yield* h.stepStats(1, everything, 30, T0)).length).toBe(1);
       expect((yield* h.spendStats(1, everything, 30, T0)).map((s) => s.turns)).toEqual([2]);
       // `at <= now - toDays`: that edge is in, a millisecond past it out.
-      expect((yield* h.exitStats(1, everything, 31, 30, T0)).at(-1)?.merged).toBe(1);
-      expect((yield* h.exitStats(1, everything, 31, 30, T0 - 1)).at(-1)?.merged).toBe(0);
+      expect(
+        (yield* Effect.map(h.exitStats(1, everything, 31, 30, T0), (g) => g.rows)).at(-1)?.merged,
+      ).toBe(1);
+      expect(
+        (yield* Effect.map(h.exitStats(1, everything, 31, 30, T0 - 1), (g) => g.rows)).at(-1)
+          ?.merged,
+      ).toBe(0);
       expect((yield* h.stepStats(1, everything, 30, T0 + 1)).length).toBe(0);
-      expect((yield* h.developerStats(1, everything, 30, T0 + 1)).length).toBe(0);
+      expect(
+        (yield* Effect.map(h.developerStats(1, everything, 30, T0 + 1), (g) => g.rows)).length,
+      ).toBe(0);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -84,8 +97,16 @@ describe("windows", () => {
         // PR 2 first reviewed just inside.
         review({ reviewId: 3, number: 2, createdAt: EDGE + 1 }),
       ]);
-      expect((yield* h.reviewsSince(1, 30, T0)).map((r) => r.reviewId)).toEqual([2, 3]);
-      expect((yield* h.reviewsOfPrsSince(1, 30, T0)).map((r) => r.reviewId)).toEqual([3]);
+      expect(
+        (yield* Effect.map(h.reviewsSince(1, 30, T0, 1000, Option.none()), (p) => p.rows)).map(
+          (r) => r.reviewId,
+        ),
+      ).toEqual([2, 3]);
+      expect(
+        (yield* Effect.map(h.reviewsOfPrsSince(1, 30, T0, 1000, Option.none()), (p) => p.rows)).map(
+          (r) => r.reviewId,
+        ),
+      ).toEqual([3]);
       expect((yield* h.reviewStats(1, everything, 30, T0)).prs).toBe(1);
     }).pipe(Effect.provide(Services)),
   );
@@ -156,7 +177,10 @@ describe("reviewStats in SQL", () => {
         );
       }
       yield* (yield* Projection).apply(rows);
-      const facts: ReadonlyArray<ReviewFact> = yield* h.reviewsOfPrsSince(1, 30, T0 + 1);
+      const facts: ReadonlyArray<ReviewFact> = yield* Effect.map(
+        h.reviewsOfPrsSince(1, 30, T0 + 1, 1000, Option.none()),
+        (p) => p.rows,
+      );
       expect(facts.length).toBeGreaterThan(50);
       expect(yield* h.reviewStats(1, everything, 30, T0 + 1)).toEqual(reviewStats(facts, 30));
     }).pipe(Effect.provide(Services)),

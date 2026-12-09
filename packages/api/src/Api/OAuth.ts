@@ -4,6 +4,7 @@ import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
 import { exempt, group } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { Redirect } from "./Auth.ts";
 
 const OAUTH = "MCP's OAuth sign-in.";
@@ -110,7 +111,7 @@ export class OAuthGroup extends group(
       }),
       success: RegisteredClient,
       error: OAuthError,
-    }),
+    }).middleware(Body),
     OAUTH,
   ),
   exempt(
@@ -137,7 +138,7 @@ export class OAuthGroup extends group(
       }).pipe(HttpApiSchema.asFormUrlEncoded()),
       success: TokenAnswer,
       error: OAuthError,
-    }),
+    }).middleware(Body),
     OAUTH,
   ),
   exempt(
@@ -154,7 +155,7 @@ export class OAuthGroup extends group(
         decision: Schema.Literals(["allow", "deny"]),
       }).pipe(HttpApiSchema.asFormUrlEncoded()),
       success: Redirect,
-    }),
+    }).middleware(Body),
     OAUTH,
   ),
 ) {}

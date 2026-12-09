@@ -36,6 +36,11 @@ export interface Tool {
   readonly args: { readonly [name: string]: string };
   /** The argument that is the whole body, for a route that takes its body whole. */
   readonly body: BodyArg | undefined;
+  /**
+   * Fields the route reads that its tool does not offer, as the stats routes read all of
+   * `HistoryQuery`: no argument of the tool, though the route still refuses a bad one.
+   */
+  readonly unlisted: ReadonlyArray<string>;
 }
 
 export interface Exempt {
@@ -46,10 +51,13 @@ export interface Exempt {
 
 export type Agent = Tool | Exempt;
 
-/** The annotation: a route's `Agent`. */
-export class AgentAnnotation extends Context.Service<AgentAnnotation, Agent>()(
-  "@mergeloop/api/Agent",
-) {}
+/**
+ * The annotation: a route's `Agent`. Not exported, and keyed by a string a forger could repeat,
+ * so `agentOf` trusts only the values `tool` and `exempt` made (`MADE`): any other reads as none.
+ */
+class AgentAnnotation extends Context.Service<AgentAnnotation, Agent>()("@mergeloop/api/Agent") {}
+
+const MADE = new WeakSet<Agent>();
 
 /** A path parameter, the argument it is, and the argument's description. `{owner}/{name}` is one argument: `repo`. */
 export interface PathArg {
@@ -120,27 +128,30 @@ interface ToolBase {
   readonly description: string;
 }
 
-/** A tool: every argument of the route described, by name. */
-export type ToolSpec<Args extends string> = ToolBase &
-  ([Args] extends [never]
+/** A tool: every argument of the route described, by name, but the fields in `unlisted`. */
+export type ToolSpec<Args extends string, Unlisted extends string = never> = ToolBase & {
+  readonly unlisted?: ReadonlyArray<Unlisted>;
+} & ([Exclude<Args, Unlisted>] extends [never]
     ? { readonly args?: { readonly [name: string]: never } }
-    : { readonly args: { readonly [K in Args]: string } });
+    : { readonly args: { readonly [K in Exclude<Args, Unlisted>]: string } });
 
 /** A tool whose route takes its body whole, as one argument. */
 export interface BodyToolSpec extends ToolBase {
   readonly body: BodyArg;
 }
 
-const annotate = <E extends HttpApiEndpoint.Constraint>(endpoint: E, agent: Agent): Routed<E> =>
-  (endpoint as unknown as HttpApiEndpoint.Top).annotate(
+const annotate = <E extends HttpApiEndpoint.Constraint>(endpoint: E, agent: Agent): Routed<E> => {
+  MADE.add(agent);
+  return (endpoint as unknown as HttpApiEndpoint.Top).annotate(
     AgentAnnotation,
     agent,
   ) as unknown as Routed<E>;
+};
 
 /** The route is the MCP tool `spec.name`. */
-export const tool = <E extends HttpApiEndpoint.Constraint>(
+export const tool = <E extends HttpApiEndpoint.Constraint, const U extends ArgNames<E> = never>(
   endpoint: E,
-  spec: ToolSpec<ArgNames<E>> | BodyToolSpec,
+  spec: ToolSpec<ArgNames<E>, U> | BodyToolSpec,
 ): Routed<E> =>
   annotate(endpoint, {
     _tag: "Tool",
@@ -149,6 +160,7 @@ export const tool = <E extends HttpApiEndpoint.Constraint>(
     effect: spec.effect,
     args: "args" in spec && spec.args !== undefined ? spec.args : {},
     body: "body" in spec ? spec.body : undefined,
+    unlisted: "unlisted" in spec && spec.unlisted !== undefined ? spec.unlisted : [],
   });
 
 /** No agent calls the route, for `reason`. */
@@ -166,9 +178,12 @@ export const group = <
   ...endpoints: Endpoints
 ) => HttpApiGroup.make(id).add(...endpoints);
 
-/** An endpoint's agent side: `None` for one added outside `group`, which the tests refuse. */
+/**
+ * An endpoint's agent side: `None` for one added outside `group`, or annotated by any hand but
+ * `tool` and `exempt`, which the tests refuse.
+ */
 export const agentOf = (endpoint: HttpApiEndpoint.Top): Option.Option<Agent> =>
-  Context.getOption(endpoint.annotations, AgentAnnotation);
+  Option.filter(Context.getOption(endpoint.annotations, AgentAnnotation), (a) => MADE.has(a));
 
 /** One row of the table: a route and what agents do with it. */
 export interface Route {

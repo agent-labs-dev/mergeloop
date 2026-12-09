@@ -4,6 +4,7 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { U32, WorkspaceParams, WorkspacePullParams } from "../Wire.ts";
 import { AgentReviewStatusView, Bar, BarView, Depth, KindView, optional } from "./Views.ts";
 
@@ -21,6 +22,14 @@ export const RepoReviewView: Schema.Codec<RepoReviewView> = Schema.Struct({
   bars: Schema.Array(BarView),
   require_resolved: Schema.optionalKey(Schema.Boolean),
   depth: Schema.optionalKey(Depth),
+});
+
+/** `RepoReviewView` as a request reads it: serde reads each `Option` from an absent key or `null`. */
+export const RepoReviewIn = Schema.Struct({
+  enabled: optional(Schema.Boolean),
+  bars: Schema.Array(BarView),
+  require_resolved: optional(Schema.Boolean),
+  depth: optional(Depth),
 });
 
 export interface BandView {
@@ -282,7 +291,9 @@ export class AgentReviewGroup extends group(
     HttpApiEndpoint.get("agentReview", "/api/w/:id/repos/:owner/:name/pulls/:number/agent-review", {
       params: WorkspacePullParams,
       success: Schema.NullOr(AgentReviewView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_agent_review",
       effect: "reads",
@@ -295,7 +306,9 @@ export class AgentReviewGroup extends group(
       "retryAgentReview",
       "/api/w/:id/repos/:owner/:name/pulls/:number/agent-review/retry",
       { params: WorkspacePullParams, success: Schema.NullOr(AgentReviewView) },
-    ).middleware(CallerMiddleware),
+    )
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "retry_agent_review",
       effect: "writes",
@@ -312,7 +325,9 @@ export class ReviewSettingsGroup extends group(
     HttpApiEndpoint.get("reviewSettings", "/api/w/:id/settings/review", {
       params: WorkspaceParams,
       success: ReviewSettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_review_settings",
       effect: "reads",
@@ -325,7 +340,9 @@ export class ReviewSettingsGroup extends group(
       params: WorkspaceParams,
       payload: SetReviewSettings,
       success: ReviewSettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "set_review_settings",
       effect: "writes",

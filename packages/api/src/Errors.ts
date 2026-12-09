@@ -9,13 +9,15 @@ import { type AuthError, refusalReply } from "@mergeloop/auth";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import { HttpServerResponse } from "effect/http";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 /** The refusals a daemon must tell apart, because each asks something different of it. */
@@ -78,10 +80,13 @@ export class NotImplemented extends make("NotImplemented", 501) {}
 /** 502: a provider MergeLoop called failed, as ChatGPT's sign-in or Stripe. */
 export class BadGateway extends make("BadGateway", 502) {}
 
-/** 503 `ApiError::GitHubLimited`: GitHub's rate limit is used up for `retryAfterSecs`. */
+/**
+ * 503. With `retryAfterSecs`, `ApiError::GitHubLimited`: GitHub's rate limit is used up for that
+ * long, said in `Retry-After`. Without, `ApiError::Status(503, …)`, which says no wait.
+ */
 export class Unavailable extends Data.TaggedError("Unavailable")<{
   readonly message: string;
-  readonly retryAfterSecs: number;
+  readonly retryAfterSecs?: number | undefined;
 }> {}
 statusOf.Unavailable = 503;
 
@@ -131,6 +136,8 @@ export const withStatus = (status: number, message: string): ApiError => {
       return new NotImplemented({ message });
     case 502:
       return new BadGateway({ message });
+    case 503:
+      return new Unavailable({ message });
     default:
       return new Internal({ message });
   }
@@ -172,7 +179,11 @@ export const textOf = (e: ApiError): string =>
 export const toResponse = (e: ApiError): HttpServerResponse.HttpServerResponse =>
   HttpServerResponse.text(textOf(e), {
     status: statusOfError(e),
-    headers: e._tag === "Unavailable" ? { "retry-after": String(e.retryAfterSecs) } : {},
+    // Whole seconds, at least 1: `wait.as_secs().max(1)`.
+    headers:
+      e._tag === "Unavailable" && e.retryAfterSecs !== undefined
+        ? { "retry-after": String(Math.max(1, Math.floor(e.retryAfterSecs))) }
+        : {},
   });
 
 /** Where the route's refusal kind is left for the one who called it in process: MCP. */
@@ -218,11 +229,11 @@ export const TooManyRequestsText = schemaOf(TooManyRequests, 429);
 export const InternalText = schemaOf(Internal, 500);
 export const NotImplementedText = schemaOf(NotImplemented, 501);
 export const BadGatewayText = schemaOf(BadGateway, 502);
-/** The client reads a 503 back without its `Retry-After`: 0. */
+/** The client reads a 503 back without its `Retry-After`. */
 export const UnavailableText: Schema.Codec<Unavailable, string> = text(
   503,
   (u): u is Unavailable => u instanceof Unavailable,
-  (message) => new Unavailable({ message, retryAfterSecs: 0 }),
+  (message) => new Unavailable({ message }),
 ) as unknown as Schema.Codec<Unavailable, string>;
 
 /** Every refusal's schema, as each route declares them. */
@@ -242,11 +253,46 @@ export const ErrorSchemas = [
   UnavailableText,
 ] as const;
 
+/** The kind of body a route's extractor reads, as axum's `Json`, `Option<Json>` and `Form` do. */
+type BodyRule = "json" | "optionalJson" | "form" | undefined;
+
+const ruleOf = (endpoint: HttpApiEndpoint.Top): BodyRule => {
+  const payload = [...endpoint.payload.values()][0];
+  if (payload === undefined || endpoint.method === "GET") return undefined;
+  if (payload.encoding._tag === "FormUrlEncoded") return "form";
+  if (payload.encoding._tag !== "Json") return undefined;
+  const encoded = SchemaAST.toEncoded(payload.schemas[0]?.ast ?? SchemaAST.unknown);
+  // An optional body is `UndefinedOr`, which JSON's codec writes as `null`.
+  return SchemaAST.isUnion(encoded) &&
+    encoded.types.some((t) => SchemaAST.isUndefined(t) || SchemaAST.isNull(t))
+    ? "optionalJson"
+    : "json";
+};
+
+/** A content type's `type/subtype`, lowercased, as the `mime` crate reads it. */
+const essence = (contentType: string): string =>
+  (contentType.split(";")[0] ?? "").trim().toLowerCase();
+
+/** axum's `json_content_type`: `application/json`, or `application/<anything>+json`. */
+export const isJsonContentType = (contentType: string | undefined): boolean => {
+  if (contentType === undefined) return false;
+  const m = /^([^/\s]+)\/([^/\s]+)$/.exec(essence(contentType));
+  if (m === null || m[1] !== "application") return false;
+  return m[2] === "json" || (m[2] as string).endsWith("+json");
+};
+
+export const JSON_CONTENT_TYPE = "Expected request with `Content-Type: application/json`";
+export const FORM_CONTENT_TYPE =
+  "Form requests must have `Content-Type: application/x-www-form-urlencoded`";
+
 /**
  * A request axum's extractors would refuse, as they word it: a path that does not parse, a query
- * that does not, a JSON body of the wrong shape. The detail after the prefix is Effect's.
+ * that does not, a body of the wrong shape. The detail after the prefix is Effect's.
  */
-export const rejection = (e: HttpApiError.HttpApiSchemaError): ApiError => {
+export const rejection = (
+  e: HttpApiError.HttpApiSchemaError,
+  endpoint: HttpApiEndpoint.Top,
+): ApiError => {
   const detail = e.cause.message;
   switch (e.kind) {
     case "Params":
@@ -254,13 +300,91 @@ export const rejection = (e: HttpApiError.HttpApiSchemaError): ApiError => {
     case "Query":
       return new BadRequest({ message: `Failed to deserialize query string: ${detail}` });
     case "Payload":
-      return new Unprocessable({
-        message: `Failed to deserialize the JSON body into the target type: ${detail}`,
-      });
+      return ruleOf(endpoint) === "form"
+        ? new Unprocessable({ message: `Failed to deserialize form body: ${detail}` })
+        : new Unprocessable({
+            message: `Failed to deserialize the JSON body into the target type: ${detail}`,
+          });
     default:
       return new Internal({ message: `${e.kind}: ${detail}` });
   }
 };
+
+/**
+ * What axum's body extractor answers before the handler runs: the content type it needs (415),
+ * and JSON that does not parse (400). A request it would let through goes on; one to an
+ * `Option<Json>` route with no content type goes on with no body, which axum reads as `None`.
+ */
+const checkBody = <E, R>(
+  endpoint: HttpApiEndpoint.Top,
+  next: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
+) =>
+  Effect.gen(function* () {
+    const rule = ruleOf(endpoint);
+    if (rule === undefined) return yield* next;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const contentType = request.headers["content-type"];
+    if (rule === "form") {
+      if (essence(contentType ?? "") !== "application/x-www-form-urlencoded") {
+        return HttpServerResponse.text(FORM_CONTENT_TYPE, { status: 415 });
+      }
+      return yield* next;
+    }
+    if (contentType === undefined && rule === "optionalJson") {
+      // axum reads `None` and ignores the body: the decoder reads the `null` it writes `None` as.
+      const none = HttpServerRequest.fromWeb(
+        new Request(`http://mergeloop${request.url}`, {
+          method: request.method,
+          headers: { ...request.headers, "content-type": "application/json" },
+          body: "null",
+        }),
+      );
+      return yield* Effect.provideService(next, HttpServerRequest.HttpServerRequest, none);
+    }
+    if (!isJsonContentType(contentType)) {
+      return HttpServerResponse.text(JSON_CONTENT_TYPE, { status: 415 });
+    }
+    const text = yield* Effect.orDie(request.text);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (e) {
+      return HttpServerResponse.text(
+        `Failed to parse the request body as JSON: ${(e as Error).message}`,
+        { status: 400 },
+      );
+    }
+    // `Option<Json<T>>` given a body reads a `T` from it: `null` is no struct.
+    if (parsed === null && rule === "optionalJson") {
+      return toResponse(
+        new Unprocessable({
+          message:
+            "Failed to deserialize the JSON body into the target type: Expected an object, got null",
+        }),
+      );
+    }
+    // Effect's decoder picks a body's codec by its exact type: a `+json` axum takes is JSON.
+    // The body is read: the decoder gets it again from a request that holds it.
+    const json = HttpServerRequest.fromWeb(
+      new Request(`http://mergeloop${request.url}`, {
+        method: request.method,
+        headers: { ...request.headers, "content-type": "application/json" },
+        body: text,
+      }),
+    );
+    return yield* Effect.provideService(next, HttpServerRequest.HttpServerRequest, json);
+  });
+
+/**
+ * A route's body extractor, before its handler: on every route that reads a body, inside
+ * `CallerMiddleware`, as axum runs `Json` and `Form` after `Caller`, so a request with no caller
+ * is refused for that first.
+ */
+export class Body extends HttpApiMiddleware.Service<Body>()("@mergeloop/api/Body") {
+  static readonly layer: Layer.Layer<Body> = Layer.succeed(Body, (httpEffect, options) =>
+    checkBody(options.endpoint, httpEffect),
+  );
+}
 
 /**
  * Every route's refusals: a handler's `ApiError`, or a request axum would refuse, answered as
@@ -269,9 +393,9 @@ export const rejection = (e: HttpApiError.HttpApiSchemaError): ApiError => {
 export class ApiErrors extends HttpApiMiddleware.Service<ApiErrors>()("@mergeloop/api/ApiErrors", {
   error: ErrorSchemas,
 }) {
-  static readonly layer: Layer.Layer<ApiErrors> = Layer.succeed(ApiErrors, (httpEffect) =>
+  static readonly layer: Layer.Layer<ApiErrors> = Layer.succeed(ApiErrors, (httpEffect, options) =>
     Effect.catch(httpEffect, (e: unknown) => {
-      const error = HttpApiError.HttpApiSchemaError.is(e) ? rejection(e) : e;
+      const error = HttpApiError.HttpApiSchemaError.is(e) ? rejection(e, options.endpoint) : e;
       if (!isApiError(error)) return Effect.fail(e as never);
       return Effect.gen(function* () {
         if (error._tag === "Internal") {

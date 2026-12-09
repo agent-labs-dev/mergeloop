@@ -5,6 +5,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import { TestClock } from "effect/testing";
 import { isGitHubToken } from "../src/caller.ts";
 import { MAX_STALE, RECHECK } from "../src/constants.ts";
 import {
@@ -387,47 +388,79 @@ describe("mcp client", () => {
 });
 
 describe("seen", () => {
-  it.effect("anEntryHoldsFiveMinutes", () =>
-    Effect.sync(() => {
+  it.effect("anEntryHoldsFiveMinutesFromItsStamp", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1000);
       const r = recent<number>();
-      r.put("k", 1, 1000);
-      expect(r.get("k", 1000 + 5 * 60_000 - 1)).toEqual(Option.some(1));
-      expect(r.get("k", 1000 + 5 * 60_000)).toEqual(Option.none());
-      expect(r.get("k", 999)).toEqual(Option.none());
-      expect(r.get("other", 1000)).toEqual(Option.none());
+      yield* r.put("k", 1);
+      yield* TestClock.setTime(1000 + 5 * 60_000 - 1);
+      expect(yield* r.get("k")).toEqual(Option.some(1));
+      expect(yield* r.get("other")).toEqual(Option.none());
+      yield* TestClock.setTime(1000 + 5 * 60_000);
+      expect(yield* r.get("k")).toEqual(Option.none());
+      // A clock that went back before the stamp knows nothing young.
+      yield* TestClock.setTime(999);
+      expect(yield* r.get("k")).toEqual(Option.none());
     }),
   );
 });
 
 describe("seen at its cap", () => {
   it.effect("theCapEvictsTheOldestFirst", () =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1000);
       const r = recent<number>();
-      for (let i = 0; i <= SEEN_CAP; i++) r.put(`k${i}`, i, 1000);
+      for (let i = 0; i <= SEEN_CAP; i++) yield* r.put(`k${i}`, i);
       expect(r.size()).toBe(SEEN_CAP);
-      expect(r.get("k0", 1000)).toEqual(Option.none());
-      expect(r.get("k1", 1000)).toEqual(Option.some(1));
-      expect(r.get(`k${SEEN_CAP}`, 1000)).toEqual(Option.some(SEEN_CAP));
-      // Put again, an entry goes to the back: the next to go is the one after it.
-      r.put("k1", 1, 1001);
-      r.put("new", 0, 1001);
-      expect(r.get("k1", 1001)).toEqual(Option.some(1));
-      expect(r.get("k2", 1001)).toEqual(Option.none());
-      expect(r.size()).toBe(SEEN_CAP);
+      expect(yield* r.get("k0")).toEqual(Option.none());
+      expect(yield* r.get("k1")).toEqual(Option.some(1));
+      expect(yield* r.get(`k${SEEN_CAP}`)).toEqual(Option.some(SEEN_CAP));
+    }),
+  );
+
+  it.effect("aRePutMovesAnEntryFromAnywhereToTheBack", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1000);
+      const r = recent<number>(4);
+      for (const k of ["a", "b", "c", "d"]) yield* r.put(k, 0);
+      // `c`, in the middle, put again: it goes to the back; at the cap, `a` then `b` go first.
+      yield* TestClock.setTime(2000);
+      yield* r.put("c", 1);
+      expect(r.entries().map((e) => e.key)).toEqual(["a", "b", "d", "c"]);
+      yield* r.put("e", 0);
+      yield* r.put("f", 0);
+      expect(r.entries().map((e) => e.key)).toEqual(["d", "c", "e", "f"]);
+      expect(yield* r.get("c")).toEqual(Option.some(1));
     }),
   );
 
   it.effect("theExpiredGoFromTheFrontAsNewOnesComeIn", () =>
-    Effect.sync(() => {
+    Effect.gen(function* () {
       const r = recent<number>();
-      r.put("a", 1, 0);
-      r.put("b", 2, 1000);
-      r.put("c", 3, 5 * 60_000 + 500);
+      yield* TestClock.setTime(0);
+      yield* r.put("a", 1);
+      yield* TestClock.setTime(1000);
+      yield* r.put("b", 2);
+      yield* TestClock.setTime(5 * 60_000 + 500);
+      yield* r.put("c", 3);
       // `a` expired and went; `b` is live and stays, and stops the sweep.
-      expect(r.size()).toBe(2);
-      expect(r.get("b", 5 * 60_000 + 500)).toEqual(Option.some(2));
-      // A clock that went back sees nothing put after it.
-      expect(r.get("c", 1000)).toEqual(Option.none());
+      expect(r.entries().map((e) => e.key)).toEqual(["b", "c"]);
+      expect(yield* r.get("b")).toEqual(Option.some(2));
+    }),
+  );
+
+  it.effect("aStampNeverGoesBelowTheLastOneGiven", () =>
+    Effect.gen(function* () {
+      const r = recent<number>();
+      yield* TestClock.setTime(10_000);
+      yield* r.put("a", 1);
+      // The clock goes back: the next stamp is the last one, so the order stays the order of time.
+      yield* TestClock.setTime(4_000);
+      yield* r.put("b", 2);
+      expect(r.entries()).toEqual([
+        { key: "a", at: 10_000 },
+        { key: "b", at: 10_000 },
+      ]);
     }),
   );
 });

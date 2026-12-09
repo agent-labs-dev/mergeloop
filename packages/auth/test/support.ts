@@ -8,6 +8,7 @@ import { Vault, type VaultShape } from "@mergeloop/vault";
 import { Batch, migrate, primaryServices, type Session, Sessions } from "@mergeloop/workspace";
 import * as ConfigProvider from "effect/ConfigProvider";
 import type * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -61,7 +62,9 @@ export interface Options {
   readonly publicUrl?: string;
   /** `MERGELOOP_SETUP_TOKEN`, as the deploy sets it. Unset by default: setup is off. */
   readonly setupToken?: string;
-  /** How long GitHub takes to answer a request to `url`, in ms of the test clock. Default: 0. */
+  /** Runs before GitHub answers each request: a `gate` holds it until the test releases it. */
+  readonly before?: (method: string, url: string) => Effect.Effect<void>;
+  /** Sleeps on the test clock before each answer. Goes with the deadline tests' rewrite. */
   readonly delayMs?: (method: string, url: string) => number;
   /** Wraps the session store the flows see: to show them a read as another request left it. */
   readonly sessions?: (
@@ -95,18 +98,20 @@ export const world = (options: Options = {}) => {
       : Layer.effect(Sessions, Effect.map(Sessions, wrapSessions)).pipe(
           Layer.provideMerge(realStores),
         );
-  const delay = options.delayMs;
+  const delayMs = options.delayMs;
+  const before =
+    options.before ??
+    (delayMs === undefined
+      ? undefined
+      : (method: string, url: string) => Effect.sleep(delayMs(method, url)));
   const http =
-    delay === undefined
+    before === undefined
       ? fake.http
       : Layer.effect(
           HttpClient.HttpClient,
           Effect.map(HttpClient.HttpClient, (inner) =>
             HttpClient.make((request) =>
-              Effect.andThen(
-                Effect.sleep(delay(request.method, request.url)),
-                inner.execute(request),
-              ),
+              Effect.andThen(before(request.method, request.url), inner.execute(request)),
             ),
           ),
         ).pipe(Layer.provide(fake.http));
@@ -267,3 +272,34 @@ export const bodyOf = (reply: Reply): string => {
 
 export const statusOf = (reply: Reply): number =>
   reply._tag === "Redirect" ? 303 : reply._tag === "NoContent" ? 204 : reply.status;
+
+/**
+ * Holds the first request `match` takes until the test releases it, and says when it began: a
+ * test moves the clock only after `begun`, when every timer around the call is set, never by a
+ * sleep in the fake. A request the code gives up on is interrupted where it waits.
+ */
+export const gate = (match: (method: string, url: string) => boolean) => {
+  const begun = Deferred.makeUnsafe<void>();
+  const release = Deferred.makeUnsafe<void>();
+  let used = false;
+  return {
+    begun: Deferred.await(begun),
+    release: Deferred.succeed(release, undefined),
+    before: (method: string, url: string): Effect.Effect<void> => {
+      if (used || !match(method, url)) return Effect.void;
+      used = true;
+      return Effect.andThen(Deferred.succeed(begun, undefined), Deferred.await(release));
+    },
+  };
+};
+
+/** Holds a store's call as `gate` holds GitHub's. */
+export const storeGate = () => {
+  const begun = Deferred.makeUnsafe<void>();
+  const release = Deferred.makeUnsafe<void>();
+  return {
+    begun: Deferred.await(begun),
+    release: Deferred.succeed(release, undefined),
+    hold: Effect.andThen(Deferred.succeed(begun, undefined), Deferred.await(release)),
+  };
+};

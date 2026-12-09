@@ -79,24 +79,22 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
       Effect.gen(function* () {
         const id = yield* workspace(installationId);
         const token = yield* githubToken;
-        const now = yield* Clock.currentTimeMillis;
         const key = `${yield* hash(Redacted.value(token))} ${id}`;
-        const seen = d.seen.repos.get(key, now);
+        const seen = yield* d.seen.repos.get(key);
         if (Option.isSome(seen)) return seen.value;
         const names = yield* User.installationRepos(d.http, token, id).pipe(userCall(signInAgain));
         const repos = readable(names);
-        d.seen.repos.put(key, repos, now);
+        yield* d.seen.repos.put(key, repos);
         return repos;
       }),
     mayPush: (repo) =>
       Effect.gen(function* () {
         const token = yield* githubToken;
-        const now = yield* Clock.currentTimeMillis;
         const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
-        if (Option.isSome(d.seen.writers.get(key, now))) return true;
+        if (Option.isSome(yield* d.seen.writers.get(key))) return true;
         const may = yield* User.canWrite(d.http, token, repo).pipe(userCall(signInAgain));
         // Only a yes is kept: one just given push access need not wait.
-        if (may) d.seen.writers.put(key, true, now);
+        if (may) yield* d.seen.writers.put(key, true);
         return may;
       }),
   };
@@ -137,10 +135,10 @@ export type Caller =
   | ({ readonly _tag: "Token"; readonly token: Redacted.Redacted<string> } & CallerOps);
 
 /** The installation of the App on the repo, if it has one: as the App reads it, kept `SEEN_FOR`. */
-const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, now: number) =>
+const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
   Effect.gen(function* () {
     const key = repoKey(repo);
-    const seen = d.seen.installations.get(key, now);
+    const seen = yield* d.seen.installations.get(key);
     if (Option.isSome(seen)) return seen;
     const app = App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
       Layer.provide(Layer.succeed(HttpClient.HttpClient, d.http)),
@@ -151,7 +149,7 @@ const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, now
     );
     // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
     // installed is refused for up to 5 minutes. Only an installation is kept.
-    if (Option.isSome(id)) d.seen.installations.put(key, id.value, now);
+    if (Option.isSome(id)) yield* d.seen.installations.put(key, id.value);
     return id;
   });
 
@@ -178,14 +176,13 @@ const makeCaller = (
       const creds = yield* appCredentials(d);
       if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
       const token = yield* githubToken;
-      const now = yield* Clock.currentTimeMillis;
       const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
-      if (Option.isNone(d.seen.reads.get(key, now))) {
+      if (Option.isNone(yield* d.seen.reads.get(key))) {
         const reads = yield* User.canRead(d.http, token, repo).pipe(userCall(tokenRefused));
         if (!reads) return yield* noRepo(repo);
-        d.seen.reads.put(key, true, now);
+        yield* d.seen.reads.put(key, true);
       }
-      return yield* installationOf(d, creds.value, repo, now);
+      return yield* installationOf(d, creds.value, repo);
     });
 
   const workspaceOf = (repo: RepoName) =>
@@ -220,15 +217,13 @@ const makeCaller = (
       Effect.gen(function* () {
         const id = yield* repoCall(installationId, repo);
         if (who._tag === "User") return id;
-        const now = yield* Clock.currentTimeMillis;
         const key = `${yield* hash(Redacted.value(who.token))} ${repoKey(repo)}`;
-        const seen = d.seen.admins.get(key, now);
-        const admin = Option.isSome(seen)
-          ? seen.value
-          : yield* User.canAdmin(d.http, who.token, repo).pipe(userCall(tokenRefused));
+        // A hit writes nothing: what GitHub said holds 5 minutes from when it said it.
+        if (Option.isSome(yield* d.seen.admins.get(key))) return id;
+        const admin = yield* User.canAdmin(d.http, who.token, repo).pipe(userCall(tokenRefused));
         if (!admin) return yield* refused(403, `You need admin access to ${repo} for this.`);
         // Only a yes is kept: one just made admin need not wait.
-        d.seen.admins.put(key, true, now);
+        yield* d.seen.admins.put(key, true);
         return id;
       }),
     workspaceOf,
@@ -269,13 +264,12 @@ export const isGitHubToken = (token: string): boolean =>
 export const tokenWorks = (
   d: Deps,
   token: Redacted.Redacted<string>,
-  now: number,
 ): Effect.Effect<boolean, AuthError> =>
   Effect.gen(function* () {
     const key = yield* hash(Redacted.value(token));
-    if (Option.isSome(d.seen.tokens.get(key, now))) return true;
+    if (Option.isSome(yield* d.seen.tokens.get(key))) return true;
     const works = yield* User.tokenWorks(d.http, token).pipe(Effect.mapError(internal));
-    if (works) d.seen.tokens.put(key, true, now);
+    if (works) yield* d.seen.tokens.put(key, true);
     return works;
   });
 
@@ -311,7 +305,7 @@ export const resolveCaller = (
       return makeCaller(d, { _tag: "User", signedIn: session.success });
     const token = Option.filter(sessionToken(headers), (t) => isGitHubToken(Redacted.value(t)));
     if (Option.isNone(token)) return yield* session.failure;
-    if (!(yield* tokenWorks(d, token.value, now))) return yield* tokenRefused();
+    if (!(yield* tokenWorks(d, token.value))) return yield* tokenRefused();
     return makeCaller(d, { _tag: "Token", token: token.value });
   });
 
@@ -338,7 +332,7 @@ export const bearerCaller = (
         return Option.none();
       return yield* token.failure;
     }
-    if (isGitHubToken(Redacted.value(bearer)) && (yield* tokenWorks(d, bearer, now))) {
+    if (isGitHubToken(Redacted.value(bearer)) && (yield* tokenWorks(d, bearer))) {
       return Option.some(makeCaller(d, { _tag: "Token", token: bearer }));
     }
     return Option.none();

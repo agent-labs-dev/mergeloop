@@ -51,7 +51,11 @@ const isInt = (ast: SchemaAST.AST): boolean =>
 export const argType = (schema: SchemaAST.AST): ArgType => {
   const ast = SchemaAST.toType(schema);
   if (SchemaAST.isUnion(ast)) {
-    const members = ast.types.filter((t) => !SchemaAST.isNull(t) && !SchemaAST.isUndefined(t));
+    // `null`, and `OutOfRange` (a number past what JavaScript holds, a declaration), are no type
+    // an agent passes.
+    const members = ast.types.filter(
+      (t) => !SchemaAST.isNull(t) && !SchemaAST.isUndefined(t) && !SchemaAST.isDeclaration(t),
+    );
     if (members.length === 1 && members[0] !== undefined) return argType(members[0]);
     const literals = members.flatMap((t) =>
       SchemaAST.isLiteral(t) && typeof t.literal === "string" ? [t.literal] : [],

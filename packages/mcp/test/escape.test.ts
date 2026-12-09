@@ -9,7 +9,7 @@
 // And the review's escapes, each a named case; and a route `Dispatch` cannot find is a tool error
 // with the 404 the Rust's `oneshot` answers, never a defect.
 import { describe, expect, it } from "@effect/vitest";
-import { toolsOf } from "@mergeloop/api";
+import { OutOfRange, toolsOf } from "@mergeloop/api";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { RepoName } from "@mergeloop/core";
 import * as Context from "effect/Context";
@@ -140,6 +140,7 @@ const HOSTILE: ReadonlyArray<string> = [
   "18446744073709551615",
   "18446744073709551616",
   "-1",
+  "-9007199254740993",
   ":id",
   "{owner}",
 ];
@@ -177,18 +178,23 @@ const PATH_PARAM: Record<string, string> = {
 };
 
 /** `u64::from_str`'s numbers, as the route decodes them. */
-const asU64 = (s: string): number | undefined =>
+/** A number as the route carries it: past the safe integers, `OutOfRange` with its digits. */
+const carried = (s: string, n: bigint): number | OutOfRange => {
+  const max = 2n ** 53n - 1n;
+  return n > max || n < -max ? new OutOfRange({ digits: s }) : Number(n);
+};
+
+const asU64 = (s: string): number | OutOfRange | undefined =>
   /^\+?[0-9]+$/.test(s) && BigInt(s) <= 18_446_744_073_709_551_615n
-    ? Number(BigInt(s) > 2n ** 53n - 1n ? 2n ** 53n - 1n : BigInt(s))
+    ? carried(s, BigInt(s))
     : undefined;
 
 /** `i64::from_str`'s numbers, as the route decodes them: `before` is the one `i64`. */
-const asI64 = (s: string): number | undefined => {
+const asI64 = (s: string): number | OutOfRange | undefined => {
   if (!/^[+-]?[0-9]+$/.test(s)) return undefined;
   const n = BigInt(s);
   if (n > 9_223_372_036_854_775_807n || n < -9_223_372_036_854_775_808n) return undefined;
-  const max = 2n ** 53n - 1n;
-  return Number(n > max ? max : n < -max ? -max : n);
+  return carried(s, n);
 };
 
 /** Where the route read `name`, if its own handler ran: the property's other half. */
@@ -211,14 +217,14 @@ const check = (
   const param = PATH_PARAM[name];
   if (param !== undefined && e.path.includes(`:${param}`)) {
     const p = params[param];
-    expect(p, where).toEqual(typeof p === "number" ? asU64(value) : value);
+    expect(p, where).toEqual(typeof p === "string" ? value : asU64(value));
     return;
   }
   if (e.method === "GET") {
     expect((call.rawQuery as Record<string, unknown>)[name], where).toBe(value);
     const decoded = (call.query as Record<string, unknown>)[name];
     const number = name === "before" ? asI64(value) : asU64(value);
-    expect(decoded, where).toEqual(typeof decoded === "number" ? number : value);
+    expect(decoded, where).toEqual(typeof decoded === "string" ? value : number);
     // No other key was read into the query: the value is one value.
     expect(Object.keys(call.rawQuery as object).sort(), where).toEqual(
       Object.keys(call.query as object).sort(),
@@ -419,6 +425,7 @@ describe("a route that is not there", () => {
       const groups = Layer.succeedContext(Context.makeUnsafe(new Map([[group.key, service]])));
       const dispatch = yield* Effect.provide(Dispatch, Dispatch.fromHandlers(groups));
       const answer = yield* dispatch.call({
+        tool: "list_queue",
         endpoint,
         params: { id: "1" },
         query: {},
@@ -436,6 +443,7 @@ describe("a route that is not there", () => {
       const dispatch = yield* Effect.provide(Dispatch, Dispatch.fromHandlers(Layer.empty));
       const { endpoint } = TOOLS[0] as (typeof TOOLS)[number];
       const answer = yield* dispatch.call({
+        tool: "list_queue",
         endpoint,
         params: {},
         query: {},

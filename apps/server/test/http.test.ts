@@ -20,6 +20,7 @@ import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
 import {
+  bindingsAtRuntime,
   bindingsForStack,
   DEV_SECRET_KEY,
   instanceDefaultsForStack,
@@ -250,6 +251,18 @@ describe("the Worker's wiring", () => {
     if (Result.isFailure(dev)) throw new Error(String(dev.failure));
     expect(dev.success.MERGELOOP_DEV_ROUTES).toBe("true");
     expect("MERGELOOP_SETUP_TOKEN" in dev.success).toBe(false);
+  });
+
+  it("reads its bindings running with dev as the plan bound it: a dev stack's pass, a deploy's are held", () => {
+    const devStack = {
+      MERGELOOP_DEV_ROUTES: "true",
+      MERGELOOP_PUBLIC_URL: "http://localhost:8080",
+      MERGELOOP_SECRET_KEY: DEV_SECRET_KEY,
+    };
+    expect(Result.isSuccess(run(bindingsAtRuntime, devStack))).toBe(true);
+    expect(
+      Result.isFailure(run(bindingsAtRuntime, { ...devStack, MERGELOOP_DEV_ROUTES: "false" })),
+    ).toBe(true);
   });
 
   it("keeps the key a dev stack's deployer supplied, over its own", () => {

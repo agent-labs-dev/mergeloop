@@ -1,0 +1,1096 @@
+{
+  "reviewer": [
+    {
+      "id": "M01",
+      "what": "backoff 0",
+      "edits": [["nextAt: now + backoff(attempts, t)", "nextAt: now + 0"]]
+    },
+    {
+      "id": "M02",
+      "what": "backoff constant",
+      "edits": [["nextAt: now + backoff(attempts, t)", "nextAt: now + t.firstBackoff"]]
+    },
+    {
+      "id": "M03",
+      "what": "backoff past its ceiling",
+      "edits": [
+        [
+          "nextAt: now + backoff(attempts, t)",
+          "nextAt: now + t.firstBackoff * 2 ** Math.max(0, attempts - 1)"
+        ]
+      ]
+    },
+    {
+      "id": "M04",
+      "what": "decide keeps attempts",
+      "edits": [["  failedAt,\n  attempts: 0,", "  failedAt,\n  attempts: r.attempts,"]]
+    },
+    {
+      "id": "M05",
+      "what": "decide keeps nextAt",
+      "edits": [
+        [
+          "  failedAt,\n  attempts: 0,\n  nextAt: 0,",
+          "  failedAt,\n  attempts: 0,\n  nextAt: r.nextAt,"
+        ]
+      ]
+    },
+    {
+      "id": "M06",
+      "what": "decide keeps said",
+      "edits": [
+        [
+          "  nextAt: 0,\n  said: false,\n  warned: false,\n});\n\nconst fresh",
+          "  nextAt: 0,\n  said: r.said,\n  warned: false,\n});\n\nconst fresh"
+        ]
+      ]
+    },
+    {
+      "id": "M07",
+      "what": "decide keeps warned",
+      "edits": [
+        [
+          "  said: false,\n  warned: false,\n});\n\nconst fresh",
+          "  said: false,\n  warned: r.warned,\n});\n\nconst fresh"
+        ]
+      ]
+    },
+    {
+      "id": "M08",
+      "what": "decide sets seen to want",
+      "edits": [["  ...r,\n  why,\n  want,\n", "  ...r,\n  why,\n  want,\n  seen: want,\n"]]
+    },
+    {
+      "id": "M09",
+      "what": "merged keeps its record",
+      "edits": [
+        [
+          "  if (o.state === \"merged\") return null;\n  if (r !== null && o.readAt",
+          "  if (o.state === \"merged\" && r === null) return null;\n  if (r !== null && o.readAt"
+        ]
+      ]
+    },
+    {
+      "id": "M10",
+      "what": "closed, unknown: a record",
+      "edits": [
+        [
+          "if (o.state === \"closed\") return r === null ? null : closed(r, o.readAt);",
+          "if (o.state === \"closed\" && r !== null) return closed(r, o.readAt);"
+        ]
+      ]
+    },
+    {
+      "id": "M11i",
+      "what": "first sight of both labels takes failed off (inverse; M11 is the Rust's)",
+      "edits": [
+        [
+          "  want: o.labels,\n  seen: o.labels,",
+          "  want: o.labels.trigger ? IN : o.labels,\n  seen: o.labels,"
+        ]
+      ]
+    },
+    {
+      "id": "M12",
+      "what": "a read of the queue's own write taken as a person's",
+      "edits": [["if (!r.dirty[role] || against) persons.push(role);", "persons.push(role);"]]
+    },
+    {
+      "id": "M13",
+      "what": "every person's change ignored",
+      "edits": [["if (persons.length === 0) return s;", "if (persons.length >= 0) return s;"]]
+    },
+    {
+      "id": "M14i",
+      "what": "a person's trigger takes failed off (inverse; M14 is the Rust's)",
+      "edits": [
+        [
+          "for (const role of persons) want[role] = o.labels[role];",
+          "for (const role of persons) want[role] = o.labels[role];\n  if (persons.includes(\"trigger\") && o.labels.trigger) want.failed = false;"
+        ]
+      ]
+    },
+    {
+      "id": "M15",
+      "what": "a person's failed on a queued PR takes it out",
+      "edits": [
+        [
+          "for (const role of persons) want[role] = o.labels[role];",
+          "for (const role of persons) want[role] = o.labels[role];\n  if (persons.includes(\"failed\") && o.labels.failed) want.trigger = false;"
+        ]
+      ]
+    },
+    {
+      "id": "M16",
+      "what": "failed taken off keeps failedAt",
+      "edits": [["failedTakenOff ? null : r.failedAt, []);", "r.failedAt, []);"]]
+    },
+    {
+      "id": "M17i",
+      "what": "a person's trigger clears failedAt (inverse; the Rust keeps it)",
+      "edits": [
+        [
+          "const failedTakenOff = persons.includes(\"failed\") && !o.labels.failed;",
+          "const failedTakenOff = (persons.includes(\"failed\") && !o.labels.failed) || (persons.includes(\"trigger\") && o.labels.trigger);"
+        ]
+      ]
+    },
+    {
+      "id": "M18",
+      "what": "a person's failed clears failedAt",
+      "edits": [
+        [
+          "const failedTakenOff = persons.includes(\"failed\") && !o.labels.failed;",
+          "const failedTakenOff = persons.includes(\"failed\");"
+        ]
+      ]
+    },
+    {
+      "id": "M19n",
+      "what": "an older ref read taken (M19 gone: reads carry no head)",
+      "edits": [
+        [
+          "if (!live(record) || event.readAt <= record.headAt) return { record, say: [] };",
+          "if (!live(record)) return { record, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "M20",
+      "what": "a push reverts any unwritten decision",
+      "edits": [
+        [
+          "if (moved && record.why === \"requeued\" && !shown(record)) {",
+          "if (moved && !written(record)) {"
+        ]
+      ]
+    },
+    {
+      "id": "M21",
+      "what": "a push reverts a written re-queue",
+      "edits": [
+        [
+          "if (moved && record.why === \"requeued\" && !shown(record)) {",
+          "if (moved && record.why === \"requeued\") {"
+        ]
+      ]
+    },
+    {
+      "id": "M22",
+      "what": "a push reverts a re-queue GitHub shows, unwritten",
+      "edits": [
+        [
+          "if (moved && record.why === \"requeued\" && !shown(record)) {",
+          "if (moved && record.why === \"requeued\" && !written(record)) {"
+        ]
+      ]
+    },
+    {
+      "id": "M23",
+      "what": "a push never reverts a re-queue",
+      "edits": [["if (moved && record.why === \"requeued\" && !shown(record)) {", "if (false) {"]]
+    },
+    {
+      "id": "M24",
+      "what": "revert marks the new head failed",
+      "edits": [["failed ? record.head : null, writes)", "failed ? event.head : null, writes)"]]
+    },
+    {
+      "id": "M25",
+      "what": "revert clears failedAt",
+      "edits": [["failed ? record.head : null, writes)", "null, writes)"]]
+    },
+    {
+      "id": "M26",
+      "what": "a ref read does not move the head",
+      "edits": [
+        [
+          "let r: MembershipRecord = { ...record, head: event.head, headAt: event.readAt };",
+          "let r: MembershipRecord = { ...record, head: record.head ?? event.head, headAt: event.readAt };"
+        ]
+      ]
+    },
+    {
+      "id": "M27",
+      "what": "rest keeps attempts",
+      "edits": [
+        [
+          "const settled = { ...r, attempts: 0, nextAt: 0 };",
+          "const settled = { ...r, nextAt: 0 };"
+        ]
+      ]
+    },
+    {
+      "id": "M28",
+      "what": "rest keeps nextAt",
+      "edits": [
+        [
+          "const settled = { ...r, attempts: 0, nextAt: 0 };",
+          "const settled = { ...r, attempts: 0 };"
+        ]
+      ]
+    },
+    {
+      "id": "M29",
+      "what": "a re-queue never said",
+      "edits": [
+        [
+          "return { record: { ...settled, said: true }, say: [\"requeued\"] };",
+          "return { record: { ...settled, said: true }, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "M30",
+      "what": "a re-queue said at every rest",
+      "edits": [["if (r.why === \"requeued\" && !r.said) {", "if (r.why === \"requeued\") {"]]
+    },
+    {
+      "id": "M31",
+      "what": "said not kept",
+      "edits": [
+        [
+          "return { record: { ...settled, said: true }, say: [\"requeued\"] };",
+          "return { record: { ...settled }, say: [\"requeued\"] };"
+        ]
+      ]
+    },
+    {
+      "id": "M32n",
+      "what": "a webhook not ordered by updatedAt (M32 gone: webhooks carry no read)",
+      "edits": [
+        [
+          "if (record === null || event.updatedAt <= known(record, event.role))",
+          "if (record === null)"
+        ]
+      ]
+    },
+    {
+      "id": "M33i",
+      "what": "a trigger webhook clears failedAt (inverse; the Rust keeps it)",
+      "edits": [
+        [
+          "const failedAt = role === \"failed\" && !on ? null : record.failedAt;",
+          "const failedAt = (role === \"failed\" && !on) || (role === \"trigger\" && on) ? null : record.failedAt;"
+        ]
+      ]
+    },
+    {
+      "id": "M34i",
+      "what": "a trigger webhook takes failed off (inverse; M34 is the Rust's)",
+      "edits": [
+        [
+          "r = decide(r, \"person\", { ...record.want, [role]: on }, now, failedAt, []);",
+          "r = decide(r, \"person\", role === \"trigger\" && on ? IN : { ...record.want, [role]: on }, now, failedAt, []);"
+        ]
+      ]
+    },
+    {
+      "id": "M35",
+      "what": "a failed webhook takes the trigger off",
+      "edits": [
+        [
+          "r = decide(r, \"person\", { ...record.want, [role]: on }, now, failedAt, []);",
+          "r = decide(r, \"person\", role === \"failed\" && on ? { trigger: false, failed: true } : { ...record.want, [role]: on }, now, failedAt, []);"
+        ]
+      ]
+    },
+    {
+      "id": "M36",
+      "what": "a failed webhook clears failedAt",
+      "edits": [
+        [
+          "const failedAt = role === \"failed\" && !on ? null : record.failedAt;",
+          "const failedAt = role === \"failed\" ? null : record.failedAt;"
+        ]
+      ]
+    },
+    {
+      "id": "M37",
+      "what": "an eject skips its read",
+      "edits": [
+        [
+          "return onRead(record, event.observed, now, t, (r) =>\n        decide(r, \"ejected\"",
+          "return onRead(record, { ...event.observed, readAt: Number.NEGATIVE_INFINITY }, now, t, (r) =>\n        decide(r, \"ejected\""
+        ]
+      ]
+    },
+    {
+      "id": "M38",
+      "what": "an eject marks the ref's head, not the head judged",
+      "edits": [
+        [
+          "decide(r, \"ejected\", { trigger: false, failed: true }, now, event.checksFailedAt, [",
+          "decide(r, \"ejected\", { trigger: false, failed: true }, now, event.checksFailedAt === null ? null : r.head, ["
+        ]
+      ]
+    },
+    {
+      "id": "M39",
+      "what": "an eject marks no head",
+      "edits": [
+        [
+          "decide(r, \"ejected\", { trigger: false, failed: true }, now, event.checksFailedAt, [",
+          "decide(r, \"ejected\", { trigger: false, failed: true }, now, null, ["
+        ]
+      ]
+    },
+    {
+      "id": "M40",
+      "what": "a drop skips its read",
+      "edits": [
+        [
+          "return onRead(record, event.observed, now, t, (r) =>\n        decide(r, \"dropped\"",
+          "return onRead(record, { ...event.observed, readAt: Number.NEGATIVE_INFINITY }, now, t, (r) =>\n        decide(r, \"dropped\""
+        ]
+      ]
+    },
+    {
+      "id": "M41",
+      "what": "a drop puts failed on",
+      "edits": [
+        [
+          "decide(r, \"dropped\", { trigger: false, failed: r.want.failed }, now, null, [\"trigger\"])",
+          "decide(r, \"dropped\", { trigger: false, failed: true }, now, null, [\"trigger\", \"failed\"])"
+        ]
+      ]
+    },
+    {
+      "id": "M42",
+      "what": "a drop takes failed off",
+      "edits": [
+        [
+          "decide(r, \"dropped\", { trigger: false, failed: r.want.failed }, now, null, [\"trigger\"])",
+          "decide(r, \"dropped\", { trigger: false, failed: false }, now, null, [\"trigger\", \"failed\"])"
+        ]
+      ]
+    },
+    {
+      "id": "M43",
+      "what": "a drop keeps failedAt",
+      "edits": [
+        [
+          "decide(r, \"dropped\", { trigger: false, failed: r.want.failed }, now, null, [\"trigger\"])",
+          "decide(r, \"dropped\", { trigger: false, failed: r.want.failed }, now, r.failedAt, [\"trigger\"])"
+        ]
+      ]
+    },
+    {
+      "id": "M44",
+      "what": "a join skips its read",
+      "edits": [
+        [
+          "return onRead(record, event.observed, now, t, (r) =>\n        decide(r, \"joined\"",
+          "return onRead(record, { ...event.observed, readAt: Number.NEGATIVE_INFINITY }, now, t, (r) =>\n        decide(r, \"joined\""
+        ]
+      ]
+    },
+    {
+      "id": "M45",
+      "what": "a join leaves failed on",
+      "edits": [
+        [
+          "decide(r, \"joined\", IN, now, null, [\"trigger\", \"failed\"])",
+          "decide(r, \"joined\", { trigger: true, failed: r.seen.failed }, now, null, [\"trigger\"])"
+        ]
+      ]
+    },
+    {
+      "id": "M46",
+      "what": "checks passed do nothing",
+      "edits": [
+        [
+          "return rest(decide(record, \"requeued\", IN, now, null, [\"trigger\", \"failed\"]));",
+          "return { record, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "M47",
+      "what": "checks of another head re-queue",
+      "edits": [
+        [
+          "if (!live(record) || !awaitsChecks(record) || event.head !== record.head) {",
+          "if (!live(record) || !awaitsChecks(record)) {"
+        ]
+      ]
+    },
+    {
+      "id": "M48",
+      "what": "checks re-queue a PR not awaiting them",
+      "edits": [
+        [
+          "if (!live(record) || !awaitsChecks(record) || event.head !== record.head) {",
+          "if (!live(record) || event.head !== record.head) {"
+        ]
+      ]
+    },
+    {
+      "id": "M49",
+      "what": "a re-queue keeps failedAt",
+      "edits": [
+        [
+          "return rest(decide(record, \"requeued\", IN, now, null, [\"trigger\", \"failed\"]));",
+          "return rest(decide(record, \"requeued\", IN, now, record.failedAt, [\"trigger\", \"failed\"]));"
+        ]
+      ]
+    },
+    {
+      "id": "M50",
+      "what": "checks failed do nothing",
+      "edits": [
+        [
+          "return { record: { ...record, failedAt: event.head }, say: [] };",
+          "return { record, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "M51",
+      "what": "a write does not rest",
+      "edits": [
+        [
+          "      return rest({\n        ...record,\n        seen: { ...record.seen, [role]: event.value },",
+          "      return ((x: MembershipRecord): Next => ({ record: x, say: [] }))({\n        ...record,\n        seen: { ...record.seen, [role]: event.value },"
+        ]
+      ]
+    },
+    {
+      "id": "M52",
+      "what": "a write moves want, not seen",
+      "edits": [
+        [
+          "        seen: { ...record.seen, [role]: event.value },\n        dirty:",
+          "        want: { ...record.want, [role]: event.value },\n        dirty:"
+        ]
+      ]
+    },
+    {
+      "id": "M53",
+      "what": "attempts stuck at 1",
+      "edits": [
+        ["const attempts = Math.min(record.attempts + 1, attemptsCap(t));", "const attempts = 1;"]
+      ]
+    },
+    {
+      "id": "M54",
+      "what": "a refusal retries at once",
+      "edits": [["nextAt: now + backoff(attempts, t)", "nextAt: 0"]]
+    },
+    {
+      "id": "M55",
+      "what": "a refusal never warned",
+      "edits": [
+        [
+          "return { record: { ...next, warned: true }, say: [\"refused\"] };",
+          "return { record: { ...next, warned: true }, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "M56",
+      "what": "a refusal warned every time",
+      "edits": [
+        ["if (attempts >= t.warnAfter && !record.warned) {", "if (attempts >= t.warnAfter) {"]
+      ]
+    },
+    {
+      "id": "M57",
+      "what": "a limit shortens the wait",
+      "edits": [["nextAt: Math.max(record.nextAt, event.until)", "nextAt: event.until"]]
+    },
+    {
+      "id": "M58",
+      "what": "in, not open",
+      "edits": [
+        ["if (observed.state !== \"open\" || !live(r)) return null;", "if (!live(r)) return null;"],
+        ["  if (o.state === \"closed\") return r === null ? null : closed(r, o.readAt);\n", ""]
+      ]
+    },
+    {
+      "id": "M59i",
+      "what": "failed on keeps it out (inverse; M59 is the Rust's)",
+      "edits": [
+        [
+          "if (!r.want.trigger || !r.seen.trigger || !shown(r)) return null;",
+          "if (!r.want.trigger || !r.seen.trigger || !shown(r) || r.want.failed) return null;"
+        ]
+      ]
+    },
+    {
+      "id": "M60",
+      "what": "in by the labels read",
+      "edits": [
+        [
+          "if (!r.want.trigger || !r.seen.trigger || !shown(r)) return null;",
+          "if (!observed.labels.trigger) return null;"
+        ]
+      ]
+    },
+    {
+      "id": "M61",
+      "what": "writes on a PR not open",
+      "edits": [
+        [
+          "if (!live(r) || observed.state !== \"open\" || now < r.nextAt) return [];",
+          "if (r === null || now < r.nextAt) return [];"
+        ]
+      ]
+    },
+    {
+      "id": "M62",
+      "what": "writes ignore the backoff",
+      "edits": [
+        [
+          "if (!live(r) || observed.state !== \"open\" || now < r.nextAt) return [];",
+          "if (!live(r) || observed.state !== \"open\") return [];"
+        ]
+      ]
+    },
+    {
+      "id": "M64",
+      "what": "awaitsChecks while wanted in",
+      "edits": [["  r.want.failed &&\n  !r.want.trigger;", "  r.want.failed;"]]
+    },
+    {
+      "id": "M65",
+      "what": "awaitsChecks at the failed head",
+      "edits": [["  r.head !== r.failedAt &&\n", ""]]
+    },
+    {
+      "id": "FRANK",
+      "what": "never re-queues, never says, never backs off, ignores writes, writes when not open, keeps bookkeeping",
+      "edits": [
+        [
+          "return rest(decide(record, \"requeued\", IN, now, null, [\"trigger\", \"failed\"]));",
+          "return { record, say: [] };"
+        ],
+        [
+          "return { record: { ...settled, said: true }, say: [\"requeued\"] };",
+          "return { record: { ...settled, said: true }, say: [] };"
+        ],
+        [
+          "return { record: { ...next, warned: true }, say: [\"refused\"] };",
+          "return { record: { ...next, warned: true }, say: [] };"
+        ],
+        ["nextAt: now + backoff(attempts, t)", "nextAt: 0"],
+        [
+          "    case \"written\": {\n      if (!live(record)) return { record, say: [] };",
+          "    case \"written\": {\n      if (true) return { record, say: [] };"
+        ],
+        [
+          "if (!live(r) || observed.state !== \"open\" || now < r.nextAt) return [];",
+          "if (r === null || now < r.nextAt) return [];"
+        ],
+        [
+          "  failedAt,\n  attempts: 0,\n  nextAt: 0,\n  said: false,\n  warned: false,\n});\n\nconst fresh",
+          "  failedAt,\n  attempts: r.attempts,\n  nextAt: r.nextAt,\n  said: r.said,\n  warned: r.warned,\n});\n\nconst fresh"
+        ]
+      ]
+    }
+  ],
+  "own": [
+    {
+      "id": "O01",
+      "what": "lag: the queue's write not a reason",
+      "edits": [["  (o.readAt < r.wroteAt[role] + t.settle ||\n    o.updatedAt", "  (o.updatedAt"]]
+    },
+    {
+      "id": "O02",
+      "what": "lag: an older updatedAt not a reason",
+      "edits": [["    o.updatedAt < known(r, role) ||\n", ""]]
+    },
+    {
+      "id": "O03",
+      "what": "lag: the same second within settle of a change not a reason",
+      "edits": [
+        [
+          " ||\n    (o.updatedAt === known(r, role) && o.readAt < r.changedAt[role] + t.settle));",
+          ");"
+        ]
+      ]
+    },
+    {
+      "id": "O04",
+      "what": "lag: every read of the same second",
+      "edits": [
+        [
+          "(o.updatedAt === known(r, role) && o.readAt < r.changedAt[role] + t.settle)",
+          "(o.updatedAt === known(r, role))"
+        ]
+      ]
+    },
+    {
+      "id": "O05",
+      "what": "against: any newer state, before the decision settled",
+      "edits": [
+        [
+          "if (against && !(o.updatedAt > known(r, role) && rebased(r, t))) continue;",
+          "if (against && !(o.updatedAt > known(r, role))) continue;"
+        ]
+      ]
+    },
+    {
+      "id": "O06",
+      "what": "against: settled, of any state",
+      "edits": [
+        [
+          "if (against && !(o.updatedAt > known(r, role) && rebased(r, t))) continue;",
+          "if (against && !rebased(r, t)) continue;"
+        ]
+      ]
+    },
+    {
+      "id": "O07",
+      "what": "against: only a label being written",
+      "edits": [
+        [
+          "const against = (queued(r) || r.dirty[role]) && o.labels[role] !== r.want[role];",
+          "const against = r.dirty[role] && o.labels[role] !== r.want[role];"
+        ]
+      ]
+    },
+    {
+      "id": "O08",
+      "what": "against: only a standing decision",
+      "edits": [
+        [
+          "const against = (queued(r) || r.dirty[role]) && o.labels[role] !== r.want[role];",
+          "const against = queued(r) && o.labels[role] !== r.want[role];"
+        ]
+      ]
+    },
+    {
+      "id": "O09",
+      "what": "against: never",
+      "edits": [["if (against && !(o.updatedAt > known(r, role) && rebased(r, t))) continue;", ""]]
+    },
+    {
+      "id": "O10",
+      "what": "rebased: the decision only, not the writes",
+      "edits": [
+        [
+          "r.knownAt > Math.max(r.decidedAt, r.wroteAt.trigger, r.wroteAt.failed) + t.settle;",
+          "r.knownAt > r.decidedAt + t.settle;"
+        ]
+      ]
+    },
+    {
+      "id": "O11",
+      "what": "rebased: no settle",
+      "edits": [
+        [
+          "r.knownAt > Math.max(r.decidedAt, r.wroteAt.trigger, r.wroteAt.failed) + t.settle;",
+          "r.knownAt > Math.max(r.decidedAt, r.wroteAt.trigger, r.wroteAt.failed);"
+        ]
+      ]
+    },
+    {
+      "id": "O12",
+      "what": "observe: a read older than asOf applied",
+      "edits": [["  if (r !== null && o.readAt < r.asOf) return r;\n", ""]]
+    },
+    {
+      "id": "O13",
+      "what": "observe: knownAt from every read",
+      "edits": [
+        ["knownAt: o.updatedAt >= r.readUpdatedAt ? o.readAt : r.knownAt,", "knownAt: o.readAt,"]
+      ]
+    },
+    {
+      "id": "O14",
+      "what": "observe: readUpdatedAt goes back",
+      "edits": [
+        ["readUpdatedAt: Math.max(r.readUpdatedAt, o.updatedAt),", "readUpdatedAt: o.updatedAt,"]
+      ]
+    },
+    {
+      "id": "O15",
+      "what": "observe: changedAt not kept",
+      "edits": [["    changedAt[role] = o.readAt;\n", ""]]
+    },
+    {
+      "id": "O16",
+      "what": "decide: a label being written stays dirty under a new want",
+      "edits": [
+        [
+          "trigger: writes.includes(\"trigger\") || (r.dirty.trigger && want.trigger === r.want.trigger),",
+          "trigger: writes.includes(\"trigger\") || r.dirty.trigger,"
+        ]
+      ]
+    },
+    {
+      "id": "O17",
+      "what": "decide: a new decision forgets the writes pending",
+      "edits": [
+        [
+          "trigger: writes.includes(\"trigger\") || (r.dirty.trigger && want.trigger === r.want.trigger),\n    failed: writes.includes(\"failed\") || (r.dirty.failed && want.failed === r.want.failed),",
+          "trigger: writes.includes(\"trigger\"),\n    failed: writes.includes(\"failed\"),"
+        ]
+      ]
+    },
+    {
+      "id": "O18",
+      "what": "decide: decidedAt not moved",
+      "edits": [
+        [
+          "decidedAt: writes.length > 0 ? Math.max(r.decidedAt, asOf) : r.decidedAt,",
+          "decidedAt: r.decidedAt,"
+        ]
+      ]
+    },
+    {
+      "id": "O19",
+      "what": "decide: asOf not moved",
+      "edits": [["  asOf: Math.max(r.asOf, asOf),\n  decidedAt", "  asOf: r.asOf,\n  decidedAt"]]
+    },
+    {
+      "id": "O20",
+      "what": "shown: always",
+      "edits": [
+        [
+          "  (r.why !== \"requeued\" && r.why !== \"joined\") || same(r.want, r.seen);",
+          "  true || same(r.want, r.seen);"
+        ]
+      ]
+    },
+    {
+      "id": "O21",
+      "what": "shown: not for a join",
+      "edits": [
+        [
+          "  (r.why !== \"requeued\" && r.why !== \"joined\") || same(r.want, r.seen);",
+          "  r.why !== \"requeued\" || same(r.want, r.seen);"
+        ]
+      ]
+    },
+    {
+      "id": "O22",
+      "what": "inQueue: the trigger wanted, not seen",
+      "edits": [
+        [
+          "if (!r.want.trigger || !r.seen.trigger || !shown(r)) return null;",
+          "if (!r.want.trigger || !shown(r)) return null;"
+        ]
+      ]
+    },
+    {
+      "id": "O23",
+      "what": "inQueue: a fork unpinned",
+      "edits": [
+        [
+          "  if (r.fork && !pinned(r)) return null;\n  return observed.base;",
+          "  return observed.base;"
+        ]
+      ]
+    },
+    {
+      "id": "O24",
+      "what": "pinned: any pin",
+      "edits": [["r.pin !== null && r.head === r.pin;", "r.pin !== null;"]]
+    },
+    {
+      "id": "O25",
+      "what": "checkPin: never lets go",
+      "edits": [
+        [
+          "if (now - since < t.pinWait) return { ...r, unpinnedSince: since };",
+          "if (true) return { ...r, unpinnedSince: since };"
+        ]
+      ]
+    },
+    {
+      "id": "O26",
+      "what": "checkPin: the wait starts again each time",
+      "edits": [["const since = r.unpinnedSince ?? now;", "const since = now;"]]
+    },
+    {
+      "id": "O27",
+      "what": "closed: the retry mark not kept",
+      "edits": [["  r.failedAt === null\n    ? null\n", "  true\n    ? null\n"]]
+    },
+    {
+      "id": "O28",
+      "what": "closed: the record kept live",
+      "edits": [["    : { ...r, why: \"closed\", asOf:", "    : { ...r, asOf:"]]
+    },
+    {
+      "id": "O29",
+      "what": "reopened: the retry mark lost",
+      "edits": [
+        ["  failedAt: o.labels.failed ? (before?.failedAt ?? null) : null,", "  failedAt: null,"]
+      ]
+    },
+    {
+      "id": "O30",
+      "what": "observe: a closed record not new on reopen",
+      "edits": [
+        [
+          "  if (r === null || r.why === \"closed\") return fresh(o, r);",
+          "  if (r === null) return fresh(o, r);"
+        ]
+      ]
+    },
+    {
+      "id": "O31",
+      "what": "headRead: a ref read of the same instant taken",
+      "edits": [["event.readAt <= record.headAt", "event.readAt < record.headAt"]]
+    },
+    {
+      "id": "O32",
+      "what": "revert: failed always put back",
+      "edits": [["const failed = record.seen.failed;", "const failed = true;"]]
+    },
+    {
+      "id": "O33",
+      "what": "revert: the trigger always written",
+      "edits": [
+        [
+          "const writes: Array<Role> = record.seen.trigger || record.dirty.trigger ? [\"trigger\"] : [];",
+          "const writes: Array<Role> = [\"trigger\"];"
+        ]
+      ]
+    },
+    {
+      "id": "O34",
+      "what": "revert: on the first head",
+      "edits": [
+        [
+          "const moved = record.head !== null && event.head !== record.head;",
+          "const moved = event.head !== record.head;"
+        ]
+      ]
+    },
+    {
+      "id": "O35",
+      "what": "webhook: against a standing decision, believed",
+      "edits": [
+        [
+          "        (queued(record) || record.dirty[role]) &&\n        record.want[role] !== on &&\n        !rebased(record, t)\n",
+          "        false\n"
+        ]
+      ]
+    },
+    {
+      "id": "O36",
+      "what": "webhook: changedAt not moved",
+      "edits": [
+        [
+          "changedAt: { ...record.changedAt, [role]: Math.max(record.changedAt[role], now) },",
+          "changedAt: record.changedAt,"
+        ]
+      ]
+    },
+    {
+      "id": "O37",
+      "what": "webhook: hookUpdatedAt not moved",
+      "edits": [
+        ["        hookUpdatedAt: { ...record.hookUpdatedAt, [role]: event.updatedAt },\n", ""]
+      ]
+    },
+    {
+      "id": "O38",
+      "what": "webhook: on a PR not open",
+      "edits": [["      if (!live(record) || !event.open) {\n", "      if (!live(record)) {\n"]]
+    },
+    {
+      "id": "O39",
+      "what": "webhook: no pin",
+      "edits": [
+        ["if (on && role === \"trigger\" && record.fork) r = { ...r, pin: event.head };", ""]
+      ]
+    },
+    {
+      "id": "O40",
+      "what": "written: dirty cleared whatever was written",
+      "edits": [
+        [
+          "dirty: { ...record.dirty, [role]: record.dirty[role] && event.value !== record.want[role] },",
+          "dirty: { ...record.dirty, [role]: false },"
+        ]
+      ]
+    },
+    {
+      "id": "O41",
+      "what": "written: dirty never cleared",
+      "edits": [
+        [
+          "dirty: { ...record.dirty, [role]: record.dirty[role] && event.value !== record.want[role] },",
+          "dirty: record.dirty,"
+        ]
+      ]
+    },
+    {
+      "id": "O42",
+      "what": "written: wroteAt not kept",
+      "edits": [["        wroteAt: { ...record.wroteAt, [role]: now },\n", ""]]
+    },
+    {
+      "id": "O43",
+      "what": "written: refusals not ended",
+      "edits": [
+        [
+          "        // A write GitHub took ends the refusals in a row.\n        attempts: 0,\n        nextAt: 0,\n",
+          ""
+        ]
+      ]
+    },
+    {
+      "id": "O44",
+      "what": "refused: attempts uncapped",
+      "edits": [
+        [
+          "const attempts = Math.min(record.attempts + 1, attemptsCap(t));",
+          "const attempts = record.attempts + 1;"
+        ]
+      ]
+    },
+    {
+      "id": "O45",
+      "what": "awaitsChecks: a closed record",
+      "edits": [["  r.why !== \"closed\" &&\n  r.failedAt !== null", "  r.failedAt !== null"]]
+    },
+    {
+      "id": "O46",
+      "what": "prunable: a decision of the queue's",
+      "edits": [["  r.why === \"person\" &&\n  written(r) &&", "  written(r) &&"]]
+    },
+    {
+      "id": "O47",
+      "what": "prunable: unwritten",
+      "edits": [["  r.why === \"person\" &&\n  written(r) &&", "  r.why === \"person\" &&"]]
+    },
+    {
+      "id": "O48",
+      "what": "prunable: want not seen",
+      "edits": [["  written(r) &&\n  same(r.want, r.seen) &&", "  written(r) &&"]]
+    },
+    {
+      "id": "O49",
+      "what": "prunable: wanted in",
+      "edits": [["  same(r.want, r.seen) &&\n  !r.want.trigger &&", "  same(r.want, r.seen) &&"]]
+    },
+    {
+      "id": "O50",
+      "what": "prunable: with a retry mark",
+      "edits": [["  !r.want.trigger &&\n  r.failedAt === null &&", "  !r.want.trigger &&"]]
+    },
+    {
+      "id": "O51",
+      "what": "prunable: unsettled",
+      "edits": [["  now >=\n    Math.max(r.asOf,", "  now + 1e15 >=\n    Math.max(r.asOf,"]]
+    },
+    {
+      "id": "O52",
+      "what": "rest: before written",
+      "edits": [
+        [
+          "if (r === null || r.why === \"closed\" || !written(r) || !same(r.want, r.seen)) {",
+          "if (r === null || r.why === \"closed\" || !same(r.want, r.seen)) {"
+        ]
+      ]
+    },
+    {
+      "id": "O53",
+      "what": "rest: before GitHub shows it",
+      "edits": [
+        [
+          "if (r === null || r.why === \"closed\" || !written(r) || !same(r.want, r.seen)) {",
+          "if (r === null || r.why === \"closed\" || !written(r)) {"
+        ]
+      ]
+    },
+    {
+      "id": "O54",
+      "what": "onRead: a decision on a PR not open",
+      "edits": [
+        [
+          "if (o.state !== \"open\" || !live(r)) return { record: r, say: [] };\n  return rest(checkPin(then(r)",
+          "if (!live(r)) return { record: r, say: [] };\n  return rest(checkPin(then(r)"
+        ]
+      ]
+    },
+    {
+      "id": "O55",
+      "what": "a decision keeps the last decision's time as asOf",
+      "edits": [
+        [
+          "  asOf: Math.max(r.asOf, asOf),\n  decidedAt: writes.length > 0 ? Math.max(r.decidedAt, asOf) : r.decidedAt,",
+          "  asOf: Math.max(r.asOf, asOf),\n  decidedAt: Math.max(r.decidedAt, asOf),"
+        ]
+      ]
+    },
+    {
+      "id": "O56",
+      "what": "limited: on a closed record",
+      "edits": [
+        [
+          "    case \"limited\": {\n      if (!live(record)) return { record, say: [] };",
+          "    case \"limited\": {\n      if (record === null) return { record, say: [] };"
+        ]
+      ]
+    },
+    {
+      "id": "O57",
+      "what": "checks: on a closed record",
+      "edits": [
+        [
+          "if (!live(record) || !awaitsChecks(record) || event.head",
+          "if (record === null || !awaitsChecks(record) || event.head"
+        ]
+      ]
+    },
+    {
+      "id": "O58",
+      "what": "fork pushed off its pin: not dropped at once",
+      "edits": [
+        ["if (moved && record.fork && record.want.trigger && pinned(record)) {", "if (false) {"]
+      ]
+    },
+    {
+      "id": "O59",
+      "what": "revert: a dirty trigger write not repeated",
+      "edits": [
+        [
+          "record.seen.trigger || record.dirty.trigger ? [\"trigger\"]",
+          "record.seen.trigger ? [\"trigger\"]"
+        ]
+      ]
+    },
+    {
+      "id": "O60",
+      "what": "known: a webhook's time counts for both labels",
+      "edits": [
+        [
+          "Math.max(r.readUpdatedAt, r.hookUpdatedAt[role])",
+          "Math.max(r.readUpdatedAt, r.hookUpdatedAt.trigger, r.hookUpdatedAt.failed)"
+        ]
+      ]
+    },
+    {
+      "id": "O61",
+      "what": "known: webhooks' times ignored",
+      "edits": [["Math.max(r.readUpdatedAt, r.hookUpdatedAt[role])", "r.readUpdatedAt"]]
+    },
+    {
+      "id": "O62",
+      "what": "first sight keeps the retry mark with failed off",
+      "edits": [
+        [
+          "failedAt: o.labels.failed ? (before?.failedAt ?? null) : null,",
+          "failedAt: before?.failedAt ?? null,"
+        ]
+      ]
+    },
+    {
+      "id": "O63",
+      "what": "failed taken off a closed PR keeps the retry mark",
+      "edits": [
+        [
+          "        if (event.role !== \"failed\" || event.kind !== \"unlabeled\") return { record, say: [] };\n",
+          "        return { record, say: [] };\n"
+        ]
+      ]
+    }
+  ]
+}

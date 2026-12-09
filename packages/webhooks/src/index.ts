@@ -31,6 +31,7 @@ export {
   PRUNE_LIMIT,
   REDELIVER_LIMIT,
   RUN_BUDGET,
+  SWEEP_PAGES,
   SweepFailed,
   type Swept,
   sweep,

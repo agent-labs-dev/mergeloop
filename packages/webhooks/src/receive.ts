@@ -197,13 +197,11 @@ export const receive = (
     if (Result.isFailure(secret.value)) return failed(secret.value.failure.reason);
     if (Option.isNone(secret.value.success)) return { _tag: "NotSetUp", status: 404 } as const;
 
-    // WebCrypto and the scan: bounded work that cannot hang, still within the deadline.
-    const r = yield* read(secret.value.success.value, headers, body).pipe(
-      Effect.timeoutOption(Duration.millis(Math.max(0, yield* left))),
-    );
-    if (Option.isNone(r)) return yield* outOfTime;
-    if (!isDispatch(r.value)) return r.value;
+    // WebCrypto and the scan: work that cannot hang, and a synchronous scan no timeout could cut.
+    // What time it takes comes out of what is left for the dispatch.
+    const r = yield* read(secret.value.success.value, headers, body);
+    if (!isDispatch(r)) return r;
 
-    const outcome = yield* bounded(dispatch(r.value), yield* left);
+    const outcome = yield* bounded(dispatch(r), yield* left);
     return Option.isSome(outcome) ? outcome.value : yield* outOfTime;
   });

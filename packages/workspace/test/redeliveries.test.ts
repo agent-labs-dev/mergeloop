@@ -144,6 +144,7 @@ describe("Redeliveries", () => {
       // The newer failure of `b`, then an older success of it: `b` stays pending, at 20.
       yield* r.take([delivery(20, "b", 500)], T0, 10);
       yield* r.take([delivery(10, "b", 204)], T0, 10);
+      expect(yield* r.last).toEqual(Option.some(20));
       expect((yield* r.take([], T0, 10)).redeliver).toEqual([{ guid: "b", id: 20 }]);
       // An older failure of `b`: its row stays at 20.
       yield* r.take([delivery(5, "b", 500)], T0, 10);

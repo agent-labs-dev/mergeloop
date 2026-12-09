@@ -73,6 +73,8 @@ export class State {
    * snapshot is two queries, of the trigger label and of the failed one, each of which may lag.
    */
   frozen = new Map<PrNumber, [Pr, number, "both" | "labeled" | "failed"]>();
+  /** A stack's layers as a lagging read lists them, for this many reads. */
+  staleStacks = new Map<PrNumber, [Array<PrNumber>, number]>();
   /** The next snapshots list their PRs in reverse order: GitHub promises none. */
   unsortedSnapshots = 0;
   /** The pull ref lags behind a branch update for this many reads, as GitHub's may for 30s. */
@@ -669,11 +671,17 @@ export class Fake {
         }),
       // The open layers only, as the seam's contract has it: merged and closed ones are left out.
       stackLayers: (_, stack) =>
-        ok(() =>
-          (s.stacks.get(stack) ?? []).filter(
+        ok(() => {
+          const stale = s.staleStacks.get(stack);
+          if (stale !== undefined) {
+            stale[1] -= 1;
+            if (stale[1] <= 0) s.staleStacks.delete(stack);
+            return [...stale[0]];
+          }
+          return (s.stacks.get(stack) ?? []).filter(
             (n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN",
-          ),
-        ),
+          );
+        }),
       branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
       pullHead: (_, number) =>
         ok(() => {

@@ -205,6 +205,38 @@ describe("a stack as one unit", () => {
     );
   });
 
+  // Every layer gets `failed` before any loses the trigger: a refusal of the second layer's
+  // `failed` leaves every layer labeled, so the step tried again ejects the stack whole.
+  it.effect("aStackEjectionWhoseSecondFailedLabelIsRefusedIsEjectedWhole", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.config = Option.some(FAILING_CI);
+        s.addStack(10, [1, 2], [1, 2]);
+        s.required = ["ci"];
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+      }),
+    );
+    let adds = 0;
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        if (name === "addLabel" && args[2] === FAILED && ++adds === 2) {
+          run.gh.state.failNext.push("addLabel");
+        }
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10 * MIN);
+        expect(yield* exits(run)).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([FAILED]);
+      }),
+    );
+  });
+
   it.effect("aMergeOfAStackTakesFailedOffEveryLayer", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -362,6 +394,72 @@ describe("a stack as one unit", () => {
           [10, [1, 2], [1, 2]],
         ]);
         expect(Option.isSome(yield* (yield* RepoStore).labelHead(1, "anything"))).toBe(false);
+      }),
+    );
+  });
+
+  // The fork stack the Rust's sync ejects is a tick's to eject: not while another PR's job runs.
+  it.effect("aForkStackLabeledWhileAJobRunsIsEjectedByATickAfterTheJob", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(5);
+        s.checksOn.set("pr-5-r1", new Map([["ci", "Pending"]]));
+      }),
+    );
+    run.at(MIN, (s) => {
+      s.addStack(10, [1, 2], [1]);
+      s.pr(2).isCrossRepository = true;
+    });
+    run.at(5 * MIN, (s) => {
+      s.checksOn.set("pr-5-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10 * MIN);
+        expect(yield* exits(run)).toEqual([
+          [5, "merged"],
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+      }),
+    );
+  });
+
+  it.effect("aStacksLayersLeaveWithTheirOwnTitles", () => {
+    const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.exits()).toEqual([
+          [1, "merged", "PR 1"],
+          [2, "merged", "PR 2"],
+        ]);
+      }),
+    );
+  });
+
+  // A read that lists a merged layer still in its stack takes the stack in no lane.
+  it.effect("aStackReadWithALayerTheQueueMergedIsNotLabeledOrQueued", () => {
+    const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.merged()).toEqual([1, 2]);
+        // A layer stacked on the merged ones, labeled; the stack's list lags behind the merge.
+        const s = run.gh.state;
+        s.addPr(3);
+        s.pr(3).baseRefName = "pr-2";
+        s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
+        s.stacks.get(10)?.push(3);
+        s.staleStacks.set(10, [[1, 2, 3], 2]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.gh.writes("addLabel")).toEqual([[1, TRIGGER]]);
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
       }),
     );
   });

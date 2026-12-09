@@ -3,13 +3,15 @@ export * as Call from "./Call.ts";
 export * as Json from "./Json.ts";
 export * as Listing from "./Listing.ts";
 export {
-  appWithoutMcp,
   bearerOf,
   Dispatch,
+  handlersWithoutMcp,
   INSTRUCTIONS,
   layer,
+  McpAuth,
   type McpOptions,
   make,
+  serving,
   TOOLS,
   toolList,
   VERSIONS,

@@ -10,22 +10,38 @@ import { toolsOf } from "@mergeloop/api";
 import * as Errors from "@mergeloop/api/errors";
 import { HandlersLive, McpHandlers, notImplemented } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
-import { Auth, AuthConfig, type Caller, refusalReply, toResponse } from "@mergeloop/auth";
+import {
+  Auth,
+  AuthConfig,
+  type AuthError,
+  type Caller,
+  refusalReply,
+  toResponse,
+} from "@mergeloop/auth";
 import { Str } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import {
-  type HttpClientRequest,
+  HttpClientRequest,
   HttpRouter,
+  HttpServerError,
   HttpServerRequest,
   HttpServerResponse,
 } from "effect/http";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { callError, fromRoute, type RouteAnswer, result, toolRequest } from "./Call.ts";
+import {
+  callError,
+  fromRoute,
+  type RouteAnswer,
+  type RouteInput,
+  result,
+  toolRequest,
+} from "./Call.ts";
 import { stringify } from "./Json.ts";
 import { listing } from "./Listing.ts";
 
@@ -43,29 +59,76 @@ export const toolList = (): unknown => ({
   tools: TOOLS.map(({ endpoint, tool }) => listing(endpoint, tool)),
 });
 
-/** The routes, called in this process: what a tool call goes through. */
+/** What `serve` leaves in context for a group: its handlers, and a route for each, in one order. */
+interface GroupService {
+  readonly routes: ReadonlyArray<HttpRouter.Route<unknown, unknown>>;
+  readonly handlers: ReadonlyMap<string, { readonly endpoint: HttpApiEndpoint.Top }>;
+}
+
+const GROUPS = Object.values(RoutesApi.groups as unknown as Record<string, HttpApiGroup.Top>);
+
+/** The endpoint's group: by identity, as the table holds it. */
+const groupOf = (endpoint: HttpApiEndpoint.Top): HttpApiGroup.Top | undefined =>
+  GROUPS.find((g) => Object.values(g.endpoints).includes(endpoint));
+
+/** The Rust's `oneshot` of a route that is not there: a 404 with nothing in it. */
+const NOT_FOUND: RouteAnswer = { status: 404, text: "", refusal: undefined, retryAfter: undefined };
+
+/**
+ * A tool's route, called in this process: the tool's endpoint, by identity, and no other. It runs
+ * the route `HttpApiBuilder.group` built for that endpoint (its middlewares, its decoding, its
+ * handler) with the call's path parameters, query and body handed over already separated, so no
+ * argument is ever parsed as a URL or matched by a router. The request it reads carries the
+ * caller's token, the body, and the endpoint's own path template as its URL.
+ */
 export class Dispatch extends Context.Service<
   Dispatch,
-  { readonly call: (request: HttpClientRequest.HttpClientRequest) => Effect.Effect<RouteAnswer> }
+  { readonly call: (input: RouteInput) => Effect.Effect<RouteAnswer> }
 >()("@mergeloop/mcp/Dispatch") {
   /**
-   * `app`'s routes as one handler. `app` is `RoutesApi` with its handlers and middleware, built
-   * without MCP's own routes, which no tool calls.
+   * Over `handlers`: the group layers of `RoutesApi` (`HandlersLive` with its ports), built once.
+   * MCP's own routes are left out, as no tool calls them.
    */
-  static readonly fromApp = <E, R>(app: Layer.Layer<never, E, R>) =>
+  static readonly fromHandlers = <A, E, R>(handlers: Layer.Layer<A, E, R>) =>
     Layer.effect(
       Dispatch,
       Effect.gen(function* () {
-        const handler = yield* HttpRouter.toHttpEffect(app);
+        const context = yield* Layer.build(handlers);
+        const routeOf = (endpoint: HttpApiEndpoint.Top) => {
+          const group = groupOf(endpoint);
+          if (group === undefined) return undefined;
+          // As `HttpApiBuilder.layer` finds a group's routes: by the group's key.
+          const service = context.mapUnsafe.get(group.key) as GroupService | undefined;
+          if (service === undefined) return undefined;
+          const index = [...service.handlers.keys()].indexOf(endpoint.identifier);
+          const route = service.routes[index];
+          // The route is this endpoint's own: built from it, for its method.
+          return service.handlers.get(endpoint.identifier)?.endpoint === endpoint &&
+            route?.method === endpoint.method
+            ? route
+            : undefined;
+        };
         return Dispatch.of({
-          call: (request) =>
+          call: (input) =>
             Effect.gen(function* () {
+              const route = routeOf(input.endpoint);
+              if (route === undefined) return NOT_FOUND;
               let refusal: Errors.Refusal | undefined;
-              const response = yield* handler.pipe(
+              const headers: Record<string, string> = { authorization: input.authorization };
+              let client = HttpClientRequest.make(input.endpoint.method as "GET")(
+                `http://mergeloop${input.endpoint.path}`,
+                { headers },
+              );
+              if (input.body !== undefined) {
+                client = HttpClientRequest.bodyText(client, input.body, "application/json");
+              }
+              const response = yield* route.handler.pipe(
                 Effect.provideService(
                   HttpServerRequest.HttpServerRequest,
-                  HttpServerRequest.fromClientRequest(request),
+                  HttpServerRequest.fromClientRequest(client),
                 ),
+                Effect.provideService(HttpServerRequest.ParsedSearchParams, input.query),
+                Effect.provideService(HttpRouter.RouteContext, { params: input.params, route }),
                 Effect.provideService(
                   Errors.RefusalSlot,
                   Errors.RefusalSlot.of({
@@ -74,9 +137,15 @@ export class Dispatch extends Context.Service<
                     },
                   }),
                 ),
+                // As the server answers a failure it was not given an answer for.
+                Effect.catchCause((cause) =>
+                  Effect.map(HttpServerError.causeResponse(cause), ([r]) => r),
+                ),
                 Effect.scoped,
               );
-              const text = yield* HttpServerResponse.toClientResponse(response, { request }).text;
+              const text = yield* HttpServerResponse.toClientResponse(response, {
+                request: client,
+              }).text;
               return {
                 status: response.status,
                 text,
@@ -89,23 +158,11 @@ export class Dispatch extends Context.Service<
     );
 }
 
-/**
- * `RoutesApi` served with `ports`' handlers, MCP's routes left out: the app `Dispatch` calls.
- * Needs the middlewares' layers and the platform, as the Worker's own app does.
- */
-export const appWithoutMcp = HttpApiBuilder.layer(RoutesApi).pipe(
-  Layer.provide(HandlersLive),
-  Layer.provide(notImplemented("mcp")),
-);
+/** The groups' handlers `Dispatch` runs: every group of `RoutesApi`, MCP's answering 501. */
+export const handlersWithoutMcp = HandlersLive.pipe(Layer.provide(notImplemented("mcp")));
 
 const text = (status: number, body: string, headers: Record<string, string> = {}) =>
   HttpServerResponse.text(body, { status, headers });
-
-/** axum's `Json` takes `application/json` or any `+json` type. */
-const isJson = (contentType: string | undefined): boolean => {
-  const essence = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  return essence === "application/json" || /^application\/[^/\s]+\+json$/.test(essence);
-};
 
 /** The bearer token of `Authorization: Bearer <token>`, trimmed: `None` without one. */
 export const bearerOf = (authorization: string | undefined): Option.Option<string> => {
@@ -117,6 +174,29 @@ export const bearerOf = (authorization: string | undefined): Option.Option<strin
 const isObject = (u: unknown): u is Record<string, unknown> =>
   typeof u === "object" && u !== null && !Array.isArray(u);
 
+/** What the server asks of auth: who a bearer token is, and where users reach MergeLoop. */
+export class McpAuth extends Context.Service<
+  McpAuth,
+  {
+    /** `bearer_caller`: `None` when the token is neither a session nor a GitHub token. */
+    readonly bearerCaller: (
+      bearer: Redacted.Redacted<string>,
+    ) => Effect.Effect<Option.Option<Caller>, AuthError>;
+    /** Where the sign-in's metadata is: `{publicUrl}/.well-known/…`. */
+    readonly publicUrl: string;
+  }
+>()("@mergeloop/mcp/McpAuth") {
+  /** From `@mergeloop/auth`'s `Auth` and `AuthConfig`. */
+  static readonly layer: Layer.Layer<McpAuth, never, Auth | AuthConfig> = Layer.effect(
+    McpAuth,
+    Effect.gen(function* () {
+      const auth = yield* Auth;
+      const config = yield* AuthConfig;
+      return McpAuth.of({ bearerCaller: auth.bearerCaller, publicUrl: config.publicUrl });
+    }),
+  );
+}
+
 /** Options of the server: what `initialize` says of it. */
 export interface McpOptions {
   /** `serverInfo.version`: the Rust says its crate's, `0.1.0`. */
@@ -126,8 +206,7 @@ export interface McpOptions {
 /** The MCP routes' handlers, as `McpHandlers` is the port of. */
 export const make = (options: McpOptions) =>
   Effect.gen(function* () {
-    const auth = yield* Auth;
-    const config = yield* AuthConfig;
+    const auth = yield* McpAuth;
     const dispatch = yield* Dispatch;
 
     /** Points an MCP client at the sign-in (RFC 9728), and anyone else at the header. */
@@ -135,7 +214,7 @@ export const make = (options: McpOptions) =>
       401,
       "Sign in, or pass a GitHub token: `Authorization: Bearer <token>`.",
       {
-        "www-authenticate": `Bearer resource_metadata="${config.publicUrl}/.well-known/oauth-protected-resource/mcp"`,
+        "www-authenticate": `Bearer resource_metadata="${auth.publicUrl}/.well-known/oauth-protected-resource/mcp"`,
       },
     );
 
@@ -179,8 +258,8 @@ export const make = (options: McpOptions) =>
     const post = (request: HttpServerRequest.HttpServerRequest) =>
       Effect.gen(function* () {
         // axum's `Json` extractor runs before the handler, so a body it refuses is refused first.
-        if (!isJson(request.headers["content-type"])) {
-          return text(415, "Expected request with `Content-Type: application/json`");
+        if (!Errors.isJsonContentType(request.headers["content-type"])) {
+          return text(415, Errors.JSON_CONTENT_TYPE);
         }
         const raw = yield* Effect.orDie(request.text);
         let message: unknown;
@@ -233,3 +312,14 @@ export const make = (options: McpOptions) =>
 
 /** The MCP routes' port. */
 export const layer = (options: McpOptions) => Layer.effect(McpHandlers, make(options));
+
+/**
+ * Every group's routes, MCP's answered by this server and its tools by `Dispatch`: what the Worker
+ * mounts under `HttpApiBuilder.layer(RoutesApi)`. Needs every other port, the middlewares'
+ * layers, and `McpAuth`.
+ */
+export const serving = (options: McpOptions) =>
+  HandlersLive.pipe(
+    Layer.provide(layer(options)),
+    Layer.provide(Dispatch.fromHandlers(handlersWithoutMcp)),
+  );

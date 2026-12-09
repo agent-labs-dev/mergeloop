@@ -1,9 +1,11 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
+import { ModelProviders } from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
@@ -18,6 +20,7 @@ import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
 import {
+  bindingsForStack,
   DEV_SECRET_KEY,
   instanceDefaultsForStack,
   secretKeyAtRuntime,
@@ -47,13 +50,22 @@ const serve = (
     readonly devRoutes?: boolean;
     readonly workspaces?: Layer.Layer<Workspaces>;
     readonly queues?: Layer.Layer<RepoQueues>;
+    /** The Worker's bindings, as `Config` reads them. */
+    readonly env?: Record<string, string>;
   } = {},
 ) => {
   const services = Layer.mergeAll(
     handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
     options.workspaces ?? Workspaces.layerMemory(3),
     options.queues ?? RepoQueues.layerMemory,
-  ).pipe(Layer.provideMerge(Layer.fresh(stores)));
+  ).pipe(
+    Layer.provideMerge(Layer.fresh(stores)),
+    Layer.provide(
+      options.env === undefined
+        ? Layer.empty
+        : ConfigProvider.layer(ConfigProvider.fromEnv({ env: options.env })),
+    ),
+  );
   const { handler, dispose } = HttpRouter.toWebHandler(
     ApiLive({ devRoutes: options.devRoutes ?? false }).pipe(
       Layer.provide(services),
@@ -209,6 +221,80 @@ describe("the secrets", () => {
     expect(exit._tag).toBe("Failure");
     expect(String(exit)).toContain("MERGELOOP_SECRET_KEY");
     expect(String(exit)).not.toContain("not-a-key");
+  });
+});
+
+describe("the Worker's wiring", () => {
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+
+  it("binds the dev routes' switch always, false on a deploy, and the secrets as secrets", () => {
+    const deploy = run(bindingsForStack(false), {
+      MERGELOOP_PUBLIC_URL: "https://mergeloop.ai",
+      MERGELOOP_SECRET_KEY: KEY,
+      MERGELOOP_SETUP_TOKEN: "a-setup-token-of-thirty-two-chars-or-more",
+      MERGELOOP_EFFORT: "high",
+    });
+    if (Result.isFailure(deploy)) throw new Error(String(deploy.failure));
+    const b = deploy.success;
+    expect(b.MERGELOOP_DEV_ROUTES).toBe("false");
+    expect(b.MERGELOOP_PUBLIC_URL).toBe("https://mergeloop.ai");
+    expect(Redacted.isRedacted(b.MERGELOOP_SECRET_KEY)).toBe(true);
+    expect(Redacted.isRedacted(b.MERGELOOP_SETUP_TOKEN)).toBe(true);
+    expect(b.MERGELOOP_EFFORT).toBe("high");
+    const dev = run(bindingsForStack(true), {});
+    if (Result.isFailure(dev)) throw new Error(String(dev.failure));
+    expect(dev.success.MERGELOOP_DEV_ROUTES).toBe("true");
+    expect("MERGELOOP_SETUP_TOKEN" in dev.success).toBe(false);
+  });
+
+  it("keeps the key a dev stack's deployer supplied, over its own", () => {
+    const given = run(secretKeyForStack(true), { MERGELOOP_SECRET_KEY: KEY });
+    expect(Result.map(given, Redacted.value)).toEqual(Result.succeed(KEY));
+  });
+
+  it("reads the setup token running: the right one unlocks setup", async () => {
+    const token = "a-setup-token-of-thirty-two-chars-or-more";
+    const post = serve({ env: { MERGELOOP_SETUP_TOKEN: token } });
+    const unlock = (t: string) =>
+      post("/api/setup/unlock", "POST", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: t }),
+      });
+    expect((await unlock("not it")).status).toBe(403);
+    const right = await unlock(token);
+    expect(right.status).toBe(204);
+    expect(right.headers.getSetCookie()[0]).toMatch(/^mp_session=/);
+    expect(
+      (
+        await serve()("/api/setup/unlock", "POST", {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token }),
+        })
+      ).status,
+    ).toBe(409);
+  });
+
+  it("binds the model providers as not ported: each call is 501", async () => {
+    const providers = await Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(
+          Layer.build(
+            handlerServices({
+              publicUrl: "https://mergeloop.test",
+              secretKey: Redacted.make(KEY),
+            }).pipe(Layer.provideMerge(Layer.fresh(stores))),
+          ),
+          (context) => Effect.succeed(Context.get(context, ModelProviders)),
+        ),
+      ),
+    );
+    const failed = await Effect.runPromise(Effect.flip(providers.startChatGpt));
+    expect(failed._tag).toBe("NotImplemented");
   });
 });
 

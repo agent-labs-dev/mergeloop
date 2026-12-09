@@ -7,7 +7,8 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
+import { PUBLIC_URL, publicUrlForStack } from "./PublicUrl.ts";
 
 export { SECRET_KEY_ENV as SECRET_KEY, SETUP_TOKEN_ENV as SETUP_TOKEN };
 
@@ -89,3 +90,19 @@ export const instanceDefaultsForStack: Effect.Effect<
   (pairs) =>
     Object.fromEntries(pairs.flatMap(([n, v]) => (Option.isSome(v) ? [[n, v.value]] : []))),
 );
+
+/**
+ * What the plan binds into the Worker: the dev routes' switch, always, so a deploy reads false;
+ * the public URL; the master key and a setup token as secrets; the repo defaults as given.
+ */
+export const bindingsForStack = (dev: boolean) =>
+  Effect.gen(function* () {
+    const setupToken = yield* setupTokenForStack;
+    return {
+      [DEV_ROUTES]: dev ? "true" : "false",
+      [PUBLIC_URL]: yield* publicUrlForStack(dev),
+      [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),
+      ...(Option.isSome(setupToken) ? { [SETUP_TOKEN_ENV]: setupToken.value } : {}),
+      ...(yield* instanceDefaultsForStack),
+    } as Record<string, string | Redacted.Redacted<string>>;
+  });

@@ -36,7 +36,7 @@ import {
   ReviewSettingsLive,
   SettingsLive,
 } from "../src/index.ts";
-import { TOKENS } from "./routes.ts";
+import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
 export {
   appJson,
@@ -131,7 +131,9 @@ export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
           script.whileChecking?.() ?? Effect.void,
           (): Effect.Effect<KeyCheck, ProviderFailed> => {
             asked.push(`check ${provider}`);
-            const said = script.key?.(Redacted.value(key)) ?? "valid";
+            const k = Redacted.value(key);
+            const said =
+              script.key?.(k) ?? (k === REFUSED_KEY ? { invalid: "invalid x-api-key" } : "valid");
             if (said === "valid") return Effect.succeed({ _tag: "Valid" as const });
             if ("invalid" in said)
               return Effect.succeed({ _tag: "Invalid" as const, why: said.invalid });

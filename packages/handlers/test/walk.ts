@@ -4,11 +4,14 @@
 // caller.
 
 import { deps } from "@mergeloop/auth";
-import { CHATGPT_DEVICE_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import { RepoConfig, ReviewSettings } from "@mergeloop/core";
+import { apiKeySecret, CHATGPT_DEVICE_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import { Settings, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
 import { ask } from "../../auth/src/consent.ts";
 import type { GROUPS } from "../src/index.ts";
 import {
@@ -16,6 +19,7 @@ import {
   headersOf,
   KINDS,
   type Kind,
+  keyOf,
   REQUEST,
   ROUTES,
   type Route,
@@ -26,6 +30,7 @@ import {
   type AppOptions,
   app,
   DEVICE,
+  INSTANCE,
   req,
   session,
   setupSession,
@@ -131,6 +136,11 @@ export const RULES: Readonly<Record<string, Rule>> = {
   "settings.setRepoDefaults": workspaceRule(200),
   "settings.settings": workspaceRule(200),
   "settings.setApiKey": workspaceRule(200),
+  "settings.setApiKey/refused": {
+    ...workspaceRule(422),
+    rust: "as set_api_key: the provider refuses the key, 422, and nothing is stored",
+    holds: undefined,
+  },
   "settings.deleteApiKey": workspaceRule(200),
   "settings.startChatgptLogin": workspaceRule(200),
   "settings.deleteChatgptLogin": workspaceRule(200),
@@ -162,40 +172,123 @@ export const seed = Effect.gen(function* () {
     "ada",
     T0,
   );
+  // Workspaces 1 and 2 hold the same: a request on 1 must leave 2 as it was.
   const vault = yield* Vault;
-  yield* vault.setWithHint(
-    Scope.installation(1),
-    CHATGPT_DEVICE_LOGIN,
-    Redacted.make(JSON.stringify(DEVICE)),
-    DEVICE.user_code,
+  const settings = yield* Settings;
+  const workspaces = yield* Workspaces;
+  yield* workspaces.saveWorkspaces(
+    [1, 2].map((id) => ({
+      installationId: id,
+      account: `org${id}`,
+      accountType: "Organization",
+      avatarUrl: "",
+    })),
+    T0,
   );
+  for (const id of [1, 2]) {
+    const scope = Scope.installation(id);
+    yield* vault.setWithHint(
+      scope,
+      CHATGPT_DEVICE_LOGIN,
+      Redacted.make(JSON.stringify(DEVICE)),
+      DEVICE.user_code,
+    );
+    yield* vault.set(scope, apiKeySecret("openai"), `sk-seeded-openai-${id}`);
+    yield* settings.set(id, "repo_defaults", RepoConfig.workspaceFromSettings(INSTANCE), T0);
+    yield* settings.set(id, "review", ReviewSettings.DEFAULT_SETTINGS, T0);
+  }
   return new URL(asked.page, "http://x").searchParams.get("request") ?? "";
 });
 
-/** The HTTP request of `route` as `kind`. */
+/** The other workspace, which every walked request names where no workspace belongs. */
+export const OTHER_WORKSPACE = 2;
+
+/** The names a handler might take a workspace from, wrongly, if it read the body or query. */
+const STRAY = ["id", "workspace", "workspace_id", "installation_id"] as const;
+
+/** Each of `STRAY` the route does not itself read, naming the other workspace. */
+const strayOf = (own: ReadonlyArray<string>) =>
+  STRAY.filter((k) => !own.includes(k)).map((k) => [k, String(OTHER_WORKSPACE)] as const);
+
+/** `path`, its query carrying the stray ids too. */
+const withStrayQuery = (path: string) => {
+  const url = new URL(path, "http://x");
+  for (const [k, v] of strayOf([...url.searchParams.keys()])) url.searchParams.append(k, v);
+  return `${url.pathname}${url.search}`;
+};
+
+/** `body`, carrying the stray ids too: as JSON keys of an object, or as form fields. */
+const withStrayBody = (type: string, text: string) => {
+  if (type === "application/json") {
+    const value = JSON.parse(text) as unknown;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return text;
+    return JSON.stringify({ ...Object.fromEntries(strayOf(Object.keys(value))), ...value });
+  }
+  const form = new URLSearchParams(text);
+  for (const [k, v] of strayOf([...form.keys()])) form.append(k, v);
+  return form.toString();
+};
+
+/** The HTTP request of `route` as `kind`, every body and query carrying the stray ids. */
 export const httpRequest = (
   route: Route,
   kind: Kind,
   request: string,
   headers: Record<string, string> = {},
 ) =>
-  req(route.method, route.path.replace(REQUEST, request), {
+  req(route.method, withStrayQuery(route.path.replace(REQUEST, request)), {
     headers: {
       ...headersOf(kind),
       ...headers,
       ...(route.body === undefined ? {} : { "content-type": route.body.type }),
     },
-    ...(route.body === undefined ? {} : { body: route.body.text.replace(REQUEST, request) }),
+    ...(route.body === undefined
+      ? {}
+      : { body: withStrayBody(route.body.type, route.body.text.replace(REQUEST, request)) }),
   });
 
 export type Ports = Partial<Record<(typeof GROUPS)[number], Layer.Layer<never, never, never>>>;
 
-/** One walked request: what it got. */
+/** One walked request: what it got, and the database before and after it. */
 export interface Step {
   readonly route: Route;
   readonly kind: Kind;
   readonly answer: Answer;
+  readonly before: Snapshot;
+  readonly after: Snapshot;
 }
+
+/** Every row of every table, each as text, sorted: what a request may have changed. */
+export type Snapshot = Readonly<Record<string, ReadonlyArray<string>>>;
+
+const asText = (row: Record<string, unknown>) =>
+  JSON.stringify(row, (_, v) =>
+    v instanceof Uint8Array ? `bytes:${Buffer.from(v).toString("hex")}` : v,
+  );
+
+export const snapshot = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
+    WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> 'migrations' ORDER BY name`;
+  const out: Record<string, ReadonlyArray<string>> = {};
+  for (const { name } of tables) {
+    const rows = yield* sql.unsafe<Record<string, unknown>>(`SELECT * FROM "${name}"`);
+    out[name] = rows.map(asText).sort();
+  }
+  return out;
+});
+
+/** The rows of a snapshot that are workspace `id`'s: by installation, or by the secret's scope. */
+export const rowsOf = (snap: Snapshot, id: number): Snapshot =>
+  Object.fromEntries(
+    Object.entries(snap).map(([table, rows]) => [
+      table,
+      rows.filter((r) => {
+        const row = JSON.parse(r) as { installation_id?: unknown; scope?: unknown };
+        return row.installation_id === id || row.scope === `installation:${id}`;
+      }),
+    ]),
+  );
 
 /** Sends every route as every kind, each on a fresh world, over `ports`. */
 export const walk = (ports: Ports = {}) => Effect.map(walkIn({ ports }), (w) => w.steps);
@@ -215,25 +308,48 @@ export const walkIn = (
     for (const route of ROUTES) {
       for (const kind of KINDS) {
         const a = app(options);
-        const answer = yield* a.run(
-          Effect.flatMap(seed, (request) =>
-            Effect.andThen(more, a.fetch(httpRequest(route, kind, request))),
-          ),
+        const step = yield* a.run(
+          Effect.gen(function* () {
+            const request = yield* seed;
+            yield* more;
+            const before = yield* snapshot;
+            const answer = yield* a.fetch(httpRequest(route, kind, request));
+            return { answer, before, after: yield* snapshot };
+          }),
         );
-        steps.push({ route, kind, answer });
+        steps.push({ route, kind, ...step });
         logs.push(...a.logs);
       }
     }
     return { steps, logs };
   });
 
-/** Every way the walk's answers break their routes' rules. */
+/** The tables whose rows differ between two snapshots. */
+const changed = (a: Snapshot, b: Snapshot) =>
+  [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(
+    (t) => JSON.stringify(a[t] ?? []) !== JSON.stringify(b[t] ?? []),
+  );
+
+/**
+ * Every way the walk's requests break their routes' rules: an answer's status or text; a
+ * refused request that changed a row; any request that changed the other workspace's rows.
+ */
 export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
-  steps.flatMap(({ route, kind, answer }) => {
-    const key = `${route.group}.${route.endpoint}`;
+  steps.flatMap(({ route, kind, answer, before, after }) => {
+    const key = keyOf(route);
     const rule = RULES[key];
     if (rule === undefined) return [`${key}: no rule`];
     const out: Array<string> = [];
+    if (answer.status >= 400) {
+      const tables = changed(before, after);
+      if (tables.length > 0) {
+        out.push(`${key} as ${kind}: refused ${answer.status}, yet changed ${tables.join(", ")}`);
+      }
+    }
+    const others = changed(rowsOf(before, OTHER_WORKSPACE), rowsOf(after, OTHER_WORKSPACE));
+    if (others.length > 0) {
+      out.push(`${key} as ${kind}: changed the other workspace's ${others.join(", ")}`);
+    }
     if (answer.status !== rule.status[kind]) {
       out.push(`${key} as ${kind}: ${answer.status}, the Rust's rule says ${rule.status[kind]}`);
     } else {

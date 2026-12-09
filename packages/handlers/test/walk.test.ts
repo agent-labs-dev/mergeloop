@@ -2,15 +2,15 @@
 import { describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect } from "vitest";
-import { bearerOf, endpointsOfGroups, KINDS, ROUTES } from "./routes.ts";
+import { bearerOf, endpointsOfGroups, KINDS, keyOf, ROUTES } from "./routes.ts";
 import { app, toolCall } from "./support.ts";
 import { breaches, httpRequest, RULES, seed, walk } from "./walk.ts";
 
 describe("the walk", () => {
   it("covers every route of the groups, each with a rule", () => {
-    const walked = ROUTES.map((r) => `${r.group}.${r.endpoint}`);
-    expect([...walked].sort()).toEqual([...endpointsOfGroups()].sort());
-    expect(Object.keys(RULES).sort()).toEqual([...walked].sort());
+    const walked = [...new Set(ROUTES.map((r) => `${r.group}.${r.endpoint}`))];
+    expect(walked.sort()).toEqual([...endpointsOfGroups()].sort());
+    expect(Object.keys(RULES).sort()).toEqual(ROUTES.map(keyOf).sort());
   });
 
   it.effect("every route answers each kind of caller as the Rust's rule says", () =>

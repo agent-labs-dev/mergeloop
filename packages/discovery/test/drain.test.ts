@@ -7,11 +7,13 @@ import { RepoName } from "@mergeloop/core";
 import { Discovered, GONE_GRACE_MS, GONE_RECHECK_MS, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import type * as SqlClient from "effect/sql/SqlClient";
 import { backoff, D1_BUDGET, DEFAULTS, RUN_BUDGET, UNIT_D1 } from "../src/drain.ts";
 import { Db, exec, T0 } from "./support/db.ts";
 import { FAILS, harness, on } from "./support/harness.ts";
 
 const name = (s: string) => Option.getOrThrow(RepoName.parse(s));
+const DAY = 24 * 3600_000;
 const SMALL = { perPage: 2, maxListingPages: 3, configPerQuery: 2, appPerPage: 2 };
 
 describe("drain", () => {
@@ -226,14 +228,16 @@ describe("drain", () => {
       expect([first.retired, first.forgotten]).toEqual([1, 0]);
       expect(yield* h.live()).toEqual([]);
       expect(yield* h.secrets()).toEqual(["installation:1"]);
-      // It asks for itself again soon; until the grace is over, each answer retires again.
+      // It asks for itself again within the hour, then less often; through the grace each
+      // answer retires again, and nothing is deleted.
       expect(yield* exec("SELECT due_at FROM reread_asks")).toEqual([
         { due_at: T0 + GONE_RECHECK_MS },
       ]);
-      const early = yield* h.drain({}, {}, T0 + GONE_GRACE_MS - 1);
-      expect([early.retired, early.forgotten]).toEqual([1, 0]);
+      const early = yield* h.follow(T0 + GONE_GRACE_MS - 1);
+      expect(early.forgotten).toBe(0);
+      expect(early.runs).toBeLessThan(40);
       expect(yield* h.secrets()).toEqual(["installation:1"]);
-      const later = yield* h.drain({}, {}, T0 + GONE_GRACE_MS - 1 + GONE_RECHECK_MS);
+      const later = yield* h.follow(T0 + GONE_GRACE_MS + DAY);
       expect(later.forgotten).toBe(1);
       expect(yield* h.secrets()).toEqual([]);
       expect(yield* exec("SELECT * FROM workspaces")).toEqual([]);
@@ -275,7 +279,7 @@ describe("drain", () => {
       const before = yield* exec("SELECT * FROM repos");
       yield* h.ask(1);
       const e = yield* Effect.flip(h.drain({}, {}, T0 + 1, undefined, 43));
-      expect(e.reason).toContain("first ran as GitHub App 42");
+      expect(e.reason).toContain("discovery's App is GitHub App 42");
       expect(h.state.ledger.seen).toEqual([]);
       const scanned = yield* Effect.flip(h.scan({}, 100, T0 + 2, 43));
       expect(scanned._tag).toBe("ScanFailed");
@@ -365,15 +369,17 @@ describe("drain", () => {
         {},
         T0 + 1,
       );
-      expect(drained.written).toBe(1);
       // The listing showed `a` (page one, before it went) and lacked `c`, which is still the
-      // installation's: nothing retired, and the listing read again.
+      // installation's: nothing retired, the listing written, and, no progress made, a try.
+      expect(drained.retried).toBe(1);
       expect(yield* h.gone()).toEqual([]);
       expect((yield* h.live()).some((l) => l.startsWith(`1/${r3.id} `))).toBe(true);
       expect(h.kinds()).toContain("owner");
-      expect(yield* exec("SELECT due_at FROM reread_asks")).toEqual([{ due_at: T0 + 2 }]);
+      expect(yield* exec("SELECT due_at, tries FROM reread_asks")).toEqual([
+        { due_at: T0 + 1 + backoff(0), tries: 1 },
+      ]);
       // Now it lacks `a`, which GitHub confirms gone by its name.
-      yield* h.drain({}, {}, T0 + 2);
+      yield* h.drain({}, {}, T0 + 1 + backoff(0));
       expect(yield* h.gone()).toEqual([`1/${r1.id}`]);
       expect(yield* h.live()).toEqual(["1/2 o/b +config", "1/3 o/c +config", "1/4 o/d +config"]);
       expect(yield* h.asks()).toEqual([]);
@@ -538,8 +544,9 @@ describe("drain", () => {
       expect(byGitHub.requests).toBeLessThanOrEqual(13);
       expect(byGitHub.written).toBe(3);
       expect(byGitHub.budgetSpent && byGitHub.more).toBe(true);
-      const byD1 = yield* h.drain({}, { d1Budget: 2 + 2 * 2 + 1 }, T0 + 1);
-      expect(byD1.d1Calls).toBeLessThanOrEqual(2 + 2 * 2 + 1);
+      // Its hold, a `due`, two units of two calls, and room for a third's four: no more.
+      const byD1 = yield* h.drain({}, { d1Budget: 2 + 2 * 2 + UNIT_D1 - 1 }, T0 + 1);
+      expect(byD1.d1Calls).toBeLessThanOrEqual(2 + 2 * 2 + UNIT_D1 - 1);
       expect(byD1.written).toBe(2);
       const rest = yield* h.drain({}, {}, T0 + 2);
       expect(rest.written).toBe(25);
@@ -593,7 +600,7 @@ describe("drain", () => {
       const r = h.repo(o.id, "a");
       yield* h.ask(1);
       const inner: Array<boolean> = [];
-      const context = yield* Effect.context<Discovered>();
+      const context = yield* Effect.context<Discovered | SqlClient.SqlClient>();
       const second = (at: number) =>
         Effect.provide(h.drain({}, { holder: `inner-${at}` }, at), context).pipe(Effect.orDie);
       yield* h.drain({
@@ -628,17 +635,26 @@ describe("drain", () => {
     }).pipe(Effect.provide(Db)),
   );
 
-  it.effect("aFailureAtD1EndsTheRunAndLetsItGo", () =>
+  // Blocker 3: the store refusing a unit's write is that unit's try; the run goes on. One that
+  // cannot even count the try ends the run, and lets it go.
+  it.effect("aWriteTheStoreRefusesIsItsUnitsTryAndAStoreThatFailsEndsTheRun", () =>
     Effect.gen(function* () {
       const h = harness();
-      const o = h.account("o");
-      h.install(o.id, 1);
-      yield* h.ask(1);
+      for (let n = 1; n <= 2; n++) h.install(h.account(`o${n}`).id, n);
+      yield* h.ask(1, 0, T0 - 2);
+      yield* h.ask(2, 0, T0 - 1);
       yield* exec("DROP TABLE reread_listing");
-      const e = yield* Effect.flip(h.drain());
+      const drained = yield* h.drain();
+      expect(drained.retried).toBe(2);
+      expect(yield* h.asks()).toEqual(["1/0 tries 1", "2/0 tries 1"]);
+      yield* exec("DROP TABLE reread_asks");
+      yield* exec("CREATE TABLE reread_asks (installation INTEGER)");
+      yield* exec("INSERT INTO reread_asks VALUES (1)");
+      const e = yield* Effect.flip(h.drain({}, {}, T0 + 1));
       expect(e._tag).toBe("DrainFailed");
-      expect(yield* h.asks()).toEqual(["1/0"]);
-      expect(yield* exec("SELECT held_until FROM reread_runs")).toEqual([{ held_until: 0 }]);
+      expect(yield* exec("SELECT holder, held_until FROM reread_runs")).toEqual([
+        { holder: "", held_until: 0 },
+      ]);
     }).pipe(Effect.provide(Db)),
   );
 
@@ -650,11 +666,12 @@ describe("drain", () => {
         "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (1, 'review', '{}', 0), (1, 'build', '{}', 0)",
       );
       yield* h.ask(1);
-      yield* h.drain();
-      const at = T0 + GONE_GRACE_MS;
+      yield* h.follow(T0 + GONE_GRACE_MS - 1);
+      const due = yield* exec("SELECT due_at AS at FROM reread_asks");
+      const at = Number(due[0]?.at);
       // Its hold, a `due`, `markGone`, one `forget`, and its release: room for no more.
-      const short = yield* h.drain({}, { d1Budget: 2 + UNIT_D1, forgetLimit: 1 }, at);
-      expect(short.d1Calls).toBeLessThanOrEqual(2 + UNIT_D1);
+      const short = yield* h.drain({}, { d1Budget: 2 + 3, forgetLimit: 1 }, at);
+      expect(short.d1Calls).toBeLessThanOrEqual(2 + 3);
       expect(short.forgotten).toBe(0);
       expect(yield* h.asks()).toEqual(["1/0"]);
       const rest = yield* h.drain({}, { forgetLimit: 1 }, at + 1);

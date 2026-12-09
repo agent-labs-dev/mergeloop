@@ -7,6 +7,7 @@ import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
 /** What D1 refuses (developers.cloudflare.com/d1/platform/limits). */
@@ -30,6 +31,10 @@ export interface Probe {
   /** The statement, counted from 1, at which the Worker dies. */
   crashAt: number;
   dead: boolean;
+  /** The next batch that writes a listing or a repository is refused, as D1 refuses one. */
+  refuseWrite: boolean;
+  /** Batches refused so. */
+  refused: number;
 }
 
 export const probe: Probe = {
@@ -38,6 +43,8 @@ export const probe: Probe = {
   inBatch: false,
   crashAt: Number.POSITIVE_INFINITY,
   dead: false,
+  refuseWrite: false,
+  refused: 0,
 };
 
 export const resetProbe = () => {
@@ -46,6 +53,8 @@ export const resetProbe = () => {
   probe.inBatch = false;
   probe.crashAt = Number.POSITIVE_INFINITY;
   probe.dead = false;
+  probe.refuseWrite = false;
+  probe.refused = 0;
 };
 
 const bytes = (v: unknown) =>
@@ -57,6 +66,8 @@ const bytes = (v: unknown) =>
 
 const watched = (statement: Statement.Statement<unknown>) =>
   Effect.suspend(() => {
+    // A Worker that is gone sends nothing more: no call counted.
+    if (probe.dead) return Effect.die(new Crash());
     probe.statements++;
     if (!probe.inBatch) probe.calls++;
     if (probe.statements >= probe.crashAt) probe.dead = true;
@@ -81,6 +92,21 @@ const countedBatch = Layer.effect(
         Effect.suspend(() => {
           if (probe.dead) return Effect.die(new Crash());
           probe.calls++;
+          const writes = statements.some((s) =>
+            /INSERT INTO (reread_listing|repos)/.test(s.compile()[0]),
+          );
+          if (probe.refuseWrite && writes) {
+            probe.refuseWrite = false;
+            probe.refused++;
+            return Effect.fail(
+              new SqlError.SqlError({
+                reason: new SqlError.UnknownError({
+                  cause: new Error("D1_ERROR: refused"),
+                  message: "D1_ERROR: refused",
+                }),
+              }),
+            ) as never;
+          }
           probe.inBatch = true;
           return sql
             .withTransaction(

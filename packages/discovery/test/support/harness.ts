@@ -41,7 +41,12 @@ export const on = (kind: Kind, fault: Fault, every = false): Plan => {
 export const FAILS: Fault = { status: 502, times: 5 };
 
 export const harness = (
-  options: { readonly sizes?: InstallationsOptions; readonly appId?: number } = {},
+  options: {
+    readonly sizes?: InstallationsOptions;
+    readonly appId?: number;
+    /** Leave discovery's App unclaimed, for a first run to confirm. Claimed as App 42 if not. */
+    readonly unclaimed?: boolean;
+  } = {},
 ) => {
   const world = new World(new Rng(1));
   const state: { ledger: Ledger; plan: Plan } = { ledger: newLedger(), plan: {} };
@@ -86,6 +91,12 @@ export const harness = (
     return r;
   };
 
+  /** Discovery's App, as an earlier run confirmed it, unless the test leaves it unclaimed. */
+  const claimed =
+    options.unclaimed === true
+      ? Effect.void
+      : Effect.asVoid(exec("INSERT OR IGNORE INTO reread_app (id, app_id) VALUES (1, ?)", APP_ID));
+
   const clocked = <A, E, R>(self: Effect.Effect<A, E, R>, now: number) =>
     Effect.provideService(
       self,
@@ -102,6 +113,7 @@ export const harness = (
     appId?: number,
   ) =>
     Effect.gen(function* () {
+      yield* claimed;
       state.ledger = newLedger();
       state.plan = plan;
       return yield* clocked(
@@ -115,6 +127,7 @@ export const harness = (
 
   const scan = (plan: Plan = {}, budget = 100, now = T0, appId?: number) =>
     Effect.gen(function* () {
+      yield* claimed;
       state.ledger = newLedger();
       state.plan = plan;
       return yield* clocked(
@@ -124,6 +137,26 @@ export const harness = (
         ),
         now,
       );
+    });
+
+  /**
+   * Drains at each time an ask comes due, up to `until`, as discovery's cron would: what the runs
+   * did, summed, and when the last ran.
+   */
+  const follow = (until: number, over: Partial<DrainOptions> = {}) =>
+    Effect.gen(function* () {
+      const sum = { written: 0, retired: 0, forgotten: 0, runs: 0, last: 0 };
+      while (true) {
+        const next = yield* exec("SELECT min(due_at) AS at FROM reread_asks");
+        const at = next[0]?.at;
+        if (typeof at !== "number" || at > until) return sum;
+        const d = yield* drain({}, over, at);
+        sum.written += d.written;
+        sum.retired += d.retired;
+        sum.forgotten += d.forgotten;
+        sum.runs++;
+        sum.last = at;
+      }
     });
 
   const ask = (installationId: number, repoId = 0, now = T0) =>
@@ -183,6 +216,7 @@ export const harness = (
     install,
     repo,
     drain,
+    follow,
     scan,
     ask,
     live,

@@ -5,7 +5,8 @@
 // GitHub no longer lists is read, and found gone, too. The drain serves them, bounded, like any
 // other ask.
 //
-// It holds the one run, as the drain does, and as the App: its writes are asks and its page, but
+// It holds the one run, as the drain does, and as the App (a first run confirms its App first, as
+// the drain does: `confirmApp`): its writes are asks and its page, but
 // a scan of another App would ask for this App's installations under its answers, and two scans
 // at once would move one page twice. Held by a drain, it does nothing this time.
 //
@@ -30,7 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { HOLD_MS, otherApp } from "./drain.ts";
+import { confirmApp, HOLD_MS, otherApp } from "./drain.ts";
 
 /** The most pages of installations one scan reads: 5,000 installations. */
 export const SCAN_PAGES = 50;
@@ -100,6 +101,20 @@ export const scanWith = (
       }
       if (hold._tag === "Busy") return { ...result(false, Option.none(), false), held: true };
       const body = Effect.gen(function* () {
+        // No App kept yet: this one is confirmed first, or nothing is done.
+        if (hold._tag === "Unclaimed") {
+          const confirmed = yield* Effect.mapError(
+            confirmApp(gh, store, options.holder),
+            storeFailed,
+          );
+          if (confirmed._tag === "Stopped") {
+            return result(false, confirmed.until, Option.isNone(confirmed.until));
+          }
+          if (confirmed._tag === "Refused") {
+            yield* Effect.logError(confirmed.reason);
+            return yield* new ScanFailed({ reason: confirmed.reason });
+          }
+        }
         let page = yield* Effect.mapError(store.scanPage, storeFailed);
         for (let n = 0; n < options.pages; n++) {
           const read = yield* Effect.result(gh.page(page));

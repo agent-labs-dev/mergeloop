@@ -1,7 +1,7 @@
 // Round two of the review: each of its reproductions, as the test that must pass. Written first,
 // against the code it found wrong.
 import { describe, expect, it } from "@effect/vitest";
-import { Discovered } from "@mergeloop/workspace";
+import { Discovered, GONE_GRACE_MS } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import { Db, exec, T0 } from "./support/db.ts";
 import { FAILS, harness, on } from "./support/harness.ts";
@@ -71,8 +71,10 @@ describe("round two", () => {
       yield* h.ask(9);
       yield* h.drain();
       expect(yield* exec("SELECT count(*) AS n FROM secrets")).toEqual([{ n: 1 }]);
-      yield* h.ask(9, 0, T0 + 8 * DAY);
-      yield* h.drain({}, {}, T0 + 8 * DAY);
+      // Its re-reads through the grace: the streak, then the deleting.
+      yield* h.follow(T0 + GONE_GRACE_MS - 1);
+      expect(yield* exec("SELECT count(*) AS n FROM secrets")).toEqual([{ n: 1 }]);
+      yield* h.follow(T0 + 8 * DAY);
       expect(yield* exec("SELECT count(*) AS n FROM secrets")).toEqual([{ n: 0 }]);
     }).pipe(Effect.provide(Db)),
   );

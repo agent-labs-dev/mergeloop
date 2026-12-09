@@ -48,11 +48,16 @@ export interface RepoState {
   /** As the queue last read it. `None` before it first read it. */
   readonly private: Option.Option<boolean>;
   readonly agent: ReadonlyArray<AgentTask>;
+  /**
+   * Its installation is suspended, as discovery last read it: GitHub mints it no token, so its
+   * queue cannot run.
+   */
+  readonly suspended: boolean;
 }
 
-/** Whether the repo's queue runs. */
+/** Whether the repo's queue runs: on, and its installation not suspended. */
 export const isOn = (state: RepoState): boolean =>
-  Option.getOrElse(state.enabled, () => state.hasConfig);
+  !state.suspended && Option.getOrElse(state.enabled, () => state.hasConfig);
 
 type RepoRow = {
   repo_id: number;
@@ -63,6 +68,7 @@ type RepoRow = {
   config_error: string | null;
   private: number | null;
   agent: string;
+  suspended: number;
 };
 
 const decodeAgent = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(AgentTask)));
@@ -79,9 +85,17 @@ const repoState = (row: RepoRow): Option.Option<RepoState> =>
     private: Option.map(option(row.private), (p) => p === 1),
     // One it cannot read, as a newer MergeLoop's task, reads as none.
     agent: Option.getOrElse(decodeAgent(row.agent), () => []),
+    suspended: row.suspended === 1,
   }));
 
-const COLUMNS = "installation_id, repo_id, name, enabled, has_config, config_error, private, agent";
+const COLUMNS = `installation_id, repo_id, name, enabled, has_config, config_error, private, agent,
+  EXISTS (SELECT 1 FROM installation_states s WHERE s.installation_id = repos.installation_id
+    AND s.suspended_at IS NOT NULL) AS suspended`;
+
+/** A live repository whose queue runs, as `repos_on` indexes it, of an installation not suspended. */
+const ON = `gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))
+  AND NOT EXISTS (SELECT 1 FROM installation_states s
+    WHERE s.installation_id = repos.installation_id AND s.suspended_at IS NOT NULL)`;
 
 /** The most repositories a read returns at once: page on with its `next`. */
 export const MAX_PAGE = 1000;
@@ -126,14 +140,23 @@ export class Workspaces extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<Workspace>, StoreError>;
 
     /**
-     * Live repositories, by installation and name, up to `limit` (at most `MAX_PAGE`) after
-     * `after`: what the queues run over, a page at a time.
+     * Live repositories, on or off, by installation and name, up to `limit` (at most `MAX_PAGE`)
+     * after `after`, a page at a time. Since discovery writes every repository an installation has,
+     * most are off: a reader that means the queues that run reads `reposOn`.
      */
     readonly repos: (
       limit: number,
       after: Option.Option<RepoCursor>,
     ) => Effect.Effect<Page<RepoState, RepoCursor>, StoreError>;
-    /** One installation's live repositories, by name, a page at a time. */
+    /**
+     * The repositories whose queues run, by installation and name, a page at a time: live, on
+     * (`isOn`), of an installation not suspended. By the `repos_on` index.
+     */
+    readonly reposOn: (
+      limit: number,
+      after: Option.Option<RepoCursor>,
+    ) => Effect.Effect<Page<RepoState, RepoCursor>, StoreError>;
+    /** One installation's live repositories, on or off, by name, a page at a time. */
     readonly reposOf: (
       installationId: number,
       limit: number,
@@ -379,6 +402,18 @@ export class Workspaces extends Context.Service<
               WHERE gone_at IS NULL AND ${past} ORDER BY installation_id, name LIMIT ${limit + 1}`;
             return page(rows, limit);
           }).pipe(wrap("read repos")),
+        reposOn: (limit, after) =>
+          Effect.gen(function* () {
+            yield* pageSize(limit);
+            const past = Option.match(after, {
+              onNone: () => sql`1 = 1`,
+              onSome: (c) => sql`(installation_id, name) > (${c.installationId}, ${c.name})`,
+            });
+            const rows = yield* sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
+              WHERE ${sql.literal(ON)} AND ${past}
+              ORDER BY installation_id, name LIMIT ${limit + 1}`;
+            return page(rows, limit);
+          }).pipe(wrap("read the repos that are on")),
         reposOf: (installationId, limit, after) =>
           Effect.gen(function* () {
             yield* pageSize(limit);

@@ -324,11 +324,44 @@ export const REREADS_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+/**
+ * Round two of discovery: the App discovery reads as, an installation's state (gone, suspended)
+ * apart from its account, the guard every write of a run carries, and the index of the
+ * repositories whose queues run.
+ */
+export const REREADS_STATE_DDL: ReadonlyArray<string> = [
+  // The App discovery read as the first time it ran. A run as another App does nothing.
+  `CREATE TABLE reread_app (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    app_id INTEGER NOT NULL CHECK (app_id > 0)
+  ) STRICT`,
+  // What GitHub last showed of an installation, as the App: suspended since `suspended_at`; or
+  // not found, first at `gone_at` and last at `gone_seen_at`. No row: seen, and neither. Kept
+  // apart from `workspaces`, which a sign-in writes and which an installation may lack.
+  `CREATE TABLE installation_states (
+    installation_id INTEGER PRIMARY KEY CHECK (installation_id > 0),
+    suspended_at INTEGER,
+    gone_at INTEGER,
+    gone_seen_at INTEGER,
+    CHECK ((gone_at IS NULL) = (gone_seen_at IS NULL))
+  ) STRICT`,
+  // A row a run's batch writes first and deletes last: it can be written only while that run
+  // holds `reread_runs`, so a batch of a run that lost it fails whole.
+  `CREATE TABLE reread_guard (
+    token TEXT PRIMARY KEY,
+    held INTEGER NOT NULL CHECK (held = 1)
+  ) STRICT`,
+  // The repositories whose queues run: live, and on.
+  `CREATE INDEX repos_on ON repos (installation_id, name)
+    WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))`,
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
   "2_redelivery_rotation": REDELIVERY_ROTATION_DDL,
   "3_rereads": REREADS_DDL,
+  "4_reread_state": REREADS_STATE_DDL,
 };
 
 /**

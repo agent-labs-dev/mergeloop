@@ -38,6 +38,9 @@ describe("who may call", () => {
         // A session without a GitHub token cannot act: the client signs in again.
         const bare = yield* a.fetch(mcpRequest(ping, { authorization: "Bearer bare" }));
         expect(bare.status).toBe(401);
+        // `strip_prefix("Bearer ")`: the scheme as written, not in any case.
+        const lower = yield* a.fetch(mcpRequest(ping, { authorization: "bearer old" }));
+        expect(lower.status).toBe(401);
         const empty = yield* a.fetch(mcpRequest(ping, { authorization: "Bearer   " }));
         expect(empty.status).toBe(401);
         const old = yield* a.fetch(mcpRequest(ping, { authorization: "Bearer  old " }));
@@ -64,6 +67,14 @@ describe("who may call", () => {
         const broken = yield* a.fetch(mcpRequest("{", {}));
         expect(broken.status).toBe(400);
         expect(broken.text.startsWith("Failed to parse the request body as JSON: ")).toBe(true);
+        const textSuffixed = yield* a.fetch(
+          new Request("http://localhost:8080/mcp", {
+            method: "POST",
+            headers: { "content-type": "text/foo+json" },
+            body: "{}",
+          }),
+        );
+        expect(textSuffixed.status).toBe(415);
         const suffixed = yield* a.fetch(
           new Request("http://localhost:8080/mcp", {
             method: "POST",
@@ -124,6 +135,9 @@ describe("the protocol", () => {
         expect(answer.status).toBe(202);
         const batch = yield* a.fetch(mcpRequest([ping], auth));
         expect(batch.status).toBe(202);
+        // The Rust reads no `jsonrpc` of a request: one without it is answered all the same.
+        const bare = yield* a.fetch(mcpRequest({ id: 5, method: "ping" }, auth));
+        expect(bare.text).toBe('{"id":5,"jsonrpc":"2.0","result":{}}');
         // An `id` of null is an id: it is answered.
         const nullId = yield* a.fetch(
           mcpRequest({ jsonrpc: "2.0", id: null, method: "ping" }, auth),

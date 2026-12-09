@@ -89,6 +89,28 @@ export const layer = Layer.effect(
               ciphertext = excluded.ciphertext, hint = excluded.hint, key_id = excluded.key_id,
               updated_at = excluded.updated_at`.pipe(Effect.mapError(fail("save secret")));
         }),
+      // One statement: the row goes in only if none of its name is there, so of two racers one
+      // writes and the other sees nothing returned.
+      putIfAbsent: (row) =>
+        Effect.gen(function* () {
+          const key = yield* keyOf(row.scope);
+          const now = yield* Clock.currentTimeMillis;
+          yield* recordFits("secrets", {
+            scope: key,
+            name: row.name,
+            nonce: row.nonce,
+            ciphertext: row.ciphertext,
+            hint: row.hint,
+            key_id: row.keyId,
+          }).pipe(Effect.mapError(fail("secret too large")));
+          const rows = yield* sql<{ name: string }>`INSERT INTO secrets
+              (scope, name, nonce, ciphertext, hint, key_id, updated_at)
+            VALUES (${key}, ${row.name}, ${row.nonce}, ${row.ciphertext}, ${row.hint},
+              ${row.keyId}, ${now})
+            ON CONFLICT (scope, name) DO NOTHING
+            RETURNING name`.pipe(Effect.mapError(fail("save secret if absent")));
+          return rows.length === 1;
+        }),
       delete: (scope, name) =>
         Effect.gen(function* () {
           const key = yield* keyOf(scope);

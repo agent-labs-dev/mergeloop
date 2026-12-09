@@ -175,6 +175,38 @@ describe("SecretRows on the workspace database", () => {
     }).pipe(Effect.provide(Rows)),
   );
 
+  it.effect("putIfAbsentWritesOnlyWhenNoRowIsThere", () =>
+    Effect.gen(function* () {
+      const rows = yield* SecretRows;
+      const row = (n: number) => ({
+        scope: Scope.instance,
+        name: "github-app",
+        nonce: Uint8Array.of(n),
+        ciphertext: Uint8Array.of(n),
+        hint: `h${n}`,
+        keyId: "k",
+      });
+      expect(yield* rows.putIfAbsent(row(1))).toBe(true);
+      expect(yield* rows.putIfAbsent(row(2))).toBe(false);
+      const kept = Option.getOrThrow(yield* rows.get(Scope.instance, "github-app"));
+      expect([kept.nonce, kept.hint]).toEqual([Uint8Array.of(1), "h1"]);
+      // Once gone, it may be written again.
+      yield* rows.delete(Scope.instance, "github-app");
+      expect(yield* rows.putIfAbsent(row(3))).toBe(true);
+      const big = { ...row(4), name: "big", ciphertext: new Uint8Array(MAX_VALUE_BYTES + 1) };
+      expect((yield* Effect.flip(rows.putIfAbsent(big)))._tag).toBe("SecretRowsError");
+    }).pipe(Effect.provide(Rows)),
+  );
+
+  it.effect("theVaultSetsAnAppOnceThroughIt", () =>
+    Effect.gen(function* () {
+      const vault = yield* Vault;
+      expect(yield* vault.setIfAbsent(Scope.instance, "github-app", "one")).toBe(true);
+      expect(yield* vault.setIfAbsent(Scope.instance, "github-app", "two")).toBe(false);
+      expect(value(yield* vault.get(Scope.instance, "github-app"))).toBe("one");
+    }).pipe(Effect.provide(vaultOn(KEY))),
+  );
+
   it.effect("aScopeThatWouldNotReadBackIsRefusedOnWrite", () =>
     Effect.gen(function* () {
       const rows = yield* SecretRows;

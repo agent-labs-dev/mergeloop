@@ -7,6 +7,9 @@
 //   separately from `nonce`/`ciphertext` could leave a row labelled with the current key while
 //   still sealed by an old key, making it invisible to `rotateSweep` and permanently lost once
 //   the old key is dropped.
+// - `putIfAbsent` MUST insert the row only when no row of its `(scope, name)` exists, in ONE atomic
+//   statement (e.g. `INSERT ... ON CONFLICT DO NOTHING RETURNING`), returning `true` iff it wrote:
+//   two racers for one name never both see `true`, and the loser never overwrites the winner.
 // - `replaceCiphertext` MUST be a single atomic compare-and-swap statement updating `nonce`,
 //   `ciphertext`, and `key_id` together while preserving `hint` and `updated_at`, returning `true`
 //   only if the row matched and was updated (e.g. `meta.changes === 1` on D1). Implementers may
@@ -114,6 +117,12 @@ export interface SecretRowsShape {
    * `updated_at` together.
    */
   readonly put: (row: SecretRowWrite) => Effect.Effect<void, SecretRowsError>;
+
+  /**
+   * Inserts the row in ONE atomic statement only if none of its `(scope, name)` exists. `true`
+   * iff this call wrote it; an existing row is left exactly as it was.
+   */
+  readonly putIfAbsent: (row: SecretRowWrite) => Effect.Effect<boolean, SecretRowsError>;
 
   readonly delete: (scope: Scope, name: string) => Effect.Effect<void, SecretRowsError>;
 
@@ -242,6 +251,19 @@ export const makeInMemorySecretRows = (options?: {
       return true;
     });
 
+  const write = (row: SecretRowWrite, now: number): void => {
+    const scopeKey = Scope.key(row.scope);
+    store.set(mapKey(scopeKey, row.name), {
+      scopeKey,
+      name: row.name,
+      nonce: new Uint8Array(row.nonce),
+      ciphertext: new Uint8Array(row.ciphertext),
+      hint: row.hint,
+      updatedAt: new Date(now).toISOString(),
+      keyId: row.keyId,
+    });
+  };
+
   const service: SecretRowsShape = {
     get: (scope, name) =>
       Effect.sync(() => {
@@ -249,18 +271,13 @@ export const makeInMemorySecretRows = (options?: {
         return found === undefined ? Option.none() : Option.some(toSecretRow(scope, found));
       }),
 
-    put: (row) =>
+    put: (row) => Effect.map(Clock.currentTimeMillis, (now) => write(row, now)),
+
+    putIfAbsent: (row) =>
       Effect.map(Clock.currentTimeMillis, (now) => {
-        const scopeKey = Scope.key(row.scope);
-        store.set(mapKey(scopeKey, row.name), {
-          scopeKey,
-          name: row.name,
-          nonce: new Uint8Array(row.nonce),
-          ciphertext: new Uint8Array(row.ciphertext),
-          hint: row.hint,
-          updatedAt: new Date(now).toISOString(),
-          keyId: row.keyId,
-        });
+        if (store.has(mapKey(Scope.key(row.scope), row.name))) return false;
+        write(row, now);
+        return true;
       }),
 
     delete: (scope, name) =>

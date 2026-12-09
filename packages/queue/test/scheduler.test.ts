@@ -6,6 +6,8 @@ import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake } from "./support/FakeGitHub.ts";
 import { Run, seed } from "./support/Run.ts";
@@ -198,4 +200,22 @@ describe("scheduler", () => {
       expect(calls.indexOf("configFile")).toBeLessThan(calls.indexOf("mergedAs"));
     }),
   );
+
+  it.effect("anAlarmThatFailsBeforeAStepIsPickedStopsThere", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        // A write the store cannot read: delivery fails before any wakeup is picked.
+        const sql = yield* SqlClient.SqlClient;
+        yield* seed(sql`INSERT INTO outbox (pr, op, next_at, at) VALUES (1, 'not json', 0, 0)`);
+        yield* seed((yield* QueueStore).armBy(Loop.TICK, yield* now));
+        const reads = () => run.statements.filter((s) => s.includes("FROM outbox o")).length;
+        const before = reads();
+        const alarm = yield* Effect.result((yield* Queue).runDue);
+        expect(Result.isFailure(alarm)).toBe(true);
+        expect(reads() - before).toBe(1);
+      }),
+      run.layer,
+    );
+  });
 });

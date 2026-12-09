@@ -52,21 +52,23 @@ export class WriteOutsideTransaction extends Error {}
 
 const WRITE = /^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i;
 
-const DurableObjectLimits = Layer.succeed(Statement.CurrentTransformer, (statement, _sql, fiber) =>
-  Effect.suspend(() => {
-    const [text, params] = statement.compile();
-    const bytes = new TextEncoder().encode(text).length;
-    if (params.length > 100 || bytes > 100_000) {
-      return Effect.die(
-        new Error(`a Durable Object refuses ${params.length} parameters, ${bytes} bytes`),
-      );
-    }
-    if (WRITE.test(text) && !fiber.getRef(Hooked)) {
-      return Effect.die(new WriteOutsideTransaction(`a write outside a transaction: ${text}`));
-    }
-    return Effect.succeed(statement);
-  }),
-);
+const durableObjectLimits = (statements: Array<string>) =>
+  Layer.succeed(Statement.CurrentTransformer, (statement, _sql, fiber) =>
+    Effect.suspend(() => {
+      const [text, params] = statement.compile();
+      statements.push(text);
+      const bytes = new TextEncoder().encode(text).length;
+      if (params.length > 100 || bytes > 100_000) {
+        return Effect.die(
+          new Error(`a Durable Object refuses ${params.length} parameters, ${bytes} bytes`),
+        );
+      }
+      if (WRITE.test(text) && !fiber.getRef(Hooked)) {
+        return Effect.die(new WriteOutsideTransaction(`a write outside a transaction: ${text}`));
+      }
+      return Effect.succeed(statement);
+    }),
+  );
 
 /** A step evicted at an await: nothing it decided was committed. */
 export class Evicted extends Error {
@@ -118,6 +120,8 @@ export class Run {
   /** How long a step evicted waits before its replay: a Durable Object restarted later. */
   replayDelay = 0;
   commits = 0;
+  /** Every statement the store ran, as SQL. */
+  readonly statements: Array<string> = [];
   /** The transactions that committed. */
   committed = 0;
   /** The calls since the last commit, as the write log has them: what a replay may repeat. */
@@ -203,7 +207,7 @@ export class Run {
   get layer() {
     const db = Layer.effectDiscard(Effect.provideService(Migrations.migrate, Hooked, true)).pipe(
       Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
-      Layer.provideMerge(DurableObjectLimits),
+      Layer.provideMerge(durableObjectLimits(this.statements)),
     );
     // Every transaction of the store is hooked: an eviction may cut any commit, and a write
     // outside one fails the test.
@@ -347,6 +351,7 @@ export class Run {
         }
         // The step after an eviction was its replay: a call it did not repeat is not let through.
         self.untolerate();
+        yield* self.invariants();
         const reports = exit.value.flatMap(Option.toArray);
         if (reports.length > 0) {
           if (reports.some((r) => r.result === "finished")) finished = true;
@@ -472,6 +477,7 @@ export class Run {
         }
         // The alarm after an eviction replayed it: a call it did not repeat is not let through.
         self.untolerate();
+        yield* self.invariants();
         const now = yield* Clock.currentTimeMillis;
         const next = [
           Option.getOrUndefined(yield* queue.nextAlarm),
@@ -535,6 +541,41 @@ export class Run {
   /** A webhook: something changed on GitHub. */
   webhook() {
     return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
+  }
+
+  /**
+   * What holds by construction after every step, checked as the driver runs: a PR is in one lane
+   * at most; a parked PR is in none; a lane's job runs on one of its lane's entries.
+   */
+  invariants() {
+    return Effect.gen(function* () {
+      const lanes = yield* (yield* RepoStore).lanes;
+      const q = yield* QueueStore;
+      const seen = new Map<number, string>();
+      for (const { trunk, lane } of lanes) {
+        for (const e of lane.entries) {
+          const other = seen.get(e.number);
+          if (other !== undefined) {
+            return yield* Effect.die(new Error(`#${e.number} is in ${other} and ${trunk}`));
+          }
+          seen.set(e.number, trunk);
+        }
+      }
+      for (const park of yield* q.parked) {
+        if (seen.has(park.pr)) {
+          return yield* Effect.die(new Error(`#${park.pr} is parked and in ${seen.get(park.pr)}`));
+        }
+      }
+      for (const trunk of yield* q.runs) {
+        const run = Option.getOrUndefined(yield* q.run(trunk)) as
+          | { kind: string; unit?: { number: number } }
+          | undefined;
+        if (run?.kind !== "job" || run.unit === undefined) continue;
+        if (seen.get(run.unit.number) !== trunk) {
+          return yield* Effect.die(new Error(`${trunk} runs #${run.unit.number}, not its own`));
+        }
+      }
+    });
   }
 
   /** The job results due by now, handed to the queue as a job's callback does; and timed changes. */

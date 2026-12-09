@@ -189,15 +189,17 @@ export const utcMillis = (s: string): string | undefined => {
   if (n(mo) < 1 || n(mo) > 12 || n(d) < 1 || n(h) > 23 || n(mi) > 59 || n(se) > 59) {
     return undefined;
   }
-  const offset =
-    zone === "Z" ? 0 : (zone[0] === "-" ? -1 : 1) * (n(zone.slice(1, 3)) * 60 + n(zone.slice(4)));
-  const ms =
-    Date.UTC(n(y), n(mo) - 1, n(d), n(h), n(mi), n(se), n(frac.padEnd(3, "0").slice(0, 3))) -
-    offset * 60_000;
-  const date = new Date(Date.UTC(n(y), n(mo) - 1, n(d)));
-  // `Date.UTC` rolls February 30 over to March: refuse it.
-  if (date.getUTCDate() !== n(d)) return undefined;
-  const out = new Date(ms).toISOString();
+  // An offset of hours 00 to 23 and minutes 00 to 59: `+25:00` and `+00:60` are none.
+  const [zh, zm] = zone === "Z" ? [0, 0] : [n(zone.slice(1, 3)), n(zone.slice(4))];
+  if (zh > 23 || zm > 59) return undefined;
+  const offset = (zone[0] === "-" ? -1 : 1) * (zh * 60 + zm);
+  // `setUTCFullYear`, as `Date.UTC` reads years 0 to 99 as 1900 to 1999.
+  const day = new Date(0);
+  day.setUTCFullYear(n(y), n(mo) - 1, n(d));
+  // February 30 rolls over to March: refuse it.
+  if (day.getUTCDate() !== n(d)) return undefined;
+  day.setUTCHours(n(h), n(mi), n(se), n(frac.padEnd(3, "0").slice(0, 3)));
+  const out = new Date(day.getTime() - offset * 60_000).toISOString();
   return /^\d{4}-/.test(out) ? out : undefined;
 };
 

@@ -52,6 +52,6 @@ export const writes = (api: Api["Service"], app: App["Service"]): Writes => ({
   stickyComment: (repo, number, body, known) => stickyComment(api, repo, number, body, known),
   setBody: (repo, number, body) => setBody(api, repo, number, body),
   dismissReviewsMarked: (repo, number, marks, message) =>
-    dismissReviewsMarked(api, repo, number, marks, message),
+    dismissReviewsMarked(api, app, repo, number, marks, message),
   approve: (repo, number, head, body) => approve(api, repo, number, head, body),
 });

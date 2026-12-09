@@ -5,7 +5,6 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { App, revokeToken, type Token, Tokens } from "../src/auth/Tokens.ts";
@@ -599,7 +598,6 @@ describe("hardening", () => {
         revokeToken(Redacted.make(INSTALLATION_TOKEN)).pipe(Effect.provide(http)),
       );
       expectNoSecret(e);
-      expect(Option.isNone(Option.none())).toBe(true);
     }),
   );
 });

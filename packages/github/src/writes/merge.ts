@@ -7,7 +7,7 @@ import type { PrNumber, RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import { type GitHubError, GitHubFailed } from "../errors.ts";
+import { type GitHubError, GitHubFailed, isBudgetExceeded } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
 import type { MergeOutcome } from "../pullRequest.ts";
 import { mergedAs } from "../reads/repo.ts";
@@ -25,29 +25,29 @@ export const rejection = (body: Json): string =>
     "",
   );
 
-/** The merge commit of a PR that merged before this request. */
-const mergeCommit = (api: Api_, repo: RepoName, number: PrNumber) =>
-  Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}/pulls/${number}`), (pr) => {
-    const sha = str(at(pr, "merge_commit_sha"));
-    return sha === undefined
-      ? Effect.fail(new GitHubFailed({ reason: `merge #${number}: merge commit` }))
-      : Effect.succeed(sha);
-  });
+/**
+ * What an answer says, before the check: an outcome, or `unconfirmed`, a merge GitHub reports
+ * that nothing ties to the head asked for, which only `mergedAs` can confirm.
+ */
+type Answer = MergeOutcome | { readonly kind: "unconfirmed" };
 
-/** What a merge result's `status` says. */
+/**
+ * What a merge result's `status` says. `tied` is whether the result answers this merge: one of
+ * the PUT, which carried `sha` and so merges only that head, or of the poll of its uuid. A 409's
+ * result is of a merge already there, which may be of another head.
+ */
 const byStatus = (
-  api: Api_,
-  repo: RepoName,
   number: PrNumber,
   result: Json,
-): Effect.Effect<MergeOutcome, GitHubError> => {
+  tied: boolean,
+): Effect.Effect<Answer, GitHubError> => {
   switch (str(at(result, "status"))) {
     case "merged": {
       const sha = str(at(result, "details", "sha"));
-      // Merged before this request: the PR has its merge commit.
-      return sha !== undefined
+      // Merged before this request, or by a merge not tied to it: the PR says at which head.
+      return tied && sha !== undefined
         ? Effect.succeed({ kind: "merged", sha })
-        : Effect.map(mergeCommit(api, repo, number), (s) => ({ kind: "merged", sha: s }));
+        : Effect.succeed({ kind: "unconfirmed" });
     }
     case "failed":
       return Effect.succeed({ kind: "rejected", reason: rejection(result) });
@@ -70,29 +70,42 @@ const byStatus = (
 /**
  * An answer, settled: a merge can go through though GitHub says otherwise (a reply lost in a
  * 502, a retry that found it merged already, a merge GitHub reported failed after it applied),
- * so before `rejected` or a failure, whether the PR merged at `sha` decides. A rate limit is
- * passed on as it is: a request to check would meet it too.
+ * so before `rejected` or a failure, whether the PR merged at `sha` decides; and a merge not tied
+ * to `sha` counts only once the PR shows it merged at `sha`, with its merge commit. A rate limit
+ * and a spent budget are passed on as they are: a request to check would meet them too.
  */
 const settle = (
   api: Api_,
   repo: RepoName,
   number: PrNumber,
   sha: string,
-  answered: Result.Result<MergeOutcome, GitHubError>,
+  answered: Result.Result<Answer, GitHubError>,
 ): Effect.Effect<MergeOutcome, GitHubError> =>
   Effect.gen(function* () {
-    if (Result.isSuccess(answered) && answered.success.kind !== "rejected") return answered.success;
-    if (Result.isFailure(answered) && answered.failure._tag === "GitHubRateLimited") {
+    if (Result.isSuccess(answered)) {
+      const a = answered.success;
+      if (a.kind === "merged" || a.kind === "pending") return a;
+    } else if (
+      answered.failure._tag === "GitHubRateLimited" ||
+      isBudgetExceeded(answered.failure)
+    ) {
       return yield* answered.failure;
     }
     const merged = yield* mergedAs(api, repo, number, sha);
     if (Option.isSome(merged)) return { kind: "merged", sha: merged.value } as const;
-    return Result.isSuccess(answered) ? answered.success : yield* answered.failure;
+    if (Result.isFailure(answered)) return yield* answered.failure;
+    if (answered.success.kind === "rejected") return answered.success;
+    return yield* new GitHubFailed({
+      reason: `merge #${number}: GitHub says it merged, but the PR shows no merge at ${sha}`,
+    });
   });
 
 /**
- * Asks GitHub to merge PR `number` at `sha` with `method`. Retried: a PUT, and a repeat of a
- * merge that went through is answered as one that cannot, which `settle` reads as merged.
+ * Asks GitHub to merge PR `number` at `sha` with `method`. `merged` guarantees the PR merged at
+ * head `sha`, and gives its merge commit: GitHub's sha for an answer to this PUT, which merges
+ * only head `sha`; else the PR's own, read only when the PR shows it merged at `sha`. Retried: a
+ * PUT, and a repeat of a merge that went through is answered as one that cannot, which `settle`
+ * reads as merged.
  */
 export const merge = (
   api: Api_,
@@ -107,12 +120,13 @@ export const merge = (
     const answered = yield* api
       .request("PUT", path, { sha, merge_method: method, merge_action: "direct_merge" })
       .pipe(
-        Effect.flatMap((res): Effect.Effect<MergeOutcome, GitHubError> => {
+        Effect.flatMap((res): Effect.Effect<Answer, GitHubError> => {
           switch (res.status) {
             case 200:
             case 202:
+              return byStatus(number, res.body, true);
             case 409:
-              return byStatus(api, repo, number, res.body);
+              return byStatus(number, res.body, false);
             case 400:
             case 405:
             case 422:
@@ -126,7 +140,10 @@ export const merge = (
     return yield* settle(api, repo, number, sha, answered);
   });
 
-/** Asks once how the pending merge `uuid` went. Retried: a read. */
+/**
+ * Asks once how the pending merge `uuid` went, with `merge`'s answers and guarantee: the uuid is
+ * of a merge that asked for head `sha`. Retried: a read.
+ */
 export const mergeStatus = (
   api: Api_,
   repo: RepoName,
@@ -138,7 +155,7 @@ export const mergeStatus = (
     const answered = yield* api
       .rest("GET", `/repos/${repo.toString()}/pulls/${number}/merge-async/${uuid}`)
       .pipe(
-        Effect.flatMap((result) => byStatus(api, repo, number, result)),
+        Effect.flatMap((result) => byStatus(number, result, true)),
         Effect.result,
       );
     return yield* settle(api, repo, number, sha, answered);

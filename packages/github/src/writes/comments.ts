@@ -35,7 +35,9 @@ const ours = (c: Json): boolean => {
  * - Else, or when `known` is gone or not MergeLoop's: the comments oldest first, page by page,
  *   until the first with the marker, which it edits; with none, it posts one.
  * Editing is retried, as setting a body twice sets it once. Posting is sent once: a repeat would
- * post a second comment.
+ * post a second comment. The caller stores the returned id at once, and passes it as `known`:
+ * one window remains, a post whose reply was lost, and a repeat whose listing does not show it
+ * yet, which posts a second.
  */
 export const stickyComment = (
   api: Api_,

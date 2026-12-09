@@ -138,10 +138,20 @@ describe("writes", () => {
       const cases: ReadonlyArray<readonly [ReadonlyArray<Scripted>, unknown]> = [
         // Merged before this request: the PR's merge commit, no check needed.
         [
-          [ok('{"status":"merged","details":{}}'), ok('{"merge_commit_sha":"m0"}')],
+          [
+            ok('{"status":"merged","details":{}}'),
+            ok('{"merged":true,"head":{"sha":"abc"},"merge_commit_sha":"m0"}'),
+          ],
           { kind: "merged", sha: "m0" },
         ],
-        [[[409, "", '{"status":"merged","details":{"sha":"m2"}}']], { kind: "merged", sha: "m2" }],
+        // A 409's merge may be of another head: the PR confirms it.
+        [
+          [
+            [409, "", '{"status":"merged","details":{"sha":"m2"}}'],
+            ok('{"merged":true,"head":{"sha":"abc"},"merge_commit_sha":"m2"}'),
+          ],
+          { kind: "merged", sha: "m2" },
+        ],
         [
           [[202, "", '{"status":"pending","details":{"uuid":"u1"}}']],
           { kind: "pending", uuid: "u1" },
@@ -239,20 +249,24 @@ describe("writes", () => {
 
   it.effect("onlyMergeloopsOwnRequestsForChangesAreDismissed", () =>
     Effect.gen(function* () {
+      // The Rust's fixture, with each review's author, which the Rust did not read: MergeLoop's
+      // bot wrote the first.
       const reviews = `[
-            {"id":1,"state":"CHANGES_REQUESTED","body":"**MergeLoop's review** <!-- mark -->"},
-            {"id":2,"state":"CHANGES_REQUESTED","body":"a human's"},
-            {"id":3,"state":"COMMENTED","body":"<!-- mark -->"}
+            {"id":1,"state":"CHANGES_REQUESTED","body":"**MergeLoop's review** <!-- mark -->","user":{"login":"mergeloop[bot]","type":"Bot"}},
+            {"id":2,"state":"CHANGES_REQUESTED","body":"a human's","user":{"login":"ada","type":"User"}},
+            {"id":3,"state":"COMMENTED","body":"<!-- mark -->","user":{"login":"mergeloop[bot]","type":"Bot"}}
         ]`;
-      const { effect, lines, calls } = withGitHub([ok(reviews), ok("{}")], (gh) =>
-        gh.dismissReviewsMarked(repo(), 7, ["<!-- mark -->"], "cleared"),
+      const { effect, lines, calls } = withGitHub(
+        [ok(reviews), ok('{"slug":"mergeloop"}'), ok("{}")],
+        (gh) => gh.dismissReviewsMarked(repo(), 7, ["<!-- mark -->"], "cleared"),
       );
       expect(yield* effect).toBe(1);
       expect(lines()).toEqual([
         "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
+        "GET /app",
         "PUT /repos/o/r/pulls/7/reviews/1/dismissals",
       ]);
-      expect(JSON.parse(calls[1]?.body ?? "")).toEqual({ message: "cleared", event: "DISMISS" });
+      expect(JSON.parse(calls[2]?.body ?? "")).toEqual({ message: "cleared", event: "DISMISS" });
     }),
   );
 
@@ -408,6 +422,8 @@ describe("writes", () => {
           ],
           [404, "", '{"message":"Label does not exist"}'],
           [422, "", '{"message":"Reference already exists"}'],
+          // Read: at another sha, so the refusal stands.
+          ok('{"object":{"sha":"elsewhere"}}'),
         ],
         (gh) =>
           Effect.gen(function* () {

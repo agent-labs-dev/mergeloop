@@ -88,7 +88,8 @@ describe("writes", () => {
   it.effect("aMergeNeverAsksGithubToBypassItsRules", () =>
     Effect.gen(function* () {
       const { effect, calls } = withGitHub(
-        [ok('{"status":"merged","details":{"sha":"m1"}}')],
+        // Every `merged` is confirmed by the PR.
+        [ok('{"status":"merged","details":{"sha":"m1"}}'), ok(MERGED_AT_ABC)],
         (gh) => gh.merge(repo(), 7, "abc", "squash"),
       );
       expect(yield* effect).toEqual({ kind: "merged", sha: "m1" });
@@ -213,6 +214,7 @@ describe("writes", () => {
         [
           ok('{"status":"pending","details":{"uuid":"u1"}}'),
           ok('{"status":"merged","details":{"sha":"m3"}}'),
+          ok('{"merged":true,"head":{"sha":"abc"},"merge_commit_sha":"m3"}'),
           ok(COULD_NOT_COMPLETE),
           ok(MERGED_AT_ABC),
           [404, "", '{"message":"Not Found"}'],
@@ -238,9 +240,11 @@ describe("writes", () => {
           }),
       );
       yield* effect;
-      expect(lines().slice(0, 4)).toEqual([
+      // Each `merged`, and each failed answer, is settled by the PR.
+      expect(lines().slice(0, 5)).toEqual([
         "GET /repos/o/r/pulls/7/merge-async/u1",
         "GET /repos/o/r/pulls/7/merge-async/u1",
+        "GET /repos/o/r/pulls/7",
         "GET /repos/o/r/pulls/7/merge-async/u1",
         "GET /repos/o/r/pulls/7",
       ]);
@@ -492,10 +496,14 @@ describe("writes", () => {
         ],
       ];
       for (const [name, write, answer] of retried) {
-        const { effect, calls } = withGitHub([[502, "", ""], answer], write);
+        // A merge's answer is confirmed by the PR, one request more.
+        const confirm: ReadonlyArray<Scripted> = name.startsWith("merge")
+          ? [ok(MERGED_AT_ABC)]
+          : [];
+        const { effect, calls } = withGitHub([[502, "", ""], answer, ...confirm], write);
         const exit = yield* passingTime(effect);
         expect(exit._tag, name).toBe("Success");
-        expect(calls.length, name).toBe(2);
+        expect(calls.length, name).toBe(2 + confirm.length);
       }
       // A comment is edited with retries, and posted once.
       const posted = withGitHub([ok("[]"), [502, "", ""]], (gh) =>

@@ -4,12 +4,18 @@ import type { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { App } from "../auth/Tokens.ts";
 import type { RerunOutcome } from "../checks.ts";
-import { catchFailure, type GitHubError, GitHubFailed } from "../errors.ts";
+import { catchFailure, type GitHubError, GitHubFailed, scrubUrls } from "../errors.ts";
 import type { Api } from "../http/Api.ts";
 import { at, type Json, show } from "../wire/json.ts";
 import { ok } from "./failure.ts";
 
 const REFUSED = "GitHub refused to run the failed jobs again";
+
+/** A refusal, its reason scrubbed as a failure's is: it quotes GitHub's answer. */
+const refused = (why: string): RerunOutcome => ({
+  kind: "refused",
+  reason: scrubUrls(`${REFUSED}: ${why}`),
+});
 
 /**
  * The statuses that refuse a rerun for good, for this run: 403, no permission or a run that
@@ -79,10 +85,10 @@ export const rerunFailedJobs = (
     if (ok(res)) return { kind: "started" } as const;
     if (res.status === 403) {
       const why = yield* whyActionsRefused(app, api.installationId, res.body);
-      return { kind: "refused", reason: `${REFUSED}: ${why}` } as const;
+      return refused(why);
     }
     if (REFUSING_STATUSES.includes(res.status)) {
-      return { kind: "refused", reason: `${REFUSED}: ${res.status} ${show(res.body)}` } as const;
+      return refused(`${res.status} ${show(res.body)}`);
     }
     const once = res.status >= 500 ? ", sent once: GitHub may have done it" : "";
     return yield* new GitHubFailed({

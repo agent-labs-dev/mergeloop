@@ -36,19 +36,43 @@ export const describeRateLimited = (limited: GitHubRateLimited, now: DateTime.Ut
  * deleted, expired or never there. A write that finds its target gone does what the Rust does
  * with the 404 where its method says so; otherwise it raises this.
  */
+/**
+ * `text` with what a URL in it may hold of a secret taken out: its userinfo, query and fragment,
+ * whatever its scheme or case. A redirect's URL may be signed, as a log's storage is, and an
+ * answer GitHub gives may quote one: every failure's text passes through here, as it is built.
+ */
+export const scrubUrls = (text: string): string =>
+  text.replace(/\b([a-z][a-z0-9+.-]*):\/\/([^\s"'<>\\]*)/gi, (_, scheme: string, rest: string) => {
+    const end = rest.search(/[?#]/);
+    const main = end >= 0 ? rest.slice(0, end) : rest;
+    const slash = main.indexOf("/");
+    const authority = slash >= 0 ? main.slice(0, slash) : main;
+    const at = authority.lastIndexOf("@");
+    const kept = at >= 0 ? `…@${main.slice(at + 1)}` : main;
+    return `${scheme}://${kept}${end >= 0 ? "?…" : ""}`;
+  });
+
 export class GitHubNotFound extends Schema.TaggedError<GitHubNotFound>()("GitHubNotFound", {
   /** What was not found, as `pull 7` or `ref heads/main`, for the log. */
   what: Schema.String,
-}) {}
+}) {
+  constructor(props: { readonly what: string }) {
+    super({ what: scrubUrls(props.what) });
+  }
+}
 
 /**
  * Any other failure: a network error, a 5xx after its retries, an answer that does not parse, or
  * one GitHub refuses. Transient as far as the loop knows: it ends the tick, and the next retries.
  */
 export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFailed", {
-  /** What failed and why, for the log, as the Rust's `anyhow` chain reads. */
+  /** What failed and why, for the log, as the Rust's `anyhow` chain reads. Scrubbed of secrets. */
   reason: Schema.String,
-}) {}
+}) {
+  constructor(props: { readonly reason: string }) {
+    super({ reason: scrubUrls(props.reason) });
+  }
+}
 
 /** How any call of `GitHub` or `Reads` fails. */
 export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;

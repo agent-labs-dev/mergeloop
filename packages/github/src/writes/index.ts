@@ -45,7 +45,8 @@ export const writes = (api: Api["Service"], app: App["Service"]): Writes => ({
   fastForwardBranch: (repo, branch, sha) => fastForwardBranch(api, repo, branch, sha),
   mergeIntoBranch: (repo, branch, head, message) =>
     mergeIntoBranch(api, repo, branch, head, message),
-  openDraftPr: (repo, head, base, title, body) => openDraftPr(api, repo, head, base, title, body),
+  openDraftPr: (repo, head, base, title, body) =>
+    openDraftPr(api, app, repo, head, base, title, body),
   createLabel: (repo, label) => createLabel(api, repo, label),
   addLabel: (repo, number, label) => addLabel(api, repo, number, label),
   removeLabel: (repo, number, label) => removeLabel(api, repo, number, label),

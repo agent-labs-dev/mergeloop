@@ -620,8 +620,15 @@ describe("review 3", () => {
         "",
         '{"message":"Validation Failed","errors":[{"resource":"PullRequest","code":"custom","message":"A pull request already exists for o:h."}]}',
       ];
-      const { effect, lines } = withGitHub([exists, ok('[{"number":12}]')], (gh) =>
-        gh.openDraftPr(repo(), "h", "main", "t", "b"),
+      const { effect, lines } = withGitHub(
+        [
+          exists,
+          ok(
+            '[{"number":12,"draft":true,"title":"t","user":{"login":"mergeloop[bot]","type":"Bot"}}]',
+          ),
+          APP,
+        ],
+        (gh) => gh.openDraftPr(repo(), "h", "main", "t", "b"),
       );
       expect(yield* effect).toBe(12);
       expect(lines()[1]).toBe("GET /repos/o/r/pulls?state=open&head=o%3Ah&base=main&per_page=1");
@@ -754,7 +761,10 @@ describe("review 3", () => {
           "pr exists",
           [
             [422, "", '{"errors":[{"message":"A pull request already exists for o:h."}]}'],
-            ok('[{"number":3}]'),
+            ok(
+              '[{"number":3,"draft":true,"title":"t","user":{"login":"mergeloop[bot]","type":"Bot"}}]',
+            ),
+            APP,
           ],
           (gh) => gh.openDraftPr(repo(), "h", "main", "t", "b"),
         ],

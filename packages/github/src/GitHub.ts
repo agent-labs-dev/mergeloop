@@ -236,18 +236,19 @@ export class GitHub extends Context.Service<
      *   reason; `enqueued`: `rejected`, "the PR is in GitHub's merge queue"; `pending`:
      *   `pending`, with its uuid, for `mergeStatus` (none is a failure); anything else, a
      *   failure.
-     * - `merged` guarantees the PR merged at head `sha`, with that merge commit. A 200 or 202 is
-     *   GitHub's answer to this request, which merges only head `sha`: its sha stands. A 409's,
-     *   or one without a sha, may be of another merge: it stands only once the PR shows it merged
-     *   at `sha` (`mergedAs`), with the PR's merge commit, and is a failure if not.
-     * - Before it answers `rejected` or fails, it checks whether the PR merged at `sha` anyway,
-     *   as after a reply lost in a 502: then `merged`, with its merge commit. A rate limit or a
-     *   spent budget is passed on unchecked.
+     * - `merged` guarantees the PR shows it merged at head `sha`, and gives the PR's merge
+     *   commit. GitHub's own `merged`, whatever the status, is never taken on its word, as a 200
+     *   or a 409 may answer of an earlier merge of another head: the PR confirms it, and a
+     *   `merged` it does not confirm is a failure.
+     * - Before it answers `rejected` or fails, it reads the PR too: merged at `sha` anyway, as
+     *   after a reply lost in a 502, is `merged`. Merged at `sha` before GitHub has its merge
+     *   commit is a failure, for the caller to try again: never `rejected`. A rate limit or a
+     *   spent budget is passed on unread.
      *
      * Differs on purpose: the Rust polls a pending merge every 2 seconds inside the call, and
      * took the PR's merge commit, without checking its head, for a merge without a sha.
      *
-     * Requests: 1 or 2: the merge, and the check.
+     * Requests: 2, the merge and the PR, but for `pending`, 1.
      * Retried, a PUT: a repeat of a merge that went through is answered as one that cannot,
      * and the check reads it as merged.
      */
@@ -259,10 +260,10 @@ export class GitHub extends Context.Service<
     ) => Effect.Effect<MergeOutcome, GitHubError>;
     /**
      * Asks once how the merge `merge` left `pending` with `uuid` went: the same outcomes, by the
-     * same result's `status`, with the same check whether the PR merged at `sha` anyway, and the
-     * same guarantee: the uuid is of a merge of head `sha`.
+     * same result's `status`, settled by the PR the same way, with the same guarantee: the uuid
+     * may be of another head's merge, as a 409 hands out, so its `merged` is confirmed too.
      *
-     * Requests: 1 or 2, as `merge`.
+     * Requests: 2, the poll and the PR, but for `pending`, 1.
      * Retried: a read.
      */
     readonly mergeStatus: (
@@ -331,9 +332,11 @@ export class GitHub extends Context.Service<
     /**
      * Opens a draft PR from `head`, in the same repo, into `base`.
      *
-     * Requests: 1, or 2 when one is open already.
+     * Requests: 1; when one is open already, 1 for it, and the bot's login, 1, once.
      * Sent once, and a repeat after a lost reply is whole: GitHub refuses a second PR of the same
-     * head and base (422, "A pull request already exists"), and the open one's number is read.
+     * head and base (422, "A pull request already exists"), and the open one is the answer if it
+     * is the one this would have opened: by this App's bot, a draft, with `title`. Anything else,
+     * as a person's PR from that branch, fails the call.
      */
     readonly openDraftPr: (
       repo: RepoName,
@@ -441,7 +444,8 @@ export class GitHub extends Context.Service<
       body: string,
     ) => Effect.Effect<void, GitHubError>;
     /**
-     * Dismisses each request for changes on the PR that MergeLoop made, its author this App's bot,
+     * Dismisses each request for changes on the PR that MergeLoop made, its author this App's bot
+     * (`type` `Bot`, its login matched ignoring ASCII case),
      * whose body holds one of `marks`: MergeLoop's own, once what it sent back no longer holds. A
      * person's review that quotes a mark stays. How many it dismissed.
      *

@@ -14,7 +14,6 @@ import {
   isSuccess,
   jsonOf,
   type Method,
-  onApiHost,
   type Sent,
   sendStream,
   sendText,
@@ -100,11 +99,12 @@ export class Api extends Context.Service<
       const tokens = yield* Tokens;
 
       /**
-       * Sends with the installation's token. A 401 from GitHub's API host means GitHub no longer
-       * takes that token, as after a revocation or a key rotation: it is forgotten, and the
-       * request sent once more with a fresh one, which a request GitHub refused unread allows. A
-       * second 401 is the answer, and that token is forgotten too. A 401 from another host, as a
-       * log's storage, says nothing of the token, which was not sent there. Differs on purpose:
+       * Sends with the installation's token. A 401 to a request that carried the token, every
+       * hop of it, means GitHub no longer takes that token, as after a revocation or a key
+       * rotation: it is forgotten, and the request sent once more with a fresh one, which a
+       * request GitHub refused unread allows. A second 401 is the answer, and that token is
+       * forgotten too. A 401 to a request that no longer carried it, after a hop off the API host,
+       * says nothing of the token. Differs on purpose:
        * the Rust keeps sending the dead token until it expires.
        */
       const withToken = <B>(
@@ -119,7 +119,7 @@ export class Api extends Context.Service<
             used = t;
             return make(t);
           });
-          const refused = (sent: Sent<B>) => sent.status === 401 && onApiHost(sent.url);
+          const refused = (sent: Sent<B>) => sent.status === 401 && sent.carriedToken;
           const sent = yield* send(build);
           if (!refused(sent) || used === undefined) return sent;
           yield* tokens.invalidate(used);

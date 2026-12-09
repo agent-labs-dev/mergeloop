@@ -12,6 +12,7 @@ import { Auth } from "../src/Auth.ts";
 import { MAX_STALE, RECHECK } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
 import type { Headers } from "../src/http.ts";
+import { Seen } from "../src/Seen.ts";
 import {
   bearer,
   bodyOf,
@@ -361,6 +362,57 @@ describe("lib.rs workspaces and repos", () => {
         expect(w.calls.filter((c) => c.token === "ghp_dev" && c.path === "/repos/o/r").length).toBe(
           3,
         );
+      }),
+    );
+  });
+
+  it.effect("oneTokenAskingInEveryCaseMakesOneCallAndOneEntry", () => {
+    const w = world({ github });
+    return w.run(
+      Effect.gen(function* () {
+        const y = yield* caller(bearer("ghp_y"));
+        for (const name of ["o/r", "O/R", "o/R", "O/r"]) {
+          expect(yield* y.workspaceOf(repo(name))).toBe(1);
+          expect(yield* y.repoAdmin(1, repo(name))).toBe(1);
+        }
+        // GitHub's names ignore case, and so do the keys of what it said.
+        const asked = w.calls.filter((c) => c.path.toLowerCase().startsWith("/repos/o/r"));
+        expect(asked.map((c) => c.path)).toEqual([
+          "/repos/o/r",
+          "/repos/o/r/installation",
+          "/repos/o/r",
+        ]);
+        const seen = yield* Seen;
+        expect(seen.reads.size()).toBe(1);
+        expect(seen.installations.size()).toBe(1);
+        expect(seen.admins.size()).toBe(1);
+      }),
+    );
+  });
+
+  it.effect("aRepoJustInstalledIsReachedAtOnce", () => {
+    // The Rust keeps "not installed" for 5 minutes: whoever asked just before the install is
+    // refused that long after it. Differs on purpose: only an installation is kept.
+    let installed = false;
+    const w = world({
+      github: (call) =>
+        call.path === "/repos/o/new/installation"
+          ? installed
+            ? ok({ id: 1 })
+            : [404, "", "{}"]
+          : call.path === "/repos/o/new"
+            ? ok({ permissions: {} })
+            : github(call),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const y = yield* caller(bearer("ghp_y"));
+        expect(yield* refusal(y.workspaceOf(repo("o/new")))).toEqual({
+          status: 404,
+          message: "MergeLoop is not installed on o/new.",
+        });
+        installed = true;
+        expect(yield* y.workspaceOf(repo("o/new"))).toBe(1);
       }),
     );
   });

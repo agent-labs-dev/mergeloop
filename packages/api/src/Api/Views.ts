@@ -145,6 +145,8 @@ export const PullFields = {
   checks: Schema.NullOr(ChecksView),
 };
 
+export const PullView: Schema.Codec<PullView> = Schema.Struct(PullFields);
+
 export interface LayerView {
   readonly number: number;
   readonly title: string;

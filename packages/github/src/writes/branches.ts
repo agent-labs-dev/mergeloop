@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
+import { refPath } from "../http/paths.ts";
 import type { BranchMerge } from "../pullRequest.ts";
 import { branchSha } from "../reads/repo.ts";
 import { at, str } from "../wire/json.ts";
@@ -48,7 +49,7 @@ export const deleteBranch = (
   branch: string,
 ): Effect.Effect<void, GitHubError> =>
   Effect.flatMap(
-    api.request("DELETE", `/repos/${repo.toString()}/git/refs/heads/${branch}`),
+    api.request("DELETE", `/repos/${repo.toString()}/git/refs/heads/${refPath(branch)}`),
     (res) =>
       ok(res) || res.status === 404 || res.status === 422
         ? Effect.void
@@ -65,7 +66,10 @@ export const fastForwardBranch = (
   sha: string,
 ): Effect.Effect<void, GitHubError> =>
   Effect.asVoid(
-    api.rest("PATCH", `/repos/${repo.toString()}/git/refs/heads/${branch}`, { sha, force: false }),
+    api.rest("PATCH", `/repos/${repo.toString()}/git/refs/heads/${refPath(branch)}`, {
+      sha,
+      force: false,
+    }),
   );
 
 /**

@@ -14,6 +14,7 @@ import {
 } from "../checks.ts";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import type { Api } from "../http/Api.ts";
+import { refPath } from "../http/paths.ts";
 import { isSuccess } from "../http/transport.ts";
 import { failed, failedJobOf, latestByName, unfinished, workflowRunOf } from "../wire/checkRuns.ts";
 import { arr, at, eq, isNull, type Json, show, str, u64, WireError } from "../wire/json.ts";
@@ -38,7 +39,7 @@ export const branchRules = (
     let mergeMethods = [...defaultBranchRules.mergeMethods];
     const rulesRes = yield* api.request(
       "GET",
-      `/repos/${repo.toString()}/rules/branches/${branch}`,
+      `/repos/${repo.toString()}/rules/branches/${refPath(branch)}`,
     );
     let active: ReadonlyArray<Json>;
     if (isSuccess(rulesRes.status)) active = arr(rulesRes.body) ?? [];
@@ -73,7 +74,7 @@ export const branchRules = (
     // sees, and the branch counts as strict: a batch would be refused on a strict one.
     const classic = yield* api.request(
       "GET",
-      `/repos/${repo.toString()}/branches/${branch}/protection/required_status_checks`,
+      `/repos/${repo.toString()}/branches/${refPath(branch)}/protection/required_status_checks`,
     );
     if (isSuccess(classic.status)) {
       strict ||= at(classic.body, "strict") === true;

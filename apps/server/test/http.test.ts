@@ -334,6 +334,23 @@ describe("the Worker's wiring", () => {
     expect([on.status, await on.text()]).toEqual([501, "Not implemented yet: calling Stripe"]);
   });
 
+  // The Rust's session: `pricing: state.billing.is_some().then(PricingView::new)`. Without it a
+  // client that reads the plan from the session, as the landing page does, shows none.
+  it("names the plan in the session exactly when billing is on", async () => {
+    const pricing = async (env?: Record<string, string>) => {
+      const res = await (env === undefined ? serve() : serve({ env }))("/api/session");
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { pricing: unknown }).pricing;
+    };
+    expect(await pricing()).toBeNull();
+    expect(await pricing(STRIPE)).toEqual({
+      price_usd: 15,
+      trial_days: 14,
+      fair_use_prs: 100,
+      fair_use_jobs: 50,
+    });
+  });
+
   it("binds the model providers as not ported: each call is 501", async () => {
     const providers = await Effect.runPromise(
       Effect.scoped(

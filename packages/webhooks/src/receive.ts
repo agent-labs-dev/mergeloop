@@ -150,22 +150,27 @@ const dispatch = (d: Dispatch): Effect.Effect<Outcome, never, QueueDoor | Reread
   });
 
 /**
- * `work` on a fiber of its own, until `ms` have passed: its value, or `None` at the deadline. At
- * the deadline, or when the caller is interrupted first, the fiber is interrupted and not waited
- * for: a dependency that ignores its interruption cannot hold the answer. Effect 4.2.1 has no
- * `disconnect`, which would do this; this is it, by hand.
+ * `work` on a fiber of its own, until `ms` have passed: its value, or `None` at the deadline, and
+ * `None` at once with no time left, starting nothing. At the deadline, or when the caller is
+ * interrupted, the fiber is asked to stop (`interruptUnsafe`, which does not wait, and needs no
+ * second fiber): a dependency that ignores its interruption cannot hold the answer. The fork, the
+ * join and the stop run masked, with only the work and the wait interruptible, so a caller's
+ * interruption arriving between them still stops the work. Effect 4.2.1 has no `disconnect`.
  */
 const bounded = <A, R>(work: Effect.Effect<A, never, R>, ms: number) =>
-  Effect.gen(function* () {
-    const fiber = yield* Effect.forkDetach(work);
-    const stop = Effect.asVoid(Effect.forkDetach(Fiber.interrupt(fiber)));
-    const done = yield* Fiber.join(fiber).pipe(
-      Effect.timeoutOption(Duration.millis(Math.max(0, ms))),
-      Effect.onInterrupt(() => stop),
-    );
-    if (Option.isNone(done)) yield* stop;
-    return done;
-  });
+  ms <= 0
+    ? Effect.succeedNone
+    : Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkDetach(restore(work));
+          const stop = Effect.sync(() => fiber.interruptUnsafe());
+          const done = yield* restore(
+            Fiber.join(fiber).pipe(Effect.timeoutOption(Duration.millis(ms))),
+          ).pipe(Effect.onInterrupt(() => stop));
+          if (Option.isNone(done)) yield* stop;
+          return done;
+        }),
+      );
 
 /** The answer when the deadline passes first. */
 const outOfTime = Effect.as(

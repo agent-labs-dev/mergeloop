@@ -1,11 +1,13 @@
-// The model catches the drain broken each of twenty-two ways (`test/fixtures/broken.ts`).
+// The model catches the drain broken each of twenty-four ways (`test/fixtures/broken.ts`), each
+// within ten seeds, on two seed ranges apart.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { BREAKS } from "./fixtures/broken.ts";
 import { explore } from "./model/explore.ts";
 
-/** The most seeds a broken drain may take to be caught. */
-const SEEDS = 200;
+/** Where each range of seeds starts, and how many seeds a broken drain may take in each. */
+const RANGES = [1, 1001];
+const SEEDS = 10;
 const STEPS = 400;
 
 describe("broken drains", () => {
@@ -14,16 +16,19 @@ describe("broken drains", () => {
       `theModelCatches_${name}`,
       () =>
         Effect.gen(function* () {
-          for (let seed = 1; seed <= SEEDS; seed++) {
-            const v = yield* explore(seed, STEPS, variant());
-            if (v !== undefined) {
+          for (const from of RANGES) {
+            let caught = false;
+            for (let seed = from; seed < from + SEEDS && !caught; seed++) {
+              const v = yield* explore(seed, STEPS, variant());
+              if (v === undefined) continue;
+              caught = true;
               process.stderr.write(
-                `${name}: caught at seed ${v.seed} step ${v.step} by "${v.invariant}": ${v.detail.slice(0, 160)}\n`,
+                `${name}: caught at seed ${v.seed} step ${v.step} by "${v.invariant}": ${v.detail.slice(0, 120)}\n`,
               );
-              return;
             }
+            if (!caught)
+              expect.fail(`${name} was not caught in seeds ${from} to ${from + SEEDS - 1}`);
           }
-          expect.fail(`${name} was not caught in ${SEEDS} seeds`);
         }),
       600_000,
     );

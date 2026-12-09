@@ -4,12 +4,12 @@
 // Rust is wrong; the rest are not in the Rust suite.
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import { Discovered, GONE_GRACE_MS, GONE_RECHECK_MS, Workspaces } from "@mergeloop/workspace";
+import { Discovered, GONE_RECHECK_MAX_MS, GONE_RECHECK_MS, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 import { backoff, D1_BUDGET, DEFAULTS, RUN_BUDGET, UNIT_D1 } from "../src/drain.ts";
-import { Db, exec, T0 } from "./support/db.ts";
+import { Db, exec, probe, resetProbe, T0 } from "./support/db.ts";
 import { FAILS, harness, on } from "./support/harness.ts";
 
 const name = (s: string) => Option.getOrThrow(RepoName.parse(s));
@@ -212,8 +212,8 @@ describe("drain", () => {
     }).pipe(Effect.provide(Db)),
   );
 
-  // Item 1: GitHub's 404 retires and deletes nothing; a second, a grace later, deletes.
-  it.effect("aGoneInstallationIsRetiredAtOnceAndForgottenAfterTheGrace", () =>
+  // GitHub's 404 retires, deletes nothing, and is read again less often the longer it lasts.
+  it.effect("aGoneInstallationIsRetiredAtOnceDeletesNothingAndIsReadLessOften", () =>
     Effect.gen(function* () {
       const h = harness();
       const o = h.account("o");
@@ -225,27 +225,23 @@ describe("drain", () => {
       i.deleted = true;
       yield* h.ask(1);
       const first = yield* h.drain();
-      expect([first.retired, first.forgotten]).toEqual([1, 0]);
+      expect(first.retired).toBe(1);
       expect(yield* h.live()).toEqual([]);
-      expect(yield* h.secrets()).toEqual(["installation:1"]);
-      // It asks for itself again within the hour, then less often; through the grace each
-      // answer retires again, and nothing is deleted.
       expect(yield* exec("SELECT due_at FROM reread_asks")).toEqual([
         { due_at: T0 + GONE_RECHECK_MS },
       ]);
-      const early = yield* h.follow(T0 + GONE_GRACE_MS - 1);
-      expect(early.forgotten).toBe(0);
-      expect(early.runs).toBeLessThan(40);
+      // A month: hourly at first, daily at last, and nothing deleted.
+      const month = yield* h.follow(T0 + 30 * DAY);
+      expect(month.runs).toBeGreaterThan(20);
+      expect(month.runs).toBeLessThan(45);
       expect(yield* h.secrets()).toEqual(["installation:1"]);
-      const later = yield* h.follow(T0 + GONE_GRACE_MS + DAY);
-      expect(later.forgotten).toBe(1);
-      expect(yield* h.secrets()).toEqual([]);
-      expect(yield* exec("SELECT * FROM workspaces")).toEqual([]);
-      expect(yield* h.asks()).toEqual([]);
+      expect(yield* exec("SELECT count(*) AS n FROM workspaces")).toEqual([{ n: 1 }]);
+      const next = yield* exec("SELECT due_at FROM reread_asks");
+      expect(Number(next[0]?.due_at) - month.last).toBe(GONE_RECHECK_MAX_MS);
     }).pipe(Effect.provide(Db)),
   );
 
-  it.effect("aSightingWithinTheGraceBringsItBack", () =>
+  it.effect("aSightingBringsItBack", () =>
     Effect.gen(function* () {
       const h = harness();
       const o = h.account("o");
@@ -253,16 +249,12 @@ describe("drain", () => {
       h.repo(o.id, "a");
       yield* h.ask(1);
       yield* h.drain();
-      yield* h.secret(1);
       // A moment's 404: retired, and read again within the hour.
       yield* h.ask(1);
       yield* h.drain(on("installation", { status: 404 }));
       expect(yield* h.live()).toEqual([]);
       yield* h.drain({}, {}, T0 + GONE_RECHECK_MS);
       expect(yield* h.live()).toEqual(["1/1 o/a +config"]);
-      const after = yield* h.drain({}, {}, T0 + GONE_GRACE_MS);
-      expect(after.forgotten).toBe(0);
-      expect(yield* h.secrets()).toEqual(["installation:1"]);
     }).pipe(Effect.provide(Db)),
   );
 
@@ -635,49 +627,27 @@ describe("drain", () => {
     }).pipe(Effect.provide(Db)),
   );
 
-  // Blocker 3: the store refusing a unit's write is that unit's try; the run goes on. One that
-  // cannot even count the try ends the run, and lets it go.
+  // Blocker 3: the store refusing a unit's write for its data is that unit's try; the run goes
+  // on. One that fails otherwise ends the run, the ask untouched, and lets it go.
   it.effect("aWriteTheStoreRefusesIsItsUnitsTryAndAStoreThatFailsEndsTheRun", () =>
     Effect.gen(function* () {
       const h = harness();
       for (let n = 1; n <= 2; n++) h.install(h.account(`o${n}`).id, n);
       yield* h.ask(1, 0, T0 - 2);
       yield* h.ask(2, 0, T0 - 1);
-      yield* exec("DROP TABLE reread_listing");
+      probe.refuseWrite = true;
       const drained = yield* h.drain();
-      expect(drained.retried).toBe(2);
-      expect(yield* h.asks()).toEqual(["1/0 tries 1", "2/0 tries 1"]);
-      yield* exec("DROP TABLE reread_asks");
-      yield* exec("CREATE TABLE reread_asks (installation INTEGER)");
-      yield* exec("INSERT INTO reread_asks VALUES (1)");
+      expect(drained.retried).toBe(1);
+      expect(yield* h.asks()).toEqual(["1/0 tries 1"]);
+      yield* h.ask(2, 0, T0 + 1);
+      probe.failWrite = true;
       const e = yield* Effect.flip(h.drain({}, {}, T0 + 1));
       expect(e._tag).toBe("DrainFailed");
+      expect(yield* h.asks()).toEqual(["1/0 tries 1", "2/0"]);
       expect(yield* exec("SELECT holder, held_until FROM reread_runs")).toEqual([
         { holder: "", held_until: 0 },
       ]);
-    }).pipe(Effect.provide(Db)),
-  );
-
-  it.effect("aGoneInstallationsForgettingGoesInChunksWithinItsBudget", () =>
-    Effect.gen(function* () {
-      const h = harness();
-      yield* h.secret(1);
-      yield* exec(
-        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (1, 'review', '{}', 0), (1, 'build', '{}', 0)",
-      );
-      yield* h.ask(1);
-      yield* h.follow(T0 + GONE_GRACE_MS - 1);
-      const due = yield* exec("SELECT due_at AS at FROM reread_asks");
-      const at = Number(due[0]?.at);
-      // Its hold, a `due`, `markGone`, one `forget`, and its release: room for no more.
-      const short = yield* h.drain({}, { d1Budget: 2 + 3, forgetLimit: 1 }, at);
-      expect(short.d1Calls).toBeLessThanOrEqual(2 + 3);
-      expect(short.forgotten).toBe(0);
-      expect(yield* h.asks()).toEqual(["1/0"]);
-      const rest = yield* h.drain({}, { forgetLimit: 1 }, at + 1);
-      expect(rest.forgotten).toBe(1);
-      expect(yield* h.secrets()).toEqual([]);
-      expect(yield* exec("SELECT count(*) AS n FROM workspace_settings")).toEqual([{ n: 0 }]);
+      resetProbe();
     }).pipe(Effect.provide(Db)),
   );
 

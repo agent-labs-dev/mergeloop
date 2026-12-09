@@ -2,7 +2,7 @@
 // the code it found wrong, on behaviour.
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import { Discovered, GONE_GRACE_MS, GONE_RECHECK_MS, Workspaces } from "@mergeloop/workspace";
+import { Discovered, GONE_RECHECK_MS, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { Db, exec, T0 } from "./support/db.ts";
@@ -10,6 +10,7 @@ import { harness, on } from "./support/harness.ts";
 
 const HOUR = GONE_RECHECK_MS;
 const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
 const SMALL = { perPage: 2, maxListingPages: 3, configPerQuery: 2, appPerPage: 2 };
 const name = (s: string) => Option.getOrThrow(RepoName.parse(s));
 
@@ -42,39 +43,8 @@ describe("round three", () => {
       );
       expect(yield* goneAt(100)).toBe(null);
       // A week on, a moment's 404 deletes nothing.
-      yield* h.ask(100, 0, T0 + GONE_GRACE_MS + HOUR);
-      yield* h.drain(on("installation", { status: 404 }), {}, T0 + GONE_GRACE_MS + HOUR);
-      expect(yield* h.secrets()).toEqual(["installation:100"]);
-    }).pipe(Effect.provide(Db)),
-  );
-
-  // Blocker 1: the grace is a streak of sightings; a gap starts it again.
-  it.effect("twoAnswersAWeekApartWithNothingBetweenAreNoStreak", () =>
-    Effect.gen(function* () {
-      const h = harness();
-      yield* h.secret(9);
-      yield* h.ask(9, 0, T0);
-      yield* h.drain({}, {}, T0);
-      yield* h.ask(9, 0, T0 + 8 * DAY);
-      yield* h.drain({}, {}, T0 + 8 * DAY);
-      expect(yield* h.secrets()).toEqual(["installation:9"]);
-    }).pipe(Effect.provide(Db)),
-  );
-
-  // Blocker 1: the streak belongs to the App that saw it.
-  it.effect("anotherAppsStreakIsNotThisOnes", () =>
-    Effect.gen(function* () {
-      const h = harness({ appId: 42 });
-      yield* h.secret(100);
-      yield* h.ask(100, 0, T0);
-      yield* h.drain({}, {}, T0, undefined, 42);
-      // The operator changes Apps; App 99 is confirmed (its own installations listed), and its
-      // first 404 starts its own streak.
-      yield* exec("DELETE FROM reread_app");
-      yield* exec("INSERT INTO reread_app (id, app_id) VALUES (1, 99)");
-      yield* exec("UPDATE reread_runs SET held_until = 0");
-      yield* h.ask(100, 0, T0 + GONE_GRACE_MS + HOUR);
-      yield* Effect.exit(h.drain({}, {}, T0 + GONE_GRACE_MS + HOUR, undefined, 99));
+      yield* h.ask(100, 0, T0 + WEEK + HOUR);
+      yield* h.drain(on("installation", { status: 404 }), {}, T0 + WEEK + HOUR);
       expect(yield* h.secrets()).toEqual(["installation:100"]);
     }).pipe(Effect.provide(Db)),
   );
@@ -96,35 +66,6 @@ describe("round three", () => {
       expect(yield* h.live()).toEqual([]);
       yield* h.drain({}, {}, T0 + HOUR);
       expect(yield* h.live()).toEqual(["100/1 big/r1", "100/2 big/r2"]);
-    }).pipe(Effect.provide(Db)),
-  );
-
-  // Blocker 1: forgetting settles its ask at the generation it read.
-  it.effect("forgettingKeepsAnAskThatCameWhileItRead", () =>
-    Effect.gen(function* () {
-      const h = harness();
-      yield* h.secret(100);
-      let at = T0;
-      for (; at <= T0 + GONE_GRACE_MS + DAY; at += 6 * HOUR) {
-        yield* h.ask(100, 0, at);
-        yield* h.drain({}, {}, at);
-        if ((yield* h.secrets()).length === 0) break;
-      }
-      // Its last read: an ask comes while GitHub answers.
-      const d = yield* Discovered;
-      yield* h.secret(100);
-      yield* h.ask(100, 0, at + HOUR);
-      yield* h.drain(
-        {
-          after: (r) =>
-            r.kind === "installation"
-              ? Effect.orDie(d.ask([{ installationId: 100, repoId: 0 }], at + HOUR))
-              : Effect.void,
-        },
-        {},
-        at + HOUR,
-      );
-      expect(yield* h.asks()).toEqual(["100/0"]);
     }).pipe(Effect.provide(Db)),
   );
 
@@ -257,10 +198,19 @@ describe("round three", () => {
       yield* d.hold("run", 42, T0, T0 + 1000);
       yield* d.release("run");
       const write = yield* Effect.exit(
-        d.sawAlive(
+        d.sighted(
           "run",
-          { installationId: 1, account: "o", accountType: "Organization", avatarUrl: "" },
-          false,
+          {
+            _tag: "Alive",
+            workspace: {
+              installationId: 1,
+              account: "o",
+              accountType: "Organization",
+              avatarUrl: "",
+            },
+            suspended: false,
+          },
+          [],
           T0,
         ),
       );

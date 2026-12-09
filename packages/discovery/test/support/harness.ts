@@ -145,7 +145,7 @@ export const harness = (
    */
   const follow = (until: number, over: Partial<DrainOptions> = {}) =>
     Effect.gen(function* () {
-      const sum = { written: 0, retired: 0, forgotten: 0, runs: 0, last: 0 };
+      const sum = { written: 0, retired: 0, runs: 0, last: 0 };
       while (true) {
         const next = yield* exec("SELECT min(due_at) AS at FROM reread_asks");
         const at = next[0]?.at;
@@ -153,7 +153,6 @@ export const harness = (
         const d = yield* drain({}, over, at);
         sum.written += d.written;
         sum.retired += d.retired;
-        sum.forgotten += d.forgotten;
         sum.runs++;
         sum.last = at;
       }

@@ -682,6 +682,41 @@ describe("Discovered gone and suspended", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  // A row the sighting could not bring back loses its mark: no later sighting brings it back.
+  it.effect("aRowASightingLeftRetiredIsNotBroughtBackByTheNext", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      const w = yield* Workspaces;
+      yield* hold();
+      const foo = name("o1/foo");
+      yield* w.setEnabled(1, { repoId: 2, name: foo }, Option.some(true), T0);
+      yield* gone(d, 1, T0 + 1);
+      yield* w.setEnabled(1, { repoId: 3, name: foo }, Option.some(true), T0 + 2);
+      expect(yield* alive(d, 1, T0 + 3)).toEqual([{ repoId: 3, name: "o1/foo" }]);
+      yield* w.forget(1, 3, T0 + 4);
+      expect(yield* alive(d, 1, T0 + 5)).toEqual([]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // A 404 settles the repository asks its installation's ask carried.
+  it.effect("aGoneInstallationSettlesTheAsksItCarried", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* d.ask(
+        [
+          { installationId: 1, repoId: 0 },
+          { installationId: 1, repoId: 5 },
+        ],
+        T0,
+      );
+      const [unit] = yield* d.due(T0, 10, 10);
+      if (unit === undefined) throw new Error("no unit");
+      yield* gone(d, 1, T0, [unit.ask, ...unit.covered]);
+      expect((yield* asks()).map((a) => [a.r, a.due])).toEqual([[0, T0 + GONE_RECHECK_MS]]);
+    }).pipe(Effect.provide(Services)),
+  );
+
   // Blocker 1: any other write of a row clears the 404's mark.
   it.effect("anyOtherWriteOfARowClearsThe404sMark", () =>
     Effect.gen(function* () {

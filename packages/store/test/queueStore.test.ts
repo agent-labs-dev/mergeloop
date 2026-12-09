@@ -106,6 +106,26 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aWriteTakesThePlaceOfItsPrsFailedWritesOfItsKey", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.enqueue({ pr: 1, op: "a", replaces: "comment" }, T0);
+      yield* q.enqueue({ pr: 1, op: "body" }, T0);
+      yield* q.enqueue({ pr: 1, op: "b", replaces: "comment" }, T0);
+      yield* q.enqueue({ pr: 2, op: "other", replaces: "comment" }, T0);
+      // `a` failed and waits; `b` was never tried: only `a` gives way to `c`.
+      const [first] = yield* q.outbox(1);
+      yield* q.retry(first?.seq ?? 0, T0 + 30);
+      yield* q.enqueue({ pr: 1, op: "c", replaces: "comment" }, T0 + 1);
+      expect((yield* q.outbox(10)).map((o) => [o.pr, o.op])).toEqual([
+        [1, "body"],
+        [1, "b"],
+        [2, "other"],
+        [1, "c"],
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("aPrsWritesGoOutInOrderAndADueOneBehindManyWaitingIsFound", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

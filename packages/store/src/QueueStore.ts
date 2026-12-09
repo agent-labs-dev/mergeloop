@@ -142,9 +142,13 @@ export class QueueStore extends Context.Service<
     /** Deletes the jobs that finished before `before`: how many. */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
 
-    /** Appends a GitHub write, to make once the transaction commits. */
+    /**
+     * Appends a GitHub write, to make once the transaction commits. A write with a `replaces` key
+     * takes the place of its PR's writes of that key that failed and wait to be tried again: a
+     * status comment shows only its last, and one GitHub keeps refusing piles up no rows.
+     */
     readonly enqueue: (
-      write: { readonly pr: number; readonly op: unknown },
+      write: { readonly pr: number; readonly op: unknown; readonly replaces?: string },
       now: number,
     ) => Effect.Effect<void, StoreError>;
     /** Up to `limit` writes left to make, in order, due or not. */
@@ -309,9 +313,14 @@ export class QueueStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ now, pr: write.pr });
             const json = yield* stringify(write.op, "outbox op");
-            yield* fits("outbox", { op: json });
-            yield* sql`INSERT INTO outbox (pr, op, next_at, at)
-              VALUES (${write.pr}, ${json}, ${now}, ${now})`;
+            const replaces = write.replaces ?? null;
+            yield* fits("outbox", { op: json, replaces });
+            if (replaces !== null) {
+              yield* sql`DELETE FROM outbox
+                WHERE pr = ${write.pr} AND replaces = ${replaces} AND attempts > 0`;
+            }
+            yield* sql`INSERT INTO outbox (pr, op, replaces, next_at, at)
+              VALUES (${write.pr}, ${json}, ${replaces}, ${now}, ${now})`;
           }).pipe(wrap("enqueue write")),
         outbox: (limit) =>
           Effect.gen(function* () {

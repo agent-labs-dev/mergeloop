@@ -346,6 +346,38 @@ describe("hardening", () => {
     );
   });
 
+  // A status comment shows only its last write: one GitHub refused is replaced by the next, so a
+  // PR whose comments GitHub keeps refusing piles up none, however often it changes.
+  it.effect("aPrsCommentGitHubRefusedIsReplacedByItsNext", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).isDraft = true;
+        s.addPr(2);
+        s.checksOn.set("pr-2-r1", new Map([["ci", "Pending"]]));
+        s.failingAlways = ["stickyComment"];
+      }),
+    );
+    // #2 holds the lane; #1 goes draft and back once a poll, each time with a comment.
+    for (let t = 65_000; t <= 40 * MIN; t += 65_000) {
+      run.at(t, (s) => {
+        s.pr(1).isDraft = !s.pr(1).isDraft;
+      });
+    }
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* (yield* Queue).wake;
+        yield* run.alarms(
+          Effect.map(now, (t) => t >= 40 * MIN),
+          5_000,
+        );
+        const rows = yield* (yield* QueueStore).outbox(1000);
+        expect(rows.filter((r) => r.pr === 1).length).toBeLessThanOrEqual(2);
+      }),
+    );
+  });
+
   it.effect("aTickThatFailsEarlyKeepsItsGap", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
     return against(

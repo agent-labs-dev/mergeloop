@@ -290,7 +290,12 @@ export class Pending {
           for (const [pr, label, head] of self.labelHeads) {
             yield* store.setLabelHead(pr, label, head);
           }
-          for (const op of self.ops) yield* q.enqueue({ pr: op.pr, op }, self.now);
+          // A status comment shows its last write only: one GitHub refused gives way to the next.
+          for (const op of self.ops) {
+            const write =
+              op.op === "comment" ? { pr: op.pr, op, replaces: "comment" } : { pr: op.pr, op };
+            yield* q.enqueue(write, self.now);
+          }
           for (const [pr, until] of self.merges) yield* q.rememberMerged(pr, until);
           if (Option.isSome(self.mergesBefore)) yield* q.forgetMerged(self.mergesBefore.value);
           if (self.limit > 0) yield* limitUntil(self.limit);

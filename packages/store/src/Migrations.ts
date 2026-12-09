@@ -207,11 +207,13 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
 
   // GitHub writes no step reads back, made once their step's transaction commits: the status
   // comment, and a PR's body. A flat FIFO per PR: each PR's writes go out in `seq` order, and a
-  // row goes once its write is done or dropped. Nothing waits on it.
+  // row goes once its write is done or dropped, or once it failed and a later write of its
+  // `replaces` key takes its place. Nothing waits on it.
   `CREATE TABLE outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     pr INTEGER NOT NULL,
     op TEXT NOT NULL,
+    replaces TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER NOT NULL,
     at INTEGER NOT NULL

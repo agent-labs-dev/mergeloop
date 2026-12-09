@@ -1,8 +1,9 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Test from "@alchemy.run/test/Vitest";
 import { expect } from "@effect/vitest";
-import { Health, MergeLoopApi } from "@mergeloop/api";
+import { Health } from "@mergeloop/api";
 import { MergeLoopDevApi, type QueueStatus } from "@mergeloop/api/dev";
+import { RoutesApi } from "@mergeloop/api/routes";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
@@ -30,7 +31,7 @@ test(
     const ready = yield* Test.getWhenReady(`${url}/api/health`);
     expect(ready.status).toBe(200);
 
-    const prod = yield* HttpApiClient.make(MergeLoopApi, { baseUrl: url });
+    const prod = yield* HttpApiClient.make(RoutesApi, { baseUrl: url });
     const health = yield* prod.system.health();
     expect(health).toEqual(new Health({ version: pkg.version, workspaces: 0 }));
 

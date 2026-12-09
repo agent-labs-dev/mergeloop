@@ -1,10 +1,24 @@
-import { Health, MergeLoopApi } from "@mergeloop/api";
+// The Worker's routes: every route of `RoutesApi`, and the dev routes on a dev stack.
+//
+// What it answers today: the probe, the dev routes, and MCP's protocol. Every other route's port
+// answers 501 until its ticket lands (`notImplementedExcept`). The Worker holds no sessions yet,
+// so no request has a caller: `NoCaller` answers every route behind `CallerMiddleware` as the
+// Rust answers a request with none, 401 `sign in first`, and MCP's `NoBearer` takes no token,
+// answering 401 with where to sign in. Both go when the Worker builds `Auth` over its stores.
+import { Health } from "@mergeloop/api";
 import { MergeLoopDevApi, QueueStatus, StoreProbe } from "@mergeloop/api/dev";
+import { ApiErrors, Body } from "@mergeloop/api/errors";
+import { notImplementedExcept, SystemHandlers } from "@mergeloop/api/handlers";
+import { RoutesApi } from "@mergeloop/api/routes";
+import { AuthRefused, CallerMiddleware, refusalReply, toResponse } from "@mergeloop/auth";
 import { RepoKey, RepoName } from "@mergeloop/core";
+import { McpAuth, serving } from "@mergeloop/mcp";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import pkg from "../package.json" with { type: "json" };
 import type { RepoQueueState } from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
@@ -17,25 +31,36 @@ const unavailable = <A, E extends { readonly _tag: string }, R>(effect: Effect.E
     Effect.mapError(() => new HttpApiError.ServiceUnavailable()),
   );
 
-const SystemLive = HttpApiBuilder.group(
-  MergeLoopApi,
-  "system",
-  Effect.fn(function* (handlers) {
-    const workspaces = yield* Workspaces;
-    return handlers.handle("health", () =>
-      workspaces.count.pipe(
-        Effect.map((n) => new Health({ version: pkg.version, workspaces: n })),
-        unavailable,
-      ),
-    );
-  }),
+const SystemLive = Layer.effect(
+  SystemHandlers,
+  Effect.map(Workspaces, (workspaces) =>
+    SystemHandlers.of({
+      health: () =>
+        workspaces.count.pipe(
+          Effect.map((n) => new Health({ version: pkg.version, workspaces: n })),
+          unavailable,
+        ),
+    }),
+  ),
 );
 
-// No installation is read yet, so MergeLoop is on no repo and every pull is not found. The real
-// handler answers 200 with null `queue`, `merged` and `ejected` for a PR never queued.
-const V1Live = HttpApiBuilder.group(MergeLoopApi, "v1", (handlers) =>
-  handlers.handle("pull", () => Effect.fail(new HttpApiError.NotFound())),
+/** No sessions yet: every request is one with no caller, refused as the Rust refuses it. */
+const NoCaller = Layer.succeed(
+  CallerMiddleware,
+  CallerMiddleware.of(() =>
+    Effect.map(
+      refusalReply(new AuthRefused({ status: 401, message: "sign in first" }), 0),
+      toResponse,
+    ),
+  ),
 );
+
+/** No sessions yet: no bearer token is anyone, so an MCP client is pointed at the sign-in. */
+const NoBearer = (publicUrl: string) =>
+  Layer.succeed(
+    McpAuth,
+    McpAuth.of({ bearerCaller: () => Effect.succeed(Option.none()), publicUrl }),
+  );
 
 const status = (s: RepoQueueState) =>
   new QueueStatus({ key: s.key, woke_at: s.wokeAt, alarm_at: s.alarmAt, ticks: s.ticks });
@@ -79,17 +104,37 @@ const DevLive = HttpApiBuilder.group(
   }),
 );
 
-/** The production groups' handlers, needing only `Workspaces`. */
-export const Handlers = Layer.mergeAll(SystemLive, V1Live);
+/**
+ * Where users reach MergeLoop: `MERGEPATROL_PUBLIC_URL` of the Rust, under the new name, with the
+ * Rust's default; trailing slashes trimmed, as `AuthConfig` trims them.
+ */
+export const publicUrlAtRuntime = Config.String("MERGELOOP_PUBLIC_URL").pipe(
+  Config.withDefault("http://localhost:8080"),
+  Config.map((url) => url.replace(/\/+$/, "")),
+);
 
-/** The dev group's handlers too, needing `RepoQueues` as well. */
-export const DevHandlers = Layer.mergeAll(Handlers, DevLive);
+export interface ApiOptions {
+  /** Whether `/api/dev/*` is served: only on a dev stack. */
+  readonly devRoutes: boolean;
+  /** Where users reach MergeLoop, as MCP's sign-in metadata names it. */
+  readonly publicUrl: string;
+}
+
+/** Every production group's routes, with the ports and middlewares they need but `Workspaces`. */
+export const Handlers = (options: ApiOptions) =>
+  serving({ version: pkg.version }).pipe(
+    Layer.provide(NoBearer(options.publicUrl)),
+    Layer.provide(Layer.mergeAll(SystemLive, notImplementedExcept("system", "mcp"))),
+    Layer.provide(Layer.mergeAll(ApiErrors.layer, Body.layer, NoCaller)),
+  );
 
 /**
  * The API as a router layer, ready for `HttpRouter.toHttpEffect`. Only `devRoutes` serves
  * `/api/dev/*`; without it those paths are unrouted, so 404.
  */
-export const ApiLive = (options: { readonly devRoutes: boolean }) =>
+export const ApiLive = (options: ApiOptions) =>
   options.devRoutes
-    ? HttpApiBuilder.layer(MergeLoopDevApi).pipe(Layer.provide(DevHandlers))
-    : HttpApiBuilder.layer(MergeLoopApi).pipe(Layer.provide(Handlers));
+    ? HttpApiBuilder.layer(MergeLoopDevApi).pipe(
+        Layer.provide(Layer.mergeAll(Handlers(options), DevLive)),
+      )
+    : HttpApiBuilder.layer(RoutesApi).pipe(Layer.provide(Handlers(options)));

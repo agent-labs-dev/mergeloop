@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Database } from "./Database.ts";
 import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
-import { ApiLive } from "./Http.ts";
+import { ApiLive, publicUrlAtRuntime } from "./Http.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
 import { Workspaces } from "./Workspaces.ts";
@@ -52,11 +52,10 @@ export default class Api extends Cloudflare.Worker<Api>()(
 
     // Built on init's scope, which lives as long as the isolate. A `fetch` that is still an
     // Effect producing the handler would be run, and the app rebuilt, on every request.
-    const fetch = yield* ApiLive({ devRoutes: yield* devRoutes }).pipe(
-      Layer.provide(services),
-      Layer.provide(Http.Platform),
-      HttpRouter.toHttpEffect,
-    );
+    const fetch = yield* ApiLive({
+      devRoutes: yield* devRoutes,
+      publicUrl: yield* publicUrlAtRuntime,
+    }).pipe(Layer.provide(services), Layer.provide(Http.Platform), HttpRouter.toHttpEffect);
     return { fetch };
   }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),
 ) {}

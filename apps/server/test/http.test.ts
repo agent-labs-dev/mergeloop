@@ -26,7 +26,7 @@ const serve = (
   } = {},
 ) => {
   const { handler, dispose } = HttpRouter.toWebHandler(
-    ApiLive({ devRoutes: options.devRoutes ?? false }).pipe(
+    ApiLive({ devRoutes: options.devRoutes ?? false, publicUrl: "https://mergeloop.test" }).pipe(
       Layer.provide([
         options.workspaces ?? Workspaces.layerMemory(3),
         options.queues ?? RepoQueues.layerMemory,
@@ -35,7 +35,8 @@ const serve = (
     ),
   );
   disposers.push(dispose);
-  return (path: string, method = "GET") => handler(new Request(`http://test${path}`, { method }));
+  return (path: string, method = "GET", init: RequestInit = {}) =>
+    handler(new Request(`http://test${path}`, { method, ...init }));
 };
 
 const json = async (response: Response) => ({
@@ -77,34 +78,37 @@ describe("system", () => {
   });
 });
 
-describe("v1 pull", () => {
-  const pull = (path: string) => serve()(`/api/v1/repos/${path}`);
-
-  it("is not found while MergeLoop is on no repo", async () => {
-    expect((await pull("o/r/pulls/7")).status).toBe(404);
-  });
-
-  it("takes PR numbers from 1 to the largest u32", async () => {
-    expect((await pull("o/r/pulls/1")).status).toBe(404);
-    expect((await pull("o/r/pulls/4294967295")).status).toBe(404);
-    expect((await pull("o/r/pulls/0")).status).toBe(400);
-    expect((await pull("o/r/pulls/4294967296")).status).toBe(400);
-  });
-
-  it("refuses numbers not in decimal digits", async () => {
-    for (const n of ["1e2", "0x10", "-1", "1.5", "+7", "%20"]) {
-      expect((await pull(`o/r/pulls/${n}`)).status, n).toBe(400);
+describe("the Worker mounts every route", () => {
+  it("answers each route behind a caller as the Rust does without one: sign in first", async () => {
+    const get = serve();
+    for (const [path, method] of [
+      ["/api/v1/repos/o/r/pulls/7", "GET"],
+      ["/api/v1/repos/o/r/pulls?numbers=1", "GET"],
+      ["/api/w/1/lanes", "GET"],
+      ["/api/w/1/repos/o/r/pulls/7/queue", "PUT"],
+      ["/api/w/1/billing/seats/ana", "DELETE"],
+    ] as const) {
+      const res = await get(path, method);
+      expect([res.status, await res.text()], path).toEqual([401, "sign in first"]);
     }
   });
 
-  it("refuses an owner or name holding a slash", async () => {
-    expect((await pull("a%2Fb/c/pulls/1")).status).toBe(400);
-    expect((await pull("a/b%2Fc/pulls/1")).status).toBe(400);
+  it("answers a route whose handler is not ported yet 501", async () => {
+    const res = await serve()("/api/changelog");
+    expect(res.status).toBe(501);
+    expect(await res.text()).toBe("Not implemented yet: GET /api/changelog");
   });
 
-  it("never routes an empty owner or name", async () => {
-    expect((await pull("/r/pulls/1")).status).toBe(404);
-    expect((await pull("o//pulls/1")).status).toBe(404);
+  it("points an MCP client at the sign-in", async () => {
+    const res = await serve()("/mcp", "POST", {
+      headers: { "content-type": "application/json", authorization: "Bearer ghp_x" },
+      body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Bearer resource_metadata="https://mergeloop.test/.well-known/oauth-protected-resource/mcp"',
+    );
+    expect((await serve()("/mcp")).status).toBe(405);
   });
 });
 

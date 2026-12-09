@@ -120,6 +120,22 @@ export const MAX_LIVE = 10_000;
  */
 export const GONE_GRACE_MS = 7 * DAY_MS;
 
+/**
+ * How soon an installation GitHub said does not exist is read again: a moment's 404 stops its
+ * queues no longer than this, and the second answer comes within this of the grace's end.
+ */
+export const GONE_RECHECK_MS = 60 * 60 * 1000;
+
+/** Whether a batch failed at the guard's CHECK, as SQLite and D1 say it, down its causes. */
+const guardFailed = (e: unknown): boolean => {
+  for (let at = e, n = 0; at !== undefined && at !== null && n < 6; n++) {
+    const message = (at as { message?: unknown }).message;
+    if (typeof message === "string" && message.includes("held = 1")) return true;
+    at = (at as { cause?: unknown }).cause;
+  }
+  return false;
+};
+
 export class Discovered extends Context.Service<
   Discovered,
   {
@@ -191,9 +207,9 @@ export class Discovered extends Context.Service<
     /**
      * GitHub, as the App, says the installation does not exist: in one batch of `holder`'s, it is
      * gone since the first such answer of this streak, and seen gone `now`; its live repositories
-     * are retired; the asks are settled; and, unless it may be forgotten, it is asked for again
-     * when it may be. True when it may be forgotten: gone `GONE_GRACE_MS` or longer by two
-     * answers.
+     * are retired; the asks are settled; and it is asked for again, `GONE_RECHECK_MS` on, or, once
+     * it may be forgotten, just after `now`, for `forget` to settle. True when it may be
+     * forgotten: gone `GONE_GRACE_MS` or longer by two answers.
      */
     readonly markGone: (
       holder: string,
@@ -205,7 +221,8 @@ export class Discovered extends Context.Service<
      * Deletes, up to `limit` rows of each table, the secrets, settings, fair-use records and
      * account of an installation that may be forgotten (`markGone`), in one batch of `holder`'s;
      * of any other, nothing. Its billing and seats stay, as `Retention.forgetInstallation` keeps
-     * them. Call again while `remaining` is not 0.
+     * them. When nothing remains, its ask goes with the batch; until then it stays, so a run that
+     * stops between two calls leaves the rest asked for. Call again while `remaining` is not 0.
      */
     readonly forget: (
       holder: string,
@@ -332,16 +349,11 @@ export class Discovered extends Context.Service<
               sql`DELETE FROM reread_guard WHERE token = ${token}`,
             ])
             .pipe(
-              Effect.catch((cause) =>
-                Effect.flatMap(
-                  sql<{ holder: string }>`SELECT holder FROM reread_runs WHERE id = 1`,
-                  (rows) =>
-                    Effect.fail(
-                      rows[0]?.holder === holder
-                        ? cause
-                        : new StoreError({ message: `${holder} no longer holds the run` }),
-                    ),
-                ),
+              // The guard's CHECK, as SQLite and D1 name it: no second call to find out.
+              Effect.mapError((cause) =>
+                guardFailed(cause)
+                  ? new StoreError({ message: `${holder} no longer holds the run` })
+                  : cause,
               ),
             );
           return results.slice(1, -1) as unknown as {
@@ -609,10 +621,11 @@ export class Discovered extends Context.Service<
               sql`UPDATE repos SET gone_at = ${now}
                 WHERE installation_id = ${installationId} AND gone_at IS NULL`,
               ...settle,
-              // Asked again once it may be forgotten, unless an ask is left already.
+              // Asked again: soon, for a moment's 404 to heal; at once, once it may be forgotten,
+              // until `forget` is done. Unless an ask is left already.
               sql`INSERT INTO reread_asks (installation, repository, due_at)
-                SELECT ${installationId}, 0, gone_at + ${GONE_GRACE_MS} FROM installation_states
-                WHERE installation_id = ${installationId} AND NOT ${forgettable(installationId)}
+                SELECT ${installationId}, 0, CASE WHEN ${forgettable(installationId)}
+                  THEN ${now + 1} ELSE ${now + GONE_RECHECK_MS} END
                 ON CONFLICT (installation, repository) DO NOTHING`,
               sql<{ ok: number }>`SELECT ${forgettable(installationId)} AS ok`,
             ]);
@@ -633,21 +646,25 @@ export class Discovered extends Context.Service<
             const mine = sql`installation_id = ${installationId}`;
             const due = (from: Statement.Fragment) =>
               sql`(SELECT count(*) FROM (SELECT 1 ${from} LIMIT ${REMAINING_CAP}))`;
+            const left = sql`min(
+                ${due(sql`FROM secrets WHERE scope = ${scope}`)}
+                + ${due(sql`FROM workspace_settings WHERE ${mine}`)}
+                + ${due(sql`FROM fair_use WHERE ${mine}`)}
+                + ${due(sql`FROM workspaces WHERE ${mine}`)}, ${REMAINING_CAP})`;
             const results = yield* guarded(holder, [
               chunk("secrets", sql`scope = ${scope}`),
               chunk("workspace_settings", mine),
               chunk("fair_use", mine),
               chunk("workspaces", mine),
-              sql<{ n: number }>`SELECT CASE WHEN ${may} THEN min(
-                ${due(sql`FROM secrets WHERE scope = ${scope}`)}
-                + ${due(sql`FROM workspace_settings WHERE ${mine}`)}
-                + ${due(sql`FROM fair_use WHERE ${mine}`)}
-                + ${due(sql`FROM workspaces WHERE ${mine}`)}, ${REMAINING_CAP}) ELSE 0 END AS n`,
+              // Done: its ask, which `markGone` left for this, goes.
+              sql`DELETE FROM reread_asks WHERE installation = ${installationId}
+                AND repository = 0 AND ${may} AND ${left} = 0`,
+              sql<{ n: number }>`SELECT CASE WHEN ${may} THEN ${left} ELSE 0 END AS n`,
             ]);
-            const left = results[4];
+            const remaining = results[5];
             let deleted = 0;
             for (const r of results.slice(0, 4)) deleted += r.length;
-            return { deleted, remaining: left[0]?.n ?? 0 };
+            return { deleted, remaining: remaining[0]?.n ?? 0 };
           }).pipe(wrap("forget an installation")),
 
         settle: (holder, served, now) =>

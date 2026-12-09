@@ -86,3 +86,59 @@ past a safe integer with `installation_id: invalid digit found in string`, and r
 `[object Object]` with the same words: the answer is the same 400 either way. Passing the digits
 is what keeps the mount faithful once the flows take a full `u64` (the Rust does: it would set
 `mp_install` to the digits), and that difference lives in `@mergeloop/auth`, not here.
+
+# Round 2: this round's changes, and the review's survivors
+
+38 mutants (`/tmp/handlers-auth-author/mutate3.py`), each alone, against the suites that guard
+it (`packages/auth`, `packages/handlers`, `apps/server` unit, by mutant). The first run left G2,
+G5 and I3, which got tests in `origin.test.ts` and `internal.test.ts` and were killed on the
+rerun. 37 killed, 1 equivalent.
+
+| id  | where               | mutant                                     | killed by                                                  |
+| --- | ------------------- | ------------------------------------------ | ---------------------------------------------------------- |
+| D1  | auth sessions.ts    | a step begun at the deadline runs          | recheck: aStepBegunAtItsInstantIsRefused…                  |
+| D2  | auth sessions.ts    | each step gets the whole bound again       | recheck: aDeadlineFiresWhenTheWallClockStandsStill         |
+| D3  | auth sessions.ts    | elapsed time never passes                  | recheck: same                                              |
+| D4  | auth sessions.ts    | the bound starts on the wall clock         | recheck: same                                              |
+| K1  | OneClock.ts         | a nested `oneClock` reads afresh           | clock: a request through MCP                               |
+| K2  | OneClock.ts         | the instant not kept for nested reads      | clock: a request through MCP                               |
+| K3  | mcp Server.ts       | `/mcp` off one clock                       | clock: a request through MCP                               |
+| K4  | Mount.ts            | the caller's check off the request's clock | clock: a request through MCP                               |
+| K5  | Mount.ts            | `/mcp` mounted without the clock           | clock: a request through MCP                               |
+| K6  | auth.ts             | auth's ports off one clock                 | gaps: a session's check claims it at the request's instant |
+| K7  | oauth.ts            | OAuth's ports off one clock                | **equivalent**                                             |
+| I1  | auth errors.ts      | redirects carry the internal reason        | internal: tells the browser                                |
+| I2  | auth setup.ts       | login and setup redirect the reason        | internal: tells the browser                                |
+| I3  | auth signIn.ts      | the MCP client told the reason             | internal: a failed MCP sign-in                             |
+| J1  | api Errors.ts       | a route quotes the body                    | secrets: a malformed body                                  |
+| J2  | mcp Server.ts       | `/mcp` quotes the body                     | secrets: a malformed body                                  |
+| G1  | Origin.ts           | a POST skips the check                     | origin: refused before it acts                             |
+| G2  | Origin.ts           | a bearer held to the check                 | origin: a bearer beside a cookie                           |
+| G3  | Origin.ts           | `Origin` not read                          | origin: refused before it acts                             |
+| G4  | Origin.ts           | `same-site` passes                         | origin: refused before it acts                             |
+| G5  | Origin.ts           | a request without cookies refused          | origin: a request with no cookie                           |
+| G6  | Origin.ts           | the origin check not mounted               | origin: refused before it acts                             |
+| G7  | Origin.ts           | only exact paths uncached                  | the caller walk (no-store)                                 |
+| G8  | Origin.ts           | `/auth/` and `/setup/` cacheable           | server: no cache keeps what is private                     |
+| R1  | common.ts           | the repo check skipped                     | gaps: rate limit in a caller's check                       |
+| R2  | settings.ts         | a repo write without the workspace check   | the caller walk                                            |
+| C1  | server PublicUrl.ts | http accepted outside dev                  | server: the public URL                                     |
+| C2  | server PublicUrl.ts | any scheme accepted                        | server: the public URL                                     |
+| C3  | server Secrets.ts   | the dev key accepted outside dev           | server: the secrets                                        |
+| C4  | server Secrets.ts   | the dev routes' switch unbound on a deploy | server: the Worker's wiring                                |
+| V1  | InstanceDefaults.ts | no model needed for OpenAI                 | gaps: InstanceDefaults                                     |
+| V2  | InstanceDefaults.ts | a float or hex batch size                  | gaps: InstanceDefaults                                     |
+| V3  | InstanceDefaults.ts | the config unchecked                       | gaps: InstanceDefaults                                     |
+| V4  | common.ts           | `internal()` loses its tag                 | gaps: an internal error                                    |
+| V5  | common.ts           | `authError` at time zero                   | gaps: rate limit's Retry-After                             |
+| V6  | settings.ts         | `interval_secs` not cut to u32             | gaps: interval past 2^32                                   |
+| V7  | reviewSettings.ts   | under 50% falls off the first band         | gaps: the bands                                            |
+| V8  | reviewSettings.ts   | a prototype key read as an answer          | gaps: the bands                                            |
+
+**K7: OAuth's ports off one clock.** Each OAuth flow reads the wall clock once, at its start
+(`Auth`'s `at`), and hands that instant to every store call it makes: `takeLoginCode`,
+`createConsent`, `takeConsent`, `createLoginCode` all take the time as an argument. The one store
+that stamps time on its own, the D1 `SecretRows.put`, is reached only through `vault.set`, which
+no OAuth flow calls; `vault.seal` and `vault.open` read no clock. So a second read cannot happen
+inside an OAuth route, with the wrapper or without. It stays, so a later flow that does write a
+secret runs on the request's instant.

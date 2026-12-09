@@ -30,10 +30,9 @@ export const RUST_DEFAULTS: RepoConfig.RepoSettings = {
 const configError = (message: string) =>
   new Config.ConfigError(new ConfigProvider.SourceError({ message }));
 
-export class InstanceDefaults extends Context.Service<
-  InstanceDefaults,
-  RepoConfig.RepoSettings
->()("@mergeloop/handlers/InstanceDefaults") {
+export class InstanceDefaults extends Context.Service<InstanceDefaults, RepoConfig.RepoSettings>()(
+  "@mergeloop/handlers/InstanceDefaults",
+) {
   /**
    * `MERGELOOP_LABEL`, `_BATCH_SIZE`, `_PROVIDER`, `_MODEL` and `_EFFORT` over `RUST_DEFAULTS`, as
    * the Rust reads its `MERGEPATROL_` ones: a provider other than Anthropic needs its model, and

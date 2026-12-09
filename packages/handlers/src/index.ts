@@ -24,7 +24,8 @@
 //    routes write twice, where the vault holds one secret per call: `poll_chatgpt_login` and
 //    `delete_chatgpt_login`, each saying at the write what a cut leaves; both are repeatable.
 // 6. No handler reads `Date.now()`: the time is Effect's `Clock`, which `oneClock` fixes at the
-//    request's first read, so the middleware, the flow, the handler and the stores agree on it.
+//    request's first read, so the caller's middleware (`callerOnOneClock`), the flow, the handler
+//    and the stores agree on it.
 //
 // What stays 501: the repo's config and skill routes of `SettingsGroup`, which act on the repo on
 // GitHub, and, under `ModelProviders.notPorted`, the routes that call out to a model provider.
@@ -36,8 +37,8 @@ import { SettingsLive } from "./settings.ts";
 
 export { AuthLive } from "./auth.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
+export { callerOnOneClock, fixedAt, oneClock, onOneClock } from "./OneClock.ts";
 export { OAuthLive } from "./oauth.ts";
-export { fixedAt, OneClockPerRequest, oneClock } from "./OneClock.ts";
 export {
   type ChatGptLogin,
   DeviceLogin,

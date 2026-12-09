@@ -3,6 +3,7 @@
 // repo name with dot segments, and no secret in any failure.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -398,6 +399,36 @@ describe("User", () => {
         "/repos/o/r/installation",
         "/repos/o/none/installation",
       ]);
+    }),
+  );
+
+  it.effect("aUserCallTimesOutAfter30SecondsAsTheRustsDoes", () =>
+    Effect.gen(function* () {
+      const fake = answeredBy(() => [200, "", "{}"]);
+      const slow = Layer.effect(
+        HttpClient.HttpClient,
+        Effect.map(HttpClient.HttpClient, (inner) =>
+          HttpClient.make((request) =>
+            Effect.andThen(Effect.sleep(31_000), inner.execute(request)),
+          ),
+        ),
+      ).pipe(Layer.provide(fake.http));
+      for (const call of [
+        (c: HttpClient.HttpClient) => Effect.asVoid(User.tokenWorks(c, token("t"))),
+        (c: HttpClient.HttpClient) =>
+          Effect.asVoid(User.exchangeCode(c, app, "c", "http://l/cb", "v", 0)),
+        (c: HttpClient.HttpClient) => Effect.asVoid(User.convertManifest(c, "c")),
+      ] as const) {
+        const fiber = yield* Effect.forkChild(
+          Effect.flip(Effect.flatMap(HttpClient.HttpClient, call).pipe(Effect.provide(slow))),
+        );
+        yield* TestClock.adjust(User.USER_CALL_TIMEOUT_MS);
+        const e = yield* Fiber.join(fiber);
+        expect(e._tag === "GitHubFailed" && e.reason).toMatch(/timed out after 30s$/);
+      }
+      // A call that answers in time is untouched.
+      const quick = over(() => [200, "", "{}"]);
+      expect(yield* quick.run((c) => User.tokenWorks(c, token("t")))).toBe(true);
     }),
   );
 });

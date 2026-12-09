@@ -16,6 +16,7 @@ import { MAX_REST_PAGES } from "../http/paging.ts";
 import { githubRequest, isSuccess, jsonOf, type Sent, sendText } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
 import { GitHubForbidden, GitHubRevoked, type UserError } from "./errors.ts";
+import { withUserTimeout } from "./timeout.ts";
 
 /** A REST list's page size. */
 const PER_PAGE = 100;
@@ -30,7 +31,7 @@ const get = (
     const what = `GET ${path}`;
     const sent = yield* sendText(client, what, Effect.succeed(githubRequest("GET", path, token)), {
       retries: false,
-    });
+    }).pipe(withUserTimeout(what));
     if (sent.status === 401) return yield* new GitHubRevoked();
     if (sent.status === 403 || sent.status === 429) {
       return yield* new GitHubForbidden({ status: sent.status, body: sent.body });

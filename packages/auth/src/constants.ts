@@ -35,6 +35,13 @@ export const RECHECK = HOUR;
 export const MAX_STALE = 8 * HOUR;
 /** How long one request holds a session it checks. A check that dies lets go after it. */
 export const CHECK_HOLD = MINUTE;
+/**
+ * How long a check may take, all of it: the refresh, the reads after it, and its writes. Half the
+ * hold, so its holder gives up long before another request may claim the check and spend the
+ * same single-use refresh token; the other half covers the save a refresh must finish, and
+ * clocks that differ between isolates. Each call to GitHub within it ends at 30 seconds.
+ */
+export const CHECK_DEADLINE = CHECK_HOLD / 2;
 /** How long an MCP client has to trade its one-time code. */
 export const LOGIN_CODE = 2 * MINUTE;
 export const SETUP_SESSION = HOUR;

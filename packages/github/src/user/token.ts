@@ -11,6 +11,7 @@ import { isSuccess, sendText, USER_AGENT } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
 import { GitHubRevoked } from "./errors.ts";
 import { type AppCredentials, parseQuietly, WEB } from "./setup.ts";
+import { withUserTimeout } from "./timeout.ts";
 
 /**
  * A user's GitHub token. A session keeps it, sealed, to check the user's installations again.
@@ -97,7 +98,9 @@ const tokenRequest = (
         HttpBody.text(form.toString(), "application/x-www-form-urlencoded"),
       ),
     );
-    const sent = yield* sendText(client, what, Effect.succeed(request), { retries: false });
+    const sent = yield* sendText(client, what, Effect.succeed(request), { retries: false }).pipe(
+      withUserTimeout(what),
+    );
     // `error_for_status`: the status alone, never the body, which may hold a token.
     if (!isSuccess(sent.status)) {
       return yield* new GitHubFailed({ reason: `${what}: ${sent.status}` });

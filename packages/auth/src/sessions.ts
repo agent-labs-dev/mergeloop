@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { CHECK_HOLD, MAX_STALE, RECHECK, USER_SESSION } from "./constants.ts";
+import { CHECK_DEADLINE, CHECK_HOLD, MAX_STALE, RECHECK, USER_SESSION } from "./constants.ts";
 import { hash, randomToken } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { AuthInternal, type AuthLimited, internal } from "./errors.ts";
@@ -106,18 +106,28 @@ export const sessionOf = (
     const again = yield* d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
     if (Option.isNone(again)) return Option.none();
     if (!checkDue(again.value, now)) return again;
-    const checked = yield* Effect.result(recheck(d, tokenHash, again.value, now));
+    const checked = yield* Effect.result(
+      recheck(d, tokenHash, again.value, now).pipe(
+        Effect.timeoutOrElse({
+          duration: CHECK_DEADLINE,
+          orElse: () =>
+            Effect.fail(new AuthInternal({ reason: "the check ran past its deadline" })),
+        }),
+      ),
+    );
     if (Result.isSuccess(checked)) return Option.some(checked.success);
     if (checked.failure._tag === "GitHubRevoked") {
       yield* Effect.logInfo("a session ended: GitHub no longer takes its token");
       yield* d.sessions.delete(tokenHash).pipe(Effect.mapError(internal));
       return Option.none();
     }
-    // The hold runs out, and a later request tries again.
+    // The hold runs out, and a later request tries again. The session as it now is: a refresh
+    // the check saved before it failed holds the only token GitHub still takes.
     yield* Effect.logWarning("could not check a session with GitHub").pipe(
       Effect.annotateLogs({ error: checked.failure._tag }),
     );
-    return stillValid(again.value, now);
+    const now_ = yield* d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
+    return Option.flatMap(now_, (s) => stillValid(s, now));
   });
 
 /** The session of the request's cookie or bearer token. */
@@ -163,22 +173,29 @@ export const recheck = (
       if (Option.isNone(token.refreshToken)) return yield* new User.GitHubRevoked();
       const creds = yield* appCredentials(d);
       if (Option.isNone(creds)) return yield* new AuthInternal({ reason: "no GitHub App yet" });
-      token = yield* User.refreshUserToken(
-        d.http,
-        creds.value,
-        token.refreshToken.value,
-        nowSecs,
-      ).pipe(
-        Effect.catchTags({
-          GitHubRateLimited: (e) => Effect.fail(internal(e)),
-          GitHubFailed: (e) => Effect.fail(internal(e)),
-          GitHubNotFound: (e) => Effect.fail(internal(e)),
-        }),
+      const refresh = token.refreshToken.value;
+      const base = checked;
+      // GitHub spent the old refresh token once it answers: the new one is kept before anything
+      // else can fail, and the deadline cannot cut in between.
+      [token, checked] = yield* Effect.uninterruptibleMask((restore) =>
+        restore(User.refreshUserToken(d.http, creds.value, refresh, nowSecs)).pipe(
+          Effect.catchTags({
+            GitHubRateLimited: (e) => Effect.fail(internal(e)),
+            GitHubFailed: (e) => Effect.fail(internal(e)),
+            GitHubNotFound: (e) => Effect.fail(internal(e)),
+          }),
+          Effect.flatMap((fresh) =>
+            Effect.gen(function* () {
+              const saved: Session = {
+                ...base,
+                github: Option.some(yield* sealToken(d, tokenHash, fresh)),
+              };
+              yield* d.sessions.update(tokenHash, saved).pipe(Effect.mapError(internal));
+              return [fresh, saved] as const;
+            }),
+          ),
+        ),
       );
-      // GitHub spent the old refresh token: keep the new one before anything else can fail.
-      // The hold stays, so no other request checks with the old one meanwhile.
-      checked = { ...checked, github: Option.some(yield* sealToken(d, tokenHash, token)) };
-      yield* d.sessions.update(tokenHash, checked).pipe(Effect.mapError(internal));
     }
     const installations = yield* User.installations(d.http, token.accessToken).pipe(
       Effect.catchTags({

@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { User } from "@mergeloop/github";
 import { Vault } from "@mergeloop/vault";
 import { type Session, Sessions } from "@mergeloop/workspace";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -17,8 +18,16 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { CHECK_DEADLINE, CHECK_HOLD, RECHECK, SAVE_BOUND } from "../src/constants.ts";
+import {
+  CHECK_DEADLINE,
+  CHECK_HOLD,
+  PREP_BOUND,
+  RECHECK,
+  REFRESH_BOUND,
+  SAVE_BOUND,
+} from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
+import { within } from "../src/sessions.ts";
 import {
   type Call,
   gate,
@@ -74,8 +83,8 @@ describe("the check's budget", () => {
         yield* due();
         const first = yield* Effect.forkChild(caller);
         yield* held.begun;
-        // The refresh is given up `SAVE_BOUND` before the budget ends.
-        yield* TestClock.adjust(CHECK_DEADLINE - SAVE_BOUND);
+        // The refresh is given up at its call's own timeout, 30 s.
+        yield* TestClock.adjust(30_000);
         expect((yield* Fiber.join(first))._tag).toBe("User");
         expect(yield* storedAccess).toBe("ghu_old");
       }),
@@ -106,7 +115,7 @@ describe("the check's budget", () => {
         yield* due();
         const first = yield* Effect.forkChild(caller);
         yield* held.begun;
-        yield* TestClock.adjust(CHECK_DEADLINE);
+        yield* TestClock.adjust(5_000);
         expect((yield* Fiber.join(first))._tag).toBe("User");
         expect(w.calls.length).toBe(0);
       }),
@@ -145,7 +154,7 @@ describe("the check's budget", () => {
         yield* due();
         const first = yield* Effect.forkChild(caller);
         yield* held.begun;
-        yield* TestClock.adjust(CHECK_DEADLINE);
+        yield* TestClock.adjust(5_000);
         expect((yield* Fiber.join(first))._tag).toBe("User");
         expect(yield* storedAccess).toBe("ghu_old");
         // After the hold, the next request checks: refused, and the session ends.
@@ -162,15 +171,15 @@ describe("the check's budget", () => {
 
   it.effect("noOtherIsolateMayClaimWhileTheHolderCanStillWrite", () =>
     // The claim is the store's: `checking_until <= now`, each isolate's own `now`. The holder's
-    // last write is at most `CHECK_DEADLINE` after its claim; an isolate whose clock runs 44 s
-    // ahead, asking just before then, is refused.
+    // refresh and save end at most `CHECK_DEADLINE` after its claim; an isolate whose clock runs
+    // 119 s ahead, asking just before then, is refused.
     world().run(
       Effect.gen(function* () {
         yield* due();
         const sessions = yield* Sessions;
         const h = yield* hash("tok");
         expect(yield* sessions.claimCheck(h, T0, T0 + CHECK_HOLD)).toBe(true);
-        const skew = 44_000;
+        const skew = 119_000;
         expect(
           yield* sessions.claimCheck(
             h,
@@ -179,10 +188,189 @@ describe("the check's budget", () => {
           ),
         ).toBe(false);
         // Past three budgets of skew, the hold can no longer promise it.
-        expect(CHECK_HOLD - CHECK_DEADLINE).toBe(45_000);
+        expect(CHECK_HOLD - CHECK_DEADLINE).toBe(120_000);
       }),
     ),
   );
+});
+
+describe("the budget's bounds", () => {
+  it("isItsStepsSumAndTheHoldFourTimesIt", () => {
+    expect(REFRESH_BOUND).toBe(User.USER_CALL_TIMEOUT_MS);
+    expect([PREP_BOUND, REFRESH_BOUND, SAVE_BOUND]).toEqual([5_000, 30_000, 5_000]);
+    expect(CHECK_DEADLINE).toBe(40_000);
+    expect(CHECK_HOLD).toBe(160_000);
+  });
+
+  it.effect("aStepBegunAtItsInstantIsRefusedAndOneBeforeItRuns", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
+      expect((yield* Effect.flip(within(T0)(Effect.succeed(1))))._tag).toBe("AuthInternal");
+      expect(yield* within(T0 + 1)(Effect.succeed(1))).toBe(1);
+    }),
+  );
+
+  it.effect("aRefreshAnsweredAtTenSecondsIsSaved", () => {
+    // The review's: under round 3's budget a refresh answered at 10.1 s was spent and lost.
+    const held = gate(isRefresh);
+    const w = world({
+      before: held.before,
+      github: (call: Call) =>
+        isRefresh(call.method, call.url)
+          ? ok({ access_token: "ghu_new", expires_in: 28800, refresh_token: "ghr_new" })
+          : ok({ installations: [] }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const first = yield* Effect.forkChild(caller);
+        yield* held.begun;
+        yield* TestClock.adjust(10_100);
+        yield* held.release;
+        const c = yield* Fiber.join(first);
+        expect(Redacted.value(yield* c.githubToken)).toBe("ghu_new");
+        expect(yield* storedAccess).toBe("ghu_new");
+      }),
+    );
+  });
+
+  it.effect("aSaveHasItsFiveSeconds", () => {
+    const held = storeGate();
+    let saves = 0;
+    const w = world({
+      github: (call: Call) =>
+        isRefresh(call.method, call.url)
+          ? ok({ access_token: "ghu_new", expires_in: 28800, refresh_token: "ghr_new" })
+          : ok({ installations: [] }),
+      sessions: (s) => ({
+        ...s,
+        update: (tokenHash, next) =>
+          Effect.suspend(() => {
+            saves++;
+            return saves === 1
+              ? Effect.andThen(held.hold, s.update(tokenHash, next))
+              : s.update(tokenHash, next);
+          }),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const first = yield* Effect.forkChild(caller);
+        yield* held.begun;
+        yield* TestClock.adjust(4_999);
+        yield* held.release;
+        yield* Fiber.join(first);
+        expect(yield* storedAccess).toBe("ghu_new");
+      }),
+    );
+  });
+
+  it.effect("aSlowClaimEndsWithinFiveSecondsAndChecksNothing", () => {
+    const held = storeGate();
+    const w = world({
+      github: () => ok({ installations: [] }),
+      sessions: (s) => ({
+        ...s,
+        claimCheck: (h, now, until) => Effect.andThen(held.hold, s.claimCheck(h, now, until)),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const first = yield* Effect.forkChild(caller);
+        yield* held.begun;
+        yield* TestClock.adjust(5_000);
+        expect((yield* Fiber.join(first))._tag).toBe("User");
+        expect(w.calls.length).toBe(0);
+      }),
+    );
+  });
+
+  it.effect("aUserOfFiftyPagesOfInstallationsCompletesPastTheHold", () => {
+    // The review's: a user whose installations take longer to read than the hold lasts. The
+    // reads spend nothing: they finish, at the page cap, the hold long gone.
+    const PAGES = 50;
+    const begun = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
+    const release = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
+    const pageOf = (url: string) => Number(new URL(url).searchParams.get("page"));
+    const w = world({
+      before: (_, url) => {
+        if (!url.includes("/user/installations?")) return Effect.void;
+        const p = pageOf(url);
+        return Effect.andThen(
+          Deferred.succeed(begun[p] as Deferred.Deferred<void>, undefined),
+          Deferred.await(release[p] as Deferred.Deferred<void>),
+        );
+      },
+      github: (call: Call) => {
+        const p = pageOf(call.url);
+        const n = p < PAGES ? 100 : 7;
+        return ok({
+          installations: Array.from({ length: n }, (_, i) => ({
+            id: p * 1000 + i,
+            account: { login: `a${p}-${i}` },
+          })),
+        });
+      },
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("tok", {
+          checkedAt: T0 - RECHECK,
+          github: userToken("ghu_x", T0_SECS + 8 * 3600),
+        });
+        const first = yield* Effect.forkChild(caller);
+        for (let p = 1; p <= PAGES; p++) {
+          yield* Deferred.await(begun[p] as Deferred.Deferred<void>);
+          yield* TestClock.adjust(10_000);
+          yield* Deferred.succeed(release[p] as Deferred.Deferred<void>, undefined);
+        }
+        const c = yield* Fiber.join(first);
+        expect(c._tag === "User" && c.signedIn.installations.length).toBe(49 * 100 + 7);
+        const s = Option.getOrThrow(yield* stored("tok", T0 + PAGES * 10_000));
+        expect(s.checkedAt).toBe(T0);
+        expect(PAGES * 10_000).toBeGreaterThan(CHECK_HOLD);
+      }),
+    );
+  });
+
+  it.effect("aRefusalDeletesBySealOfTheReadAfterTheClaim", () => {
+    // The session read first was stale; the read after the claim found another seal, the one
+    // GitHub then refuses. That seal, the store's, is the one the delete is conditioned on.
+    let stale: Option.Option<Session> = Option.none();
+    const w = world({
+      github: () => ok({ error: "bad_refresh_token", error_description: "x" }),
+      sessions: (s) => ({
+        ...s,
+        session: (tokenHash, now) =>
+          Effect.suspend(() =>
+            Option.match(stale, {
+              onNone: () => s.session(tokenHash, now),
+              onSome: (snapshot) => {
+                stale = Option.none();
+                return Effect.succeed(Option.some(snapshot));
+              },
+            }),
+          ),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const vault = yield* Vault;
+        const sessions = yield* Sessions;
+        const h = yield* hash("tok");
+        const current = Option.getOrThrow(yield* sessions.session(h, T0));
+        stale = Option.some({
+          ...current,
+          github: Option.some(yield* vault.seal(`session/${h}`, "an older seal")),
+        });
+        yield* Effect.flip(caller);
+        expect(Option.isNone(yield* stored("tok"))).toBe(true);
+      }),
+    );
+  });
 });
 
 describe("a refused token", () => {
@@ -227,6 +415,70 @@ describe("a refused token", () => {
         const c = yield* caller;
         expect(Redacted.value(yield* c.githubToken)).toBe("ghu_winner");
         expect(yield* storedAccess).toBe("ghu_winner");
+      }),
+    );
+  });
+});
+
+describe("a refused token's delete", () => {
+  it.effect("losesNoSessionAWinnerWroteJustBeforeIt", () => {
+    // GitHub refuses this check's refresh token; between that and the delete, the winner writes
+    // its fresh token. The delete's condition is in its statement: the winner's session stands.
+    let winner: Effect.Effect<void> = Effect.void;
+    const w = world({
+      github: () => ok({ error: "bad_refresh_token", error_description: "x" }),
+      sessions: (s) => ({
+        ...s,
+        delete: (h) => Effect.andThen(winner, s.delete(h)),
+        deleteIfSealed: (h, sealed) => Effect.andThen(winner, s.deleteIfSealed(h, sealed)),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const vault = yield* Vault;
+        const sessions = yield* Sessions;
+        const h = yield* hash("tok");
+        const s = Option.getOrThrow(yield* sessions.session(h, T0));
+        const fresh: Session = {
+          ...s,
+          checkedAt: T0,
+          github: Option.some(
+            yield* vault.seal(
+              `session/${h}`,
+              Schema.encodeSync(Schema.fromJsonString(User.UserToken))(
+                userToken("ghu_winner", T0_SECS + 8 * 3600, "ghr_winner"),
+              ),
+            ),
+          ),
+        };
+        winner = Effect.orDie(sessions.update(h, fresh));
+        yield* Effect.result(caller);
+        expect(yield* storedAccess).toBe("ghu_winner");
+      }),
+    );
+  });
+
+  it.effect("thatStallsEndsWithinTheBudgetAndDeletesNothingLate", () => {
+    const held = storeGate();
+    const w = world({
+      github: () => ok({ error: "bad_refresh_token", error_description: "x" }),
+      sessions: (s) => ({
+        ...s,
+        delete: (h) => Effect.andThen(held.hold, s.delete(h)),
+        deleteIfSealed: (h, sealed) => Effect.andThen(held.hold, s.deleteIfSealed(h, sealed)),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const first = yield* Effect.forkChild(Effect.result(caller));
+        yield* held.begun;
+        yield* TestClock.adjust(5_000);
+        // Joined with the clock standing still: it ends only because the budget ended it.
+        yield* Fiber.join(first);
+        yield* held.release;
+        expect(Option.isSome(yield* stored("tok", T0))).toBe(true);
       }),
     );
   });
@@ -311,7 +563,7 @@ describe("the check's outcome", () => {
   );
 
   it.effect("aRefreshAnsweredLateInTheBudgetIsStillSaved", () => {
-    // GitHub answers just before the refresh's own bound: the save still has `SAVE_BOUND`.
+    // GitHub answers just before the refresh call's own timeout: the save still has its bound.
     const held = gate(isRefresh);
     const w = world({
       before: held.before,
@@ -325,7 +577,7 @@ describe("the check's outcome", () => {
         yield* due();
         const first = yield* Effect.forkChild(caller);
         yield* held.begun;
-        yield* TestClock.adjust(CHECK_DEADLINE - SAVE_BOUND - 1);
+        yield* TestClock.adjust(REFRESH_BOUND - 1);
         yield* held.release;
         yield* Fiber.join(first);
         expect(yield* storedAccess).toBe("ghu_new");

@@ -133,8 +133,12 @@ const ownSignIn = (
     if (Option.isNone(started) || dot < 0) {
       return { refused: "this sign-in link expired, or started in another browser: try again" };
     }
-    // The two sides may differ in length: compared as digests.
-    return state !== undefined && (yield* secretsEqual(started.value.slice(0, dot), state))
+    // An empty state is no sign-in's: `mp_oauth=.v` and `state=` never match. The two sides may
+    // differ in length: compared as digests.
+    return state !== undefined &&
+      state !== "" &&
+      dot > 0 &&
+      (yield* secretsEqual(started.value.slice(0, dot), state))
       ? { verifier: started.value.slice(dot + 1) }
       : { refused: "this sign-in started in another browser: try again" };
   });
@@ -172,11 +176,12 @@ const verified = (
   verifier: string,
   now: number,
 ): Effect.Effect<Reply> => {
-  const secure = secureCookies(d.config.publicUrl);
   // Anyone who can plant a cookie can plant this one: its code still waits on the consent page,
   // which names the site it would go to.
   const mcp = Option.flatMap(readCookie(headers, MCP_COOKIE), clientOfCookie);
-  const result = Effect.gen(function* () {
+  // The session this sign-in made, if it got that far: a failure after ends it.
+  const made: { token: Option.Option<Redacted.Redacted<string>> } = { token: Option.none() };
+  const signIn = Effect.gen(function* () {
     if (q.error !== undefined) {
       return yield* bounce(`GitHub sign-in failed: ${oauthErrorCode(q.error)}`);
     }
@@ -214,36 +219,69 @@ const verified = (
       USER_SESSION,
       now,
     );
-    return { token, login: user.login, destination: installDestination(headers, installations) };
-  });
-  const clearOauth = clearCookie(OAUTH_COOKIE, secure);
-  if (Option.isSome(mcp)) {
-    const client = mcp.value;
-    const clearMcp = clearCookie(MCP_COOKIE, secure);
+    made.token = Option.some(token);
+    const destination = installDestination(headers, installations);
     // The client gets nothing until the user says yes on the consent page.
-    return result.pipe(
-      Effect.flatMap((r) => ask(d, headers, client, r.token, r.login, now)),
-      Effect.map(({ cookie: consent, page }) => redirect(page, [clearOauth, clearMcp, consent])),
-      Effect.catch((e: AuthError) => {
-        const error = describe(e, utcOf(now));
-        return Effect.as(
-          Effect.logWarning("MCP sign-in failed").pipe(Effect.annotateLogs({ error })),
-          redirect(mcpRedirect(client, { error }), [clearOauth, clearMcp]),
-        );
-      }),
-    );
-  }
-  return result.pipe(
-    Effect.map(({ token, destination }) =>
-      redirect(destination, [
-        cookie(SESSION_COOKIE, Redacted.value(token), SESSION_COOKIE_AGE, secure),
-        clearOauth,
-        clearCookie(INSTALL_COOKIE, secure),
-      ]),
-    ),
-    Effect.catch((e: AuthError) => failed(e, now)),
+    return yield* Option.match(mcp, {
+      onNone: () => Effect.succeed({ to: destination, set: [sessionCookie(d, token)] }),
+      onSome: (client) =>
+        Effect.map(ask(d, headers, client, token, user.login, now), (asked) => ({
+          to: asked.page,
+          set: [asked.cookie],
+        })),
+    });
+  });
+  return Effect.flatMap(Effect.result(signIn), (outcome) =>
+    finishSignIn(d, mcp, made.token, outcome, now),
   );
 };
+
+const sessionCookie = (d: Deps, token: Redacted.Redacted<string>): string =>
+  cookie(
+    SESSION_COOKIE,
+    Redacted.value(token),
+    SESSION_COOKIE_AGE,
+    secureCookies(d.config.publicUrl),
+  );
+
+/**
+ * The one way out of a verified sign-in callback: the flow's cookies clear, whatever the
+ * outcome, and a session it made ends if it failed after. A browser's failure goes back to the
+ * dashboard; an MCP client's, to the client, as OAuth's `access_denied`.
+ */
+const finishSignIn = (
+  d: Deps,
+  mcp: Option.Option<McpClient>,
+  made: Option.Option<Redacted.Redacted<string>>,
+  outcome: Result.Result<{ readonly to: string; readonly set: ReadonlyArray<string> }, AuthError>,
+  now: number,
+): Effect.Effect<Reply> =>
+  Effect.gen(function* () {
+    const secure = secureCookies(d.config.publicUrl);
+    const clear = [OAUTH_COOKIE, INSTALL_COOKIE, MCP_COOKIE].map((n) => clearCookie(n, secure));
+    if (Result.isSuccess(outcome)) {
+      return redirect(outcome.success.to, [...outcome.success.set, ...clear]);
+    }
+    if (Option.isSome(made)) {
+      const ended = yield* Effect.result(
+        Effect.flatMap(hash(Redacted.value(made.value)), (h) =>
+          d.sessions.delete(h).pipe(Effect.mapError(internal)),
+        ),
+      );
+      if (Result.isFailure(ended)) {
+        yield* Effect.logError("could not end the session of a failed sign-in").pipe(
+          Effect.annotateLogs({ error: describe(ended.failure, utcOf(now)) }),
+        );
+      }
+    }
+    const error = describe(outcome.failure, utcOf(now));
+    if (Option.isSome(mcp)) {
+      yield* Effect.logWarning("MCP sign-in failed").pipe(Effect.annotateLogs({ error }));
+      return redirect(mcpRedirect(mcp.value, { error }), clear);
+    }
+    const reply = yield* failed(outcome.failure, now);
+    return reply._tag === "Redirect" ? { ...reply, cookies: [...reply.cookies, ...clear] } : reply;
+  });
 
 /** `POST /auth/logout`: ends the session and clears its cookie. */
 export const logout = (d: Deps, headers: Headers): Effect.Effect<Reply, AuthError> =>

@@ -64,8 +64,6 @@ export interface Options {
   readonly setupToken?: string;
   /** Runs before GitHub answers each request: a `gate` holds it until the test releases it. */
   readonly before?: (method: string, url: string) => Effect.Effect<void>;
-  /** Sleeps on the test clock before each answer. Goes with the deadline tests' rewrite. */
-  readonly delayMs?: (method: string, url: string) => number;
   /** Wraps the session store the flows see: to show them a read as another request left it. */
   readonly sessions?: (
     sessions: Context.Service.Shape<typeof Sessions>,
@@ -98,12 +96,7 @@ export const world = (options: Options = {}) => {
       : Layer.effect(Sessions, Effect.map(Sessions, wrapSessions)).pipe(
           Layer.provideMerge(realStores),
         );
-  const delayMs = options.delayMs;
-  const before =
-    options.before ??
-    (delayMs === undefined
-      ? undefined
-      : (method: string, url: string) => Effect.sleep(delayMs(method, url)));
+  const before = options.before;
   const http =
     before === undefined
       ? fake.http

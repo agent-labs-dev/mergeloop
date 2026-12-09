@@ -33,15 +33,24 @@ export const RECHECK = HOUR;
  * as a session lasted before sessions were checked.
  */
 export const MAX_STALE = 8 * HOUR;
-/** How long one request holds a session it checks. A check that dies lets go after it. */
-export const CHECK_HOLD = MINUTE;
 /**
- * How long a check may take, all of it: the refresh, the reads after it, and its writes. Half the
- * hold, so its holder gives up long before another request may claim the check and spend the
- * same single-use refresh token; the other half covers the save a refresh must finish, and
- * clocks that differ between isolates. Each call to GitHub within it ends at 30 seconds.
+ * How long a check may take, counted from the instant it claims the session: the claim, the
+ * read after it, opening the token, the refresh, its save, the reads, and the last write. Every
+ * step is bounded by the instant the budget ends, so a check's last write is never later than
+ * `CHECK_DEADLINE` after its claim.
  */
-export const CHECK_DEADLINE = CHECK_HOLD / 2;
+export const CHECK_DEADLINE = 15 * SECOND;
+/**
+ * How long a claim holds the session from other requests: four budgets, so the holder is done
+ * long before another may claim, with three budgets (45 s) left for clocks that differ between
+ * isolates. The Rust's hold, a minute.
+ */
+export const CHECK_HOLD = 4 * CHECK_DEADLINE;
+/**
+ * The least time a refresh leaves its save: a refresh must end this long before the budget, so
+ * the save of the token GitHub just gave always has it.
+ */
+export const SAVE_BOUND = 5 * SECOND;
 /** How long an MCP client has to trade its one-time code. */
 export const LOGIN_CODE = 2 * MINUTE;
 export const SETUP_SESSION = HOUR;

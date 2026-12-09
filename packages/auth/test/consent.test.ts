@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { escapeHtml } from "../src/consent.ts";
+import { askPage, escapeHtml } from "../src/consent.ts";
 import { CONSENT, LOGIN_CODE } from "../src/constants.ts";
 import { hash, pkce } from "../src/crypto.ts";
 import { percentEncode, type Reply, toResponse } from "../src/http.ts";
@@ -149,7 +149,8 @@ describe("consent.rs", () => {
         const named = yield* start("<script>x</script>");
         const page = bodyOf(yield* pageAs(named, named.cookies));
         expect(page).not.toContain("<script>x");
-        expect(page).toContain("&lt;script&gt;x");
+        // Not on the allowlist: shown as no name at all.
+        expect(page).toContain("It gave no name.");
 
         // A code that is not one, back to the client before GitHub.
         const auth = yield* Auth;
@@ -282,7 +283,7 @@ describe("the consent page", () => {
         expect(page).toEqual({
           _tag: "Page",
           status: 200,
-          body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · MergeLoop</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#111}main{max-width:32rem;margin:10vh auto}.code strong{font:600 1.5rem ui-monospace,monospace;letter-spacing:.1em}.host{font-family:ui-monospace,monospace}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head><body><main><h1>Allow this sign-in?</h1><p>A program on this computer asks to sign in to MergeLoop as you, <strong>ana</strong>. It calls itself <strong>Claude Code</strong>, a name anyone can give it.</p><p>If you allow it, it acts as you in MergeLoop: it can do anything you can do there, in every workspace you can reach, until it goes 30 days without using the sign-in.</p><p class="code">Code: <strong>AB-12</strong></p><p>This code must match the one your terminal shows. If it does not, or you did not just start this sign-in, deny it.</p><form method="post" action="/oauth/consent"><input type="hidden" name="request" value="${s.request()}"><button name="decision" value="deny">Deny</button> <button name="decision" value="allow">Allow</button></form></main></body></html>`,
+          body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · MergeLoop</title><style>body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#111;overflow-wrap:anywhere}main{max-width:32rem;margin:10vh auto}.code strong{font:600 1.5rem ui-monospace,monospace;letter-spacing:.1em}.host{font-family:ui-monospace,monospace}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}</style></head><body><main><h1>Allow this sign-in?</h1><p>A program on this computer asks to sign in to MergeLoop as you, <strong>ana</strong>. It calls itself <strong>Claude Code</strong>, a name anyone can give it.</p><p>If you allow it, it acts as you in MergeLoop: it can do anything you can do there, in every workspace you can reach, until it goes 30 days without using the sign-in.</p><p class="code">Code: <strong>AB-12</strong></p><p>This code must match the one your terminal shows. If it does not, or you did not just start this sign-in, deny it.</p><form method="post" action="/oauth/consent"><input type="hidden" name="request" value="${s.request()}"><button name="decision" value="deny">Deny</button> <button name="decision" value="allow">Allow</button></form></main></body></html>`,
         });
         const res = toResponse(page);
         expect(res.headers["x-frame-options"]).toBe("DENY");
@@ -399,13 +400,37 @@ describe("the consent page", () => {
     ),
   );
 
-  it.effect("aQuoteInANameNeverLeavesItsText", () =>
+  it.effect("aNameThatDrawsNothingReachesThePageAsNoName", () =>
+    // Registration takes it (no control or format character), the cookie carries it: the page,
+    // whose one function decides, shows no name.
     world({ github }).run(
       Effect.gen(function* () {
-        expect(escapeHtml(`"'<>&`)).toBe("&quot;'&lt;&gt;&amp;");
-        const s = yield* start('Claude" onmouseover="x');
+        const s = yield* start("\u2800\u2800\u2800");
         const html = bodyOf(yield* pageAs(s, s.cookies));
-        expect(html).toContain("Claude&quot; onmouseover=&quot;x");
+        expect(html).toContain("It gave no name.");
+        expect(html).not.toContain("\u2800");
+      }),
+    ),
+  );
+
+  it.effect("aQuoteInANameNeverLeavesItsText", () =>
+    world({ github }).run(
+      Effect.sync(() => {
+        expect(escapeHtml(`"'<>&`)).toBe("&quot;'&lt;&gt;&amp;");
+        // A name may not hold one; the request and the login, in attributes and text, are escaped.
+        const html = askPage(
+          {
+            redirectUri: REDIRECT,
+            state: Option.none(),
+            challenge: "c",
+            name: Option.none(),
+            userCode: Option.none(),
+          },
+          'an" onmouseover="x',
+          'r" onmouseover="x',
+        );
+        expect(html).toContain('value="r&quot; onmouseover=&quot;x"');
+        expect(html).toContain("an&quot; onmouseover=&quot;x");
         expect(html).not.toContain('" onmouseover="');
       }),
     ),

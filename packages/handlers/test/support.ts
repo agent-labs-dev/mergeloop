@@ -24,10 +24,10 @@ import { type Call, type Options, type Scripted, world } from "../../auth/test/s
 import {
   AuthLive,
   type ChatGptLogin,
-  CookieOrigin,
   callerOnOneClock,
   type DeviceLogin,
   GROUPS,
+  Guards,
   InstanceDefaults,
   type KeyCheck,
   ModelProviders,
@@ -237,7 +237,7 @@ export const app = (options: AppOptions = {}) => {
     BodyLimit.layer,
     callerOnOneClock.pipe(Layer.provideMerge(callersFromAuth)),
   );
-  const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), CookieOrigin).pipe(
+  const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(
     Layer.provide(serving({ version: "0.1.0", around: oneClock })),
     Layer.provide(Layer.mergeAll(own, others)),
     Layer.provide(services),

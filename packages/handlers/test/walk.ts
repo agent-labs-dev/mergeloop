@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
 import { ask } from "../../auth/src/consent.ts";
-import type { GROUPS } from "../src/index.ts";
+import { type GROUPS, PRIVATE } from "../src/index.ts";
 import {
   BROWSER,
   headersOf,
@@ -345,6 +345,14 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
       if (tables.length > 0) {
         out.push(`${key} as ${kind}: refused ${answer.status}, yet changed ${tables.join(", ")}`);
       }
+    }
+    if (
+      PRIVATE.some((p) => route.path.startsWith(p)) &&
+      answer.headers["cache-control"] !== "no-store"
+    ) {
+      out.push(
+        `${key} as ${kind}: cacheable (${answer.headers["cache-control"] ?? "no Cache-Control"})`,
+      );
     }
     const others = changed(rowsOf(before, OTHER_WORKSPACE), rowsOf(after, OTHER_WORKSPACE));
     if (others.length > 0) {

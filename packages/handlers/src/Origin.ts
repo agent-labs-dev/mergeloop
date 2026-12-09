@@ -1,4 +1,4 @@
-// A request a cookie authenticates, but for a read, must come from the dashboard. Its cookies are
+// The checks every request meets before routing. A request a cookie authenticates, but for a read, must come from the dashboard. Its cookies are
 // `SameSite=Lax`, which a sibling subdomain or another port of the same site passes, so a page
 // there could post to a route as the signed-in user. A browser says where a request comes from:
 // when it sends `Origin`, that must be the public URL's origin, and when it sends
@@ -9,6 +9,7 @@ import { AuthConfig } from "@mergeloop/auth";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
 
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -46,3 +47,24 @@ export const CookieOrigin = HttpRouter.middleware(
   }),
   { global: true },
 );
+
+/**
+ * Where every answer is someone's own, so never kept by a cache: `Cache-Control: no-store` on
+ * each, as the Rust sets it only on the consent pages. Differs on purpose.
+ */
+export const PRIVATE = ["/api/session", "/api/w/", "/auth/", "/setup/"] as const;
+
+/** `no-store` on every answer under `PRIVATE`, whatever answered it. */
+export const NoStore = HttpRouter.middleware(
+  <E, R>(effect: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+      const path = new URL(request.url, "http://x").pathname;
+      return PRIVATE.some((p) => path.startsWith(p))
+        ? Effect.map(effect, HttpServerResponse.setHeader("cache-control", "no-store"))
+        : effect;
+    }),
+  { global: true },
+);
+
+/** The checks every request meets before routing: what the Worker merges into its app. */
+export const Guards = Layer.mergeAll(CookieOrigin, NoStore);

@@ -219,6 +219,15 @@ describe("the Worker mounts every route", () => {
     expect([res.status, await res.text()]).toEqual([401, "sign in first"]);
   });
 
+  it("lets no cache keep what is private, whichever group's route answered", async () => {
+    for (const path of ["/api/w/1/lanes", "/api/session", "/auth/login", "/setup/installed"]) {
+      const res = await serve()(path);
+      expect([path, res.headers.get("cache-control")]).toEqual([path, "no-store"]);
+    }
+    const health = await serve()("/api/health");
+    expect(health.headers.get("cache-control")).toBeNull();
+  });
+
   it("answers a route whose handler is not ported yet 501", async () => {
     const res = await serve()("/api/changelog");
     expect(res.status).toBe(501);

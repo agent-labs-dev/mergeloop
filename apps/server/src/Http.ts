@@ -11,13 +11,7 @@ import { ApiErrors, Body, BodyLimit } from "@mergeloop/api/errors";
 import { notImplementedExcept, SystemHandlers } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { RepoKey, RepoName } from "@mergeloop/core";
-import {
-  CookieOrigin,
-  callerOnOneClock,
-  GROUPS,
-  HandlersLive,
-  oneClock,
-} from "@mergeloop/handlers";
+import { callerOnOneClock, GROUPS, Guards, HandlersLive, oneClock } from "@mergeloop/handlers";
 import { callersFromAuth, serving } from "@mergeloop/mcp";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -119,7 +113,7 @@ export const Handlers = serving({ version: pkg.version, around: oneClock }).pipe
  */
 export const ApiLive = (options: ApiOptions) =>
   options.devRoutes
-    ? Layer.mergeAll(HttpApiBuilder.layer(MergeLoopDevApi), CookieOrigin).pipe(
+    ? Layer.mergeAll(HttpApiBuilder.layer(MergeLoopDevApi), Guards).pipe(
         Layer.provide(Layer.mergeAll(Handlers, DevLive)),
       )
-    : Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), CookieOrigin).pipe(Layer.provide(Handlers));
+    : Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(Layer.provide(Handlers));

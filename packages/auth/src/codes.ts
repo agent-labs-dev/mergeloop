@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { LOGIN_CODE } from "./constants.ts";
-import { constantTimeEqual, hash, pkceChallenge, randomToken } from "./crypto.ts";
+import { hash, pkceChallenge, randomToken, secretsEqual } from "./crypto.ts";
 import type { Deps } from "./deps.ts";
 import { type AuthInternal, type AuthLimited, internal } from "./errors.ts";
 import { codeSecret } from "./sessions.ts";
@@ -46,7 +46,9 @@ export const redeem = (
     const codeHash = yield* hash(code);
     const taken = yield* d.sessions.takeLoginCode(codeHash, now).pipe(Effect.mapError(internal));
     if (taken._tag !== "Taken") return Option.none();
-    if (!constantTimeEqual(yield* pkceChallenge(verifier), taken.value.challenge)) {
+    // Both 43 characters, as `authorize` lets no other challenge in; compared as digests all the
+    // same, as every secret is.
+    if (!(yield* secretsEqual(yield* pkceChallenge(verifier), taken.value.challenge))) {
       yield* d.sessions.delete(taken.value.tokenHash).pipe(Effect.mapError(internal));
       return Option.none();
     }

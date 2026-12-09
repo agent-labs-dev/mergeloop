@@ -16,6 +16,7 @@ import {
   pkce,
   pkceChallenge,
   randomToken,
+  secretsEqual,
 } from "../src/crypto.ts";
 import { clearCookie, cookie, percentEncode, readCookie, sessionToken } from "../src/http.ts";
 import {
@@ -209,6 +210,17 @@ describe("crypto", () => {
       expect(decodeBase64url("Q")).toBeUndefined();
       expect(decodeBase64url("Q+")).toBeUndefined();
       expect(decodeBase64url("QQ")).toEqual(Uint8Array.of(65));
+    }),
+  );
+
+  it.effect("secretsAreComparedAsDigestsWhateverTheirLengths", () =>
+    Effect.gen(function* () {
+      expect(yield* secretsEqual("abc", "abc")).toBe(true);
+      expect(yield* secretsEqual("abc", "abd")).toBe(false);
+      expect(yield* secretsEqual("abc", "ab")).toBe(false);
+      expect(yield* secretsEqual("", "")).toBe(true);
+      expect(yield* secretsEqual("", "a")).toBe(false);
+      expect(yield* secretsEqual("\u00e9", "e\u0301")).toBe(false);
     }),
   );
 

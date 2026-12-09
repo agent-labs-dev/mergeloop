@@ -10,7 +10,7 @@
 // computed in SQLite and return a row per group, never per exit.
 import { Lane, ReviewStatus, type Spend, Steps } from "@mergeloop/core";
 import { StoreError, wrap } from "@mergeloop/store/errors";
-import { DAY_MS, decodeJson, iso, naturals, option } from "@mergeloop/store/internal";
+import { DAY_MS, decodeJson, iso, naturals, option, utf8Bytes } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -19,7 +19,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
-import { boundedList } from "./internal.ts";
+import { boundedList, chunksOf, LIST_BYTES } from "./internal.ts";
 import { type AnswerFact, AnswerFacts, type FindingFact, FindingFacts } from "./Projection.ts";
 import { type Page, pageSize } from "./Workspaces.ts";
 
@@ -167,6 +167,14 @@ export interface SpendStats {
   readonly costUsd: number;
   /** The runs without a cost. */
   readonly unpriced: number;
+  /** The id of the group's first run: the order Rust's `llm_stats` met the groups in. */
+  readonly first: number;
+}
+
+/** A live repo of the installation, by the name GitHub gives it now. */
+export interface NamedRepo {
+  readonly repoId: number;
+  readonly name: string;
 }
 
 type ExitRowDb = {
@@ -383,6 +391,14 @@ export class History extends Context.Service<
   History,
   {
     /**
+     * The installation's live repos named in `names`, compared exactly, each once. Bounded by
+     * its input: one row a name at most; the names go in runs within `LIST_BYTES`, as one batch.
+     */
+    readonly reposNamed: (
+      installationId: number,
+      names: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
+    /**
      * The installation's exits, the latest projected first, paging by `id`: a page never skips
      * or repeats an exit, and one projected late shows at the top whatever its time.
      */
@@ -420,7 +436,8 @@ export class History extends Context.Service<
      * Each author's in the last `days`, by login; the `MAX_GROUPS` with the most exits, one
      * snapshot, at the cost `exitStats` states. A deleted account's PRs count for none.
      *
-     * Limits: a call is three statements and a batch of at most `MAX_GROUPS` + 1; uncapped, the
+     * Limits: a call is four statements and a batch of at most `MAX_GROUPS` + 1, the readable
+     * repos narrowed first to those with an exit in the window; uncapped, the
      * reviewer measured 20,000 statements for 5,000 developers. Each group's statement counts and
      * ranks that author's merged exits of every retained day, not only the window's, so a
      * prolific author over 13 months costs what all their exits do.
@@ -523,6 +540,8 @@ export class History extends Context.Service<
           if (o.authored !== false && Option.isSome(slice.author)) {
             where.push(sql`e.author_login = ${slice.author.value}`);
           }
+          // Read once a statement: a statistic's ranks read their values once (`ranks`), and
+          // the values read the list. Materialising the list too measured slower.
           const cte = sql`within_ids AS (SELECT value AS id FROM json_each(${within ? json : "[]"}))`;
           return {
             where: sql.and(where),
@@ -536,17 +555,25 @@ export class History extends Context.Service<
        * A group's count and the four values `percentile_cont(0.5)` and `(0.95)` read, as one
        * row: each rank by `LIMIT 1 OFFSET`, its offset counted in the same statement. `from` is
        * `FROM … WHERE …` over the values, `value` their column; it names the index that holds the
-       * group's values in order (`INDEXED BY`), or SQLite reads the window by time for each rank.
+       * group's values in order (`INDEXED BY`), or SQLite reads the window by time. The values
+       * are read once (`vals`, materialised): the count and the four ranks read them, not the
+       * table, so a filter on a bound list of repos is tested once a row, not nine times.
+       * `start` is the slice's `with`, which this adds `vals` to.
        */
-      const ranks = (head: Statement.Fragment, from: Statement.Fragment, value: string) => {
+      const ranks = (
+        start: (...more: ReadonlyArray<Statement.Fragment>) => Statement.Fragment,
+        from: Statement.Fragment,
+        value: string,
+      ) => {
         const v = sql.literal(value);
+        const vals = sql`vals AS MATERIALIZED (SELECT ${v} AS v ${from} ORDER BY ${v})`;
         const pos = (p: number) => sql.literal(`${p} * (count(*) - 1)`);
-        const floor = (p: number) => sql`(SELECT CAST(${pos(p)} AS INTEGER) ${from})`;
+        const floor = (p: number) => sql`(SELECT CAST(${pos(p)} AS INTEGER) FROM vals)`;
         const ceil = (p: number) =>
-          sql`(SELECT CAST(${pos(p)} AS INTEGER) + (${pos(p)} > CAST(${pos(p)} AS INTEGER)) ${from})`;
+          sql`(SELECT CAST(${pos(p)} AS INTEGER) + (${pos(p)} > CAST(${pos(p)} AS INTEGER)) FROM vals)`;
         const at = (offset: Statement.Fragment) =>
-          sql`(SELECT ${v} ${from} ORDER BY ${v} LIMIT 1 OFFSET ${offset})`;
-        return sql<Ranks>`${head} SELECT (SELECT count(*) ${from}) AS n,
+          sql`(SELECT v FROM vals ORDER BY v LIMIT 1 OFFSET ${offset})`;
+        return sql<Ranks>`${start(vals)} SELECT (SELECT count(*) FROM vals) AS n,
           ${at(floor(0.5))} AS lo50, ${at(ceil(0.5))} AS hi50,
           ${at(floor(0.95))} AS lo95, ${at(ceil(0.95))} AS hi95`;
       };
@@ -653,6 +680,21 @@ export class History extends Context.Service<
         });
 
       return History.of({
+        reposNamed: (installationId, names) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId });
+            const unique = [...new Set(names)];
+            if (unique.length === 0) return [];
+            const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
+            const results = (yield* batch.run(
+              runs.map(
+                (run) => sql<{ repo_id: number; name: string }>`SELECT repo_id, name FROM repos
+                  WHERE installation_id = ${installationId} AND gone_at IS NULL
+                    AND name IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
+              ),
+            )) as unknown as ReadonlyArray<ReadonlyArray<{ repo_id: number; name: string }>>;
+            return results.flat().map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name }));
+          }).pipe(wrap("read repos by name")),
         exits: (q, now) =>
           Effect.gen(function* () {
             yield* naturals({ now });
@@ -711,7 +753,7 @@ export class History extends Context.Service<
                 GROUP BY e.repo_id ORDER BY count(*) DESC, e.repo_id LIMIT ${MAX_GROUPS + 1}`,
               (g) =>
                 ranks(
-                  mine.with(),
+                  mine.with,
                   sql`FROM exits e INDEXED BY exits_merged_by_repo
                   WHERE ${mine.where} AND ${window} AND ${merged} AND e.repo_id = ${g}`,
                   "e.duration_secs",
@@ -720,7 +762,7 @@ export class History extends Context.Service<
                 sql<{ merged: number | null; ejected: number | null; removed: number | null }>`
                   ${sl.with()} SELECT ${counts} FROM exits e WHERE ${where}`,
                 ranks(
-                  sl.with(),
+                  sl.with,
                   sql`FROM exits e INDEXED BY exits_merged WHERE ${where} AND ${merged}`,
                   "e.duration_secs",
                 ),
@@ -765,7 +807,20 @@ export class History extends Context.Service<
         developerStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
-            const sl = yield* sliced(installationId, slice);
+            // Each author's ranks bind the slice's repos: first narrow them to those with an
+            // exit of the window, so up to `MAX_GROUPS` + 1 statements bind no more than that.
+            const narrowed: Slice = yield* Option.match(slice.within, {
+              onNone: () => Effect.succeed(slice),
+              onSome: () =>
+                Effect.gen(function* () {
+                  const all = yield* sliced(installationId, slice);
+                  const active = yield* sql<{ id: number }>`${all.with()} SELECT DISTINCT
+                      e.repo_id AS id FROM exits e WHERE ${all.where}
+                      AND e.author_login IS NOT NULL AND e.at > ${now - n * DAY_MS}`;
+                  return { ...slice, within: Option.some(active.map((r) => r.id)) };
+                }),
+            });
+            const sl = yield* sliced(installationId, narrowed);
             const where = sql`${sl.where}
               AND e.author_login IS NOT NULL AND e.at > ${now - n * DAY_MS}`;
             const s = yield* snapshot(
@@ -785,7 +840,7 @@ export class History extends Context.Service<
               FROM g JOIN exits x ON x.id = g.last ORDER BY g.total DESC, g.g`,
               (g) =>
                 ranks(
-                  sl.with(),
+                  sl.with,
                   sql`FROM exits e INDEXED BY exits_merged_by_author WHERE ${where}
                     AND e.outcome = 'merged' AND e.duration_secs IS NOT NULL
                     AND e.author_login = ${g}`,
@@ -820,7 +875,7 @@ export class History extends Context.Service<
                 avg(e.secs) AS mean FROM exit_steps e WHERE ${where} GROUP BY e.step`,
               ...Steps.ALL.map((step) =>
                 ranks(
-                  sl.with(),
+                  sl.with,
                   sql`FROM exit_steps e INDEXED BY exit_steps_by_step
                     WHERE ${where} AND e.step = ${step}`,
                   "e.secs",
@@ -886,11 +941,12 @@ export class History extends Context.Service<
               turns: number;
               cost: number;
               unpriced: number;
+              first: number;
               rk: number;
             }>`${sl.with()} SELECT * FROM (
                 SELECT e.model, e.effort, e.task, count(*) AS runs, sum(1 - e.done) AS failed,
                   sum(e.turns) AS turns, total(e.cost_usd) AS cost,
-                  sum(e.cost_usd IS NULL) AS unpriced,
+                  sum(e.cost_usd IS NULL) AS unpriced, min(e.id) AS first,
                   row_number() OVER (ORDER BY count(*) DESC, e.model, e.effort, e.task) AS rk
                 FROM events e WHERE ${sql.and(where)} AND e.task IS NOT NULL
                   AND e.at > ${now - n * DAY_MS}
@@ -907,6 +963,7 @@ export class History extends Context.Service<
                 turns: r.turns,
                 costUsd: r.cost,
                 unpriced: r.unpriced,
+                first: r.first,
               })),
               truncated: rows.length > MAX_GROUPS,
             };

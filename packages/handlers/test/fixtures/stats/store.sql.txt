@@ -1,0 +1,236 @@
+// crates/store/src/lib.rs
+    async fn exit_stats(
+        &self,
+        installation_id: u64,
+        slice: Slice<'_>,
+        from_days: u32,
+        to_days: u32,
+    ) -> Result<Vec<ExitStats>> {
+        let rows = sqlx::query(
+            "SELECT repo,
+                count(*) FILTER (WHERE outcome = 'merged') AS merged,
+                count(*) FILTER (WHERE outcome = 'ejected') AS ejected,
+                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled', 'merged-outside')) AS removed,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
+                    FILTER (WHERE outcome = 'merged') AS p50,
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
+                    FILTER (WHERE outcome = 'merged') AS p95
+             FROM exits
+             WHERE installation_id = $1
+                AND ($4::TEXT IS NULL OR repo = $4)
+                AND ($5::TEXT IS NULL OR summary->'author'->>'login' = $5)
+                AND ($6::TEXT[] IS NULL OR repo = ANY($6))
+                AND at > now() - make_interval(days => $2)
+                AND at <= now() - make_interval(days => $3)
+             GROUP BY GROUPING SETS ((repo), ())
+             ORDER BY repo NULLS LAST",
+        )
+        .bind(installation_id as i64)
+        .bind(from_days as i32)
+        .bind(to_days as i32)
+        .bind(slice.repo.map(|r| r.to_string()))
+        .bind(slice.author)
+        .bind(slice.within)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ExitStats {
+                repo: row.get("repo"),
+                merged: row.get::<i64, _>("merged") as u64,
+                ejected: row.get::<i64, _>("ejected") as u64,
+                removed: row.get::<i64, _>("removed") as u64,
+                p50_secs: row.get("p50"),
+                p95_secs: row.get("p95"),
+            })
+            .collect())
+    }
+
+// crates/store/src/lib.rs
+    async fn developer_stats(
+        &self,
+        installation_id: u64,
+        slice: Slice<'_>,
+        days: u32,
+    ) -> Result<Vec<DeveloperStats>> {
+        let rows = sqlx::query(
+            "SELECT summary->'author'->>'login' AS login,
+                (array_agg(summary->'author' ORDER BY id DESC))[1] AS author,
+                count(*) FILTER (WHERE outcome = 'merged') AS merged,
+                count(*) FILTER (WHERE outcome = 'ejected') AS ejected,
+                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled', 'merged-outside')) AS removed,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
+                    FILTER (WHERE outcome = 'merged') AS p50,
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
+                    FILTER (WHERE outcome = 'merged') AS p95
+             FROM exits
+             WHERE installation_id = $1 AND ($2::TEXT IS NULL OR repo = $2)
+                AND ($3::TEXT IS NULL OR summary->'author'->>'login' = $3)
+                AND summary->'author'->>'login' IS NOT NULL
+                AND at > now() - make_interval(days => $4)
+                AND ($5::TEXT[] IS NULL OR repo = ANY($5))
+             GROUP BY login
+             ORDER BY login",
+        )
+        .bind(installation_id as i64)
+        .bind(slice.repo.map(|r| r.to_string()))
+        .bind(slice.author)
+        .bind(days as i32)
+        .bind(slice.within)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(DeveloperStats {
+                    author: serde_json::from_value(row.get("author"))?,
+                    merged: row.get::<i64, _>("merged") as u64,
+                    ejected: row.get::<i64, _>("ejected") as u64,
+                    removed: row.get::<i64, _>("removed") as u64,
+                    p50_secs: row.get("p50"),
+                    p95_secs: row.get("p95"),
+                })
+            })
+            .collect()
+    }
+
+// crates/store/src/lib.rs
+    async fn step_stats(
+        &self,
+        installation_id: u64,
+        slice: Slice<'_>,
+        days: u32,
+    ) -> Result<Vec<StepStats>> {
+        let rows = sqlx::query(
+            "SELECT s.key AS step, avg(s.value::FLOAT8) AS mean,
+                percentile_cont(0.5) WITHIN GROUP (ORDER BY s.value::FLOAT8) AS p50,
+                percentile_cont(0.95) WITHIN GROUP (ORDER BY s.value::FLOAT8) AS p95
+             FROM exits, jsonb_each_text(steps) AS s
+             WHERE installation_id = $1 AND ($2::TEXT IS NULL OR repo = $2)
+                AND ($4::TEXT IS NULL OR summary->'author'->>'login' = $4)
+                AND outcome = 'merged' AND at > now() - make_interval(days => $3)
+                AND ($5::TEXT[] IS NULL OR repo = ANY($5))
+             GROUP BY s.key",
+        )
+        .bind(installation_id as i64)
+        .bind(slice.repo.map(|r| r.to_string()))
+        .bind(days as i32)
+        .bind(slice.author)
+        .bind(slice.within)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut stats: Vec<StepStats> = rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(StepStats {
+                    step: Step::parse(row.get("step"))?,
+                    mean_secs: row.get("mean"),
+                    p50_secs: row.get("p50"),
+                    p95_secs: row.get("p95"),
+                })
+            })
+            .collect();
+        stats.sort_by_key(|s| s.step);
+        Ok(stats)
+    }
+
+// crates/store/src/lib.rs
+    async fn spends(
+        &self,
+        installation_id: u64,
+        slice: Slice<'_>,
+        days: u32,
+    ) -> Result<Vec<Spend>> {
+        let rows = sqlx::query(
+            "SELECT kind, message FROM events e
+             WHERE installation_id = $1 AND ($2::TEXT IS NULL OR repo = $2)
+                AND kind = ANY($3) AND at > now() - make_interval(days => $4)
+                AND ($6::TEXT[] IS NULL OR repo = ANY($6))
+                AND ($5::TEXT IS NULL OR EXISTS (
+                    SELECT 1 FROM exits x
+                    WHERE x.installation_id = e.installation_id AND x.repo = e.repo
+                        AND x.pr = e.pr AND x.summary->'author'->>'login' = $5
+                ))
+             ORDER BY id",
+        )
+        .bind(installation_id as i64)
+        .bind(slice.repo.map(|r| r.to_string()))
+        .bind(SpendTask::event_kinds())
+        .bind(days as i32)
+        .bind(slice.author)
+        .bind(slice.within)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| Spend::parse(row.get("kind"), row.get("message")))
+            .collect())
+    }
+
+// crates/store/src/lib.rs
+    async fn merged_by_day(
+        &self,
+        installation_id: u64,
+        slice: Slice<'_>,
+        days: u32,
+    ) -> Result<Vec<u64>> {
+        let rows = sqlx::query(
+            "SELECT count(e.id) AS merged
+             FROM generate_series(0, $3 - 1) AS ago
+             LEFT JOIN exits e ON e.installation_id = $1 AND ($2::TEXT IS NULL OR e.repo = $2)
+                AND ($4::TEXT IS NULL OR e.summary->'author'->>'login' = $4)
+                AND ($5::TEXT[] IS NULL OR e.repo = ANY($5))
+                AND e.outcome = 'merged'
+                AND e.at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                    - make_interval(days => ago)
+                AND e.at < date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                    - make_interval(days => ago - 1)
+             GROUP BY ago ORDER BY ago DESC",
+        )
+        .bind(installation_id as i64)
+        .bind(slice.repo.map(|r| r.to_string()))
+        .bind(days as i32)
+        .bind(slice.author)
+        .bind(slice.within)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.get::<i64, _>("merged") as u64)
+            .collect())
+    }
+
+// crates/store/src/review.rs
+/// A review's columns, for `concat!`: sqlx takes only literal SQL.
+macro_rules! columns {
+    () => {
+        r#"id, installation_id, repo, number, head_sha, since_head, diff_id, status, claim, error, refused, ran_out, attempts,
+    summary, findings, asked, answers, answered_by, note, questions,
+    EXTRACT(EPOCH FROM answered_at - asked_at)::INT AS waited_secs,
+    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
+    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at"#
+    };
+}
+
+// crates/store/src/review.rs
+    async fn reviews_of_prs_since(
+        &self,
+        installation_id: u64,
+        days: u32,
+    ) -> Result<Vec<ReviewRecord>> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            columns!(),
+            " FROM agent_reviews
+             WHERE installation_id = $1 AND (repo, number) IN (
+                 SELECT repo, number FROM agent_reviews WHERE installation_id = $1
+                 GROUP BY repo, number
+                 HAVING min(created_at) > now() - make_interval(days => $2))
+             ORDER BY id DESC"
+        ))
+        .bind(installation_id as i64)
+        .bind(days as i32)
+        .fetch_all(&self.pool)
+        .await?;
+        records(&rows)
+    }
+

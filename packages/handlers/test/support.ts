@@ -21,6 +21,7 @@ import * as Redacted from "effect/Redacted";
 import { type Call, type Options, type Scripted, world } from "../../auth/test/support.ts";
 import {
   AuthLive,
+  BillingLive,
   type ChatGptLogin,
   type DeviceLogin,
   GROUPS,
@@ -31,8 +32,12 @@ import {
   mounted,
   OAuthLive,
   ProviderFailed,
+  QueueLive,
   ReviewSettingsLive,
+  ReviewStatsLive,
   SettingsLive,
+  Stripe,
+  WebhooksLive,
 } from "../src/index.ts";
 import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
@@ -195,6 +200,10 @@ const LIVE = {
   oauth: OAuthLive,
   settings: SettingsLive,
   reviewSettings: ReviewSettingsLive,
+  queue: QueueLive,
+  reviewStats: ReviewStatsLive,
+  billing: BillingLive,
+  webhooks: WebhooksLive,
 } as const;
 
 export interface AppOptions extends Options {
@@ -207,6 +216,8 @@ export interface AppOptions extends Options {
   ) => Context.Service.Shape<typeof Settings>;
   /** The providers, instead of the scripted fake: `ModelProviders.notPorted`, say. */
   readonly modelProviders?: Layer.Layer<ModelProviders>;
+  /** Stripe: by default the Worker's, `Stripe.notPorted`; `Stripe.off`, or a fake. */
+  readonly stripe?: Layer.Layer<Stripe>;
 }
 
 /** What a request got back: status, every header (each `Set-Cookie` apart), and the body. */
@@ -232,6 +243,7 @@ export const app = (options: AppOptions = {}) => {
   const services = Layer.mergeAll(
     InstanceDefaults.layer(INSTANCE),
     options.modelProviders ?? fakeProviders(options.providers ?? {}, asked),
+    options.stripe ?? Stripe.notPorted,
     wrapSettings === undefined
       ? Layer.empty
       : Layer.effect(Settings, Effect.map(Settings, wrapSettings)),

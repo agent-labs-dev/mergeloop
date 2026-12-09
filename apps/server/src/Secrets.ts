@@ -1,6 +1,7 @@
 // The Worker's secrets, as the plan binds them and the running Worker reads them back, as
 // `PublicUrl.ts` does its URL: the vault's master keys, and the setup token.
 import { SETUP_TOKEN_ENV } from "@mergeloop/auth";
+import { STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import { SECRET_KEY_ENV } from "@mergeloop/vault";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -92,8 +93,28 @@ export const instanceDefaultsForStack: Effect.Effect<
 );
 
 /**
+ * At plan time, Stripe's bindings, which turn hosted billing on: the secret key and the webhooks'
+ * secret as secrets, the price as text; none when the deployer set none. Some but not all fails
+ * the plan, as the Rust's start does.
+ */
+export const stripeForStack: Effect.Effect<
+  Record<string, string | Redacted.Redacted<string>>,
+  Config.ConfigError
+> = Effect.map(stripeConfig, (c) =>
+  Option.match(c, {
+    onNone: () => ({}),
+    onSome: (s) => ({
+      [STRIPE_ENV[0]]: s.secretKey,
+      [STRIPE_ENV[1]]: s.webhookSecret,
+      [STRIPE_ENV[2]]: s.price,
+    }),
+  }),
+);
+
+/**
  * What the plan binds into the Worker: the dev routes' switch, always, so a deploy reads false;
- * the public URL; the master key and a setup token as secrets; the repo defaults as given.
+ * the public URL; the master key and a setup token as secrets; the repo defaults as given;
+ * Stripe's, when billing is on.
  */
 export const bindingsForStack = (dev: boolean) =>
   Effect.gen(function* () {
@@ -104,6 +125,7 @@ export const bindingsForStack = (dev: boolean) =>
       [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),
       ...(Option.isSome(setupToken) ? { [SETUP_TOKEN_ENV]: setupToken.value } : {}),
       ...(yield* instanceDefaultsForStack),
+      ...(yield* stripeForStack),
     } as Record<string, string | Redacted.Redacted<string>>;
   });
 

@@ -2,9 +2,36 @@
 import { describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect } from "vitest";
-import { bearerOf, endpointsOfGroups, KINDS, keyOf, ROUTES } from "./routes.ts";
-import { app, toolCall } from "./support.ts";
+import { bearerOf, endpointsOfGroups, headersOf, KINDS, keyOf, ROUTES } from "./routes.ts";
+import { REPOS, WS2, WS2_CURSOR } from "./seed.ts";
+import { app, github, req, toolCall } from "./support.ts";
 import { breaches, httpRequest, RULES, seed, walk } from "./walk.ts";
+
+describe("the walk's seed", () => {
+  it.effect("mints the cursor the walk uses as workspace 2's user's own", () => {
+    const a = app({
+      github: (call) =>
+        call.path.startsWith("/user/installations/2/repositories")
+          ? [
+              200,
+              "",
+              JSON.stringify({ total_count: 1, repositories: [{ full_name: REPOS.other.name }] }),
+            ]
+          : github(call),
+    });
+    return a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        const res = yield* a.fetch(
+          req("GET", "/api/w/2/history?days=30", { headers: headersOf("other") }),
+        );
+        const page = JSON.parse(res.text) as { exits: Array<{ title: string }>; next: number };
+        expect(page.next).toBe(WS2_CURSOR);
+        expect(page.exits.every((e) => e.title.startsWith(`${WS2} PR`))).toBe(true);
+      }),
+    );
+  });
+});
 
 describe("the walk", () => {
   it("covers every route of the groups, each with a rule", () => {

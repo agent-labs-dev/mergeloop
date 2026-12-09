@@ -56,6 +56,14 @@ test(
     const settings = yield* HttpClient.get(`${url}/api/w/1/settings`);
     expect(settings.status).toBe(401);
     expect(yield* settings.text).toBe("sign in first");
+    const history = yield* HttpClient.get(`${url}/api/w/1/history?days=30`);
+    expect([history.status, yield* history.text]).toEqual([401, "sign in first"]);
+    // Billing is off: the dev stack sets none of Stripe's bindings.
+    const stripe = yield* HttpClient.post(`${url}/webhooks/stripe`, {
+      headers: { "stripe-signature": "t=1,v1=00" },
+      body: HttpBody.text("{}", "application/json"),
+    });
+    expect([stripe.status, yield* stripe.text]).toEqual([404, "billing is off"]);
 
     // A dev stack serves the dev routes.
     const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });

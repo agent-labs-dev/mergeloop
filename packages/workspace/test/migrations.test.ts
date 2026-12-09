@@ -24,6 +24,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([
         [1, "workspace"],
         [2, "redelivery_rotation"],
+        [3, "rereads"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
@@ -44,6 +45,10 @@ describe("Migrations", () => {
         "redelivery_cursor",
         "repo_moves",
         "repos",
+        "reread_asks",
+        "reread_listing",
+        "reread_runs",
+        "reread_scan",
         "review_facts",
         "seats",
         "secrets",
@@ -188,7 +193,10 @@ describe("migrate, concurrently", () => {
         "INSERT INTO redeliveries (guid, delivery_id, tries, given_up, updated_at) VALUES ('a', 9, 1, 0, 5), ('b', 3, 0, 0, 5), ('c', 1, 3, 1, 5)",
       );
       yield* exec("INSERT INTO redelivery_cursor (id, last) VALUES (1, 9)");
-      expect(yield* migrate).toEqual([[2, "redelivery_rotation"]]);
+      expect(yield* migrate).toEqual([
+        [2, "redelivery_rotation"],
+        [3, "rereads"],
+      ]);
       const rows = yield* exec(
         "SELECT guid, delivery_id, tries, given_up, updated_at, attempted_at FROM redeliveries ORDER BY guid",
       );

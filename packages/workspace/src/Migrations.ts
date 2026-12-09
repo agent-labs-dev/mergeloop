@@ -282,10 +282,53 @@ export const REDELIVERY_ROTATION_DDL: ReadonlyArray<string> = [
   "CREATE INDEX redeliveries_pending ON redeliveries (given_up, attempted_at, delivery_id)",
 ];
 
+/**
+ * What discovery keeps (`@mergeloop/discovery`, `Discovered`): the asks to read an installation or
+ * a repository of it again, the one run that serves them, where the scan of the App's
+ * installations goes on, and a listing an installation's write moves names through.
+ */
+export const REREADS_DDL: ReadonlyArray<string> = [
+  // An ask to read again: the whole installation (`repository` 0) or one repository of it. Not
+  // named `installation_id` and `repo_id`: it is no projection, and outlives a repository. A set:
+  // asking again bumps `gen`, so a read that began before the ask cannot settle it. `due_at`: not
+  // to be served before; `tries`: reads that failed since it was last served.
+  `CREATE TABLE reread_asks (
+    installation INTEGER NOT NULL CHECK (installation > 0),
+    repository INTEGER NOT NULL CHECK (repository >= 0),
+    gen INTEGER NOT NULL DEFAULT 0,
+    due_at INTEGER NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (installation, repository)
+  ) STRICT`,
+  "CREATE INDEX reread_asks_due ON reread_asks (due_at, installation, repository)",
+  // The one run that serves asks, until `held_until`.
+  `CREATE TABLE reread_runs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    holder TEXT NOT NULL,
+    held_until INTEGER NOT NULL
+  ) STRICT`,
+  // The page of the App's installations the scan reads next.
+  `CREATE TABLE reread_scan (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    next_page INTEGER NOT NULL CHECK (next_page >= 1)
+  ) STRICT`,
+  // An installation's listing, under its write's own token: filled, used and emptied in that
+  // write's one batch, as `repo_moves`.
+  `CREATE TABLE reread_listing (
+    token TEXT NOT NULL,
+    repo_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    private INTEGER NOT NULL CHECK (private IN (0, 1)),
+    has_config INTEGER NOT NULL CHECK (has_config IN (0, 1)),
+    PRIMARY KEY (token, repo_id)
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
   "2_redelivery_rotation": REDELIVERY_ROTATION_DDL,
+  "3_rereads": REREADS_DDL,
 };
 
 /**

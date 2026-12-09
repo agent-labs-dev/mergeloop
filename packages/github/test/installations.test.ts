@@ -312,11 +312,23 @@ describe("Installations", () => {
         (yield* read(pages(listingPage(150, range(1, 100)), listingPage(150, range(100, 50)))))
           ._tag,
       ).toBe("GitHubFailed");
-      // A short page before the total.
+      // A short page before the total: it fails there, reading no page past it.
+      const short = installations((c) =>
+        c.path.endsWith("page=1")
+          ? [200, "", listingPage(150, range(1, 100))]
+          : c.path.endsWith("page=2")
+            ? [200, "", listingPage(150, range(101, 40))]
+            : [200, "", listingPage(150, [])],
+      );
       expect(
-        (yield* read(pages(listingPage(150, range(1, 100)), listingPage(150, range(101, 40)))))
-          ._tag,
+        (yield* Effect.flip(
+          Effect.provide(
+            Installations.use((i) => i.repositories(7)),
+            short.layer,
+          ),
+        ))._tag,
       ).toBe("GitHubFailed");
+      expect(short.calls.filter((c) => c.method === "GET")).toHaveLength(2);
       // More than the total.
       expect((yield* read(pages(listingPage(1, range(1, 2)), "")))._tag).toBe("GitHubFailed");
       // No total.

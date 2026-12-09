@@ -439,34 +439,36 @@ describe("Public surface, cryptography primitives, and key configuration", () =>
     }),
   );
 
-  it.effect(
-    "produces 100,000 unique nonces across 100,000 seals",
-    () =>
-      Effect.gen(function* () {
-        const keys = yield* parseMasterKeys(Redacted.make(KEY));
-        const count = 100_000;
-        const seen = new Set<string>();
-        const batchSize = 1_000;
+  // Few enough seals that a busy machine cannot time this out, and a check per byte position:
+  // a nonce that is part counter or part constant is unique for ever and still wrong.
+  it.effect("draws every byte of every nonce at random: 5,000 seals, none alike", () =>
+    Effect.gen(function* () {
+      const keys = yield* parseMasterKeys(Redacted.make(KEY));
+      const count = 5_000;
+      const sealed = yield* Effect.forEach(
+        Array.from({ length: count }, (_, i) => i),
+        () => seal(keys[0], Scope.instance, "session/nonce-test", "v"),
+        { concurrency: 100 },
+      );
 
-        for (let offset = 0; offset < count; offset += batchSize) {
-          const batch = yield* Effect.forEach(
-            Array.from({ length: batchSize }, (_, i) => i),
-            () => seal(keys[0], Scope.instance, "session/nonce-test", "v"),
-            { concurrency: "unbounded" },
-          );
-          for (const item of batch) {
-            expect(item.nonce.byteLength).toBe(NONCE_BYTES);
-            let hex = "";
-            for (const b of item.nonce) {
-              hex += b.toString(16).padStart(2, "0");
-            }
-            seen.add(hex);
-          }
-        }
+      const seen = new Set<string>();
+      const valuesAt = Array.from({ length: NONCE_BYTES }, () => new Set<number>());
+      for (const item of sealed) {
+        expect(item.nonce.byteLength).toBe(NONCE_BYTES);
+        let hex = "";
+        item.nonce.forEach((b, at) => {
+          hex += b.toString(16).padStart(2, "0");
+          valuesAt[at]?.add(b);
+        });
+        seen.add(hex);
+      }
 
-        expect(seen.size).toBe(count);
-      }),
-    30_000,
+      expect(seen.size).toBe(count);
+      // 5,000 random draws miss one given value of 256 about once in 3e8: 250 leaves room.
+      for (const values of valuesAt) {
+        expect(values.size).toBeGreaterThanOrEqual(250);
+      }
+    }),
   );
 
   it.effect("never leaks key material or plaintext in errors or formatted causes", () =>

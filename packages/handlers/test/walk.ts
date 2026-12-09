@@ -69,10 +69,17 @@ const workspaceRule = (ok: number): Rule => ({
   },
 });
 
-/** A route left 501 here: the middleware's refusals stand, and nothing past it answers 2xx. */
-const notPorted = (rust: string): Rule => ({
-  rust: `${rust} (the handler is 501 here: the middleware's part of the rule is what is walked)`,
-  status: { none: 401, setup: 401, user: 501, other: 501, token: 501 },
+/**
+ * A route left 501 here, which still runs the checks the Rust's runs before it acts: the caller,
+ * then `caller.repo(id, repo)`, a repo of the workspace the caller can read (a user of another
+ * workspace 404, a token that reads the repo goes on); a write first `caller.workspace(id)`
+ * too, so a token is 403. Past them, 501, never 2xx.
+ */
+const repoRule = (write: boolean): Rule => ({
+  rust: write
+    ? "Caller, caller.workspace(id), then caller.repo(id, repo); then 501 here"
+    : "Caller, then caller.repo(id, repo); then 501 here",
+  status: { none: 401, setup: 401, user: 501, other: 404, token: write ? 403 : 501 },
 });
 
 /** Whether the session view shows a signed-in user; `undefined` when it is no view. */
@@ -127,11 +134,11 @@ export const RULES: Readonly<Record<string, Rule>> = {
     rust: "no Caller: the request, for the browser that signed in, once; else 403",
     status: { ...all(403), user: 303 },
   },
-  "settings.repoConfig": notPorted("Caller, then caller.repo(id, repo)"),
-  "settings.proposeRepoConfig": notPorted("Caller, then caller.workspace via the user's sign-in"),
-  "settings.repoSkill": notPorted("Caller, then caller.repo(id, repo)"),
-  "settings.updateRepoSkill": notPorted("Caller, then the user's sign-in"),
-  "settings.updateRepo": notPorted("Caller, then the user's sign-in"),
+  "settings.repoConfig": repoRule(false),
+  "settings.proposeRepoConfig": repoRule(true),
+  "settings.repoSkill": repoRule(false),
+  "settings.updateRepoSkill": repoRule(true),
+  "settings.updateRepo": repoRule(true),
   "settings.repoDefaults": workspaceRule(200),
   "settings.setRepoDefaults": workspaceRule(200),
   "settings.settings": workspaceRule(200),

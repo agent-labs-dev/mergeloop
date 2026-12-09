@@ -168,6 +168,14 @@ export const github = (call: Call): Scripted => {
   const live =
     call.token === "ghp_y" || call.token === TOKENS.token || call.token.startsWith("ghu_");
   const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
+  // The installation's repos the user can read, and the repo a token reads: `o/r`, in 1.
+  if (call.path.startsWith("/user/installations/1/repositories")) {
+    return live ? ok({ total_count: 1, repositories: [{ full_name: "o/r" }] }) : [401, "", "{}"];
+  }
+  if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
+  if (call.path === "/repos/o/r") {
+    return live ? ok({ permissions: { pull: true, push: true, admin: false } }) : [404, "", "{}"];
+  }
   switch (`${call.method} ${call.path}`) {
     case "GET /rate_limit":
       return live ? ok({}) : [401, "", "{}"];

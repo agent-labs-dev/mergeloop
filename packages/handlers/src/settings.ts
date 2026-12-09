@@ -8,7 +8,7 @@
 //
 // A repo's config and skill (`repo_config`, `propose_repo_config`, `repo_skill`,
 // `update_repo_skill`, `update_repo`) read and write the repo on GitHub, and wait for the repo
-// ticket: they answer 501.
+// ticket: they run the checks the Rust's run first, then answer 501.
 import type { OutOfRange } from "@mergeloop/api";
 import {
   type ApiError,
@@ -38,7 +38,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { internal, workspace } from "./common.ts";
+import { internal, repo, workspace } from "./common.ts";
 import { InstanceDefaults } from "./InstanceDefaults.ts";
 import { onOneClock } from "./OneClock.ts";
 import { DeviceLogin, ModelProviders } from "./Providers.ts";
@@ -196,6 +196,16 @@ const providerError = <A, R>(
     e._tag === "ProviderFailed" ? new BadGateway({ message: e.message }) : e,
   );
 
+/** The routes not ported yet, each answering 501. */
+const later = notImplementedPort("settings");
+
+/** A write on a repo: `caller.workspace(id)`, then `caller.repo(id, repo)`. */
+const repoWrite = (p: {
+  readonly id: number | OutOfRange;
+  readonly owner: string;
+  readonly name: string;
+}) => Effect.andThen(workspace(p.id), repo(p.id, p.owner, p.name));
+
 const make = (d: Deps) => {
   const { vault } = d;
   const view = (id: number) => settingsView(vault, id);
@@ -203,7 +213,14 @@ const make = (d: Deps) => {
     workspace(id);
   return onOneClock(
     SettingsHandlers.of({
-      ...notImplementedPort("settings"),
+      // Not ported: each runs the checks its Rust handler runs before it acts, then 501.
+      repoConfig: (r) =>
+        Effect.andThen(repo(r.params.id, r.params.owner, r.params.name), later.repoConfig(r)),
+      repoSkill: (r) =>
+        Effect.andThen(repo(r.params.id, r.params.owner, r.params.name), later.repoSkill(r)),
+      proposeRepoConfig: (r) => Effect.andThen(repoWrite(r.params), later.proposeRepoConfig(r)),
+      updateRepoSkill: (r) => Effect.andThen(repoWrite(r.params), later.updateRepoSkill(r)),
+      updateRepo: (r) => Effect.andThen(repoWrite(r.params), later.updateRepo(r)),
       settings: ({ params }) => Effect.flatMap(w(params.id), view),
       setApiKey: ({ params, payload }) =>
         Effect.gen(function* () {

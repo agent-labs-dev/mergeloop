@@ -316,11 +316,22 @@ describe("sweep", () => {
       ];
     });
     const hooks = Hooks.layer.pipe(Layer.provide(appLayer(fake.http)), Layer.provide(fake.http));
-    const layer = Layer.mergeAll(hooks, Services, WebhookSecret.layerOf(Option.some("hush")));
+    const logged: Array<string> = [];
+    const capture = Logger.make((o) => {
+      logged.push(String(o.message));
+    });
+    const layer = Layer.mergeAll(
+      hooks,
+      Services,
+      WebhookSecret.layerOf(Option.some("hush")),
+      Logger.layer([capture]),
+    );
     expect(page.calls).toEqual([]);
     return Effect.gen(function* () {
       yield* TestClock.setTime(T0);
       const report = yield* sweep;
+      // It stops at the one the budget cut off: no redelivery is begun past it.
+      expect(logged.filter((l) => l.includes("redelivering a failed webhook")).length).toBe(17);
       expect(report.budgetSpent).toBe(true);
       expect(fake.calls.length).toBe(RUN_BUDGET);
       // One request to list, then 6 a redelivery: 16 taken, the 17th cut off by the budget.

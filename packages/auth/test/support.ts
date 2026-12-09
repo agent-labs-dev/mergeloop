@@ -77,7 +77,7 @@ export const world = (options: Options = {}) => {
   const vault = Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provideMerge(stores));
   const hosted = options.hostedApp === undefined ? app : options.hostedApp;
   const base = Layer.mergeAll(
-    Seen.layerMemory,
+    Layer.fresh(Seen.layerMemory),
     SetupToken.layerMemory(
       Option.map(Option.fromNullishOr(options.setupToken), (t) => Redacted.make(t)),
     ),
@@ -88,7 +88,8 @@ export const world = (options: Options = {}) => {
     }),
     fake.http,
   ).pipe(Layer.provideMerge(vault));
-  const layer = Auth.layer.pipe(
+  // Fresh: a world nested in another builds its own `Auth` and `Seen`, not the outer's.
+  const layer = Layer.fresh(Auth.layer).pipe(
     Layer.provideMerge(base),
     Layer.provideMerge(Logger.layer([collect])),
   );

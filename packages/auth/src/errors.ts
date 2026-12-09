@@ -44,8 +44,9 @@ export const internal = (
       return new AuthInternal({ reason: `not found: ${e.what}` });
     case "GitHubRevoked":
       return new AuthInternal({ reason: "GitHub revoked the user's token" });
+    // Its body is GitHub's to word: a failure that may reach a redirect quotes none of it.
     case "GitHubForbidden":
-      return new AuthInternal({ reason: `GitHub answered ${e.status}: ${e.body}` });
+      return new AuthInternal({ reason: `GitHub answered ${e.status}` });
     default:
       return new AuthInternal({ reason: e.message });
   }

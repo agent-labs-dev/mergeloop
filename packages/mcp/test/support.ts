@@ -165,7 +165,13 @@ export const app = (options: AppOptions = {}) => {
     Layer.provide(ports),
     Layer.provide(middlewares),
   ) as unknown as Layer.Layer<never, never, Layer.Success<typeof w.layer>>;
-  return { ...w, calls, fetch, handlers };
+  return {
+    ...w,
+    calls,
+    fetch,
+    handlers,
+    middlewares: middlewares as unknown as Layer.Layer<never, never, Layer.Success<typeof w.layer>>,
+  };
 };
 
 let ids = 0;

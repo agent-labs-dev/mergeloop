@@ -22,6 +22,7 @@ import {
   withStatus,
 } from "../src/Errors.ts";
 import { client } from "../src/Routes.ts";
+import { OutOfRange } from "../src/Wire.ts";
 
 /** The server: each request kept, as its method, URL with its query, and body. */
 const serving = (answer: (url: URL, init: RequestInit) => Response) => {
@@ -112,6 +113,20 @@ describe("the typed client", () => {
       expect(s.seen).toEqual([
         { method: "GET", url: "http://localhost:8080/api/w/1/lanes?repo=o%2Fr", body: undefined },
       ]);
+    }).pipe(Effect.provide(s.layer));
+  });
+
+  it.effect("aNumberPastWhatJavaScriptHoldsGoesAsItsDigits", () => {
+    const s = serving(
+      () => new Response("[]", { headers: { "content-type": "application/json" } }),
+    );
+    return Effect.gen(function* () {
+      const api = yield* client("http://localhost:8080");
+      yield* api.queue.lanes({
+        params: { id: new OutOfRange({ digits: "18446744073709551615" }) },
+        query: {},
+      });
+      expect(s.seen[0]?.url).toBe("http://localhost:8080/api/w/18446744073709551615/lanes");
     }).pipe(Effect.provide(s.layer));
   });
 

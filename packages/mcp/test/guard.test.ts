@@ -10,9 +10,11 @@ import { RoutesApi } from "@mergeloop/api/routes";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type { HttpRouter } from "effect/http";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type { RouteInput } from "../src/Call.ts";
 import { Dispatch, ownRoutes } from "../src/Server.ts";
 import { app, session } from "./support.ts";
@@ -73,9 +75,57 @@ const perturbations = (
       name: `duplicate route ${i}`,
       service: { routes: [...routes.slice(0, i + 1), ...routes.slice(i)], handlers: s.handlers },
     });
+    const [key, entry] = handlers[i] as [string, { readonly endpoint: HttpApiEndpoint.Top }];
+    out.push({
+      name: `handler ${i} under another name`,
+      service: {
+        routes,
+        handlers: new Map(handlers.map((h, k) => (k === i ? [`${key}_`, entry] : h))),
+      },
+    });
+    out.push({
+      name: `handler ${i} for a twin of its endpoint`,
+      service: {
+        routes,
+        handlers: new Map(
+          handlers.map((h, k) =>
+            k === i
+              ? [key, { ...entry, endpoint: { ...entry.endpoint } as HttpApiEndpoint.Top }]
+              : h,
+          ),
+        ),
+      },
+    });
+    out.push({
+      name: `route ${i} under a prefix`,
+      service: {
+        routes: routes.map((r, k) => (k === i ? { ...r, prefix: Option.some("/x") } : r)),
+        handlers: s.handlers,
+      },
+    });
   }
   return out;
 };
+
+/** Effect's own, `@internal`, so not in its types: what a group keeps of each endpoint's handler. */
+interface HandlerRuntime {
+  readonly endpoint: HttpApiEndpoint.Top;
+  readonly handler: unknown;
+  readonly isRaw: boolean;
+  readonly uninterruptible: boolean;
+}
+
+/** `HttpApiBuilder.handlerToRoute`, `@internal`: how a group builds an endpoint's route. */
+const handlerToRoute = (
+  HttpApiBuilder as unknown as {
+    readonly handlerToRoute: (
+      api: unknown,
+      group: HttpApiGroup.Top,
+      handler: HandlerRuntime,
+      context: Context.Context<never>,
+    ) => HttpRouter.Route<unknown, unknown>;
+  }
+).handlerToRoute;
 
 describe("the guard holds whatever the lists hold", () => {
   it.effect("everyRouteOfTheTableIsFoundUnperturbed", () => {
@@ -158,6 +208,60 @@ describe("the guard holds whatever the lists hold", () => {
                 a.calls.length = 0;
                 yield* dispatch.call(inputOf(endpoint));
                 expect(a.calls, `${group.identifier} ${i} runs ${j}`).toEqual([]);
+                tried++;
+              }
+            }
+          }
+          expect(tried).toBeGreaterThan(300);
+        }).pipe(Effect.scoped),
+      );
+    },
+    600_000,
+  );
+
+  it.effect(
+    "aRouteBuiltForAnotherEndpointInItsPlaceRunsNoPort",
+    () => {
+      // The route Effect built for endpoint i, running the handler `serve` registered for j, put in
+      // j's place with j's method and path: the pairing holds, and the call is j's. Only the route's
+      // own endpoint, which Effect hands the handler, tells: no port runs.
+      const a = app();
+      return a.run(
+        Effect.gen(function* () {
+          yield* session("tok");
+          const context = yield* Layer.build(a.handlers);
+          // What `serve` built each route with: the middlewares' services.
+          const services = yield* Layer.build(a.middlewares);
+          let tried = 0;
+          for (const group of GROUPS) {
+            const service = context.mapUnsafe.get(group.key) as Service & {
+              readonly handlers: ReadonlyMap<string, HandlerRuntime>;
+            };
+            const runtimes = [...service.handlers.values()];
+            for (let i = 0; i < runtimes.length; i++) {
+              for (let j = 0; j < runtimes.length; j++) {
+                if (i === j) continue;
+                const ri = runtimes[i] as HandlerRuntime;
+                const rj = runtimes[j] as HandlerRuntime;
+                const built = handlerToRoute(
+                  RoutesApi,
+                  group,
+                  { ...ri, handler: rj.handler },
+                  services,
+                );
+                const forged = { ...built, method: rj.endpoint.method, path: rj.endpoint.path };
+                const map = new Map(context.mapUnsafe);
+                map.set(group.key, {
+                  routes: service.routes.map((r, k) => (k === j ? forged : r)),
+                  handlers: service.handlers,
+                });
+                const dispatch = yield* Effect.provide(
+                  Dispatch,
+                  Dispatch.fromHandlers(Layer.succeedContext(Context.makeUnsafe(map))),
+                );
+                a.calls.length = 0;
+                yield* dispatch.call(inputOf(rj.endpoint));
+                expect(a.calls, `${group.identifier} ${j} built for ${i}`).toEqual([]);
                 tried++;
               }
             }

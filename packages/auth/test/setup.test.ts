@@ -12,6 +12,8 @@ import { Auth } from "../src/Auth.ts";
 import { SetupToken } from "../src/config.ts";
 import { Seen } from "../src/Seen.ts";
 import {
+  app,
+  appJson,
   bodyOf,
   type Call,
   params,
@@ -188,6 +190,30 @@ describe("setup across isolates", () => {
             (l) => l.includes("level=ERROR") && l.includes("the stored GitHub App does not parse"),
           ),
         ).toBe(true);
+      }),
+    );
+  });
+
+  it.effect("aCallbackAfterTheAppExistsMakesNoAppAtGitHubAndOffersNoSetup", () => {
+    // A setup session another browser kept, and its callback, after the App was stored.
+    const w = world({ hostedApp: false, setupToken: TOKEN, github });
+    return w.run(
+      Effect.gen(function* () {
+        const vault = yield* Vault;
+        yield* vault.set(Scope.instance, GITHUB_APP, appJson({ ...app, slug: "mergeloop-first" }));
+        yield* setupSession("setup");
+        const auth = yield* Auth;
+        const view = JSON.parse(bodyOf(yield* auth.session(withCookies("mp_session=setup"))));
+        expect(view.setup_unlocked).toBe(false);
+        const back = redirectOf(
+          yield* auth.manifestCallback(
+            withCookies("mp_session=setup", "mp_manifest=s"),
+            params("code=c&state=s"),
+          ),
+        );
+        expect(decodeURIComponent(back.location)).toContain("the GitHub App already exists");
+        // The code was never traded: no second App was made on GitHub.
+        expect(w.calls.length).toBe(0);
       }),
     );
   });

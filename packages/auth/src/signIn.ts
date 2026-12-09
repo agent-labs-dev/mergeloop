@@ -18,7 +18,7 @@ import {
 } from "./constants.ts";
 import { hash, pkce, randomToken, secretsEqual } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
-import { type AuthError, describe, internal, utcOf } from "./errors.ts";
+import { type AuthError, describe, internal, shown, utcOf } from "./errors.ts";
 import {
   badQuery,
   clearCookie,
@@ -274,10 +274,11 @@ const finishSignIn = (
         );
       }
     }
-    const error = describe(outcome.failure, utcOf(now));
     if (Option.isSome(mcp)) {
-      yield* Effect.logWarning("MCP sign-in failed").pipe(Effect.annotateLogs({ error }));
-      return redirect(mcpRedirect(mcp.value, { error }), clear);
+      yield* Effect.logWarning("MCP sign-in failed").pipe(
+        Effect.annotateLogs({ error: describe(outcome.failure, utcOf(now)) }),
+      );
+      return redirect(mcpRedirect(mcp.value, { error: shown(outcome.failure, utcOf(now)) }), clear);
     }
     const reply = yield* failed(outcome.failure, now);
     return reply._tag === "Redirect" ? { ...reply, cookies: [...reply.cookies, ...clear] } : reply;

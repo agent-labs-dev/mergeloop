@@ -13,7 +13,15 @@ import { secureCookies } from "./config.ts";
 import { MANIFEST_COOKIE, MANIFEST_FLOW, SESSION_COOKIE, SETUP_SESSION } from "./constants.ts";
 import { hash, randomToken, secretsEqual } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
-import { type AuthError, AuthRefused, describe, internal, refused, utcOf } from "./errors.ts";
+import {
+  type AuthError,
+  AuthRefused,
+  describe,
+  internal,
+  refused,
+  shown,
+  utcOf,
+} from "./errors.ts";
 import {
   badJson,
   badQuery,
@@ -240,7 +248,7 @@ export const failed = (e: AuthError, now: number): Effect.Effect<Reply> => {
   const why = describe(e, utcOf(now));
   return Effect.as(
     Effect.logWarning("sign-in or setup failed").pipe(Effect.annotateLogs({ error: why })),
-    errorRedirect(why),
+    errorRedirect(shown(e, utcOf(now))),
   );
 };
 

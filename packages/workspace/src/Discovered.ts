@@ -443,6 +443,12 @@ export class Discovered extends Context.Service<
             );
             const coveredOf = new Map<number, Array<Asked>>();
             for (const c of carried) {
+              // Only an installation of these units carries asks: the query's own predicate.
+              if (!installations.has(c.installation)) {
+                return yield* new StoreError({
+                  message: `installation ${c.installation} carried asks it has no unit for`,
+                });
+              }
               const list = coveredOf.get(c.installation) ?? [];
               list.push(askOf(c));
               coveredOf.set(c.installation, list);

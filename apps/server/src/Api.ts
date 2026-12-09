@@ -6,14 +6,21 @@ import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as SqlClient from "effect/sql/SqlClient";
 import { Database } from "./Database.ts";
 import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
 import { PUBLIC_URL, publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
-import { Workspaces } from "./Workspaces.ts";
+import {
+  instanceDefaultsForStack,
+  SECRET_KEY,
+  SETUP_TOKEN,
+  secretKeyAtRuntime,
+  secretKeyForStack,
+  setupTokenForStack,
+} from "./Secrets.ts";
+import { handlerServices, storesOn } from "./Services.ts";
 
 export { DEV_ROUTES } from "./DevRoutes.ts";
 
@@ -36,20 +43,35 @@ const publicUrl = Effect.gen(function* () {
   return yield* publicUrlAtRuntime;
 });
 
+/** As `publicUrl`, for the vault's master keys. */
+const secretKey = Effect.gen(function* () {
+  if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* secretKeyForStack(yield* stackIsDev);
+  return yield* secretKeyAtRuntime;
+});
+
 /**
- * The Worker: the API, and later MCP and webhooks. Its constructor runs at plan time and once
- * per isolate: it binds resources and builds the services and the HTTP app, so a request only
- * runs the app's handler.
+ * The Worker: the API, MCP, and later webhooks. Its constructor runs at plan time and once per
+ * isolate: it binds resources and builds the services and the HTTP app, so a request only runs
+ * the app's handler.
+ *
+ * Bound: `MERGELOOP_PUBLIC_URL` and `MERGELOOP_DEV_ROUTES` as text; `MERGELOOP_SECRET_KEY`, and
+ * `MERGELOOP_SETUP_TOKEN` when the deployer set one, as secrets; the deployment's repo defaults
+ * (`MERGELOOP_LABEL` and the rest) as given. The database is `Database`, the workspace stores on
+ * it; GitHub is reached with `fetch`.
  */
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
   Effect.gen(function* () {
     const dev = yield* stackIsDev;
+    const setupToken = yield* setupTokenForStack;
     return {
       main: import.meta.url,
       env: {
         [DEV_ROUTES]: dev ? "true" : "false",
         [PUBLIC_URL]: yield* publicUrlForStack(dev),
+        [SECRET_KEY]: yield* secretKeyForStack(dev),
+        ...(Option.isSome(setupToken) ? { [SETUP_TOKEN]: setupToken.value } : {}),
+        ...(yield* instanceDefaultsForStack),
       },
     };
   }),
@@ -59,16 +81,17 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const queues = yield* RepoQueue;
 
     const services = Layer.mergeAll(
-      Workspaces.layer.pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
+      handlerServices({ publicUrl: yield* publicUrl, secretKey: yield* secretKey }),
       RepoQueues.durable(queues),
-    );
+    ).pipe(Layer.provideMerge(storesOn(sql)));
 
     // Built on init's scope, which lives as long as the isolate. A `fetch` that is still an
     // Effect producing the handler would be run, and the app rebuilt, on every request.
-    const fetch = yield* ApiLive({
-      devRoutes: yield* devRoutes,
-      publicUrl: yield* publicUrl,
-    }).pipe(Layer.provide(services), Layer.provide(Http.Platform), HttpRouter.toHttpEffect);
+    const fetch = yield* ApiLive({ devRoutes: yield* devRoutes }).pipe(
+      Layer.provide(services),
+      Layer.provide(Http.Platform),
+      HttpRouter.toHttpEffect,
+    );
     return { fetch };
   }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),
 ) {}

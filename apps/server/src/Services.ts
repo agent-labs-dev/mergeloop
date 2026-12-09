@@ -1,0 +1,72 @@
+// What the Worker's handlers run over, binding by binding: the workspace stores on D1, the vault
+// over them with the deploy's master keys, `Auth` with the setup token and GitHub through `fetch`,
+// the deployment's repo defaults, and the model providers (not ported yet: 501).
+import type { D1Client } from "@effect/sql-d1/D1Client";
+import * as D1 from "@effect/sql-d1/D1Client";
+import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
+import { InstanceDefaults, ModelProviders } from "@mergeloop/handlers";
+import { SECRET_KEY_ENV, Vault } from "@mergeloop/vault";
+import { Batch, primaryServices } from "@mergeloop/workspace";
+import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
+import type * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
+import { Workspaces } from "./Workspaces.ts";
+
+/**
+ * The workspace stores on the D1 client the Worker opened: every one on the primary, as
+ * `@mergeloop/workspace` requires of what authorises a request or holds a secret. `Batch` is the
+ * client's `db.batch`.
+ */
+export const storesOn = (client: D1Client & SqlClient.SqlClient) =>
+  Layer.mergeAll(primaryServices, Workspaces.layer).pipe(
+    Layer.provideMerge(Batch.d1),
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Layer.succeed(D1.D1Client, client),
+        Layer.succeed(SqlClient.SqlClient, client),
+      ),
+    ),
+  );
+
+export interface HandlerOptions {
+  /** Where users reach MergeLoop: GitHub's redirects, the cookies' `Secure`, MCP's metadata. */
+  readonly publicUrl: string;
+  /** `MERGELOOP_SECRET_KEY`: the vault's master keys. */
+  readonly secretKey: Redacted.Redacted<string>;
+}
+
+/**
+ * `Auth` and what the handlers need besides the stores. The setup token and the repo defaults
+ * are read from the Worker's bindings (`Config`); `Seen`, what GitHub said lately, is the
+ * isolate's own.
+ */
+export const handlerServices = (options: HandlerOptions) =>
+  Layer.mergeAll(Auth.layer, InstanceDefaults.layerConfig, ModelProviders.notPorted).pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        Seen.layerMemory,
+        SetupToken.layerConfig,
+        AuthConfig.make({ publicUrl: options.publicUrl }),
+        FetchHttpClient.layer,
+        // A key that does not parse stops the Worker, as an unset one does. The vault's
+        // messages describe the key's shape, never its bytes.
+        Layer.catchCause(Vault.layerFromKeys(options.secretKey), (cause) =>
+          Layer.effect(
+            Vault,
+            Effect.fail(
+              new Config.ConfigError(
+                new ConfigProvider.SourceError({
+                  message: `${SECRET_KEY_ENV}: ${(Cause.squash(cause) as { message?: string }).message ?? "does not parse"}`,
+                }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );

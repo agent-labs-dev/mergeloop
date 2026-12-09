@@ -1,0 +1,69 @@
+// The Worker's secrets, as the plan binds them and the running Worker reads them back, as
+// `PublicUrl.ts` does its URL: the vault's master keys, and the setup token.
+import { SETUP_TOKEN_ENV } from "@mergeloop/auth";
+import { SECRET_KEY_ENV } from "@mergeloop/vault";
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+
+export { SECRET_KEY_ENV as SECRET_KEY, SETUP_TOKEN_ENV as SETUP_TOKEN };
+
+/**
+ * A dev stack's master key, its own: dev data is throwaway, and a dev stack binds this one only
+ * when its deployer set none. A deploy never falls back to it.
+ */
+export const DEV_SECRET_KEY = "ZGV2LW9ubHktbWVyZ2Vsb29wLW1hc3Rlci1rZXkhISE=";
+
+const missing = () =>
+  new Config.ConfigError(
+    new ConfigProvider.SourceError({
+      message: `${SECRET_KEY_ENV} is not set: generate one with \`openssl rand -base64 32\`, and keep it: it decrypts the stored secrets. Only a dev stack defaults it.`,
+    }),
+  );
+
+const readKey = (dev: boolean): Effect.Effect<Redacted.Redacted<string>, Config.ConfigError> =>
+  Effect.gen(function* () {
+    const set = yield* Config.option(Config.Redacted(SECRET_KEY_ENV));
+    if (Option.isSome(set)) return set.value;
+    if (dev) return Redacted.make(DEV_SECRET_KEY, { label: SECRET_KEY_ENV });
+    return yield* Effect.fail(missing());
+  });
+
+/** At plan time, what the Worker is bound: the deployer's key, else, on a dev stack alone, its own. */
+export const secretKeyForStack = (dev: boolean) => readKey(dev);
+
+/** At run time, as the plan bound it: unset, the Worker does not start. */
+export const secretKeyAtRuntime = readKey(false);
+
+/**
+ * At plan time, the deployer's setup token, to bind as a secret; `None` binds nothing, and setup
+ * stays off. The running Worker reads it with `SetupToken.layerConfig`, which holds it to
+ * `strongSetupToken`.
+ */
+export const setupTokenForStack: Effect.Effect<
+  Option.Option<Redacted.Redacted<string>>,
+  Config.ConfigError
+> = Config.option(Config.Redacted(SETUP_TOKEN_ENV));
+
+/** The deployment's repo defaults, `InstanceDefaults.layerConfig` reads: bound as given, if given. */
+export const INSTANCE_DEFAULTS = [
+  "MERGELOOP_LABEL",
+  "MERGELOOP_BATCH_SIZE",
+  "MERGELOOP_PROVIDER",
+  "MERGELOOP_MODEL",
+  "MERGELOOP_EFFORT",
+] as const;
+
+/** At plan time, each of `INSTANCE_DEFAULTS` the deployer set. */
+export const instanceDefaultsForStack: Effect.Effect<
+  Record<string, string>,
+  Config.ConfigError
+> = Effect.map(
+  Effect.forEach(INSTANCE_DEFAULTS, (name) =>
+    Effect.map(Config.option(Config.String(name)), (v) => [name, v] as const),
+  ),
+  (pairs) =>
+    Object.fromEntries(pairs.flatMap(([n, v]) => (Option.isSome(v) ? [[n, v.value]] : []))),
+);

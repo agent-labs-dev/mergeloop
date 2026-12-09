@@ -1,10 +1,13 @@
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
 import type { ProbeReport } from "@mergeloop/store/probe";
+import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,13 +16,23 @@ import { ApiLive } from "../src/Http.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
+import { handlerServices } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
 // The router the Worker serves, over in-memory services: no Worker, no D1, no Durable Object.
+
+const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const disposers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   await Promise.all(disposers.splice(0).map((dispose) => dispose()));
 });
+
+/** The workspace stores on SQLite in memory, migrated, as D1 holds them. */
+const stores = primaryServices.pipe(
+  Layer.provideMerge(Layer.effectDiscard(migrate)),
+  Layer.provideMerge(Batch.sqlite),
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+);
 
 const serve = (
   options: {
@@ -28,12 +41,14 @@ const serve = (
     readonly queues?: Layer.Layer<RepoQueues>;
   } = {},
 ) => {
+  const services = Layer.mergeAll(
+    handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
+    options.workspaces ?? Workspaces.layerMemory(3),
+    options.queues ?? RepoQueues.layerMemory,
+  ).pipe(Layer.provideMerge(Layer.fresh(stores)));
   const { handler, dispose } = HttpRouter.toWebHandler(
-    ApiLive({ devRoutes: options.devRoutes ?? false, publicUrl: "https://mergeloop.test" }).pipe(
-      Layer.provide([
-        options.workspaces ?? Workspaces.layerMemory(3),
-        options.queues ?? RepoQueues.layerMemory,
-      ]),
+    ApiLive({ devRoutes: options.devRoutes ?? false }).pipe(
+      Layer.provide(services),
       Layer.provide(Http.Platform),
     ),
   );
@@ -126,6 +141,25 @@ describe("the Worker mounts every route", () => {
     }
   });
 
+  it("answers the session from D1: a fresh deployment needs setup", async () => {
+    const res = await serve()("/api/session");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: "needs_setup",
+      setup_unlocked: false,
+      user: null,
+      app: null,
+      workspaces: [],
+      analytics: null,
+      pricing: null,
+    });
+  });
+
+  it("answers a workspace's settings to no one: sign in first", async () => {
+    const res = await serve()("/api/w/1/settings");
+    expect([res.status, await res.text()]).toEqual([401, "sign in first"]);
+  });
+
   it("answers a route whose handler is not ported yet 501", async () => {
     const res = await serve()("/api/changelog");
     expect(res.status).toBe(501);
@@ -133,8 +167,9 @@ describe("the Worker mounts every route", () => {
   });
 
   it("points an MCP client at the sign-in", async () => {
+    // A bearer that is neither a session nor a GitHub token: refused before GitHub is asked.
     const res = await serve()("/mcp", "POST", {
-      headers: { "content-type": "application/json", authorization: "Bearer ghp_x" },
+      headers: { "content-type": "application/json", authorization: "Bearer nope" },
       body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
     });
     expect(res.status).toBe(401);

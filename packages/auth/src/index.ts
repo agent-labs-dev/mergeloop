@@ -17,9 +17,11 @@ export {
   type AnalyticsView,
   AuthConfig,
   type PricingView,
+  SETUP_TOKEN_ENV,
   SetupToken,
   type SignedInEvent,
   secureCookies,
+  strongSetupToken,
 } from "./config.ts";
 export { askPage, escapeHtml, shownClient, validUserCode } from "./consent.ts";
 export * as Constants from "./constants.ts";

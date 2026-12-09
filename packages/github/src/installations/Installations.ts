@@ -137,9 +137,12 @@ export class Installations extends Context.Service<
     ) => Effect.Effect<Option.Option<InstallationInfo>, GitHubError>;
     /**
      * The installation of the App that has the repository GitHub calls `name` (or called it,
-     * following its redirect), as the App reads it: `None` when GitHub answers 404.
+     * following its redirect), as the App reads it, account and all: `None` when GitHub answers
+     * 404.
      */
-    readonly installationOf: (name: RepoName) => Effect.Effect<Option.Option<number>, GitHubError>;
+    readonly installationOf: (
+      name: RepoName,
+    ) => Effect.Effect<Option.Option<InstallationInfo>, GitHubError>;
     /**
      * Every repository the installation has, as it reads them, or a failure: never part of them.
      * Each page must carry the same `total_count`, no repository may come twice, and the pages
@@ -229,13 +232,8 @@ export class Installations extends Context.Service<
             ),
           installationOf: (name) =>
             Effect.gen(function* () {
-              const path = `${yield* pathOf(name)}/installation`;
-              const body = yield* app.get(path);
-              const id = J.u64(J.at(body, "id"));
-              if (id === undefined || id === 0) {
-                return yield* new GitHubFailed({ reason: "GET /repos/{repo}/installation: no id" });
-              }
-              return Option.some(id);
+              const body = yield* app.get(`${yield* pathOf(name)}/installation`);
+              return Option.some(yield* installationInfo(body));
             }).pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(Option.none()))),
           repositories: (installationId) =>
             Effect.flatMap(apiOf(installationId), (api) => listing(api, options)),

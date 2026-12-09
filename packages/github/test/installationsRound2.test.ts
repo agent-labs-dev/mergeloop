@@ -78,12 +78,32 @@ describe("Installations, round two", () => {
   // Rust: `installation_for` reads `GET /repos/{repo}/installation` as the App.
   it.effect("theInstallationOfARepositoryIsReadByItsNameAsTheApp", () =>
     Effect.gen(function* () {
-      const gh = installations(() => [200, "", '{"id":7}']);
+      const gh = installations(() => [
+        200,
+        "",
+        '{"id":7,"account":{"login":"o","type":"Organization","avatar_url":"https://a/o"},"suspended_at":null}',
+      ]);
       const found = yield* Effect.provide(
         Installations.use((i) => i.installationOf(repo("o/a"))),
         gh.layer,
       );
-      expect(found).toEqual(Option.some(7));
+      // The installation as GitHub shows it to the App: a sighting of it, account and all.
+      expect(found).toEqual(
+        Option.some({
+          id: 7,
+          account: "o",
+          accountType: "Organization",
+          avatarUrl: "https://a/o",
+          suspended: false,
+        }),
+      );
+      const noAccount = yield* Effect.flip(
+        Effect.provide(
+          Installations.use((i) => i.installationOf(repo("o/a"))),
+          installations(() => [200, "", '{"id":7}']).layer,
+        ),
+      );
+      expect(noAccount._tag).toBe("GitHubFailed");
       expect(gh.lines()).toEqual(["GET /repos/o/a/installation"]);
       expect(gh.calls[0]?.token.split(".")).toHaveLength(3);
       const none = yield* Effect.provide(

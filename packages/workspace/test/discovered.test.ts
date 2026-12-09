@@ -204,11 +204,22 @@ describe("Discovered asks", () => {
       yield* w.setHasConfig(8, { repoId: 80, name: name("o8/a") }, true, T0);
       yield* w.setHasConfig(7, { repoId: 70, name: name("o7/a") }, true, T0);
       yield* w.forget(7, 70, T0);
+      // What `forgetInstallation` deletes, kept without an account: asked for too.
+      yield* exec(
+        "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES ('installation:5', 'k', x'00', x'00', '', 'k', 0), ('instance', 'k', x'00', x'00', '', 'k', 0)",
+      );
+      yield* exec(
+        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (4, 'review', '{}', 0)",
+      );
+      yield* exec("INSERT INTO fair_use (installation_id, kind, at) VALUES (3, 'pr', 0)");
       yield* d.askKnown(T0 + 1);
       expect(yield* d.scanPage).toBe(1);
       expect((yield* asks()).map((a) => [a.i, a.r, a.gen])).toEqual([
         [1, 0, 0],
         [2, 0, 0],
+        [3, 0, 0],
+        [4, 0, 0],
+        [5, 0, 0],
         [8, 0, 0],
         [9, 0, 0],
       ]);

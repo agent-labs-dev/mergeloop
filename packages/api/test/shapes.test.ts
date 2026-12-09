@@ -39,7 +39,13 @@ import * as Views from "../src/Api/Views.ts";
 import { RoutesApi } from "../src/Routes.ts";
 import * as V1Views from "../src/v1.ts";
 import { digest } from "./fixtures/inputs.ts";
-import { generate } from "./fixtures/serde/views.ts";
+import {
+  coreTypes,
+  derivedCount,
+  generate,
+  logicalLines,
+  typeNames,
+} from "./fixtures/serde/views.ts";
 import { ROOT, read } from "./rust.ts";
 
 type Part = "success" | "error" | "payload" | "query" | "form";
@@ -164,6 +170,45 @@ describe("the fixtures are the Rust's now", () => {
   it("theCopyOfTheRustsTypesIsWhatTheRustSaysToday", () => {
     // Else run `fixtures/regenerate.sh`.
     expect(read("packages/api/test/fixtures/serde/src/views.rs")).toBe(generate());
+  });
+
+  it("theCopyHasEveryTypeTheWebDerivesSerdeFor", () => {
+    // An attribute on many lines too: `#[derive(\n  Serialize,\n)]` is one.
+    expect(typeNames().length).toBe(derivedCount());
+    expect(typeNames().length).toBeGreaterThan(100);
+    expect(logicalLines("#[derive(\n    Clone,\n    Serialize,\n)]\npub struct X;")).toEqual([
+      "#[derive(Clone, Serialize)]",
+      "pub struct X;",
+    ]);
+  });
+
+  it("theCopySaysWhatTheTypesAreAndNothingElse", () => {
+    // No line numbers, comments or blank lines inside an item: what moves around a type is not it.
+    const copy = read("packages/api/test/fixtures/serde/src/views.rs");
+    expect(copy).not.toMatch(/\.rs:\d+/);
+    const comments = copy
+      .split("\n")
+      .filter((l) => l.startsWith("//") && !l.startsWith("///"))
+      .filter((l) => !/^\/\/ \w+\.rs$/.test(l) && !l.startsWith("// Generated"));
+    expect(comments).toEqual([]);
+    for (const block of coreTypes().trim().split("\n\n")) {
+      expect(block.split("\n").filter((l) => l === "" || l.startsWith("//"))).toEqual([]);
+    }
+  });
+
+  it("theFixtureProgramRunsOnTheWorkspacesSerde", () => {
+    // Every package both locks hold, one version: the Rust's serde, not a newer one.
+    const versions = (lock: string) =>
+      new Map(
+        [...lock.matchAll(/^name = "([^"]+)"\nversion = "([^"]+)"/gm)].map((m) => [m[1], m[2]]),
+      );
+    const fixture = versions(read("packages/api/test/fixtures/serde/Cargo.lock"));
+    const workspace = versions(read("Cargo.lock"));
+    expect(fixture.get("serde")).toBe(workspace.get("serde"));
+    expect(fixture.get("serde_json")).toBe(workspace.get("serde_json"));
+    for (const [name, version] of fixture) {
+      if (workspace.has(name)) expect(version, name).toBe(workspace.get(name));
+    }
   });
 
   it("everyInputOfTheRustsRunIsTheOneItRanOn", () => {

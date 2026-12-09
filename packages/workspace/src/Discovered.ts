@@ -132,7 +132,7 @@ export const MAX_UNITS = 100;
 /** The most repositories one installation's write takes: `MAX_LISTING_PAGES` of 100. */
 export const MAX_LISTED = 5000;
 
-/** The most live rows `sawAlive` returns. */
+/** The most live rows `sighted` returns. */
 export const MAX_LIVE = 10_000;
 
 /** The most installations `known` returns. */

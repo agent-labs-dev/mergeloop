@@ -675,8 +675,9 @@ describe("Discovered gone and suspended", () => {
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
+      // Nothing kept, and its ask (the re-read `markGone` left) at the generation given.
       yield* d.markGone(H, 42, 9, [], T0);
-      yield* d.ask([{ installationId: 9, repoId: 0 }], T0);
+      expect((yield* asks()).map((a) => a.gen)).toEqual([0]);
       expect(yield* d.forget(H, 42, own(9), 100)).toEqual({ deleted: 0, remaining: 0 });
       expect(yield* asks()).toHaveLength(1);
     }).pipe(Effect.provide(Services)),
@@ -729,6 +730,16 @@ describe("Discovered gone and suspended", () => {
         "EXPLAIN QUERY PLAN SELECT * FROM repos WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1)) ORDER BY installation_id, name",
       );
       expect(JSON.stringify(plan)).toContain("repos_on");
+    }).pipe(Effect.provide(Services)),
+  );
+  it.effect("aStreakOfOneAppForgetsNothingForAnother", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* seedTenant(1);
+      expect(yield* streak(1, T0, T0 + GONE_GRACE_MS)).toBe(true);
+      expect(yield* d.forget(H, 43, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
     }).pipe(Effect.provide(Services)),
   );
 });

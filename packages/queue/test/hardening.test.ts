@@ -98,12 +98,14 @@ describe("hardening", () => {
   });
 
   it.effect("aRateLimitOnALaterTrunkIsRecordedAndHoldsEveryCall", () => {
-    // `main` fails first, for a stack this slice has not ported; then `release` hits the limit.
+    // `main` fails first, for a fork PR this slice has not ported; then `release` hits the limit.
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
         s.config = Option.some("version: 1\nbranches: [release]\n");
-        s.addStack(10, [3, 4], [4]);
+        // A fork PR, which this slice has not ported: `main` fails every tick.
+        s.addPr(3);
+        s.pr(3).isCrossRepository = true;
         s.addPr(2);
         s.retarget(2, "release");
       }),
@@ -123,7 +125,7 @@ describe("hardening", () => {
     return against(
       run,
       Effect.gen(function* () {
-        // `main` fails every tick, for its stack: three ticks, each failing.
+        // `main` fails every tick, for its fork PR: three ticks, each failing.
         for (let i = 0; i < 3; i++) yield* run.tryTick();
         expect(limitedAt).toBeGreaterThanOrEqual(0);
         const refused = callsAt.findIndex(([, name]) => name === "branchSha");

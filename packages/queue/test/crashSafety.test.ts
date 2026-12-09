@@ -54,41 +54,43 @@ interface Ended {
 const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
 
 /**
- * An ejection's labels written, its commit cut: the replay reads #1 as a person's removal. It
- * leaves cancelled, with the comment that says so, and the step's own records (its check listing,
- * the exit's head) are not written. Its labels, its retry mark and all else are the whole run's.
+ * An ejection's labels written, its commit cut: the replay reads the PRs `prs` as a person's
+ * removal. They leave cancelled, with the comment that says so, and the step's own records (its
+ * check listings, the exits' heads) are not written. A stack's layers still labeled lose the label
+ * to the cancel, as they would have to the ejection. All else is the whole run's.
  */
-const ejectedReadAsCancelled = {
-  write: ["removeLabel", 1, TRIGGER],
+const ejectedReadAsCancelled = (prs: ReadonlyArray<number>) => ({
+  write: ["removeLabel", prs[0], TRIGGER],
   ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
     const said = (b: unknown) => typeof b === "string" && b.startsWith("Ejected");
+    const of = (n: unknown) => prs.includes(n as number);
     return [
       {
         outcome: {
           ...o,
-          comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
+          comments: o.comments.map(([n, b]) => [n, of(n) && said(b) ? LEFT : b] as const),
           statusComments: o.statusComments.map((c) =>
-            c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
+            of(c.pr) && said(c.body) ? { ...c, body: LEFT } : c,
           ),
           events: o.events
-            .filter(([n, k]) => !(n === 1 && k === "checks-read"))
+            .filter(([n, k]) => !(of(n) && k === "checks-read"))
             .map(([n, k, m]) =>
-              n === 1 && k === "ejected"
+              of(n) && k === "ejected"
                 ? ([n, "cancelled", "the label was removed"] as const)
                 : ([n, k, m] as const),
             ),
-          exits: o.exits.map(([n, k, t]) => [n, n === 1 ? "cancelled" : k, t] as const),
-          exitHeads: o.exitHeads.map(([n, h]) => [n, n === 1 ? undefined : h] as const),
+          exits: o.exits.map(([n, k, t]) => [n, of(n) ? "cancelled" : k, t] as const),
+          exitHeads: o.exitHeads.map(([n, h]) => [n, of(n) ? undefined : h] as const),
         },
         log: log.map((e) =>
-          e[0] === "stickyComment" && e[1] === 1 && said(e[2])
+          e[0] === "stickyComment" && of(e[1]) && said(e[2])
             ? [e[0], e[1], LEFT, ...e.slice(3)]
             : e,
         ),
       },
     ];
   },
-};
+});
 
 /**
  * A re-queue's trigger label on, the tick's commit cut: the next tick reads #1 queued, as the
@@ -176,7 +178,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         }),
       ),
     check: (run) => Effect.sync(() => expect(run.labels(1)).toEqual([FAILED])),
-    gap: ejectedReadAsCancelled,
+    gap: ejectedReadAsCancelled([1]),
   },
   {
     name: "aLabelRemovedWhileTheRebaseRunsCancelsTheJob",
@@ -300,7 +302,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         expect(run.labels(1)).toEqual([FAILED]);
         expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
       }),
-    gap: ejectedReadAsCancelled,
+    gap: ejectedReadAsCancelled([1]),
   },
   {
     name: "aMergedPrsLabelsGitHubRefusesOnceComeOffAtTheNextPoll",
@@ -318,6 +320,48 @@ const scenarios: ReadonlyArray<Scenario> = [
         expect(run.gh.writes("merge")).toHaveLength(1);
         expect((yield* run.kinds(1)).filter((k) => k === "merged")).toEqual(["merged"]);
       }),
+  },
+  {
+    name: "aTwoLayerStackMergesWhole",
+    make: () => Run.new(new Fake((s) => s.addStack(10, [1, 2], [2]))),
+    check: (run) =>
+      Effect.sync(() => {
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.gh.state.merges).toBe(1);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([]);
+      }),
+  },
+  {
+    name: "aThreeLayerStackMergesWhole",
+    make: () => Run.new(new Fake((s) => s.addStack(10, [1, 2, 3], [2]))),
+    check: (run) =>
+      Effect.sync(() => {
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(run.gh.state.merges).toBe(1);
+        for (const n of [1, 2, 3]) expect(run.labels(n)).toEqual([]);
+      }),
+  },
+  {
+    name: "aStackWhoseChecksFailIsEjectedWhole",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
+          s.addStack(10, [1, 2], [2]);
+          s.required = ["ci"];
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+      }),
+    gap: ejectedReadAsCancelled([1, 2]),
   },
   {
     name: "twoTrunksAtOnce",

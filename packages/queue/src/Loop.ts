@@ -17,6 +17,13 @@
 // GitHub as it is then. A re-queue's read or write GitHub fails skips its PR for that tick. A head
 // a decision is made on is read as Rust's `pr_head` reads it. GitHub's rate limit is the repo's.
 //
+// A stack is one unit, as the Rust's: the label on any layer queues it, and a tick puts the label
+// on every layer (`labelLayers`); the label off a layer its entry saved as labeled takes it out,
+// and the tick takes the label off the rest. Only a tick writes those labels: a read while a job
+// runs leaves a stack that needs a write to the tick, and so does a tick whose write GitHub
+// refuses. A stack left keeps its entry as it was, or does not join; nothing is stored, and the
+// next tick decides again from what GitHub shows. The Rust's read wrote them, or failed the tick.
+//
 // Known gaps, as the Rust's, each shown by a test:
 // - An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again each
 //   poll for as long as it refuses (`labels.test.ts`, gap 1). The Rust ran the job again each tick.
@@ -36,6 +43,12 @@
 //   (`recheck.test.ts`, F8).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - A stack labeled while another PR's job runs in its lane joins at the first sync after a tick
+//   labeled its layers, up to a poll later than the Rust's, whose sync labeled them itself.
+// - A stack's ejection GitHub refuses after one layer lost the trigger reads, on the step tried
+//   again, as a person taking the stack out: it leaves cancelled, `failed` on every layer and its
+//   retry mark kept, as the Rust's does (`stacks.test.ts`, a `fails` test). So does an eviction
+//   there (`crashSafety.test.ts`, `ejectedReadAsCancelled`).
 // - An ejection tried again does not see a push since its first try: the Rust's next tick ran the
 //   job again on the new head (`recheck.test.ts`, a `fails` test). Its first try may not see one,
 //   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
@@ -45,7 +58,9 @@
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
 // its failed label too; an ejection's failed label goes on before any trigger label comes off; an
 // ejection decided without a read of the PR reads it first; a cancel writes no label a PR lacks; a
-// re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick.
+// re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick; a stack
+// gets the trigger on every layer before any loses a stale `failed`; a stack layer's exit keeps
+// the summary its entry saved, where the Rust's kept the tick's read.
 import {
   Closing,
   Hold,
@@ -273,21 +288,113 @@ const unitRef = (u: Unit): UnitRef => ({
 });
 
 /**
- * The units of the labeled PRs. A stack is not ported yet: it stands as a unit of the PR alone,
- * which its trunk's sync refuses, so it holds up its own lane and no other.
+ * Rust's `units`: each labeled PR, and each stack with a labeled layer, with all its open layers,
+ * bottom to top. In the order of `labeled`, a stack where its first labeled layer is.
  */
-const units = (labeled: ReadonlyArray<PullRequest.PullRequest>): Array<Unit> =>
-  labeled.map((pr) =>
-    Option.match(pr.stack, {
-      onNone: () => ({ number: pr.number, base: pr.baseRefName, layers: [pr], stacked: false }),
-      onSome: (stack) => ({
-        number: stack.number,
-        base: stack.baseRefName,
-        layers: [pr],
-        stacked: true,
-      }),
-    }),
-  );
+const units = (
+  repo: RepoName,
+  labeled: ReadonlyArray<PullRequest.PullRequest>,
+): Effect.Effect<Array<Unit>, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const out: Array<Unit> = [];
+    for (const pr of labeled) {
+      if (Option.isNone(pr.stack)) {
+        out.push({ number: pr.number, base: pr.baseRefName, layers: [pr], stacked: false });
+        continue;
+      }
+      const stack = pr.stack.value;
+      if (out.some((u) => u.number === stack.number)) continue;
+      const layers: Array<PullRequest.PullRequest> = [];
+      for (const n of yield* gh.stackLayers(repo, stack.number)) {
+        layers.push(labeled.find((l) => l.number === n) ?? (yield* gh.pullRequest(repo, n)));
+      }
+      if (layers.length === 0) continue;
+      out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
+    }
+    return out;
+  });
+
+/**
+ * Rust's `label_layers`: the trigger label on every layer of each stack in `us`, so a workflow
+ * that runs its checks only on a labeled PR runs them on each layer the stack merges, and a stale
+ * failed label off. A layer the stack's entry saved as labeled, now without the label, had it
+ * taken off by a person: the stack leaves the queue, and its other layers lose the label too. A
+ * stack with a PR from a fork is left as it is: its sync ejects it.
+ *
+ * Its writes are a tick's (`write`): a read while a job runs makes none, and a stack it would write
+ * to is left for the tick, as one whose write GitHub refuses is left for the next tick. A stack left
+ * is no unit of this read, and the lane keeps its entry as it was, if it has one: nothing is
+ * stored, and the next tick decides again from what GitHub shows. The Rust fails the tick there.
+ *
+ * The order of the writes leaves nothing a read misreads if they stop half-way: on taking the stack
+ * out, its entry stays in its lane until every layer's label is off, so a layer still labeled is
+ * read as the removal it is, never as a new stack to label; on labeling, every layer gets the
+ * trigger before any loses a stale failed label, so the stack is wholly in before it is clean.
+ */
+const labelLayers = (
+  repo: RepoName,
+  labels: RepoConfig.Labels,
+  us: ReadonlyArray<Unit>,
+  lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
+  write: boolean,
+): Effect.Effect<
+  { readonly kept: ReadonlyArray<Unit>; readonly left: ReadonlyArray<PrNumber> },
+  GitHubRateLimited,
+  GitHub
+> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const kept: Array<Unit> = [];
+    const left: Array<PrNumber> = [];
+    for (const unit of us) {
+      if (!unit.stacked || unit.layers.some((pr) => pr.isCrossRepository)) {
+        kept.push(unit);
+        continue;
+      }
+      const queued = lanes.flatMap(([, lane]) =>
+        lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+      );
+      const on = (pr: PullRequest.PullRequest) => PullRequest.hasLabel(pr, labels.trigger);
+      const removed = unit.layers.some((pr) => !on(pr) && queued.includes(pr.number));
+      const unlabeled = unit.layers.filter((pr) => !on(pr));
+      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed));
+      if (!removed && unlabeled.length === 0 && stale.length === 0) {
+        kept.push(unit);
+        continue;
+      }
+      if (!write) {
+        left.push(unit.number);
+        continue;
+      }
+      const written = yield* Effect.result(
+        removed
+          ? Effect.forEach(unit.layers.filter(on), (pr) =>
+              gh.removeLabel(repo, pr.number, labels.trigger),
+            )
+          : Effect.andThen(
+              Effect.forEach(unlabeled, (pr) => gh.addLabel(repo, pr.number, labels.trigger)),
+              Effect.forEach(stale, (pr) => gh.removeLabel(repo, pr.number, labels.failed)),
+            ),
+      );
+      if (Result.isFailure(written)) {
+        if (written.failure._tag === "GitHubRateLimited") return yield* written.failure;
+        yield* Effect.logWarning("could not label a stack's layers", unit.number, written.failure);
+        left.push(unit.number);
+        continue;
+      }
+      if (removed) continue;
+      const layers = unit.layers.map((pr) => ({
+        ...pr,
+        labels: [
+          ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
+          labels.trigger,
+        ],
+      }));
+      kept.push({ ...unit, layers });
+    }
+    return { kept, left };
+  });
 
 /** The people whose PRs the unit has: no App, nor a deleted account. Rust's `Unit::authors`. */
 const authors = (u: Unit, summaries: ReadonlyMap<PrNumber, Lane.PrSummary>): Array<string> => {
@@ -306,6 +413,8 @@ export interface RepoRead {
   readonly snap: PullRequest.RepoSnapshot;
   /** The labeled PRs, as units. */
   readonly units: ReadonlyArray<Unit>;
+  /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
+  readonly left: ReadonlyArray<PrNumber>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** What each PR the read saw looks like: Rust's `ctx.prs`, which exits keep. */
@@ -392,21 +501,20 @@ export const readRepo = (
     }
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
     const lanes = yield* p.allLanes;
-    const us = units(labeled);
+    const read = (yield* units(repo, labeled)).filter(
+      (u) => !u.layers.some((pr) => merged.includes(pr.number)),
+    );
+    const { kept: us, left } = yield* labelLayers(repo, labels, read, lanes, tick);
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
-    for (const [, lane] of lanes) {
-      for (const e of lane.entries) {
-        summaries.set(e.number, yield* builders.summary(e.number, e.summary));
-      }
-    }
+    for (const [, lane] of lanes) yield* entrySummaries(lane.entries, summaries);
     for (const u of us) {
       for (const pr of u.layers) {
         summaries.set(pr.number, yield* builders.summary(pr.number, PullRequest.summary(pr)));
       }
     }
     const gate = yield* (yield* Billing).gate(snap.private);
-    return Option.some({ settings, snap, units: us, lanes, gate, summaries, moreToRequeue });
+    return Option.some({ settings, snap, units: us, left, lanes, gate, summaries, moreToRequeue });
   });
 
 /**
@@ -826,7 +934,7 @@ const tickLane = (
       lane = yield* p.loadLane(trunk);
       if (resumed) us = us.filter((u) => u.number !== merge.number);
     }
-    const [synced, more] = yield* syncLane(repo, read, trunk, lane, us, [], p);
+    const [synced, more] = yield* syncLane(repo, read, trunk, lane, us, [], p, true);
     lane = synced;
     // PRs left to let go: the tick goes on with them at once.
     if (more) p.arm(TICK, p.now);
@@ -893,10 +1001,12 @@ const tickLane = (
   });
 
 /**
- * Rust's `sync_lane`: the lane made to match `us`, each PR joining, waiting, held or leaving
- * with an event and a comment. The entries of `running` stay as they are. At most
- * `DEQUEUE_CHUNK` PRs leave in one sync; the rest stay a sync longer. Returns the lane, saved
- * only if it changed.
+ * Rust's `sync_lane`: the lane made to match `us`, each PR or stack joining, waiting, held or
+ * leaving with an event and a comment, and each layer that joins or leaves a stack that stays. The
+ * entries of `running`, and of the stacks the read left to a tick, stay as they are. At most
+ * `DEQUEUE_CHUNK` PRs leave in one sync; the rest stay a sync longer. Labels are written by a
+ * tick's sync only (`write`): a stack with a PR from a fork, which the Rust's sync ejects, is
+ * left as it is while a job runs, for the tick. Returns the lane, saved only if it changed.
  */
 const syncLane = (
   repo: RepoName,
@@ -906,6 +1016,7 @@ const syncLane = (
   us0: ReadonlyArray<Unit>,
   running: ReadonlyArray<PrNumber>,
   p: Pending,
+  write: boolean,
 ): Effect.Effect<readonly [Lane.Lane, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const settings = read.settings;
@@ -917,9 +1028,36 @@ const syncLane = (
     const builders = yield* Builders;
 
     const candidates: Array<Lane.Candidate> = [];
+    // A running job's entries stay as they are; so do the stacks left to a tick, and the PRs past
+    // this sync's share of leavers.
+    const stay = (e: Lane.Entry): Lane.Candidate => ({
+      number: e.number,
+      priority: e.priority,
+      hold: e.state.kind === "held" ? Option.some(e.state.hold) : Option.none(),
+      summary: e.summary,
+      layers: e.layers,
+      pin: Option.none(),
+      labeled: e.labeled,
+    });
+    const kept = (n: PrNumber) => {
+      const e = lane0.entries.find((e) => e.number === n);
+      if (e !== undefined && !candidates.some((c) => c.number === n)) candidates.push(stay(e));
+    };
+    for (const n of read.left) kept(n);
+    // The PRs this sync took out of the queue with a comment that says why.
+    const dropped = new Set<PrNumber>();
     for (const unit of us) {
-      if (unit.stacked) {
-        return yield* new NotPorted({ feature: "stacks", where: `sync_lane: #${unit.number}` });
+      if (unit.stacked && unit.layers.some((pr) => pr.isCrossRepository)) {
+        if (!write) {
+          kept(unit.number);
+          continue;
+        }
+        const summaries = read.summaries;
+        const judged = unit.layers.map((pr) => [pr.number, Option.some(pr.headRefOid)] as const);
+        const why = "Stacks with a PR from a fork are not supported yet.";
+        yield* eject(repo, p, summaries, trunk, settings, judged, why, "fork");
+        for (const n of unitPrs(unit)) dropped.add(n);
+        continue;
       }
       if (isFork(unit)) {
         return yield* new NotPorted({ feature: "forks", where: `sync_lane: #${unit.number}` });
@@ -945,6 +1083,13 @@ const syncLane = (
       }
       const first = unit.layers[0] ?? t;
       const summary = yield* builders.summary(first.number, PullRequest.summary(first));
+      const stack: Array<Lane.LayerSummary> = [];
+      if (unit.stacked) {
+        for (const pr of unit.layers) {
+          const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
+          stack.push(Lane.layerSummary(pr.number, layer));
+        }
+      }
       candidates.push({
         number: unit.number,
         priority: unit.layers.some((pr) => PullRequest.hasLabel(pr, labels.priority)),
@@ -953,23 +1098,17 @@ const syncLane = (
           ...summary,
           fixes: unit.layers.reduce((n, pr) => n + pr.fixCommits, 0),
           fixBudget: RepoConfig.fixCiAllowed(settings.fix_ci),
-          stack: [],
+          stack,
         },
-        layers: [],
+        layers: unit.stacked ? unitPrs(unit) : [],
         pin: Option.none(),
-        labeled: [],
+        labeled: unit.stacked
+          ? unit.layers
+              .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
+              .map((pr) => pr.number)
+          : [],
       });
     }
-    // A running job's entries stay as they are; so do the PRs past this sync's share of leavers.
-    const stay = (e: Lane.Entry): Lane.Candidate => ({
-      number: e.number,
-      priority: e.priority,
-      hold: e.state.kind === "held" ? Option.some(e.state.hold) : Option.none(),
-      summary: e.summary,
-      layers: e.layers,
-      pin: Option.none(),
-      labeled: e.labeled,
-    });
     for (const e of lane0.entries.filter((e) => running.includes(e.number))) {
       candidates.push({ ...stay(e), hold: Option.none() });
     }
@@ -1016,7 +1155,7 @@ const syncLane = (
             repo,
             p,
             labels.trigger,
-            left.filter((n) => !queued.has(n)),
+            left.filter((n) => !queued.has(n) && !dropped.has(n)),
           );
           continue;
         }
@@ -1055,13 +1194,54 @@ const syncLane = (
         comments.push([number, said.value]);
       }
     }
+    // The layers that joined or left a stack that stays, which its own changes do not cover.
+    const joinedComments: Array<readonly [ReadonlyArray<PrNumber>, string]> = [];
+    for (const e of lane.entries) {
+      const before = lane0.entries.find((b) => b.number === e.number);
+      if (before === undefined) continue;
+      const old = Lane.prs(before);
+      const now = Lane.prs(e);
+      const gone = old.filter((n) => !now.includes(n));
+      const joined = now.filter((n) => !old.includes(n));
+      if (gone.length > 0) {
+        const left = yield* exitLeft(repo, p, read.summaries, trunk, gone);
+        yield* commentLeft(
+          repo,
+          p,
+          labels.trigger,
+          left.filter((n) => !queued.has(n) && !dropped.has(n)),
+        );
+      }
+      if (joined.length > 0) {
+        recordAll(p, joined, "enqueued", "added to the queue");
+        // The stack's own comment covers its layers before; a layer new to it says it joined.
+        const said = standing(e.state, gate);
+        if (Option.isSome(said)) joinedComments.push([joined, said.value]);
+      }
+    }
     for (const [number, body] of comments) {
       for (const n of prsOf(number)) comment(p, n, body);
     }
+    for (const [prs, body] of joinedComments) for (const n of prs) comment(p, n, body);
     // Saved when it changed, or has no row yet: the default branch's shows, empty, on the dashboard.
     if (!sameLane(lane0, lane) || !read.lanes.some(([t]) => t === trunk)) p.saveLane(trunk, lane);
     return [lane, more] as const;
   });
+
+/** Rust's `standing`: what an entry's comment says, as it stands. */
+const standing = (state: Lane.EntryState, gate: RepoRead["gate"]): Option.Option<string> => {
+  switch (state.kind) {
+    case "waiting":
+      return Option.some(ENQUEUED);
+    case "held":
+      if (Option.isSome(gate) && Hold.equals(gate.value.reason, state.hold)) {
+        return Option.some(gate.value.comment);
+      }
+      return Option.some(Hold.ofPrep(state.hold) ? GETTING_READY : onHold(state.hold));
+    case "active":
+      return Option.none();
+  }
+};
 
 // Merging: Rust's `merge_method`, `merge_allowed`, `resume_merge`.
 
@@ -1257,6 +1437,25 @@ const branchHeads = (
 ): Effect.Effect<Array<string>, GitHubError, GitHub> =>
   Effect.forEach(layers, (l) => prHead(repo, l));
 
+/**
+ * What the lane's entries keep of their PRs, into `out`: each entry's, and each stack layer's from
+ * the entry's stack, as the tick read them. The Rust's tick kept every layer's from its own read.
+ */
+const entrySummaries = (
+  entries: ReadonlyArray<Lane.Entry>,
+  out: Map<PrNumber, Lane.PrSummary>,
+): Effect.Effect<void, never, Builders> =>
+  Effect.gen(function* () {
+    const builders = yield* Builders;
+    for (const e of entries) {
+      out.set(e.number, yield* builders.summary(e.number, e.summary));
+      for (const { number, ...layer } of e.summary.stack) {
+        const kept: Lane.PrSummary = { ...Lane.emptyPrSummary, ...layer };
+        out.set(number, yield* builders.summary(number, kept));
+      }
+    }
+  });
+
 /** The summaries a job's exits keep: its lane's entries, and the PRs as last read. */
 const runSummaries = (
   c: Ctx,
@@ -1265,7 +1464,7 @@ const runSummaries = (
   Effect.gen(function* () {
     const builders = yield* Builders;
     const out = new Map<PrNumber, Lane.PrSummary>();
-    for (const e of c.lane.entries) out.set(e.number, yield* builders.summary(e.number, e.summary));
+    yield* entrySummaries(c.lane.entries, out);
     if (Option.isSome(now)) {
       for (const pr of now.value.layers) {
         if (PullRequest.hasLabel(pr, c.settings.label)) {
@@ -1431,7 +1630,10 @@ const judge = (
     }
     if (!unitHasLabel(now, c.settings.label)) return yield* ended({ kind: "cancelled" });
     if (!now.layers.every(PullRequest.isOpen)) return yield* ended({ kind: "left" });
-    if (now.stacked) return yield* new NotPorted({ feature: "stacks", where: "run_job: reshaped" });
+    // Rust's `reshaped`: a PR joined or left the stack since the job read it.
+    if (now.stacked && (yield* gh.stackLayers(c.repo, now.number)).join() !== unitPrs(now).join()) {
+      return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
+    }
     const base = PullRequest.mergesInto(now.layers[0] ?? top(now));
     if (base !== c.trunk) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} now targets \`${base}\`` });
@@ -1845,7 +2047,9 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
         const read = found.value;
         const lane = laneFor(read, c.trunk);
         const us = unitsInto(read, c.trunk);
-        return Option.some(yield* syncLane(c.repo, read, c.trunk, lane, us, Lane.active(lane), sp));
+        return Option.some(
+          yield* syncLane(c.repo, read, c.trunk, lane, us, Lane.active(lane), sp, false),
+        );
       }),
       Option.none(),
       "could not sync the lane while a job runs",
@@ -2239,11 +2443,8 @@ const resumeStep = (
     }
     let lane: Lane.Lane = { ...(yield* p.loadLane(trunk)), merging: Option.none() };
     if (answered.kind === "merged") {
-      const builders = yield* Builders;
       const summaries = new Map<PrNumber, Lane.PrSummary>();
-      for (const e of lane.entries) {
-        summaries.set(e.number, yield* builders.summary(e.number, e.summary));
-      }
+      yield* entrySummaries(lane.entries, summaries);
       lane = Lane.remove(lane, merge.number);
       yield* merged(repo, p, summaries, trunk, settings, merge.prs, answered.sha);
       p.clearFailing(trunk, merge.number);

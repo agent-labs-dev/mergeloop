@@ -60,7 +60,6 @@ describe("loop_tests", () => {
   todo("aTickKeepsWhatTheStatusTellsBeforeAPrIsQueued", "repo status");
   todo("aBatchWhoseChecksNeverFinishCountsAsFailed", "batches");
   todo("aBatchWhoseRequiredCheckNeverReportsFailsOnceCiIsDone", "batches");
-  todo("missingChecksAreNotBlamedOnAnotherLayersStaleHead", "stacks");
   todo("aBatchWhoseChecksStartAgainAsItsMergeIsAskedForWaitsForThem", "batches");
   todo("aFailedJobRunsAgainOnceAndAFlakyOneMergesWithNoFix", "reruns");
   todo("aMergeRetriedAfterALabelErrorKeepsTheFlakyJobsInItsComment", "reruns");
@@ -88,7 +87,6 @@ describe("loop_tests", () => {
   todo("aRecheckHoldsAcrossARestart", "fixes");
   todo("aCheckThatFailsAgainAfterTheAgentGaveUpEjectsWithNoSecondFix", "fixes");
   todo("aMergedPrLeavesNoRefsInTheCache", "git cache");
-  todo("aPrThatLeftBeforeIsEjectedAgainBeforeItJoins", "stacks");
   todo("aPrEjectedWhileTheLaneSyncsKeepsTheCommentThatSaysWhy", "forks");
   todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("gettingReadySaysSoOnceHoweverManyStepsItTakes", "prep");
@@ -106,17 +104,12 @@ describe("loop_tests", () => {
   todo("aBatchCutShortByARestartPicksUpWhereItWas", "batches");
   todo("aBatchWhosePollFailsPicksUpWhereItWas", "batches");
   todo("aBatchWhosePollKeepsFailingStops", "batches");
-  todo("aStackThatMergesDuringARestartIsSeenThrough", "stacks");
   todo("aBatchMergeThatLandsDuringARestartIsSeenThrough", "batches");
   todo("aBatchWhoseTrunkMovedDuringARestartIsBuiltAgain", "batches");
-  todo("labelingOneLayerQueuesItsStackWhichMergesAllAtOnce", "stacks");
-  todo("aStackWaitsWhileAnyLayerIsNotReady", "stacks");
   todo("aGreenStackIsTestedInABatchAndMergedAtOnce", "batches");
   todo("aStackThatBreaksABatchIsOneSuspectAndIsEjectedWhole", "batches");
-  todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "stacks");
-  todo("aPushToALowerLayerWhileChecksRunRebasesTheStackAgain", "stacks");
+  todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "fixes");
   todo("aBatchWithAStackPicksUpWhereItWasAfterARestart", "batches");
-  todo("aStackThatGainsAPrWhileItRunsRunsAgainWhole", "stacks");
   todo("aForkPrIsRebasedCheckedAndMerged", "forks");
   todo("aForkPrIsNeverTestedInABatch", "forks");
   todo("aPushToAForkPrAfterItWasQueuedTakesItOutOfTheQueue", "forks");
@@ -132,7 +125,6 @@ describe("loop_tests", () => {
   todo("aForkPrBehindTheTrunkFromAnOrganizationIsEjected", "forks");
   todo("aForkPrBehindTheTrunkThatChangesWorkflowsIsEjected", "forks");
   todo("aForkPrWhoseCiWaitsForApprovalIsHeldUntilAMaintainerApproves", "forks");
-  todo("aStackWithAPrFromAForkIsEjected", "stacks");
   todo("aPrivateRepoWaitsOnHoldUntilSubscribed", "billing");
   todo("aPublicRepoOverItsFairUseWaitsForTheHour", "billing");
   todo("aBuiltPrIsItsDevelopersForSeatsAndHistory", "billing");
@@ -142,10 +134,6 @@ describe("loop_tests", () => {
   todo("aBuildTakenOverIsItsNewHoldersWhenItsPrLeavesUnmerged", "billing");
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
-  todo("aStackLayerGetsItsOwnMissingCheckClock", "stacks");
-  todo("aStackPutsTheLabelOnEveryLayerAndLeavesWhenAPersonTakesOneOff", "stacks");
-  todo("aLabelTakenOffARunningStacksLayerKeepsTheStackOut", "stacks");
-  todo("aStackWithAForkLayerGetsNoLabelOnIt", "stacks");
   todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");
   todo("aJobWhosePrMovedWhileItWaitedForASlotNeverStarts", "job slots");
   todo("aPushToldDropsAJobWaitingForASlot", "job slots");

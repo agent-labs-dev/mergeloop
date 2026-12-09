@@ -667,8 +667,13 @@ export class Fake {
           }
           return Effect.succeed(pr);
         }),
+      // The open layers only, as the seam's contract has it: merged and closed ones are left out.
       stackLayers: (_, stack) =>
-        ok(() => (s.stacks.get(stack) ?? []).filter((n) => !s.merged.includes(n))),
+        ok(() =>
+          (s.stacks.get(stack) ?? []).filter(
+            (n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN",
+          ),
+        ),
       branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
       pullHead: (_, number) =>
         ok(() => {

@@ -194,8 +194,13 @@ export const receive = (
 ): Effect.Effect<Outcome, never, WebhookSecret | QueueDoor | Rereads> =>
   Effect.gen(function* () {
     if (body.length > MAX_BODY_BYTES) return { _tag: "TooLarge", status: 413 } as const;
-    const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(BUDGET);
-    const left = Effect.map(Clock.currentTimeMillis, (now) => deadline - now);
+    // Elapsed time, on the monotonic clock: a request whose wall clock is read once and fixed
+    // still runs out of budget.
+    const started = yield* Clock.monotonicTimeNanos;
+    const left = Effect.map(
+      Clock.monotonicTimeNanos,
+      (now) => Duration.toMillis(BUDGET) - Number(now - started) / 1_000_000,
+    );
 
     const secret = yield* bounded(Effect.result(secretOf), yield* left);
     if (Option.isNone(secret)) return yield* outOfTime;

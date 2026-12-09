@@ -3,6 +3,7 @@
 // have, which says so: the rereads and their replays, failures downstream, the one deadline.
 import { describe, expect, it } from "@effect/vitest";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -512,6 +513,60 @@ describe("receive, not in the Rust", () => {
       yield* TestClock.adjust("3 seconds");
       yield* Deferred.await(knocked);
       yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual({
+        _tag: "Unavailable",
+        status: 503,
+        what: "budget",
+      });
+    }),
+  );
+
+  // The budget is elapsed time, so it runs out though the wall clock stands still: a request
+  // whose instant is read once and fixed (as the routes' requests are) still has its deadline.
+  it.effect("theDeadlineFiresThoughTheWallClockStandsStill", () =>
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const knocked = yield* Deferred.make<void>();
+      const layer = Layer.mergeAll(
+        Layer.succeed(
+          WebhookSecret,
+          WebhookSecret.of({
+            get: Effect.andThen(
+              Effect.andThen(Deferred.succeed(read, undefined), Effect.sleep("3 seconds")),
+              Effect.succeed(Option.some(Redacted.make(SECRET))),
+            ),
+          }),
+        ),
+        Layer.succeed(
+          QueueDoor,
+          QueueDoor.of({
+            deliver: () =>
+              Effect.andThen(Deferred.succeed(knocked, undefined), Effect.sleep("3 seconds")),
+          }),
+        ),
+        recordingRereads().layer,
+      );
+      const still = Clock.clockWith((under) => {
+        const at = under.currentTimeMillisUnsafe();
+        const frozen: Clock.Clock = {
+          currentTimeMillisUnsafe: () => at,
+          currentTimeMillis: Effect.succeed(at),
+          currentTimeNanosUnsafe: () => BigInt(at) * 1_000_000n,
+          currentTimeNanos: Effect.succeed(BigInt(at) * 1_000_000n),
+          monotonicTimeNanosUnsafe: () => under.monotonicTimeNanosUnsafe(),
+          monotonicTimeNanos: under.monotonicTimeNanos,
+          sleep: (duration) => under.sleep(duration),
+        };
+        return deliver("pull_request", DELIVERY).pipe(
+          Effect.provide(layer),
+          Effect.provideService(Clock.Clock, frozen),
+        );
+      });
+      const fiber = yield* Effect.forkChild(still);
+      yield* Deferred.await(read);
+      yield* TestClock.adjust("3 seconds");
+      yield* Deferred.await(knocked);
+      yield* TestClock.adjust("3 seconds");
       expect(yield* Fiber.join(fiber)).toEqual({
         _tag: "Unavailable",
         status: 503,

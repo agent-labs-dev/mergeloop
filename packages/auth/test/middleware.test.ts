@@ -1,9 +1,11 @@
 // Not in the Rust, whose `Caller` is an axum extractor: the middleware gives an endpoint its
 // caller, or answers the refusal as the extractor's rejection did, before the endpoint runs.
 import { describe, expect, it } from "@effect/vitest";
+import { StoreError } from "@mergeloop/store/errors";
 import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Layer from "effect/Layer";
+import { Auth } from "../src/Auth.ts";
 import { CallerMiddleware, CurrentCaller } from "../src/middleware.ts";
 import { bearer, session, world } from "./support.ts";
 
@@ -58,6 +60,27 @@ describe("CallerMiddleware", () => {
         expect(failed.res.status).toBe(500);
         expect(
           w.logs.some((l) => l.includes("level=ERROR") && l.includes("GET /rate_limit: 500")),
+        ).toBe(true);
+      }),
+    );
+  });
+
+  it.effect("aFiveHundredOfTheTokenEndpointLeavesItsReasonInTheLog", () => {
+    const w = world({
+      sessions: (s) => ({
+        ...s,
+        takeLoginCode: () => Effect.fail(new StoreError({ message: "the store is down" })),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const auth = yield* Auth;
+        const reply = yield* auth.token(
+          new URLSearchParams("grant_type=authorization_code&code=c&code_verifier=v"),
+        );
+        expect(reply).toMatchObject({ status: 500, body: "internal error" });
+        expect(
+          w.logs.some((l) => l.includes("level=ERROR") && l.includes("the store is down")),
         ).toBe(true);
       }),
     );

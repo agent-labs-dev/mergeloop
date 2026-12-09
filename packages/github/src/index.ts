@@ -23,11 +23,14 @@ export { type Counter, countRequests, RequestCount } from "./http/RequestCount.t
 export {
   CONFIG_PER_QUERY,
   type Configured,
+  DEFAULTS as INSTALLATIONS_DEFAULTS,
   type InstallationInfo,
   type InstallationPage,
   Installations,
+  type InstallationsOptions,
   type ListedRepo,
   MAX_LISTING_PAGES,
+  type RepoListing,
 } from "./installations/Installations.ts";
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";

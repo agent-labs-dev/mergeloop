@@ -29,9 +29,11 @@ const refused = (why: string) =>
   );
 
 /**
- * The URL as given, its trailing slashes trimmed as `AuthConfig` trims them, if it is one
- * MergeLoop can be reached at: http or https with a host, and https outside dev, as the cookies'
- * `Secure` and GitHub's redirects need. Blanks or `///` would make an empty origin.
+ * The URL, its trailing slashes trimmed as `AuthConfig` trims them, if it is one MergeLoop can be
+ * reached at: http or https with a host, and https outside dev, as the cookies' `Secure` and
+ * GitHub's redirects need. Blanks or `///` would make an empty origin. It is returned as parsed,
+ * its scheme and host in lower case: what reads it later (whether cookies are `Secure`) compares
+ * text, and `HTTPS://host` is as much https as `https://host`.
  */
 export const checkedUrl = (
   given: string,
@@ -49,7 +51,7 @@ export const checkedUrl = (
   }
   if (parsed.host === "") return Effect.fail(refused("has no host"));
   if (!dev && parsed.protocol !== "https:") return Effect.fail(refused("is not https"));
-  return Effect.succeed(url);
+  return Effect.succeed(parsed.href.replace(/\/+$/, ""));
 };
 
 const read = (dev: boolean): Effect.Effect<string, Config.ConfigError> =>

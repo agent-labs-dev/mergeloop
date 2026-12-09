@@ -7,9 +7,9 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { expect } from "vitest";
 import { CLIENT_SECRET, app as hostedApp } from "../../auth/test/support.ts";
-import { TOKENS } from "./routes.ts";
-import { appJson, LOGIN, SECRETS } from "./support.ts";
-import { type Step, walkIn } from "./walk.ts";
+import { headersOf, ROUTES, TOKENS } from "./routes.ts";
+import { app, appJson, LOGIN, req, SECRETS } from "./support.ts";
+import { type Step, seed, walkIn } from "./walk.ts";
 
 const SETUP_TOKEN = "PLANTED0setup0token0of0the0deploy0f6";
 const SELF_HOSTED_SECRET = "cs_PLANTED0self0hosted0secret0g7";
@@ -90,6 +90,67 @@ describe("no secret leaves", () => {
         "settings.settings as user: openaiKey",
         "a log line: deviceId",
       ]);
+    }),
+  );
+});
+
+describe("a malformed body is never quoted back", () => {
+  // A parser that quotes its input may quote only its first characters: those are what is
+  // searched for, and they are this value's alone.
+  const SECRET = "QUOTED9xmalformed0body0secret0k2";
+  const PREFIX = SECRET.slice(0, 7);
+  /** Bodies that are no route's, each carrying the secret: bare, cut short, of the wrong type. */
+  const BODIES = [
+    SECRET,
+    `{"value":"${SECRET}"`,
+    `{"value":["${SECRET}"]}`,
+    `{"value":{"${SECRET}":1}}`,
+    `{"token":["${SECRET}"]}`,
+    `["${SECRET}"]`,
+  ];
+
+  it.effect("on every route that reads a body, and on /mcp", () =>
+    Effect.gen(function* () {
+      const found: Array<string> = [];
+      const routes = [
+        ...ROUTES.filter((r) => r.body !== undefined),
+        {
+          group: "mcp",
+          endpoint: "post",
+          method: "POST",
+          path: "/mcp",
+          body: { type: "application/json", text: "" },
+        },
+      ];
+      for (const route of routes) {
+        for (const text of BODIES) {
+          const a = app();
+          const res = yield* a.run(
+            Effect.andThen(
+              seed,
+              a.fetch(
+                req(route.method, route.path.replace("{request}", "r"), {
+                  headers: {
+                    ...headersOf("user"),
+                    authorization: `Bearer ${TOKENS.user}`,
+                    "content-type": route.body?.type ?? "application/json",
+                  },
+                  body: text,
+                }),
+              ),
+            ),
+          );
+          const shown = [res.text, JSON.stringify(res.headers), ...res.cookies, ...a.logs].join(
+            "\n",
+          );
+          if (shown.includes(PREFIX)) {
+            found.push(
+              `${route.method} ${route.path} with ${text.slice(0, 20)}: ${res.status} ${res.text.slice(0, 80)}`,
+            );
+          }
+        }
+      }
+      expect(found).toEqual([]);
     }),
   );
 });

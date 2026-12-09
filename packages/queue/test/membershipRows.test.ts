@@ -1,13 +1,19 @@
-// The membership rows the model does not explore: a fork's pin, the layers of a stack, and reads
-// from replicas on GitHub's clock of whole seconds. Each is a named sequence of events on the
-// module, as the wiring would send them.
+// Membership rows: each a named sequence of events on the module, as the wiring would send them.
+// The holes the review of 68a4bd30 found are named after it (H.., NEW-.., Addition ..); what
+// 68a4bd30 did on each is in test/fixtures/membership-holes.md.
 import { describe, expect, it } from "@effect/vitest";
+import { judgePin, NO_PIN, pinLabeled, pinPublished } from "../src/ForkPin.ts";
 import {
+  awaitsChecks,
   inQueue,
+  type Labels,
   type MembershipEvent,
   type MembershipRecord,
+  nextWriteAt,
   type Observed,
   prunable,
+  type Say,
+  settlesAt,
   step,
   type Timing,
   writes,
@@ -15,332 +21,452 @@ import {
 
 const T: Timing = { settle: 10, firstBackoff: 60, ceiling: 3600, warnAfter: 3, pinWait: 300 };
 
-/** One PR as the wiring sees it: GitHub's side, and the record. */
+/** One PR: GitHub's side, the record, the clock, and what was said. */
 interface Pr {
   readonly now: number;
-  readonly trigger: boolean;
-  readonly failed: boolean;
-  readonly updatedAt: number;
+  readonly labels: Labels;
+  readonly state: Observed["state"];
   readonly fork: boolean;
-  readonly base: string;
   readonly record: MembershipRecord | null;
+  readonly said: ReadonlyArray<Say>;
 }
 
-const pr = (over: Partial<Pr> = {}): Pr => ({
+const pr = (labels: Partial<Labels> = {}, over: Partial<Pr> = {}): Pr => ({
   now: 1_000,
-  trigger: false,
-  failed: false,
-  updatedAt: 1,
+  labels: { trigger: false, failed: false, ...labels },
+  state: "open",
   fork: false,
-  base: "main",
   record: null,
+  said: [],
   ...over,
 });
 
-const read = (p: Pr): Observed => ({
-  labels: { trigger: p.trigger, failed: p.failed },
-  state: "open",
-  base: p.base,
+type Was = Partial<Labels> & { readonly state?: Observed["state"] };
+
+/** A read started now: GitHub as it is, or as a replica still had it. */
+const read = (p: Pr, was: Was = {}): Observed => ({
+  labels: { trigger: was.trigger ?? p.labels.trigger, failed: was.failed ?? p.labels.failed },
+  state: was.state ?? p.state,
+  base: "main",
   fork: p.fork,
   readAt: p.now,
-  updatedAt: p.updatedAt,
 });
-
-const on = (p: Pr, event: MembershipEvent): Pr => ({
-  ...p,
-  record: step(p.record, event, p.now, T).record,
-});
-const later = (p: Pr, by: number): Pr => ({ ...p, now: p.now + by });
-const tick = (p: Pr): Pr => on(p, { kind: "observed", observed: read(p) });
-const ref = (p: Pr, head: string): Pr => on(p, { kind: "headRead", head, readAt: p.now });
-/** A person puts the trigger on, its webhook delivered with the head on its payload. */
-const labeled = (p: Pr, head: string): Pr => {
-  const q = { ...p, trigger: true, updatedAt: p.updatedAt + 1 };
-  return on(q, { kind: "labeled", role: "trigger", open: true, updatedAt: q.updatedAt, head });
+const on = (p: Pr, event: MembershipEvent): Pr => {
+  const next = step(p.record, event, p.now, T);
+  return { ...p, record: next.record, said: [...p.said, ...next.say] };
 };
-/** GitHub takes every write due. */
+const later = (p: Pr, by: number): Pr => ({ ...p, now: p.now + by });
+const tick = (p: Pr, was: Was = {}): Pr => on(p, { kind: "observed", observed: read(p, was) });
+/** A person changes a label on GitHub. */
+const person = (p: Pr, labels: Partial<Labels>): Pr => ({
+  ...p,
+  labels: { ...p.labels, ...labels },
+});
+/** GitHub takes every write due, in the order given, each answered. */
 const written = (p: Pr): Pr => {
   let q = p;
-  for (const w of writes(q.record, read(q), q.now, T)) {
-    q = { ...q, [w.role]: w.value, updatedAt: q.updatedAt + 1 };
+  for (const w of writes(q.record, read(q), q.now)) {
+    q = person(q, { [w.role]: w.value });
     q = on(q, { kind: "written", ...w });
   }
   return q;
 };
-const queued = (p: Pr) => inQueue(p.record, read(p), p.now, T);
-/** A read from a replica: labels and `updatedAt` as GitHub had them then, started now. */
-const replica = (p: Pr, was: Partial<Pr>): Pr =>
-  on(p, { kind: "observed", observed: read({ ...p, ...was }) });
+const queued = (p: Pr, was: Was = {}) => inQueue(p.record, read(p, was), T);
+const ejected = (p: Pr, checksFailedAt: string | null = "h0") =>
+  on(p, { kind: "ejected", checksFailedAt });
+/** An ejection for checks at h0, written and settled. */
+const settledOut = (): Pr => tick(later(written(ejected(pr({ trigger: true }))), T.settle));
+const passed = (p: Pr, head: string, readAt = p.now) =>
+  on(p, { kind: "checksPassed", head, readAt, observed: read(p) });
 
 describe("membership rows", () => {
-  describe("fork pin", () => {
-    // Fields: `fork` (from the read), `pin` (the head the queue may take), `unpinnedSince` (how
-    // long it has waited for one), and `head` from the pull ref.
-    const forkPr = () => tick(pr({ fork: true }));
+  describe("no standing disagreement", () => {
+    it("NEW-1: a person putting the trigger back after an ejection is in after settle and one read", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      p = person(later(p, 3), { trigger: true });
+      // Within settle of the eject's writes: the eject holds.
+      expect(queued(tick(p))).toBeNull();
+      p = tick(later(p, T.settle));
+      expect(queued(p)).toBe("main");
+      expect(writes(p.record, read(p), p.now)).toEqual([]);
+    });
 
-    it("fork: the labeled webhook pins its payload's head, and the pull ref showing it lets it in", () => {
-      let p = labeled(later(forkPr(), 20), "h1");
-      expect(p.record?.pin).toBe("h1");
-      expect(queued(p)).toBeNull();
-      p = ref(later(p, 1), "h1");
+    it("NEW-1: a person taking failed off after an ejection opts out after settle and one read", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      p = person(later(p, 3), { failed: false });
+      p = tick(later(p, T.settle));
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(false);
+      expect(prunable(p.record)).toBe(true);
+    });
+
+    it("NEW-2, Addition 3: a person's change in the same GitHub second as another counts the same", () => {
+      // Reads carry no updatedAt: a second shared with a comment changes nothing.
+      let p = settledOut();
+      p = person(p, { trigger: true });
+      p = tick(later(p, 1));
       expect(queued(p)).toBe("main");
     });
 
-    it("fork: the pull ref lagging the label waits, and comes in when it catches up", () => {
-      let p = ref(later(forkPr(), 1), "h0");
-      p = labeled(later(p, 20), "h1");
-      p = tick(later(p, 20));
+    it("NEW-8: a person's failed on a dropped PR the drop did not write counts at once", () => {
+      let p = written(on(pr({ trigger: true }), { kind: "dropped" }));
+      p = person(later(p, 1), { failed: true });
+      p = tick(p);
       expect(queued(p)).toBeNull();
-      expect(p.record?.unpinnedSince).not.toBeNull();
-      p = ref(later(p, 100), "h1");
-      expect(queued(p)).toBe("main");
-      expect(p.record?.unpinnedSince).toBeNull();
+      expect(writes(p.record, read(p), p.now)).toEqual([]);
+      p = tick(later(p, T.settle));
+      expect(prunable(p.record)).toBe(true);
     });
 
-    it("fork: no pin past pinWait is let go, as the Rust's unpinned", () => {
-      let p = tick(later(forkPr(), 20));
-      p = { ...p, trigger: true, updatedAt: p.updatedAt + 1 };
-      // Seen by a read only: no webhook, no pin.
-      p = tick(later(p, 20));
-      expect(p.record?.want.trigger).toBe(true);
-      p = ref(p, "h1");
-      expect(queued(p)).toBeNull();
-      p = tick(later(p, T.pinWait - 1));
-      expect(p.record?.why).toBe("person");
-      p = tick(later(p, 2));
-      expect(p.record?.why).toBe("dropped");
-      expect(writes(p.record, read(p), p.now, T)).toEqual([{ role: "trigger", value: false }]);
-    });
-
-    it("fork: the queue's own push pins its head", () => {
-      let p = ref(labeled(later(forkPr(), 20), "h1"), "h1");
-      p = on(later(p, 1), { kind: "published", head: "h2" });
-      p = ref(p, "h2");
+    it("Addition 5B: a layer dropped for its sibling and labeled again by a person is in after settle", () => {
+      let p = written(on(pr({ trigger: true }), { kind: "dropped" }));
+      p = person(later(p, 2), { trigger: true });
+      expect(queued(tick(p))).toBeNull();
+      p = tick(later(p, T.settle));
       expect(queued(p)).toBe("main");
-    });
-
-    it("fork: a push by its author takes it out at once, and is let go", () => {
-      let p = ref(labeled(later(forkPr(), 20), "h1"), "h1");
-      expect(queued(p)).toBe("main");
-      p = ref(later(p, 1), "h2");
-      expect(queued(p)).toBeNull();
-      expect(p.record?.why).toBe("dropped");
-      p = written(p);
-      expect(p.trigger).toBe(false);
     });
   });
 
-  describe("stack of two layers", () => {
-    // The lane entry owns the stack: which layers it has, which are labeled (`labeled`), and when
-    // a layer joins or is dropped. Each layer's labels are its own membership record, and the lane
-    // tells the record what it decided, on the read it decided on.
-    const layer = () => tick(pr());
+  describe("the queue's decision against lag", () => {
+    it("H1a: a read started before the eject, applied after it, does not undo it", () => {
+      let p = pr({ trigger: true });
+      const before = read(p);
+      p = written(ejected(later(p, 1)));
+      p = on(p, { kind: "observed", observed: before });
+      expect(queued(p, { trigger: true, failed: false })).toBeNull();
+    });
 
-    it("stack: a join writes both labels, and a layer is in once GitHub shows them", () => {
-      let p = on(later(layer(), 20), { kind: "joined", observed: read(later(layer(), 20)) });
+    it("H1b: a replica within settle of the eject's writes does not undo it", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      p = tick(later(p, T.settle - 1), { trigger: true, failed: false });
+      expect(queued(p, { trigger: true, failed: false })).toBeNull();
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(true);
+    });
+
+    it("NEW-3: a replica lagging past settle lets it in for that read, and the next read heals it", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      // Past settle, a replica still shows the state before the eject.
+      p = tick(later(p, T.settle + 1), { trigger: true, failed: false });
+      expect(queued(p, { trigger: true, failed: false })).toBe("main");
+      // The mark survives: a read showing the trigger on is no opt-out.
+      p = tick(later(p, 1));
       expect(queued(p)).toBeNull();
-      expect(writes(p.record, read(p), p.now, T)).toEqual([
-        { role: "trigger", value: true },
-        { role: "failed", value: false },
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(true);
+    });
+
+    it("NEW-3: a replica lagging past settle with the state between the eject's writes keeps the mark", () => {
+      // Writes go failed first for an ejection, so no state between them shows both labels off.
+      let p = ejected(pr({ trigger: true }));
+      expect(writes(p.record, read(p), p.now)).toEqual([
+        { role: "failed", value: true },
+        { role: "trigger", value: false },
       ]);
       p = written(p);
-      expect(queued(p)).toBe("main");
+      p = tick(later(p, T.settle + 1), { trigger: true, failed: true });
+      p = tick(later(p, 1));
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(true);
+    });
+  });
+
+  describe("writes", () => {
+    it("a refused write is retried at its backoff, warned once, and nextWriteAt arms it", () => {
+      let p = ejected(pr({ trigger: true }));
+      for (let i = 1; i <= 4; i++) {
+        const [first] = writes(p.record, read(p), p.now);
+        expect(first).toBeDefined();
+        if (first === undefined) return;
+        p = on(p, { kind: "refused", ...first });
+        expect(writes(p.record, read(p), p.now)).toEqual([]);
+        const at = nextWriteAt(p.record, read(p), p.now);
+        expect(at).toBe(p.now + Math.min(T.firstBackoff * 2 ** (i - 1), T.ceiling));
+        p = later(p, (at ?? p.now) - p.now);
+      }
+      expect(p.said).toEqual(["refused"]);
+      expect(writes(p.record, read(p), p.now).length).toBe(2);
     });
 
-    it("stack: a drop after a join, before its writes landed, is out at once and writes the trigger off", () => {
-      let p = later(layer(), 20);
-      p = on(p, { kind: "joined", observed: read(p) });
-      p = on(later(p, 1), { kind: "dropped", observed: read(later(p, 1)) });
-      expect(queued(p)).toBeNull();
-      expect(writes(p.record, read(p), p.now, T)).toContainEqual({ role: "trigger", value: false });
+    it("a rate limit waits until it lifts, and never shortens a backoff", () => {
+      let p = ejected(pr({ trigger: true }));
+      p = on(p, { kind: "refused", role: "failed", value: true });
+      p = on(p, { kind: "limited", until: p.now + 1 });
+      expect(nextWriteAt(p.record, read(p), p.now)).toBe(p.now + T.firstBackoff);
+      p = on(p, { kind: "limited", until: p.now + 500 });
+      expect(nextWriteAt(p.record, read(p), p.now)).toBe(p.now + 500);
+    });
+
+    it("a write whose answer is lost is sent again only after settle", () => {
+      let p = ejected(pr({ trigger: true }));
+      p = on(p, { kind: "lost", role: "failed", value: true });
+      expect(nextWriteAt(p.record, read(p), p.now)).toBe(p.now + T.settle);
+    });
+
+    it("Addition 2C: an older write's answer after a newer decision leaves the newer one pending", () => {
+      let p = on(pr(), { kind: "joined" });
+      p = on(later(p, 1), { kind: "dropped" });
       p = written(p);
-      expect(p.trigger).toBe(false);
-      expect(queued(tick(later(p, 20)))).toBeNull();
+      // The join's trigger write lands after the drop's, and is answered.
+      p = person(p, { trigger: true });
+      p = on(p, { kind: "written", role: "trigger", value: true });
+      expect(writes(p.record, read(p), p.now)).toEqual([{ role: "trigger", value: false }]);
+      p = tick(later(written(p), T.settle));
+      expect(queued(p)).toBeNull();
+      expect(p.labels.trigger).toBe(false);
     });
 
-    it("stack: a drop after a join landed is out at once", () => {
-      let p = later(layer(), 20);
-      p = written(on(p, { kind: "joined", observed: read(p) }));
-      expect(queued(p)).toBe("main");
-      p = later(p, 20);
-      p = on(p, { kind: "dropped", observed: read(p) });
+    it("writes go to an open PR only", () => {
+      const p = ejected(pr({ trigger: true }));
+      expect(writes(p.record, read(p, { state: "closed" }), p.now)).toEqual([]);
+      expect(nextWriteAt(p.record, read(p, { state: "merged" }), p.now)).toBeNull();
+    });
+  });
+
+  describe("merged and closed", () => {
+    it("H1c/H6: a stale open read after the merged read makes no record", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      const stale = read(p, { trigger: true, failed: false });
+      p = tick(later(p, 1), { state: "merged" });
+      expect(p.record).toBeNull();
+      p = on(later(p, 1), { kind: "observed", observed: stale });
+      expect(p.record).toBeNull();
+      // Applied out of the order reads started, the stale read alone says "in": W1 forbids it.
+      expect(inQueue(p.record, stale, T)).toBe("main");
+    });
+
+    it("NEW-9: a late ejection on a merged PR writes nothing, and the next read ends it", () => {
+      let p = pr({ trigger: true }, { state: "merged" });
+      p = ejected(p);
+      expect(writes(p.record, read(p), p.now)).toEqual([]);
+      expect(queued(p)).toBeNull();
+      p = tick(p);
+      expect(p.record).toBeNull();
+    });
+
+    it("a retry mark outlives a close, and failed taken off while closed ends it", () => {
+      let p = settledOut();
+      p = tick(later(p, 1), { state: "closed" });
+      expect(prunable(p.record)).toBe(false);
+      p = person({ ...p, state: "closed" }, { failed: false });
+      p = tick(later(p, 1));
+      expect(prunable(p.record)).toBe(true);
+    });
+  });
+
+  describe("the retry mark", () => {
+    it("re-queued when checks pass on another head, said once GitHub shows it", () => {
+      let p = passed(settledOut(), "h1");
       expect(queued(p)).toBeNull();
       p = written(p);
-      expect([p.trigger, p.failed]).toEqual([false, false]);
-    });
-
-    it("stack: a layer's unwritten re-queue reverts under a push, to its failed head", () => {
-      let p = ref(tick(pr({ trigger: true })), "h0");
-      p = later(p, 20);
-      p = written(on(p, { kind: "ejected", observed: read(p), checksFailedAt: "h0" }));
-      p = ref(later(p, 20), "h1");
-      p = on(p, { kind: "checksPassed", head: "h1" });
-      expect(p.record?.why).toBe("requeued");
-      // The trigger lands, failed is refused: GitHub does not show the re-queue.
-      const [first] = writes(p.record, read(p), p.now, T);
-      expect(first).toEqual({ role: "trigger", value: true });
-      p = on(
-        { ...p, trigger: true, updatedAt: p.updatedAt + 1 },
-        { kind: "written", role: "trigger", value: true },
+      expect(p.said).toEqual(["requeued"]);
+      expect(queued(p)).toBe("main");
+      expect(awaitsChecks(p.record, read(p, { trigger: false, failed: true }), "h2", T)).toBe(
+        false,
       );
-      p = on(p, { kind: "refused" });
-      expect(queued(p)).toBeNull();
-      // Its layer below is rebased: the push moves this layer's head.
-      p = ref(later(p, 1), "h2");
-      expect(p.record?.why).toBe("ejected");
-      expect(p.record?.failedAt).toBe("h1");
-      expect(queued(p)).toBeNull();
-      p = written(later(p, T.ceiling));
-      expect([p.trigger, p.failed]).toEqual([false, true]);
-    });
-  });
-  describe("reads from replicas", () => {
-    // GitHub's `updatedAt` counts whole seconds: two states may share one, and a replica may
-    // answer with a state the record already knows to be old. Fields: `changedAt`, `knownAt`,
-    // `readUpdatedAt`, `asOf`, and the protection of a standing decision (`queued`).
-
-    it("replica: a state of the same second, before a change the record saw, is old", () => {
-      let p = tick(pr());
-      p = tick({ ...later(p, 100), trigger: true, updatedAt: 2 });
-      expect(queued(p)).toBe("main");
-      // Same second, from before the label went on: within settle of the change, a replica's.
-      p = replica(later(p, 1), { trigger: false });
-      expect(p.record?.want.trigger).toBe(true);
-      expect(queued(p)).toBe("main");
     });
 
-    it("replica: a state between the decision's read and its writes is old, the decision stands", () => {
-      let p = tick(pr({ trigger: true, updatedAt: 2 }));
-      p = later(p, 20);
-      p = on(p, { kind: "ejected", observed: read(p), checksFailedAt: null });
-      // GitHub changes something else before the eject's writes land.
-      p = written({ ...p, updatedAt: 3 });
-      expect([p.trigger, p.failed]).toEqual([false, true]);
-      // Past settle, a replica still answers with that state: newer than the decision's read,
-      // older than its writes.
-      p = replica(later(p, 15), { trigger: true, failed: false, updatedAt: 3 });
-      expect(p.record?.why).toBe("ejected");
-      expect(queued(p)).toBeNull();
+    it("not re-queued on the head that failed", () => {
+      const p = settledOut();
+      expect(awaitsChecks(p.record, read(p), "h0", T)).toBe(false);
+      expect(passed(p, "h0").record).toEqual(p.record);
     });
 
-    it("replica: an older state read late does not make the record's clock settled", () => {
-      let p = tick(pr({ trigger: true, updatedAt: 2 }));
-      p = later(p, 20);
-      p = on(p, { kind: "ejected", observed: read(p), checksFailedAt: null });
-      p = written({ ...p, updatedAt: 3 });
-      // A replica far behind, past settle: it says nothing of when the record knew GitHub.
-      p = replica(later(p, 15), { trigger: true, failed: false, updatedAt: 1 });
-      p = replica(later(p, 1), { trigger: true, failed: false, updatedAt: 3 });
-      expect(p.record?.why).toBe("ejected");
-      expect(queued(p)).toBeNull();
+    it("H2b: a verdict on a ref read started before the eject changes nothing", () => {
+      let p = pr({ trigger: true });
+      const refReadAt = p.now;
+      p = written(ejected(later(p, 1), "h1"));
+      const q = passed(p, "h0", refReadAt);
+      expect(writes(q.record, read(q), q.now)).toEqual([]);
     });
 
-    it("replica: an older state does not take the record's clock back", () => {
-      let p = tick(pr({ trigger: true, updatedAt: 2 }));
-      p = later(p, 20);
-      p = on(p, { kind: "ejected", observed: read(p), checksFailedAt: null });
-      p = written({ ...p, updatedAt: 3 });
-      // A read of GitHub as it is, past settle: the eject stands, and is settled.
-      p = tick(later(p, 15));
-      p = replica(later(p, 1), { trigger: true, failed: false, updatedAt: 1 });
-      p = replica(later(p, 1), { trigger: true, failed: false, updatedAt: 3 });
-      expect(p.record?.why).toBe("ejected");
-      expect(queued(p)).toBeNull();
+    it("a person taking failed off opts out, and putting it back does not opt in", () => {
+      let p = settledOut();
+      p = tick(later(person(p, { failed: false }), 1));
+      p = tick(later(person(p, { failed: true }), 1));
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(false);
     });
 
-    it("replica: a state of the same second, before a change a webhook told, is old", () => {
-      let p = tick(pr());
-      p = labeled(later(p, 100), "h0");
-      expect(queued(p)).toBe("main");
-      p = replica(later(p, 1), { trigger: false });
+    it("NEW-7: the re-queue's failed write landed, its trigger refused, then a push: failed back on", () => {
+      let p = passed(settledOut(), "h1");
+      // Failed first, then the trigger, the order the wiring may also take.
+      p = on(person(p, { failed: false }), { kind: "written", role: "failed", value: false });
+      p = on(p, { kind: "refused", role: "trigger", value: true });
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(false);
+      p = on(later(p, 1), { kind: "headRead", head: "h2", readAt: p.now + 1 });
+      p = tick(later(written(later(p, T.ceiling)), T.settle));
+      expect(p.labels).toEqual({ trigger: false, failed: true });
+      expect(awaitsChecks(p.record, read(p), "h2", T)).toBe(true);
+    });
+
+    it("a re-queue fully written is not taken back by a push", () => {
+      let p = written(passed(settledOut(), "h1"));
+      p = on(later(p, 1), { kind: "headRead", head: "h2", readAt: p.now + 1 });
+      expect(writes(p.record, read(p), p.now)).toEqual([]);
       expect(queued(p)).toBe("main");
     });
 
-    it("replica: a read started before the reopen, showing it closed, changes nothing", () => {
-      let p = tick(pr({ trigger: true }));
-      const closedRead: Observed = { ...read(later(p, 10)), state: "closed" };
-      p = tick({ ...later(p, 20), updatedAt: 3 });
-      p = later(p, 10);
-      p = on(p, { kind: "ejected", observed: read(p), checksFailedAt: null });
-      p = on(later(p, 1), { kind: "observed", observed: closedRead });
-      expect(p.record?.why).toBe("ejected");
-      expect(writes(p.record, read(p), p.now, T)).toContainEqual({ role: "trigger", value: false });
+    it("Addition 5A: a failed layer joined then dropped before its writes keeps failed and its mark", () => {
+      let p = on(settledOut(), { kind: "joined" });
+      p = on(person(p, { failed: false }), { kind: "written", role: "failed", value: false });
+      p = on(later(p, 1), { kind: "dropped" });
+      p = tick(later(written(p), T.settle));
+      expect(p.labels).toEqual({ trigger: false, failed: true });
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(true);
+    });
+
+    it("a join that lands ends the mark, and is not said as a re-queue (V46)", () => {
+      let p = written(on(settledOut(), { kind: "joined" }));
+      expect(queued(p)).toBe("main");
+      expect(p.said).toEqual([]);
+      p = tick(later(p, T.settle));
+      expect(prunable(p.record)).toBe(true);
     });
   });
 
-  describe("pruning", () => {
-    it("prune: not before settle, when a replica could still bring the old labels back", () => {
-      let p = tick(pr({ trigger: true }));
-      p = tick({ ...later(p, 100), trigger: false, updatedAt: 2 });
-      expect(queued(p)).toBeNull();
-      const record = p.record;
-      if (record === null) throw new Error("no record");
-      expect(prunable(record, p.now + 1, T)).toBe(false);
-      // Pruned now, a replica's old state would make a new record that wants it in.
-      const pruned = replica({ ...later(p, 1), record: null }, { trigger: true, updatedAt: 1 });
-      expect(pruned.record?.want.trigger).toBe(true);
-      // Kept, the same read is old.
-      const kept = replica(later(p, 1), { trigger: true, updatedAt: 1 });
-      expect(kept.record?.want.trigger).toBe(false);
-      expect(prunable(record, p.now + T.settle, T)).toBe(true);
+  describe("forks", () => {
+    const fork = (labels: Partial<Labels> = {}) => pr(labels, { fork: true });
+    const judge = (
+      pin: Parameters<typeof judgePin>[0],
+      head: string,
+      inLane: boolean,
+      webhooks: boolean,
+      now: number,
+    ) => judgePin(pin, { head, inLane, webhooks, now }, T);
+
+    it("NEW-5: a fork is never re-queued by a push", () => {
+      let p = written(ejected(fork({ trigger: true })));
+      p = tick(later(p, T.settle));
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(false);
+      expect(passed(p, "h1").record).toEqual(p.record);
+    });
+
+    it("NEW-4: the labeled webhook pins its head with no record, before or after the poll", () => {
+      expect(judge(pinLabeled(NO_PIN, "h1"), "h1", false, true, 0).verdict).toBe("join");
+      // The poll first: it waits for the webhook.
+      const waiting = judge(NO_PIN, "h1", false, true, 0);
+      expect(waiting.verdict).toBe("wait");
+      expect(judge(pinLabeled(waiting.pin, "h1"), "h1", false, true, 5).verdict).toBe("join");
+    });
+
+    it("Addition 4: webhooks off, a fork is pinned at the head it is first judged at", () => {
+      const first = judge(NO_PIN, "h1", false, false, 0);
+      expect(first.verdict).toBe("join");
+      expect(judge(first.pin, "h1", true, false, 1).verdict).toBe("keep");
+    });
+
+    it("a fork's author pushing off its pin is dropped at once; the queue's own push is kept", () => {
+      const pin = judge(pinLabeled(NO_PIN, "h1"), "h1", false, true, 0).pin;
+      expect(judge(pin, "h2", true, true, 1).verdict).toBe("drop");
+      expect(judge(pinPublished(pin, "h3"), "h3", true, true, 1).verdict).toBe("keep");
+    });
+
+    it("no pin past pinWait is dropped", () => {
+      const waiting = judge(NO_PIN, "h1", false, true, 0).pin;
+      expect(judge(waiting, "h1", false, true, T.pinWait - 1).verdict).toBe("wait");
+      expect(judge(waiting, "h1", false, true, T.pinWait).verdict).toBe("drop");
+    });
+
+    it("NEW-6: a fork's record ends like any other", () => {
+      let p = written(on(fork({ trigger: true }), { kind: "dropped" }));
+      p = tick(later(p, T.settle));
+      expect(prunable(p.record)).toBe(true);
     });
   });
 
-  describe("revert", () => {
-    it("revert: failed a person took off a re-queue GitHub does not show stays off", () => {
-      let p = ref(tick(pr({ trigger: true })), "h0");
-      p = later(p, 20);
-      p = written(on(p, { kind: "ejected", observed: read(p), checksFailedAt: "h0" }));
-      p = ref(later(p, 20), "h1");
-      p = on(p, { kind: "checksPassed", head: "h1" });
-      p = on(p, { kind: "refused" });
-      // Settled, a person takes failed off by hand, read.
-      p = tick(later(p, 20));
-      p = tick({ ...later(p, 20), failed: false, updatedAt: p.updatedAt + 1 });
-      p = ref(later(p, 1), "h2");
-      expect(p.record?.why).toBe("ejected");
-      expect(p.record?.want).toEqual({ trigger: false, failed: false });
+  describe("records end", () => {
+    it("settlesAt says when a read ends what the record holds", () => {
+      let p = written(ejected(pr({ trigger: true }), null));
+      expect(settlesAt(p.record, T)).toBe(p.now + T.settle);
+      p = tick(later(p, T.settle));
+      expect(prunable(p.record)).toBe(true);
+    });
+
+    it("Addition 1C: two reads applied in either order leave the same record", () => {
+      const p = written(ejected(pr({ trigger: true }), null));
+      const r1 = read(later(p, T.settle), { trigger: true });
+      const r2 = read(later(p, T.settle + 1));
+      const a = on(on(p, { kind: "observed", observed: r1 }), { kind: "observed", observed: r2 });
+      const b = on(on(p, { kind: "observed", observed: r2 }), { kind: "observed", observed: r1 });
+      expect(a.record).toEqual(b.record);
     });
   });
-
-  describe("writes in flight", () => {
-    it("write: an answer for a value a newer decision no longer wants leaves it to write", () => {
-      let p = later(tick(pr()), 20);
-      p = on(p, { kind: "joined", observed: read(p) });
-      // Dropped while the join's trigger write is out; then its answer comes.
-      p = on(later(p, 1), { kind: "dropped", observed: read(later(p, 1)) });
-      p = on(
-        { ...p, trigger: true, updatedAt: p.updatedAt + 1 },
-        { kind: "written", role: "trigger", value: true },
-      );
-      expect(writes(p.record, read(p), p.now, T)).toContainEqual({ role: "trigger", value: false });
-    });
-  });
-
-  describe("admission", () => {
-    // `seen` and `shown`: the queue's own admission counts once GitHub shows it.
-
-    it("admission: a join whose failed write is refused is not in, its trigger shown", () => {
-      let p = later(tick(pr({ failed: true })), 20);
-      p = on(p, { kind: "joined", observed: read(p) });
-      p = on(
-        { ...p, trigger: true, updatedAt: p.updatedAt + 1 },
-        { kind: "written", role: "trigger", value: true },
-      );
-      p = on(p, { kind: "refused" });
-      expect(queued(p)).toBeNull();
+  describe("the mutants' missing rows", () => {
+    it("V01: warned at the warning even when the backoff reaches its ceiling sooner", () => {
+      const quick: Timing = { ...T, firstBackoff: 60, ceiling: 60 };
+      let p = ejected(pr({ trigger: true }));
+      for (let i = 0; i < 3; i++) {
+        const next = step(p.record, { kind: "refused", role: "failed", value: true }, p.now, quick);
+        p = later({ ...p, record: next.record, said: [...p.said, ...next.say] }, 60);
+      }
+      expect(p.said).toEqual(["refused"]);
     });
 
-    it("admission: a person's failed on a join GitHub does not show keeps it out", () => {
-      let p = later(tick(pr()), 20);
-      p = on(p, { kind: "joined", observed: read(p) });
-      p = on(p, { kind: "refused" });
-      // Settled: a person's change against the join counts.
-      p = tick(later(p, 20));
-      p = tick({ ...later(p, 20), failed: true, updatedAt: p.updatedAt + 1 });
-      expect(p.record?.why).toBe("person");
-      expect(p.trigger).toBe(false);
-      expect(queued(p)).toBeNull();
+    it("V06: a read started exactly settle after the answer says the same before and after it is applied", () => {
+      let p = written(ejected(pr({ trigger: true })));
+      p = person(later(p, T.settle), { trigger: true });
+      expect(queued(p)).toBe("main");
+      expect(queued(tick(p))).toBe("main");
+    });
+
+    it("V09, V29: an ejection whose failed write is refused still awaits checks on a new head", () => {
+      let p = ejected(pr({ trigger: true }));
+      p = on(p, { kind: "refused", role: "failed", value: true });
+      p = on(person(p, { trigger: false }), { kind: "written", role: "trigger", value: false });
+      // GitHub shows neither label: failed is still the queue's, and the trigger off is its own.
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(true);
+      p = passed(later(p, 1), "h1");
+      expect(writes(p.record, read(p), p.now)).toContainEqual({ role: "trigger", value: true });
+    });
+
+    it("V36: a ref read started before the re-queue, showing the old head, does not take it back", () => {
+      let p = passed(settledOut(), "h1");
+      p = on(p, { kind: "refused", role: "trigger", value: true });
+      p = on(later(p, 1), { kind: "headRead", head: "h0", readAt: p.now - 1 });
+      p = later(p, T.ceiling);
+      expect(writes(p.record, read(p), p.now)).toContainEqual({ role: "trigger", value: true });
+    });
+
+    it("V38: an ejection not for checks ends an earlier retry mark", () => {
+      let p = written(ejected(settledOut(), null));
+      p = tick(later(p, T.settle));
+      expect(awaitsChecks(p.record, read(p), "h1", T)).toBe(false);
+      expect(prunable(p.record)).toBe(true);
+    });
+
+    it("V53: never in on a read of a PR not open", () => {
+      const p = pr({ trigger: true });
+      expect(queued(p, { state: "closed" })).toBeNull();
+      expect(queued(p, { state: "merged" })).toBeNull();
+    });
+
+    it("V61: settlesAt is when the first label answered can be read", () => {
+      let p = ejected(pr({ trigger: true }), null);
+      p = on(person(p, { failed: true }), { kind: "written", role: "failed", value: true });
+      const first = p.now;
+      p = later(p, 5);
+      p = on(person(p, { trigger: false }), { kind: "written", role: "trigger", value: false });
+      expect(settlesAt(p.record, T)).toBe(first + T.settle);
+    });
+
+    it("V31: a second answer for a label already answered does not move when it settles", () => {
+      let p = written(on(pr({ trigger: true }), { kind: "dropped" }));
+      const at = settlesAt(p.record, T);
+      p = on(later(p, 3), { kind: "written", role: "trigger", value: false });
+      expect(settlesAt(p.record, T)).toBe(at);
+    });
+
+    it("V33: a write GitHub took ends the wait, so the other is due at once", () => {
+      let p = ejected(pr({ trigger: true }));
+      p = on(p, { kind: "refused", role: "failed", value: true });
+      p = on(person(p, { trigger: false }), { kind: "written", role: "trigger", value: false });
+      expect(writes(p.record, read(p), p.now)).toEqual([{ role: "failed", value: true }]);
+    });
+
+    it("V45: a re-queue answered again after an older answer undid it is said once", () => {
+      let p = written(passed(settledOut(), "h1"));
+      expect(p.said).toEqual(["requeued"]);
+      // The ejection's trigger write, answered late: GitHub may show it off again.
+      p = on(person(p, { trigger: false }), { kind: "written", role: "trigger", value: false });
+      p = written(p);
+      expect(p.said).toEqual(["requeued"]);
+      expect(queued(p)).toBe("main");
     });
   });
 });

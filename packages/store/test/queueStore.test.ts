@@ -7,13 +7,7 @@ import { QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { Stores, T0 } from "./support.ts";
 
-const write = (pr: number, op: unknown, critical = false, trunk = "main", group = `g${pr}`) => ({
-  trunk: Option.some(trunk),
-  pr,
-  group,
-  critical,
-  op,
-});
+const write = (pr: number, op: unknown) => ({ pr, op });
 
 describe("QueueStore", () => {
   it.effect("theEarliestWakeupIsTheAlarm", () =>
@@ -93,15 +87,15 @@ describe("QueueStore", () => {
       const q = yield* QueueStore;
       const repo = yield* RepoStore;
       yield* q.enqueue(write(1, { op: 1 }), T0);
-      yield* q.enqueue(write(2, { op: 2 }, true), T0);
+      yield* q.enqueue(write(2, { op: 2 }), T0);
       const failed = yield* repo
         .transaction(Effect.andThen(q.enqueue(write(3, { op: 3 }), T0), Effect.fail("cut short")))
         .pipe(Effect.flip);
       expect(failed).toBe("cut short");
       const ops = yield* q.outbox(10);
-      expect(ops.map((o) => [o.op, o.critical, o.attempts])).toEqual([
-        [{ op: 1 }, false, 0],
-        [{ op: 2 }, true, 0],
+      expect(ops.map((o) => [o.pr, o.op, o.attempts])).toEqual([
+        [1, { op: 1 }, 0],
+        [2, { op: 2 }, 0],
       ]);
       yield* q.retry(ops[1]?.seq ?? 0, T0 + 30);
       yield* q.done(ops[0]?.seq ?? 0);
@@ -109,38 +103,48 @@ describe("QueueStore", () => {
         [{ op: 2 }, 1, T0 + 30],
       ]);
       expect((yield* q.outbox(0)).length).toBe(0);
-      // A lane's critical write holds that lane, not another, nor the repo's tick.
-      expect(yield* q.criticalPending(Option.some("main"))).toEqual(Option.some(T0 + 30));
-      expect(yield* q.criticalPending(Option.none())).toEqual(Option.none());
-      expect(yield* q.criticalPending(Option.some("release"))).toEqual(Option.none());
-      yield* q.enqueue({ ...write(5, { op: 5 }, true), trunk: Option.none() }, T0);
-      expect(yield* q.criticalPending(Option.none())).toEqual(Option.some(T0));
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("theWritesDueAreTheFirstOfTheirKindHoweverManyWait", () =>
+  it.effect("aPrsWritesGoOutInOrderAndADueOneBehindManyWaitingIsFound", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;
-      // A PR's writes of a decision: a label removal, a label added, the comment that says so.
-      yield* q.enqueue(write(1, "remove", true, "main", "d1"), T0);
-      yield* q.enqueue(write(1, "add", true, "main", "d1"), T0);
-      yield* q.enqueue(write(1, "said", false, "main", "d1"), T0);
-      // 300 comments of other PRs waiting on their backoff, then one due.
+      // One PR's writes: the second waits for the first, whatever its time.
+      yield* q.enqueue(write(1, "first"), T0);
+      yield* q.enqueue(write(1, "second"), T0);
+      // 300 writes of other PRs waiting on their backoff, then one due.
       for (let n = 10; n < 310; n++) yield* q.enqueue(write(n, "wait"), T0);
       const waiting = yield* q.outbox(1000);
       for (const e of waiting.filter((e) => e.op === "wait")) yield* q.retry(e.seq, T0 + 600);
       yield* q.enqueue(write(400, "due"), T0);
-      const ops = (yield* q.due(T0, 50)).map((e) => e.op);
-      // The removal first; the add waits for it, the comment for both; and the due write behind
-      // the waiting ones is found.
-      expect(ops).toEqual(["remove", "due"]);
+      expect((yield* q.due(T0, 50)).map((e) => e.op)).toEqual(["first", "due"]);
       expect(yield* q.nextWrite).toEqual(Option.some(T0));
-      const [remove] = yield* q.due(T0, 1);
-      // Given up, the rest of its decision goes with it; other PRs' writes stay.
-      expect(yield* q.abandon("d1", remove?.seq ?? 0)).toBe(2);
-      yield* q.done(remove?.seq ?? 0);
+      // The first backs off: the second still waits for it, and is not due before it.
+      const [first] = yield* q.due(T0, 1);
+      yield* q.retry(first?.seq ?? 0, T0 + 900);
       expect((yield* q.due(T0, 50)).map((e) => e.op)).toEqual(["due"]);
-      expect(yield* q.nextWrite).toEqual(Option.some(T0));
+      const [due] = yield* q.due(T0, 1);
+      yield* q.done(due?.seq ?? 0);
+      expect(yield* q.nextWrite).toEqual(Option.some(T0 + 600));
+      expect((yield* q.due(T0 + 900, 500)).filter((e) => e.pr === 1).map((e) => e.op)).toEqual([
+        "first",
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aParkedPrStaysUntilUnparked", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      expect(yield* q.parked).toEqual([]);
+      yield* q.park({ pr: 2, trunk: "main", head: "h2", label: "mergeloop" }, T0);
+      yield* q.park({ pr: 1, trunk: "main", head: "h1", label: "mergeloop" }, T0);
+      yield* q.park({ pr: 2, trunk: "release", head: "h3", label: "mergeloop" }, T0 + 1);
+      expect(yield* q.parked).toEqual([
+        { pr: 1, trunk: "main", head: "h1", label: "mergeloop" },
+        { pr: 2, trunk: "release", head: "h3", label: "mergeloop" },
+      ]);
+      yield* q.unpark(1);
+      expect((yield* q.parked).map((p) => p.pr)).toEqual([2]);
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -155,8 +159,8 @@ describe("QueueStore", () => {
       const summary = Lane.emptyPrSummary;
       yield* store.recordExit("main", 1, "merged", "s", Option.none(), summary, T0 + 1);
       yield* store.recordExit("main", 2, "merged", "s", Option.none(), summary, T0 + 1);
-      // #2 came back since; #3 never left.
-      yield* store.record(2, "enqueued", "again", T0 + 2);
+      // #2 came back since, at the very time it left; #3 never left.
+      yield* store.record(2, "enqueued", "again", T0 + 1);
       expect(yield* q.pruneStickyComments(T0 + 10)).toBe(1);
       expect(yield* q.stickyComment(1)).toEqual(Option.none());
       expect(yield* q.stickyComment(2)).toEqual(Option.some(102));
@@ -175,8 +179,6 @@ describe("QueueStore", () => {
       expect(yield* store.labelHead(1, "retry-checks:f")).toEqual(Option.some("a"));
       expect(yield* store.labelHead(2, "retry-checks:f")).toEqual(Option.none());
       expect(yield* store.labelHead(2, "mergeloop")).toEqual(Option.some("c"));
-      yield* q.clearLabelHead(1, "retry-checks:f");
-      expect(yield* store.labelHead(1, "retry-checks:f")).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
   );
 

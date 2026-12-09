@@ -51,6 +51,7 @@ describe("Migrations", () => {
         "meta",
         "migrations",
         "outbox",
+        "parked",
         "review_findings",
         "review_questions",
         "reviews",

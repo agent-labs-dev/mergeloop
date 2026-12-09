@@ -5,12 +5,18 @@
 // Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
-import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
-import * as Context from "effect/Context";
+import {
+  type JobRecord,
+  type Parked,
+  QueueStore,
+  RepoStore,
+  type StoreError,
+} from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { isCritical, type Op } from "./Outbox.ts";
+import { limitUntil } from "./Meta.ts";
+import type { Op } from "./Outbox.ts";
 import { Analytics } from "./Seams.ts";
 
 type Logged =
@@ -41,15 +47,6 @@ type JobWrite =
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
-/**
- * Runs before each commit, with the step's key: nothing, but where a test evicts a step at its
- * commit, the last await before the transaction.
- */
-export const BeforeCommit = Context.Reference<(key: string) => Effect.Effect<void>>(
-  "@mergeloop/queue/BeforeCommit",
-  { defaultValue: () => () => Effect.void },
-);
-
 /** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
 export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
@@ -59,8 +56,9 @@ export class Pending {
   private readonly runs = new Map<string, unknown>();
   private readonly log: Array<Logged> = [];
   private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
-  private readonly ops: Array<readonly [Option.Option<string>, Op, string]> = [];
-  private groups = 0;
+  private readonly ops: Array<Op> = [];
+  private readonly parks: Array<Parked | PrNumber> = [];
+  private limit = 0;
   private readonly labelPrunes: Array<readonly [string, ReadonlyArray<PrNumber>]> = [];
   private stickyBefore: Option.Option<number> = Option.none();
   private readonly arms: Array<readonly [string, number]> = [];
@@ -163,17 +161,20 @@ export class Pending {
   setLabelHead(pr: PrNumber, label: string, head: string): void {
     this.labelHeads.push([pr, label, head]);
   }
-  /** A new group, for the writes of one decision on one PR: see `Outbox`. */
-  group(): string {
-    this.groups += 1;
-    return `${this.key}#${this.groups}`;
+  /** A GitHub write no step reads back, to make once this commits, after its PR's earlier ones. */
+  write(op: Op): void {
+    this.ops.push(op);
   }
-  /**
-   * A GitHub write of the lane of `trunk`, or the repo's, to make once this commits, in `group`:
-   * a group of its own unless given one.
-   */
-  write(trunk: Option.Option<string>, op: Op, group: string = this.group()): void {
-    this.ops.push([trunk, op, group]);
+  /** Parks a PR whose membership labels could not be written: see `QueueStore.park`. */
+  park(parked: Parked): void {
+    this.parks.push(parked);
+  }
+  unpark(pr: PrNumber): void {
+    this.parks.push(pr);
+  }
+  /** GitHub's rate limit is used up until `until`: committed with what the step decided. */
+  limitUntil(until: number): void {
+    this.limit = Math.max(this.limit, until);
   }
   /** Wakes `key` at `at`, or sooner if something set it sooner. */
   arm(key: string, at: number): void {
@@ -219,6 +220,8 @@ export class Pending {
     this.log.push(...other.log);
     this.labelHeads.push(...other.labelHeads);
     this.ops.push(...other.ops);
+    this.parks.push(...other.parks);
+    this.limit = Math.max(this.limit, other.limit);
     this.arms.push(...other.arms);
     this.jobs.push(...other.jobs);
     this.failing.push(...other.failing);
@@ -230,13 +233,10 @@ export class Pending {
   get writes(): boolean {
     return (
       this.lanes.size + this.runs.size + this.log.length + this.labelHeads.length > 0 ||
-      this.ops.length + this.jobs.length + this.failing.length + this.metas.length > 0
+      this.ops.length + this.jobs.length + this.failing.length + this.metas.length > 0 ||
+      this.parks.length > 0 ||
+      this.limit > 0
     );
-  }
-
-  /** Whether it has a critical GitHub write: what it read is stale until that is made. */
-  get critical(): boolean {
-    return this.ops.some(([, op]) => isCritical(op));
   }
 
   /**
@@ -251,7 +251,6 @@ export class Pending {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
       const analytics = yield* Analytics;
-      yield* (yield* BeforeCommit)(self.key);
       yield* store.transaction(
         Effect.gen(function* () {
           if (Option.isSome(consumed)) yield* q.consume(...consumed.value);
@@ -295,9 +294,12 @@ export class Pending {
           for (const [pr, label, head] of self.labelHeads) {
             yield* store.setLabelHead(pr, label, head);
           }
-          for (const [trunk, op, group] of self.ops) {
-            yield* q.enqueue({ trunk, pr: op.pr, group, critical: isCritical(op), op }, self.now);
+          for (const op of self.ops) yield* q.enqueue({ pr: op.pr, op }, self.now);
+          for (const park of self.parks) {
+            if (typeof park === "number") yield* q.unpark(park);
+            else yield* q.park(park, self.now);
           }
+          if (self.limit > 0) yield* limitUntil(self.limit);
           for (const [key, at] of self.arms) yield* q.armBy(key, at);
           // The writes go out after the commit; their wakeup sees them out if that is cut short.
           if (self.ops.length > 0) yield* q.armBy("outbox", self.now);

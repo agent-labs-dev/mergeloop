@@ -4,16 +4,17 @@
 // only record what they were told and set a wakeup of their own: they never touch a lane.
 //
 // Its rules:
-// - GitHub's rate limit is the repo's: `rate_limit_until` in meta, written by what hit it. Until
-//   then nothing runs, nothing is delivered, and the alarm is no sooner.
-// - A lane reads nothing while one of its own critical writes is undelivered: its step waits for
-//   the write's next try, and no other lane does. The tick waits for the repo's (those of no
-//   trunk), and each trunk of it for that trunk's.
+// - Every write to the store is in a transaction: a step's commit, a delivery's outcome, an entry
+//   point's record.
+// - GitHub's rate limit is the repo's: `rate_limit_until` in meta, written in the transaction of
+//   what hit it, a step's or a delivery's. Until then nothing runs, nothing is delivered, and the
+//   alarm is no sooner.
+// - Nothing waits on the outbox: a PR's membership labels are its step's own to write.
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
-import type { RepoName } from "@mergeloop/core";
+import type { PrNumber, RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -38,7 +39,6 @@ import {
   tickStep,
   wakeStep,
 } from "./Loop.ts";
-import { limitUntil } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
@@ -53,18 +53,20 @@ export const OUTBOX = "outbox";
 export const WAKE = "wake";
 export const RESULTS = "results";
 
-/** How soon a step that a critical write holds looks again, at the least. */
-const BLOCKED_RETRY = 1_000;
 /** How soon a failed entry point's wakeup runs again. */
 const WAKE_RETRY = 15_000;
 
 /** What a step ran for, and what it did. */
 export interface StepReport {
   readonly key: string;
-  readonly result: StepResult | "blocked";
+  readonly result: StepResult;
 }
 
-/** A step failed: its writes were not committed, or a trunk of a tick failed. */
+/**
+ * A step failed: its writes were not committed, or a part of a tick failed. `key` is the wakeup
+ * it ran for, `${TICK}:<part>` for a part of a tick, or `""` when it failed before a wakeup was
+ * picked: reading the store, or delivering.
+ */
 export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
@@ -99,6 +101,11 @@ export class Queue extends Context.Service<
     readonly wake: Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
+    /**
+     * A person put `label` on PR `pr`, as GitHub's `labeled` webhook tells: a PR parked because
+     * GitHub refused its labels is taken in again, though no tick saw the label come off.
+     */
+    readonly labeled: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -140,9 +147,13 @@ export class Queue extends Context.Service<
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             yield* deliver(repo, budget);
-            const next = yield* q.nextWrite;
-            if (Option.isSome(next)) yield* q.arm(OUTBOX, Math.max(now, next.value));
-            else yield* q.disarm(OUTBOX);
+            yield* store.transaction(
+              Effect.gen(function* () {
+                const next = yield* q.nextWrite;
+                if (Option.isSome(next)) yield* q.arm(OUTBOX, Math.max(now, next.value));
+                else yield* q.disarm(OUTBOX);
+              }),
+            );
           });
 
         const step = (except: ReadonlyArray<string>, budget: Budget) =>
@@ -151,8 +162,8 @@ export class Queue extends Context.Service<
             if (now < (yield* rateLimitedUntil.pipe(Effect.mapError(failure(""))))) {
               return Option.none<StepReport>();
             }
-            yield* delivered(budget).pipe(Effect.mapError(failure(OUTBOX)));
-            if (now < (yield* rateLimitedUntil.pipe(Effect.mapError(failure(OUTBOX))))) {
+            yield* delivered(budget).pipe(Effect.mapError(failure("")));
+            if (now < (yield* rateLimitedUntil.pipe(Effect.mapError(failure(""))))) {
               return Option.none<StepReport>();
             }
             const wakeups = yield* q.wakeups.pipe(Effect.mapError(failure("")));
@@ -165,29 +176,14 @@ export class Queue extends Context.Service<
             if (due === undefined) return Option.none<StepReport>();
             const consumed = [due.key, due.at] as const;
             const seq = yield* metaNumber(META.steps).pipe(Effect.mapError(failure(due.key)));
-
-            // A lane reads nothing that an undelivered critical write of its own changes, and the
-            // tick nothing that one of the repo's does: each tick's lane checks its own.
             const lane = due.key.startsWith("lane:")
               ? Option.some(due.key.slice("lane:".length))
               : Option.none<string>();
-            if (due.key === TICK || Option.isSome(lane)) {
-              const blocked = yield* q
-                .criticalPending(lane)
-                .pipe(Effect.mapError(failure(due.key)));
-              if (Option.isSome(blocked)) {
-                const wait = new Pending(`${due.key}@${seq}`, now);
-                wait.arm(due.key, Math.max(blocked.value, now + BLOCKED_RETRY));
-                yield* wait.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
-                return Option.some<StepReport>({ key: due.key, result: "blocked" });
-              }
-            }
 
             if (due.key === TICK) {
               const ran = yield* Effect.result(tickStep(repo, consumed, seq, now));
               if (Result.isSuccess(ran)) {
-                // Any trunk's limit is the repo's, recorded before anything is delivered.
-                for (const [, error] of ran.success) yield* limited(error, now);
+                // A trunk's limit committed with the tick: nothing is delivered under it.
                 yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
                 const first = ran.success[0];
                 if (first !== undefined) {
@@ -200,8 +196,8 @@ export class Queue extends Context.Service<
               // The tick began, failed or not: a webhook's tick keeps its gap from it.
               failed.setMeta(META.tickAt, String(now));
               if (ran.failure._tag === "GitHubRateLimited") {
-                // The wakeup stays due, for when the limit lifts.
-                yield* limited(ran.failure, now);
+                // The wakeup stays due, for when the limit lifts, which commits with the failure.
+                failed.limitUntil(Math.max(now, DateTime.toEpochMillis(ran.failure.until)));
                 yield* failed.commit(Option.none()).pipe(Effect.mapError(failure(due.key)));
               } else {
                 failed.arm(TICK, now + Duration.toMillis((yield* QueueConfig).poll));
@@ -229,8 +225,9 @@ export class Queue extends Context.Service<
             const failed = new Pending(`${due.key}@${seq}`, now);
             failed.setMeta(META.steps, String(seq + 1));
             if (error._tag === "GitHubRateLimited") {
-              // The wakeup stays due, for when the limit lifts.
-              yield* limited(error, now);
+              // The wakeup stays due, for when the limit lifts, which commits with the failure.
+              failed.limitUntil(Math.max(now, DateTime.toEpochMillis(error.until)));
+              yield* failed.commit(Option.none()).pipe(Effect.mapError(failure(due.key)));
               return yield* new StepFailed({ key: due.key, error });
             }
             let stands = true;
@@ -246,15 +243,6 @@ export class Queue extends Context.Service<
             return yield* new StepFailed({ key: due.key, error });
           });
 
-        /** The repo's rate limit, as `error` says it is used up. */
-        const limited = (error: LoopError, now: number) =>
-          error._tag === "GitHubRateLimited"
-            ? limitUntil(Math.max(now, DateTime.toEpochMillis(error.until))).pipe(
-                Effect.provideService(RepoStore, store),
-                Effect.mapError(failure(TICK)),
-              )
-            : Effect.void;
-
         const writeBudget = () => ({ left: Context.get(context, QueueConfig).writeBudget });
         const serialStep = (except: ReadonlyArray<string> = [], budget: Budget = writeBudget()) =>
           provide(Semaphore.withPermit(serial, step(except, budget)));
@@ -268,7 +256,8 @@ export class Queue extends Context.Service<
             // One budget of writes for the whole alarm, however many steps deliver.
             const budget = writeBudget();
             // A step that failed does not end the alarm: its wakeup is held back for the rest of
-            // it, and the alarm fails at its end with the first failure.
+            // it, and the alarm fails at its end with the first failure. A failure before any
+            // wakeup is picked ends it: the next step would meet it again.
             const failed: Array<string> = [];
             let first: StepFailed | undefined;
             let ran = 0;
@@ -278,6 +267,7 @@ export class Queue extends Context.Service<
               if (Result.isFailure(report)) {
                 first ??= report.failure;
                 const key = report.failure.key;
+                if (key === "") break;
                 failed.push(key.startsWith(`${TICK}:`) ? TICK : key);
                 continue;
               }
@@ -292,7 +282,18 @@ export class Queue extends Context.Service<
             const until = yield* Effect.provideService(rateLimitedUntil, RepoStore, store);
             return Option.map(next, (at) => Math.max(at, until));
           }),
-          wake: Effect.flatMap(Clock.currentTimeMillis, (now) => q.armBy(WAKE, now)),
+          wake: Effect.flatMap(Clock.currentTimeMillis, (now) =>
+            store.transaction(q.armBy(WAKE, now)),
+          ),
+          labeled: (pr, label) =>
+            store.transaction(
+              Effect.gen(function* () {
+                const parked = (yield* q.parked).find((p) => p.pr === pr && p.label === label);
+                if (parked === undefined) return;
+                yield* q.unpark(pr);
+                yield* q.armBy(WAKE, yield* Clock.currentTimeMillis);
+              }),
+            ),
           jobFinished: (id, result) =>
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;

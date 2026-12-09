@@ -3,7 +3,7 @@
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
 import { Job, Lane } from "@mergeloop/core";
-import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
+import { Loop, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -12,7 +12,7 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { test } from "../support/conformance.ts";
 import { FAILED, Fake, type State, TRIGGER } from "../support/FakeGitHub.ts";
-import { debugState, onHold, REPO, Run } from "../support/Run.ts";
+import { debugState, onHold, Run, seed } from "../support/Run.ts";
 
 const ms = Duration.toMillis;
 const CHECKS_POLL = ms(Loop.CHECKS_POLL);
@@ -849,24 +849,20 @@ describe("loop_tests", () => {
           pin: Option.none(),
           labeled: [],
         });
-        for (const n of [1, 2]) yield* store.record(n, "enqueued", "added to the queue", 0);
-        yield* store.record(1, "merged", "merge-1", 1);
-        yield* store.recordExit("main", 1, "merged", "merge-1", Option.none(), summary(1), 1);
-        yield* store.record(2, "merged-outside", "merge-2", 1);
-        yield* store.recordExit(
-          "main",
-          2,
-          "merged-outside",
-          "merge-2",
-          Option.none(),
-          summary(2),
-          1,
+        for (const n of [1, 2]) yield* seed(store.record(n, "enqueued", "added to the queue", 0));
+        yield* seed(store.record(1, "merged", "merge-1", 1));
+        yield* seed(store.recordExit("main", 1, "merged", "merge-1", Option.none(), summary(1), 1));
+        yield* seed(store.record(2, "merged-outside", "merge-2", 1));
+        yield* seed(
+          store.recordExit("main", 2, "merged-outside", "merge-2", Option.none(), summary(2), 1),
         );
         const [synced] = Lane.sync(Lane.emptyLane, [candidate(1), candidate(2)]);
-        yield* store.saveLane("main", {
-          ...Lane.activate(synced, 1),
-          merging: Option.some({ number: 1, prs: [1], top: 1, head: "pr-1-v0" }),
-        });
+        yield* seed(
+          store.saveLane("main", {
+            ...Lane.activate(synced, 1),
+            merging: Option.some({ number: 1, prs: [1], top: 1, head: "pr-1-v0" }),
+          }),
+        );
         // The next tick sees the merge through and #2 leave, recording neither exit again.
         yield* run.tick();
         expect(yield* run.exits()).toEqual([
@@ -1528,17 +1524,18 @@ describe("loop_tests", () => {
         yield* Effect.provide(
           Effect.gen(function* () {
             if (oldHead !== undefined) {
-              yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead);
+              yield* seed((yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead));
             }
-            // Queued again, its labels go out with the tick, and it joins on the next: the Rust
-            // wrote them inline and read the snapshot again. Differs on purpose (an eviction
-            // between the two writes left the failed label on for good).
+            // Queued again, it joins on this tick, as the Rust's read did. Its labels are the
+            // tick's own to write, after an intent it commits first, so an eviction between them
+            // repeats them.
             yield* run.tick();
-            const read = yield* Loop.readRepo(REPO, new Pending("test", 0), false);
-            const labeled = Option.getOrThrow(read).snap.labeled.some((pr) => pr.number === 1);
-            expect(labeled, what).toBe(retry);
-            expect(run.labels(1).includes(TRIGGER), what).toBe(retry);
-            expect(run.labels(1).includes(FAILED), what).toBe(label === FAILED && !retry);
+            // The tick then runs its job, which waits for `heavy` until it is ejected again.
+            const kinds = yield* run.kinds(1);
+            expect(kinds.includes("requeued"), what).toBe(retry);
+            expect(kinds.includes("enqueued"), what).toBe(retry);
+            if (retry) expect(run.gh.writes("addLabel")[0], what).toEqual([1, TRIGGER]);
+            else expect(run.labels(1), what).toEqual([label]);
           }),
           run.layer,
         );
@@ -1562,7 +1559,7 @@ describe("loop_tests", () => {
       ),
     (run) =>
       Effect.gen(function* () {
-        yield* (yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, "old");
+        yield* seed((yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, "old"));
         yield* run.tick();
         expect(run.labels(1)).not.toContain(TRIGGER);
         expect(run.gh.writes("addLabel")).toEqual([]);

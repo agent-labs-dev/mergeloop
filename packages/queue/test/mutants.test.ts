@@ -6,16 +6,13 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
-import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
-import { Run } from "./support/Run.ts";
+import { FAILED, Fake } from "./support/FakeGitHub.ts";
+import { type Env, Run, seed } from "./support/Run.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
 
-const against = <A, E>(
-  run: Run,
-  body: Effect.Effect<A, E, Loop.LoopEnv | Queue | SqlClient.SqlClient>,
-) => Effect.provide(body, run.layer);
+const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 
 /** `onCall` that records each call's time and name. */
 const timed = (
@@ -134,7 +131,7 @@ describe("mutants", () => {
     return against(
       run,
       Effect.gen(function* () {
-        yield* (yield* QueueStore).arm(Loop.TICK, yield* now);
+        yield* seed((yield* QueueStore).arm(Loop.TICK, yield* now));
         const reports = yield* (yield* Queue).runDue;
         expect(reports.map((r) => r.key)).toEqual([Loop.TICK]);
       }),
@@ -192,18 +189,10 @@ describe("mutants", () => {
       Effect.gen(function* () {
         const q = yield* QueueStore;
         const t = yield* now;
-        yield* q.enqueue(
-          {
-            trunk: Option.none(),
-            pr: 1,
-            critical: false,
-            group: "g",
-            op: { op: "comment", pr: 1, body: "x" },
-          },
-          t,
-        );
-        yield* q.arm("outbox", t);
-        yield* run.alarms(() => false, 50);
+        yield* seed(q.enqueue({ pr: 1, op: { op: "comment", pr: 1, body: "x" } }, t));
+        yield* seed(q.arm("outbox", t));
+        const tries = () => calls.filter(([, n]) => n === "stickyComment").length;
+        yield* run.alarms(() => tries() >= 5, 50);
         const at = calls.filter(([, n]) => n === "stickyComment").map(([a]) => a);
         expect(at.slice(1).map((a, i) => a - (at[i] ?? 0))).toEqual([
           15_000, 30_000, 60_000, 120_000,
@@ -228,8 +217,11 @@ describe("mutants", () => {
       run,
       Effect.gen(function* () {
         yield* (yield* Queue).wake;
-        // Ticks run every poll while the removal backs off.
-        yield* run.alarms(() => false, 200);
+        // Ticks run every poll while the removal is retried.
+        yield* run.alarms(
+          Effect.map(now, (t) => t >= 15 * MIN),
+          500,
+        );
         expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toEqual(["enqueued"]);
         expect(run.labels(1)).toEqual([FAILED]);
       }),
@@ -298,14 +290,15 @@ describe("mutants", () => {
       run,
       Effect.gen(function* () {
         const store = yield* RepoStore;
-        for (let n = 1; n <= 11; n++) yield* store.setLabelHead(n, `retry-checks:${FAILED}`, "old");
+        for (let n = 1; n <= 11; n++)
+          yield* seed(store.setLabelHead(n, `retry-checks:${FAILED}`, "old"));
         yield* run.tick();
         yield* run.tick();
         // #1's checks finish: the next pass reads it again.
         run.gh.state.checksOn.set("new-1", new Map([["ci", "Passed"]]));
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect(run.labels(1)).toContain(TRIGGER);
+        expect(yield* run.kinds(1)).toContain("requeued");
       }),
     );
   });
@@ -335,33 +328,6 @@ describe("mutants", () => {
         yield* run.alarms(() => calls.filter(([, n]) => n === "branchSha").length >= 2, 200);
         const second = calls.find(([at, name]) => at > limitedAt && name === "branchSha");
         expect(second?.[0]).toBe(limitedAt + 10_000);
-      }),
-    );
-  });
-
-  // A write of the label that goes through clears a give-up marker of it.
-  it.effect("aLabelWriteThatGoesThroughClearsItsGiveUpMarker", () => {
-    const run = Run.new(new Fake((s) => s.addPr(1)));
-    return against(
-      run,
-      Effect.gen(function* () {
-        const store = yield* RepoStore;
-        const q = yield* QueueStore;
-        const t = yield* now;
-        yield* store.setLabelHead(1, `stuck-label:${TRIGGER}`, "pr-1");
-        yield* q.enqueue(
-          {
-            trunk: Option.none(),
-            pr: 1,
-            critical: true,
-            group: "g",
-            op: { op: "removeLabel", pr: 1, label: TRIGGER },
-          },
-          t,
-        );
-        yield* q.arm("outbox", t);
-        yield* (yield* Queue).runDue;
-        expect(yield* store.labelHead(1, `stuck-label:${TRIGGER}`)).toEqual(Option.none());
       }),
     );
   });

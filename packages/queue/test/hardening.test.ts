@@ -7,14 +7,13 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
-import { Run } from "./support/Run.ts";
+import { type Env, Run, seed } from "./support/Run.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
 
 /** `body` against `run`, on its own store. */
-const against = <A, E>(run: Run, body: Effect.Effect<A, E, Loop.LoopEnv | Queue>) =>
-  Effect.provide(body, run.layer);
+const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 
 describe("hardening", () => {
   it.effect("aHeadMovedBeforeTheMergeIsRebasedAgainNotAskedForever", () => {
@@ -61,7 +60,8 @@ describe("hardening", () => {
       run,
       Effect.gen(function* () {
         const store = yield* RepoStore;
-        for (let n = 1; n <= 11; n++) yield* store.setLabelHead(n, `retry-checks:${FAILED}`, "old");
+        for (let n = 1; n <= 11; n++)
+          yield* seed(store.setLabelHead(n, `retry-checks:${FAILED}`, "old"));
         // Ten PRs read, then the eleventh, which ends the pass.
         yield* run.tick();
         yield* run.tick();
@@ -69,41 +69,6 @@ describe("hardening", () => {
         const tick = (yield* q.wakeups).find((w) => w.key === Loop.TICK);
         expect(tick?.at).toBe((yield* now) + MIN);
         expect(run.gh.state.checksReads).toBe(11);
-      }),
-    );
-  });
-
-  it.effect("anEjectionWhoseLabelRemovalIsGivenUpAddsNoFailedLabelAndIsNotQueuedAgain", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
-        s.addPr(1);
-        s.required = ["ci"];
-        s.checks.set("ci", "Failed");
-      }),
-    );
-    // Every removal of the trigger label fails, for good.
-    run.onCall = (_, name, args) =>
-      Effect.sync(() => {
-        if (name === "removeLabel" && args[2] === TRIGGER)
-          run.gh.state.failNext.push("removeLabel");
-      });
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* run.settle();
-        expect(run.gh.writes("addLabel")).toEqual([]);
-        expect(run.labels(1)).toEqual([TRIGGER]);
-        expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toEqual(["enqueued"]);
-        expect(yield* run.kinds(1)).toContain("write-failed");
-        // The comment that says it was ejected is not sent while it is not.
-        expect(run.commentsOn(1).some((c) => c.startsWith("Ejected"))).toBe(false);
-        // A push makes a new head, which the queue takes again.
-        run.gh.state.push(1, "pr-1-v1");
-        run.gh.state.checks.set("ci", "Passed");
-        run.onCall = undefined;
-        yield* run.settle();
-        expect(run.merged()).toEqual([1]);
       }),
     );
   });
@@ -128,33 +93,6 @@ describe("hardening", () => {
         expect(removed).toBeGreaterThan(-1);
         expect(said).toBeGreaterThan(removed);
         expect(run.labels(1)).toEqual([FAILED]);
-      }),
-    );
-  });
-
-  it.effect("aGivenUpWriteIsKeptThroughAnEviction", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.config = Option.some("version: 1\nfix_ci: { enabled: false }\n");
-        s.addPr(1);
-        s.required = ["ci"];
-        s.checks.set("ci", "Failed");
-        s.failingAlways = ["removeLabel"];
-      }),
-    );
-    // The eviction comes right after the last try is refused.
-    let tries = 0;
-    run.onCall = (n, name) =>
-      Effect.sync(() => {
-        if (name === "removeLabel" && ++tries === 8) run.fault = { at: n, when: "after" };
-      });
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* run.settle();
-        expect(run.evictions).toBe(1);
-        expect((yield* run.kinds(1)).filter((k) => k === "write-failed").length).toBe(1);
-        expect((yield* run.kinds(1)).filter((k) => k === "enqueued").length).toBe(1);
       }),
     );
   });
@@ -280,30 +218,12 @@ describe("hardening", () => {
         // 250 comments that wait on their backoff, then one due.
         for (let n = 1; n <= 250; n++) {
           run.gh.state.addPr(n);
-          yield* q.enqueue(
-            {
-              trunk: Option.some("main"),
-              pr: n,
-              critical: false,
-              group: `g${n}`,
-              op: { op: "comment", pr: n, body: "x" },
-            },
-            t,
-          );
+          yield* seed(q.enqueue({ pr: n, op: { op: "comment", pr: n, body: "x" } }, t));
         }
-        for (const e of yield* q.outbox(1000)) yield* q.retry(e.seq, t + 10 * MIN);
+        for (const e of yield* q.outbox(1000)) yield* seed(q.retry(e.seq, t + 10 * MIN));
         run.gh.state.addPr(251);
-        yield* q.enqueue(
-          {
-            trunk: Option.some("main"),
-            pr: 251,
-            critical: false,
-            group: "g251",
-            op: { op: "comment", pr: 251, body: "due" },
-          },
-          t,
-        );
-        yield* q.arm("outbox", t);
+        yield* seed(q.enqueue({ pr: 251, op: { op: "comment", pr: 251, body: "due" } }, t));
+        yield* seed(q.arm("outbox", t));
         yield* (yield* Queue).runDue;
         expect(run.commentsOn(251)).toEqual(["due"]);
       }),
@@ -320,23 +240,14 @@ describe("hardening", () => {
         const t = yield* now;
         for (let n = 1; n <= 12; n++) {
           run.gh.state.addPr(n);
-          yield* q.enqueue(
-            {
-              trunk: Option.some("main"),
-              pr: n,
-              critical: false,
-              group: `g${n}`,
-              op: { op: "comment", pr: n, body: "x" },
-            },
-            t,
-          );
+          yield* seed(q.enqueue({ pr: n, op: { op: "comment", pr: n, body: "x" } }, t));
         }
         // A tick that fails, and a webhook's wakeup due after it.
         run.gh.state.failingSnapshots = 1;
-        yield* q.arm(Loop.TICK, t);
-        yield* q.arm("outbox", t);
+        yield* seed(q.arm(Loop.TICK, t));
+        yield* seed(q.arm("outbox", t));
         yield* TestClock.adjust(1);
-        yield* q.arm("wake", t + 1);
+        yield* seed(q.arm("wake", t + 1));
         const alarm = yield* (yield* Queue).runDue.pipe(Effect.result);
         expect(Result.isFailure(alarm)).toBe(true);
         expect(run.gh.writes("stickyComment").length).toBe(5);

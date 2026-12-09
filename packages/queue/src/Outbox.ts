@@ -1,32 +1,22 @@
-// The GitHub writes a step decided on, made once it commits. Delivery is at least once: a write
-// cut short after GitHub took it, before its row went, is made again. Each kind is safe so on
-// GitHub itself:
-// - the status comment is edited by the id kept from its first write, and found by its marker
-//   when no id is kept yet, so a replay edits it rather than posting a second;
-// - the PR body is never written from a snapshot: the write carries the closing references, and
-//   adds only those missing from the body as GitHub has it when the write is made, so a human's
-//   edit meanwhile stays;
-// - labels are a set on GitHub: one added or removed twice is so once. What a replay can still do
-//   is undo a person's change made between the two deliveries, a window of one retry.
+// The GitHub writes no step reads back, made once their step commits: the status comment, a PR's
+// body, and the labels of a PR that has merged. The trigger and failed labels of an open PR are
+// membership, read back every tick: they are never here, but written by the step that owns the PR.
 //
 // The rules:
-// - Groups. The writes of one decision on one PR are a group, as an ejection's label removal,
-//   label added and comment. A group's critical writes go in order; its best-effort writes wait
-//   for the critical writes before them, which make true what they say.
-// - Order. Of each PR, the writes of each class go in the order decided: one that waits for its
-//   retry holds back the PR's later writes of its class. A comment never holds a label back.
-// - Due. A write goes once it is due and nothing above holds it, chosen in SQL by `next_at`,
-//   however many others wait.
-// - Give-up. A best-effort write (the comment, the body) is given up on a permanent failure or
-//   after `BEST_EFFORT_ATTEMPTS`; a critical one (the labels that decide whether a PR is queued)
-//   after `CRITICAL_ATTEMPTS`, retried meanwhile with a growing backoff. A critical write given up
-//   takes its group's later writes with it. In the transaction that deletes it, one event says so,
-//   and a removal of a label given up marks the PR's head with it, which the queue then reads as
-//   without the label: see `STUCK`.
-// - Hold. A lane reads nothing while a critical write of its own is undelivered; the repo's tick,
-//   nothing while one of the repo's own is.
-// - Limits. Nothing goes during GitHub's rate limit, which a write that hits it records; and one
-//   alarm makes at most its write budget.
+// - A flat FIFO per PR. Each PR's writes go out in the order its steps decided them; one waiting
+//   for its retry holds back the PR's later ones, and no other PR's.
+// - Best-effort. A write is dropped, with an event, on a permanent failure (not found) or after
+//   `ATTEMPTS`, retried meanwhile with a growing backoff. Nothing waits on the outbox and nothing
+//   reads whether it is empty.
+// - Due. A write goes once it is due and first of its PR's, chosen in SQL by `next_at`, however
+//   many others wait.
+// - Limits. Nothing goes during GitHub's rate limit, which a write that hits it records in its own
+//   transaction; and one alarm makes at most its write budget.
+//
+// Delivery is at least once: a write cut short after GitHub took it, before its row went, is made
+// again. Each is safe so on GitHub itself: the status comment is edited by the id kept from its
+// first write, and found by its marker when no id is kept yet; the PR body is never written from a
+// snapshot, as the write carries only the closing references to add; a label is a set.
 import { Closing, type PrNumber, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -40,37 +30,10 @@ export type Op =
   | { readonly op: "comment"; readonly pr: PrNumber; readonly body: string }
   /** `closes`: a `Closes #n` line for each issue the PR's commits close, to add to its body. */
   | { readonly op: "carryClosing"; readonly pr: PrNumber; readonly closes: string }
-  | { readonly op: "addLabel"; readonly pr: PrNumber; readonly label: string }
-  /** `head`: the PR's head the decision saw, which a removal given up marks. */
-  | {
-      readonly op: "removeLabel";
-      readonly pr: PrNumber;
-      readonly label: string;
-      readonly head?: string;
-    };
+  /** Only of a PR that has merged: an open PR's labels are its step's to write. */
+  | { readonly op: "removeLabel"; readonly pr: PrNumber; readonly label: string };
 
-/**
- * The label head that marks a removal of `label` given up, at the head it was meant for: the queue
- * reads the PR as without `label` at that head. A later delivery of a write of that label clears
- * it; so does a new head, as the mark no longer matches; and a tick that sees the PR without the
- * label lets it go, so a person who takes the label off and puts it back, a tick apart, queues the
- * PR again.
- */
-export const STUCK = "stuck-label:";
-
-export const isCritical = (op: Op): boolean => {
-  switch (op.op) {
-    case "comment":
-    case "carryClosing":
-      return false;
-    case "addLabel":
-    case "removeLabel":
-      return true;
-  }
-};
-
-export const BEST_EFFORT_ATTEMPTS = 5;
-export const CRITICAL_ATTEMPTS = 8;
+export const ATTEMPTS = 5;
 
 /** How long after its `attempts`-th failure a write is tried again: 15 s, doubling, at most 10 min. */
 export const backoff = (attempts: number): number =>
@@ -87,30 +50,28 @@ const describe = (e: GitHubError): string => {
   }
 };
 
+/** Makes `op`: the status comment's id, when it is one. */
 const make = (
   repo: RepoName,
   op: Op,
-): Effect.Effect<void, GitHubError | StoreError, GitHub | QueueStore | RepoStore> =>
+): Effect.Effect<Option.Option<number>, GitHubError | StoreError, GitHub | QueueStore> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     switch (op.op) {
       case "comment": {
-        const q = yield* QueueStore;
-        const known = yield* q.stickyComment(op.pr);
+        const known = yield* (yield* QueueStore).stickyComment(op.pr);
         const id = yield* gh.stickyComment(repo, op.pr, op.body, known);
-        if (!Option.contains(known, id)) yield* q.setStickyComment(op.pr, id);
-        return;
+        return Option.contains(known, id) ? Option.none() : Option.some(id);
       }
       case "carryClosing": {
         const body = yield* gh.prBody(repo, op.pr);
         const next = Closing.bodyClosingCommitIssues(body, [op.closes], repo.toString());
         if (Option.isSome(next)) yield* gh.setBody(repo, op.pr, next.value);
-        return;
+        return Option.none();
       }
-      case "addLabel":
-        return yield* gh.addLabel(repo, op.pr, op.label);
       case "removeLabel":
-        return yield* gh.removeLabel(repo, op.pr, op.label);
+        yield* gh.removeLabel(repo, op.pr, op.label);
+        return Option.none();
     }
   });
 
@@ -120,67 +81,51 @@ export interface Budget {
 }
 
 /**
- * Makes the writes that can be made, one at a time, within `budget`. `Some(until)` when GitHub's
- * rate limit stopped it: recorded, and nothing more goes before.
+ * Makes the writes that can be made, one at a time, within `budget`. Each outcome commits in its
+ * own transaction: the row gone, and the comment's id kept; its retry; its drop, with its event;
+ * or GitHub's rate limit, after which nothing more goes.
  */
 export const deliver = (
   repo: RepoName,
   budget: Budget,
-): Effect.Effect<Option.Option<number>, StoreError, GitHub | QueueStore | RepoStore> =>
+): Effect.Effect<void, StoreError, GitHub | QueueStore | RepoStore> =>
   Effect.gen(function* () {
     const q = yield* QueueStore;
     const store = yield* RepoStore;
     const now = yield* Clock.currentTimeMillis;
-    const until = yield* metaNumber(META.rateLimitUntil);
-    if (now < until) return Option.some(until);
+    if (now < (yield* metaNumber(META.rateLimitUntil))) return;
     while (budget.left > 0) {
       const [entry] = yield* q.due(now, 1);
-      if (entry === undefined) break;
+      if (entry === undefined) return;
       budget.left -= 1;
       const op = entry.op as Op;
-      const failed = yield* make(repo, op).pipe(
-        Effect.as(Option.none<GitHubError>()),
-        Effect.catchTag(["GitHubFailed", "GitHubNotFound", "GitHubRateLimited"], (e) =>
-          Effect.succeed(Option.some<GitHubError>(e)),
-        ),
-      );
-      if (Option.isNone(failed)) {
+      const made = yield* Effect.result(make(repo, op));
+      if (made._tag === "Success") {
         yield* store.transaction(
           Effect.gen(function* () {
             yield* q.done(entry.seq);
-            // A write of the label went through: a removal given up before no longer holds.
-            if (op.op === "addLabel" || op.op === "removeLabel") {
-              yield* q.clearLabelHead(op.pr, `${STUCK}${op.label}`);
-            }
+            if (Option.isSome(made.success)) yield* q.setStickyComment(op.pr, made.success.value);
           }),
         );
         continue;
       }
-      const e = failed.value;
+      const e = made.failure;
+      if (e._tag === "StoreError") return yield* e;
       if (e._tag === "GitHubRateLimited") {
-        const at = DateTime.toEpochMillis(e.until);
-        yield* limitUntil(at);
-        return Option.some(at);
+        yield* store.transaction(limitUntil(DateTime.toEpochMillis(e.until)));
+        return;
       }
-      const critical = entry.critical;
       const attempts = entry.attempts + 1;
-      const permanent = e._tag === "GitHubNotFound";
-      if (!permanent && attempts < (critical ? CRITICAL_ATTEMPTS : BEST_EFFORT_ATTEMPTS)) {
-        yield* q.retry(entry.seq, now + backoff(attempts));
+      if (e._tag !== "GitHubNotFound" && attempts < ATTEMPTS) {
+        yield* store.transaction(q.retry(entry.seq, now + backoff(attempts)));
         continue;
       }
       yield* store.transaction(
         Effect.gen(function* () {
           yield* q.done(entry.seq);
-          const abandoned = critical ? yield* q.abandon(entry.group, entry.seq) : 0;
-          const rest = abandoned === 0 ? "" : `, and the ${abandoned} writes after it with it`;
-          const why = `${op.op} gave up after ${attempts} attempts: ${describe(e)}${rest}`;
-          yield* store.record(entry.pr, critical ? "write-failed" : "write-dropped", why, now);
-          if (op.op === "removeLabel" && op.head !== undefined) {
-            yield* store.setLabelHead(op.pr, `${STUCK}${op.label}`, op.head);
-          }
+          const why = `${op.op} dropped after ${attempts} attempts: ${describe(e)}`;
+          yield* store.record(entry.pr, "write-dropped", why, now);
         }),
       );
     }
-    return Option.none();
   });

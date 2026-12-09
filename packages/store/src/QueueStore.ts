@@ -7,7 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { bit, naturals, noNul, option, parseJson, rowFits, stringify } from "./internal.ts";
+import { naturals, noNul, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
 
 export interface Wakeup {
@@ -33,12 +33,7 @@ export interface JobRecord {
 
 export interface OutboxEntry {
   readonly seq: number;
-  /** The lane it belongs to; `None` for the repo's. */
-  readonly trunk: Option.Option<string>;
   readonly pr: number;
-  /** The decision it is part of, with the PR's other writes of it. */
-  readonly group: string;
-  readonly critical: boolean;
   readonly op: unknown;
   /** How many times it failed. */
   readonly attempts: number;
@@ -58,33 +53,29 @@ type JobRow = {
   finished_at: number | null;
 };
 
+/** A PR the queue let go with its membership labels unwritten: see `QueueStore.park`. */
+export interface Parked {
+  readonly pr: number;
+  readonly trunk: string;
+  readonly head: string;
+  readonly label: string;
+}
+
 type OutboxRow = {
   seq: number;
-  trunk: string | null;
   pr: number;
-  grp: string;
-  critical: number;
   op: string;
   attempts: number;
   next_at: number;
 };
 
-/**
- * A write that may go first: no earlier write of its PR and class is left, and a best-effort one
- * waits for its group's critical writes, which make what it says true.
- */
-const FIRST_OF_ITS_KIND = `NOT EXISTS (SELECT 1 FROM outbox e
-    WHERE e.pr = o.pr AND e.critical = o.critical AND e.seq < o.seq)
-  AND (o.critical = 1 OR NOT EXISTS (SELECT 1 FROM outbox e
-    WHERE e.grp = o.grp AND e.critical = 1 AND e.seq < o.seq))`;
+/** The first write left of its PR: a PR's writes go out in order. */
+const FIRST_OF_ITS_PR = `NOT EXISTS (SELECT 1 FROM outbox e WHERE e.pr = o.pr AND e.seq < o.seq)`;
 
 const outboxEntry = (r: OutboxRow): Effect.Effect<OutboxEntry, StoreError> =>
   Effect.map(parseJson(r.op, "outbox op"), (op) => ({
     seq: r.seq,
-    trunk: option(r.trunk),
     pr: r.pr,
-    group: r.grp,
-    critical: r.critical === 1,
     op,
     attempts: r.attempts,
     nextAt: r.next_at,
@@ -160,39 +151,18 @@ export class QueueStore extends Context.Service<
 
     /** Appends a GitHub write, to make once the transaction commits. */
     readonly enqueue: (
-      write: {
-        readonly trunk: Option.Option<string>;
-        readonly pr: number;
-        readonly group: string;
-        readonly critical: boolean;
-        readonly op: unknown;
-      },
+      write: { readonly pr: number; readonly op: unknown },
       now: number,
     ) => Effect.Effect<void, StoreError>;
     /** Up to `limit` writes left to make, in order, due or not. */
     readonly outbox: (limit: number) => Effect.Effect<ReadonlyArray<OutboxEntry>, StoreError>;
-    /**
-     * Up to `limit` writes that can be made at `now`, in order: due, and first of their PR's
-     * writes of their class; a best-effort write, also after its group's critical writes.
-     */
+    /** Up to `limit` writes that can be made at `now`: due, and the first left of their PR. */
     readonly due: (
       now: number,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<OutboxEntry>, StoreError>;
     /** When the first write that can be made next is due, if any is left. */
     readonly nextWrite: Effect.Effect<Option.Option<number>, StoreError>;
-    /** Gives up the writes of `group` after `seq`: how many. */
-    readonly abandon: (group: string, seq: number) => Effect.Effect<number, StoreError>;
-    /**
-     * Whether a critical write is left that a step must see made before it reads GitHub: with
-     * `Some(trunk)`, one of that lane's; with `None`, one of the repo's own, which the tick reads.
-     * When the earliest of them is due again.
-     */
-    readonly criticalPending: (
-      trunk: Option.Option<string>,
-    ) => Effect.Effect<Option.Option<number>, StoreError>;
-    /** Whether any critical write is left, of any lane or of the repo. */
-    readonly criticalLeft: Effect.Effect<boolean, StoreError>;
     /** The write `seq` is made, or given up. */
     readonly done: (seq: number) => Effect.Effect<void, StoreError>;
     /** The write `seq` failed: once more, not before `nextAt`. */
@@ -222,8 +192,15 @@ export class QueueStore extends Context.Service<
      */
     readonly pruneStickyComments: (before: number) => Effect.Effect<number, StoreError>;
 
-    /** Deletes the label head `label` of PR `pr`. */
-    readonly clearLabelHead: (pr: number, label: string) => Effect.Effect<void, StoreError>;
+    /**
+     * Parks PR `pr` at `head`: the lane of `trunk` let it go, GitHub refusing to change its
+     * membership labels past the lane's bound. It is not taken in at `head` again until `label`
+     * comes off it, its head moves, or a person puts `label` on it again: `unpark`.
+     */
+    readonly park: (parked: Parked, now: number) => Effect.Effect<void, StoreError>;
+    readonly unpark: (pr: number) => Effect.Effect<void, StoreError>;
+    /** Every PR parked, by number. */
+    readonly parked: Effect.Effect<ReadonlyArray<Parked>, StoreError>;
     /** Deletes the label heads under `prefix` of every PR but those of `keep`: how many. */
     readonly pruneLabelHeads: (
       prefix: string,
@@ -342,54 +319,32 @@ export class QueueStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ now, pr: write.pr });
             const json = yield* stringify(write.op, "outbox op");
-            const trunk = Option.getOrNull(write.trunk);
-            yield* fits("outbox", { trunk, grp: write.group, op: json });
-            yield* sql`INSERT INTO outbox (trunk, pr, grp, critical, op, next_at, at)
-              VALUES (${trunk}, ${write.pr}, ${write.group}, ${bit(write.critical)}, ${json},
-                ${now}, ${now})`;
+            yield* fits("outbox", { op: json });
+            yield* sql`INSERT INTO outbox (pr, op, next_at, at)
+              VALUES (${write.pr}, ${json}, ${now}, ${now})`;
           }).pipe(wrap("enqueue write")),
         outbox: (limit) =>
           Effect.gen(function* () {
             yield* naturals({ limit });
-            const rows = yield* sql<OutboxRow>`SELECT seq, trunk, pr, grp, critical, op, attempts,
-                next_at
+            const rows = yield* sql<OutboxRow>`SELECT seq, pr, op, attempts, next_at
               FROM outbox ORDER BY seq LIMIT ${limit}`;
             return yield* Effect.forEach(rows, outboxEntry);
           }).pipe(wrap("read outbox")),
+        // By `outbox_due`, in its order: the scan stops at the first rows that qualify.
         due: (now, limit) =>
           Effect.gen(function* () {
             yield* naturals({ now, limit });
-            const rows = yield* sql<OutboxRow>`SELECT o.seq, o.trunk, o.pr, o.grp, o.critical, o.op,
-                o.attempts, o.next_at
+            const rows = yield* sql<OutboxRow>`SELECT o.seq, o.pr, o.op, o.attempts, o.next_at
               FROM outbox o
-              WHERE o.next_at <= ${now} AND ${sql.literal(FIRST_OF_ITS_KIND)}
-              ORDER BY o.seq LIMIT ${limit}`;
+              WHERE o.next_at <= ${now} AND ${sql.literal(FIRST_OF_ITS_PR)}
+              ORDER BY o.next_at, o.seq LIMIT ${limit}`;
             return yield* Effect.forEach(rows, outboxEntry);
           }).pipe(wrap("read due writes")),
-        nextWrite: sql<{ at: number | null }>`SELECT min(o.next_at) AS at FROM outbox o
-          WHERE ${sql.literal(FIRST_OF_ITS_KIND)}`.pipe(
+        nextWrite: sql<{ at: number }>`SELECT o.next_at AS at FROM outbox o
+          WHERE ${sql.literal(FIRST_OF_ITS_PR)}
+          ORDER BY o.next_at, o.seq LIMIT 1`.pipe(
           Effect.map((rows) => option(rows[0]?.at)),
           wrap("read next write"),
-        ),
-        abandon: (group, seq) =>
-          sql<{ seq: number }>`DELETE FROM outbox WHERE grp = ${group} AND seq > ${seq}
-            RETURNING seq`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("abandon writes"),
-          ),
-        criticalPending: (trunk) =>
-          Option.match(trunk, {
-            onNone: () => sql<{ at: number | null }>`SELECT min(next_at) AS at FROM outbox
-              WHERE critical = 1 AND trunk IS NULL`,
-            onSome: (t) => sql<{ at: number | null }>`SELECT min(next_at) AS at FROM outbox
-              WHERE critical = 1 AND trunk = ${t}`,
-          }).pipe(
-            Effect.map((rows) => option(rows[0]?.at)),
-            wrap("read critical writes"),
-          ),
-        criticalLeft: sql<{ n: number }>`SELECT count(*) AS n FROM outbox WHERE critical = 1`.pipe(
-          Effect.map((rows) => (rows[0]?.n ?? 0) > 0),
-          wrap("read critical writes"),
         ),
         done: (seq) =>
           sql`DELETE FROM outbox WHERE seq = ${seq}`.pipe(Effect.asVoid, wrap("finish write")),
@@ -436,22 +391,35 @@ export class QueueStore extends Context.Service<
             yield* sql`INSERT INTO sticky_comments (pr, comment_id) VALUES (${pr}, ${id})
               ON CONFLICT (pr) DO UPDATE SET comment_id = excluded.comment_id`;
           }).pipe(wrap("save sticky comment")),
+        // A PR left when its last exit left from its last `enqueued` event, by `seq`, as
+        // `hasLeft` reads it: times can tie. Each PR with an id is looked up by its indexes.
         pruneStickyComments: (before) =>
           sql<{ pr: number }>`DELETE FROM sticky_comments WHERE pr IN (
-              SELECT x.pr FROM (SELECT pr, max(at) AS left_at FROM exits GROUP BY pr) x
-              WHERE x.left_at < ${before}
-                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.pr = x.pr
-                  AND e.kind = 'enqueued' AND e.at > x.left_at)
+              SELECT s.pr FROM sticky_comments s
+              JOIN exits x ON x.seq = (SELECT max(seq) FROM exits WHERE pr = s.pr)
+              WHERE x.at < ${before}
+                AND x.joined_seq IS (SELECT max(seq) FROM events
+                  WHERE pr = s.pr AND kind = 'enqueued')
             ) RETURNING pr`.pipe(
             Effect.map((rows) => rows.length),
             wrap("prune sticky comments"),
           ),
 
-        clearLabelHead: (pr, label) =>
-          sql`DELETE FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
-            Effect.asVoid,
-            wrap("clear label head"),
-          ),
+        park: (parked, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr: parked.pr, now });
+            yield* fits("parked", { trunk: parked.trunk, head: parked.head, label: parked.label });
+            yield* sql`INSERT INTO parked (pr, trunk, head, label, at)
+              VALUES (${parked.pr}, ${parked.trunk}, ${parked.head}, ${parked.label}, ${now})
+              ON CONFLICT (pr) DO UPDATE SET trunk = excluded.trunk, head = excluded.head,
+                label = excluded.label, at = excluded.at`;
+          }).pipe(wrap("park a PR")),
+        unpark: (pr) =>
+          sql`DELETE FROM parked WHERE pr = ${pr}`.pipe(Effect.asVoid, wrap("unpark a PR")),
+        parked: sql<Parked>`SELECT pr, trunk, head, label FROM parked ORDER BY pr`.pipe(
+          Effect.map((rows) => rows.map((r) => ({ ...r }))),
+          wrap("read parked PRs"),
+        ),
         pruneLabelHeads: (prefix, keep) =>
           Effect.gen(function* () {
             yield* noNul("label prefix", prefix);

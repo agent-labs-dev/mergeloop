@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake } from "./support/FakeGitHub.ts";
-import { Run } from "./support/Run.ts";
+import { Run, seed } from "./support/Run.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -84,7 +84,7 @@ describe("scheduler", () => {
       Effect.gen(function* () {
         const queue = yield* Queue;
         const q = yield* QueueStore;
-        yield* q.armBy(Loop.TICK, yield* now);
+        yield* seed(q.armBy(Loop.TICK, yield* now));
         const reports = yield* queue.runDue;
         expect(reports.length).toBe(2);
         // The lane's job goes on at the next alarm, at once.
@@ -171,7 +171,7 @@ describe("scheduler", () => {
         const q = yield* QueueStore;
         const lane = (yield* q.wakeups).find((w) => w.key === Loop.laneKey("main"));
         expect(lane !== undefined && lane.at <= (yield* now)).toBe(true);
-        if (later > 0) yield* q.arm(Loop.laneKey("main"), (yield* now) + later);
+        if (later > 0) yield* seed(q.arm(Loop.laneKey("main"), (yield* now) + later));
         const calls: Array<string> = [];
         run.onCall = (_, name) => Effect.sync(() => void calls.push(name));
         yield* run.tick();

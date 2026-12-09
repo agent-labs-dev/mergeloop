@@ -205,24 +205,30 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   ) STRICT`,
   "CREATE INDEX jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL",
 
-  // GitHub writes a step decided on, made once its transaction commits, in `seq` order. A row
-  // goes once its write is done or given up. `critical` writes decide whether a PR is queued:
-  // the lane of `trunk` (the repo's tick, when NULL) reads nothing they change until they are
-  // done. `grp` holds the writes of one decision on one PR: given one up, the rest go with it.
+  // GitHub writes no step reads back, made once their step's transaction commits: the status
+  // comment, a PR's body, a label on a PR that has merged. A flat FIFO per PR: each PR's writes
+  // go out in `seq` order, and a row goes once its write is done or dropped. Nothing waits on it.
   `CREATE TABLE outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    trunk TEXT,
     pr INTEGER NOT NULL,
-    grp TEXT NOT NULL,
-    critical INTEGER NOT NULL CHECK (critical IN (0, 1)),
     op TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_at INTEGER NOT NULL,
     at INTEGER NOT NULL
   ) STRICT`,
   "CREATE INDEX outbox_due ON outbox (next_at, seq)",
-  "CREATE INDEX outbox_by_pr ON outbox (pr, critical, seq)",
-  "CREATE INDEX outbox_by_group ON outbox (grp, seq)",
+  "CREATE INDEX outbox_by_pr ON outbox (pr, seq)",
+
+  // A PR the queue let go without its membership labels written, GitHub refusing them past the
+  // lane's bound: it is not taken in again at `head` until its `label` comes off, a new head, or
+  // a person labels it again.
+  `CREATE TABLE parked (
+    pr INTEGER PRIMARY KEY,
+    trunk TEXT NOT NULL,
+    head TEXT NOT NULL,
+    label TEXT NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`,
 
   // Since when the job of a PR has been failing on errors outside it.
   `CREATE TABLE job_errors (

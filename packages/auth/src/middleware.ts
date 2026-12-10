@@ -29,7 +29,7 @@ export class CallerMiddleware extends HttpApiMiddleware.Service<
           const request = yield* HttpServerRequest.HttpServerRequest;
           const caller = yield* Effect.result(auth.caller(request.headers));
           if (Result.isFailure(caller)) {
-            return toResponse(refusalReply(caller.failure, yield* Clock.currentTimeMillis));
+            return toResponse(yield* refusalReply(caller.failure, yield* Clock.currentTimeMillis));
           }
           return yield* Effect.provideService(endpoint, CurrentCaller, caller.success);
         }),

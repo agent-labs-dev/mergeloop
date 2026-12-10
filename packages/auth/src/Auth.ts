@@ -63,7 +63,7 @@ export interface AuthShape {
 /** A flow that may refuse, answered as the Rust answers its `ApiError`. */
 const answered = <E extends AuthError>(f: (now: number) => Effect.Effect<Reply, E>) =>
   Effect.flatMap(Clock.currentTimeMillis, (now) =>
-    Effect.catch(f(now), (e: E) => Effect.succeed(refusalReply(e, now))),
+    Effect.catch(f(now), (e: E) => refusalReply(e, now)),
   );
 
 const at = <A, E>(f: (now: number) => Effect.Effect<A, E>) =>

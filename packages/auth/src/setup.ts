@@ -124,7 +124,7 @@ export const manifestCallback = (
 ): Effect.Effect<Reply> => {
   const q = fields(query, ["code", "state"]);
   if ("duplicate" in q) {
-    return Effect.succeed(refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now));
+    return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
   }
   return Effect.gen(function* () {
     const code = q.code;

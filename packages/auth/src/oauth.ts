@@ -17,6 +17,7 @@ import { redeem } from "./codes.ts";
 import { NAME_MAX } from "./constants.ts";
 import { base64url, decodeBase64url, randomToken } from "./crypto.ts";
 import type { Deps } from "./deps.ts";
+import { AuthInternal } from "./errors.ts";
 import {
   badForm,
   badJson,
@@ -116,7 +117,7 @@ export const register = (body: unknown, now: number): Effect.Effect<Reply> =>
   Effect.gen(function* () {
     const decoded = yield* Effect.result(Schema.decodeUnknownEffect(Registration)(body));
     if (Result.isFailure(decoded)) {
-      return refusalReply(badJson(decoded.failure.message.split("\n")[0] ?? ""), now);
+      return yield* refusalReply(badJson(decoded.failure.message.split("\n")[0] ?? ""), now);
     }
     const r = decoded.success;
     if (r.redirect_uris.length === 0 || !r.redirect_uris.every(redirectAllowed)) {
@@ -162,7 +163,7 @@ export const authorize = (d: Deps, query: URLSearchParams, now: number): Effect.
     "code_challenge_method",
   ]);
   if ("duplicate" in q) {
-    return Effect.succeed(refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now));
+    return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
   }
   // Without a redirect to trust, the error is the browser's to show.
   const redirectUri = q.redirect_uri;
@@ -198,8 +199,10 @@ export const authorize = (d: Deps, query: URLSearchParams, now: number): Effect.
 export const token = (d: Deps, form: URLSearchParams, now: number): Effect.Effect<Reply> =>
   Effect.gen(function* () {
     const f = fields(form, ["grant_type", "code", "code_verifier"]);
-    if ("duplicate" in f) return refusalReply(badForm(`duplicate field \`${f.duplicate}\``), now);
-    if (f.grant_type === undefined) return refusalReply(badForm("missing field `grant_type`"), now);
+    if ("duplicate" in f)
+      return yield* refusalReply(badForm(`duplicate field \`${f.duplicate}\``), now);
+    if (f.grant_type === undefined)
+      return yield* refusalReply(badForm("missing field `grant_type`"), now);
     if (f.grant_type !== "authorization_code") {
       return oauthError("unsupported_grant_type", "Only authorization_code.");
     }
@@ -208,11 +211,12 @@ export const token = (d: Deps, form: URLSearchParams, now: number): Effect.Effec
     }
     const redeemed = yield* Effect.result(redeem(d, f.code, f.code_verifier, now));
     if (Result.isFailure(redeemed)) {
+      // A 500 whatever failed, as the Rust answers here.
       const e = redeemed.failure;
-      yield* Effect.logError("MCP token error").pipe(
-        Effect.annotateLogs({ error: e._tag === "AuthInternal" ? e.reason : e._tag }),
+      return yield* refusalReply(
+        e._tag === "AuthInternal" ? e : new AuthInternal({ reason: e._tag }),
+        now,
       );
-      return text(500, "internal error");
     }
     return Option.match(redeemed.success, {
       onNone: () => oauthError("invalid_grant", "This sign-in expired, or was used."),

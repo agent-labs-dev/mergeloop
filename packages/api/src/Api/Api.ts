@@ -552,6 +552,15 @@ export const RepoUpdateView: Schema.Codec<RepoUpdateView> = Schema.Struct({
   failed: Schema.NullOr(Schema.String),
 });
 
+/** `SetRepo`. */
+export const SetRepo = Schema.Struct({ enabled: optional(Schema.Boolean) });
+
+/** `QueuePull`. */
+export const QueuePull = Schema.Struct({ priority: optional(Schema.Boolean) });
+
+/** `SetSecret`. */
+export const SetSecret = Schema.Struct({ value: Schema.String });
+
 /** `days`, `repo` and `author` of `HistoryQuery`: what a stats route reads of it. */
 export const DAYS = U32Param;
 
@@ -678,7 +687,7 @@ export class ReposGroup extends group(
   tool(
     HttpApiEndpoint.put("setRepo", "/api/w/:id/repos/:owner/:name", {
       params: WorkspaceRepoParams,
-      payload: Schema.Struct({ enabled: optional(Schema.Boolean) }),
+      payload: SetRepo,
       success: NoContent,
     }).middleware(CallerMiddleware),
     {
@@ -709,7 +718,7 @@ export class PullsGroup extends group(
   tool(
     HttpApiEndpoint.put("queuePull", "/api/w/:id/repos/:owner/:name/pulls/:number/queue", {
       params: WorkspacePullParams,
-      payload: Schema.Struct({ priority: optional(Schema.Boolean) }),
+      payload: QueuePull,
       success: QueuedView,
     }).middleware(CallerMiddleware),
     {
@@ -849,7 +858,7 @@ export class SettingsGroup extends group(
   tool(
     HttpApiEndpoint.put("setApiKey", "/api/w/:id/settings/api-keys/:provider", {
       params: { ...WorkspaceParams, provider: RepoSegment },
-      payload: Schema.Struct({ value: Schema.String }),
+      payload: SetSecret,
       success: SettingsView,
     }).middleware(CallerMiddleware),
     {

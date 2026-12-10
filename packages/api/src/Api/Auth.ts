@@ -24,6 +24,15 @@ export const ManifestForm: Schema.Codec<ManifestForm> = Schema.Struct({
   manifest: Schema.String,
 });
 
+/** `Unlock`. */
+export const Unlock = Schema.Struct({ token: Schema.String });
+
+/** `ManifestRequest`. */
+export const ManifestRequest = Schema.Struct({
+  owner: Schema.String,
+  organization: Schema.Boolean,
+});
+
 /** `CodeQuery`: GitHub's answer to a redirect. */
 const CodeQuery = {
   code: Schema.optionalKey(Schema.String),
@@ -43,14 +52,14 @@ export class AuthGroup extends group(
   }),
   exempt(
     HttpApiEndpoint.post("unlock", "/api/setup/unlock", {
-      payload: Schema.Struct({ token: Schema.String }),
+      payload: Unlock,
       success: HttpApiSchema.NoContent,
     }),
     SETUP,
   ),
   exempt(
     HttpApiEndpoint.post("startManifest", "/api/setup/manifest", {
-      payload: Schema.Struct({ owner: Schema.String, organization: Schema.Boolean }),
+      payload: ManifestRequest,
       success: ManifestForm,
     }),
     SETUP,

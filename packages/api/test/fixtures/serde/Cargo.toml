@@ -1,0 +1,15 @@
+# Sends each fixture of `../bodies.jsonl` through the Rust's own types: `views.py` copies them
+# from crates/web/src. Not part of the repo's workspace. Regenerate `../bodies.rust.jsonl` with
+#   CARGO_TARGET_DIR=/tmp/routes-author/target cargo run --offline -q < ../bodies.jsonl > ../bodies.rust.jsonl
+[package]
+name = "serde-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mergepatrol-core = { path = "../../../../../crates/core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

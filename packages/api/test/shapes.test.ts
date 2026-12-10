@@ -1,0 +1,301 @@
+// The shapes, against the Rust's own bytes. `fixtures/bodies.jsonl` holds a body of every route
+// (`fixtures/bodies.py` writes it, and says which rest on a Rust test's assertions and which on
+// the types alone); `fixtures/serde/` sends each through the Rust's own types, copied from
+// `crates/web/src` by `views.py`, into `fixtures/bodies.rust.jsonl`. Invariants:
+//
+// 1. Every route that answers JSON has a body, and every route that takes a JSON body has one.
+// 2. A body the Rust writes, the route's schema reads and writes back to the same bytes: field
+//    names, order, null against absent, number against string, enum spellings. One difference,
+//    marked `differs`: serde writes an integral f64 as `1.0`.
+// 3. A request body the Rust reads, the route's schema reads; one it refuses, the schema refuses.
+// 4. Each view and request with a binding the dashboard holds (`ui/src/api`, ts-rs's of the
+//    Rust's types) has its fields, each optional and nullable as the binding says.
+import { readdirSync } from "node:fs";
+import { describe, expect, it } from "@effect/vitest";
+import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
+import * as Schema from "effect/Schema";
+import * as SchemaAST from "effect/SchemaAST";
+import { routesOf } from "../src/Agent.ts";
+import * as ApiViews from "../src/Api/Api.ts";
+import * as AuthViews from "../src/Api/Auth.ts";
+import * as BillingViews from "../src/Api/Billing.ts";
+import * as BuildsViews from "../src/Api/Builds.ts";
+import * as ChangelogViews from "../src/Api/Changelog.ts";
+import * as NeedViews from "../src/Api/Need.ts";
+import * as ReviewViews from "../src/Api/Review.ts";
+import * as ReviewStatsViews from "../src/Api/ReviewStats.ts";
+import * as Views from "../src/Api/Views.ts";
+import { RoutesApi } from "../src/Routes.ts";
+import * as V1Views from "../src/v1.ts";
+import { ROOT, read } from "./rust.ts";
+
+interface Fixture {
+  readonly route: string;
+  readonly part: "success" | "payload" | "error";
+  readonly type: string;
+  readonly evidence: string;
+  readonly json: string;
+  readonly differs?: string;
+  readonly rust?: string;
+  readonly error?: string;
+}
+
+const FIXTURES: ReadonlyArray<Fixture> = read("packages/api/test/fixtures/bodies.rust.jsonl")
+  .trim()
+  .split("\n")
+  .map((l) => JSON.parse(l));
+
+const ROWS = routesOf(RoutesApi);
+const routeOf = (e: HttpApiEndpoint.Top) => `${e.method} ${e.path}`;
+
+const schemaOf = (f: Fixture): Schema.Codec<unknown, unknown> => {
+  const row = ROWS.find((r) => routeOf(r.endpoint) === f.route);
+  if (row === undefined) throw new Error(`no route ${f.route}`);
+  const e = row.endpoint;
+  const schema =
+    f.part === "success"
+      ? [...e.success][0]
+      : f.part === "error"
+        ? [...e.error][0]
+        : [...e.payload.values()][0]?.schemas[0];
+  if (schema === undefined) throw new Error(`${f.route}: no ${f.part} schema`);
+  return schema as Schema.Codec<unknown, unknown>;
+};
+
+const through = (f: Fixture): string => {
+  const schema = schemaOf(f);
+  return JSON.stringify(
+    Schema.encodeSync(schema)(Schema.decodeUnknownSync(schema)(JSON.parse(f.json))),
+  );
+};
+
+const answersJson = (e: HttpApiEndpoint.Top): boolean =>
+  [...e.success].some((s) => {
+    const ast = s.ast;
+    return (
+      !HttpApiSchema.isNoContent(ast) && HttpApiSchema.getResponseEncodingSchema(s)._tag === "Json"
+    );
+  });
+
+describe("bodies", () => {
+  it("everyRouteThatAnswersOrTakesJsonHasABody", () => {
+    // The probe answers `ok` in the Rust, and MCP's own answer is JSON-RPC (`@mergeloop/mcp`).
+    const skip = new Set(["GET /api/health", "POST /mcp"]);
+    for (const { endpoint } of ROWS) {
+      const route = routeOf(endpoint);
+      if (skip.has(route)) continue;
+      if (answersJson(endpoint)) {
+        expect(
+          FIXTURES.some((f) => f.route === route && f.part === "success"),
+          `${route}: no body`,
+        ).toBe(true);
+      }
+      const payload = [...endpoint.payload.values()][0];
+      if (payload !== undefined && payload.encoding._tag === "Json") {
+        expect(
+          FIXTURES.some((f) => f.route === route && f.part === "payload" && f.error === undefined),
+          `${route}: no request body`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("theRustWroteEveryBodyItReadsBack", () => {
+    // Each fixture of a body the Rust writes is the Rust's own bytes.
+    for (const f of FIXTURES.filter((f) => f.part !== "payload")) {
+      expect(f.error, `${f.route} ${f.type}`).toBeUndefined();
+      expect(f.rust, `${f.route} ${f.type}`).toBe(f.json);
+    }
+  });
+
+  for (const f of FIXTURES.filter((f) => f.part !== "payload")) {
+    it(`aBodyTheRustWritesReadsAndWritesBackByteForByte: ${f.route} ${f.type}`, () => {
+      if (f.differs === undefined) {
+        expect(through(f)).toBe(f.rust);
+      } else {
+        expect(through(f)).toBe((f.rust ?? "").replace('"cost_usd":1.0', '"cost_usd":1'));
+      }
+    });
+  }
+
+  for (const f of FIXTURES.filter((f) => f.part === "payload")) {
+    it(`aRequestTheRust${f.error === undefined ? "Reads" : "RefusesIsRefused"}: ${f.route} ${f.json}`, () => {
+      const schema = schemaOf(f);
+      const decoded = Schema.decodeUnknownExit(schema)(JSON.parse(f.json));
+      expect(decoded._tag, f.error ?? "").toBe(f.error === undefined ? "Success" : "Failure");
+    });
+  }
+});
+
+/** A binding's fields: name, optional, nullable, and its type's kind. */
+type Binding =
+  | { readonly kind: "enum"; readonly values: ReadonlyArray<string> }
+  | {
+      readonly kind: "object";
+      readonly fields: ReadonlyArray<{
+        readonly name: string;
+        readonly optional: boolean;
+        readonly nullable: boolean;
+        readonly type: string;
+      }>;
+    };
+
+const BINDINGS = `${ROOT}ui/src/api`;
+const BOUND = new Set(readdirSync(BINDINGS).map((f) => f.replace(/\.ts$/, "")));
+
+/** `ui/src/api/<name>.ts`, as ts-rs writes it. */
+const binding = (name: string): Binding => {
+  const src = read(`ui/src/api/${name}.ts`).replace(/\/\*\*[\s\S]*?\*\//g, "");
+  const body = (new RegExp(`export type ${name} = ([\\s\\S]*);`).exec(src)?.[1] ?? "").trim();
+  if (!body.startsWith("{")) {
+    return { kind: "enum", values: [...body.matchAll(/"([^"]*)"/g)].map((m) => m[1] as string) };
+  }
+  const fields: Array<{ name: string; optional: boolean; nullable: boolean; type: string }> = [];
+  let depth = 0;
+  let current = "";
+  for (const c of body.slice(1, body.lastIndexOf("}"))) {
+    if ("<{(".includes(c)) depth++;
+    if (">})".includes(c)) depth--;
+    if (c === "," && depth === 0) {
+      const m = /^\s*(\w+)(\?)?:\s*([\s\S]*)$/.exec(current);
+      if (m !== null) {
+        const type = (m[3] as string).trim();
+        fields.push({
+          name: m[1] as string,
+          optional: m[2] === "?",
+          nullable: / \| null$/.test(type),
+          type: type.replace(/ \| null$/, ""),
+        });
+      }
+      current = "";
+    } else {
+      current += c;
+    }
+  }
+  return { kind: "object", fields };
+};
+
+/** A field's kind, as both sides can say it. */
+const kindOfBinding = (type: string): string => {
+  if (type === "number" || type === "string" || type === "boolean") return type;
+  if (type.startsWith("Array<")) return "array";
+  if (type.startsWith('"') || / \| "/.test(type)) return "enum";
+  if (BOUND.has(type)) return binding(type).kind === "enum" ? "enum" : "object";
+  return "?";
+};
+
+const kindOfAst = (ast: SchemaAST.AST): string => {
+  if (SchemaAST.isUnion(ast)) {
+    const members = ast.types.filter((t) => !SchemaAST.isNull(t) && !SchemaAST.isUndefined(t));
+    if (members.every((t) => SchemaAST.isLiteral(t))) {
+      return members.some((t) => typeof (t as SchemaAST.Literal).literal === "number")
+        ? "number"
+        : "enum";
+    }
+    const kinds = new Set(members.map(kindOfAst));
+    return kinds.size === 1 ? ([...kinds][0] as string) : [...kinds].sort().join("|");
+  }
+  if (SchemaAST.isLiteral(ast)) return "enum";
+  if (SchemaAST.isNumber(ast)) return "number";
+  if (SchemaAST.isString(ast)) return "string";
+  if (SchemaAST.isBoolean(ast)) return "boolean";
+  if (SchemaAST.isArrays(ast)) return "array";
+  if (SchemaAST.isObjects(ast)) return "object";
+  return ast._tag;
+};
+
+const MODULES = {
+  ApiViews,
+  AuthViews,
+  BillingViews,
+  BuildsViews,
+  ChangelogViews,
+  NeedViews,
+  ReviewViews,
+  ReviewStatsViews,
+  Views,
+  V1Views,
+};
+
+/** Every schema the modules export under a name the dashboard has a binding for. */
+const BOUND_SCHEMAS = Object.values(MODULES).flatMap((m) =>
+  Object.entries(m).flatMap(([name, value]) =>
+    BOUND.has(name) && Schema.isSchema(value) ? [{ name, schema: value as Schema.Top }] : [],
+  ),
+);
+
+/** The request bodies: serde's `Deserialize` only. */
+const REQUESTS = new Set([
+  "SetRepo",
+  "QueuePull",
+  "SetSecret",
+  "ClaimBuild",
+  "HeartbeatBuild",
+  "ReleaseBuild",
+  "MintBuildToken",
+  "OpenBuildPr",
+  "ReportBuild",
+  "SetReviewSettings",
+  "Unlock",
+  "ManifestRequest",
+]);
+
+describe("bindings", () => {
+  it("theBoundSchemasAreMostOfTheDashboards", () => {
+    // ts-rs binds what the dashboard reads; the rest are the session's, which auth owns.
+    const missing = [...BOUND].filter((b) => !BOUND_SCHEMAS.some((s) => s.name === b)).sort();
+    // The session's views are `@mergeloop/auth`'s; the queries' and the bare enums' are inline.
+    expect(missing).toEqual([
+      "AnalyticsView",
+      "AppView",
+      "GetBuildTask",
+      "ListBuilds",
+      "SessionStatus",
+      "SessionView",
+      "StandingView",
+      "TokenScope",
+      "UserView",
+      "WorkspaceView",
+    ]);
+  });
+
+  for (const { name, schema } of BOUND_SCHEMAS) {
+    it(`eachViewHasItsBindingsFields: ${name}`, () => {
+      const b = binding(name);
+      const ast = SchemaAST.toEncoded(schema.ast);
+      if (b.kind === "enum") {
+        expect(SchemaAST.isUnion(ast) || SchemaAST.isLiteral(ast), name).toBe(true);
+        const literals = SchemaAST.isUnion(ast)
+          ? ast.types.map((t) => (t as SchemaAST.Literal).literal)
+          : [(ast as SchemaAST.Literal).literal];
+        expect(literals, name).toEqual(b.values);
+        return;
+      }
+      expect(SchemaAST.isObjects(ast), name).toBe(true);
+      const props = (ast as SchemaAST.Objects).propertySignatures;
+      expect(props.map((p) => String(p.name)).sort(), name).toEqual(
+        b.fields.map((f) => f.name).sort(),
+      );
+      for (const f of b.fields) {
+        const p = props.find((x) => String(x.name) === f.name);
+        if (p === undefined) continue;
+        const where = `${name}.${f.name}`;
+        const optional = p.type.context?.isOptional === true;
+        const nullable = SchemaAST.isUnion(p.type) && p.type.types.some((t) => SchemaAST.isNull(t));
+        if (REQUESTS.has(name)) {
+          // serde reads an `Option` from a missing key and from `null` both: a request schema
+          // takes at least what the dashboard sends.
+          if (f.optional) expect(optional, `${where} optional`).toBe(true);
+          if (f.nullable) expect(nullable, `${where} nullable`).toBe(true);
+        } else {
+          expect(optional, `${where} optional`).toBe(f.optional);
+          expect(nullable, `${where} nullable`).toBe(f.nullable);
+        }
+        const kind = kindOfBinding(f.type);
+        if (kind === "?" || f.type.includes(" | ")) continue;
+        expect(kindOfAst(p.type), where).toBe(kind);
+      }
+    });
+  }
+});

@@ -111,6 +111,22 @@ const BuildParams = { id: InstallationId, build: U64Param };
 
 const CLAIM = { claim: U64, daemon: optional(Schema.String) };
 
+/** `ClaimBuild`. */
+export const ClaimBuild = Schema.Struct({ daemon: optional(Schema.String) });
+/** `HeartbeatBuild`. */
+export const HeartbeatBuild = Schema.Struct({ ...CLAIM, stage: optional(BuildStageView) });
+/** `ReleaseBuild`. */
+export const ReleaseBuild = Schema.Struct({ ...CLAIM, stuck: optional(Schema.String) });
+/** `MintBuildToken`. */
+export const MintBuildToken = Schema.Struct({ ...CLAIM, scope: Schema.Literals(["push", "read"]) });
+/** `OpenBuildPr`. */
+export const OpenBuildPr = Schema.Struct({ ...CLAIM, title: Schema.String, body: Schema.String });
+/** `ReportBuild`. */
+export const ReportBuild = Schema.Struct({
+  ...CLAIM,
+  standing: Schema.Literals(["landing", "waiting", "merged"]),
+});
+
 export class BuildsGroup extends group(
   "builds",
   tool(
@@ -160,7 +176,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("claimBuild", "/api/w/:id/builds/claim", {
       params: WorkspaceParams,
-      payload: Schema.Struct({ daemon: optional(Schema.String) }),
+      payload: ClaimBuild,
       success: Schema.NullOr(ClaimedBuildView),
     }).middleware(CallerMiddleware),
     {
@@ -177,7 +193,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("heartbeatBuild", "/api/w/:id/builds/:build/heartbeat", {
       params: BuildParams,
-      payload: Schema.Struct({ ...CLAIM, stage: optional(BuildStageView) }),
+      payload: HeartbeatBuild,
       success: BuildView,
     }).middleware(CallerMiddleware),
     {
@@ -212,7 +228,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("releaseBuild", "/api/w/:id/builds/:build/release", {
       params: BuildParams,
-      payload: Schema.Struct({ ...CLAIM, stuck: optional(Schema.String) }),
+      payload: ReleaseBuild,
       success: BuildView,
     }).middleware(CallerMiddleware),
     {
@@ -230,7 +246,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("mintBuildToken", "/api/w/:id/builds/:build/token", {
       params: BuildParams,
-      payload: Schema.Struct({ ...CLAIM, scope: Schema.Literals(["push", "read"]) }),
+      payload: MintBuildToken,
       success: BuildTokenView,
     }).middleware(CallerMiddleware),
     {
@@ -248,7 +264,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("openBuildPr", "/api/w/:id/builds/:build/pr", {
       params: BuildParams,
-      payload: Schema.Struct({ ...CLAIM, title: Schema.String, body: Schema.String }),
+      payload: OpenBuildPr,
       success: BuildView,
     }).middleware(CallerMiddleware),
     {
@@ -267,10 +283,7 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("reportBuild", "/api/w/:id/builds/:build/report", {
       params: BuildParams,
-      payload: Schema.Struct({
-        ...CLAIM,
-        standing: Schema.Literals(["landing", "waiting", "merged"]),
-      }),
+      payload: ReportBuild,
       success: BuildView,
     }).middleware(CallerMiddleware),
     {

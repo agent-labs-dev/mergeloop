@@ -640,14 +640,15 @@ describe("Discovered writes", () => {
       yield* w.setEnabled(1, { repoId: 10, name: name("o1/a") }, Option.some(true), T0);
       yield* w.setEnabled(1, { repoId: 11, name: name("o1/b") }, Option.some(true), T0);
       expect((yield* rows()).map((r) => r.p)).toEqual([null, null]);
-      yield* listing(1, [shown(10, "o1/a", true, false), shown(11, "o1/b", true, true)]);
+      // Only the visibility differs from what the row holds.
+      yield* listing(1, [shown(10, "o1/a", false, false), shown(11, "o1/b", false, true)]);
       expect((yield* rows()).map((r) => r.p)).toEqual([0, 1]);
       yield* w.setEnabled(1, { repoId: 12, name: name("o1/c") }, Option.some(true), T0);
       yield* d.ask([{ installationId: 1, repoId: 12 }], T0);
       yield* d.writeRepository(
         H,
         1,
-        shown(12, "o1/c", true, false),
+        shown(12, "o1/c", false, false),
         first(yield* d.due(T0, 10, 0)),
         T0,
       );
@@ -768,7 +769,9 @@ describe("Discovered writes", () => {
       const typed = (repos: ReadonlyArray<Shown>) =>
         Effect.map(Effect.flip(listing(1, repos)), (e) => e._tag);
       expect(yield* typed([shown(1, "o/a"), shown(1, "o/b")])).toBe("StoreError");
-      expect(yield* typed([shown(1, "o/a"), shown(2, "o/a")])).toBe("StoreError");
+      expect(yield* Effect.flip(listing(1, [shown(1, "o/a"), shown(2, "o/a")]))).toMatchObject({
+        message: expect.stringContaining("listed twice"),
+      });
       expect(yield* typed([shown(0, "o/a")])).toBe("StoreError");
       expect(
         yield* typed(Array.from({ length: MAX_LISTED + 1 }, (_, i) => shown(i + 1, `o/r${i}`))),
@@ -835,6 +838,33 @@ describe("Discovered writes", () => {
       expect(
         yield* d.writeRepository(H, 1, shown(9, "o/z"), first(yield* d.due(T0 + 1, 10, 0)), T0 + 2),
       ).toBe(true);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // From the mutation pass.
+  it.effect("anAccountWrittenAgainUnchangedKeepsItsTime", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* d.writeInstallation(H, account(1), false, Option.none(), [], T0);
+      yield* d.writeInstallation(H, account(1), false, Option.none(), [], T0 + 9);
+      expect(yield* exec("SELECT updated_at FROM workspaces")).toEqual([{ updated_at: T0 }]);
+      yield* d.writeInstallation(H, account(1, "renamed"), false, Option.none(), [], T0 + 10);
+      expect(yield* exec("SELECT updated_at FROM workspaces")).toEqual([{ updated_at: T0 + 10 }]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("anAskAskedAgainWhileItsReadSucceededStartsItsTriesOver", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
+      yield* d.retry(H, first(yield* d.due(T0, 10, 0)), T0 + 1);
+      const asked = first(yield* d.due(T0 + 1, 10, 0));
+      expect(asked.tries).toBe(1);
+      yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + 2);
+      yield* d.settle(H, [asked], T0 + 3);
+      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 1, due: T0 + 4, tries: 0 }]);
     }).pipe(Effect.provide(Services)),
   );
 });

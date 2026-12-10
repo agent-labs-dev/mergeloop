@@ -1,5 +1,57 @@
 # Mutation passes
 
+## Round three
+
+34 mutants: the third review's nine survivors and `R-keys-zero-installation` (withdrawn as
+equivalent, below), as they read on this code, and 24 of the author's on round three's code
+(the streak, the sighting, the first run's App, the rotation and backoff of a read again, a
+refusal as its unit's try). The covering suites ran per mutant (the discovery model at 30 seeds
+× 400 steps). The first run left 2 alive, each a missing test, each now killed. Final: **34
+killed, 0 equivalent**.
+
+Withdrawn from round two: `R-keys-zero-installation` is **not** equivalent. An `UPDATE` that
+matches no rows commits the rest of its batch without the `CHECK (installation > 0)` firing, so
+an ask of installation 0 handed to `writeInstallation`'s kept asks, or to `settle`, would pass.
+Both now refuse it in TypeScript (`keys`, `settling`), killed by
+`anAskOfInstallationZeroIsRefusedWhereverItIsGiven` (`R-keys-zero`, `R-settling-zero`).
+
+| Mutant | Where | Killed by |
+| --- | --- | --- |
+| M11-markGone-no-max | Discovered `markGone` | aClockThatGoesBackDoesNotShortenTheStreak |
+| M16-forget-ask-no-may | Discovered `forget` | forgettingWhatMayNotBeForgottenKeepsItsAsk (fixed test) |
+| M19-askLast-le-grace | Discovered `askLast` | theScanDoesNotAskForAnInstallationWhoseStreakHasRunItsGrace |
+| M24-confirm-bad-name-kept | drain `confirmGone` | aLackingRowWithANameNoRepositoryCouldHaveIsRetired |
+| M31-confirm-ignores-stopping | drain | aRateLimitWhileConfirmingStopsTheRun |
+| M34-repo-stopping-escalates | drain | aRateLimitOnARepositorysSecondTryStops |
+| M36-covered-at-least-one | drain | aRunCarryingNoRepositoryAsksIsAllowed |
+| M44-node-index-gt | Installations | aNullNodeWithNoErrorIsUnknownAndAnErrorPastTheChunkFailsIt |
+| M45-null-node-missing | Installations | aNullNodeWithNoErrorIsUnknown…, aNodeGitHubWillNotResolveKeepsItsConfig |
+| R-keys-zero | Discovered `keys` | anAskOfInstallationZeroIsRefusedWhereverItIsGiven |
+| R-settling-zero | Discovered `settling` | anAskOfInstallationZeroIsRefusedWhereverItIsGiven |
+| W-gap-ignored | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain, model |
+| W-app-ignored | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain |
+| W-forgettable-any-app | Discovered | aStreakOfOneAppForgetsNothingForAnother (added) |
+| W-no-revive | Discovered `sawAlive` | aTooLargeInstallationsRowsComeBackWhenItIsSeenAlive, model |
+| W-revive-twice | Discovered `sawAlive` | aSightingEndsTheStreakAndBringsBackWhatThe404Retired |
+| W-alive-keeps-gone | Discovered `sawAlive` | anInstallationSeenAliveIsNotGoneThoughItsListingFails, model |
+| W-retired-unremembered | Discovered `markGone` | aSightingEndsTheStreak…, aTooLarge… |
+| W-own-settled-when-may | Discovered `markGone` | goneIsRetiredAtOnceAndForgottenOnlyAfterAStreakThroughTheGrace |
+| W-recheck-hourly | Discovered `markGone` | aGoneInstallationIsReadAgainLessOftenAsItsStreakAges |
+| W-forget-any-gen | Discovered `forget` | forgettingKeepsAnAskAskedAgainWhileItRead |
+| W-unclaimed-as-held | Discovered `hold` | oneRunHoldsUntilItLetsGoOrItsTimeEnds, first-run tests |
+| W-release-keeps-holder | Discovered `release` | releaseClearsTheHolder |
+| W-kept-no-try | Discovered keeping | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote, model |
+| W-known-no-states | Discovered `known` | theWorkspacesKnownInstallationsAreWhatItKeepsAnythingOf |
+| D-confirm-skipped | drain `confirmApp` | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing |
+| D-confirm-any-page | drain `confirmApp` | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing |
+| D-no-rotation | drain | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote |
+| D-progress-ignored | drain | the same, model (unconfirmable probe) |
+| D-never-tried | drain | the same, model |
+| D-answered-unsettled | drain | the same |
+| D-refusal-ends-run | drain `own` | aListingThatShowsANameTwice… (store refusal test), aWriteTheStoreRefusesIsItsUnitsTry…, model |
+| D-suspension-unwritten | drain | aSuspendedInstallationsRepositoriesStayButAreOff path, model (convergence) |
+| G-dup-name-ok | Installations | aListingThatShowsANameTwiceFails |
+
 ## Round two
 
 65 mutants over `packages/discovery/src`, `packages/workspace/src/Discovered.ts`,
@@ -84,7 +136,9 @@ drain runs is due after the drain's time, and its installation's ask is not. Kil
 | G-never-too-large              | Installations           | anInstallationTooLargeToReadSaysSoWithItsSize                          |
 | G-error-node-shown             | Installations           | oneUnreadableNodeLeavesTheRestAnswered                                 |
 
-### `R-keys-zero-installation`: `naturals` for `integers(…, 1)` on an ask's installation
+### `R-keys-zero-installation`: withdrawn in round three (not equivalent; see above)
+
+Kept as round two wrote it, for the record:
 
 `Discovered.keys`: an installation id of 0 let through the TypeScript check.
 

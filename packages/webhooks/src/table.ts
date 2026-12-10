@@ -135,16 +135,10 @@ export const pushLeavesConfig = (p: Payload): boolean => {
   const ref = str(p.ref);
   if (def === undefined || ref === undefined) return false;
   if (ref !== `refs/heads/${def}`) return true;
-  return (
-    p.forced === false &&
-    p.created === false &&
-    p.deleted === false &&
-    p.commitCount !== undefined &&
-    p.commitCount > 0 &&
-    p.commitCount < PUSH_COMMITS_CAP &&
-    p.configTouches !== undefined &&
-    p.configTouches.every((t) => t === null)
-  );
+  const plain = p.forced === false && p.created === false && p.deleted === false;
+  const count = p.commitCount ?? 0;
+  const untouched = p.configTouches?.every((t) => t === null) ?? false;
+  return plain && count > 0 && count < PUSH_COMMITS_CAP && untouched;
 };
 
 /** The installation events that ask for the installation to be read again: all GitHub sends. */

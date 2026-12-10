@@ -4,12 +4,20 @@
 // seals it.
 import { User } from "@mergeloop/github";
 import type { Session, SessionKind } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { CHECK_DEADLINE, CHECK_HOLD, MAX_STALE, RECHECK, USER_SESSION } from "./constants.ts";
+import {
+  CHECK_DEADLINE,
+  CHECK_HOLD,
+  MAX_STALE,
+  RECHECK,
+  SAVE_BOUND,
+  USER_SESSION,
+} from "./constants.ts";
 import { hash, randomToken } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { AuthInternal, type AuthLimited, internal } from "./errors.ts";
@@ -85,6 +93,33 @@ export const signedInOf = (session: Session, tokenHash: string): Option.Option<S
       })
     : Option.none();
 
+/** A check's step that ran past the check's budget. */
+const late = () => new AuthInternal({ reason: "the check ran past its budget" });
+
+/**
+ * `self`, ended at the instant `until`: a step of a check. Each step is bounded by the same
+ * instant, so no step, and no write, is later than the budget's end.
+ */
+const within =
+  (until: number) =>
+  <A, E, R>(self: Effect.Effect<A, E | AuthInternal, R>): Effect.Effect<A, E | AuthInternal, R> =>
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      now >= until
+        ? Effect.fail(late())
+        : Effect.timeoutOrElse(self, { duration: until - now, orElse: () => Effect.fail(late()) }),
+    );
+
+/** Whether two sealed values are the same write: a seal draws a fresh nonce each time. */
+const sameSeal = (a: Option.Option<Sealed>, b: Option.Option<Sealed>): boolean =>
+  Option.isSome(a) && Option.isSome(b)
+    ? bytesEqual(a.value.nonce, b.value.nonce) && bytesEqual(a.value.ciphertext, b.value.ciphertext)
+    : Option.isNone(a) && Option.isNone(b);
+
+const bytesEqual = (x: Uint8Array, y: Uint8Array): boolean =>
+  x.length === y.length && x.every((v, i) => v === y[i]);
+
+type Sealed = { readonly nonce: Uint8Array; readonly ciphertext: Uint8Array };
+
 /** The session the token names, checked with GitHub when due. */
 export const sessionOf = (
   d: Deps,
@@ -93,30 +128,45 @@ export const sessionOf = (
 ): Effect.Effect<Option.Option<Session>, AuthInternal | AuthLimited> =>
   Effect.gen(function* () {
     const tokenHash = yield* hash(Redacted.value(token));
-    const found = yield* d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
+    const read = d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
+    const found = yield* read;
     if (Option.isNone(found)) return Option.none();
     if (!checkDue(found.value, now)) return found;
-    // Another request is checking it: this one goes on with what the session has.
-    const claimed = yield* d.sessions
-      .claimCheck(tokenHash, now, now + CHECK_HOLD)
-      .pipe(Effect.mapError(internal));
-    if (!claimed) return stillValid(found.value, now);
-    // A check that finished since this request read the session spent its refresh token: start
-    // from what that check saved.
-    const again = yield* d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
-    if (Option.isNone(again)) return Option.none();
-    if (!checkDue(again.value, now)) return again;
-    const checked = yield* Effect.result(
-      recheck(d, tokenHash, again.value, now).pipe(
-        Effect.timeoutOrElse({
-          duration: CHECK_DEADLINE,
-          orElse: () =>
-            Effect.fail(new AuthInternal({ reason: "the check ran past its deadline" })),
-        }),
+    // The check's budget counts from this instant, the claim's, and so does its hold.
+    const claimAt = yield* Clock.currentTimeMillis;
+    const step = within(claimAt + CHECK_DEADLINE);
+    const claimed = yield* Effect.result(
+      step(
+        d.sessions
+          .claimCheck(tokenHash, claimAt, claimAt + CHECK_HOLD)
+          .pipe(Effect.mapError(internal)),
       ),
     );
-    if (Result.isSuccess(checked)) return Option.some(checked.success);
+    // Another request is checking it, or the claim ran out of time: this one goes on with what
+    // the session has.
+    if (Result.isFailure(claimed) || !claimed.success) return stillValid(found.value, now);
+    // What this check last wrote of the token, or found: what a refusal of it may delete.
+    const progress: { sealed: Option.Option<Sealed> } = { sealed: found.value.github };
+    const checked = yield* Effect.result(
+      Effect.gen(function* () {
+        // A check that finished since this request read the session spent its refresh token:
+        // start from what that check saved.
+        const again = yield* step(read);
+        if (Option.isNone(again)) return Option.none<Session>();
+        if (!checkDue(again.value, claimAt)) return again;
+        progress.sealed = again.value.github;
+        return Option.some(yield* recheck(d, tokenHash, again.value, claimAt, progress));
+      }),
+    );
+    if (Result.isSuccess(checked)) return checked.success;
     if (checked.failure._tag === "GitHubRevoked") {
+      // A session ends for a token GitHub refused only if the store still holds that token:
+      // otherwise another holder won the race, and its token is the live one.
+      const stored = yield* read;
+      if (Option.isSome(stored) && !sameSeal(stored.value.github, progress.sealed)) {
+        yield* Effect.logInfo("GitHub refused a token another check had already replaced");
+        return stillValid(stored.value, now);
+      }
       yield* Effect.logInfo("a session ended: GitHub no longer takes its token");
       yield* d.sessions.delete(tokenHash).pipe(Effect.mapError(internal));
       return Option.none();
@@ -126,7 +176,7 @@ export const sessionOf = (
     yield* Effect.logWarning("could not check a session with GitHub").pipe(
       Effect.annotateLogs({ error: checked.failure._tag }),
     );
-    const now_ = yield* d.sessions.session(tokenHash, now).pipe(Effect.mapError(internal));
+    const now_ = yield* read;
     return Option.flatMap(now_, (s) => stillValid(s, now));
   });
 
@@ -143,69 +193,77 @@ export const currentSession = (
 
 /**
  * Reads the user's installations from GitHub again, refreshing their token first if it would
- * expire before the next check, and saves the session with them for another 30 days.
- * `GitHubRevoked` when GitHub no longer takes the token.
+ * expire before the next check, and saves the session with them for another 30 days, every step
+ * within the budget counted from `claimAt`. `GitHubRevoked` when GitHub no longer takes the
+ * token. `progress` is told of each token it writes.
+ *
+ * A refresh ends `SAVE_BOUND` before the budget, so its save always has that long. A save that
+ * still cannot be made in time leaves the old token stored, which GitHub has just retired: the
+ * next check finds it refused and the user signs in again. It ends; it does not loop.
  */
 export const recheck = (
   d: Deps,
   tokenHash: string,
   session: Session,
-  now: number,
+  claimAt: number,
+  progress: { sealed: Option.Option<Sealed> },
 ): Effect.Effect<Session, User.GitHubRevoked | AuthInternal | AuthLimited> =>
   Effect.gen(function* () {
+    const until = claimAt + CHECK_DEADLINE;
+    const step = within(until);
     const kind = session.kind;
     if (kind._tag !== "User" || Option.isNone(session.github)) {
       return yield* new AuthInternal({
         reason: "only a user session with a GitHub token is checked",
       });
     }
-    const nowSecs = Math.floor(now / 1000);
+    const nowSecs = Math.floor(claimAt / 1000);
     // A key rotation that dropped the key it was sealed with ends the session.
-    const opened = yield* Effect.result(openUserToken(d, tokenHash, session.github.value));
+    const opened = yield* Effect.result(step(openUserToken(d, tokenHash, session.github.value)));
     if (Result.isFailure(opened)) {
       if (opened.failure === "unopenable") return yield* new User.GitHubRevoked();
       return yield* opened.failure;
     }
     let token = opened.success;
     let checked: Session = session;
+    const save = (next: Session) =>
+      step(d.sessions.update(tokenHash, next).pipe(Effect.mapError(internal))).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            progress.sealed = next.github;
+          }),
+        ),
+      );
     // Ahead of the next check, so the token works for requests until then.
     if (User.expired(token, nowSecs + RECHECK / 1000)) {
       if (Option.isNone(token.refreshToken)) return yield* new User.GitHubRevoked();
-      const creds = yield* appCredentials(d);
+      const creds = yield* step(appCredentials(d));
       if (Option.isNone(creds)) return yield* new AuthInternal({ reason: "no GitHub App yet" });
-      const refresh = token.refreshToken.value;
-      const base = checked;
-      // GitHub spent the old refresh token once it answers: the new one is kept before anything
-      // else can fail, and the deadline cannot cut in between.
-      [token, checked] = yield* Effect.uninterruptibleMask((restore) =>
-        restore(User.refreshUserToken(d.http, creds.value, refresh, nowSecs)).pipe(
+      // GitHub spends the old refresh token once it answers: the refresh ends early enough that
+      // the save of the new one always has `SAVE_BOUND`.
+      token = yield* within(until - SAVE_BOUND)(
+        User.refreshUserToken(d.http, creds.value, token.refreshToken.value, nowSecs).pipe(
           Effect.catchTags({
             GitHubRateLimited: (e) => Effect.fail(internal(e)),
             GitHubFailed: (e) => Effect.fail(internal(e)),
             GitHubNotFound: (e) => Effect.fail(internal(e)),
           }),
-          Effect.flatMap((fresh) =>
-            Effect.gen(function* () {
-              const saved: Session = {
-                ...base,
-                github: Option.some(yield* sealToken(d, tokenHash, fresh)),
-              };
-              yield* d.sessions.update(tokenHash, saved).pipe(Effect.mapError(internal));
-              return [fresh, saved] as const;
-            }),
-          ),
         ),
       );
+      checked = { ...checked, github: Option.some(yield* step(sealToken(d, tokenHash, token))) };
+      yield* save(checked);
     }
-    const installations = yield* User.installations(d.http, token.accessToken).pipe(
-      Effect.catchTags({
-        GitHubRateLimited: (e) => Effect.fail(internal(e)),
-        GitHubFailed: (e) => Effect.fail(internal(e)),
-        GitHubNotFound: (e) => Effect.fail(internal(e)),
-        GitHubForbidden: (e) => Effect.fail(internal(e)),
-      }),
+    const installations = yield* step(
+      User.installations(d.http, token.accessToken).pipe(
+        Effect.catchTags({
+          GitHubRateLimited: (e) => Effect.fail(internal(e)),
+          GitHubFailed: (e) => Effect.fail(internal(e)),
+          GitHubNotFound: (e) => Effect.fail(internal(e)),
+          GitHubForbidden: (e) => Effect.fail(internal(e)),
+        }),
+      ),
     );
-    yield* saveWorkspaces(d, installations, now);
+    yield* step(saveWorkspaces(d, installations, claimAt));
     checked = {
       kind: {
         _tag: "User",
@@ -213,12 +271,12 @@ export const recheck = (
         avatarUrl: kind.avatarUrl,
         installations: installations.map((i) => i.id),
       },
-      checkedAt: now,
-      expiresAt: now + USER_SESSION,
+      checkedAt: claimAt,
+      expiresAt: claimAt + USER_SESSION,
       // Sealed again each time, so a key rotation reaches every session in use.
-      github: Option.some(yield* sealToken(d, tokenHash, token)),
+      github: Option.some(yield* step(sealToken(d, tokenHash, token))),
     };
-    yield* d.sessions.update(tokenHash, checked).pipe(Effect.mapError(internal));
+    yield* save(checked);
     return checked;
   });
 

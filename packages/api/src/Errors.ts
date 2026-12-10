@@ -6,10 +6,11 @@
 // A refusal a daemon must tell apart (`Refusal`) rides beside the text only in process, as the
 // Rust's axum extension does: the MCP server reads it from `RefusalSlot` to name it to agents.
 import { type AuthError, refusalReply } from "@mergeloop/auth";
+import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import { Headers, HttpIncomingMessage, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
@@ -64,6 +65,8 @@ export class NotFound extends make("NotFound", 404) {}
 export class MethodNotAllowed extends make("MethodNotAllowed", 405) {}
 /** 409, and every refusal but `may_not_push`. */
 export class Conflict extends make("Conflict", 409) {}
+/** 413: a body past its route's limit. */
+export class PayloadTooLarge extends make("PayloadTooLarge", 413) {}
 /** 415: a body that is not JSON. */
 export class UnsupportedMediaType extends make("UnsupportedMediaType", 415) {}
 /** 422: a JSON body of the wrong shape. */
@@ -97,6 +100,7 @@ export type ApiError =
   | NotFound
   | MethodNotAllowed
   | Conflict
+  | PayloadTooLarge
   | UnsupportedMediaType
   | Unprocessable
   | TooManyRequests
@@ -126,6 +130,8 @@ export const withStatus = (status: number, message: string): ApiError => {
       return new MethodNotAllowed({ message });
     case 409:
       return new Conflict({ message });
+    case 413:
+      return new PayloadTooLarge({ message });
     case 415:
       return new UnsupportedMediaType({ message });
     case 422:
@@ -223,6 +229,7 @@ export const ForbiddenText = schemaOf(Forbidden, 403);
 export const NotFoundText = schemaOf(NotFound, 404);
 export const MethodNotAllowedText = schemaOf(MethodNotAllowed, 405);
 export const ConflictText = schemaOf(Conflict, 409);
+export const PayloadTooLargeText = schemaOf(PayloadTooLarge, 413);
 export const UnsupportedMediaTypeText = schemaOf(UnsupportedMediaType, 415);
 export const UnprocessableText = schemaOf(Unprocessable, 422);
 export const TooManyRequestsText = schemaOf(TooManyRequests, 429);
@@ -244,6 +251,7 @@ export const ErrorSchemas = [
   NotFoundText,
   MethodNotAllowedText,
   ConflictText,
+  PayloadTooLargeText,
   UnsupportedMediaTypeText,
   UnprocessableText,
   TooManyRequestsText,
@@ -261,25 +269,93 @@ const ruleOf = (endpoint: HttpApiEndpoint.Top): BodyRule => {
   if (payload === undefined || endpoint.method === "GET") return undefined;
   if (payload.encoding._tag === "FormUrlEncoded") return "form";
   if (payload.encoding._tag !== "Json") return undefined;
-  const encoded = SchemaAST.toEncoded(payload.schemas[0]?.ast ?? SchemaAST.unknown);
-  // An optional body is `UndefinedOr`, which JSON's codec writes as `null`.
-  return SchemaAST.isUnion(encoded) &&
-    encoded.types.some((t) => SchemaAST.isUndefined(t) || SchemaAST.isNull(t))
-    ? "optionalJson"
-    : "json";
+  // An optional body is one of whose schemas reads no body: JSON's codec reads none as `null`.
+  const none = (ast: SchemaAST.AST): boolean => {
+    const encoded = SchemaAST.toEncoded(ast);
+    return (
+      SchemaAST.isNull(encoded) ||
+      SchemaAST.isUndefined(encoded) ||
+      (SchemaAST.isUnion(encoded) && encoded.types.some((t) => none(t)))
+    );
+  };
+  return payload.schemas.some((schema) => none(schema.ast)) ? "optionalJson" : "json";
 };
 
 /** A content type's `type/subtype`, lowercased, as the `mime` crate reads it. */
-const essence = (contentType: string): string =>
-  (contentType.split(";")[0] ?? "").trim().toLowerCase();
+/** RFC 7230's `tchar`, as the `mime` crate's `is_token` reads a type, a subtype or a name. */
+const isToken = (c: string): boolean => /^[!#$%&'*+\-.^_`|~0-9A-Za-z]$/.test(c);
 
-/** axum's `json_content_type`: `application/json`, or `application/<anything>+json`. */
+/**
+ * A content type as the `mime` crate (0.3) parses it, which axum's `json_content_type` asks:
+ * `type/subtype`, each of token characters and no whitespace, the subtype's suffix after its last
+ * `+` but its first character, then `;`-separated `name=value` parameters. `None` where `mime`
+ * fails. Lowercased, as `mime` keeps it.
+ */
+export const parseMime = (
+  s: string,
+):
+  | { readonly type: string; readonly subtype: string; readonly suffix: string | undefined }
+  | undefined => {
+  const slash = s.indexOf("/");
+  if (slash <= 0 || ![...s.slice(0, slash)].every(isToken)) return undefined;
+  const start = slash + 1;
+  let i = start;
+  let plus: number | undefined;
+  for (; i < s.length; i++) {
+    const c = s[i] as string;
+    if (c === "+" && i > start) plus = i;
+    else if (c === ";" && i > start) break;
+    else if (!isToken(c)) return undefined;
+  }
+  // Parameters: `;`, spaces before a name, `name=` of tokens, a token or a quoted value.
+  let j = i;
+  while (j < s.length) {
+    j++;
+    while (s[j] === " ") j++;
+    if (j >= s.length) break;
+    const name = j;
+    while (j < s.length && isToken(s[j] as string)) j++;
+    if (s[j] !== "=" || j === name) return undefined;
+    j++;
+    if (s[j] === '"') {
+      j++;
+      while (j < s.length && s[j] !== '"') {
+        const code = (s[j] as string).charCodeAt(0);
+        if (code <= 31 || code === 127) return undefined;
+        j++;
+      }
+      if (s[j] !== '"') return undefined;
+      j++;
+    } else {
+      while (j < s.length && isToken(s[j] as string)) j++;
+    }
+    if (j < s.length && s[j] !== ";") return undefined;
+  }
+  const lower = s.slice(0, i).toLowerCase();
+  return {
+    type: lower.slice(0, slash),
+    subtype: lower.slice(start),
+    suffix: plus === undefined ? undefined : lower.slice(plus + 1),
+  };
+};
+
+/** axum's `json_content_type`: an `application/json`, or any `application/<x>+json`. */
 export const isJsonContentType = (contentType: string | undefined): boolean => {
   if (contentType === undefined) return false;
-  const m = /^([^/\s]+)\/([^/\s]+)$/.exec(essence(contentType));
-  if (m === null || m[1] !== "application") return false;
-  return m[2] === "json" || (m[2] as string).endsWith("+json");
+  const mime = parseMime(contentType);
+  return (
+    mime !== undefined &&
+    mime.type === "application" &&
+    (mime.subtype === "json" || mime.suffix === "json")
+  );
 };
+
+/**
+ * axum's `has_content_type` for `Form`: the header starts with `application/x-www-form-urlencoded`,
+ * byte for byte, as it reads it: case and what follows are not looked at.
+ */
+export const isFormContentType = (contentType: string | undefined): boolean =>
+  contentType?.startsWith("application/x-www-form-urlencoded") === true;
 
 export const JSON_CONTENT_TYPE = "Expected request with `Content-Type: application/json`";
 export const FORM_CONTENT_TYPE =
@@ -315,6 +391,36 @@ export const rejection = (
  * and JSON that does not parse (400). A request it would let through goes on; one to an
  * `Option<Json>` route with no content type goes on with no body, which axum reads as `None`.
  */
+const BUFFER = "Failed to buffer the request body: length limit exceeded";
+
+/**
+ * The request's body, as axum buffers it: past the route's limit (`MaxBodySize`, which
+ * `BodyLimit` sets) a 413, as `LengthLimitError` answers. A body that cannot be read at all is a
+ * defect, as a broken connection is.
+ */
+export const bodyText = (
+  request: HttpServerRequest.HttpServerRequest,
+): Effect.Effect<string, PayloadTooLarge> =>
+  Effect.catch(request.text, (e) =>
+    e.reason._tag === "RequestParseError" && e.reason.reason === "BodyTooLarge"
+      ? Effect.fail(new PayloadTooLarge({ message: BUFFER }))
+      : Effect.die(e),
+  );
+
+/**
+ * The request, its content type the one Effect's decoder looks its codec up by, everything else
+ * the client sent kept: before any read, so the body this instance reads is the one it caches.
+ */
+const withContentType = (request: HttpServerRequest.HttpServerRequest, type: string) =>
+  request.modify({ headers: Headers.set(request.headers, "content-type", type) });
+
+/**
+ * What axum's body extractor answers before the handler runs: the content type it needs (415),
+ * a body past its limit (413), JSON that does not parse (400). A request it lets through goes on
+ * as the client sent it, but for its content type, which Effect's decoder must read as JSON's. It
+ * changes with the request's own `modify`, before the body is first read, so the client's
+ * address, protocol and URL stay, and the decoder reads the body this read cached.
+ */
 const checkBody = <E, R>(
   endpoint: HttpApiEndpoint.Top,
   next: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>,
@@ -325,62 +431,80 @@ const checkBody = <E, R>(
     const request = yield* HttpServerRequest.HttpServerRequest;
     const contentType = request.headers["content-type"];
     if (rule === "form") {
-      if (essence(contentType ?? "") !== "application/x-www-form-urlencoded") {
+      if (!isFormContentType(contentType)) {
         return HttpServerResponse.text(FORM_CONTENT_TYPE, { status: 415 });
       }
-      return yield* next;
+      const form = withContentType(request, "application/x-www-form-urlencoded");
+      yield* bodyText(form);
+      return yield* Effect.provideService(next, HttpServerRequest.HttpServerRequest, form);
     }
-    if (contentType === undefined && rule === "optionalJson") {
-      // axum reads `None` and ignores the body: the decoder reads the `null` it writes `None` as.
-      const none = HttpServerRequest.fromWeb(
-        new Request(`http://mergeloop${request.url}`, {
-          method: request.method,
-          headers: { ...request.headers, "content-type": "application/json" },
-          body: "null",
-        }),
-      );
-      return yield* Effect.provideService(next, HttpServerRequest.HttpServerRequest, none);
-    }
-    if (!isJsonContentType(contentType)) {
+    // `Option<Json<T>>` with no content type is `None`: the decoder reads an empty body as it.
+    // Differs: a body sent with no content type is read here, where axum ignores it; the
+    // request is not rebuilt to drop it, so what the client sent stays as sent.
+    const optionalNone = contentType === undefined && rule === "optionalJson";
+    if (!optionalNone && !isJsonContentType(contentType)) {
       return HttpServerResponse.text(JSON_CONTENT_TYPE, { status: 415 });
     }
-    const text = yield* Effect.orDie(request.text);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch (e) {
-      return HttpServerResponse.text(
-        `Failed to parse the request body as JSON: ${(e as Error).message}`,
-        { status: 400 },
-      );
-    }
-    // `Option<Json<T>>` given a body reads a `T` from it: `null` is no struct.
-    if (parsed === null && rule === "optionalJson") {
-      return toResponse(
-        new Unprocessable({
+    const json = withContentType(request, "application/json");
+    const text = yield* bodyText(json);
+    if (!optionalNone) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch (e) {
+        return HttpServerResponse.text(
+          `Failed to parse the request body as JSON: ${(e as Error).message}`,
+          { status: 400 },
+        );
+      }
+      // `Option<Json<T>>` given a body reads a `T` from it: `null` is no struct.
+      if (parsed === null && rule === "optionalJson") {
+        return yield* new Unprocessable({
           message:
             "Failed to deserialize the JSON body into the target type: Expected an object, got null",
-        }),
-      );
+        });
+      }
     }
-    // Effect's decoder picks a body's codec by its exact type: a `+json` axum takes is JSON.
-    // The body is read: the decoder gets it again from a request that holds it.
-    const json = HttpServerRequest.fromWeb(
-      new Request(`http://mergeloop${request.url}`, {
-        method: request.method,
-        headers: { ...request.headers, "content-type": "application/json" },
-        body: text,
-      }),
-    );
     return yield* Effect.provideService(next, HttpServerRequest.HttpServerRequest, json);
   });
+
+/** How large a route's body may be: `DefaultBodyLimit`, 2 MiB unless the route says. */
+export const DEFAULT_BODY_LIMIT = 2 * 1024 * 1024;
+
+/** A route's own body limit, as `DefaultBodyLimit::max` sets one, as GitHub's webhook's 25 MiB. */
+export class MaxBodyBytes extends Context.Service<MaxBodyBytes, number>()(
+  "@mergeloop/api/MaxBodyBytes",
+) {}
+
+/**
+ * Every route's body limit, outermost, so nothing reads a body past it: the route's own
+ * (`MaxBodyBytes`), else axum's default.
+ */
+export class BodyLimit extends HttpApiMiddleware.Service<BodyLimit>()("@mergeloop/api/BodyLimit") {
+  static readonly layer: Layer.Layer<BodyLimit> = Layer.succeed(BodyLimit, (httpEffect, options) =>
+    Effect.provideService(
+      httpEffect,
+      HttpIncomingMessage.MaxBodySize,
+      ByteSize.bytes(
+        BigInt(
+          Option.getOrElse(
+            Context.getOption(options.endpoint.annotations, MaxBodyBytes),
+            () => DEFAULT_BODY_LIMIT,
+          ),
+        ),
+      ),
+    ),
+  );
+}
 
 /**
  * A route's body extractor, before its handler: on every route that reads a body, inside
  * `CallerMiddleware`, as axum runs `Json` and `Form` after `Caller`, so a request with no caller
  * is refused for that first.
  */
-export class Body extends HttpApiMiddleware.Service<Body>()("@mergeloop/api/Body") {
+export class Body extends HttpApiMiddleware.Service<Body>()("@mergeloop/api/Body", {
+  error: [PayloadTooLargeText, UnprocessableText],
+}) {
   static readonly layer: Layer.Layer<Body> = Layer.succeed(Body, (httpEffect, options) =>
     checkBody(options.endpoint, httpEffect),
   );

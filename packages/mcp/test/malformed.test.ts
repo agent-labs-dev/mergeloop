@@ -4,6 +4,7 @@
 // reaches with what it decoded. The Rust's text is axum 0.8.9's (`extract/rejection.rs`, `json.rs`,
 // `form.rs`) and the handlers' of `crates/web/src`.
 import { describe, expect, it } from "@effect/vitest";
+import { OutOfRange } from "@mergeloop/api";
 import * as Effect from "effect/Effect";
 import { app, session } from "./support.ts";
 
@@ -74,6 +75,88 @@ const ROWS: ReadonlyArray<Row> = [
     contentType: "application/vnd.x+json; charset=utf-8",
     body: "{}",
     rust: { reaches: "setRepo", payload: {} },
+  },
+  {
+    name: "jsonEmptySubtypeBeforeTheSuffix",
+    method: "PUT",
+    path: R,
+    contentType: "application/+json",
+    body: "{}",
+    rust: { status: 415, starts: "Expected request with `Content-Type: application/json`" },
+  },
+  // HTTP strips a header value's leading space before either server reads it (`parseMime`'s own
+  // test holds what `mime` makes of one).
+  {
+    name: "jsonLeadingSpaceIsNotSent",
+    method: "PUT",
+    path: R,
+    contentType: " application/json",
+    body: "{}",
+    rust: { reaches: "setRepo", payload: {} },
+  },
+  {
+    name: "jsonSpaceBeforeTheParameters",
+    method: "PUT",
+    path: R,
+    contentType: "application/json ; charset=utf-8",
+    body: "{}",
+    rust: { status: 415, starts: "Expected request with `Content-Type: application/json`" },
+  },
+  {
+    name: "jsonParameterWithNoValue",
+    method: "PUT",
+    path: R,
+    contentType: "application/json; charset",
+    body: "{}",
+    rust: { status: 415, starts: "Expected request with `Content-Type: application/json`" },
+  },
+  {
+    name: "jsonWithParameters",
+    method: "PUT",
+    path: R,
+    contentType: 'application/json;charset=utf-8; q="a b"',
+    body: "{}",
+    rust: { reaches: "setRepo", payload: {} },
+  },
+  {
+    name: "formByItsPrefixAsAxumChecks",
+    method: "POST",
+    path: "/oauth/consent",
+    contentType: "application/x-www-form-urlencodedX",
+    body: "request=r&decision=allow",
+    rust: { reaches: "answer", payload: { request: "r", decision: "allow" } },
+  },
+  {
+    name: "formTypeIsCaseSensitive",
+    method: "POST",
+    path: "/oauth/consent",
+    contentType: "Application/x-www-form-urlencoded",
+    body: "request=r&decision=allow",
+    rust: {
+      status: 415,
+      starts: "Form requests must have `Content-Type: application/x-www-form-urlencoded`",
+    },
+  },
+  {
+    name: "queryBoolIsTrueOrFalseOnly",
+    method: "GET",
+    path: "/api/w/1/builds?mine=1",
+    rust: { status: 400, starts: "Failed to deserialize query string: " },
+  },
+  {
+    name: "queryBoolZero",
+    method: "GET",
+    path: "/api/w/1/builds?mine=0",
+    rust: { status: 400, starts: "Failed to deserialize query string: " },
+  },
+  {
+    name: "queryI64PastTheSafeIntegersBelow",
+    method: "GET",
+    path: "/api/w/1/history?days=7&before=-9007199254740993",
+    rust: {
+      reaches: "history",
+      query: { days: 7, before: new OutOfRange({ digits: "-9007199254740993" }) },
+    },
   },
   {
     name: "jsonWordInTheSubtypeIsNoSuffix",
@@ -214,13 +297,13 @@ const ROWS: ReadonlyArray<Row> = [
     name: "pathPastTheSafeIntegersNamesNoRecord",
     method: "GET",
     path: "/api/w/9007199254740993/lanes",
-    rust: { reaches: "lanes", params: { id: Number.MAX_SAFE_INTEGER } },
+    rust: { reaches: "lanes", params: { id: new OutOfRange({ digits: "9007199254740993" }) } },
   },
   {
     name: "pathU64Max",
     method: "GET",
     path: "/api/w/18446744073709551615/lanes",
-    rust: { reaches: "lanes", params: { id: Number.MAX_SAFE_INTEGER } },
+    rust: { reaches: "lanes", params: { id: new OutOfRange({ digits: "18446744073709551615" }) } },
   },
   {
     name: "pathPrPastU32",
@@ -285,6 +368,26 @@ describe("a malformed request is answered as axum answers it", () => {
       );
     });
   }
+
+  it.effect("aJsonIntegerPastTheSafeIntegersIsRefusedHereTheRustTakesIt", () => {
+    // Differs, and stays: `JSON.parse` has lost the number before a schema sees it, so a `u64` in
+    // a body past 2^53 − 1 is a 422 here, where serde reads it.
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        const res = yield* a.fetch(
+          new Request("http://localhost:8080/api/w/1/builds/3/heartbeat", {
+            method: "POST",
+            headers: { authorization: "Bearer tok", "content-type": "application/json" },
+            body: '{"claim":9007199254740993}',
+          }),
+        );
+        expect(res.status).toBe(422);
+        expect(a.calls).toEqual([]);
+      }),
+    );
+  });
 
   it.effect("withNoCallerTheCallerIsRefusedFirst", () => {
     // axum runs `Caller` before `Json`: a request with neither is refused for the caller.

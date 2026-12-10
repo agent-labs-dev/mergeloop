@@ -4,12 +4,19 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import {
   BadRequest,
   Conflict,
+  isFormContentType,
+  isJsonContentType,
   NotFound,
+  rejection,
   statusOfError,
+  textOf,
   toResponse,
   Unavailable,
   withStatus,
@@ -44,6 +51,40 @@ describe("refusals", () => {
     }
     expect(withStatus(429, "m")._tag).toBe("TooManyRequests");
     expect(withStatus(502, "m")._tag).toBe("BadGateway");
+  });
+
+  it("aContentTypeIsWhatMimeParses", () => {
+    const json = (t: string) => isJsonContentType(t);
+    expect(json("application/json")).toBe(true);
+    expect(json("Application/JSON")).toBe(true);
+    expect(json("application/vnd.api+json")).toBe(true);
+    expect(json("application/x+y+json")).toBe(true);
+    expect(json('application/json; charset=utf-8; q="a b"')).toBe(true);
+    expect(json("application/json;charset=utf-8")).toBe(true);
+    expect(json(" application/json")).toBe(false);
+    expect(json("application/json ")).toBe(false);
+    expect(json("application/json ; charset=utf-8")).toBe(false);
+    expect(json("application/json; charset")).toBe(false);
+    expect(json('application/json; q="a')).toBe(false);
+    expect(json("application/+json")).toBe(false);
+    expect(json("application/x-json")).toBe(false);
+    expect(json("text/x+json")).toBe(false);
+    expect(json("application/")).toBe(false);
+    expect(json("/json")).toBe(false);
+    expect(json("application")).toBe(false);
+    expect(isFormContentType("application/x-www-form-urlencoded; charset=utf-8")).toBe(true);
+    expect(isFormContentType("application/x-www-form-urlencodedX")).toBe(true);
+    expect(isFormContentType("Application/x-www-form-urlencoded")).toBe(false);
+    expect(isFormContentType(" application/x-www-form-urlencoded")).toBe(false);
+  });
+
+  it("aRejectionOfNoKindAxumHasIsAnInternalError", () => {
+    const cause = Effect.runSync(Effect.flip(Schema.decodeUnknownEffect(Schema.String)(1)));
+    const e = rejection(
+      new HttpApiError.HttpApiSchemaError({ kind: "Headers", cause }),
+      HttpApiEndpoint.get("x", "/x") as unknown as HttpApiEndpoint.Top,
+    );
+    expect([e._tag, statusOfError(e), textOf(e)]).toEqual(["Internal", 500, "internal error"]);
   });
 
   it("aRateLimitSaysWholeSecondsAndAtLeastOne", () => {

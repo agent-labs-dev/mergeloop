@@ -46,6 +46,17 @@ test(
       'Bearer resource_metadata="http://localhost:8080/.well-known/oauth-protected-resource/mcp"',
     );
 
+    // A route of the handlers answers from D1, its session view a fresh deployment's: setup is
+    // needed, no one is signed in, no App exists. Nothing is signed in to see it.
+    const session = yield* HttpClient.get(`${url}/api/session`);
+    expect(session.status).toBe(200);
+    expect(yield* session.text).toBe(
+      '{"status":"needs_setup","setup_unlocked":false,"user":null,"app":null,"workspaces":[],"analytics":null,"pricing":null}',
+    );
+    const settings = yield* HttpClient.get(`${url}/api/w/1/settings`);
+    expect(settings.status).toBe(401);
+    expect(yield* settings.text).toBe("sign in first");
+
     // A dev stack serves the dev routes.
     const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });
     const params = { installation: 1, owner: "acme", name: "widgets" };

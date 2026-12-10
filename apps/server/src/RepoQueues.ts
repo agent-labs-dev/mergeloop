@@ -2,6 +2,7 @@ import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RepoKey } from "@mergeloop/core";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -72,7 +73,7 @@ export class RepoQueues extends Context.Service<
     return RepoQueues.of({
       wake: (key) =>
         Effect.gen(function* () {
-          const now = Date.now();
+          const now = yield* Clock.currentTimeMillis;
           const before = yield* status(key);
           const next = {
             ...before,

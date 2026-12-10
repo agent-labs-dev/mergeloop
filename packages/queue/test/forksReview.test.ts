@@ -778,3 +778,174 @@ describe("the review's surviving mutants", () => {
     );
   });
 });
+
+describe("this round's own surviving mutants", () => {
+  // Two events of the trigger in one second: the timeline cannot tell which labelling a pin of that
+  // second is of. Labelled at v0, taken off, pushed and labelled again at v1 in the same second, the
+  // second delivery lost; the author puts v0 back.
+  it.effect("aLabellingTheTimelineCannotTellApartIsNoPin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [];
+        yield* run.labelTime(1, "unlabeled");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.state.pr(1).labels = [];
+        yield* run.labelTime(1, "unlabeled");
+        run.gh.state.push(1, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labelTime(1, "labeled");
+        run.gh.state.push(1, "pr-1-v0");
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // A read whose timeline is behind the pin's labelling: no merge is asked on it.
+  it.effect("aResumedMergeOnAReadBehindThePinsLabellingIsNotAsked", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const before = run.gh.state.pr(1);
+        const old = { ...before, labels: [...before.labels], labelEvents: [...before.labelEvents] };
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [];
+        yield* run.labelTime(1, "unlabeled");
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v0");
+        yield* mergingAt("pr-1-v0");
+        // The next read shows the PR as it was before both.
+        run.gh.state.frozen.set(1, [old, 1, "labeled"]);
+        yield* run.tick();
+        // Not at the intent's head on that read; a job asks for its own later, on reads of its own.
+        expect(run.gh.writes("merge").some(([, head]) => head === "pr-1-v0")).toBe(false);
+      }),
+    );
+  });
+
+  // A queued fork on a read whose timeline is behind its pin keeps its place: the job asks again.
+  it.effect("aQueuedForkOnAReadBehindItsPinKeepsItsPlace", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.pr(1).isDraft = true;
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        const before = run.gh.state.pr(1);
+        const old = { ...before, labels: [...before.labels], labelEvents: [...before.labelEvents] };
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [];
+        yield* run.labelTime(1, "unlabeled");
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(Draft)"]]);
+        run.gh.state.frozen.set(1, [old, 1, "labeled"]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(Draft)"]]);
+        expect(yield* run.kinds(1)).not.toContain("unpinned");
+      }),
+    );
+  });
+
+  // A late `unlabeled` of an earlier labelling leaves the newer pin: it keeps working.
+  it.effect("aLateUnlabeledOfAnEarlierLabellingLeavesTheNewerPin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [];
+        const off = yield* run.labelTime(1, "unlabeled");
+        yield* TestClock.adjust(MIN);
+        run.gh.state.push(1, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v1");
+        yield* run.unlabeled(1, TRIGGER, off);
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v1"]);
+      }),
+    );
+  });
+
+  // Housekeeping: a pin of a PR not labeled goes a day after its labelling.
+  it.effect("aPinOfAPrNotLabeledGoesADayAfterItsLabelling", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.state.pr(1).labels = [];
+        yield* run.tick();
+        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.some("pr-1-v0"));
+        yield* TestClock.adjust(Loop.KEEP_FOR);
+        yield* run.tick();
+        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  const behindFork = () =>
+    webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.behind.push("pr-1-v0");
+          s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    );
+
+  // The pull ref a moment behind the queue's push: the job waits for it, and rebases once.
+  it.effect("aPullRefAMomentBehindThePushIsWaitedFor", () => {
+    const run = behindFork();
+    run.rebase.custom = (job, gh) => {
+      const result = run.rebase.rebase(job, "leave");
+      if (run.rebase.rebases === 1) gh.state.stalePullRefs.set(1, ["pr-1-v0", 2]);
+      return { result };
+    };
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.drain();
+        expect(run.rebase.rebases).toBe(1);
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+        expect(run.gh.writes("merge")).toEqual([[1, "pr-1-r1", "merge"]]);
+      }),
+    );
+  });
+
+  // A pull ref still behind after `PULL_REF_WAIT` is a head that moved, until it catches up.
+  it.effect("aPullRefStillBehindAfterItsWaitIsAHeadMoved", () => {
+    const run = behindFork();
+    run.rebase.custom = (job, gh) => {
+      const result = run.rebase.rebase(job, "leave");
+      if (run.rebase.rebases === 1) gh.state.stalePullRefs.set(1, ["pr-1-v0", 8]);
+      return { result };
+    };
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 5 * MIN);
+        expect(yield* run.kinds(1)).toContain("head-moved");
+      }),
+    );
+  });
+});

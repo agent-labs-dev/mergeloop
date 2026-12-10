@@ -18,6 +18,34 @@ export class QueueStatus extends Schema.Class<QueueStatus>("QueueStatus")({
   ticks: Schema.Int,
 }) {}
 
+/** One check of the store probe. */
+export class ProbeCheck extends Schema.Class<ProbeCheck>("ProbeCheck")({
+  name: Schema.String,
+  ok: Schema.Boolean,
+  detail: Schema.String,
+}) {}
+
+/** A limit the probe found: the largest size that worked, and why the next did not. */
+export const ProbeMeasured = Schema.Struct({
+  max: Schema.Int,
+  /** The search reached its ceiling: the limit is `max` or more. */
+  capped: Schema.Boolean,
+  refusal: Schema.String,
+});
+
+/** What `@mergeloop/store/probe` found in the queue's Durable Object. */
+export class StoreProbe extends Schema.Class<StoreProbe>("StoreProbe")({
+  checks: Schema.Array(ProbeCheck),
+  limits: Schema.Struct({
+    value: ProbeMeasured,
+    row: ProbeMeasured,
+    bound_parameters: ProbeMeasured,
+    statement: ProbeMeasured,
+    statement_100kib: Schema.Boolean,
+    store_row_limit: Schema.Int,
+  }),
+}) {}
+
 const QueueParams = { installation: InstallationId, ...RepoParams };
 
 /** Drives a repo's queue actor by hand. No auth: only a dev stack serves it. */
@@ -33,6 +61,12 @@ export class DevGroup extends HttpApiGroup.make("dev")
     HttpApiEndpoint.get("queue", "/api/dev/installations/:installation/repos/:owner/:name/queue", {
       params: QueueParams,
       success: QueueStatus,
+      error: HttpApiError.ServiceUnavailable,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("storeProbe", "/api/dev/store-probe", {
+      success: StoreProbe,
       error: HttpApiError.ServiceUnavailable,
     }),
   ) {}

@@ -4,6 +4,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { MAX_ROW_BYTES } from "../src/internal.ts";
 import { type ExitQuery, RepoStore } from "../src/RepoStore.ts";
 import type { StoreError } from "../src/StoreError.ts";
 import { exec, HOUR, Stores, T0 } from "./support.ts";
@@ -314,11 +315,11 @@ describe("RepoStore", () => {
     Effect.gen(function* () {
       const store = yield* RepoStore;
       const [lane] = Lane.sync(Lane.emptyLane, [
-        { ...candidate(1), summary: summary({ title: "t".repeat(8_000_000) }) },
+        { ...candidate(1), summary: summary({ title: "t".repeat(MAX_ROW_BYTES + 1) }) },
       ]);
       const e = yield* Effect.flip(store.saveLane("main", lane));
       expect([e._tag, e.table]).toEqual(["StoreError", "lanes"]);
-      expect(e.bytes).toBeGreaterThan(8_000_000);
+      expect(e.bytes).toBeGreaterThan(MAX_ROW_BYTES);
       expect(yield* store.lanes).toEqual([]);
     }).pipe(Effect.provide(Stores)),
   );

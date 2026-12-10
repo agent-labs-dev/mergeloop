@@ -1,12 +1,13 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RepoKey } from "@mergeloop/core";
+import type { ProbeReport } from "@mergeloop/store/probe";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type RepoQueue from "./RepoQueue.ts";
-import { nextAlarm, type RepoQueueState, TICK_AFTER_MS } from "./RepoQueue.ts";
+import { nextAlarm, PROBE_OBJECT, type RepoQueueState, TICK_AFTER_MS } from "./RepoQueue.ts";
 
 /** A repo's queue actor could not be reached or failed to answer: worth a retry. */
 export class QueueUnavailable extends Data.TaggedError("QueueUnavailable")<{
@@ -19,7 +20,7 @@ export class QueueUnavailable extends Data.TaggedError("QueueUnavailable")<{
 // The stub needs no `RuntimeContext` (`makeRpcStub` in @alchemy.run/cloudflare Workers/Rpc.ts);
 // this states what the call really does. Retire it when the stub type stops mirroring them.
 const rpc =
-  (key: RepoKey) =>
+  (key: string) =>
   <A, E>(call: () => Effect.Effect<A, E, RuntimeContext>): Effect.Effect<A, QueueUnavailable> =>
     // `getByName` runs inside the effect, so a stub that cannot be made fails the call too.
     Effect.try({
@@ -27,7 +28,7 @@ const rpc =
       catch: (cause) => cause,
     }).pipe(
       Effect.flatten,
-      Effect.mapError((cause) => new QueueUnavailable({ key: key.toString(), cause })),
+      Effect.mapError((cause) => new QueueUnavailable({ key, cause })),
     );
 
 /** Each repo's queue actor, by its key. */
@@ -36,6 +37,8 @@ export class RepoQueues extends Context.Service<
   {
     readonly wake: (key: RepoKey) => Effect.Effect<RepoQueueState, QueueUnavailable>;
     readonly status: (key: RepoKey) => Effect.Effect<RepoQueueState, QueueUnavailable>;
+    /** Runs the store probe in an object of its own. Dev only: it writes. */
+    readonly probe: Effect.Effect<ProbeReport, QueueUnavailable>;
   }
 >()("@mergeloop/server/RepoQueues") {
   /** One Durable Object per repo, named by `RepoKey.toString()`. */
@@ -43,8 +46,13 @@ export class RepoQueues extends Context.Service<
     Layer.succeed(
       RepoQueues,
       RepoQueues.of({
-        wake: (key) => rpc(key)(() => queues.getByName(key.toString()).wake(key.toString())),
-        status: (key) => rpc(key)(() => queues.getByName(key.toString()).status(key.toString())),
+        wake: (key) =>
+          rpc(key.toString())(() => queues.getByName(key.toString()).wake(key.toString())),
+        status: (key) =>
+          rpc(key.toString())(() => queues.getByName(key.toString()).status(key.toString())),
+        probe: Effect.suspend(() =>
+          rpc(PROBE_OBJECT)(() => queues.getByName(PROBE_OBJECT).probe()),
+        ),
       }),
     );
 
@@ -75,6 +83,7 @@ export class RepoQueues extends Context.Service<
           return next;
         }),
       status,
+      probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "no SQLite in memory" })),
     });
   });
 
@@ -84,6 +93,7 @@ export class RepoQueues extends Context.Service<
     RepoQueues.of({
       wake: (key) => Effect.fail(new QueueUnavailable({ key: key.toString(), cause: "down" })),
       status: (key) => Effect.fail(new QueueUnavailable({ key: key.toString(), cause: "down" })),
+      probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "down" })),
     }),
   );
 }

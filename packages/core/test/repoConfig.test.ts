@@ -678,6 +678,402 @@ agent:
         "label must be a GitHub label: not empty, no commas, no outer spaces",
       );
     });
+
+    describe("matchesTheRustOnWhatAReviewFound", () => {
+      const encode = Schema.encodeSync(C.RepoSettings);
+      type Want =
+        | { readonly ok: object }
+        | { readonly err: string }
+        | { readonly syntaxError: true };
+      /** Each file reads as the Rust reads it: these settings over the defaults, or this error. */
+      const matchesRust = (cases: ReadonlyArray<readonly [string, Want]>) => {
+        for (const [yaml, want] of cases) {
+          const got = read(yaml);
+          if ("ok" in want) {
+            expect(encode(ok(got)), JSON.stringify(yaml)).toEqual({
+              ...encode(defaults()),
+              ...want.ok,
+            });
+          } else if ("err" in want) {
+            errors(yaml, want.err);
+          } else {
+            expect(Result.isFailure(got), JSON.stringify(yaml)).toBe(true);
+          }
+        }
+      };
+
+      it("tabsInsideBlockScalarsAreContent", () => {
+        // Finding 1: libyaml reads a block scalar's lines whole, tabs and all, past its indentation.
+        matchesRust([
+          [
+            "verify:\n  - |\n    if true; then\n    \techo hi\n    fi\n",
+            { ok: { verify: ["if true; then\n\techo hi\nfi\n"] } },
+          ],
+          [
+            "verify:\n  - >\n    if true; then\n    \techo hi\n    fi\n",
+            { ok: { verify: ["if true; then\n\techo hi\nfi\n"] } },
+          ],
+          [
+            "verify:\n  - |2\n    if true; then\n    \techo hi\n    fi\n",
+            { ok: { verify: ["if true; then\n\techo hi\nfi\n"] } },
+          ],
+          ["verify:\n  - |\n    a\n    \t\n    b\n", { ok: { verify: ["a\n\t\nb\n"] } }],
+          [
+            "verify:\n  - |\n    a\n  \tb\n",
+            {
+              err: "found a tab character where an indentation space is expected at line 4 column 3, while scanning a block scalar at line 2 column 5",
+            },
+          ],
+          [
+            "verify:\n  - |\n  \t\n    a\n",
+            {
+              err: "found a tab character where an indentation space is expected at line 3 column 3, while scanning a block scalar at line 2 column 5",
+            },
+          ],
+          [
+            "verify:\n  - |\n    a\n\tb\n",
+            {
+              err: "found a tab character where an indentation space is expected at line 4 column 1, while scanning a block scalar at line 2 column 5",
+            },
+          ],
+          ["label: |-\n  x\n  \ty\n", { ok: { label: "x\n\ty" } }],
+        ]);
+      });
+
+      it("crAndNelBreakLinesAsLibyamlReadsThem", () => {
+        // Finding 2: `\r`, U+0085, U+2028 and U+2029 are line breaks to libyaml; a quoted scalar folds the first two to a space.
+        matchesRust([
+          ['verify: ["a\u0085b", "a\rb"]\n', { ok: { verify: ["a b", "a b"] } }],
+          ["version: 1\rlabel: x\r", { ok: { label: "x" } }],
+          ["\r", { ok: {} }],
+          ["label: a\u0085batch_size: 2\n", { ok: { batch_size: 2, label: "a" } }],
+          ["label: a\u2028batch_size: 2\n", { ok: { batch_size: 2, label: "a" } }],
+          ["label: a\u2029batch_size: 2\n", { ok: { batch_size: 2, label: "a" } }],
+          ['label: "a\u2028b"\n', { ok: { label: "a\u2028b" } }],
+          ['branches: ["\u0085a"]\n', { err: 'branches: " a" is not a branch name' }],
+          ["version: 1\r\nlabel: x\r\n", { ok: { label: "x" } }],
+        ]);
+      });
+
+      it("aLineBreakInsideABlockScalarEndsItsLine", () => {
+        // Finding 2: libyaml rejects these with "could not find expected ':'", whose wording the port does not keep.
+        matchesRust([
+          ["verify:\n  - |\n    a\rb\n", { syntaxError: true }],
+          ["verify:\n  - |\n    a\u0085b\n", { syntaxError: true }],
+          ["verify:\n  - >\n    a\rb\n", { syntaxError: true }],
+        ]);
+      });
+
+      it("continuationLinesAfterAnAnchorOrTagOrLikeAMarker", () => {
+        // Finding 3.
+        matchesRust([
+          ["verify: &v [a,\nb]\n", { ok: { verify: ["a", "b"] } }],
+          ["verify: !!seq [a,\nb]\n", { ok: { verify: ["a", "b"] } }],
+          [
+            'agent:\n  model: &m "hello\nworld"\n',
+            { ok: { agent: { effort: "medium", model: "hello world", provider: "anthropic" } } },
+          ],
+          [
+            'agent:\n  model: !!str "hello\nworld"\n',
+            { ok: { agent: { effort: "medium", model: "hello world", provider: "anthropic" } } },
+          ],
+          [
+            'agent:\n  model: "hello\n---world"\n',
+            { ok: { agent: { effort: "medium", model: "hello ---world", provider: "anthropic" } } },
+          ],
+          [
+            "agent:\n  model: 'hello\n...world'\n",
+            { ok: { agent: { effort: "medium", model: "hello ...world", provider: "anthropic" } } },
+          ],
+        ]);
+      });
+
+      it("anchorAndAliasNamesAreLibyamls", () => {
+        // Findings 4 and 11: a name is ASCII letters, digits, `-` and `_`, and ends at `:`.
+        matchesRust([
+          [
+            "review:\n  bars:\n    &k security: 70\n    *k: 80\n",
+            { ok: { review: { bars: { security: 80 } } } },
+          ],
+          [
+            "label: &a-b_c.d ship\nverify: [*a-b_c.d]\n",
+            {
+              err: "did not find expected alphabetic or numeric character at line 1 column 14, while scanning an anchor at line 1 column 8",
+            },
+          ],
+          [
+            "label: &a:b ship\nverify: [*a:b]\n",
+            { err: "verify[0]: invalid type: map, expected a string at line 2 column 10" },
+          ],
+          [
+            "label: &x ship\nverify: [*x: y]\n",
+            { err: "verify[0]: invalid type: map, expected a string at line 2 column 10" },
+          ],
+        ]);
+      });
+
+      it("anAnchorOrTagBeforeAnEmptyKeyIsTheKeys", () => {
+        // Finding 5.
+        matchesRust([
+          [
+            "review:\n  bars:\n    !security : 70\n",
+            { ok: { review: { bars: { security: 70 } } } },
+          ],
+          [
+            "review:\n  bars:\n    !foo : 70\n",
+            {
+              err: "review.bars: unknown variant `foo`, expected one of `security`, `migrations`, `dependencies`, `public_api`, `other` at line 3 column 5",
+            },
+          ],
+          [
+            "review:\n  bars:\n    &a : 70\n    *a : 80\n",
+            {
+              err: "review.bars: unknown variant ``, expected one of `security`, `migrations`, `dependencies`, `public_api`, `other` at line 3 column 5",
+            },
+          ],
+        ]);
+      });
+
+      it("explicitKeysCloseTheBlockIndentsBeforeThem", () => {
+        // Finding 6.
+        matchesRust([
+          [
+            "agent:\n  effort: high\n? label\n: foo\n \t# comment\n",
+            {
+              ok: {
+                agent: { effort: "high", model: "claude-opus-5-5", provider: "anthropic" },
+                label: "foo",
+              },
+            },
+          ],
+          [
+            "agent:\n  effort: high\nlabel: foo\n \t# comment\n",
+            {
+              ok: {
+                agent: { effort: "high", model: "claude-opus-5-5", provider: "anthropic" },
+                label: "foo",
+              },
+            },
+          ],
+        ]);
+      });
+
+      it("controlCharactersAreRefusedByBytePosition", () => {
+        // Finding 8.
+        matchesRust([
+          ["label: a\u0000b\n", { err: "control characters are not allowed at position 8" }],
+          ['label: "a\u0001b"\n', { err: "control characters are not allowed at position 9" }],
+          ["# c\u007f\nlabel: x\n", { err: "control characters are not allowed at position 3" }],
+          ["label: x\u0080\n", { err: "control characters are not allowed at position 8" }],
+          ["label: x\ufffe\n", { err: "control characters are not allowed at position 8" }],
+          ["label: x\uffff\n", { err: "control characters are not allowed at position 8" }],
+          [
+            "verify:\n  - |\n    a\u000bb\n",
+            { err: "control characters are not allowed at position 19" },
+          ],
+          [
+            "label: \u00e9\u00e9\u0001\n",
+            { err: "control characters are not allowed at position 11" },
+          ],
+          [
+            "label: \ud83d\ude00\u0001\n",
+            { err: "control characters are not allowed at position 11" },
+          ],
+          [
+            "verify: [a, b\n# \u0007\n",
+            { err: "control characters are not allowed at position 16" },
+          ],
+          ["label: x\u0085\n", { ok: { label: "x" } }],
+        ]);
+      });
+
+      it("directivesLibyamlsParserRefuses", () => {
+        // Finding 10.
+        matchesRust([
+          ["%YAML 1.0\n---\nlabel: x\n", { err: "found incompatible YAML document" }],
+          ["%YAML 1.3\n---\nlabel: x\n", { err: "found incompatible YAML document" }],
+          ["%YAML 2.0\n---\nlabel: x\n", { err: "found incompatible YAML document" }],
+          ["%YAML 1.2\n---\nlabel: x\n", { ok: { label: "x" } }],
+          [
+            "%YAML 1.1\n%YAML 1.1\n---\nlabel: x\n",
+            { err: "found duplicate %YAML directive at line 2 column 1" },
+          ],
+          [
+            "%TAG !a! tag:x,1:\n%TAG !a! tag:y,1:\n---\nlabel: x\n",
+            { err: "found duplicate %TAG directive at line 2 column 1" },
+          ],
+          [
+            "%TAG ! tag:x,1:\n%YAML 1.3\n---\nlabel: x\n",
+            { err: "found incompatible YAML document at line 2 column 1" },
+          ],
+          ["%TAG !! tag:x,1:\n---\nlabel: x\n", { ok: { label: "x" } }],
+        ]);
+      });
+
+      it("deserializesWhatParsedBeforeASyntaxError", () => {
+        // serde_yaml reads the events before a syntax error, so an error in them comes first.
+        matchesRust([
+          [
+            'batch_size: !<tag:yaml.org,2002:str> 1_000\nlabel: "\\U00110000"\n',
+            { err: 'batch_size: invalid type: string "1_000", expected usize at line 1 column 13' },
+          ],
+          [
+            "fix_ci: { enabled: no, attempts: 2 # c }\nversion: 0x1\n",
+            {
+              err: 'fix_ci.enabled: invalid type: string "no", expected a boolean at line 1 column 20',
+            },
+          ],
+          [
+            "review:\n  bars: { other: 101 }\nverify: [a,\nb\n",
+            { err: "review.bars: 101 is not a percent from 50 to 100 at line 2 column 9" },
+          ],
+          [
+            'batch_size: 2\nlabel: "\\U00110000"\n',
+            {
+              err: "found invalid Unicode character escape code at line 2 column 11, while parsing a quoted scalar at line 2 column 8",
+            },
+          ],
+          [
+            "Label: 1\nbranches: []\n agent:\n provider: ~\n",
+            {
+              err: "unknown field `Label`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+            },
+          ],
+        ]);
+      });
+
+      it("aKeyWhereLibyamlAllowsNoneIsAPlainValue", () => {
+        // `a: b: c` and `--- a: b`: libyaml emits `b` and `a` as values, then fails at the `:` after them.
+        matchesRust([
+          [
+            "review:  enabled: on\nlabel: x\n",
+            {
+              err: 'review: invalid type: string "enabled", expected struct ReviewOverrides at line 1 column 10',
+            },
+          ],
+          [
+            "--- review: {}\nversion: 2\n",
+            { err: 'invalid type: string "review", expected struct RepoConfig at line 1 column 5' },
+          ],
+          [
+            "---\tverify:\n- x\n",
+            { err: 'invalid type: string "verify", expected struct RepoConfig at line 1 column 5' },
+          ],
+          [
+            "label: &a ship\nversion: *a:\n",
+            { err: 'version: invalid type: string "ship", expected u32 at line 1 column 8' },
+          ],
+        ]);
+      });
+
+      it("libyamlHoldsBackAPossibleKeyUntilItsLineEnds", () => {
+        // A scanner error on the next line comes before the value that ends this one.
+        matchesRust([
+          [
+            "review: { enabled: 'true' }\n\tlabel: x\n",
+            {
+              err: 'review.enabled: invalid type: string "true", expected a boolean at line 1 column 20',
+            },
+          ],
+          [
+            "batch_size: .inf#c\n\tx\n",
+            {
+              err: "found a tab character that violates indentation at line 2 column 1, while scanning a plain scalar at line 1 column 13",
+            },
+          ],
+          [
+            "fix_ci:\n  attempts: true\n\tx: 1\n",
+            {
+              err: "found a tab character that violates indentation at line 3 column 1, while scanning a plain scalar at line 2 column 13",
+            },
+          ],
+        ]);
+      });
+
+      it("anotherNodeAfterTheRootIsASecondDocument", () => {
+        // libyaml ends the first document where its root node ends.
+        matchesRust([
+          [
+            "{ batch_size: 2 }\nagent: {}\n",
+            { err: "deserializing from YAML containing more than one document is not supported" },
+          ],
+          [
+            " fix_ci:\n  enabled: true\nbranches: [dev]\n",
+            { err: "deserializing from YAML containing more than one document is not supported" },
+          ],
+          [
+            "{ batch_size: 1.0 }\nagent: {}\n",
+            {
+              err: "batch_size: invalid type: floating point `1.0`, expected usize at line 1 column 15",
+            },
+          ],
+          [
+            "---\n%YAML 1.2\n---\nbatch_size: 2\n",
+            { err: "deserializing from YAML containing more than one document is not supported" },
+          ],
+          [
+            "label: x\n%YAML 1.2\n---\nbatch_size: 2\n",
+            { err: "deserializing from YAML containing more than one document is not supported" },
+          ],
+        ]);
+      });
+
+      it("aCommentRightAfterATokenIsAComment", () => {
+        // libyaml takes `#` as a comment wherever a token may start.
+        matchesRust([
+          ["verify:\n   - |#-\n       echo hi\n", { ok: { verify: ["echo hi\n"] } }],
+          ["verify:\n- 'echo \"hi\"'#c#c\n", { ok: { verify: ['echo "hi"'] } }],
+          ["verify: [a]#c\n", { ok: { verify: ["a"] } }],
+        ]);
+      });
+
+      it("aByteOrderMarkStartingALineIsSkipped", () => {
+        // Not the first char: libyaml skips one that starts a line, a column on.
+        matchesRust([
+          ["agent:\n\ufeff  effort: medium\n", { ok: {} }],
+          ["{ verify: [] }\n\ufeff", { ok: {} }],
+          ["version: 1\n\ufeff", { ok: {} }],
+        ]);
+      });
+
+      it("anAliasEndedByAColonBeforeALineStartingWithATag", () => {
+        // `*a:`, then a tag that starts the next line.
+        matchesRust([
+          [
+            "x: *a:\n!--- x\n",
+            {
+              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+            },
+          ],
+          [
+            "x: &a 70\nreview:\n  require_resolved: *a:\n  depth: quick\n!--- x\n",
+            {
+              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+            },
+          ],
+        ]);
+      });
+
+      it("oneLeadingByteOrderMarkIsNoPartOfTheFile", () => {
+        // On purpose unlike the Rust, which reads it as a column of line 1 and a file of more
+        // lines as two documents.
+        for (const yaml of [
+          "label: x\nbatch_size: 2\n",
+          "---\nversion: 1\nlabel: x\n",
+          "batch_size: bad\n",
+          "label: x\n batch_size: 2\n",
+        ]) {
+          expect(read(`\ufeff${yaml}`), yaml).toEqual(read(yaml));
+        }
+        expect(ok(read("\ufefflabel: x\nbatch_size: 2\n")).batch_size).toBe(2);
+        errors(
+          "\ufeffbatch_size: bad\n",
+          'batch_size: invalid type: string "bad", expected usize at line 1 column 13',
+        );
+        // A second one starts the line after the first, where libyaml skips one.
+        expect(ok(read("\ufeff\ufeffversion: 1\n"))).toEqual(defaults());
+      });
+    });
   });
 
   describe("writesYamlAsSerdeYamlDoes", () => {

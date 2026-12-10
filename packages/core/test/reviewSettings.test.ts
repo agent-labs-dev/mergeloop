@@ -103,6 +103,16 @@ describe("reviewSettings", () => {
     expect(() => overridesFromJson(`{"enabled":true,"bar":{}}`)).toThrow(/unknown field `bar`/);
   });
 
+  it("barsEncodeAnyPercentAndQuoteBadTextAsRustDebugDoes", () => {
+    // `From<Bar> for BarText` cannot fail: only reading checks the range.
+    expect(Schema.encodeSync(S.Bar)(S.barFrom(40))).toBe(40);
+    expect(Schema.encodeSync(S.Bar)(S.barFrom(200))).toBe(200);
+    const decode = Schema.decodeUnknownSync(S.Bar);
+    expect(() => decode("\u0000")).toThrow('"\\0" is not a percent or `always_ask`');
+    expect(() => decode("\u200b")).toThrow('"\\u{200b}" is not a percent or `always_ask`');
+    expect(() => decode('a"\\\t')).toThrow('"a\\"\\\\\\t" is not a percent or `always_ask`');
+  });
+
   it("barsAreU8PercentsFromFiftyToAHundredOrAlwaysAsk", () => {
     const decode = Schema.decodeUnknownSync(S.Bar);
     expect(decode(50)).toEqual(S.barFrom(50));

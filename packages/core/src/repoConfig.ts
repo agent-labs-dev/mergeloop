@@ -5,9 +5,11 @@
 // Customers' repos hold these files, and the dashboard writes them, so the YAML is read and
 // written as `serde_yaml` 0.9 does: the `yaml` package only parses the text into nodes, and the
 // typing of each scalar, every deserialization error and the writing below follow serde_yaml and
-// libyaml's emitter. Where libyaml's scanner accepts or rejects what the `yaml` package does not
-// (tabs, under-indented continuation lines, a leading `...`), `libyamlScanError` and
-// `indentContinuations` bring it back in line; a syntax error's own wording is the `yaml`
+// libyaml's emitter. Where libyaml reads the text otherwise than the `yaml` package (line breaks,
+// control chars, tabs, anchor names, comments, under-indented continuation lines, directives,
+// where a document ends), `libyamlBreaks`, `libyamlSpacing`, `indentContinuations` and
+// `libyamlScanError` bring it back in line, and serde_yaml's errors come in its order: what parsed
+// before a syntax error is read first. A syntax error's own wording is mostly the `yaml`
 // package's. The JSON forms (`RepoSettings`, `WorkspaceDefaults`) are serde's.
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -42,7 +44,7 @@ import {
 } from "./reviewSettings.ts";
 import { U32, U64 } from "./serde.ts";
 import type { SpendTask } from "./spend.ts";
-import { lines, trim } from "./str.ts";
+import { debugStr, lines, trim } from "./str.ts";
 
 const Provider = ProviderMod.Provider;
 type Provider = ProviderMod.Provider;
@@ -523,44 +525,6 @@ const settingsLines = (file: string): Array<string> =>
     return t !== "" && !t.startsWith("#") && t !== "version: 1";
   });
 
-/**
- * Rust's `{:?}` of a `str`: quoted, with `\0 \t \r \n \\ \"` escaped, and as `\u{hex}` every
- * other char Rust does not print: controls, format and private-use chars, unassigned code points,
- * separators other than the space, and grapheme extenders.
- */
-const debugStr = (s: string): string => {
-  let out = '"';
-  for (const c of s) {
-    const cp = c.codePointAt(0) ?? 0;
-    switch (c) {
-      case "\0":
-        out += "\\0";
-        break;
-      case "\t":
-        out += "\\t";
-        break;
-      case "\r":
-        out += "\\r";
-        break;
-      case "\n":
-        out += "\\n";
-        break;
-      case "\\":
-        out += "\\\\";
-        break;
-      case '"':
-        out += '\\"';
-        break;
-      default:
-        out +=
-          c !== " " && /[\p{C}\p{Zl}\p{Zp}\p{Zs}\p{Grapheme_Extend}]/u.test(c)
-            ? `\\u{${cp.toString(16)}}`
-            : c;
-    }
-  }
-  return `${out}"`;
-};
-
 // ---------------------------------------------------------------------------------------------
 // Reading: serde_yaml 0.9's `from_str::<Option<RepoConfig>>`.
 //
@@ -654,7 +618,9 @@ type Node =
       readonly mark: Mark;
     }
   | { readonly kind: "alias"; readonly target: Node | undefined; readonly mark: Mark }
-  | { readonly kind: "void"; readonly mark: Mark };
+  | { readonly kind: "void"; readonly mark: Mark }
+  /** Where libyaml's events stop at a syntax error: serde_yaml reads up to it, then fails with it. */
+  | { readonly kind: "broken"; readonly error: YamlError; readonly mark: Mark };
 
 /** A serde_yaml error. `message` ones take the position of the value they came from. */
 class YamlError extends Error {
@@ -924,6 +890,8 @@ const invalidTypeOf = (node: Node, expected: string): YamlError => {
     case "alias":
     case "void":
       return EOF();
+    case "broken":
+      return node.error;
   }
 };
 
@@ -968,6 +936,7 @@ const nest = (node: Node, ctx: Ctx): Ctx => {
 
 /** `deserialize_str`: any scalar, as written. `visit` may refuse it with a message. */
 const deStr = <T>(node: Node, ctx: Ctx, expected: string, visit: (s: string) => T): T => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deStr(target, next, expected, visit);
@@ -985,6 +954,7 @@ const plainOrTaggedLiteral = (tag: string, node: Node & { readonly kind: "scalar
   node.style === "plain" || (node.style === "literal" && node.tag === tag && !ctx.tagged);
 
 const deBool = (node: Node, ctx: Ctx): boolean => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deBool(target, next);
@@ -1000,6 +970,7 @@ const deBool = (node: Node, ctx: Ctx): boolean => {
 
 /** `deserialize_u64` into an unsigned type of `max`, named `expected`. */
 const deUnsigned = (node: Node, ctx: Ctx, expected: string, max: bigint): bigint => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deUnsigned(target, next, expected, max);
@@ -1030,6 +1001,8 @@ const deUsize = (node: Node, ctx: Ctx): number => {
 /** `deserialize_option`: `~`, `null` and the empty plain scalar are `None`. */
 const deOption = <T>(node: Node, ctx: Ctx, some: (node: Node, ctx: Ctx) => T): T | undefined => {
   switch (node.kind) {
+    case "broken":
+      throw node.error;
     case "alias": {
       const [target, next] = jump(node, ctx);
       return deOption(target, next, some);
@@ -1060,6 +1033,7 @@ const deOption = <T>(node: Node, ctx: Ctx, some: (node: Node, ctx: Ctx) => T): T
 
 /** `deserialize_unit`, as a `!tag` enum's unit variant reads what follows its tag. */
 const deUnit = (node: Node, ctx: Ctx): void => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     deUnit(target, next);
@@ -1092,6 +1066,7 @@ const parseTag = (tag: string | undefined): string | undefined =>
 
 /** `deserialize_enum` of a unit-only enum: a scalar names the variant, or a `!tag` does. */
 const deEnum = <V extends string>(node: Node, ctx: Ctx, variants: ReadonlyArray<V>): V => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deEnum(target, next, variants);
@@ -1124,6 +1099,7 @@ const deEnum = <V extends string>(node: Node, ctx: Ctx, variants: ReadonlyArray<
 
 /** `deserialize_seq` into a `Vec`. */
 const deSeq = <T>(node: Node, ctx: Ctx, item: (node: Node, ctx: Ctx) => T): Array<T> => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deSeq(target, next, item);
@@ -1156,6 +1132,7 @@ const deMap = (
   key: (node: Node, ctx: Ctx) => string,
   value: (key: string, node: Node, ctx: Ctx) => void,
 ): void => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     deMap(target, next, expected, key, value);
@@ -1223,6 +1200,7 @@ type Content = Visited | { readonly t: "none" } | { readonly t: "seq" } | { read
 
 /** `deserialize_any` into `Content`. */
 const deAny = (node: Node, ctx: Ctx): Content => {
+  if (node.kind === "broken") throw node.error;
   if (node.kind === "alias") {
     const [target, next] = jump(node, ctx);
     return deAny(target, next);
@@ -1433,6 +1411,10 @@ const deRepoConfig = (node: Node, ctx: Ctx): RepoConfig => {
   return c;
 };
 
+/** libyaml's line breaks: `\n`, `\r`, U+0085, U+2028 and U+2029. It reads `\r\n` as one. */
+const isBreakCode = (ch: number): boolean =>
+  ch === 0x0a || ch === 0x0d || ch === 0x85 || ch === 0x2028 || ch === 0x2029;
+
 /** Line and column of `offset` in `text`, as libyaml counts them. */
 const markAt = (text: string, offset: number): Mark => {
   let line = 0;
@@ -1440,7 +1422,7 @@ const markAt = (text: string, offset: number): Mark => {
   for (let i = 0; i < offset && i < text.length; i++) {
     const ch = text.charCodeAt(i);
     if (ch === 0x0d && text.charCodeAt(i + 1) === 0x0a) continue;
-    if (ch === 0x0a || ch === 0x0d) {
+    if (isBreakCode(ch)) {
       line += 1;
       column = 0;
     } else if (ch < 0xdc00 || ch > 0xdfff) {
@@ -1448,6 +1430,130 @@ const markAt = (text: string, offset: number): Mark => {
     }
   }
   return { line, column };
+};
+
+/** The byte offset of the first char libyaml's reader refuses, if there is one. */
+const controlCharAt = (text: string): number | undefined => {
+  let bytes = 0;
+  for (const c of text) {
+    const cp = c.codePointAt(0) ?? 0;
+    const allowed =
+      cp === 0x09 ||
+      cp === 0x0a ||
+      cp === 0x0d ||
+      (cp >= 0x20 && cp <= 0x7e) ||
+      cp === 0x85 ||
+      (cp >= 0xa0 && cp <= 0xd7ff) ||
+      (cp >= 0xe000 && cp <= 0xfffd) ||
+      cp >= 0x10000;
+    if (!allowed) return bytes;
+    bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  }
+  return undefined;
+};
+
+/** The `yaml` lexer's tokens with their offsets, its zero-width markers left out. */
+const lexed = (
+  text: string,
+): Array<{
+  readonly at: number;
+  readonly token: string;
+  readonly type: ReturnType<typeof CST.tokenType>;
+}> => {
+  const out: Array<{ at: number; token: string; type: ReturnType<typeof CST.tokenType> }> = [];
+  let offset = 0;
+  for (const token of new Lexer().lex(text)) {
+    const type = CST.tokenType(token);
+    out.push({ at: offset, token, type });
+    if (type !== "doc-mode" && type !== "flow-error-end" && type !== "scalar")
+      offset += token.length;
+  }
+  return out;
+};
+
+/**
+ * `text` with libyaml's line breaks as the `yaml` package's: a lone `\r` and U+0085 as `\n`, and
+ * U+2028 and U+2029 as `\n` but inside a quoted scalar, which keeps them as libyaml does. Outside
+ * one, a byte order mark that starts a line as a space: libyaml skips it there, a column on.
+ * Of the same length, so offsets hold.
+ */
+const libyamlBreaks = (text: string): string => {
+  const lf = text.replace(/\r(?!\n)|\u0085/g, "\n");
+  if (!/[\u2028\u2029\ufeff]/.test(lf)) return lf;
+  let out = "";
+  for (const { token, type } of lexed(lf)) {
+    if (type === "doc-mode" || type === "flow-error-end" || type === "scalar") continue;
+    out +=
+      type === "single-quoted-scalar" || type === "double-quoted-scalar"
+        ? token
+        : token
+            .replace(/[\u2028\u2029]/g, "\n")
+            .replace(/\ufeff/g, (bom, i: number) =>
+              (i === 0 ? (out.at(-1) ?? "\n") : token[i - 1]) === "\n" ? " " : bom,
+            );
+  }
+  return out.length === lf.length ? out : lf;
+};
+
+/** Text the `yaml` package reads, and the way back to offsets in the text it came from. */
+interface Spaced {
+  readonly text: string;
+  readonly original: (offset: number) => number;
+}
+
+/** The way back from text with `count` spaces put at each `at` of it, in order. */
+const backFrom =
+  (placed: ReadonlyArray<readonly [at: number, count: number]>) =>
+  (offset: number): number => {
+    let shift = 0;
+    for (const [at, count] of placed) {
+      if (at >= offset) break;
+      shift += Math.min(count, offset - at);
+    }
+    return offset - shift;
+  };
+
+/** libyaml's anchor and alias names: ASCII letters, digits, `-` and `_`. */
+const isAnchorChar = (c: string | undefined): boolean => c !== undefined && /[0-9A-Za-z_-]/.test(c);
+
+/** What may follow an anchor or alias name in libyaml. */
+const isAnchorEnd = (c: string | undefined): boolean =>
+  c === undefined || " \t\n\r?:,]}%@`".includes(c);
+
+/**
+ * The text with a space where libyaml ends a token the `yaml` package does not: after an anchor
+ * or alias name (`*k: 80`) and, in a flow collection, after the `:` that follows one, which
+ * libyaml reads there as a value indicator; and before a comment right after a token
+ * (`'x'#c`), which libyaml takes. A name libyaml refuses is left for `libyamlScanError`.
+ */
+const libyamlSpacing = (text: string): Spaced => {
+  const inserts: Array<number> = [];
+  let flow = 0;
+  for (const { at, token, type } of lexed(text)) {
+    const before = text[at - 1];
+    if (type === "comment" && before !== undefined && !" \t\n\r".includes(before)) inserts.push(at);
+    if (type === "flow-seq-start" || type === "flow-map-start") flow += 1;
+    if (type === "flow-seq-end" || type === "flow-map-end") flow = Math.max(0, flow - 1);
+    if (type !== "anchor" && type !== "alias") continue;
+    let n = 1;
+    while (n < token.length && isAnchorChar(token[n])) n++;
+    if (n === 1 || n === token.length || !isAnchorEnd(text[at + n])) continue;
+    inserts.push(at + n);
+    const after = text[at + n + 1];
+    if (flow > 0 && text[at + n] === ":" && after !== undefined && !" \t\n\r".includes(after)) {
+      inserts.push(at + n + 1);
+    }
+  }
+  let out = "";
+  let from = 0;
+  const placed: Array<readonly [number, number]> = [];
+  for (const at of inserts) {
+    out += text.slice(from, at);
+    placed.push([out.length, 1]);
+    out += " ";
+    from = at;
+  }
+  return { text: out + text.slice(from), original: backFrom(placed) };
 };
 
 /** Where a node's event starts: at its anchor or tag when it has them, as libyaml marks it. */
@@ -1465,15 +1571,28 @@ const propsStart = (text: string, start: number, props: number): number => {
   return at;
 };
 
-/** The document's nodes as serde_yaml sees its events. Anchors resolve to the latest before. */
+/**
+ * The document's nodes as serde_yaml sees its events. Anchors resolve to the latest before. A node
+ * from `stop.at` on, and the end of a collection still open there, is `broken` with its error.
+ */
 const toNodes = (
   doc: YamlDocument.Parsed,
   text: string,
-  original: string,
-  toOriginal: (offset: number) => number,
+  markOf: (offset: number) => Mark,
+  stop:
+    | { readonly at: number; readonly error: YamlError; readonly keyOnly: number | undefined }
+    | undefined,
 ): { root: Node; events: number } => {
+  let keyOnly = stop?.keyOnly;
   const anchors = new Map<string, Node>();
   let events = 0;
+  const cut = stop?.at ?? Number.POSITIVE_INFINITY;
+  const broken =
+    stop === undefined
+      ? undefined
+      : ({ kind: "broken", error: stop.error, mark: markOf(stop.at) } as const);
+  /** A collection libyaml has not closed by the error. */
+  const open = (n: YamlNode) => (n.range?.[1] ?? 0) >= cut;
   const mark = (n: YamlNode): Mark => {
     // A block mapping starts where its first key does, the key's own anchor or tag included.
     const firstKey = isMap(n) && n.flow !== true ? n.items[0]?.key : undefined;
@@ -1484,7 +1603,7 @@ const toNodes = (
     const start = Math.min(n.range?.[0] ?? 0, keyStart ?? Number.POSITIVE_INFINITY);
     const props = (n.anchor !== undefined ? 1 : 0) + (n.tag !== undefined ? 1 : 0);
     const at = props > 0 && !isAlias(n) ? propsStart(text, start, props) : start;
-    return markAt(original, toOriginal(at));
+    return markOf(at);
   };
   function keyMarkOffset(n: YamlNode): number {
     const start = n.range?.[0] ?? 0;
@@ -1492,6 +1611,9 @@ const toNodes = (
     return props > 0 && !isAlias(n) ? propsStart(text, start, props) : start;
   }
   const convert = (n: unknown): Node => {
+    if (broken !== undefined && (isAlias(n) || isScalar(n) || isSeq(n) || isMap(n))) {
+      if (keyMarkOffset(n) >= cut) return broken;
+    }
     if (isAlias(n)) {
       events += 1;
       return { kind: "alias", target: anchors.get(n.source), mark: mark(n) };
@@ -1523,18 +1645,51 @@ const toNodes = (
       const items: Array<Node> = [];
       const node: Node = { kind: "seq", items, tag: n.tag, mark: mark(n) };
       if (n.anchor !== undefined) anchors.set(n.anchor, node);
-      for (const item of n.items) items.push(convert(item));
+      for (const item of n.items) {
+        const converted = convert(item);
+        items.push(converted);
+        if (converted.kind === "broken") return node;
+      }
+      if (broken !== undefined && open(n)) items.push(broken);
       return node;
+    }
+    if (isMap(n) && n.flow !== true && keyOnly !== undefined && keyMarkOffset(n) >= keyOnly) {
+      keyOnly = undefined;
+      return convert(n.items[0]?.key);
     }
     if (isMap(n)) {
       events += 2;
       const entries: Array<readonly [Node, Node]> = [];
-      const node: Node = { kind: "map", entries, tag: n.tag, mark: mark(n) };
-      if (n.anchor !== undefined) anchors.set(n.anchor, node);
-      for (const pair of n.items) {
-        const k = convert(pair.key);
-        entries.push([k, convert(pair.value)]);
+      // `!tag : v` and `&a : v` give the empty key, not the map, their anchor and tag, as libyaml
+      // does when nothing but blanks is between them and the `:`.
+      const first = n.items[0]?.key;
+      const props = (n.anchor !== undefined ? 1 : 0) + (n.tag !== undefined ? 1 : 0);
+      const keyProps =
+        n.flow !== true &&
+        props > 0 &&
+        isScalar(first) &&
+        first.source === "" &&
+        first.anchor === undefined &&
+        first.tag === undefined &&
+        !text
+          .slice(propsStart(text, first.range?.[0] ?? 0, props), first.range?.[0])
+          .includes("\n");
+      const node: Node = { kind: "map", entries, tag: keyProps ? undefined : n.tag, mark: mark(n) };
+      if (n.anchor !== undefined && !keyProps) anchors.set(n.anchor, node);
+      for (const [i, pair] of n.items.entries()) {
+        let k: Node;
+        if (keyProps && i === 0) {
+          events += 1;
+          k = { kind: "scalar", value: "", style: "plain", tag: n.tag, mark: node.mark };
+          if (n.anchor !== undefined) anchors.set(n.anchor, k);
+        } else {
+          k = convert(pair.key);
+        }
+        const v = k.kind === "broken" ? k : convert(pair.value);
+        entries.push([k, v]);
+        if (v.kind === "broken") return node;
       }
+      if (broken !== undefined && open(n)) entries.push([broken, broken]);
       return node;
     }
     // An absent key or value is libyaml's empty plain scalar.
@@ -1551,53 +1706,161 @@ const toNodes = (
   return { root, events };
 };
 
-/** A libyaml scanner or parser error: `problem at mark, context at mark`, as serde_yaml shows it. */
+/**
+ * A libyaml error at `offset`, in the token from `start`; `events` is where libyaml's events stop
+ * before it.
+ */
+interface ScanError {
+  readonly offset: number;
+  readonly error: YamlError;
+  readonly start: number;
+  readonly events: number;
+}
+
+/**
+ * A libyaml scanner error, `problem at mark, context at mark`, or with no context a parser error,
+ * `problem at mark`, as serde_yaml shows them.
+ */
 const libyamlError = (
-  text: string,
+  markOf: (offset: number) => Mark,
   problem: string,
   at: number,
-  context: string,
-  contextAt: number,
-): { readonly offset: number; readonly error: YamlError } => {
-  const p = markAt(text, at);
-  const c = markAt(text, contextAt);
+  context?: readonly [context: string, at: number],
+): ScanError => {
+  const p = markOf(at);
   const where = (m: Mark) =>
     m.line !== 0 || m.column !== 0 ? ` at line ${m.line + 1} column ${m.column + 1}` : "";
+  if (context === undefined) {
+    return {
+      offset: at,
+      error: new YamlError("other", `${problem}${where(p)}`),
+      start: at,
+      events: at,
+    };
+  }
+  const c = markOf(context[1]);
   const contextWhere = c.line !== p.line || c.column !== p.column ? where(c) : "";
   return {
     offset: at,
-    error: new YamlError("other", `${problem}${where(p)}, ${context}${contextWhere}`),
+    error: new YamlError("other", `${problem}${where(p)}, ${context[0]}${contextWhere}`),
+    // The token being scanned gives no event.
+    start: Math.min(at, context[1]),
+    events: Math.min(at, context[1]),
   };
+};
+
+/**
+ * Where libyaml's block scalar scanner, reading the lines from `from` with `indent` (0 to detect
+ * it) inside a block collection at `parent`, finds a tab where it wants an indentation space.
+ */
+const blockScalarTab = (
+  text: string,
+  from: number,
+  indent0: number,
+  parent: number,
+): number | undefined => {
+  let indent = indent0;
+  let maxIndent = 0;
+  let i = from;
+  for (;;) {
+    const lineStart = i;
+    while ((indent === 0 || i - lineStart < indent) && text[i] === " ") i++;
+    maxIndent = Math.max(maxIndent, i - lineStart);
+    if ((indent === 0 || i - lineStart < indent) && text[i] === "\t") return i;
+    const c = text[i];
+    if (c === "\n" || c === "\r") {
+      i += c === "\r" && text[i + 1] === "\n" ? 2 : 1;
+      continue;
+    }
+    if (indent === 0) {
+      indent = Math.max(maxIndent, parent + 1, 1);
+      if (i - lineStart < indent) return undefined;
+    }
+    if (c === undefined || i - lineStart !== indent) return undefined;
+    while (text[i] !== undefined && text[i] !== "\n" && text[i] !== "\r") i++;
+    if (text[i] === undefined) return undefined;
+    i += text[i] === "\r" && text[i + 1] === "\n" ? 2 : 1;
+  }
 };
 
 /**
  * What libyaml rejects that the `yaml` package's lexer lets through: a tab where libyaml looks
  * for a token in block context (at a line's start, or after `- ` or `? `), a tab indenting the
- * line after a plain scalar less than the scalar's own indentation, a first document that starts
- * with `...`, and a directive other than `%YAML` or `%TAG`. Read from the lexer's tokens, keeping
- * libyaml's `simple_key_allowed`: after it, libyaml skips no tab in block context.
+ * line after a plain scalar less than the scalar's own indentation or indenting a block scalar's
+ * line, a first document that starts with `...`, a directive other than `%YAML` or `%TAG` or one
+ * libyaml's parser refuses, an anchor name of other chars than libyaml's, and an escape of no
+ * Unicode char. Read from the lexer's tokens, keeping libyaml's `simple_key_allowed` and its stack
+ * of block indents: after the former, libyaml skips no tab in block context. Stops too where
+ * libyaml's root node has ended and another begins, which libyaml reads as a second document.
+ * `events` is where libyaml's events stop before an error: it holds back a token that may yet be
+ * a simple key until the line it is on ends.
  */
 const libyamlScanError = (
   text: string,
-): { readonly offset: number; readonly error: YamlError } | undefined => {
-  let offset = 0;
+  markOf: (offset: number) => Mark,
+): ScanError | { readonly offset: number; readonly error: "second document" } | undefined => {
   let flow = 0;
   let simpleKeyAllowed = true;
   let plainNext = false;
   let plain: { indent: number; start: number; broke: boolean } | undefined;
-  // The column of the innermost block collection, as libyaml's `indent` follows it.
-  let blockColumn = -1;
+  // libyaml's `indent` and `indents`: the columns of the open block collections.
+  let indent = -1;
+  const indents: Array<number> = [];
   let lineHasToken = false;
   let nodeStart: number | undefined;
   let afterProps = false;
   let started = false;
   let node = false;
-  const column = (at: number) => markAt(text, at).column;
-  for (const token of new Lexer().lex(text)) {
-    const at = offset;
-    const type = CST.tokenType(token);
-    const zeroWidth = type === "doc-mode" || type === "flow-error-end" || type === "scalar";
-    offset += zeroWidth ? 0 : token.length;
+  // A block scalar's header, then its content, the token after the next `scalar` marker.
+  let blockHeader: { at: number; indent: number } | undefined;
+  let blockContent = false;
+  let versionSeen = false;
+  const tagHandles = new Set<string>();
+  // A flow collection at the root has closed.
+  let flowRootClosed = false;
+  // libyaml's possible simple keys, one a flow level, and where its last token ended.
+  const keys: Array<number | undefined> = [undefined];
+  let lastEnd = 0;
+  const held = (found: ScanError): ScanError => {
+    const line = markOf(lastEnd).line;
+    const pending = keys.filter((k): k is number => k !== undefined && markOf(k).line === line);
+    return { ...found, events: Math.min(found.events, ...pending) };
+  };
+  const column = (at: number) => markOf(at).column;
+  const unroll = (col: number) => {
+    if (flow > 0) return;
+    while (indent > col) indent = indents.pop() ?? -1;
+  };
+  const roll = (col: number) => {
+    if (flow > 0 || indent >= col) return;
+    indents.push(indent);
+    indent = col;
+  };
+  for (const { at, token, type } of lexed(text)) {
+    if (blockContent) {
+      blockContent = false;
+      const header = blockHeader;
+      blockHeader = undefined;
+      if (header !== undefined) {
+        const tab = blockScalarTab(text, at, header.indent, indent);
+        if (tab !== undefined) {
+          return held(
+            libyamlError(
+              markOf,
+              "found a tab character where an indentation space is expected",
+              tab,
+              ["while scanning a block scalar", header.at],
+            ),
+          );
+        }
+      }
+      simpleKeyAllowed = true;
+      lineHasToken = false;
+      afterProps = false;
+      node = true;
+      lastEnd = at + token.length;
+      continue;
+    }
     switch (type) {
       case "doc-mode":
       case "flow-error-end":
@@ -1614,21 +1877,19 @@ const libyamlScanError = (
           if (token[i] !== "\t") continue;
           if (plain !== undefined) {
             if (plain.broke && column(at + i) < plain.indent) {
-              return libyamlError(
-                text,
-                "found a tab character that violates indentation",
-                at + i,
-                "while scanning a plain scalar",
-                plain.start,
+              return held(
+                libyamlError(markOf, "found a tab character that violates indentation", at + i, [
+                  "while scanning a plain scalar",
+                  plain.start,
+                ]),
               );
             }
           } else if (flow === 0 && simpleKeyAllowed) {
-            return libyamlError(
-              text,
-              "found character that cannot start any token",
-              at + i,
-              "while scanning for the next token",
-              at + i,
+            return held(
+              libyamlError(markOf, "found character that cannot start any token", at + i, [
+                "while scanning for the next token",
+                at + i,
+              ]),
             );
           }
         }
@@ -1640,10 +1901,26 @@ const libyamlScanError = (
       default:
         break;
     }
+    if (type === "scalar" && blockHeader !== undefined) {
+      blockContent = true;
+      continue;
+    }
     // A token: any plain scalar before it has ended.
     if (plain !== undefined) {
       simpleKeyAllowed = plain.broke;
       plain = undefined;
+    }
+    if (type !== "scalar" && flow === 0) {
+      const open = indent;
+      unroll(column(at));
+      const boundary = type === "doc-start" || type === "doc-end" || type === "directive-line";
+      if (
+        !boundary &&
+        ((open >= 0 && indent === -1) || (flowRootClosed && type !== "map-value-ind"))
+      ) {
+        return { offset: at, error: "second document" };
+      }
+      flowRootClosed = false;
     }
     const prop = type === "anchor" || type === "tag";
     const nodeToken =
@@ -1657,6 +1934,33 @@ const libyamlScanError = (
       type === "flow-map-start";
     if (nodeToken && !afterProps) nodeStart = at;
     afterProps = prop;
+    // libyaml's `save_simple_key` and `remove_simple_key`.
+    if (nodeToken && type !== "block-scalar-header" && simpleKeyAllowed) keys[flow] = at;
+    if (
+      type === "map-value-ind" ||
+      type === "comma" ||
+      type === "seq-item-ind" ||
+      type === "explicit-key-ind" ||
+      type === "doc-start" ||
+      type === "doc-end" ||
+      type === "directive-line"
+    ) {
+      keys[flow] = undefined;
+    }
+    if (type === "flow-seq-start" || type === "flow-map-start") keys.push(undefined);
+    if ((type === "flow-seq-end" || type === "flow-map-end") && keys.length > 1) keys.pop();
+    if (type === "anchor" || type === "alias") {
+      let n = 1;
+      while (n < token.length && isAnchorChar(token[n])) n++;
+      if (n === 1 || !isAnchorEnd(text[at + n])) {
+        return held(
+          libyamlError(markOf, "did not find expected alphabetic or numeric character", at + n, [
+            type === "anchor" ? "while scanning an anchor" : "while scanning an alias",
+            at,
+          ]),
+        );
+      }
+    }
     if (type === "double-quoted-scalar") {
       // libyaml refuses an escape of a surrogate or past U+10FFFF; the `yaml` package takes it.
       for (const m of token.matchAll(/\\(?:\\|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|[\s\S])/g)) {
@@ -1664,12 +1968,13 @@ const libyamlScanError = (
         if (hex === undefined) continue;
         const cp = Number.parseInt(hex, 16);
         if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) {
-          return libyamlError(
-            text,
-            "found invalid Unicode character escape code",
-            at + (m.index ?? 0) + 2,
-            "while parsing a quoted scalar",
-            at,
+          return held(
+            libyamlError(
+              markOf,
+              "found invalid Unicode character escape code",
+              at + (m.index ?? 0) + 2,
+              ["while parsing a quoted scalar", at],
+            ),
           );
         }
       }
@@ -1679,23 +1984,32 @@ const libyamlScanError = (
         plainNext = true;
         continue;
       case null:
-        if (plainNext && flow === 0) plain = { indent: blockColumn + 1, start: at, broke: false };
+        if (plainNext && flow === 0) plain = { indent: indent + 1, start: at, broke: false };
         simpleKeyAllowed = false;
         break;
+      case "block-scalar-header": {
+        const increment = Number(/[1-9]/.exec(token)?.[0] ?? 0);
+        blockHeader = {
+          at,
+          indent: increment === 0 ? 0 : indent >= 0 ? indent + increment : increment,
+        };
+        simpleKeyAllowed = false;
+        break;
+      }
       case "seq-item-ind":
-        if (flow === 0) {
-          simpleKeyAllowed = true;
-          blockColumn = column(at);
-        }
+        roll(column(at));
+        if (flow === 0) simpleKeyAllowed = true;
         break;
       case "explicit-key-ind":
+        roll(column(at));
         simpleKeyAllowed = flow === 0;
         break;
       case "map-value-ind":
         if (lineHasToken || flow > 0) {
           simpleKeyAllowed = false;
-          if (flow === 0 && nodeStart !== undefined) blockColumn = column(nodeStart);
+          if (nodeStart !== undefined) roll(column(nodeStart));
         } else {
+          roll(column(at));
           simpleKeyAllowed = true;
         }
         break;
@@ -1710,36 +2024,60 @@ const libyamlScanError = (
       case "flow-seq-end":
       case "flow-map-end":
         flow = Math.max(0, flow - 1);
+        flowRootClosed = flow === 0 && indent === -1;
         simpleKeyAllowed = false;
         break;
       case "doc-start":
+        unroll(-1);
         started = true;
         simpleKeyAllowed = false;
+        versionSeen = false;
+        tagHandles.clear();
         break;
       case "doc-end":
+        unroll(-1);
         // libyaml skips extra `...` only after a first document.
         if (!started && !node) {
-          return libyamlError(
-            text,
-            "did not find expected node content",
-            at,
-            "while parsing a block node",
-            at,
+          return held(
+            libyamlError(markOf, "did not find expected node content", at, [
+              "while parsing a block node",
+              at,
+            ]),
           );
         }
         started = true;
         simpleKeyAllowed = false;
         break;
       case "directive-line": {
+        // libyaml reads one at a line's start as the start of the next document.
+        if (started || node) return { offset: at, error: "second document" };
+        unroll(-1);
         const name = /^%([^\s]*)/.exec(token)?.[1] ?? "";
         if (name !== "YAML" && name !== "TAG") {
-          return libyamlError(
-            text,
-            "found unknown directive name",
-            at + 1 + name.length,
-            "while scanning a directive",
-            at,
+          return held(
+            libyamlError(markOf, "found unknown directive name", at + 1 + name.length, [
+              "while scanning a directive",
+              at,
+            ]),
           );
+        }
+        // libyaml's parser takes YAML 1.1 and 1.2, and each directive once.
+        if (name === "YAML") {
+          if (versionSeen) return held(libyamlError(markOf, "found duplicate %YAML directive", at));
+          const version = /^%YAML[ \t]+([0-9]+)\.([0-9]+)/.exec(token);
+          const minor = Number(version?.[2]);
+          if (version !== null && (Number(version[1]) !== 1 || (minor !== 1 && minor !== 2))) {
+            return held(libyamlError(markOf, "found incompatible YAML document", at));
+          }
+          versionSeen = true;
+        } else {
+          const handle = /^%TAG[ \t]+(\S+)/.exec(token)?.[1];
+          if (handle !== undefined) {
+            if (tagHandles.has(handle)) {
+              return held(libyamlError(markOf, "found duplicate %TAG directive", at));
+            }
+            tagHandles.add(handle);
+          }
         }
         simpleKeyAllowed = false;
         break;
@@ -1750,6 +2088,7 @@ const libyamlScanError = (
     plainNext = false;
     if (type !== "directive-line" && type !== "doc-start") node = true;
     lineHasToken = true;
+    lastEnd = at + token.length;
   }
   return undefined;
 };
@@ -1760,9 +2099,7 @@ const libyamlScanError = (
  * indentation; the `yaml` package wants them indented, as the YAML spec does. Their leading
  * spaces are no part of any value, so adding some changes none.
  */
-const indentContinuations = (
-  text: string,
-): { readonly text: string; readonly original: (offset: number) => number } => {
+const indentContinuations = (text: string): Spaced => {
   const inserts: Array<readonly [at: number, count: number]> = [];
   let out = "";
   let flow = 0;
@@ -1772,11 +2109,20 @@ const indentContinuations = (
   let blockScalar: number | undefined;
   let i = 0;
   const isBlank = (c: string | undefined) => c === " " || c === "\t";
-  /** In block context, whether a token starts at `at`: first on its line, or after `:`, `-` or `?` and a blank. */
+  /**
+   * In block context, whether a token starts at `at`: first on its line, or after `:`, `-` or `?`
+   * and a blank, an anchor or tag between them.
+   */
   const blockTokenStart = (at: number): boolean => {
     let j = at - 1;
     if (j >= 0 && !isBlank(text[j]) && text[j] !== "\n") return false;
-    while (j >= 0 && isBlank(text[j])) j--;
+    for (;;) {
+      while (j >= 0 && isBlank(text[j])) j--;
+      let k = j;
+      while (k >= 0 && !isBlank(text[k]) && text[k] !== "\n") k--;
+      if (k === j || (text[k + 1] !== "&" && text[k + 1] !== "!")) break;
+      j = k;
+    }
     const c = text[j];
     return j < 0 || c === "\n" || c === ":" || c === "-" || c === "?";
   };
@@ -1800,7 +2146,9 @@ const indentContinuations = (
         continue;
       }
       blockScalar = undefined;
-      const marker = text.startsWith("---", i) || text.startsWith("...", i);
+      const marker =
+        (text.startsWith("---", i) || text.startsWith("...", i)) &&
+        (text[i + 3] === undefined || isBlank(text[i + 3]) || text[i + 3] === "\n");
       if ((flow > 0 || quote !== undefined) && !blank && !marker && indent <= startIndent) {
         const count = startIndent + 1 - indent;
         inserts.push([out.length, count]);
@@ -1851,17 +2199,7 @@ const indentContinuations = (
     out += c;
     i += 1;
   }
-  return {
-    text: out,
-    original: (offset) => {
-      let shift = 0;
-      for (const [at, count] of inserts) {
-        if (at >= offset) break;
-        shift += Math.min(count, offset - at);
-      }
-      return offset - shift;
-    },
-  };
+  return { text: out, original: backFrom(inserts) };
 };
 
 const YAML_OPTIONS = {
@@ -1871,23 +2209,61 @@ const YAML_OPTIONS = {
   keepSourceTokens: false,
 } as const;
 
+/**
+ * Where libyaml's events stop at the `yaml` package's syntax error. A block mapping where libyaml
+ * allows no key (`a: b: c`, `--- a: b`) is to libyaml its first key, a plain value, and the error
+ * the `:` after it: `keyOnly` is where that mapping starts.
+ */
+const syntaxStop = (
+  text: string,
+  syntax: {
+    readonly code: string;
+    readonly message: string;
+    readonly pos: readonly [number, number];
+  },
+  error: YamlError,
+): { readonly at: number; readonly error: YamlError; readonly keyOnly: number | undefined } => {
+  const at = syntax.pos[0];
+  const keyOnly =
+    syntax.code === "BLOCK_AS_IMPLICIT_KEY" ||
+    (syntax.code === "MISSING_CHAR" &&
+      syntax.message.startsWith("Block collection cannot start on same line")) ||
+    (syntax.code === "TAB_AS_INDENT" && text.slice(at - 3, at) === "---");
+  if (!keyOnly) return { at, error, keyOnly: undefined };
+  const colon = lexed(text).find((t) => t.type === "map-value-ind" && t.at >= at);
+  return colon === undefined
+    ? { at, error, keyOnly: undefined }
+    : { at: colon.at, error, keyOnly: at };
+};
+
 /** `serde_yaml::from_str::<Option<RepoConfig>>`. */
 const readRepoConfig = (file: string): RepoConfig | undefined => {
-  // libyaml's reader drops a byte order mark before it counts lines and columns.
-  const original = file.startsWith("﻿") ? file.slice(1) : file;
-  let text = original;
-  let toOriginal = (offset: number) => offset;
+  // A leading byte order mark is no part of the file. serde_yaml reads it as a column of the first
+  // line, and a file of more lines as two documents: a bug left in the Rust.
+  const original = file.startsWith("\ufeff") ? file.slice(1) : file;
+  const control = controlCharAt(original);
+  if (control !== undefined) {
+    throw new YamlError("other", `control characters are not allowed at position ${control}`);
+  }
+  const named = libyamlSpacing(libyamlBreaks(original));
+  let text = named.text;
+  let toOriginal = named.original;
   let parsed = parseAllDocuments(text, YAML_OPTIONS);
   const failed = (p: typeof parsed) => !Array.isArray(p) || p.some((d) => d.errors.length > 0);
   if (failed(parsed)) {
-    const indented = indentContinuations(original);
+    const indented = indentContinuations(named.text);
     const again = parseAllDocuments(indented.text, YAML_OPTIONS);
-    if (indented.text !== original && !failed(again)) {
+    if (indented.text !== named.text && !failed(again)) {
       text = indented.text;
-      toOriginal = indented.original;
+      toOriginal = (offset) => named.original(indented.original(offset));
       parsed = again;
     }
   }
+  const markOf = (offset: number) => markAt(original, toOriginal(offset));
+  const scan = libyamlScanError(text, markOf);
+  // libyaml ends the first document where its root node does.
+  const second = scan?.error === "second document";
+  if (second) parsed = parseAllDocuments(text.slice(0, scan.offset), YAML_OPTIONS);
   // After the first document, libyaml skips a `...` that ends no document of its own.
   const docs = (Array.isArray(parsed) ? parsed : []).filter(
     (d, i) =>
@@ -1895,17 +2271,23 @@ const readRepoConfig = (file: string): RepoConfig | undefined => {
       d.directives.docStart === true ||
       !(isScalar(d.contents) && d.contents.source === "" && d.contents.tag === undefined),
   );
-  const scan = libyamlScanError(text);
   const first = docs[0];
   const syntax = first?.errors[0];
-  if (scan !== undefined && (syntax === undefined || scan.offset <= syntax.pos[0])) {
-    throw scan.error;
+  // The first syntax error, libyaml's or the `yaml` package's.
+  const stop =
+    scan !== undefined &&
+    scan.error !== "second document" &&
+    (syntax === undefined || scan.start <= syntax.pos[0])
+      ? { at: scan.events, error: scan.error, keyOnly: undefined }
+      : syntax !== undefined
+        ? syntaxStop(text, syntax, new YamlError("other", syntax.message, markOf(syntax.pos[0])))
+        : undefined;
+  if (first === undefined) {
+    if (stop !== undefined) throw stop.error;
+    return undefined;
   }
-  if (first === undefined) return undefined;
-  if (syntax !== undefined) {
-    throw new YamlError("other", syntax.message, markAt(original, toOriginal(syntax.pos[0])));
-  }
-  const { root, events } = toNodes(first, text, original, toOriginal);
+  // serde_yaml reads the events before a syntax error, and fails with it only where they end.
+  const { root, events } = toNodes(first, text, markOf, stop);
   const ctx: Ctx = {
     path: ".",
     depth: 128,
@@ -1913,7 +2295,8 @@ const readRepoConfig = (file: string): RepoConfig | undefined => {
     jumps: { count: 0, limit: events * 100 },
   };
   const config = deOption(root, ctx, deRepoConfig);
-  if (docs.length > 1) {
+  if (stop !== undefined) throw stop.error;
+  if (second || docs.length > 1) {
     throw new YamlError(
       "other",
       "deserializing from YAML containing more than one document is not supported",

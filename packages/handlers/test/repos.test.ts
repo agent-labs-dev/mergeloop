@@ -695,6 +695,29 @@ describe("where the repo routes differ from the Rust on purpose", () => {
     },
   );
 
+  it.effect("set_repo writes a renamed repo's row under the name GitHub gives it now", () => {
+    // `o/r` is now `o/r2`: GitHub redirects the old name to repo 501, still in installation 1.
+    const a = app({
+      seed: { rights: { [USER_GITHUB]: ADMIN } },
+      github: (call) => (call.path === "/repos/o/r2/installation" ? ok({ id: 1 }) : github(call)),
+    });
+    a.repo.fault = (call) =>
+      call.path === "/repos/o/r" && call.token === USER_GITHUB
+        ? [200, "", JSON.stringify({ id: 501, full_name: "o/r2", permissions: ADMIN })]
+        : undefined;
+    return a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        const res = yield* a.fetch(asUser("PUT", "/api/w/1/repos/o/r", { enabled: false }));
+        expect(res.status).toBe(204);
+        const state = yield* (yield* Workspaces).repoState(1, 501);
+        expect(Option.map(state, (s) => [s.repo.toString(), s.enabled])).toEqual(
+          Option.some(["o/r2", Option.some(false)]),
+        );
+      }),
+    );
+  });
+
   it.effect("repos lists only what the caller reads: past 5,000 refused, with no count", () => {
     // 5,001 the user reads, of an installation that has more.
     const a = app({
@@ -1031,6 +1054,24 @@ describe("the checks before a write, each its own test", () => {
         ship,
       );
       expect(repo.shown().pulls[0]?.labels).toEqual(["ship"]);
+    }),
+  );
+
+  it.effect("update's push GitHub refuses stays 409: only a failure is 502", () =>
+    Effect.gen(function* () {
+      const repo = new FakeGitHub({ files: { ".mergeloop/mergeloop.yml": { text: OLD_CONFIG } } });
+      repo.fault = (c) =>
+        c.method === "POST" && c.path === "/repos/o/r/git/refs"
+          ? [422, "", '{"message":"Repository rule violations found"}']
+          : undefined;
+      const a = app({ repo });
+      const res = yield* a.run(
+        Effect.andThen(seed, a.fetch(asUser("POST", "/api/w/1/repos/o/r/update"))),
+      );
+      expect([res.status, res.text]).toEqual([
+        409,
+        "GitHub refused MergeLoop's push: a ruleset or the branch's protection stops it.",
+      ]);
     }),
   );
 

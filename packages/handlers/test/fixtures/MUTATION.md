@@ -491,3 +491,30 @@ cell names only a package, the script recorded the failing package, not the test
 The review's survivors of round 2, each given a test this round: M03 and B8 (`caller.test.ts`),
 M10 and M12 (`files.test.ts`, the create and move outcomes), M23 and M24 (`readable.test.ts`, a
 listing GitHub answers wrong), M29, M32 and M40 (`ownership.test.ts`, the review's survivors).
+
+## The repos slice, round 4: which repository `set_repo` writes, and nothing of GitHub's shown
+
+`/tmp/handlers3-author-r4/mutate.py`: each mutant alone. It runs auth's or github's tests, then
+the handlers' files that cover `set_repo` and GitHub's text (`repoIdentity`, `repoFailureBody`,
+`guards`, `repos`, `ownership`, `walk`), and names the first test that fails.
+
+13 mutants: 8 killed at once; 5 survived. Each survivor was a missing test; the tests were
+written, and each mutant is killed on the rerun. One mutant is equivalent and was not run:
+`set_repo` taking the installation from the path rather than from `repoAdminNow`'s answer,
+which the check guarantees are the same.
+
+| id  | where                     | mutant                                   | killed by                                                                                          |
+| --- | ------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| I01 | auth: caller.ts           | the installation now not compared        | auth: an admin check for a write names GitHub's repository now, in the installation holding it now |
+| I02 | auth: caller.ts           | the installation asked of the asked name | auth: the same                                                                                     |
+| I03 | auth: caller.ts           | the asked name returned, not GitHub's    | **survived**; auth: the same, its rename                                                           |
+| I04 | auth: caller.ts           | admin not required                       | auth: an admin check for a write asks GitHub now, with the caller's own token                      |
+| I05 | auth: caller.ts           | the installation from the cache          | **survived**; auth: the same, moved under the same name                                            |
+| I06 | auth: caller.ts           | a forbidden question 500                 | auth: an admin check for a write: a token GitHub stops taking, or forbids the question             |
+| I07 | github: asUser.ts         | an answer without an id taken            | **survived**; auth: the same, an answer without its id                                             |
+| I08 | github: asUser.ts         | push read as admin                       | auth: an admin check for a write asks GitHub now                                                   |
+| I09 | handlers: repoGitHub.ts   | GitHub's text in the 502                 | walk; repos: update's rewrite GitHub refuses is 502, saying what failed; repoFailureBody           |
+| I10 | handlers: repoGitHub.ts   | every failure a 502                      | **survived**; repos: update's push GitHub refuses stays 409: only a failure is 502                 |
+| I11 | handlers: repoGitHub.ts   | GitHub's word in the 409                 | guards: a push GitHub refuses ... not in its words; walk                                           |
+| I12 | handlers: repoSettings.ts | the skill's step named as the settings'  | walk: "settings.updateRepo/skillFails"                                                             |
+| I13 | handlers: repos.ts        | the asked name written                   | **survived**; repos: set_repo writes a renamed repo's row under the name GitHub gives it now       |

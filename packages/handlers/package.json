@@ -15,6 +15,7 @@
     "@mergeloop/api": "workspace:*",
     "@mergeloop/auth": "workspace:*",
     "@mergeloop/core": "workspace:*",
+    "@mergeloop/mcp": "workspace:*",
     "@mergeloop/store": "workspace:*",
     "@mergeloop/vault": "workspace:*",
     "@mergeloop/workspace": "workspace:*",
@@ -25,7 +26,6 @@
     "@effect/sql-sqlite-node": "4.2.1",
     "@effect/vitest": "4.2.1",
     "@mergeloop/github": "workspace:*",
-    "@mergeloop/mcp": "workspace:*",
     "@types/node": "^24.19.4",
     "vitest": "^5.1.2"
   }

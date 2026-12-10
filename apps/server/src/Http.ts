@@ -7,12 +7,10 @@
 // bearer together, the caller's check on the request's one clock.
 import { Health } from "@mergeloop/api";
 import { MergeLoopDevApi, QueueStatus, StoreProbe } from "@mergeloop/api/dev";
-import { ApiErrors, Body, BodyLimit } from "@mergeloop/api/errors";
 import { notImplementedExcept, SystemHandlers } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { RepoKey, RepoName } from "@mergeloop/core";
-import { callerOnOneClock, GROUPS, Guards, HandlersLive, oneClock } from "@mergeloop/handlers";
-import { callersFromAuth, serving } from "@mergeloop/mcp";
+import { GROUPS, Guards, HandlersLive, mounted } from "@mergeloop/handlers";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiError from "effect/http-api/HttpApiError";
@@ -41,12 +39,6 @@ const SystemLive = Layer.effect(
     }),
   ),
 );
-
-/**
- * Who calls: the route's caller and MCP's bearer, both from the Worker's `Auth`, the caller's
- * middleware on one clock with the route it guards.
- */
-export const Callers = callerOnOneClock.pipe(Layer.provideMerge(callersFromAuth));
 
 const status = (s: RepoQueueState) =>
   new QueueStatus({ key: s.key, woke_at: s.wokeAt, alarm_at: s.alarmAt, ticks: s.ticks });
@@ -99,12 +91,9 @@ export interface ApiOptions {
  * Every production group's routes, with the ports and middlewares they need but the services:
  * the stores, `Auth`, the vault and the rest of `handlerServices`.
  */
-export const Handlers = serving({ version: pkg.version, around: oneClock }).pipe(
-  Layer.provide(
-    Layer.mergeAll(SystemLive, HandlersLive, notImplementedExcept("system", "mcp", ...GROUPS)),
-  ),
-  Layer.provide(Layer.mergeAll(ApiErrors.layer, Body.layer, BodyLimit.layer)),
-  Layer.provide(Callers),
+export const Handlers = mounted(
+  pkg.version,
+  Layer.mergeAll(SystemLive, HandlersLive, notImplementedExcept("system", "mcp", ...GROUPS)),
 );
 
 /**

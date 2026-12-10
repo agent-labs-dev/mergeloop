@@ -130,7 +130,13 @@ export const memoryStorage = () => {
         lock,
         Effect.suspend(() => {
           const saved = new Map(leases);
-          return effect.pipe(Effect.onError(() => Effect.sync(() => void (leases = saved))));
+          return effect.pipe(
+            Effect.onError(() =>
+              Effect.sync(() => {
+                leases = saved;
+              }),
+            ),
+          );
         }),
       ),
     snapshot: () => new Map(leases),

@@ -3,7 +3,7 @@
 // `session_token`, `percent_encode` and `error_redirect` of the Rust.
 import { Str } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { HttpServerResponse } from "effect/http";
+import { Cookies, HttpServerResponse } from "effect/http";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { SESSION_COOKIE } from "./constants.ts";
@@ -159,12 +159,27 @@ const PAGE_HEADERS = {
   "referrer-policy": "no-referrer",
 } as const;
 
-/** The reply as Effect's `HttpServerResponse`, headers and cookies exactly as the Rust's. */
+/**
+ * The reply's cookies as Effect's, each its own `Set-Cookie`, as the Rust sends them: a header
+ * appended twice would join them with `, `, which a browser reads as one cookie. Effect writes a
+ * cookie's attributes in its own order (`Max-Age; Path; HttpOnly; Secure; SameSite`), the same
+ * attributes and values as the Rust's; no client reads their order. A cookie Effect cannot read
+ * back is a defect of the flow that wrote it, never dropped.
+ */
+const withCookies = (
+  res: HttpServerResponse.HttpServerResponse,
+  cookies: ReadonlyArray<string>,
+): HttpServerResponse.HttpServerResponse => {
+  if (cookies.length === 0) return res;
+  const parsed = Cookies.fromSetCookie(cookies);
+  if (Cookies.toSetCookieHeaders(parsed).length !== cookies.length) {
+    throw new Error(`a reply's cookies do not all read back: ${cookies.length} written`);
+  }
+  return HttpServerResponse.mergeCookies(res, parsed);
+};
+
+/** The reply as Effect's `HttpServerResponse`, headers and cookies as the Rust's. */
 export const toResponse = (reply: Reply): HttpServerResponse.HttpServerResponse => {
-  const withCookies = (
-    res: HttpServerResponse.HttpServerResponse,
-    cookies: ReadonlyArray<string>,
-  ) => cookies.reduce((r, c) => HttpServerResponse.appendHeader(r, "set-cookie", c), res);
   switch (reply._tag) {
     case "Redirect":
       return withCookies(

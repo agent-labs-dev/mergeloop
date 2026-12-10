@@ -5,7 +5,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { askPage, shownName } from "../src/consent.ts";
+import { askPage, shownClient, shownName } from "../src/consent.ts";
 import type { McpClient } from "../src/mcpClient.ts";
 
 const client = (name: string): McpClient => ({
@@ -55,11 +55,11 @@ describe("the name on the consent page", () => {
 
   it("aNameItWillNotShowIsAsNoName", () => {
     for (const n of BAD) {
-      const page = askPage(client(n), "ana", "r");
+      const page = askPage(Option.getOrThrow(shownClient(client(n))), "ana", "r");
       expect(page, JSON.stringify(n)).toContain("It gave no name.");
       expect(page).not.toContain("It calls itself");
     }
-    expect(askPage(client("Claude Code"), "ana", "r")).toContain(
+    expect(askPage(Option.getOrThrow(shownClient(client("Claude Code"))), "ana", "r")).toContain(
       "It calls itself <strong>Claude Code</strong>",
     );
   });

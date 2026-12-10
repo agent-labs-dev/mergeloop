@@ -14,6 +14,7 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { redeem } from "./codes.ts";
+import { validUserCode } from "./consent.ts";
 import { NAME_MAX } from "./constants.ts";
 import { base64url, decodeBase64url, randomToken } from "./crypto.ts";
 import type { Deps } from "./deps.ts";
@@ -94,9 +95,6 @@ export const nameOf = (clientId: string): Option.Option<string> => {
   }
   return validName(name) ? Option.some(name) : Option.none();
 };
-
-/** A code a terminal can show: 1 to 16 letters, digits and dashes. */
-export const validUserCode = (code: string): boolean => /^[A-Za-z0-9-]{1,16}$/.test(code);
 
 /** An S256 challenge: 32 bytes in unpadded base64url. */
 export const validChallenge = (s: string): boolean => /^[A-Za-z0-9_-]{43}$/.test(s);

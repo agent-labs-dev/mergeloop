@@ -4,7 +4,7 @@
 // `fails` tests: they assert what should hold, and fail as the Rust does.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
-import { Loop, Queue, type StepFailed } from "@mergeloop/queue";
+import { Loop, Queue, type StepFailed, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -15,6 +15,7 @@ import { FAILED, Fake, type State, TRIGGER } from "./support/FakeGitHub.ts";
 import { type Env, Run } from "./support/Run.ts";
 
 const MIN = 60_000;
+const PRIORITY = "mergeloop:priority";
 const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
 const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 const wake = Effect.flatMap(Queue, (q) => q.wake);
@@ -133,6 +134,61 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
         yield* run.tick();
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust's `set_label_head` webhook wakes the queue: the tick runs soon, without a poll's wait.
+  it.effect("theLabeledWebhookWakesTheQueue", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        const wakeups = (yield* (yield* QueueStore).wakeups).map((w) => w.key);
+        expect(wakeups).toContain(WAKE);
+      }),
+    );
+  });
+
+  // Rust's `drop_fork`: the priority label comes off with the trigger.
+  it.effect("aDropTakesThePriorityLabelOffToo", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.pr(1).labels = [TRIGGER, PRIORITY];
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.labels(1)).toEqual([]);
+      }),
+    );
+  });
+
+  // A fork's entry shows no fix budget: no agent fixes it.
+  it.effect("aQueuedForksEntryHasNoFixBudget", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        fork(s);
+        s.awaitingApproval.push("pr-1-v0");
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        const lanes = yield* (yield* RepoStore).lanes;
+        const entry = lanes[0]?.lane.entries[0];
+        expect(entry?.number).toBe(1);
+        expect(entry?.summary.fixBudget).toBe(0);
       }),
     );
   });
@@ -633,6 +689,72 @@ describe("a fork PR's rules", () => {
         expect(run.merged()).toEqual([1]);
         expect(yield* run.kinds(3)).toContain("pushed");
         expect(run.labels(3)).toEqual([]);
+      }),
+    );
+  });
+
+  // A drop is never written by the read a job makes while it waits, whose writes a later failure
+  // would discard unsaid: the tick drops the fork and says why.
+  it.effect("aForkDroppedWhileAnotherRunsIsAlwaysSaid", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.addPr(1);
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+        s.addForkPr(3);
+      }),
+    );
+    run.at(MIN, (s) => {
+      s.push(3, "pr-3-evil");
+      // The sync's read after the drop fails once.
+      s.failNext.push("pullRequest");
+    });
+    run.at(10 * MIN, (s) => {
+      s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* run.alarms(() => run.merged().length > 0, 2_000);
+        yield* run.drain();
+        expect(run.labels(3)).toEqual([]);
+        expect(run.gh.state.comments.filter(([n]) => n === 3).at(-1)?.[1]).toMatch(
+          /^(Dequeued|Left the queue)/,
+        );
+      }),
+    );
+  });
+
+  // The read a job makes while it waits writes no fork's label: only the tick's sync does.
+  it.effect("theReadAJobMakesWhileItWaitsDropsNoFork", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.addPr(1);
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+        s.addForkPr(3);
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        const queue = yield* Queue;
+        yield* wake;
+        // The tick starts #1's job; then only the job's own steps run, polls apart.
+        for (let i = 0; i < 5; i++) {
+          yield* TestClock.adjust(10_000);
+          yield* queue.step();
+        }
+        run.gh.state.push(3, "pr-3-evil");
+        for (let i = 0; i < 20; i++) {
+          for (const c of run.rebase.completions.splice(0))
+            yield* queue.jobFinished(c.id, c.result);
+          yield* TestClock.adjust(MIN);
+          yield* queue.step([Loop.TICK, WAKE]);
+        }
+        expect(run.gh.log.some(([name, n]) => name === "removeLabel" && n === 3)).toBe(false);
+        expect(run.labels(3)).toEqual([TRIGGER]);
       }),
     );
   });

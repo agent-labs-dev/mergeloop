@@ -143,7 +143,7 @@
 //   crash there leaves the drop recorded. The pin's row stays, and counts for nothing
 //   (`crashSafety.test.ts`, `forkDropUnsaid`, `syncDropReadAsLeft`, `pushedReadAsCancelled`).
 //
-// The fork property's residue, each shown by `forkSearch2.test.ts` and a test:
+// The fork property's residue, each shown by `forkSearch3.test.ts` and a test:
 // - V6: the label taken off just before a merge is asked, its `unlabeled` delivery lost or late,
 //   on reads of GitHub (the snapshot and the PR's own) that still show the label and its timeline:
 //   the merge goes. Inherent to reading GitHub; bounded by how far a read lags, and GitHub refuses
@@ -159,7 +159,9 @@
 //   trigger away, and another label on the new head to the trigger, within `LABEL_TIME_LATE` of the
 //   pin, between two reads, leaves the trigger's history showing only the renamed labelling: the
 //   pin stands for the old head (`forksReview3.test.ts`, a `fails` test). Needs a repo admin's two
-//   renames within seconds, the `label` delivery lost, and the author's push back.
+//   renames within seconds, the `label` delivery lost, and the author's push back. So does the
+//   trigger deleted and made again, put on at the new head, its `label` and `labeled` deliveries
+//   both lost (`forkSearch3.test.ts`, E2).
 // - A sandbox's own failure inside a fork's job reports as a refused push does: what the job
 //   returns cannot tell them apart, so it counts on the fork's short bound. A job timing out, or
 //   failing to start, is told apart, and waits the long bound.

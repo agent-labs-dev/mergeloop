@@ -1,76 +1,128 @@
-# Mutation pass
+# Mutation passes
 
-51 mutants over `packages/discovery/src`, `packages/workspace/src/Discovered.ts` and
-`packages/github/src/installations/Installations.ts`, each applied by hand-written find and
-replace, the covering suites run (the discovery model at 60 seeds × 400 steps while mutating),
-then reverted. The first pass left 9 alive and 2 that did not apply (the source had been
-reformatted, fixed and then killed); a test was added for each survivor but one, below. Final:
-50 killed, 1 equivalent.
+## Round two
 
-| Mutant                    | File          | Killed by                                                                 |
-| ------------------------- | ------------- | ------------------------------------------------------------------------- |
-| backoff-max               | drain         | aFailingInstallationWaitsItsTurnAndStarvesNone                            |
-| failed-ratelimit-not-stop | drain         | aRateLimitEndsTheRunAndTheAskKeepsItsPlace, model                         |
-| failed-budget-not-stop    | drain         | aRunSpendsAtMostItsBudgetsAndLeavesTheRest, model                         |
-| failed-tries-zero         | drain         | aReadThatKeepsFailingWaitsLongerEachTime (added)                          |
-| gone-not-forgotten        | drain         | anInstallationIsForgottenWhenGithubSaysItDoesNotExist, model              |
-| forget-once               | drain         | aGoneInstallationIsForgottenPastOneCallsRows (added)                      |
-| forget-room-short         | drain         | aGoneInstallationIsForgottenPastOneCallsRows (added)                      |
-| suspended-read-as-live    | drain         | noOtherAnswerForgetsAnInstallation, model                                 |
-| config-always             | drain         | everyRepositoryOfTheListingIsARowWithItsVisibility, model                 |
-| owner-any                 | drain         | aPublicRepositoryOfAnotherInstallationIsNotWrittenUnderTheOneAsked, model |
-| missing-node-written      | drain         | aRepositoryGitHubCannotShowByItsNodeAsksForTheInstallation (added)        |
-| repo-ratelimit-escalates  | drain         | aRateLimitOnARepositorysReadEndsTheRunAndKeepsTheAsk (added)              |
-| wrote-always-written      | drain         | aRepositoryDeletedAndMadeAgainUnderItsNameIsANewRow                       |
-| hold-ignored              | drain         | aRunHeldByAnotherDoesNothingAndAHoldThatEndedIsTaken                      |
-| due-room-short            | drain         | aRunCallsDueOnlyWithRoomForAUnitAfterIt (added)                           |
-| unit-room-short           | drain         | aRunSpendsAtMostItsBudgetsAndLeavesTheRest                                |
-| skip-covered-not          | drain         | anAskAgainInFlightIsServedByTheNextRunNotThisOne (added)                  |
-| empty-says-more           | drain         | aRunSpendsAtMostItsBudgetsAndLeavesTheRest                                |
-| stop-not-budget           | drain         | noOtherAnswerForgetsAnInstallation                                        |
-| no-release                | drain         | three drain examples                                                      |
-| no-github-limit           | drain         | model, noOtherAnswerForgetsAnInstallation                                 |
-| hold-zero                 | drain         | aSecondRunAtTheSameMomentFindsTheFirstHolding (added)                     |
-| d1calls-no-limit          | drain         | model, aRunSpendsAtMostItsBudgetsAndLeavesTheRest                         |
-| scan-no-known             | scan          | aScanAsksForEveryKnownInstallationSoOneGoneIsFound, model                 |
-| scan-skip-page            | scan          | aScanAsksForEveryListedInstallationAPageAtATimeAndKeepsItsPlace           |
-| scan-ratelimit-fails      | scan          | same                                                                      |
-| scan-one-page             | scan          | same                                                                      |
-| scan-no-limit             | scan          | aScanStopsAtItsBudgetAndFailsTypedOnAnotherFailure, model                 |
-| ask-all-installation      | ask           | theWebhooksAsksAreKeptAsASet                                              |
-| ask-first-chunk           | ask           | theWebhooksAsksAreKeptAsASet                                              |
-| ask-no-bump               | Discovered    | askingTwiceIsAskingOnceWithANewGeneration                                 |
-| settle-any-gen            | Discovered    | anAskInFlightOutlivesTheReadThatTookIt                                    |
-| settle-not-due            | Discovered    | anAskInFlightOutlivesTheReadThatTookIt                                    |
-| listing-no-retire         | Discovered    | aListingIsWhatTheInstallationHasExactly                                   |
-| listing-no-transfer       | Discovered    | aTransferRetiresTheOtherInstallationsRowAndATransferBackRevivesIt         |
-| listing-no-placeholder    | Discovered    | renamesAmongTheListedSwapsAndChainsToo                                    |
-| listing-no-revive         | Discovered    | aTransferRetires...RevivesIt                                              |
-| repo-holder-self          | Discovered    | aRepositorysReadOfANameAnotherHoldsWritesNothingAndAsksTheInstallation    |
-| repo-no-escalate-insert   | Discovered    | same                                                                      |
-| hold-strict               | Discovered    | oneRunHoldsUntilItLetsGoOrItsTimeEnds                                     |
-| known-no-secrets          | Discovered    | theScanAsksAPageAtATimeThenEveryKnownInstallation                         |
-| due-by-key                | Discovered    | dueAsksComeByWhenTheyWereDueAndAnInstallationCarriesItsRepositories       |
-| retry-no-try              | Discovered    | aFailedReadWaitsUntilItsTimeAndCountsATry                                 |
-| retry-not-later           | Discovered    | aFailedReadWaitsUntilItsTimeAndCountsATry                                 |
-| covered-not-due           | Discovered    | **equivalent**, below                                                     |
-| gh-total-change-ok        | Installations | aListingThatIsNotWholeFails                                               |
-| gh-dup-ok                 | Installations | aListingThatIsNotWholeFails                                               |
-| gh-any-failure-gone       | Installations | anInstallationIsNoneOnlyOnA404AsTheApp                                    |
-| gh-node-id-unchecked      | Installations | aNodeThatAnswersForAnotherRepositoryOrAShortListFails                     |
-| gh-full-page-last         | Installations | aFullPageIsNotTheLastAndARowWithoutItsAccountFails                        |
-| gh-short-page-ok          | Installations | aListingThatIsNotWholeFails (request count added)                         |
+65 mutants over `packages/discovery/src`, `packages/workspace/src/Discovered.ts`,
+`packages/workspace/src/Workspaces.ts` (`isOn`, `reposOn`) and
+`packages/github/src/installations/Installations.ts`: the second review's 13 surviving mutants
+and its tenant predicates, as they read on this code, and 46 of the author's. Each was applied by
+find and replace, the covering suites run (the discovery model at 40 seeds × 400 steps), then
+reverted. The first run left 16 alive: 12 were missing tests, and each now has one; one, the
+covered query's tenant predicate, was equivalent only because a second filter in TypeScript hid
+it, and is now a checked invariant that fails loudly (`due`). Final: **61 killed, 4 equivalent**,
+below.
 
-## `covered-not-due`: an installation's unit carries its repositories' asks whether due or not
+Withdrawn from round one: `covered-not-due` is **not** equivalent. A repository's ask made while a
+drain runs is due after the drain's time, and its installation's ask is not. Killed by
+`aRepositorysAskNotYetDueIsNotCarried` (workspace).
 
-`Discovered.due`, the second statement: `AND due_at <= ${now}` dropped from the covered asks.
+| Mutant                         | Where                   | Killed by                                                              |
+| ------------------------------ | ----------------------- | ---------------------------------------------------------------------- |
+| R-failed-tries-zero            | drain `failed`          | aFailingInstallationWaitsItsTurnAndHoldsBackNone                       |
+| R-repo-budget-escalates        | drain `serveRepository` | aBudgetSpentOnARepositorysReadIsATry                                   |
+| R-repo-owner-err-retries       | drain                   | aRepositoryReadFailingTwiceAsksForItsInstallation                      |
+| R-repo-cfg-err-retries         | drain                   | aRepositoryReadFailingTwiceAsksForItsInstallation                      |
+| R-held-reports-more            | drain                   | aRunHeldByAnotherDoesNothingAndAHoldThatEndedIsTaken                   |
+| R-settled-due-now              | Discovered settling     | anAskInFlightOutlivesTheReadThatTookItAndWaitsForTheNextRun            |
+| R-scan-last-not-reset          | Discovered `askLast`    | the scan tests                                                         |
+| R-keys-zero-installation       | Discovered `keys`       | **equivalent**                                                         |
+| R-workspace-always-update      | Discovered              | anAccountWrittenAgainUnchangedKeepsItsTime                             |
+| R-listing-dup-name             | Discovered              | aListingIsRefusedTypedWhenItCannotBeGitHubs                            |
+| R-listing-private-ne           | Discovered              | aRowWithoutVisibilityGetsIt                                            |
+| R-repo-private-ne              | Discovered              | aRowWithoutVisibilityGetsIt                                            |
+| R-covered-not-due              | Discovered `due`        | aRepositorysAskNotYetDueIsNotCarried                                   |
+| TP2-listing-transfer-not-mine  | Discovered              | **equivalent**                                                         |
+| TP3-placeholder-mine           | Discovered              | **equivalent**                                                         |
+| TP4-taken-installation         | Discovered              | aRepositorysReadOfANameAnotherHoldsWritesNothingAndAsksTheInstallation |
+| TP5-repo-transfer-not-inst     | Discovered              | **equivalent**                                                         |
+| TP6-covered-any-installation   | Discovered `due`        | dueAsksComeByWhenTheyWereDueAndAnInstallationCarriesItsOwnRepositories |
+| TP9-retry-any-installation     | Discovered `retry`      | aFailedReadWaitsUntilItsTimeAndCountsATryOfItsOwnAskAlone              |
+| W-guard-always-held            | Discovered guard        | aRunThatLostItsHoldWritesNothing, model                                |
+| W-hold-any-app                 | Discovered `hold`       | anotherAppHoldsNothing, model                                          |
+| W-hold-strict                  | Discovered `hold`       | oneRunHoldsUntilItLetsGoOrItsTimeEnds                                  |
+| W-forgettable-at-once          | Discovered              | goneIsRetiredAtOnceAndForgottenOnlyAfterTwoAnswersAGraceApart, model   |
+| W-sighting-keeps-gone          | Discovered              | aSightingBetweenStartsTheGraceOver, model                              |
+| W-streak-restarts              | Discovered `markGone`   | goneIsRetired…, model                                                  |
+| W-gone-keeps-repos             | Discovered `markGone`   | goneIsRetired…, model                                                  |
+| W-forget-unguarded             | Discovered `forget`     | goneIsRetired…, model                                                  |
+| W-forget-ask-early             | Discovered `forget`     | goneIsRetired…, model                                                  |
+| W-retire-unconfirmed           | Discovered              | aListingIsWhatTheInstallationHasRetiringOnlyWhatIsConfirmed, model     |
+| W-recheck-after-grace          | Discovered `markGone`   | goneIsRetired…, aSightingWithinTheGraceBringsItBack                    |
+| W-again-settles                | Discovered              | aRepositoryMissingFromAListingOfSeveralPagesIsRetiredOnlyWhenConfirmed |
+| W-unknown-config-zero-listing  | Discovered              | aConfigFileGitHubWouldNotShowKeepsWhatItHad                            |
+| W-unknown-config-zero-repo     | Discovered              | aConfigFileGitHubWouldNotShowKeepsWhatItHad                            |
+| W-settle-keeps-tries           | Discovered settling     | anAskAskedAgainWhileItsReadSucceededStartsItsTriesOver                 |
+| W-known-no-states              | Discovered `askLast`    | theScanAsksAPageAtATime…                                               |
+| W-secrets-open-range           | Discovered `askLast`    | theScanAsksAPageAtATime…                                               |
+| W-served-unbounded             | Discovered settling     | aWriteSettlesAtMostMaxServedAsks                                       |
+| K-on-ignores-suspended         | Workspaces `isOn`       | aSuspendedInstallationsRepositoriesStayButAreOff                       |
+| K-reposOn-ignores-suspended    | Workspaces `reposOn`    | aSuspendedInstallationsRepositoriesStayButAreOff                       |
+| D-other-app-proceeds           | drain                   | aRunAsAnotherAppDoesNothingAndFailsLoudly, model                       |
+| D-retire-all-lacking           | drain                   | aRepositoryMissingFromAListingOfSeveralPages…, model                   |
+| D-name-taken-not-retired       | drain                   | model                                                                  |
+| D-confirm-ignores-id           | drain `confirmGone`     | model                                                                  |
+| D-confirm-ignores-owner        | drain `confirmGone`     | model                                                                  |
+| D-confirm-uncapped             | drain                   | noMoreThanTheCapAreConfirmedAReadTheRestNextRun                        |
+| D-unconfirmed-settles          | drain                   | aRepositoryMissingFromAListingOfSeveralPages…                          |
+| D-unreadable-as-false          | drain                   | aRepositoryGraphqlWillNotShowKeepsItsConfigAndTheRestAreWritten        |
+| D-too-large-no-account         | drain                   | model (convergence)                                                    |
+| D-budget-first-stops           | drain `failed`          | aReadTooCostlyForARunWaitsBehindTheOthers                              |
+| D-retry-at-once                | drain `failed`          | aFailingInstallationWaitsItsTurn…, model (backoff)                     |
+| D-repo-id-unchecked            | drain                   | aNameThatAnswersForAnotherRepositoryOrNoRowAsksForTheInstallation      |
+| D-repo-owner-any               | drain                   | aPublicRepositoryOfAnotherInstallation…, model (tenancy)               |
+| D-repo-missing-written         | drain                   | aRepositoryGitHubCannotShowByItsNodeAsksForTheInstallation             |
+| D-repo-first-failure-escalates | drain                   | aRepositoryReadThatFailsIsATryNotAnInstallationRead                    |
+| D-forget-room-short            | drain                   | aGoneInstallationsForgettingGoesInChunksWithinItsBudget                |
+| D-unit-room-short              | drain                   | aRunSpendsAtMostItsBudgetsAndLeavesTheRest                             |
+| D-sizes-unchecked              | drain                   | aRunsSizesPastWhatTheStoreTakesAreRefused                              |
+| D-not-gone-forgets             | drain                   | aGoneInstallationIsRetiredAtOnceAndForgottenAfterTheGrace              |
+| S-busy-proceeds                | scan                    | aScanHeldByAnotherDoesNothing                                          |
+| S-other-app-proceeds           | scan                    | aRunAsAnotherAppDoesNothingAndFailsLoudly                              |
+| S-no-release                   | scan                    | aScanStopsAtItsBudgetAndFailsTypedOnAnotherFailure                     |
+| G-node-error-fails-all         | Installations           | oneUnreadableNodeLeavesTheRestAnswered                                 |
+| G-unreadable-as-missing        | Installations           | oneUnreadableNodeLeavesTheRestAnswered                                 |
+| G-never-too-large              | Installations           | anInstallationTooLargeToReadSaysSoWithItsSize                          |
+| G-error-node-shown             | Installations           | oneUnreadableNodeLeavesTheRestAnswered                                 |
 
-To differ, an installation's ask must be due while an ask of one of its repositories is not. A
-repository's ask is never put later on its own: its read either writes and settles it, asks for
-the installation instead (`escalate`), or stops the run leaving it as it was (a rate limit, a
-spent budget). The only statement that moves an ask's `due_at` later is `retry`, and the drain
-calls it only with an installation's unit: the installation's ask and the repository asks it
-carried, all to the same `until`. `settle` moves asks to `now`, never later. A new ask of either
-key is due at once. So whenever the installation's ask is due, every ask of its repositories is
-too, and the two statements take the same rows. Were it ever not so, carrying a repository's ask
-early is harmless: the installation's read answers it, which is what an installation's read is.
+### `R-keys-zero-installation`: `naturals` for `integers(…, 1)` on an ask's installation
+
+`Discovered.keys`: an installation id of 0 let through the TypeScript check.
+
+To differ, the statement must take a 0 that the check would have refused. Every statement that
+writes an ask writes `reread_asks.installation`, whose `CHECK (installation > 0)` refuses it, and
+the failure is a `StoreError` either way, with nothing written: the batch or statement fails
+whole. The check stays so the refusal says what it refuses before reaching D1.
+
+### `TP2-listing-transfer-not-mine`: the transfer's retiring without `installation_id <> mine`
+
+`writeInstallation`, the statement that retires live rows of listed ids in another installation.
+
+Without the predicate it retires this installation's own live rows of listed ids too. To differ,
+one of those rows must end the batch retired, or a later statement must act on it as retired.
+The upsert at the batch's end writes every listed id and sets `gone_at = NULL` on any row
+with `gone_at IS NOT NULL`, so each is live again, with its settings (the same row), before the
+batch commits. The placeholder step between skips retired rows, so a name swap among them goes
+straight to its final names in the upsert; the unique live-name index cannot fire there, because
+each row is made live with a name no other live row of the installation holds (the listed names
+are distinct, and every other live row's name was moved through the placeholder or retired).
+
+### `TP3-placeholder-mine`: the placeholder step without `repos.installation_id = mine`
+
+`writeInstallation`, the step that moves a mismatched name to `'~' || repo_id`.
+
+Without the predicate it would move the names of live rows of listed ids in other
+installations. The statement before it retires exactly those (live rows of listed ids outside
+this installation), so when it runs there are none left to match; the `repos_live_id` index keeps
+one live row per id in the first place. Equivalent as long as the transfer step precedes it, which
+the batch's order fixes.
+
+### `TP5-repo-transfer-not-inst`: `writeRepository`'s transfer without `installation_id <> I`
+
+As TP2, for one repository: it retires this installation's own live row of the id, and the
+upsert after it, in the same batch, makes the same row live again with its settings
+(`gone_at IS NOT NULL` is one of its conditions). The name it gets is free in the installation:
+the batch writes only when no other live row of the installation holds it (`taken`).
+
+## Round one
+
+Kept as written then; its one equivalent, `covered-not-due`, is withdrawn above.

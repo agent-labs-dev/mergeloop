@@ -476,18 +476,22 @@ describe("lane", () => {
         Array.from({ length: n }, (_, i) => i + 1),
       ).bisect.pipe(Option.map((b) => b.limit));
     // `(len / 2).max(1)`: integer division, never below one.
-    expect([0, 1, 2, 3, 4, 5, 9].map(limit)).toEqual(
-      [1, 1, 1, 1, 2, 2, 4].map((n) => Option.some(n)),
-    );
+    expect([1, 2, 3, 4, 5, 9].map(limit)).toEqual([1, 1, 1, 2, 2, 4].map((n) => Option.some(n)));
     // Suspects keep the failed batch's order and duplicates.
     expect(L.batchFailed(L.emptyLane, [3, 1, 3]).bisect).toEqual(
       Option.some({ suspects: [3, 1, 3], limit: 1 }),
     );
-    // An empty bisect, or a saved limit of 0, takes no suspects: the lane goes on as usual.
+    // No members start no search. On purpose not the Rust, which kept an empty bisect.
     let l = L.batchFailed(lane([1, 2]), []);
+    expect(l.bisect).toEqual(Option.none());
     expect(L.next(l, 8)).toEqual([1, 2]);
+    // A saved limit of 0 takes no suspects: the lane goes on as usual.
     l = { ...lane([1, 2]), bisect: Option.some({ suspects: [1], limit: 0 }) };
     expect(L.next(l, 8)).toEqual([1, 2]);
+    // A bisect never takes more than `max`. On purpose not the Rust, which took its limit alone.
+    l = L.batchFailed(lane([1, 2, 3, 4]), [1, 2, 3, 4]);
+    expect(L.next(l, 8)).toEqual([1, 2]);
+    expect(L.next(l, 1)).toEqual([1]);
     // `take(max)` with 0.
     expect(L.next(lane([1]), 0)).toEqual([]);
   });

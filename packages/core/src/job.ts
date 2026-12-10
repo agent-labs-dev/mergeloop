@@ -547,10 +547,11 @@ export const step = (job: Job, event: Event): Transition => {
         return withPhase(job, { kind: "AwaitingChecks", head: event.head, base: event.base });
       }
       // The branch was behind the trunk, so the job rebased it where a fix was to go: that spent
-      // no fix. Wraps below 0 as Rust's `u32` does in a release build (a debug build panics).
+      // no fix. Never below 0. (The Rust underflowed there: a release build wrapped to `u32::MAX`,
+      // and the job could never fix again.)
       if (phase.kind === "Fixing") {
         return withPhase(
-          { ...job, fixes: (job.fixes - 1) >>> 0 },
+          { ...job, fixes: Math.max(job.fixes - 1, 0) },
           { kind: "AwaitingChecks", head: event.head, base: event.base },
         );
       }

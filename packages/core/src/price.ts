@@ -11,8 +11,19 @@
 // - OpenAI: <https://developers.openai.com/api/docs/pricing> (Standard), and
 //   <https://developers.openai.com/api/docs/guides/prompt-caching> for which write rate applies.
 //
-// When a vendor changes a price, or `models` in `provider.ts` gains a model, update `PRICES` and
-// the date above. A test fails while an offered model has no price.
+// One request, as a proxy sees it, can be priced at its own tier: `requestPrice` and
+// `requestCostUsd` use the long-context prices of `LONG_CONTEXT` when the request's prompt is over
+// the model's threshold. Sources, checked 2026-12-10, the same pages as above:
+// - Anthropic: Claude Haiku 5.5 alone is priced by prompt length, "a request whose prompt is over
+//   100,000 tokens pays higher prices", the prompt counting "all of its input tokens, including
+//   cache reads and cache writes". Its other models bill the full context at standard prices.
+// - OpenAI: every GPT-6 model above, "Long context: >272K input tokens", its own row of prices.
+//   The page does not say whether cached input counts toward the threshold, nor whether 272K is
+//   272,000: the prompt counts all input here too, and the threshold is 272,000, so a request
+//   is never priced short when it could have been billed long.
+//
+// When a vendor changes a price, or `models` in `provider.ts` gains a model, update `PRICES`,
+// `LONG_CONTEXT` and the dates above. A test fails while an offered model has no price.
 //
 // Ported from `crates/core/src/price.rs`. Every amount is a JavaScript `number`, an IEEE 754
 // double like Rust's `f64`, and `costUsd` does the same operations in the same order, so it gives
@@ -57,6 +68,36 @@ const PRICES: ReadonlyArray<readonly [string, Price]> = [
 export const of = (model: string): Option.Option<Price> =>
   Option.fromNullishOr(PRICES.find(([m]) => m === model)?.[1]);
 
+/** A model's prices for a request whose prompt is over `threshold` tokens. */
+export interface LongContext {
+  readonly threshold: number;
+  readonly price: Price;
+}
+
+const LONG_CONTEXT: ReadonlyArray<readonly [string, LongContext]> = [
+  ["claude-haiku-5-5", { threshold: 100_000, price: p(0.5, 0.05, 0.625, 1.0, 2.5) }],
+  ["gpt-6.1-sol", { threshold: 272_000, price: p(4.0, 0.2, 5.0, 10.0, 15.0) }],
+  ["gpt-6-astra", { threshold: 272_000, price: p(20.0, 2.0, 25.0, 50.0, 75.0) }],
+  ["gpt-6.1-terra", { threshold: 272_000, price: p(2.0, 0.1, 2.5, 5.0, 7.5) }],
+  ["gpt-6-luna", { threshold: 272_000, price: p(0.2, 0.02, 0.25, 0.5, 0.75) }],
+];
+
+/** The model's long-context tier, `None` for a model priced the same at any length. */
+export const longContextOf = (model: string): Option.Option<LongContext> =>
+  Option.fromNullishOr(LONG_CONTEXT.find(([m]) => m === model)?.[1]);
+
+/**
+ * The price of one request whose prompt is `promptTokens`: the long-context prices when it is
+ * over the model's threshold, else `of`.
+ */
+export const requestPrice = (model: string, promptTokens: number): Option.Option<Price> =>
+  Option.map(of(model), (short) =>
+    Option.match(longContextOf(model), {
+      onNone: () => short,
+      onSome: (long) => (promptTokens > long.threshold ? long.price : short),
+    }),
+  );
+
 /** The tokens a run used on one model, each kind counted once. Non-negative integers. */
 export interface Usage {
   /** Input that neither hit nor wrote the cache. */
@@ -76,15 +117,29 @@ export const EMPTY_USAGE: Usage = {
   output: 0,
 };
 
-/** What the tokens cost on `model`, or `None` when it has no price: never $0. */
+/** What `usage` costs at `price`, in the Rust's order of operations. */
+const priced = (usage: Usage, price: Price): number => {
+  const usd = (tokens: number, perMillion: number) => (tokens * perMillion) / 1e6;
+  return (
+    usd(usage.input, price.input) +
+    usd(usage.cacheRead, price.cacheRead) +
+    usd(usage.cacheWrite, price.cacheWrite) +
+    usd(usage.cacheWriteLong, price.cacheWriteLong) +
+    usd(usage.output, price.output)
+  );
+};
+
+/**
+ * What the tokens cost on `model`, or `None` when it has no price: never $0. A run's totals, at
+ * the short-context prices, as the Rust prices them.
+ */
 export const costUsd = (usage: Usage, model: string): Option.Option<number> =>
-  Option.map(of(model), (price) => {
-    const usd = (tokens: number, perMillion: number) => (tokens * perMillion) / 1e6;
-    return (
-      usd(usage.input, price.input) +
-      usd(usage.cacheRead, price.cacheRead) +
-      usd(usage.cacheWrite, price.cacheWrite) +
-      usd(usage.cacheWriteLong, price.cacheWriteLong) +
-      usd(usage.output, price.output)
-    );
-  });
+  Option.map(of(model), (price) => priced(usage, price));
+
+/** A request's prompt: all of its input, uncached, read from the cache, and written to it. */
+export const promptTokens = (usage: Usage): number =>
+  usage.input + usage.cacheRead + usage.cacheWrite + usage.cacheWriteLong;
+
+/** What one request's tokens cost on `model`, at its tier (`requestPrice`); `None` unpriced. */
+export const requestCostUsd = (usage: Usage, model: string): Option.Option<number> =>
+  Option.map(requestPrice(model, promptTokens(usage)), (price) => priced(usage, price));

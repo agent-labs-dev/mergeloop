@@ -115,11 +115,16 @@ const CLAIM = { claim: U64, daemon: optional(Schema.String) };
 
 /** `ClaimBuild`. */
 export const ClaimBuild = Schema.Struct({ daemon: optional(Schema.String) });
-/** No body at all, which `Option<Json<ClaimBuild>>` reads as `None`: JSON's codec reads it as `null`. */
-export const NoBody: Schema.Codec<undefined, null> = Schema.Null.pipe(
+/**
+ * No body at all, which `Option<Json<ClaimBuild>>` reads as `None`: JSON's codec reads it as
+ * `null`. Read, it is the empty `ClaimBuild`, as the Rust's `unwrap_or_default` makes of `None`.
+ * So a caller of the typed client has no way to say "no body" but `{}`, which is sent as `{}`:
+ * an absent payload written as JSON `null` would be refused, as the Rust refuses a `null` body.
+ */
+export const NoBody: Schema.Codec<typeof ClaimBuild.Type, null> = Schema.Null.pipe(
   Schema.decodeTo(
-    Schema.Undefined,
-    SchemaTransformation.transform({ decode: () => undefined, encode: () => null }),
+    ClaimBuild,
+    SchemaTransformation.transform({ decode: () => ({}), encode: () => null }),
   ),
 );
 

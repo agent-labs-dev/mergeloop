@@ -186,7 +186,8 @@ const ROWS: ReadonlyArray<Row> = [
     name: "optionalJsonNoBody",
     method: "POST",
     path: "/api/w/1/builds/claim",
-    rust: { reaches: "claimBuild", payload: undefined },
+    // `None`, which the Rust reads as the empty `ClaimBuild` (`unwrap_or_default`).
+    rust: { reaches: "claimBuild", payload: {} },
   },
   // A web request with a string body says `text/plain`: a content type, and not JSON's.
   {

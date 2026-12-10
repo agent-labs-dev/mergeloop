@@ -5,23 +5,33 @@
 //
 // Bounded: at most `RUN_BUDGET` requests to GitHub a run, `MAX_DELIVERY_PAGES` pages listed with
 // a guard on a repeated cursor, `REDELIVER_LIMIT` redeliveries asked for. A rate limit ends the
-// run where it is: a listing not taken in leaves the cursor where it was, and a redelivery not
+// run where it is: a listing not taken in leaves the place where it was, and a redelivery not
 // asked for stays pending, so the next run goes on.
+//
+// Differs from the Rust on purpose, in two ways, each with its test:
+// - It keeps its place. More deliveries since the last seen than one run lists: the Rust jumped
+//   to the newest and never saw those older than its last page. Here the run keeps where it
+//   stopped, and the next goes on from there until it meets the last seen.
+// - The pending rotate. The Rust asked first, every run, for the same oldest deliveries, so forty
+//   GitHub refuses starved every newer one for three days. Here a 404 (GitHub no longer has the
+//   delivery) gives it up at once; another refusal counts no try, as in the Rust, but goes to
+//   the back.
 //
 // Worst case, a run: `RUN_BUDGET`, 100 requests to GitHub, whatever GitHub answers (a page
 // retried 5 times, each through 5 redirects, is 30 alone: the budget stops the run); 40 of them
-// redeliveries. And 45 calls to D1: the secret, the cursor, one batch to take in, one a
-// redelivery taken, one prune. About 145 subrequests of a Worker's 1,000.
+// redeliveries. And 44 calls to D1: the secret, the place, one batch to take in, one a
+// redelivery asked for, one prune. About 145 subrequests of a Worker's 1,000.
 import {
   delivered,
   type GitHubError,
+  GitHubNotFound,
   GitHubRateLimited,
   type HookDelivery,
   Hooks,
   isBudgetExceeded,
   RequestCount,
 } from "@mergeloop/github";
-import { MAX_DELIVERIES, Redeliveries } from "@mergeloop/workspace";
+import { MAX_DELIVERIES, type Place, Redeliveries } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -50,8 +60,12 @@ export interface Swept {
   readonly listed: number;
   /** Redeliveries GitHub took. */
   readonly redelivered: number;
-  /** Redeliveries GitHub refused, or that failed: still pending, no try counted. */
+  /** The listing stopped before the last seen: the next run goes on from where it stopped. */
+  readonly catchingUp: boolean;
+  /** Redeliveries GitHub refused, or that failed: still pending, no try counted, to the back. */
   readonly refused: number;
+  /** Redeliveries of deliveries GitHub no longer has: given up. */
+  readonly gone: number;
   /** Given up on in this run, after their tries. */
   readonly gaveUp: ReadonlyArray<string>;
   /** More were pending than this run asked for. */
@@ -71,8 +85,10 @@ export class SweepFailed extends Schema.TaggedError<SweepFailed>()("SweepFailed"
 const OFF: Swept = {
   off: true,
   listed: 0,
+  catchingUp: false,
   redelivered: 0,
   refused: 0,
+  gone: 0,
   gaveUp: [],
   more: false,
   rateLimitedUntil: Option.none(),
@@ -91,8 +107,10 @@ const reasonOf = (e: GitHubError): string => {
   }
 };
 
-/** One run. `now` is read once, here. */
-export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | WebhookSecret> =
+/** One run, within `budget` requests to GitHub. `now` is read once, here. */
+export const sweepWith = (options: {
+  readonly budget: number;
+}): Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | WebhookSecret> =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const secret = yield* WebhookSecret.use((s) => s.get).pipe(
@@ -103,8 +121,10 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
     const store = yield* Redeliveries;
     const storeFailed = (e: { readonly message: string }) => new SweepFailed({ reason: e.message });
 
-    const last = yield* Effect.mapError(store.last, storeFailed);
-    const listing = yield* Effect.result(hooks.deliveries(last));
+    // Where the last run left off: a catch-up goes on from its page, else from the newest.
+    const place = yield* Effect.mapError(store.place, storeFailed);
+    const catchUp = Option.getOrUndefined(place.catchUp);
+    const listing = yield* Effect.result(hooks.deliveries(place.last, catchUp?.next));
     if (Result.isFailure(listing)) {
       const e = listing.failure;
       if (e instanceof GitHubRateLimited) {
@@ -113,12 +133,23 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
       if (isBudgetExceeded(e)) return { ...OFF, off: false, budgetSpent: true };
       return yield* new SweepFailed({ reason: reasonOf(e) });
     }
-    const deliveries: ReadonlyArray<HookDelivery> = listing.success.slice(0, MAX_DELIVERIES);
+    const { reached, next } = listing.success;
+    const deliveries: ReadonlyArray<HookDelivery> = listing.success.deliveries.slice(
+      0,
+      MAX_DELIVERIES,
+    );
+    // The top of what is being read: a catch-up's own, or this listing's newest.
+    const top = catchUp?.top ?? deliveries[0]?.id;
+    const nextPlace: Place =
+      reached || Option.isNone(next) || top === undefined
+        ? { last: top === undefined ? place.last : Option.some(top), catchUp: Option.none() }
+        : { last: place.last, catchUp: Option.some({ top, next: next.value }) };
     const pending = yield* Effect.mapError(
       store.take(
         deliveries.map((d) => ({ id: d.id, guid: d.guid, delivered: delivered(d) })),
         now,
         REDELIVER_LIMIT,
+        nextPlace,
       ),
       storeFailed,
     );
@@ -130,6 +161,7 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
 
     let redelivered = 0;
     let refused = 0;
+    let gone = 0;
     let rateLimitedUntil = Option.none<DateTime.Utc>();
     let budgetSpent = false;
     for (const { guid, id } of pending.redeliver) {
@@ -151,10 +183,18 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
         budgetSpent = true;
         break;
       }
-      refused++;
       yield* Effect.logWarning("could not redeliver a webhook").pipe(
         Effect.annotateLogs({ delivery: id, error: reasonOf(e) }),
       );
+      // Differs from the Rust on purpose. GitHub no longer has it: given up at once. Refused
+      // otherwise: no try, as in the Rust, but to the back, so the pending rotate.
+      if (e instanceof GitHubNotFound) {
+        gone++;
+        yield* Effect.mapError(store.gone(guid, now), storeFailed);
+      } else {
+        refused++;
+        yield* Effect.mapError(store.refused(guid, now), storeFailed);
+      }
     }
 
     const pruned = yield* Effect.mapError(
@@ -164,8 +204,10 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
     return {
       off: false,
       listed: deliveries.length,
+      catchingUp: Option.isSome(nextPlace.catchUp),
       redelivered,
       refused,
+      gone,
       gaveUp: pending.gaveUp,
       more: pending.more,
       rateLimitedUntil,
@@ -175,6 +217,9 @@ export const sweep: Effect.Effect<Swept, SweepFailed, Hooks | Redeliveries | Web
   }).pipe(
     Effect.provideServiceEffect(
       RequestCount,
-      Effect.sync(() => ({ count: 0, limit: RUN_BUDGET })),
+      Effect.sync(() => ({ count: 0, limit: options.budget })),
     ),
   );
+
+/** One run, within `RUN_BUDGET`: what the cron calls. */
+export const sweep = sweepWith({ budget: RUN_BUDGET });

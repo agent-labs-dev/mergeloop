@@ -5,14 +5,13 @@ import { Hooks } from "@mergeloop/github";
 import { MAX_DELIVERIES, Redeliveries } from "@mergeloop/workspace";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { appLayer } from "../../github/test/support/app.ts";
 import { answeredBy, type Call, type Scripted } from "../../github/test/support/fake.ts";
 import { Services, T0 } from "../../workspace/test/support.ts";
-import { KEEP_MS, REDELIVER_LIMIT, RUN_BUDGET, sweep } from "../src/redeliver.ts";
+import { KEEP_MS, REDELIVER_LIMIT, RUN_BUDGET, sweep, sweepWith } from "../src/redeliver.ts";
 import { WebhookSecret } from "../src/WebhookSecret.ts";
 
 type D = readonly [id: number, guid: string, status: number];
@@ -169,66 +168,167 @@ describe("sweep", () => {
     }).pipe(Effect.provide(gh.layer));
   });
 
-  // A run asks for `REDELIVER_LIMIT` at most, oldest first; the next run the rest.
-  it.effect("aRunAsksForItsLimitAndTheNextTheRest", () => {
+  // A run asks for `REDELIVER_LIMIT` at most, never attempted first; the next run the rest.
+  // Differs from the Rust on purpose: a refusal (here 422) counts no try, as in the Rust, but goes
+  // to the back, so the next run reaches the pending the first did not.
+  it.effect("aRunAsksForItsLimitAndTheNextTheRestThenTheRefused", () => {
     const n = REDELIVER_LIMIT + 5;
     const listed: Array<D> = [];
     for (let id = n; id >= 1; id--) listed.push([id, `g${id}`, 500]);
     const gh = github(
       () => listed,
-      () => [404, "", '{"message":"Not Found"}'],
+      () => [422, "", '{"message":"no"}'],
     );
     return Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
       const first = yield* run(gh);
       expect(first.sent).toEqual(Array.from({ length: REDELIVER_LIMIT }, (_, i) => i + 1));
       expect(first.report.more).toBe(true);
-      // GitHub's 404 is a refusal: no try counted, and the run goes on to the next.
-      expect(first.report.refused).toBe(REDELIVER_LIMIT);
+      expect([first.report.refused, first.report.gone]).toEqual([REDELIVER_LIMIT, 0]);
       expect(first.report.listed).toBe(n);
+      yield* TestClock.setTime(T0 + 60_000);
       const second = yield* run(gh);
-      expect(second.sent.slice(0, 3)).toEqual([1, 2, 3]);
-      expect(gh.calls.length).toBeLessThanOrEqual(2 * RUN_BUDGET);
+      expect(second.sent.slice(0, 6)).toEqual([41, 42, 43, 44, 45, 1]);
+      expect(second.sent.length).toBe(REDELIVER_LIMIT);
     }).pipe(Effect.provide(gh.layer));
   });
 
-  // The budget stops a run whatever GitHub answers: here each page is reached through 5
-  // redirects, and fails 4 times before it answers, 30 requests a page.
-  it.effect("aRunStopsAtItsBudget", () => {
-    const attempts = new Map<string, number>();
+  // Differs from the Rust on purpose: GitHub's 404 is the delivery gone, given up at once. The
+  // review's case: forty old deliveries GitHub no longer has, five newer ones it takes. The Rust
+  // asked for the forty first every run, for three days, and never for the five.
+  it.effect("aDeliveryGitHubNoLongerHasIsGivenUpAtOnce", () => {
+    const n = REDELIVER_LIMIT + 5;
+    const listed: Array<D> = [];
+    for (let id = n; id >= 1; id--) listed.push([id, `g${id}`, 500]);
+    const gh = github(
+      () => listed,
+      (id) => (id <= REDELIVER_LIMIT ? [404, "", '{"message":"Not Found"}'] : [202, "", "{}"]),
+    );
+    return Effect.gen(function* () {
+      const first = yield* run(gh);
+      expect(first.report.gone).toBe(REDELIVER_LIMIT);
+      const second = yield* run(gh);
+      expect(second.sent).toEqual([41, 42, 43, 44, 45]);
+      expect(second.report.redelivered).toBe(5);
+      // Over four runs, 45 requests to redeliver, not 160.
+      yield* run(gh);
+      yield* run(gh);
+      expect(gh.posted().length).toBeLessThan(4 * REDELIVER_LIMIT);
+    }).pipe(Effect.provide(gh.layer));
+  });
+
+  // Differs from the Rust on purpose: more since the last seen than one run lists. The Rust
+  // jumped to the newest and never saw the older ones; here the next run goes on from where the
+  // first stopped, until it meets the last seen.
+  it.effect("aRunKeepsItsPlacePastItsPages", () => {
+    const listed: Array<D> = [];
+    // Seen up to 1000; then 1500 more, the older 500 of them failed.
+    for (let id = 2500; id >= 1; id--)
+      listed.push([id, `g${id}`, id > 1000 && id <= 1500 ? 500 : 204]);
+    const gh = github(() => listed);
+    return Effect.gen(function* () {
+      yield* Redeliveries.use((r) => r.take([{ id: 1000, guid: "g1000", delivered: true }], 0, 10));
+      const first = yield* run(gh);
+      expect([first.report.listed, first.report.catchingUp]).toEqual([1000, true]);
+      expect(yield* Redeliveries.use((r) => r.place)).toEqual({
+        last: Option.some(1000),
+        catchUp: Option.some({ top: 2500, next: "/app/hook/deliveries?per_page=100&cursor=10" }),
+      });
+      const second = yield* run(gh);
+      expect([second.report.listed, second.report.catchingUp]).toEqual([500, false]);
+      expect(yield* Redeliveries.use((r) => r.place)).toEqual({
+        last: Option.some(2500),
+        catchUp: Option.none(),
+      });
+      // The failed ones the Rust never saw are asked for.
+      expect(second.sent).toEqual(Array.from({ length: REDELIVER_LIMIT }, (_, i) => 1001 + i));
+      // And the next run lists from the newest down to 2500 only.
+      const before = gh.calls.length;
+      yield* run(gh);
+      expect(gh.calls.slice(before).filter((c) => c.method === "GET").length).toBe(1);
+    }).pipe(Effect.provide(gh.layer));
+  });
+
+  // A rate limit in a catch-up leaves its place: the next run goes on from the same page.
+  it.effect("aRateLimitedCatchUpLeavesItsPlace", () => {
+    let limited = false;
+    const listed: Array<D> = [];
+    for (let id = 2500; id >= 1; id--) listed.push([id, `g${id}`, 204]);
+    const gh = github(
+      () => listed,
+      () => [202, "", "{}"],
+      () => (limited ? [429, "retry-after: 60\r\n", ""] : undefined),
+    );
+    return Effect.gen(function* () {
+      yield* Redeliveries.use((r) => r.take([{ id: 1000, guid: "g1000", delivered: true }], 0, 10));
+      yield* run(gh);
+      const place = yield* Redeliveries.use((r) => r.place);
+      limited = true;
+      expect(Option.isSome((yield* run(gh)).report.rateLimitedUntil)).toBe(true);
+      expect(yield* Redeliveries.use((r) => r.place)).toEqual(place);
+      limited = false;
+      yield* run(gh);
+      expect((yield* Redeliveries.use((r) => r.place)).last).toEqual(Option.some(2500));
+    }).pipe(Effect.provide(gh.layer));
+  });
+
+  // The budget stops a run in its listing: the place stays, nothing is taken in.
+  it.effect("aRunStopsAtItsBudgetInTheListing", () => {
+    const listed: Array<D> = [];
+    for (let id = 2500; id >= 1; id--) listed.push([id, `g${id}`, 500]);
+    const gh = github(() => listed);
+    return Effect.gen(function* () {
+      yield* Redeliveries.use((r) => r.take([{ id: 1, guid: "g1", delivered: true }], 0, 10));
+      const report = yield* sweepWith({ budget: 3 });
+      expect(report.budgetSpent).toBe(true);
+      expect(gh.calls.length).toBe(3);
+      expect(report.listed).toBe(0);
+      expect(yield* Redeliveries.use((r) => r.place)).toEqual({
+        last: Option.some(1),
+        catchUp: Option.none(),
+      });
+    }).pipe(Effect.provide(gh.layer));
+  });
+
+  // The budget stops a run among its redeliveries, each here 6 requests through 5 redirects:
+  // those not asked for stay pending, untried.
+  it.effect("aRunStopsAtItsBudgetAmongItsRedeliveries", () => {
+    const listed: Array<D> = [];
+    for (let id = REDELIVER_LIMIT; id >= 1; id--) listed.push([id, `g${id}`, 500]);
+    const page = github(() => listed);
     const fake = answeredBy((call): Scripted => {
-      const m = /^\/(?:h(\d)\/)?app\/hook\/deliveries\?per_page=100(?:&cursor=(\d+))?$/.exec(
-        call.path,
-      );
-      if (call.method !== "GET" || !m) throw new Error(call.path);
-      const hop = Number(m[1] ?? 0);
-      const page = Number(m[2] ?? 0);
-      const rest = `app/hook/deliveries?per_page=100${page === 0 ? "" : `&cursor=${page}`}`;
-      if (hop < 5) return [307, `location: https://api.github.com/h${hop + 1}/${rest}\r\n`, ""];
-      const n = (attempts.get(rest) ?? 0) + 1;
-      attempts.set(rest, n);
-      if (n < 5) return [503, "", ""];
-      const id = 1000 - page;
+      const m = /^\/(?:h(\d)\/)?app\/hook\/deliveries\/(\d+)\/attempts$/.exec(call.path);
+      if (call.method === "POST" && m) {
+        const hop = Number(m[1] ?? 0);
+        return hop < 5
+          ? [
+              307,
+              `location: https://api.github.com/h${hop + 1}/app/hook/deliveries/${m[2]}/attempts\r\n`,
+              "",
+            ]
+          : [202, "", "{}"];
+      }
       return [
         200,
-        `link: <https://api.github.com/app/hook/deliveries?per_page=100&cursor=${page + 1}>; rel="next"\r\n`,
-        JSON.stringify([{ id, guid: `g${id}`, status_code: 500, event: "push" }]),
+        "",
+        JSON.stringify(
+          listed.map(([id, guid, status_code]) => ({ id, guid, status_code, event: "push" })),
+        ),
       ];
     });
     const hooks = Hooks.layer.pipe(Layer.provide(appLayer(fake.http)), Layer.provide(fake.http));
     const layer = Layer.mergeAll(hooks, Services, WebhookSecret.layerOf(Option.some("hush")));
+    expect(page.calls).toEqual([]);
     return Effect.gen(function* () {
-      yield* Redeliveries.use((r) => r.take([{ id: 1, guid: "a", delivered: true }], 0, 10));
-      const fiber = yield* Effect.forkChild(sweep);
-      while (fiber.pollUnsafe() === undefined) {
-        yield* TestClock.adjust("1 minute");
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 0)));
-      }
-      const report = yield* Fiber.join(fiber);
+      yield* TestClock.setTime(T0);
+      const report = yield* sweep;
       expect(report.budgetSpent).toBe(true);
       expect(fake.calls.length).toBe(RUN_BUDGET);
-      // Nothing taken in: the next run lists from the same place.
-      expect(report.listed).toBe(0);
-      expect(yield* Redeliveries.use((r) => r.last)).toEqual(Option.some(1));
+      // One request to list, then 6 a redelivery: 16 taken, the 17th cut off by the budget.
+      expect(report.redelivered).toBe(16);
+      expect([report.refused, report.gone]).toEqual([0, 0]);
+      const next = yield* Redeliveries.use((r) => r.take([], T0, 1000));
+      expect(next.redeliver.map((d) => d.id).slice(0, 3)).toEqual([17, 18, 19]);
     }).pipe(Effect.provide(layer));
   });
 
@@ -244,11 +344,11 @@ describe("sweep", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  // A delivery GitHub no longer has is pruned once untouched three days.
+  // A delivery GitHub keeps refusing is pruned once untouched three days: a refusal keeps its age.
   it.effect("aPendingDeliveryUntouchedThreeDaysIsPruned", () => {
     const gh = github(
       () => [],
-      () => [404, "", "{}"],
+      () => [422, "", "{}"],
     );
     return Effect.gen(function* () {
       yield* Redeliveries.use((r) => r.take([{ id: 1, guid: "a", delivered: false }], T0, 10));

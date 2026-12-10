@@ -293,3 +293,201 @@ bytes, and the sort is stable: a tie left at 0 keeps that order, the order the t
 **R7: repos of one name, by id.** The same: a period's rows are of live repos the user reads,
 and an installation has at most one live repo of a name (`repos_live_name`), so no two rows share
 a name for the id to order.
+
+## The repos slice: the repo list, a repo's config and skill on GitHub
+
+Each mutant applied alone, then, until one failed: `packages/github`'s suite (for its own files),
+`vitest run --bail 1 test/repos.test.ts test/proposals.test.ts test/walk.test.ts`, then the rest of
+the handlers' suite; the source restored. The script was throwaway
+(`/tmp/handlers-repos-author/mutate.py`). Aimed at which token a call carries, the checks before a
+write, the order of writes, and a file's bytes.
+
+69 mutants: 51 killed on the first run; 18 survived, each a missing test, written in
+`repos.test.ts` ("the checks before a write, each its own test"), and killed on the rerun. G4 and
+G16 were run again too: G4's first kill was a test of another file (`checkReads`), failing beside
+it under load, and G4 was rewritten for the change that accepts both forms of a bot's GraphQL
+login; both are killed by their own tests. No equivalent.
+
+| id  | where                 | mutant                                    | killed by                                                                                                           |
+| --- | --------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| G1  | github files.ts       | a proposal edits another's open PR        | files: writes nothing to a PR another author opened from the branch                                                 |
+| G2  | github files.ts       | a proposal pushes over another's branch   | files: writes nothing to a person's branch of the same name                                                         |
+| G3  | github files.ts       | any author named like the bot is ours     | files: objects come back by lookup; only the repo's own PR is one, the bot's ours                                   |
+| G4  | github files.ts       | GraphQL's bot login read as REST's        | round 2, files: objects come back by lookup; only the repo's own PR is one, the bot's ours                          |
+| G5  | github files.ts       | the push is not forced                    | files: opens the PR on a new branch, its writes in the Rust's order and bodies                                      |
+| G6  | github files.ts       | a branch made meanwhile taken as ours     | files: a branch made between the push and its creation is left alone unless at the commit                           |
+| G7  | github files.ts       | a PR found again edited whoever's         | files: a PR GitHub says exists is read again, and updated only if MergeLoop's                                       |
+| G8  | github files.ts       | an update leaves the PR's body            | walk: leaves GitHub, once sent again, as one whole request does                                                     |
+| G9  | github files.ts       | the commit has no parent                  | files: opens the PR on a new branch, its writes in the Rust's order and bodies                                      |
+| G10 | github files.ts       | a file's bytes trimmed                    | files: opens the PR on a new branch, its writes in the Rust's order and bodies                                      |
+| G11 | github files.ts       | removed copies stay                       | files: opens the PR on a new branch, its writes in the Rust's order and bodies                                      |
+| G12 | github files.ts       | a fork's PR taken as the repo's           | files: objects come back by lookup; only the repo's own PR is one, the bot's ours                                   |
+| G13 | github files.ts       | the open PR asked by branch alone         | files: the open PR is the first of the repo's own branch, the bot's ours                                            |
+| G14 | github files.ts       | opening the PR retried                    | files: opening the PR is sent once; a 5xx says GitHub may have done it                                              |
+| G15 | github files.ts       | a split tree's halves in the other order  | files: a tree GitHub times out on goes in halves, each on the one before                                            |
+| G16 | github files.ts       | the branch never read before a push       | round 2, files: opens the PR on a new branch, its writes in the Rust's order and bodies                             |
+| L1  | github user/labels.ts | a refused label is no refusal             | files: a refusal is the user's: 403 forbidden, 401 revoked, a 5xx sent once                                         |
+| L2  | github user/labels.ts | a label already off fails                 | files: are put on and taken off with the user's token                                                               |
+| H1  | repoGitHub.ts         | the push check skipped                    | repos: propose_repo_config: reads as the App, asks whether the user may push, pushes as the App, labels as the user |
+| H2  | repoGitHub.ts         | a 403 on the push check reads as may push | **survived**; round 2, repos: a push check GitHub refuses, 403, is no push                                          |
+| H3  | repoGitHub.ts         | a refused label is internal               | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| H4  | repoGitHub.ts         | a rate limit without Retry-After          | repos: a used up rate limit is 503, with Retry-After, saying when it resets                                         |
+| H5  | repoGitHub.ts         | every installation acts as installation 1 | **survived**; round 2, repos: a repo of another installation is read and written as that installation               |
+| H6  | repoGitHub.ts         | update's GitHub failure 500, not 502      | **survived**; round 2, repos: update's rewrite GitHub refuses is 502, saying what failed                            |
+| H7  | repoGitHub.ts         | the push check asks only for reading      | repos: a refused label is the PR's note, the user's to read; a refused push the caller's 403                        |
+| P1  | repoSettings.ts       | propose takes a GitHub token              | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| P2  | repoSettings.ts       | queued without its label                  | repos: propose_repo_config: reads as the App, asks whether the user may push, pushes as the App, labels as the user |
+| P3  | repoSettings.ts       | propose dequeues another's PR             | **survived**; round 2, repos: propose leaves another's queued PR queued, though its file would lose comments        |
+| P4  | repoSettings.ts       | propose asks nothing before its writes    | repos: propose_repo_config: reads as the App, asks whether the user may push, pushes as the App, labels as the user |
+| P5  | repoSettings.ts       | a PR losing comments stays queued         | repos: propose_repo_config: a PR that would lose comments is dequeued as the user first, and held                   |
+| P6  | repoSettings.ts       | setup without the skill                   | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| P7  | repoSettings.ts       | a PR losing comments queued               | repos: propose_repo_config: a PR that would lose comments is dequeued as the user first, and held                   |
+| P8  | repoSettings.ts       | the same settings proposed again          | **survived**; round 2, repos: settings the default branch has already are 409; settings that cannot run 422         |
+| P9  | repoSettings.ts       | unchecked settings proposed               | **survived**; round 2, repos: settings the default branch has already are 409; settings that cannot run 422         |
+| P10 | repoSettings.ts       | set up and update titles swapped          | repos: propose_repo_config: reads as the App, asks whether the user may push, pushes as the App, labels as the user |
+| P11 | repoSettings.ts       | a legacy file's defaults not inherited    | **survived**; round 2, repos: a file at the old path follows the old label: it is not written                       |
+| P12 | repoSettings.ts       | a current skill proposed again            | **survived**; round 2, repos: the current skill is 409, nothing proposed                                            |
+| P13 | repoSettings.ts       | skill update past another's PR            | **survived**; round 2, repos: another's open PR is 409 before GitHub is asked anything as the caller                |
+| P14 | repoSettings.ts       | an off repo updated                       | **survived**; round 2, repos: a repo turned off: update skips it, propose holds its PR, repos says off              |
+| P15 | repoSettings.ts       | update labels another's PR                | **survived**; round 2, repos: another's open PR is 409 before GitHub is asked anything as the caller                |
+| P16 | repoSettings.ts       | update's rewrite asks nothing first       | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| P17 | repoSettings.ts       | a PR changing the settings queued         | **survived**; round 2, repos: update leaves an open PR of MergeLoop's that changes the settings, unqueued           |
+| P18 | repoSettings.ts       | skill view names another's PR             | repos: a view names only MergeLoop's PR: another's from the branch is none                                          |
+| P19 | repoSettings.ts       | config view names another's PR            | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| P20 | repoSettings.ts       | follows inverted                          | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| P21 | repoSettings.ts       | a queued PR said unqueued                 | repos: a_skill_failure_keeps_what_the_settings_pr_did                                                               |
+| P22 | repoSettings.ts       | dequeue leaves the priority label         | repos: propose_repo_config: a PR that would lose comments is dequeued as the user first, and held                   |
+| P23 | repoSettings.ts       | no budget                                 | **survived**; round 2, repos: a budget stops the request past it, unsent                                            |
+| P24 | repoSettings.ts       | labels read over the instance's defaults  | **survived**; round 2, repos: the label a PR is queued with is the workspace's, where the file names none           |
+| P25 | repoSettings.ts       | every repo queues                         | **survived**; round 2, repos: a repo turned off: update skips it, propose holds its PR, repos says off              |
+| P26 | repoSettings.ts       | an internal failure's reason shown        | repos: a_skill_failure_keeps_what_the_settings_pr_did                                                               |
+| F1  | repoPlan.ts           | settings list's wording                   | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F2  | repoPlan.ts           | setup title                               | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F3  | repoPlan.ts           | rewrite body's comments clause            | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F4  | repoPlan.ts           | skill body's list                         | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F5  | repoPlan.ts           | empty commands kept                       | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F6  | repoPlan.ts           | label not trimmed                         | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F7  | repoPlan.ts           | a missing skill said outdated             | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F8  | repoPlan.ts           | a broken open PR rewritten                | repos: an_update_keeps_off_an_open_pr_that_changes_the_settings                                                     |
+| F9  | repoPlan.ts           | a broken default branch dequeues          | proposals: is the Rust's, byte for byte, in every case                                                              |
+| F10 | repoPlan.ts           | writes through a linked SKILL.md          | repos: a_skills_dir_that_links_elsewhere_at_any_step_is_left_alone                                                  |
+| F11 | repoPlan.ts           | the update's branch never read            | proposals: is the Rust's, byte for byte, in every case                                                              |
+| R1  | repos.ts              | set_repo needs only a reader              | repos: a_github_token_with_admin_turns_a_repo_on                                                                    |
+| R2  | repos.ts              | set_repo ignores enabled                  | repos: a_github_token_with_admin_turns_a_repo_on                                                                    |
+| R3  | repos.ts              | repos lists what the user cannot read     | repos: the_repos_listed_are_those_a_faked_github_gives_the_installation                                             |
+| R4  | repos.ts              | repos unsorted                            | **survived**; round 2, repos: repos are listed by name, and found in the store past its first page                  |
+| R5  | repos.ts              | on ignores enabled and suspension         | **survived**; round 2, repos: a repo turned off: update skips it, propose holds its PR, repos says off              |
+| R6  | repos.ts              | set_repo asks GitHub for a known repo     | repos: set_repo keys a repo the store has no row of by GitHub's id, read as the installation                        |
+| R7  | repos.ts              | the store read stops at a page            | **survived**; round 2, repos: repos are listed by name, and found in the store past its first page                  |
+
+## The repos slice, round 2: what is MergeLoop's, and how a branch is written
+
+Aimed at this round's code: which open PRs count, what GitHub must vouch for, the branch's
+create-or-compare-and-swap, the checks around the PR's write and the label, the repair, the
+listing, the admin check, the code spans and bounds, and the skill dir's rule. Each mutant
+applied alone, then, until one failed: the suite of the package it is in (`packages/github`,
+`packages/auth`), `vitest run --bail 1 test/guards.test.ts test/repos.test.ts
+test/proposals.test.ts test/walk.test.ts`, then the rest of the handlers' suite; the source
+restored. Throwaway script: `/tmp/handlers-repos-author/mutate2.py`.
+
+46 mutants: 40 killed at once; 6 survived, each a missing test, written (`guards.test.ts`, "this
+round's survivors"; `files.test.ts`, "MergeLoop's PR into another base is left"), and killed on
+the rerun. N3, N8 and N15 failed their run without a named failure: each sent a request its
+scripted fake had no answer for, which fails the test named. No equivalent.
+
+| id  | where                     | mutant                                            | killed by                                                                                                           |
+| --- | ------------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| N1  | github: files.ts          | only the first open PR counted                    | files: writes nothing while any open PR from the branch is another's, whatever its base                             |
+| N2  | github: files.ts          | unverified commits vouched for                    | files: a branch's head is ours only as GitHub vouches: verified, by web-flow, the bot's                             |
+| N3  | github: files.ts          | any committer vouched for                         | files: a branch's head is ours only as GitHub vouches (an unscripted GET /app)                                      |
+| N4  | github: files.ts          | the branch's slash unencoded                      | files: a branch's head is ours only as GitHub vouches: verified, by web-flow, the bot's                             |
+| N5  | github: files.ts          | an absent branch moved, not created               | files: creates a branch read as absent, then opens the PR once the branch holds its commit                          |
+| N6  | github: files.ts          | a branch made meanwhile said a refusal            | files: a branch made between the read and the creation stops it; a ruleset's refusal says so                        |
+| N7  | github: files.ts          | the move from the wrong head                      | files: moves MergeLoop's branch from exactly the head it read, then updates its open PR                             |
+| N8  | github: files.ts          | a lost reply read as a move by another            | files: a move GitHub refuses ... a lost reply is done                                                               |
+| N9  | github: files.ts          | a moved branch said refused                       | files: a move GitHub refuses: moved meanwhile stops it, a refusal says so, a lost reply is done                     |
+| N10 | github: files.ts          | no check before the PR's write                    | files: creates a branch read as absent, then opens the PR once the branch holds its commit                          |
+| N11 | github: files.ts          | no check after the PR's update                    | files: moves MergeLoop's branch from exactly the head it read, then updates its open PR                             |
+| N12 | github: files.ts          | an overtaken PR left saying the loser's           | files: overtaken after its PR's write, the PR says what the later commit says                                       |
+| N13 | github: files.ts          | the repair writes the loser's again               | files: overtaken after its PR's write, the PR says what the later commit says                                       |
+| N14 | github: files.ts          | the commit carries the title alone                | files: creates a branch read as absent, then opens the PR once the branch holds its commit                          |
+| N15 | github: files.ts          | a full page of PRs taken as all                   | files: the open PRs are every one ... (an unscripted GET /app)                                                      |
+| N16 | github: files.ts          | the PR into another base updated                  | **survived**; round 2, files: MergeLoop's PR into another base is left; one into the base is opened                 |
+| N17 | github: files.ts          | a submodule read as nothing                       | files: objects come back by lookup; only the repo's own PR is one, the bot's ours                                   |
+| N18 | github: files.ts          | a PR found again edited whoever's                 | files: a PR GitHub says exists is read again, and updated only if MergeLoop's                                       |
+| N19 | github: user/asUser.ts    | a list ends only at a short page                  | readable: exactly 5,000 take 50 pages, and no 51st                                                                  |
+| N20 | github: user/listing.ts   | too many a failure                                | readable: exactly a page takes one page; more than 5,000 are too many, said without a count                         |
+| N21 | auth: caller.ts           | admin never checked now                           | caller: an admin check for a write asks GitHub now, with the caller's own token                                     |
+| N22 | auth: caller.ts           | push taken for admin                              | caller: an admin check for a write asks GitHub now, with the caller's own token                                     |
+| N23 | handlers: repoPlan.ts     | a line break left in a span                       | proposals: covers each kind, each proposal, and the refusals                                                        |
+| N24 | handlers: repoPlan.ts     | a fence no longer than a run                      | proposals: covers each kind, each proposal, and the refusals                                                        |
+| N25 | handlers: repoPlan.ts     | a span not padded at its backtick edge            | **survived**; round 2, guards: a span that starts or ends with a backtick is padded inside its fence                |
+| N26 | handlers: repoPlan.ts     | a label unbounded                                 | guards: settings past what a config file holds are refused, 422, before GitHub hears                                |
+| N27 | handlers: repoPlan.ts     | commands unbounded                                | guards: settings past what a config file holds are refused, 422, before GitHub hears                                |
+| N28 | handlers: repoPlan.ts     | control characters let through                    | guards: settings past what a config file holds are refused, 422, before GitHub hears                                |
+| N29 | handlers: repoPlan.ts     | a link at the top written through                 | repos: a_skills_dir_that_links_elsewhere_at_any_step_is_left_alone                                                  |
+| N30 | handlers: repoPlan.ts     | a submodule at skills written through             | **survived**; round 2, guards: a skill dir is left alone at any step its parent names other than a dir or a file    |
+| N31 | handlers: repoPlan.ts     | a link at SKILL.md written through                | repos: a_skills_dir_that_links_elsewhere_at_any_step_is_left_alone                                                  |
+| N32 | handlers: repoPlan.ts     | a dir at SKILL.md written over                    | **survived**; round 2, guards: a skill dir is left alone at any step its parent names other than a dir or a file    |
+| N33 | handlers: repoSettings.ts | no check before the label                         | **survived**; round 2, guards: a label is not even sent when the branch moved before it                             |
+| N34 | handlers: repoSettings.ts | no check after the label                          | guards: A's label, held, lands on B's content, which B held back: it comes off again                                |
+| N35 | handlers: repoSettings.ts | an overtaken label stays                          | guards: A's label, held, lands on B's content, which B held back: it comes off again                                |
+| N36 | handlers: repoSettings.ts | a stack of any size dequeued                      | guards: a stack too large to take out of the queue whole is refused, nothing changed                                |
+| N37 | handlers: repoSettings.ts | propose past another's PR                         | repos: propose leaves another's queued PR queued, though its file would lose comments                               |
+| N38 | handlers: repoSettings.ts | config view names MergeLoop's PR beside another's | walk: every route answers each kind of caller as the Rust's rule says                                               |
+| N39 | handlers: repoSettings.ts | skill view names a PR beside another's            | repos: a view names only MergeLoop's PR: another's from the branch is none                                          |
+| N40 | handlers: repoSettings.ts | setup without the skill                           | guards: setup writes the skill only where a commit may: not through a link, a file or a submodule                   |
+| N41 | handlers: repoSettings.ts | the label checked against the base                | repos: propose_repo_config: reads as the App, asks whether the user may push, pushes as the App, labels as the user |
+| N42 | handlers: repos.ts        | too many listed anyway                            | repos: repos lists only what the caller reads: past 5,000 refused, with no count                                    |
+| N43 | handlers: repos.ts        | set_repo by a reader                              | repos: a_github_token_with_admin_turns_a_repo_on                                                                    |
+| N44 | handlers: repos.ts        | a revoked token's listing 500                     | **survived**; round 2, guards: a token GitHub no longer takes is 401 at the list too                                |
+| N45 | handlers: repoGitHub.ts   | a refused push internal                           | guards: a push GitHub refuses, as a ruleset does, says so: creating or moving the branch                            |
+| N46 | handlers: repoSettings.ts | bounds not checked                                | guards: settings past what a config file holds are refused, 422, before GitHub hears                                |
+
+The review's survivors of round 1 (its `mutate.py`, M06 to M44), each since given a test:
+M06, a missing branch read as there (`files.test.ts`: a branch's head ... absent is `None`);
+M09 and M11, any 422 read as "already exists" (`guards.test.ts` 2, a ruleset's refusal;
+`files.test.ts`, "No commits between"); M30, M32, M33, M34, M35, M39, M43 and M44
+(`guards.test.ts`, "the scenarios the last mutation pass found untested"). M41, the readable
+filter's case: the filter is gone, as the list is now the caller's own (`guards.test.ts` 3,
+names in mixed case). M42 is equivalent: `set_repo`'s own `RepoName.parse` cannot refuse what
+reaches it, as the API's path schema refuses a slash, or an empty segment, before the handler
+runs; `guards.test.ts` shows the 400 a slash gets.
+
+## The repos slice, round 3: one decision of what is MergeLoop's, and refusals before writes
+
+`/tmp/handlers3-author-r3/mutate.py`: each mutant alone, its packages' tests run in order, the
+first that fails named. Survivors got a test, then were run again against that test alone.
+
+24 mutants: 22 killed; 2 survived, each a missing test, written, and killed by it alone. Where a
+cell names only a package, the script recorded the failing package, not the test. No equivalent.
+
+| ID   | File                      | Mutant                                            | Killed by                                                                                            |
+| ---- | ------------------------- | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| R01  | github: files.ts          | `ownership` takes another's PR                    | github                                                                                               |
+| R02  | github: files.ts          | `ownership` ignores the ledger                    | github: a squash-merged or replayed sibling head, vouched but unrecorded, is not MergeLoop's         |
+| R03  | github: files.ts          | `ownership` ignores GitHub's word                 | github                                                                                               |
+| R04  | github: files.ts          | any committer vouched                             | github                                                                                               |
+| R05  | github: files.ts          | a push not recorded                               | github                                                                                               |
+| R06  | github: files.ts          | `objectsAt`: 100 PRs read as all                  | github: `objectsAt` reading exactly 100 PRs fails closed                                             |
+| R07  | github: files.ts          | `openPrs`: 100 PRs read as all                    | github                                                                                               |
+| R08  | github: files.ts          | a 5xx move read as GitHub's refusal               | github: a 5xx moving the branch is `GitHubFailed`, without its body                                  |
+| R09  | github: files.ts          | a moved branch read as refused                    | github                                                                                               |
+| R10  | github: files.ts          | a lost reply read as a failure                    | github                                                                                               |
+| R11  | github: files.ts          | a 403 creating the branch internal                | github                                                                                               |
+| R12  | github: files.ts          | `updatePull` writes a closed PR                   | github                                                                                               |
+| R13  | github: files.ts          | `updatePull` writes a retargeted PR               | github                                                                                               |
+| R14  | github: files.ts          | no branch check before the PR's write             | github                                                                                               |
+| R14b | github: files.ts          | no branch check after the PR's write              | github                                                                                               |
+| R15  | handlers: repoSettings.ts | `queue` does not compare the head                 | handlers                                                                                             |
+| R16  | handlers: repoSettings.ts | `queue` does not compare the base                 | **survived**; ownership: retargeted after the PR's write, before its label: pushed, not queued       |
+| R17  | handlers: repoSettings.ts | a 409 from the check after keeps the label        | **survived**; ownership: a person's PR from the branch, opened as the label went on: label comes off |
+| R18  | workspace: Pushes.ts      | the ledger answers for any branch                 | workspace                                                                                            |
+| R19  | workspace: Pushes.ts      | the ledger keeps the oldest                       | workspace                                                                                            |
+| R20  | github: asUser.ts         | the listing's cap off by one                      | github                                                                                               |
+| R21  | auth: caller.ts           | a forbidden admin question 500                    | auth: a forbidden question is 403                                                                    |
+| R22  | handlers: repoSettings.ts | propose asks no `ownership` before the push check | handlers                                                                                             |
+
+The review's survivors of round 2, each given a test this round: M03 and B8 (`caller.test.ts`),
+M10 and M12 (`files.test.ts`, the create and move outcomes), M23 and M24 (`readable.test.ts`, a
+listing GitHub answers wrong), M29, M32 and M40 (`ownership.test.ts`, the review's survivors).

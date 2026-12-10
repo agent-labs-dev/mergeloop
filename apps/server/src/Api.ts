@@ -2,20 +2,19 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import * as Alchemy from "alchemy";
 import * as Http from "alchemy/Http";
-import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Database } from "./Database.ts";
+import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
 import { Workspaces } from "./Workspaces.ts";
 
-/** The Worker variable that turns on `/api/dev/*`: `"true"` only when the stack runs in dev. */
-export const DEV_ROUTES = "MERGELOOP_DEV_ROUTES";
+export { DEV_ROUTES } from "./DevRoutes.ts";
 
 /** Whether the stack being planned runs in dev (`alchemy dev`, `Test.make({ dev: true })`). */
 const stackIsDev = Effect.serviceOption(Alchemy.AlchemyContext).pipe(
@@ -27,7 +26,7 @@ const stackIsDev = Effect.serviceOption(Alchemy.AlchemyContext).pipe(
 // and the running Worker reads it back; unset reads false, so the dev routes fail closed.
 const devRoutes = Effect.gen(function* () {
   if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* stackIsDev;
-  return yield* Config.Boolean(DEV_ROUTES).pipe(Config.withDefault(false));
+  return yield* devRoutesAtRuntime;
 });
 
 /**

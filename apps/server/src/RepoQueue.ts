@@ -2,10 +2,10 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import * as Clock from "effect/Clock";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { alarmChecks, buildStore } from "./QueueStore.ts";
+import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import { alarmChecks, buildStore, mayProbe, QUEUE_KEY } from "./QueueStore.ts";
 
 /** How long after a wake the alarm fires. */
 export const TICK_AFTER_MS = 1_000;
@@ -20,8 +20,7 @@ export interface RepoQueueState {
 /** The name of the object the store probe runs in: no repo's, as a `RepoKey` holds slashes. */
 export const PROBE_OBJECT = "mergeloop-store-probe";
 
-/** The `meta` rows the queue keeps: its repo's key, its last wake, its alarm ticks. */
-const KEY = "queue.key";
+/** The `meta` rows the queue keeps besides its repo's key (`QUEUE_KEY`): its last wake, its ticks. */
 const WOKE_AT = "queue.woke_at";
 const TICKS = "queue.ticks";
 
@@ -41,10 +40,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     // Runs on activation, inside the object's `blockConcurrencyWhile`: no call is served before
     // the database is migrated. A migration that fails fails every call.
     return Effect.gen(function* () {
-      const context = yield* buildStore(state);
-      const store = Context.get(context, Store.RepoStore);
-      const storage = state.storage;
-      const provide = Effect.provide(context);
+      const queueStore = yield* buildStore(state);
+      const { store, alarms, context } = queueStore;
 
       const number = (o: Option.Option<string>) => Option.map(o, Number);
       const read = (key: string) =>
@@ -52,7 +49,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const wokeAt = number(yield* store.meta(WOKE_AT));
           const ticks = number(yield* store.meta(TICKS));
           return {
-            key: Option.getOrElse(yield* store.meta(KEY), () => key),
+            key: Option.getOrElse(yield* store.meta(QUEUE_KEY), () => key),
             wokeAt: Option.getOrNull(wokeAt),
             ticks: Option.getOrElse(ticks, () => 0),
           };
@@ -66,37 +63,48 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           store.transaction(
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;
-              yield* store.setMeta(KEY, key);
+              yield* store.setMeta(QUEUE_KEY, key);
               yield* store.setMeta(WOKE_AT, String(now));
-              const pending = yield* storage.getAlarm();
+              const pending = yield* alarms.get;
               const alarmAt = nextAlarm(pending, now + TICK_AFTER_MS);
-              if (alarmAt !== pending) yield* storage.setAlarm(alarmAt);
+              if (alarmAt !== pending) yield* alarms.set(alarmAt);
               return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
             }),
           ),
         status: (key: string) =>
           store.transaction(
             Effect.gen(function* () {
-              const alarmAt = yield* storage.getAlarm();
+              const alarmAt = yield* alarms.get;
               return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
             }),
           ),
         alarm: () =>
           store.transaction(
             Effect.gen(function* () {
-              if (Option.isNone(yield* store.meta(KEY))) return;
+              if (Option.isNone(yield* store.meta(QUEUE_KEY))) return;
               const ticks = Option.getOrElse(number(yield* store.meta(TICKS)), () => 0);
+              // Cloudflare delivers an alarm at least once: a crash between this commit and the
+              // alarm's acknowledgement counts a tick twice. Fine for this skeleton; real queue
+              // work must be idempotent instead (an effect key), never a bare counter.
               yield* store.setMeta(TICKS, String(ticks + 1));
             }),
           ),
-        /** The store probe, and the alarm's part in a transaction. Writes: dev only, on `PROBE_OBJECT`. */
+        /** The store probe and the alarm's checks. Refused unless `mayProbe` allows it. */
         probe: () =>
           Effect.gen(function* () {
-            const report = yield* provide(probe);
-            const alarm = yield* alarmChecks(store, storage);
+            const refusal = yield* provideStore(mayProbe(store, yield* devRoutesAtRuntime));
+            if (refusal !== undefined) {
+              return yield* new Store.StoreError({ message: `no probe: ${refusal}` });
+            }
+            const report = yield* provideStore(probe);
+            const alarm = yield* alarmChecks(queueStore);
             return { ...report, checks: [...report.checks, ...alarm] } satisfies ProbeReport;
           }),
       };
+
+      function provideStore<A, E, R>(effect: Effect.Effect<A, E, R>) {
+        return Effect.provide(effect, context);
+      }
     }).pipe(Effect.orDie);
   }),
 ) {}

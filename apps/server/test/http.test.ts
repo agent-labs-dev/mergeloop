@@ -1,5 +1,7 @@
 import { QueueStatus } from "@mergeloop/api/dev";
+import type { ProbeReport } from "@mergeloop/store/probe";
 import * as Http from "alchemy/Http";
+import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -48,6 +50,20 @@ const status = async (response: Response) => {
 
 const queue = "/api/dev/installations/42/repos/o/r/queue";
 const wake = "/api/dev/installations/42/repos/o/r/wake";
+const storeProbe = "/api/dev/store-probe";
+
+const measured = (max: number) => ({ max, capped: false, refusal: "why" });
+
+/** Queues whose probe answers `report`; the rest unavailable. */
+const probing = (report: ProbeReport) =>
+  Layer.succeed(
+    RepoQueues,
+    RepoQueues.of({
+      wake: () => Effect.die("unused"),
+      status: () => Effect.die("unused"),
+      probe: Effect.succeed(report),
+    }),
+  );
 
 describe("system", () => {
   it("health reports the version and the workspace count", async () => {
@@ -97,6 +113,7 @@ describe("dev routes", () => {
     const get = serve();
     expect((await get(queue)).status).toBe(404);
     expect((await get(wake, "POST")).status).toBe(404);
+    expect((await get(storeProbe, "POST")).status).toBe(404);
   });
 
   it("wake records the time on the repo's own queue", async () => {
@@ -133,5 +150,38 @@ describe("dev routes", () => {
     const get = serve({ devRoutes: true, queues: RepoQueues.layerUnavailable });
     expect((await get(queue)).status).toBe(503);
     expect((await get(wake, "POST")).status).toBe(503);
+    expect((await get(storeProbe, "POST")).status).toBe(503);
+  });
+
+  it("store probe answers the report in the API's names", async () => {
+    const get = serve({
+      devRoutes: true,
+      queues: probing({
+        checks: [{ name: "c", ok: true, detail: "d" }],
+        limits: {
+          value: measured(1),
+          row: measured(2),
+          boundParameters: measured(3),
+          statement: measured(4),
+          statement100KiB: true,
+          storeRowLimit: 5,
+        },
+      }),
+    });
+    expect(await json(await get(storeProbe, "POST"))).toEqual({
+      status: 200,
+      body: {
+        checks: [{ name: "c", ok: true, detail: "d" }],
+        limits: {
+          value: measured(1),
+          row: measured(2),
+          bound_parameters: measured(3),
+          statement: measured(4),
+          statement_100kib: true,
+          store_row_limit: 5,
+        },
+      },
+    });
+    expect((await get(storeProbe)).status).toBe(404);
   });
 });

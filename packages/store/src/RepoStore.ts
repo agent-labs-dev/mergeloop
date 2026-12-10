@@ -7,16 +7,17 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
 import {
   DAY_MS,
   decodeJson,
   encodeJson,
-  fits,
   integers,
   iso,
   naturals,
   nullable,
   option,
+  rowFits,
 } from "./internal.ts";
 import { type StoreError, transaction, wrap } from "./StoreError.ts";
 
@@ -195,6 +196,12 @@ export class RepoStore extends Context.Service<
     RepoStore,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const fits = rowFits(sql);
+      /** A write and its size check, with nothing between. */
+      const checked = <A, E, R>(
+        check: Effect.Effect<void, StoreError | SqlError>,
+        write: Effect.Effect<A, E, R>,
+      ) => sql.withTransaction(Effect.andThen(check, write));
 
       return RepoStore.of({
         transaction: transaction(sql),
@@ -207,7 +214,7 @@ export class RepoStore extends Context.Service<
           ),
         setMeta: (key, value) =>
           Effect.gen(function* () {
-            yield* fits("meta", [key, value]);
+            yield* fits("meta", { key, value });
             yield* sql`INSERT INTO meta (key, value) VALUES (${key}, ${value})
               ON CONFLICT (key) DO UPDATE SET value = excluded.value`;
           }).pipe(wrap("save meta")),
@@ -222,11 +229,13 @@ export class RepoStore extends Context.Service<
         saveLane: (trunk, lane) =>
           Effect.gen(function* () {
             const json = yield* encodeLane(lane);
-            yield* fits("lanes", [trunk, json]);
-            const rows = yield* sql<{ version: number }>`INSERT INTO lanes (trunk, lane)
-              VALUES (${trunk}, ${json})
-              ON CONFLICT (trunk) DO UPDATE SET lane = excluded.lane, version = lanes.version + 1
-              RETURNING version`;
+            const rows = yield* checked(
+              fits("lanes", { trunk, lane: json }, { where: sql`trunk = ${trunk}` }),
+              sql<{ version: number }>`INSERT INTO lanes (trunk, lane)
+                VALUES (${trunk}, ${json})
+                ON CONFLICT (trunk) DO UPDATE SET lane = excluded.lane, version = lanes.version + 1
+                RETURNING version`,
+            );
             return rows[0]?.version ?? 0;
           }).pipe(wrap("save lane")),
         // By code point, BINARY collation: a choice, not parity with Postgres's locale collation.
@@ -252,7 +261,7 @@ export class RepoStore extends Context.Service<
         record: (pr, kind, message, now, effectKey) =>
           Effect.gen(function* () {
             yield* naturals({ pr, now });
-            yield* fits("events", [kind, message, effectKey ?? null]);
+            yield* fits("events", { pr, at: now, kind, message, effect_key: effectKey ?? null });
             const rows = yield* sql<{ seq: number }>`INSERT INTO events
                 (pr, at, kind, message, effect_key)
               VALUES (${pr}, ${now}, ${kind}, ${message}, ${effectKey ?? null})
@@ -285,7 +294,6 @@ export class RepoStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ pr, now });
             const summaryJson = yield* encodeSummary(summary);
-            yield* fits("exits", [trunk, outcome, detail, summaryJson, nullable(head)]);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
                 // From the time it last joined: none for a PR ejected before it joined.
@@ -304,11 +312,26 @@ export class RepoStore extends Context.Service<
                     : Option.some(
                         Steps.stepTimes(events.map((e) => [e.at / 1000, e.kind] as const)),
                       );
+                const stepsJson = Option.match(steps, {
+                  onNone: () => null,
+                  onSome: Steps.toJson,
+                });
+                yield* fits("exits", {
+                  trunk,
+                  pr,
+                  outcome,
+                  detail,
+                  summary: summaryJson,
+                  enqueued_at: enqueuedAt,
+                  steps: stepsJson,
+                  head: nullable(head),
+                  at: now,
+                  joined_seq: joinedSeq,
+                });
                 yield* sql`INSERT INTO exits
                     (trunk, pr, outcome, detail, summary, enqueued_at, steps, head, at, joined_seq)
                   VALUES (${trunk}, ${pr}, ${outcome}, ${detail}, ${summaryJson},
-                    ${enqueuedAt}, ${Option.match(steps, { onNone: () => null, onSome: Steps.toJson })},
-                    ${nullable(head)}, ${now}, ${joinedSeq})`;
+                    ${enqueuedAt}, ${stepsJson}, ${nullable(head)}, ${now}, ${joinedSeq})`;
                 return steps;
               }),
             );
@@ -362,6 +385,7 @@ export class RepoStore extends Context.Service<
         setLabelHead: (pr, label, headSha) =>
           Effect.gen(function* () {
             yield* naturals({ pr });
+            yield* fits("label_heads", { pr, label, head_sha: headSha });
             yield* sql`INSERT INTO label_heads (pr, label, head_sha)
               VALUES (${pr}, ${label}, ${headSha})
               ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha`;

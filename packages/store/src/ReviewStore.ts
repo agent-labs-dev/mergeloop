@@ -18,15 +18,16 @@ import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
 import {
   bit,
+  capped as cappedText,
   DAY_MS,
   decodeJson,
   encodeJson,
-  fits,
   integers,
   iso,
   naturals,
   nullable,
   option,
+  rowFits,
   stringify,
 } from "./internal.ts";
 import { StoreError, wrap } from "./StoreError.ts";
@@ -153,12 +154,29 @@ const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, error
       'answer', q.answer, 'error', q.error))
     FROM review_questions q WHERE q.review = reviews.id) AS questions`;
 
-/** The byte length of a review's columns, besides those a write gives. */
-const otherBytes = (columns: ReadonlyArray<string>): string =>
-  columns.map((c) => `coalesce(length(CAST(${c} AS BLOB)), 0)`).join(" + ");
-
 /** The most findings a review keeps: Rust's `FINDINGS_MAX`, which the review job caps them to. */
 export const FINDINGS_MAX = 25;
+
+/**
+ * The most questions a review keeps: four for each of its findings. Rust keeps no limit (a
+ * question is each new comment a writer leaves on a finding's thread), but here a review's
+ * questions are read back as one JSON value, which may not pass the 8 MiB a value holds.
+ */
+export const QUESTIONS_MAX = 4 * FINDINGS_MAX;
+
+/**
+ * The caps, in UTF-8 bytes, on a question's parts. `json_group_array` writes each byte of text as
+ * at most 6 (a control character as `\u00XX`), and a question may hold both an answer and an
+ * error, so `QUESTIONS_MAX` questions at every cap read back as at most
+ * 100 × (6 × (100 + 4,000 + 100 + 8,000 + 1,000) + 200) = 7,940,000 bytes, under 8 MiB.
+ */
+export const QUESTION_CAPS = {
+  finding: 100,
+  question: 4_000,
+  askedBy: 100,
+  answer: 8_000,
+  error: 1_000,
+} as const;
 
 const decodeFinding = decodeJson(Review.Judged, "finding");
 const encodeFinding = encodeJson(Review.Judged, "finding");
@@ -480,7 +498,9 @@ export class ReviewStore extends Context.Service<
             });
           }
           const rows = yield* Effect.forEach(findings, (f) => encodeFinding(capped(f)));
-          for (const row of rows) yield* fits("review_findings", [row]);
+          for (const [i, finding] of rows.entries()) {
+            yield* fits("review_findings", { review: id, position: i + 1, finding });
+          }
           yield* sql`DELETE FROM review_findings WHERE review = ${id}`;
           yield* Effect.forEach(
             rows,
@@ -490,17 +510,8 @@ export class ReviewStore extends Context.Service<
           );
         });
 
-      /** Refuses a write that would take review `id`'s row past the size limit. */
-      const reviewFits = (
-        id: number,
-        others: ReadonlyArray<string>,
-        values: ReadonlyArray<string | null>,
-      ) =>
-        Effect.gen(function* () {
-          const [kept] = yield* sql<{ bytes: number }>`SELECT ${sql.literal(otherBytes(others))}
-            AS bytes FROM reviews WHERE id = ${id}`;
-          yield* fits("reviews", [...values, kept?.bytes ?? 0]);
-        });
+      const fits = rowFits(sql);
+      const review = (id: number) => ({ where: sql`id = ${id}` });
 
       /**
        * What review `id` just settled, given to the same open findings of the PR's earlier
@@ -609,6 +620,18 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ pr, now });
             return yield* sql.withTransaction(
               Effect.gen(function* () {
+                yield* fits(
+                  "reviews",
+                  {
+                    number: pr,
+                    head_sha: head,
+                    since_head: nullable(since),
+                    status: "pending",
+                    // An absent id keeps the row's own, which then counts as kept.
+                    ...(Option.isSome(diffId) ? { diff_id: diffId.value } : {}),
+                  },
+                  { where: sql`number = ${pr} AND head_sha = ${head}` },
+                );
                 // A stale review of the head waits for the agent again.
                 yield* sql`INSERT INTO reviews
                     (number, head_sha, diff_id, since_head, created_at, updated_at)
@@ -671,10 +694,10 @@ export class ReviewStore extends Context.Service<
             const error = nullable(done.error);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                yield* reviewFits(
-                  id,
-                  ["answers", "note", "head_sha"],
-                  [asked, ranOut, error, done.summary],
+                yield* fits(
+                  "reviews",
+                  { error, summary: done.summary, asked, ran_out: ranOut },
+                  review(id),
                 );
                 const finished = one(
                   yield* sql`UPDATE reviews SET status = ${done.status}, error = ${error},
@@ -695,10 +718,15 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, after, now });
             yield* integers({ claim });
-            yield* sql`UPDATE reviews SET status = 'pending', error = ${error},
-                attempts = attempts + 1, claimed_at = NULL, retry_at = ${now + after},
-                updated_at = ${now}
-              WHERE id = ${id} AND status = 'running' AND claim = ${claim}`;
+            yield* sql.withTransaction(
+              Effect.andThen(
+                fits("reviews", { error }, review(id)),
+                sql`UPDATE reviews SET status = 'pending', error = ${error},
+                    attempts = attempts + 1, claimed_at = NULL, retry_at = ${now + after},
+                    updated_at = ${now}
+                  WHERE id = ${id} AND status = 'running' AND claim = ${claim}`,
+              ),
+            );
           }).pipe(wrap("retry a review")),
 
         staleReview: (id, claim, now) =>
@@ -725,6 +753,13 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ pr, now });
             return yield* sql.withTransaction(
               Effect.gen(function* () {
+                // A copy of the approved review at another head; its findings and questions are
+                // copies of rows that fit, at the same size.
+                yield* fits(
+                  "reviews",
+                  { head_sha: after },
+                  { where: sql`number = ${pr} AND head_sha = ${before} AND status = 'approved'` },
+                );
                 const [carried] = yield* sql<{ id: number }>`INSERT INTO reviews
                     (number, head_sha, diff_id, status, summary, asked, answers,
                      answered_by, note, created_at, updated_at)
@@ -755,14 +790,24 @@ export class ReviewStore extends Context.Service<
         reviewQueueChange: (pr, before, after, now) =>
           Effect.gen(function* () {
             yield* naturals({ pr, now });
-            yield* sql`INSERT INTO reviews (number, head_sha, status, since_head, created_at,
+            yield* sql.withTransaction(
+              Effect.andThen(
+                // `since_head` is the earlier head or the one it read on from.
+                fits(
+                  "reviews",
+                  { head_sha: after, since_head: before, status: "stale" },
+                  { where: sql`number = ${pr} AND head_sha = ${before}`, columns: ["since_head"] },
+                ),
+                sql`INSERT INTO reviews (number, head_sha, status, since_head, created_at,
                 updated_at)
               SELECT number, ${after}, 'stale',
                 CASE status WHEN 'approved' THEN head_sha ELSE since_head END, ${now}, ${now}
               FROM reviews
               WHERE number = ${pr} AND head_sha = ${before}
                 AND (status = 'approved' OR since_head IS NOT NULL)
-              ON CONFLICT DO NOTHING`;
+              ON CONFLICT DO NOTHING`,
+              ),
+            );
           }).pipe(wrap("review a queue change")),
 
         answerReview: (id, a, now) =>
@@ -776,10 +821,10 @@ export class ReviewStore extends Context.Service<
                 if (row === undefined) return false;
                 const before = yield* findingsOf(id);
                 const findings = Review.settleAnswers(before, a.answers);
-                yield* reviewFits(
-                  id,
-                  ["summary", "asked", "error", "ran_out", "head_sha"],
-                  [answers, a.by, a.note],
+                yield* fits(
+                  "reviews",
+                  { status: a.status, answers, answered_by: a.by, note: a.note },
+                  review(id),
                 );
                 yield* sql`UPDATE reviews SET status = ${a.status}, answers = ${answers},
                     answered_by = ${a.by}, note = ${a.note}, answered_at = ${now},
@@ -811,16 +856,23 @@ export class ReviewStore extends Context.Service<
         addQuestion: (id, finding, text, by, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
-            yield* fits("review_questions", [finding, text, by]);
+            yield* cappedText("finding id", finding, QUESTION_CAPS.finding);
+            yield* cappedText("question", text, QUESTION_CAPS.question);
+            yield* cappedText("login", by, QUESTION_CAPS.askedBy);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                const [review] = yield* sql<{ n: number }>`SELECT
+                const [found] = yield* sql<{ n: number }>`SELECT
                     (SELECT count(*) FROM review_questions WHERE review = ${id}) AS n
                   FROM reviews WHERE id = ${id}`;
-                if (review === undefined) {
+                if (found === undefined) {
                   return yield* new StoreError({ message: `no review ${id}` });
                 }
-                const position = review.n + 1;
+                if (found.n >= QUESTIONS_MAX) {
+                  return yield* new StoreError({
+                    message: `a review keeps at most ${QUESTIONS_MAX} questions`,
+                  });
+                }
+                const position = found.n + 1;
                 const q: Review.Question = {
                   id: `q${position}`,
                   finding,
@@ -829,6 +881,14 @@ export class ReviewStore extends Context.Service<
                   answer: Option.none(),
                   error: Option.none(),
                 };
+                yield* fits("review_questions", {
+                  review: id,
+                  position,
+                  id: q.id,
+                  finding,
+                  question: text,
+                  asked_by: by,
+                });
                 yield* sql`INSERT INTO review_questions
                     (review, position, id, finding, question, asked_by)
                   VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by})`;
@@ -869,17 +929,25 @@ export class ReviewStore extends Context.Service<
             yield* integers({ claim });
             const answered = "answer" in answer ? answer.answer : null;
             const failed = "error" in answer ? answer.error : null;
-            yield* fits("review_questions", [answered, failed]);
+            if (answered !== null) yield* cappedText("answer", answered, QUESTION_CAPS.answer);
+            if (failed !== null) yield* cappedText("question's error", failed, QUESTION_CAPS.error);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
                 const [held] = yield* sql`SELECT 1 FROM reviews
                   WHERE id = ${id} AND claim = ${claim}`;
                 if (held === undefined) return false;
                 // The first question by that id, as Rust's `find`.
+                const question = sql`review = ${id} AND position = (SELECT min(position)
+                  FROM review_questions WHERE review = ${id} AND id = ${questionId})`;
+                // The part it does not set is kept, and counts.
+                yield* fits(
+                  "review_questions",
+                  answered !== null ? { answer: answered } : { error: failed },
+                  { where: question },
+                );
                 yield* sql`UPDATE review_questions
                   SET answer = coalesce(${answered}, answer), error = coalesce(${failed}, error)
-                  WHERE review = ${id} AND position = (SELECT min(position)
-                    FROM review_questions WHERE review = ${id} AND id = ${questionId})`;
+                  WHERE ${question}`;
                 yield* sql`UPDATE reviews SET claimed_at = NULL, updated_at = ${now}
                   WHERE id = ${id}`;
                 return true;

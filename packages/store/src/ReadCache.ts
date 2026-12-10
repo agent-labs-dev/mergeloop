@@ -17,7 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
-import { fits, naturals, noNul, option, parseJson, stringify } from "./internal.ts";
+import { naturals, noNul, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { StoreError, wrap } from "./StoreError.ts";
 
 /** What changed on GitHub, for the queue to read again. */
@@ -175,6 +175,8 @@ export class ReadCache extends Context.Service<
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
 
+      const fits = rowFits(sql);
+
       /** Where a row made now starts its count: above every counter a prune took. */
       const start = sql.literal("(SELECT pruned_below FROM gh_repo)");
 
@@ -185,6 +187,7 @@ export class ReadCache extends Context.Service<
         switch (change.kind) {
           case "repo":
             return sql`UPDATE gh_repo SET changes = changes + 1, changed_at = ${now}`;
+          // Counters only: integers, which `rowOverhead` already counts at their widest.
           case "pr":
             return sql`INSERT INTO gh_prs (number, changes, changed_at)
               VALUES (${change.number}, ${start} + 1, ${now})
@@ -193,15 +196,20 @@ export class ReadCache extends Context.Service<
           case "value":
             return Effect.andThen(
               noNul("key", change.key),
-              sql`INSERT INTO gh_values (key, changes, changed_at)
+              Effect.andThen(
+                fits("gh_values", { key: change.key }, { where: sql`key = ${change.key}` }),
+                sql`INSERT INTO gh_values (key, changes, changed_at)
                 VALUES (${change.key}, ${start} + 1, ${now})
                 ON CONFLICT (key) DO UPDATE SET changes = gh_values.changes + 1, changed_at = ${now}`,
-            );
+              ),
+            ).pipe(sql.withTransaction);
           case "values_under":
             return Effect.andThen(
               noNul("prefix", change.prefix),
               sql.withTransaction(
                 Effect.all([
+                  fits("gh_value_prefixes", { prefix: change.prefix }),
+                  // Counters only, on rows whose size was checked when written.
                   sql`UPDATE gh_values SET changes = changes + 1, changed_at = ${now}
                     WHERE substr(key, 1, length(${change.prefix})) = ${change.prefix}`,
                   sql`INSERT INTO gh_value_prefixes (prefix, changed_at)
@@ -222,10 +230,13 @@ export class ReadCache extends Context.Service<
 
       /** Saves one part of the repo's reads, at the count its read began at. */
       const savePart = (part: string, read: number, now: number, value: string | null) =>
-        sql`INSERT INTO gh_repo_reads (part, read, read_at, value)
+        Effect.andThen(
+          fits("gh_repo_reads", { part, value }),
+          sql`INSERT INTO gh_repo_reads (part, read, read_at, value)
           VALUES (${part}, ${read}, ${now}, ${value})
           ON CONFLICT (part) DO UPDATE
-          SET read = excluded.read, read_at = excluded.read_at, value = excluded.value`;
+          SET read = excluded.read, read_at = excluded.read_at, value = excluded.value`,
+        );
 
       return ReadCache.of({
         githubChanged: (change, now) =>
@@ -323,7 +334,6 @@ export class ReadCache extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ changes, now });
             const text = Option.getOrNull(config.text);
-            yield* fits("gh_repo_reads", [text]);
             yield* sql.withTransaction(
               Effect.all([
                 savePart("config", changes, now, text),
@@ -338,10 +348,6 @@ export class ReadCache extends Context.Service<
             const labels = yield* stringify(read.labels, "labels");
             const repository = yield* stringify(read.repository, "repository");
             const files = read.codeowners.map(Option.getOrNull);
-            // Each part is its own row: each must fit alone.
-            for (const value of [labels, repository, ...files]) {
-              yield* fits("gh_repo_reads", [value]);
-            }
             yield* sql.withTransaction(
               Effect.gen(function* () {
                 yield* sql`DELETE FROM gh_repo_reads
@@ -371,7 +377,7 @@ export class ReadCache extends Context.Service<
                       return;
                     }
                     const node = yield* stringify(pr.node.value, "PR node");
-                    yield* fits("gh_prs", [node]);
+                    yield* fits("gh_prs", { node }, { where: sql`number = ${pr.number}` });
                     // A PR new to the table starts at the count its read began at, and never
                     // below a pruned one: a read that began before a prune is stale.
                     yield* sql`INSERT INTO gh_prs (number, changes, read, node)
@@ -389,6 +395,7 @@ export class ReadCache extends Context.Service<
               Effect.gen(function* () {
                 yield* naturals({ now });
                 yield* noNul("key", key);
+                yield* fits("gh_values", { key }, { where: sql`key = ${key}` });
                 yield* sql`INSERT INTO gh_values (key, changes, changed_at)
                   VALUES (${key}, ${start}, (SELECT max(changed_at) FROM gh_value_prefixes
                     WHERE substr(${key}, 1, length(prefix)) = prefix))
@@ -421,9 +428,13 @@ export class ReadCache extends Context.Service<
             yield* naturals({ changes, now });
             yield* noNul("key", key);
             const json = yield* stringify(value, "value");
-            yield* fits("gh_values", [json]);
-            yield* sql`UPDATE gh_values SET read = ${changes}, read_at = ${now}, value = ${json}
-              WHERE key = ${key}`;
+            yield* sql.withTransaction(
+              Effect.andThen(
+                fits("gh_values", { value: json }, { where: sql`key = ${key}` }),
+                sql`UPDATE gh_values SET read = ${changes}, read_at = ${now}, value = ${json}
+                  WHERE key = ${key}`,
+              ),
+            );
           }).pipe(wrap("save a GitHub value")),
 
         pruneGithubReads: (age, now) =>

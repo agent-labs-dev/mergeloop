@@ -1,9 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { alarmChecks, buildStore } from "../../apps/server/src/QueueStore.ts";
-import * as Store from "../../packages/store/src/index.ts";
 import { type ProbeReport, probe } from "../../packages/store/src/Probe.ts";
 
 /** A SQLite-backed object that builds the store as `RepoQueue` does and runs the probe in it. */
@@ -22,13 +20,12 @@ export default class StoreProbe extends Cloudflare.DurableObject<StoreProbe>()(
         Effect.match({ onFailure: (e) => `refused: ${String(e)}`, onSuccess: String }),
         Effect.runSync,
       );
-      const context = yield* buildStore(state);
-      const store = Context.get(context, Store.RepoStore);
+      const queueStore = yield* buildStore(state);
       return {
         probe: () =>
           Effect.gen(function* () {
-            const report = yield* Effect.provide(probe, context);
-            const alarm = yield* alarmChecks(store, state.storage);
+            const report = yield* Effect.provide(probe, queueStore.context);
+            const alarm = yield* alarmChecks(queueStore);
             return {
               ...report,
               checks: [

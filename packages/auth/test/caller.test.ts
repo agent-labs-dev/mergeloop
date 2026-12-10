@@ -481,8 +481,9 @@ describe("lib.rs workspaces and repos", () => {
     ),
   );
 
-  it.effect("aUserMayPushWhereGitHubSays", () =>
-    world({ github }).run(
+  it.effect("aUserMayPushWhereGitHubSays", () => {
+    const w = world({ github });
+    return w.run(
       Effect.gen(function* () {
         yield* session("tok");
         const user = yield* Effect.flatMap(Auth, (a) => a.signedIn(withCookies("mp_session=tok")));
@@ -490,9 +491,13 @@ describe("lib.rs workspaces and repos", () => {
         expect(yield* user.mayPush(repo("o/private"))).toBe(false);
         // Only a yes is kept: a no is asked again, and is still no.
         expect(yield* user.mayPush(repo("o/private"))).toBe(false);
+        // A yes is kept under the name's key, whatever its case.
+        const asked = w.calls.length;
+        expect(yield* user.mayPush(repo("O/R"))).toBe(true);
+        expect(w.calls.length).toBe(asked);
       }),
-    ),
-  );
+    );
+  });
 });
 
 describe("the hourly check", () => {

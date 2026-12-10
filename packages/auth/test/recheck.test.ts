@@ -232,6 +232,66 @@ describe("a refused token", () => {
   });
 });
 
+describe("a refused token, after this check's own refresh", () => {
+  it.effect("deletesTheSessionWhenTheStoreHoldsTheTokenThisCheckSaved", () =>
+    // This check refreshed and saved; GitHub then refuses the new token. The store holds the
+    // very seal this check wrote: nobody else's, so the session ends.
+    world({
+      github: (call: Call) =>
+        isRefresh(call.method, call.url)
+          ? ok({ access_token: "ghu_new", expires_in: 28800, refresh_token: "ghr_new" })
+          : [401, "", "{}"],
+    }).run(
+      Effect.gen(function* () {
+        yield* due();
+        expect((yield* Effect.flip(caller))._tag).toBe("AuthRefused");
+        expect(Option.isNone(yield* stored("tok"))).toBe(true);
+      }),
+    ),
+  );
+});
+
+describe("the hold", () => {
+  it.effect("countsFromTheClaimsClockNotTheRequestsStart", () => {
+    // The request read the session, then waited; its claim, later, holds from its own instant.
+    const held = storeGate();
+    let reads = 0;
+    const claims: Array<readonly [number, number]> = [];
+    const w = world({
+      github: () => ok({ installations: [] }),
+      sessions: (s) => ({
+        ...s,
+        session: (tokenHash, now) =>
+          Effect.suspend(() => {
+            reads++;
+            return reads === 1
+              ? Effect.andThen(held.hold, s.session(tokenHash, now))
+              : s.session(tokenHash, now);
+          }),
+        claimCheck: (tokenHash, now, until) =>
+          Effect.suspend(() => {
+            claims.push([now, until]);
+            return s.claimCheck(tokenHash, now, until);
+          }),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("tok", {
+          checkedAt: T0 - RECHECK,
+          github: userToken("ghu_x", T0_SECS + 8 * 3600),
+        });
+        const first = yield* Effect.forkChild(caller);
+        yield* held.begun;
+        yield* TestClock.adjust(30_000);
+        yield* held.release;
+        yield* Fiber.join(first);
+        expect(claims).toEqual([[T0 + 30_000, T0 + 30_000 + CHECK_HOLD]]);
+      }),
+    );
+  });
+});
+
 describe("the check's outcome", () => {
   it.effect("afterARefreshAFailedReadAnswersWithTheFreshToken", () =>
     // The Rust answers with the session as it was before the refresh, whose token GitHub has

@@ -117,4 +117,30 @@ describe("the callback", () => {
       expect(to).toBe("/");
     }),
   );
+
+  it.effect("anErrorCodeIsOneTo64LowercaseLettersAndUnderscores", () =>
+    world({ github }).run(
+      Effect.gen(function* () {
+        const auth = yield* Auth;
+        for (const [error, named] of [
+          ["access_denied", true],
+          ["a".repeat(64), true],
+          ["", false],
+          ["ACCESS_DENIED", false],
+          ["a".repeat(65), false],
+          ["access-denied", false],
+        ] as const) {
+          const { cookies, state } = yield* midSignIn;
+          const back = redirectOf(
+            yield* auth.loginCallback(cookies, params(`error=${error}&state=${state}`)),
+          );
+          const said = decodeURIComponent(back.location);
+          expect(said.includes(`GitHub sign-in failed: ${error}&`) && error !== "", error).toBe(
+            named,
+          );
+          expect(said.includes("an error GitHub did not name"), error).toBe(!named);
+        }
+      }),
+    ),
+  );
 });

@@ -251,6 +251,7 @@ export class State {
       viewerDidAuthor: false,
       details: PullRequest.emptyPrDetails,
     });
+    this.timeLabels(this.pr(number));
   }
 
   /** A PR from a user's fork, whose author allows edits by maintainers. */
@@ -280,27 +281,71 @@ export class State {
     this.stacks.set(number, [...layers]);
   }
 
-  /** Each PR's labels as its timeline last noted them. */
-  private readonly noted = new Map<PrNumber, ReadonlyArray<string>>();
+  /** The test's clock, which the harness hands over: label changes are timed by it. */
+  clock: { currentTimeMillisUnsafe(): number } | undefined;
+
+  /** Now, to GitHub's precision: the second. */
+  private second(): number {
+    const ms = this.clock?.currentTimeMillisUnsafe() ?? 0;
+    return Math.floor(ms / 1000) * 1000;
+  }
+
+  /** Each PR's labels, behind the accessor that times every change on its timeline. */
+  private readonly labelsOf = new WeakMap<Pr, ReadonlyArray<string>>();
 
   /**
-   * GitHub's timeline of each PR's labels: a label put on or taken off since the last note is an
-   * event at `now`. The harness notes before every call, so an event is timed at the first call
-   * after the change; a frozen read keeps the timeline it had when frozen.
+   * GitHub's timeline of a PR's labels: each label put on or taken off is an event the moment it
+   * happens, in order, to the second. A test's assignment to `labels` is one person's edit.
    */
-  noteLabels(now: number): void {
+  private timeLabels(pr: Pr): void {
+    this.labelsOf.set(pr, pr.labels);
+    const at = this.second();
+    pr.labelEvents = pr.labels.map((label) => ({ kind: "labeled" as const, label, at }));
+    Object.defineProperty(pr, "labels", {
+      enumerable: true,
+      configurable: true,
+      get: () => this.labelsOf.get(pr) ?? [],
+      set: (next: ReadonlyArray<string>) => {
+        const before = this.labelsOf.get(pr) ?? [];
+        const now = this.second();
+        const events = [...pr.labelEvents];
+        for (const l of before) {
+          if (!next.includes(l)) events.push({ kind: "unlabeled", label: l, at: now });
+        }
+        for (const l of next) {
+          if (!before.includes(l)) events.push({ kind: "labeled", label: l, at: now });
+        }
+        pr.labelEvents = events.slice(-20);
+        this.labelsOf.set(pr, next);
+      },
+    });
+  }
+
+  /**
+   * A repo admin renames a label: GitHub sends no `labeled` or `unlabeled` delivery, and the PRs'
+   * past events show the new name, as they reference the label itself.
+   */
+  renameLabel(from: string, to: string): void {
     for (const pr of this.prs.values()) {
-      const before = this.noted.get(pr.number) ?? [];
-      const events = [...pr.labelEvents];
-      for (const l of pr.labels) {
-        if (!before.includes(l)) events.push({ kind: "labeled", label: l, at: now });
-      }
-      for (const l of before) {
-        if (!pr.labels.includes(l)) events.push({ kind: "unlabeled", label: l, at: now });
-      }
-      if (events.length !== pr.labelEvents.length) pr.labelEvents = events.slice(-20);
-      this.noted.set(pr.number, [...pr.labels]);
+      this.labelsOf.set(
+        pr,
+        pr.labels.map((l) => (l === from ? to : l)),
+      );
+      pr.labelEvents = pr.labelEvents.map((e) => (e.label === from ? { ...e, label: to } : e));
     }
+    this.repoLabels = this.repoLabels.map((l) => (l === from ? to : l));
+  }
+
+  /** A repo admin deletes a label: off every PR, its events gone, and no delivery. */
+  deleteLabel(name: string): void {
+    for (const pr of this.prs.values()) {
+      this.labelsOf.set(
+        pr,
+        pr.labels.filter((l) => l !== name),
+      );
+      pr.labelEvents = pr.labelEvents.filter((e) => e.label !== name);
+    }
+    this.repoLabels = this.repoLabels.filter((l) => l !== name);
   }
 
   /** When `label` last went on, or came off, PR `number`, as its timeline shows it. */
@@ -519,8 +564,6 @@ export class Fake {
   constructor(setup: (s: State) => void = () => {}) {
     this.state = new State();
     setup(this.state);
-    // The labels the PRs start with went on as the run began.
-    this.state.noteLabels(0);
   }
 
   /**

@@ -150,9 +150,7 @@ export class Run {
     args: ReadonlyArray<unknown>,
     call: Effect.Effect<A, E>,
   ) =>
-    Effect.flatMap(Clock.currentTimeMillis, (now) => {
-      // GitHub's timeline has each label change before any read after it.
-      this.gh.state.noteLabels(now);
+    Effect.suspend(() => {
       const n = ++this.calls;
       const hook = this.onCall?.(n, name, args).pipe(Effect.orDie) ?? Effect.void;
       // Read after the hook, which may place a fault on its own call.
@@ -271,7 +269,16 @@ export class Run {
       Workspace,
       Workspace.of({ inherited: Effect.sync(() => this.settings) }),
     );
+    // The fake times label changes by the test's clock.
+    const clock = Layer.effectDiscard(
+      Clock.clockWith((c) =>
+        Effect.sync(() => {
+          this.gh.state.clock = c;
+        }),
+      ),
+    );
     const env = Layer.mergeAll(
+      clock,
       this.gh.layer(this.intercept),
       sandbox,
       status,
@@ -566,14 +573,14 @@ export class Run {
   }
 
   /**
-   * When `label` last changed on PR `pr` as `kind`, its timeline noted now: the time a delivery
+   * When `label` last changed on PR `pr` as `kind`, as its timeline shows it: the time a delivery
    * of that change carries. A test that delivers late takes it when the change is made.
    */
   labelTime(pr: PrNumber, kind: "labeled" | "unlabeled", label: string = TRIGGER) {
-    return Effect.map(Clock.currentTimeMillis, (now) => {
-      this.gh.state.noteLabels(now);
-      return this.gh.state.labelTime(pr, label, kind) ?? now;
-    });
+    return Effect.map(
+      Clock.currentTimeMillis,
+      (now) => this.gh.state.labelTime(pr, label, kind) ?? Math.floor(now / 1000) * 1000,
+    );
   }
 
   /** GitHub's `unlabeled` webhook: `label` came off PR `pr`, at `at`, by default its last time. */

@@ -26,7 +26,6 @@ for (const s of shapes()) {
       offHeap:
         offAfter.arrayBuffers - offBefore.arrayBuffers + (offAfter.external - offBefore.external),
       ref: p === undefined ? null : typeof p.ref === "string" ? p.ref.length : String(p.ref),
-      touches: p?.configTouches ?? null,
     })}\n`,
   );
 }

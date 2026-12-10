@@ -5,7 +5,6 @@
 // `Value`'s accessors read them. Numbers are generated so that `JSON.parse`'s value tells what
 // was written (no `1.0`, no `1e2`): those are in `table.test.ts`, against serde_json itself.
 import { describe, expect, it } from "vitest";
-import { CONFIG_PATHS } from "../src/config.ts";
 import { MAX_DEPTH, OTHER, type Slot } from "../src/json.ts";
 import { MAX_SUITE_PRS, type Payload, readPayload } from "../src/payload.ts";
 
@@ -90,21 +89,6 @@ const reference = (body: Uint8Array): Payload | undefined => {
   }
   if (serdeRefuses(text)) return undefined;
   const root = isObject(tree) ? tree : {};
-  const commits = at(root, "commits");
-  const touches = Array.isArray(commits)
-    ? CONFIG_PATHS.map((path) => {
-        let t: boolean | null = null;
-        for (const c of commits) {
-          const has = (list: string) => {
-            const l = at(c, list);
-            return Array.isArray(l) && l.includes(path);
-          };
-          if (has("added") || has("modified")) t = true;
-          else if (has("removed")) t = false;
-        }
-        return t;
-      })
-    : undefined;
   const prs = at(root, "check_suite", "pull_requests");
   return {
     action: slotOf(at(root, "action")),
@@ -114,11 +98,6 @@ const reference = (body: Uint8Array): Payload | undefined => {
     repoId: numberSlotOf(at(root, "repository", "id")),
     fullName: slotOf(at(root, "repository", "full_name")),
     defaultBranch: slotOf(at(root, "repository", "default_branch")),
-    forced: numberSlotOf(at(root, "forced")),
-    created: numberSlotOf(at(root, "created")),
-    deleted: numberSlotOf(at(root, "deleted")),
-    commitCount: Array.isArray(commits) ? commits.length : undefined,
-    configTouches: touches,
     prNumber: numberSlotOf(at(root, "pull_request", "number")),
     prState: slotOf(at(root, "pull_request", "state")),
     headSha: slotOf(at(root, "pull_request", "head", "sha")),

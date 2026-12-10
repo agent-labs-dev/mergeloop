@@ -7,14 +7,6 @@ pub const BRANCH_RULES: &str = "rules:";
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change { Repo, Pr(u64), Value(String), ValuesUnder(String) }
 type PrNumber = u64;
-#[derive(Clone, Copy)]
-enum ConfigPath { Current, Legacy }
-impl ConfigPath {
-    const ALL: [Self; 2] = [Self::Current, Self::Legacy];
-    fn path(self) -> &'static str {
-        match self { Self::Current => ".mergeloop/mergeloop.yml", Self::Legacy => ".mergepatrol/mergepatrol.yml" }
-    }
-}
 fn repo_parse(s: &str) -> Option<String> {
     let (owner, name) = s.split_once('/')?;
     if owner.is_empty() || name.is_empty() || name.contains('/') { return None; }
@@ -95,40 +87,6 @@ fn changed(event: Option<&str>, payload: &Value) -> Vec<Change> {
     changes.into_iter().flatten().collect()
 }
 
-fn config_after_push(payload: &Value) -> Option<bool> {
-    let default = payload["repository"]["default_branch"].as_str()?;
-    if payload["ref"].as_str()? != format!("refs/heads/{default}") {
-        return None;
-    }
-    let commits = payload["commits"].as_array()?;
-    let has = |commit: &Value, list: &str, path: &str| {
-        commit[list]
-            .as_array()
-            .is_some_and(|files| files.iter().any(|f| f == path))
-    };
-    let after: Vec<Option<bool>> = ConfigPath::ALL
-        .iter()
-        .map(|at| {
-            commits.iter().rev().find_map(|c| {
-                if has(c, "added", at.path()) || has(c, "modified", at.path()) {
-                    Some(true)
-                } else if has(c, "removed", at.path()) {
-                    Some(false)
-                } else {
-                    None
-                }
-            })
-        })
-        .collect();
-    if after.contains(&Some(true)) {
-        Some(true)
-    } else if after.iter().all(|a| *a == Some(false)) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn fork_labeled(payload: &Value) -> Option<(u64, &str, &str)> {
     if payload["action"].as_str()? != "labeled" {
         return None;
@@ -186,7 +144,6 @@ fn main() {
             "repo": repo,
             "queue": queue,
             "changes": if queue { changed(event, &payload).iter().map(change_json).collect::<Vec<_>>() } else { vec![] },
-            "hasConfig": if queue && event == Some("push") { config_after_push(&payload) } else { None },
             "pushed": if pr_event { pushed(&payload).map(|(n, h)| json!({"number": n, "head": h})) } else { None },
             "labeled": if pr_event { labeled(&payload).map(|(n, l)| json!({"number": n, "label": l})) } else { None },
             "forkLabeled": if pr_event { fork_labeled(&payload).map(|(n, l, h)| json!({"number": n, "label": l, "head": h})) } else { None },

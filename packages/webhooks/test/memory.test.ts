@@ -26,7 +26,6 @@ interface Line {
   readonly retained: number;
   readonly offHeap: number;
   readonly ref: number | string | null;
-  readonly touches: ReadonlyArray<boolean | null> | null;
 }
 
 describe("the largest deliveries", () => {
@@ -65,10 +64,6 @@ describe("the largest deliveries", () => {
       expect(l.offHeap, l.name).toBeLessThan(1024 * 1024);
     }
     const by = new Map(lines.map((l) => [l.name, l]));
-    // Folded, however many commits: the config file's last touch.
-    expect(by.get("push of few commits with many files")?.touches).toEqual([true, null]);
-    expect(by.get("push of a thousand commits")?.touches).toEqual([true, null]);
-    expect(by.get("push of tiny commits")?.touches).toEqual([null, null]);
     expect(by.get("push of tiny commits")?.items).toBeGreaterThan(400_000);
     // A kept field past its cap is there, but read as no string.
     expect(by.get("a kept string of escapes")?.ref).toBe("Symbol(other)");

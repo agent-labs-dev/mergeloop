@@ -4,8 +4,9 @@
 // A review is claimed with a fence, `claim`, that every claim bumps: a worker's writes count only
 // while it holds the latest. Postgres picked the next review with `FOR UPDATE SKIP LOCKED`; the
 // repo's object is the only writer, so it picks the next eligible row, in the same order. A
-// claim is one `UPDATE … RETURNING` of the whole review, questions too: what it returns is what
-// it wrote, whatever runs between two statements.
+// claim's write and its read of the whole review run in one transaction: what it returns is what
+// it wrote, whatever else runs. A review's findings are rows of `review_findings`, their evidence
+// capped by `Review.capEvidence` on every write.
 import { type PrNumber, Review, ReviewStatus, Str } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -13,6 +14,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type { SqlError } from "effect/sql/SqlError";
+import type * as Statement from "effect/sql/Statement";
 import {
   bit,
   DAY_MS,
@@ -111,7 +114,6 @@ type Row = {
   ran_out: string | null;
   attempts: number;
   summary: string;
-  findings: string;
   asked: string;
   answers: string;
   answered_by: string | null;
@@ -122,6 +124,9 @@ type Row = {
   answered_at: number | null;
   /** The review's questions, as a JSON array of `QuestionRow`s. */
   questions: string;
+  /** One finding of the review, on each row the join gives it; NULL for a review without. */
+  finding_position: number | null;
+  finding: string | null;
 };
 
 const QuestionRow = Schema.Struct({
@@ -136,11 +141,12 @@ const QuestionRow = Schema.Struct({
 type QuestionRow = typeof QuestionRow.Type;
 
 /**
- * A review's columns, with its questions in the same statement: a read, or a claim's
- * `RETURNING`, is never torn between a review and its questions.
+ * A review's columns, with its questions. `select` joins its findings, a row each, in the same
+ * statement: a read is never torn between a review, its findings and its questions. Findings are
+ * not aggregated into one value as questions are: 25 of them can pass the 8 MB a value may hold.
  */
 const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, error, refused, ran_out,
-  attempts, summary, findings, asked, answers, answered_by, note, created_at, updated_at,
+  attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
   asked_at, answered_at,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
       'finding', q.finding, 'question', q.question, 'asked_by', q.asked_by,
@@ -151,9 +157,20 @@ const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, error
 const otherBytes = (columns: ReadonlyArray<string>): string =>
   columns.map((c) => `coalesce(length(CAST(${c} AS BLOB)), 0)`).join(" + ");
 
-const Findings = Schema.Array(Review.Judged);
-const decodeFindings = decodeJson(Findings, "findings");
-const encodeFindings = encodeJson(Findings, "findings");
+/** The most findings a review keeps: Rust's `FINDINGS_MAX`, which the review job caps them to. */
+export const FINDINGS_MAX = 25;
+
+const decodeFinding = decodeJson(Review.Judged, "finding");
+const encodeFinding = encodeJson(Review.Judged, "finding");
+
+/** The finding with its evidence within the store's limits, as every write stores it. */
+const capped = (j: Review.Judged): Review.Judged =>
+  Option.isNone(j.finding.evidence)
+    ? j
+    : {
+        ...j,
+        finding: { ...j.finding, evidence: Option.map(j.finding.evidence, Review.capEvidence) },
+      };
 const decodeRanOut = decodeJson(Review.RanOut, "ran out");
 const encodeRanOut = encodeJson(Review.RanOut, "ran out");
 const decodeAsked = decodeJson(Schema.Array(Schema.String), "asked");
@@ -198,8 +215,16 @@ const parseStatus = (s: string): Effect.Effect<ReviewStatus.ReviewStatus, StoreE
     onSome: Effect.succeed,
   });
 
-const record = (row: Row): Effect.Effect<ReviewRecord, StoreError> =>
+/** A review's rows, one per finding, as one record. */
+const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord, StoreError> =>
   Effect.gen(function* () {
+    const row = rows[0];
+    const findings = yield* Effect.forEach(
+      rows
+        .filter((r): r is Row & { finding: string; finding_position: number } => r.finding !== null)
+        .sort((a, b) => a.finding_position - b.finding_position),
+      (r) => decodeFinding(r.finding),
+    );
     const questions = [...(yield* decodeQuestions(row.questions))].sort(
       (a, b) => a.position - b.position,
     );
@@ -216,7 +241,7 @@ const record = (row: Row): Effect.Effect<ReviewRecord, StoreError> =>
       ranOut: row.ran_out === null ? Option.none() : Option.some(yield* decodeRanOut(row.ran_out)),
       attempts: row.attempts,
       summary: row.summary,
-      findings: yield* decodeFindings(row.findings),
+      findings,
       asked: yield* decodeAsked(row.asked),
       answers: yield* decodeAnswers(row.answers),
       answeredBy: option(row.answered_by),
@@ -228,10 +253,18 @@ const record = (row: Row): Effect.Effect<ReviewRecord, StoreError> =>
     };
   });
 
-const records = (rows: ReadonlyArray<Row>) => Effect.forEach(rows, record);
+/** The joined rows as records, in the order the rows came, a review's rows together. */
+const records = (rows: ReadonlyArray<Row>) => {
+  const byReview = new Map<number, [Row, ...Array<Row>]>();
+  for (const row of rows) {
+    const seen = byReview.get(row.id);
+    if (seen === undefined) byReview.set(row.id, [row]);
+    else seen.push(row);
+  }
+  return Effect.forEach([...byReview.values()], record);
+};
 
-const first = (rows: ReadonlyArray<Row>) =>
-  rows[0] === undefined ? Effect.succeed(Option.none()) : Effect.map(record(rows[0]), Option.some);
+const first = (rows: ReadonlyArray<Row>) => Effect.map(records(rows), (rs) => option(rs[0]));
 
 export class ReviewStore extends Context.Service<
   ReviewStore,
@@ -407,18 +440,55 @@ export class ReviewStore extends Context.Service<
       const sql = yield* SqlClient.SqlClient;
       const columns = sql.literal(COLUMNS);
 
-      const byId = (id: number) =>
-        Effect.flatMap(sql<Row>`SELECT ${columns} FROM reviews WHERE id = ${id}`, first);
+      /**
+       * The reviews `where` picks, in `order`, up to `limit`, each with its findings: one
+       * statement. The limit counts reviews, as the join comes after it.
+       */
+      const select = (where: Statement.Fragment, order: string, limit?: number) => {
+        const by = sql.literal(order);
+        const upTo = limit === undefined ? sql.literal("") : sql`LIMIT ${limit}`;
+        return sql<Row>`SELECT ${columns}, f.position AS finding_position, f.finding AS finding
+          FROM (SELECT * FROM reviews WHERE ${where} ORDER BY ${by} ${upTo}) reviews
+          LEFT JOIN review_findings f ON f.review = reviews.id
+          ORDER BY ${by}, f.position`;
+      };
+
+      const byId = (id: number) => Effect.flatMap(select(sql`id = ${id}`, "id"), first);
 
       const reviewsOf = (pr: PrNumber, limit: number) =>
         Effect.andThen(
           naturals({ limit }),
-          Effect.flatMap(
-            sql<Row>`SELECT ${columns} FROM reviews WHERE number = ${pr}
-              ORDER BY id DESC LIMIT ${limit}`,
-            records,
-          ),
+          Effect.flatMap(select(sql`number = ${pr}`, "id DESC", limit), records),
         );
+
+      const findingsOf = (id: number) =>
+        Effect.flatMap(
+          sql<{ finding: string }>`SELECT finding FROM review_findings WHERE review = ${id}
+            ORDER BY position`,
+          (rows) => Effect.forEach(rows, (r) => decodeFinding(r.finding)),
+        );
+
+      /**
+       * Replaces a review's findings, their evidence capped, a row each. Refuses more than
+       * `FINDINGS_MAX`, or a finding past the size limit, before it writes.
+       */
+      const writeFindings = (id: number, findings: ReadonlyArray<Review.Judged>) =>
+        Effect.gen(function* () {
+          if (findings.length > FINDINGS_MAX) {
+            return yield* new StoreError({
+              message: `a review keeps at most ${FINDINGS_MAX} findings, not ${findings.length}`,
+            });
+          }
+          const rows = yield* Effect.forEach(findings, (f) => encodeFinding(capped(f)));
+          for (const row of rows) yield* fits("review_findings", [row]);
+          yield* sql`DELETE FROM review_findings WHERE review = ${id}`;
+          yield* Effect.forEach(
+            rows,
+            (finding, i) => sql`INSERT INTO review_findings (review, position, finding)
+              VALUES (${id}, ${i + 1}, ${finding})`,
+            { discard: true },
+          );
+        });
 
       /** Refuses a write that would take review `id`'s row past the size limit. */
       const reviewFits = (
@@ -432,17 +502,6 @@ export class ReviewStore extends Context.Service<
           yield* fits("reviews", [...values, kept?.bytes ?? 0]);
         });
 
-      /** Every column a review's `findings` share its row with. */
-      const besideFindings = [
-        "summary",
-        "asked",
-        "answers",
-        "note",
-        "error",
-        "ran_out",
-        "head_sha",
-      ];
-
       /**
        * What review `id` just settled, given to the same open findings of the PR's earlier
        * reviews: each time a finding was raised is settled with it.
@@ -454,19 +513,17 @@ export class ReviewStore extends Context.Service<
       ) =>
         Effect.gen(function* () {
           if (settled.length === 0) return;
-          const rows = yield* sql<{ id: number; findings: string; answers: string }>`
-            SELECT e.id, e.findings, e.answers FROM reviews e, reviews r
+          const rows = yield* sql<{ id: number; answers: string }>`
+            SELECT e.id, e.answers FROM reviews e, reviews r
             WHERE r.id = ${id} AND e.number = r.number AND e.id < r.id
             ORDER BY e.id DESC`;
           for (const row of rows) {
-            const findings = yield* decodeFindings(row.findings);
+            const findings = yield* findingsOf(row.id);
             const answers = yield* decodeAnswers(row.answers);
             const [carried, changed] = Review.carryBack(findings, answers, settled);
             if (changed) {
-              const json = yield* encodeFindings(carried);
-              yield* reviewFits(row.id, besideFindings, [json]);
-              yield* sql`UPDATE reviews SET findings = ${json}, updated_at = ${now}
-                WHERE id = ${row.id}`;
+              yield* writeFindings(row.id, carried);
+              yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${row.id}`;
             }
           }
         });
@@ -489,21 +546,19 @@ export class ReviewStore extends Context.Service<
           sql.withTransaction(
             Effect.gen(function* () {
               const [row] = yield* sql<{
-                findings: string;
                 status: string;
                 answered_by: string | null;
-              }>`SELECT findings, status, answered_by FROM reviews WHERE id = ${id}`;
+              }>`SELECT status, answered_by FROM reviews WHERE id = ${id}`;
               if (row === undefined) {
                 return yield* new StoreError({ message: `no review ${id}` });
               }
-              const before = yield* decodeFindings(row.findings);
+              const before = yield* findingsOf(id);
               const edited = edit(before, yield* parseStatus(row.status), row.answered_by !== null);
               if (Option.isNone(edited)) return Option.none<ReviewStatus.ReviewStatus>();
               const [findings, status] = edited.value;
-              const json = yield* encodeFindings(findings);
-              yield* reviewFits(id, besideFindings, [json]);
-              yield* sql`UPDATE reviews SET findings = ${json}, status = ${status},
-                  updated_at = ${now} WHERE id = ${id}`;
+              yield* writeFindings(id, findings);
+              yield* sql`UPDATE reviews SET status = ${status}, updated_at = ${now}
+                WHERE id = ${id}`;
               yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
               return Option.some(status);
             }),
@@ -512,6 +567,17 @@ export class ReviewStore extends Context.Service<
 
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
+
+      /**
+       * A claim's `UPDATE … RETURNING id` and the read of what it wrote, in one transaction: both
+       * drivers hold their one connection for a transaction, so no other statement runs between.
+       */
+      const claimed = (claim: Effect.Effect<ReadonlyArray<{ id: number }>, SqlError>) =>
+        sql.withTransaction(
+          Effect.flatMap(claim, (rows) =>
+            rows[0] === undefined ? Effect.succeed(Option.none()) : byId(rows[0].id),
+          ),
+        );
 
       return ReviewStore.of({
         review: (id) => byId(id).pipe(wrap("read a review")),
@@ -523,19 +589,18 @@ export class ReviewStore extends Context.Service<
           ),
 
         reviewAtHead: (pr, head) =>
-          sql<Row>`SELECT ${columns} FROM reviews WHERE number = ${pr} AND head_sha = ${head}
-            ORDER BY created_at DESC, id DESC LIMIT 1`.pipe(
+          select(sql`number = ${pr} AND head_sha = ${head}`, "created_at DESC, id DESC", 1).pipe(
             Effect.flatMap(first),
             wrap("read a review at a head"),
           ),
 
         latestReviews: (prs) =>
-          sql<Row>`SELECT ${columns} FROM reviews WHERE id IN (
-              SELECT max(id) FROM reviews
+          select(
+            sql`id IN (SELECT max(id) FROM reviews
               WHERE number IN (SELECT value FROM json_each(${JSON.stringify(prs)}))
-              GROUP BY number
-            )
-            ORDER BY number`.pipe(Effect.flatMap(records), wrap("read the latest reviews")),
+              GROUP BY number)`,
+            "number",
+          ).pipe(Effect.flatMap(records), wrap("read the latest reviews")),
 
         reviewsOf: (pr, limit) => reviewsOf(pr, limit).pipe(wrap("read a PR's reviews")),
 
@@ -552,8 +617,9 @@ export class ReviewStore extends Context.Service<
                   SET status = 'pending', claimed_at = NULL, updated_at = ${now},
                       diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
                   WHERE reviews.status = 'stale'`;
-                const found = yield* sql<Row>`SELECT ${columns} FROM reviews
-                  WHERE number = ${pr} AND head_sha = ${head}`.pipe(Effect.flatMap(first));
+                const found = yield* select(sql`number = ${pr} AND head_sha = ${head}`, "id").pipe(
+                  Effect.flatMap(first),
+                );
                 return yield* Option.match(found, {
                   onNone: () => Effect.fail(new StoreError({ message: "the review is gone" })),
                   onSome: Effect.succeed,
@@ -575,13 +641,13 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("retry an author's review")),
 
-        // One statement: the claim returns the very row it wrote. A run claimed `stale` ms ago
+        // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago
         // or more is taken again, so 0 takes every one, even at the same instant.
         claimReview: (stale, now) =>
           Effect.gen(function* () {
             yield* naturals({ stale, now });
-            return yield* first(
-              yield* sql<Row>`UPDATE reviews SET status = 'running', claim = claim + 1,
+            return yield* claimed(
+              sql<{ id: number }>`UPDATE reviews SET status = 'running', claim = claim + 1,
                   attempts = attempts + CASE WHEN status = 'running' THEN 1 ELSE 0 END,
                   claimed_at = ${now}, updated_at = ${now}
                 WHERE id = (
@@ -590,7 +656,7 @@ export class ReviewStore extends Context.Service<
                      OR (status = 'running' AND claimed_at <= ${now - stale})
                   ORDER BY id LIMIT 1
                 )
-                RETURNING ${columns}`,
+                RETURNING id`,
             );
           }).pipe(wrap("claim a review")),
 
@@ -598,7 +664,6 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ claim });
-            const findings = yield* encodeFindings(done.findings);
             const asked = yield* stringify(done.asked, "asked");
             const ranOut = Option.isSome(done.ranOut)
               ? yield* encodeRanOut(done.ranOut.value)
@@ -609,17 +674,19 @@ export class ReviewStore extends Context.Service<
                 yield* reviewFits(
                   id,
                   ["answers", "note", "head_sha"],
-                  [findings, asked, ranOut, error, done.summary],
+                  [asked, ranOut, error, done.summary],
                 );
-                return one(
+                const finished = one(
                   yield* sql`UPDATE reviews SET status = ${done.status}, error = ${error},
-                      summary = ${done.summary}, findings = ${findings}, asked = ${asked},
+                      summary = ${done.summary}, asked = ${asked},
                       refused = ${bit(done.refused)}, ran_out = ${ranOut},
                       claimed_at = NULL, retry_at = NULL, updated_at = ${now},
                       asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END
                     WHERE id = ${id} AND status = 'running' AND claim = ${claim}
                     RETURNING id`,
                 );
+                if (finished) yield* writeFindings(id, done.findings);
+                return finished;
               }),
             );
           }).pipe(wrap("finish a review")),
@@ -659,15 +726,20 @@ export class ReviewStore extends Context.Service<
             return yield* sql.withTransaction(
               Effect.gen(function* () {
                 const [carried] = yield* sql<{ id: number }>`INSERT INTO reviews
-                    (number, head_sha, diff_id, status, summary, findings, asked, answers,
+                    (number, head_sha, diff_id, status, summary, asked, answers,
                      answered_by, note, created_at, updated_at)
-                  SELECT number, ${after}, diff_id, status, summary, findings, asked, answers,
+                  SELECT number, ${after}, diff_id, status, summary, asked, answers,
                     answered_by, note, ${now}, ${now}
                   FROM reviews
                   WHERE number = ${pr} AND head_sha = ${before} AND status = 'approved'
                   ON CONFLICT DO NOTHING
                   RETURNING id`;
                 if (carried === undefined) return false;
+                yield* sql`INSERT INTO review_findings (review, position, finding)
+                  SELECT ${carried.id}, f.position, f.finding
+                  FROM review_findings f JOIN reviews r ON r.id = f.review
+                  WHERE r.number = ${pr} AND r.head_sha = ${before}
+                  ORDER BY f.position`;
                 yield* sql`INSERT INTO review_questions
                     (review, position, id, finding, question, asked_by, answer, error)
                   SELECT ${carried.id}, q.position, q.id, q.finding, q.question, q.asked_by,
@@ -699,21 +771,21 @@ export class ReviewStore extends Context.Service<
             const answers = yield* encodeAnswers(a.answers);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                const [row] = yield* sql<{ findings: string }>`SELECT findings FROM reviews
+                const [row] = yield* sql`SELECT 1 FROM reviews
                   WHERE id = ${id} AND status IN ('asks', 'failed')`;
                 if (row === undefined) return false;
-                const before = yield* decodeFindings(row.findings);
+                const before = yield* findingsOf(id);
                 const findings = Review.settleAnswers(before, a.answers);
-                const json = yield* encodeFindings(findings);
                 yield* reviewFits(
                   id,
                   ["summary", "asked", "error", "ran_out", "head_sha"],
-                  [json, answers, a.by, a.note],
+                  [answers, a.by, a.note],
                 );
                 yield* sql`UPDATE reviews SET status = ${a.status}, answers = ${answers},
-                    answered_by = ${a.by}, note = ${a.note}, findings = ${json},
-                    answered_at = ${now}, updated_at = ${now}
+                    answered_by = ${a.by}, note = ${a.note}, answered_at = ${now},
+                    updated_at = ${now}
                   WHERE id = ${id}`;
+                yield* writeFindings(id, findings);
                 yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
                 return true;
               }),
@@ -767,13 +839,13 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("add a question")),
 
-        // One statement, as `claimReview`. The review whose open question was asked first goes
+        // One transaction, as `claimReview`. The review whose open question was asked first goes
         // first, by the questions' own order: Rust's `updated_at` ties within a millisecond.
         claimQuestion: (stale, now) =>
           Effect.gen(function* () {
             yield* naturals({ stale, now });
-            const claimed = yield* first(
-              yield* sql<Row>`UPDATE reviews SET claim = claim + 1, claimed_at = ${now}
+            const taken = yield* claimed(
+              sql<{ id: number }>`UPDATE reviews SET claim = claim + 1, claimed_at = ${now}
                 WHERE id = (
                   SELECT q.review FROM review_questions q JOIN reviews r ON r.id = q.review
                   WHERE q.answer IS NULL AND q.error IS NULL
@@ -781,9 +853,9 @@ export class ReviewStore extends Context.Service<
                     AND (r.claimed_at IS NULL OR r.claimed_at <= ${now - stale})
                   ORDER BY q.seq LIMIT 1
                 )
-                RETURNING ${columns}`,
+                RETURNING id`,
             );
-            return Option.flatMap(claimed, (review) =>
+            return Option.flatMap(taken, (review) =>
               Option.map(
                 Option.fromNullishOr(review.questions.find(Review.pending)),
                 (q) => [review, q] as const,
@@ -859,8 +931,7 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ days, now });
             return yield* records(
-              yield* sql<Row>`SELECT ${columns} FROM reviews
-                WHERE created_at > ${now - days * DAY_MS} ORDER BY id DESC`,
+              yield* select(sql`created_at > ${now - days * DAY_MS}`, "id DESC"),
             );
           }).pipe(wrap("read recent reviews")),
 
@@ -868,10 +939,11 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ days, now });
             return yield* records(
-              yield* sql<Row>`SELECT ${columns} FROM reviews WHERE number IN (
-                  SELECT number FROM reviews GROUP BY number
-                  HAVING min(created_at) > ${now - days * DAY_MS})
-                ORDER BY id DESC`,
+              yield* select(
+                sql`number IN (SELECT number FROM reviews GROUP BY number
+                  HAVING min(created_at) > ${now - days * DAY_MS})`,
+                "id DESC",
+              ),
             );
           }).pipe(wrap("read the reviews of recent PRs")),
       });

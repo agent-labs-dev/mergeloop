@@ -55,10 +55,22 @@ export interface RepoReads {
   /** How long ago, in milliseconds, the repo last changed. `None`: never. */
   readonly changed: Option.Option<number>;
   readonly config: Option.Option<Read<RepoConfig.ConfigText>>;
-  /** The labels it was read for, and the repository, without its PRs. */
-  readonly repository: Option.Option<Read<readonly [labels: unknown, repository: unknown]>>;
+  /** The labels it was read for, the repository without its PRs, and its CODEOWNERS files. */
+  readonly repository: Option.Option<Read<RepositoryRead>>;
   /** The queued PRs, and those changed since they were read, by number. */
   readonly prs: ReadonlyArray<PrRead>;
+}
+
+/**
+ * A repository read as it was saved, value for value. The caller, which knows GitHub's response,
+ * takes each CODEOWNERS file's text out of it before saving, and puts it back after reading: a
+ * file can be 3 MB, and each is a row of its own.
+ */
+export interface RepositoryRead {
+  readonly labels: unknown;
+  readonly repository: unknown;
+  /** Each file's text in the order GitHub looks for them; `None` where there is none. */
+  readonly codeowners: ReadonlyArray<Option.Option<string>>;
 }
 
 export const emptyRepoReads: RepoReads = {
@@ -99,18 +111,10 @@ export interface PrWrite {
   readonly node: Option.Option<unknown>;
 }
 
-type RepoRow = {
-  changes: number;
-  changed_at: number | null;
-  config_read: number | null;
-  config_read_at: number | null;
-  config: string | null;
-  config_path: string | null;
-  repository_read: number | null;
-  repository_read_at: number | null;
-  labels: string | null;
-  repository: string | null;
-};
+/** A row of `gh_repo_reads`. */
+type Part = { part: string; read: number; read_at: number; value: string | null };
+
+const CODEOWNERS = "codeowners:";
 
 /** Milliseconds from `at` to `now`, never below zero, as Rust's `since`. */
 const since = (now: number, at: number | null): Option.Option<number> =>
@@ -120,11 +124,11 @@ const since = (now: number, at: number | null): Option.Option<number> =>
  * The config file a row read. A file read before the path was kept was at the legacy path, the
  * only one then.
  */
-const configText = (row: Pick<RepoRow, "config" | "config_path">): RepoConfig.ConfigText => {
-  const text = option(row.config);
+const configText = (config: Part, path: Part | undefined): RepoConfig.ConfigText => {
+  const text = option(config.value);
   const at: RepoConfig.ConfigPath =
-    row.config_path !== null
-      ? Option.getOrElse(RepoConfig.configPathOf(row.config_path), () => "current" as const)
+    path?.value != null
+      ? Option.getOrElse(RepoConfig.configPathOf(path.value), () => "current" as const)
       : Option.isSome(text)
         ? "legacy"
         : "current";
@@ -144,10 +148,10 @@ export class ReadCache extends Context.Service<
       config: RepoConfig.ConfigText,
       now: number,
     ) => Effect.Effect<void, StoreError>;
+    /** Replaces the whole repository read, CODEOWNERS files too. */
     readonly saveRepositoryRead: (
       changes: number,
-      labels: unknown,
-      repository: unknown,
+      read: RepositoryRead,
       now: number,
     ) => Effect.Effect<void, StoreError>;
     readonly savePrReads: (prs: ReadonlyArray<PrWrite>) => Effect.Effect<void, StoreError>;
@@ -216,6 +220,13 @@ export class ReadCache extends Context.Service<
           : sql`UPDATE gh_repo SET pruned_below = max(pruned_below,
               ${Math.max(...counters.map((c) => c.changes)) + 1})`;
 
+      /** Saves one part of the repo's reads, at the count its read began at. */
+      const savePart = (part: string, read: number, now: number, value: string | null) =>
+        sql`INSERT INTO gh_repo_reads (part, read, read_at, value)
+          VALUES (${part}, ${read}, ${now}, ${value})
+          ON CONFLICT (part) DO UPDATE
+          SET read = excluded.read, read_at = excluded.read_at, value = excluded.value`;
+
       return ReadCache.of({
         githubChanged: (change, now) =>
           naturals({ now }).pipe(
@@ -229,27 +240,39 @@ export class ReadCache extends Context.Service<
             Effect.andThen(
               sql.withTransaction(
                 Effect.gen(function* () {
-                  const [row] = yield* sql<RepoRow>`SELECT changes, changed_at, config_read,
-                      config_read_at, config, config_path, repository_read, repository_read_at,
-                      labels, repository
-                    FROM gh_repo`;
-                  if (row === undefined) {
+                  const [repo] = yield* sql<{ changes: number; changed_at: number | null }>`
+                    SELECT changes, changed_at FROM gh_repo`;
+                  if (repo === undefined) {
                     return yield* new StoreError({ message: "gh_repo has no row: migrate first" });
                   }
-                  const age = (at: number | null) => Option.getOrElse(since(now, at), () => 0);
-                  const config = Option.map(option(row.config_read), (changes) => ({
-                    changes,
-                    age: age(row.config_read_at),
-                    value: configText(row),
+                  const parts = new Map(
+                    (yield* sql<Part>`SELECT part, read, read_at, value FROM gh_repo_reads`).map(
+                      (p) => [p.part, p] as const,
+                    ),
+                  );
+                  const age = (at: number) => Option.getOrElse(since(now, at), () => 0);
+                  const config = Option.map(Option.fromNullishOr(parts.get("config")), (c) => ({
+                    changes: c.read,
+                    age: age(c.read_at),
+                    value: configText(c, parts.get("config_path")),
                   }));
                   let repository: RepoReads["repository"] = Option.none();
-                  if (row.repository_read !== null) {
-                    const labels = yield* parseJson(row.labels ?? "null", "labels");
-                    const repo = yield* parseJson(row.repository ?? "null", "repository");
+                  const read = parts.get("repository");
+                  if (read !== undefined) {
+                    const files = [...parts.values()]
+                      .filter((p) => p.part.startsWith(CODEOWNERS))
+                      .map(
+                        (p) => [Number(p.part.slice(CODEOWNERS.length)), option(p.value)] as const,
+                      )
+                      .sort(([a], [b]) => a - b);
                     repository = Option.some({
-                      changes: row.repository_read,
-                      age: age(row.repository_read_at),
-                      value: [labels, repo] as const,
+                      changes: read.read,
+                      age: age(read.read_at),
+                      value: {
+                        labels: yield* parseJson(parts.get("labels")?.value ?? "null", "labels"),
+                        repository: yield* parseJson(read.value ?? "null", "repository"),
+                        codeowners: files.map(([, text]) => text),
+                      },
                     });
                   }
                   const rows = yield* sql<{
@@ -274,8 +297,8 @@ export class ReadCache extends Context.Service<
                     ),
                   );
                   return {
-                    changes: row.changes,
-                    changed: since(now, row.changed_at),
+                    changes: repo.changes,
+                    changed: since(now, repo.changed_at),
                     config,
                     repository,
                     prs,
@@ -286,45 +309,53 @@ export class ReadCache extends Context.Service<
             wrap("read GitHub reads"),
           ),
 
-        configRead: sql<Pick<RepoRow, "config" | "config_path">>`SELECT config, config_path
-          FROM gh_repo WHERE config_read IS NOT NULL`.pipe(
-          Effect.map((rows) => Option.map(option(rows[0]), configText)),
+        configRead: sql<Part>`SELECT part, read, read_at, value FROM gh_repo_reads
+          WHERE part IN ('config', 'config_path')`.pipe(
+          Effect.map((rows) => {
+            const config = rows.find((p) => p.part === "config");
+            const path = rows.find((p) => p.part === "config_path");
+            return config === undefined ? Option.none() : Option.some(configText(config, path));
+          }),
           wrap("read the config read"),
         ),
 
         saveConfigRead: (changes, config, now) =>
-          sql
-            .withTransaction(
-              Effect.gen(function* () {
-                yield* naturals({ changes, now });
-                const text = Option.getOrNull(config.text);
-                const [kept] = yield* sql<{ bytes: number }>`SELECT
-                    coalesce(length(CAST(labels AS BLOB)), 0)
-                    + coalesce(length(CAST(repository AS BLOB)), 0) AS bytes
-                  FROM gh_repo`;
-                yield* fits("gh_repo", [text, kept?.bytes ?? 0]);
-                yield* sql`UPDATE gh_repo SET config_read = ${changes}, config_read_at = ${now},
-                    config = ${text}, config_path = ${RepoConfig.configPathPath(config.at)}`;
-              }),
-            )
-            .pipe(wrap("save the config read")),
+          Effect.gen(function* () {
+            yield* naturals({ changes, now });
+            const text = Option.getOrNull(config.text);
+            yield* fits("gh_repo_reads", [text]);
+            yield* sql.withTransaction(
+              Effect.all([
+                savePart("config", changes, now, text),
+                savePart("config_path", changes, now, RepoConfig.configPathPath(config.at)),
+              ]),
+            );
+          }).pipe(wrap("save the config read")),
 
-        saveRepositoryRead: (changes, labels, repository, now) =>
-          sql
-            .withTransaction(
+        saveRepositoryRead: (changes, read, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ changes, now });
+            const labels = yield* stringify(read.labels, "labels");
+            const repository = yield* stringify(read.repository, "repository");
+            const files = read.codeowners.map(Option.getOrNull);
+            // Each part is its own row: each must fit alone.
+            for (const value of [labels, repository, ...files]) {
+              yield* fits("gh_repo_reads", [value]);
+            }
+            yield* sql.withTransaction(
               Effect.gen(function* () {
-                yield* naturals({ changes, now });
-                const labelsJson = yield* stringify(labels, "labels");
-                const repositoryJson = yield* stringify(repository, "repository");
-                const [kept] = yield* sql<{ bytes: number }>`SELECT
-                    coalesce(length(CAST(config AS BLOB)), 0) AS bytes FROM gh_repo`;
-                yield* fits("gh_repo", [labelsJson, repositoryJson, kept?.bytes ?? 0]);
-                yield* sql`UPDATE gh_repo SET repository_read = ${changes},
-                    repository_read_at = ${now}, labels = ${labelsJson},
-                    repository = ${repositoryJson}`;
+                yield* sql`DELETE FROM gh_repo_reads
+                  WHERE substr(part, 1, ${CODEOWNERS.length}) = ${CODEOWNERS}`;
+                yield* savePart("labels", changes, now, labels);
+                yield* savePart("repository", changes, now, repository);
+                yield* Effect.forEach(
+                  files,
+                  (text, i) => savePart(`${CODEOWNERS}${i}`, changes, now, text),
+                  { discard: true },
+                );
               }),
-            )
-            .pipe(wrap("save the repository read")),
+            );
+          }).pipe(wrap("save the repository read")),
 
         savePrReads: (prs) =>
           sql
@@ -404,23 +435,20 @@ export class ReadCache extends Context.Service<
                 const values = yield* sql<{ changes: number }>`DELETE FROM gh_values
                   WHERE coalesce(read_at, changed_at, 0) <= ${cutoff} RETURNING changes`;
                 yield* prunedTo(values);
-                // The repo's reads, with its PRs and prefixes, once neither read was made since
-                // and no other read is left. Postgres's `greatest` skips NULLs; SQLite's `max`
-                // returns NULL with one.
+                // The repo's reads, with its PRs and prefixes, once neither the config nor the
+                // repository was read since, and no other read is left. `max` skips NULLs, as
+                // Postgres's `greatest` did.
                 const [old] = yield* sql<{ reads: number }>`SELECT
-                    (config_read IS NOT NULL OR repository_read IS NOT NULL) AS reads
-                  FROM gh_repo
-                  WHERE coalesce(max(coalesce(config_read_at, repository_read_at),
-                      coalesce(repository_read_at, config_read_at)), 0) <= ${cutoff}
+                    (SELECT count(*) FROM gh_repo_reads) AS reads
+                  WHERE coalesce((SELECT max(read_at) FROM gh_repo_reads
+                      WHERE part IN ('config', 'repository')), 0) <= ${cutoff}
                     AND NOT EXISTS (SELECT 1 FROM gh_values)`;
                 if (old === undefined) return values.length;
                 const prs = yield* sql<{ changes: number }>`DELETE FROM gh_prs RETURNING changes`;
                 yield* prunedTo(prs);
                 const prefixes = yield* sql`DELETE FROM gh_value_prefixes RETURNING prefix`;
-                yield* sql`UPDATE gh_repo SET config_read = NULL, config_read_at = NULL,
-                    config = NULL, config_path = NULL, repository_read = NULL,
-                    repository_read_at = NULL, labels = NULL, repository = NULL`;
-                const cleared = old.reads === 1 || prs.length > 0 || prefixes.length > 0;
+                yield* sql`DELETE FROM gh_repo_reads`;
+                const cleared = old.reads > 0 || prs.length > 0 || prefixes.length > 0;
                 return values.length + (cleared ? 1 : 0);
               }),
             )

@@ -139,6 +139,11 @@ export const Evidence = Schema.Struct({
   output: defaultString,
   /** MergeLoop ran it on the PR's head, with `patch`, and it failed. */
   failed: defaultFalse,
+  /**
+   * What `capEvidence` cut to fit the store, in this order: `output`, `patch`. Left out when
+   * nothing was, so evidence never cut reads and writes as before. A cut patch no longer applies.
+   */
+  truncated: skipNone(Schema.Array(Schema.Literals(["output", "patch"]))),
 });
 export type Evidence = typeof Evidence.Type;
 
@@ -149,6 +154,76 @@ export const EVIDENCE_DEFAULT: Evidence = {
   patch: "",
   output: "",
   failed: false,
+  truncated: Option.none(),
+};
+
+/** The most of `output` the store keeps, in UTF-8 bytes: its end. */
+export const EVIDENCE_OUTPUT_MAX_BYTES = 64 * 1024;
+
+/** The most of `patch` the store keeps, in UTF-8 bytes: its start. */
+export const EVIDENCE_PATCH_MAX_BYTES = 512 * 1024;
+
+/**
+ * The evidence within the store's limits, in UTF-8 bytes: the last `EVIDENCE_OUTPUT_MAX_BYTES`
+ * of `output` and the first `EVIDENCE_PATCH_MAX_BYTES` of `patch`, cut between characters, the
+ * patch after a line where it has one. `truncated` names what was cut, as well as what was before.
+ */
+export const capEvidence = (evidence: Evidence): Evidence => {
+  // A surrogate pair is one 4-byte character; a lone surrogate is written as U+FFFD, 3 bytes.
+  const isHigh = (s: string, i: number) => {
+    const u = s.charCodeAt(i);
+    return u >= 0xd800 && u < 0xdc00;
+  };
+  const isLow = (s: string, i: number) => {
+    const u = s.charCodeAt(i);
+    return u >= 0xdc00 && u < 0xe000;
+  };
+  const pair = (s: string, i: number) => isHigh(s, i) && isLow(s, i + 1);
+  const width = (s: string, i: number) => {
+    const u = s.charCodeAt(i);
+    return u < 0x80 ? 1 : u < 0x800 ? 2 : pair(s, i) ? 4 : 3;
+  };
+  const size = (s: string) => {
+    let n = 0;
+    for (let i = 0; i < s.length; i += pair(s, i) ? 2 : 1) n += width(s, i);
+    return n;
+  };
+
+  let output = evidence.output;
+  const cutOutput = size(output) > EVIDENCE_OUTPUT_MAX_BYTES;
+  if (cutOutput) {
+    // From the end, a whole character at a time.
+    let i = output.length;
+    for (let n = 0; i > 0; ) {
+      const start = i >= 2 && pair(output, i - 2) ? i - 2 : i - 1;
+      const w = width(output, start);
+      if (n + w > EVIDENCE_OUTPUT_MAX_BYTES) break;
+      n += w;
+      i = start;
+    }
+    output = output.slice(i);
+  }
+
+  let patch = evidence.patch;
+  const cutPatch = size(patch) > EVIDENCE_PATCH_MAX_BYTES;
+  if (cutPatch) {
+    let i = 0;
+    for (let n = 0; i < patch.length; ) {
+      const w = width(patch, i);
+      if (n + w > EVIDENCE_PATCH_MAX_BYTES) break;
+      n += w;
+      i += pair(patch, i) ? 2 : 1;
+    }
+    const line = patch.lastIndexOf("\n", i - 1);
+    patch = patch.slice(0, line >= 0 ? line + 1 : i);
+  }
+
+  if (!cutOutput && !cutPatch) return evidence;
+  const before: ReadonlyArray<string> = Option.getOrElse(evidence.truncated, () => []);
+  const truncated = (["output", "patch"] as const).filter(
+    (what) => before.includes(what) || (what === "output" ? cutOutput : cutPatch),
+  );
+  return { ...evidence, output, patch, truncated: Option.some(truncated) };
 };
 
 export const Related = Schema.Struct({

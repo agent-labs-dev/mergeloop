@@ -67,27 +67,29 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     PRIMARY KEY (pr, label)
   ) STRICT`,
 
-  // What the queue last read of the repo from GitHub: one row, there for the life of the
-  // database, so its counters only grow. `changes` counts the changes webhooks marked. Every PR
-  // or value counter pruned was below `pruned_below`, and rows made since start there: a read
-  // that began before a prune can never match a counter made after it.
+  // The repo's GitHub counters: one row, there for the life of the database, so they only
+  // grow. `changes` counts the changes webhooks marked to the repo itself. Every PR or value
+  // counter pruned was below `pruned_below`, and rows made since start there: a read that began
+  // before a prune can never match a counter made after it.
   `CREATE TABLE gh_repo (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     changes INTEGER NOT NULL DEFAULT 0,
     changed_at INTEGER,
-    pruned_below INTEGER NOT NULL DEFAULT 0,
-    config_read INTEGER,
-    config_read_at INTEGER,
-    config TEXT,
-    config_path TEXT,
-    repository_read INTEGER,
-    repository_read_at INTEGER,
-    labels TEXT,
-    repository TEXT
+    pruned_below INTEGER NOT NULL DEFAULT 0
   ) STRICT`,
   "INSERT INTO gh_repo (id) VALUES (1)",
   `CREATE TRIGGER gh_repo_stays BEFORE DELETE ON gh_repo
     BEGIN SELECT RAISE(ABORT, 'gh_repo keeps its row: prune clears its reads'); END`,
+  // What the queue last read of the repo itself, one row per part, so no part's size adds to
+  // another's: `config` (the file's text, NULL for none) with `config_path`, and `labels`,
+  // `repository` (JSON) with `codeowners:<i>`, each CODEOWNERS file's text in GitHub's order.
+  // A part keeps the repo's `changes` its read began at, as `read`.
+  `CREATE TABLE gh_repo_reads (
+    part TEXT PRIMARY KEY,
+    read INTEGER NOT NULL,
+    read_at INTEGER NOT NULL,
+    value TEXT
+  ) STRICT`,
   `CREATE TABLE gh_prs (
     number INTEGER PRIMARY KEY,
     changes INTEGER NOT NULL DEFAULT 1,
@@ -124,7 +126,6 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     attempts INTEGER NOT NULL DEFAULT 0,
     author_attempts INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL DEFAULT '',
-    findings TEXT NOT NULL DEFAULT '[]',
     asked TEXT NOT NULL DEFAULT '[]',
     answers TEXT NOT NULL DEFAULT '{}',
     answered_by TEXT,
@@ -141,6 +142,15 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX reviews_by_pr ON reviews (number, id DESC)",
   "CREATE INDEX reviews_todo ON reviews (id) WHERE status IN ('pending', 'running')",
   "CREATE INDEX reviews_recent ON reviews (created_at)",
+
+  // A review's findings, one row each in the review's order: a serialized `Judged`, with its
+  // evidence capped. At most `FINDINGS_MAX` per review.
+  `CREATE TABLE review_findings (
+    review INTEGER NOT NULL REFERENCES reviews (id),
+    position INTEGER NOT NULL,
+    finding TEXT NOT NULL,
+    PRIMARY KEY (review, position)
+  ) STRICT`,
 
   // A review's questions: `position` 1, 2, … and `id` `q1`, `q2`, … in the review's order;
   // `seq` in the order asked, across reviews.

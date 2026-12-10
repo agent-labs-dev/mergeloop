@@ -4,16 +4,14 @@
 import type { RepoName } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { type GitHubError, GitHubFailed, GitHubNotFound, isBudgetExceeded } from "../errors.ts";
+import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import { githubRequest, isSuccess, jsonOf, sendText } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
+import { sharedFlight } from "./flight.ts";
 import { importPrivateKey, signJwt } from "./jwt.ts";
 
 /** A token, which prints as `<redacted>` wherever it is logged or inspected. */
@@ -118,29 +116,33 @@ export class App extends Context.Service<
           );
         };
         const get = (path: string) =>
-          Effect.flatMap(signed("GET", path), (res) =>
-            isSuccess(res.status)
-              ? Effect.succeed(res.body)
-              : Effect.fail(
-                  res.status === 404
-                    ? new GitHubNotFound({ what: `GET ${path}` })
-                    : new GitHubFailed({
-                        reason: `GET ${path}: ${res.status} ${J.show(res.body)}`,
-                      }),
-                ),
-          );
+          !path.startsWith("/")
+            ? Effect.fail(
+                new GitHubFailed({ reason: `GET ${path}: a path from the root, as /app` }),
+              )
+            : Effect.flatMap(signed("GET", path), (res) =>
+                isSuccess(res.status)
+                  ? Effect.succeed(res.body)
+                  : Effect.fail(
+                      res.status === 404
+                        ? new GitHubNotFound({ what: `GET ${path}` })
+                        : new GitHubFailed({
+                            reason: `GET ${path}: ${res.status} ${J.show(res.body)}`,
+                          }),
+                    ),
+              );
         let bot: string | undefined;
-        const botLogin = Effect.suspend(() =>
-          bot !== undefined
-            ? Effect.succeed(bot)
-            : Effect.flatMap(get("/app"), (app) => {
-                const slug = J.str(J.at(app, "slug"));
-                if (slug === undefined) {
-                  return Effect.fail(new GitHubFailed({ reason: "GET /app: no `slug`" }));
-                }
-                bot = `${slug}[bot]`;
-                return Effect.succeed(bot);
-              }),
+        const botLogin = sharedFlight(
+          Effect.sync(() => bot),
+          Effect.flatMap(get("/app"), (app) => {
+            const slug = J.str(J.at(app, "slug"));
+            // An App always has a slug: none, or an empty one, is no answer to keep.
+            if (slug === undefined || slug === "") {
+              return Effect.fail(new GitHubFailed({ reason: "GET /app: no `slug`" }));
+            }
+            bot = `${slug}[bot]`;
+            return Effect.succeed(bot);
+          }),
         );
         return App.of({ appId: options.appId, jwt, mint, get, botLogin });
       }),
@@ -204,13 +206,12 @@ export class Tokens extends Context.Service<
       Tokens,
       Effect.gen(function* () {
         const app = yield* App;
-        type Outcome =
-          | { readonly kind: "token"; readonly token: Token }
-          | { readonly kind: "failed"; readonly error: GitHubError }
-          | { readonly kind: "again" };
         let cached: { readonly token: Token; readonly expiresAt: number } | undefined;
-        let minting: Deferred.Deferred<Outcome> | undefined;
-        const mint = (shared: Deferred.Deferred<Outcome>) =>
+        const fresh = Effect.map(Clock.currentTimeMillis, (now) =>
+          cached !== undefined && cached.expiresAt > now + 300_000 ? cached.token : undefined,
+        );
+        const current = sharedFlight(
+          fresh,
           app.mint(installationId).pipe(
             Effect.tap((m) =>
               Effect.map(Clock.currentTimeMillis, (at) => {
@@ -218,33 +219,8 @@ export class Tokens extends Context.Service<
               }),
             ),
             Effect.map((m) => m.token),
-            Effect.onExit((exit) => {
-              minting = undefined;
-              const outcome: Outcome = Exit.isSuccess(exit)
-                ? { kind: "token", token: exit.value }
-                : Option.match(Exit.findErrorOption(exit), {
-                    onNone: () => ({ kind: "again" }),
-                    onSome: (error) =>
-                      isBudgetExceeded(error) ? { kind: "again" } : { kind: "failed", error },
-                  });
-              return Deferred.succeed(shared, outcome);
-            }),
-          );
-        const current: Effect.Effect<Token, GitHubError> = Effect.gen(function* () {
-          for (;;) {
-            const now = yield* Clock.currentTimeMillis;
-            if (cached !== undefined && cached.expiresAt > now + 300_000) return cached.token;
-            if (minting === undefined) {
-              // Set before any yield, so a caller that comes next waits on it.
-              const shared = Deferred.makeUnsafe<Outcome>();
-              minting = shared;
-              return yield* mint(shared);
-            }
-            const outcome = yield* Deferred.await(minting);
-            if (outcome.kind === "token") return outcome.token;
-            if (outcome.kind === "failed") return yield* outcome.error;
-          }
-        });
+          ),
+        );
         const invalidate = (refused: Token) =>
           Effect.sync(() => {
             if (cached !== undefined && Redacted.value(cached.token) === Redacted.value(refused)) {

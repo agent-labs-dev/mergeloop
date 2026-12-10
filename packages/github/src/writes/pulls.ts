@@ -1,11 +1,11 @@
 // Writes to a PR: `open_draft_pr`, `set_body`, `approve` and `dismiss_reviews_marked` in
 // `crates/github/src/repo.rs`.
-import type { PrNumber, RepoName } from "@mergeloop/core";
+import { type PrNumber, type RepoName, Str } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { App } from "../auth/Tokens.ts";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
-import { arr, at, str, u64 } from "../wire/json.ts";
+import { arr, at, type Json, str, u64 } from "../wire/json.ts";
 import { ok, writeError } from "./failure.ts";
 
 type Api_ = Api["Service"];
@@ -13,13 +13,25 @@ type Api_ = Api["Service"];
 /** The most pages of reviews read: 5000 reviews. */
 const REVIEW_PAGES = 50;
 
+/** Whether a review's or a PR's author, as REST gives it, is this App's bot: GitHub's logins ignore case. */
+const byOurBot = (app: App["Service"], item: Json): Effect.Effect<boolean, GitHubError> =>
+  at(item, "user", "type") !== "Bot"
+    ? Effect.succeed(false)
+    : Effect.map(app.botLogin, (bot) =>
+        Str.eqIgnoreAsciiCase(str(at(item, "user", "login")) ?? "", bot),
+      );
+
 /**
  * Opens a draft PR from `head` into `base`. Sent once, but a repeat after a lost reply is whole:
  * GitHub refuses a second PR for the same head and base (422, "A pull request already exists"),
- * and the open one's number is the answer, read with one request more.
+ * and the open one is the answer, if it is the one this would have opened: by this App's bot, a
+ * draft, with `title`. Anything else, as a person's PR from that branch, fails the call: the
+ * queue would label it, move it, and close it with its branch. The open PR costs one request,
+ * and the bot's login one, once.
  */
 export const openDraftPr = (
   api: Api_,
+  app: App["Service"],
   repo: RepoName,
   head: string,
   base: string,
@@ -46,9 +58,18 @@ export const openDraftPr = (
       );
     if (!exists) return yield* writeError(what, res);
     const query = `state=open&head=${encodeURIComponent(`${repo.owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=1`;
-    const open = yield* api.rest("GET", `/repos/${repo.toString()}/pulls?${query}`);
-    const number = u64(at(open, 0, "number"));
-    if (number === undefined) return yield* writeError(what, res);
+    const open = at(yield* api.rest("GET", `/repos/${repo.toString()}/pulls?${query}`), 0);
+    const number = u64(at(open, "number"));
+    const ours =
+      number !== undefined &&
+      at(open, "draft") === true &&
+      at(open, "title") === title &&
+      (yield* byOurBot(app, open));
+    if (!ours) {
+      return yield* new GitHubFailed({
+        reason: `${what}: a PR from ${head} into ${base} is open, and it is not one MergeLoop opened`,
+      });
+    }
     return number;
   });
 
@@ -119,9 +140,8 @@ export const dismissReviewsMarked = (
         }
         const body = str(at(r, "body")) ?? "";
         if (state !== "CHANGES_REQUESTED" || !marks.some((m) => body.includes(m))) continue;
-        if (at(r, "user", "type") !== "Bot" || at(r, "user", "login") !== (yield* app.botLogin)) {
-          continue;
-        }
+        // The cheap condition first: the bot's login is read only for a bot's review.
+        if (!(yield* byOurBot(app, r))) continue;
         const res = yield* api.request("PUT", `${reviews}/${id}/dismissals`, {
           message,
           event: "DISMISS",

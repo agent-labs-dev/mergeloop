@@ -62,7 +62,9 @@ const github = (call: Call): Scripted => {
   if (p.includes("/stacks/")) return ok('{"pull_requests":[]}');
   if (p.includes("/files?")) return ok("[]");
   if (p.includes("/git/commits/")) return ok('{"tree":{"sha":"t"}}');
-  if (p.includes("/pulls/")) return ok('{"merged":false,"body":"b"}');
+  if (p.includes("/pulls/")) {
+    return ok('{"merged":true,"head":{"sha":"abc"},"merge_commit_sha":"m","body":"b"}');
+  }
   throw new Error(`no answer for ${p}`);
 };
 
@@ -146,8 +148,9 @@ const TABLE: ReadonlyArray<
   ["prBody", (gh) => gh.prBody(repo(), 7), 1],
   ["unresolvedThreads", (gh) => gh.unresolvedThreads(repo(), 7), 1],
   // The writes. Worst cases are in `GitHub.ts`.
-  ["merge", (gh) => gh.merge(repo(), 7, "abc", "squash"), 1],
-  ["mergeStatus", (gh) => gh.mergeStatus(repo(), 7, "abc", "u"), 1],
+  // The merge, and the PR, which confirms every `merged`.
+  ["merge", (gh) => gh.merge(repo(), 7, "abc", "squash"), 2],
+  ["mergeStatus", (gh) => gh.mergeStatus(repo(), 7, "abc", "u"), 2],
   ["rerunFailedJobs", (gh) => gh.rerunFailedJobs(repo(), "abc", 1), 1],
   ["createBranch", (gh) => gh.createBranch(repo(), "b", "s"), 1],
   ["deleteBranch", (gh) => gh.deleteBranch(repo(), "b"), 1],

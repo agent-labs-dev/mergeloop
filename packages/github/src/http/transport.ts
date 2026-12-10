@@ -59,6 +59,8 @@ export const githubRequest = (
 export interface Sent<B> {
   /** Where the answer came from: the last hop's URL. */
   readonly url: string;
+  /** Whether every request of the exchange, the last one too, carried the caller's token. */
+  readonly carriedToken: boolean;
   readonly status: number;
   readonly headers: HeaderValues;
   readonly body: B;
@@ -75,42 +77,27 @@ interface Read<B> {
 
 type Failure = HttpClientError.HttpClientError | { readonly _tag: "TimeoutError" } | GitHubFailed;
 
-/**
- * Takes the query out of every URL in `text`: a hop's URL may be signed, as a log's storage is,
- * and a failure is logged.
- */
-export const scrubUrls = (text: string): string =>
-  text.replace(/(https?:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/g, "$1?…");
-
 /** A transport failure, said without the request's URL, which Effect's message carries. */
 const describe = (e: Failure): string =>
   e._tag === "TimeoutError"
     ? "timed out after 60s"
     : e._tag === "GitHubFailed"
       ? e.reason
-      : scrubUrls(
-          `${e.reason._tag}${"description" in e.reason && e.reason.description !== undefined ? `: ${e.reason.description}` : ""}`,
-        );
-
-/** Whether `url` is on GitHub's API host, the only one the token goes to. */
-export const onApiHost = (url: string): boolean => {
-  try {
-    return new URL(url).origin === new URL(API).origin;
-  } catch {
-    return false;
-  }
-};
+      : `${e.reason._tag}${"description" in e.reason && e.reason.description !== undefined ? `: ${e.reason.description}` : ""}`;
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
- * The next hop of a redirect, as `fetch` would make it, but with GitHub's headers, the token
- * among them, only while it stays on GitHub's API host. Refused, as a failure that names no URL:
- * a location that is no URL, one that is not `https:`, and a hop to another host of a request
- * that was not a GET, which `fetch` would turn into a GET without its body.
+ * The next hop of a redirect, as `fetch` would make it, from what the exchange carries across its
+ * hops rather than what the last hop looks like: the original request's method, which decides
+ * whether the exchange may leave GitHub's API host at all. Refused, as a failure that names no
+ * URL: a location that is no URL; a scheme but `https:`; and any hop off the API host of a request
+ * that was not a GET at first, whatever a 303 made of it since. Off the host, the hop carries
+ * nothing of GitHub's, and nothing it leads to carries the token again.
  */
 const hop = (
   what: string,
+  original: string,
   from: HttpClientRequest.HttpClientRequest,
   status: number,
   location: string,
@@ -122,18 +109,18 @@ const hop = (
   } catch {
     return fail("to a location that is no URL");
   }
+  // An allow-list: `https:` alone.
   if (to.protocol !== "https:") return fail("that is not https");
-  const toGet = status === 303 || ((status === 301 || status === 302) && from.method === "POST");
-  if (to.origin === new URL(API).origin) {
-    const next = HttpClientRequest.setUrl(from, to.href);
-    return toGet
-      ? HttpClientRequest.setBody(HttpClientRequest.setMethod(next, "GET"), HttpBody.empty)
-      : next;
+  if (to.origin !== new URL(API).origin) {
+    if (original !== "GET") return fail(`of a ${original} to another host`);
+    return HttpClientRequest.get(to.href, { headers: { "user-agent": USER_AGENT } });
   }
-  // Only a read leaves GitHub's host: a write's redirect elsewhere, a 303's GET too, is refused.
-  if (from.method !== "GET") return fail(`of a ${from.method} to another host`);
-  // Another host, as a log's storage: its URL is signed, and it gets nothing of GitHub's.
-  return HttpClientRequest.get(to.href, { headers: { "user-agent": USER_AGENT } });
+  const toGet = status === 303 || ((status === 301 || status === 302) && from.method === "POST");
+  // On the API host, the request goes on with its headers: the token, if it still has it.
+  const next = HttpClientRequest.setUrl(from, to.href);
+  return toGet
+    ? HttpClientRequest.setBody(HttpClientRequest.setMethod(next, "GET"), HttpBody.empty)
+    : next;
 };
 
 /** Lets go of a response's body unread: on Workers an unread body holds its connection. */
@@ -156,6 +143,10 @@ const sendWith = <B>(
     let backoffMs = FIRST_BACKOFF_MS;
     for (let attempt = 1; ; attempt++) {
       let request = yield* build;
+      // Carried across the hops: the original method, and whether the token went with every
+      // request so far, as only a request that carried it can say GitHub refused it.
+      const original = request.method;
+      let carried = request.headers.authorization !== undefined;
       const exchange = Effect.gen(function* () {
         for (let hops = 0; ; hops++) {
           yield* countOne;
@@ -168,15 +159,17 @@ const sendWith = <B>(
           if (hops >= MAX_HOPS) {
             return yield* new GitHubFailed({ reason: `${what}: more than ${MAX_HOPS} redirects` });
           }
-          const next = hop(what, request, res.status, location);
+          const next = hop(what, original, request, res.status, location);
           if (next instanceof GitHubFailed) return yield* next;
           request = next;
+          carried &&= request.headers.authorization !== undefined;
         }
       });
       const sent = yield* exchange.pipe(
         Effect.flatMap((res) =>
           Effect.map(read(res), (r) => ({
             url: request.url,
+            carriedToken: carried,
             status: res.status,
             headers: res.headers,
             ...r,
@@ -224,8 +217,8 @@ const sendWith = <B>(
           reason: `${what}: ${describe(sent.failure as Failure)}${once}`,
         });
       }
-      const { url, status, headers, value } = sent.success;
-      return { url, status, headers, body: value };
+      const { url, carriedToken, status, headers, value } = sent.success;
+      return { url, carriedToken, status, headers, body: value };
     }
   });
 

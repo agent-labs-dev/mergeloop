@@ -100,7 +100,7 @@ export const TABLES = {
     updated_at: 0,
     attempted_at: 0,
   },
-  redelivery_cursor: { id: 0, last: 0, catch_up_top: 0, catch_up_next: 512 },
+  redelivery_cursor: { id: 0, last: 0 },
   events: {
     id: 0,
     installation_id: 0,

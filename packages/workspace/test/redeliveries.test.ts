@@ -136,50 +136,37 @@ describe("Redeliveries", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  // Differs from the Rust on purpose: a delivery GitHub no longer has is given up at once.
-  it.effect("aGoneDeliveryIsGivenUpAtOnce", () =>
+  // A row never moves backwards: an older delivery of its guid, in a listing taken in again or
+  // out of order, changes nothing. Not in the Rust, whose memory never saw a listing twice.
+  it.effect("aRowNeverMovesBackwards", () =>
     Effect.gen(function* () {
       const r = yield* Redeliveries;
-      yield* r.take([delivery(2, "b", 500), delivery(1, "a", 500)], T0, 10);
-      yield* r.gone("a", T0);
-      expect((yield* r.take([], T0, 10)).redeliver.map((d) => d.id)).toEqual([2]);
-      // A later failure of it does not bring it back.
-      expect((yield* r.take([delivery(3, "a", 500)], T0, 10)).redeliver.map((d) => d.id)).toEqual([
-        2,
-      ]);
+      // The newer failure of `b`, then an older success of it: `b` stays pending, at 20.
+      yield* r.take([delivery(20, "b", 500)], T0, 10);
+      yield* r.take([delivery(10, "b", 204)], T0, 10);
+      expect((yield* r.take([], T0, 10)).redeliver).toEqual([{ guid: "b", id: 20 }]);
+      // An older failure of `b`: its row stays at 20.
+      yield* r.take([delivery(5, "b", 500)], T0, 10);
+      expect((yield* r.take([], T0, 10)).redeliver).toEqual([{ guid: "b", id: 20 }]);
+      // A newer success drops it.
+      yield* r.take([delivery(30, "b", 204)], T0, 10);
+      expect((yield* r.take([], T0, 10)).redeliver).toEqual([]);
+      // The cursor never goes back either.
+      expect(yield* r.last).toEqual(Option.some(30));
     }).pipe(Effect.provide(Services)),
   );
 
-  // The place is written with what was taken in, in one batch; without one, `last` as before.
-  it.effect("thePlaceIsKeptWithWhatWasTakenIn", () =>
+  // A listing taken in twice is taken in once.
+  it.effect("aListingTakenInTwiceIsTakenInOnce", () =>
     Effect.gen(function* () {
       const r = yield* Redeliveries;
-      expect(yield* r.place).toEqual({ last: Option.none(), catchUp: Option.none() });
-      yield* r.take([delivery(10, "a", 500)], T0, 10);
-      expect(yield* r.place).toEqual({ last: Option.some(10), catchUp: Option.none() });
-      const catchUp = Option.some({
-        top: 900,
-        next: "/app/hook/deliveries?per_page=100&cursor=v1_800",
-      });
-      yield* r.take([delivery(900, "b", 500)], T0, 10, { last: Option.some(10), catchUp });
-      expect(yield* r.place).toEqual({ last: Option.some(10), catchUp });
-      expect(yield* r.last).toEqual(Option.some(10));
-      yield* r.take([], T0, 10, { last: Option.some(900), catchUp: Option.none() });
-      expect(yield* r.place).toEqual({ last: Option.some(900), catchUp: Option.none() });
-      // A place without a last delivery writes nothing; a catch-up without one is refused.
-      yield* r.take([], T0, 10, { last: Option.none(), catchUp: Option.none() });
-      expect(yield* r.last).toEqual(Option.some(900));
-      const refused = yield* Effect.flip(r.take([], T0, 10, { last: Option.none(), catchUp }));
-      expect(refused.message).toContain("catch-up");
-      // A page's name past its cap is refused, and nothing of the batch is written.
-      const long = yield* Effect.flip(
-        r.take([delivery(901, "c", 500)], T0, 10, {
-          last: Option.some(901),
-          catchUp: Option.some({ top: 902, next: "x".repeat(513) }),
-        }),
-      );
-      expect(long.message).toContain("catch_up_next");
-      expect(yield* r.last).toEqual(Option.some(900));
+      const listing = [delivery(3, "a", 204), delivery(2, "b", 500), delivery(1, "a", 500)];
+      const once = yield* r.take(listing, T0, 10);
+      yield* r.sent("b", T0);
+      const twice = yield* r.take(listing, T0, 10);
+      expect(once.redeliver).toEqual([{ guid: "b", id: 2 }]);
+      expect(twice.redeliver).toEqual([{ guid: "b", id: 2 }]);
+      expect(yield* r.last).toEqual(Option.some(3));
     }).pipe(Effect.provide(Services)),
   );
 });

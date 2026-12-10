@@ -45,6 +45,14 @@ const passingTime = <A, E>(effect: Effect.Effect<A, E>) =>
 /** What a failure says, for the log. */
 const reason = (e: unknown): string => (e as { reason?: string }).reason ?? String(e);
 
+const SHA = {
+  a0: "a".repeat(40),
+  a1: "1".repeat(40),
+  b0: "b".repeat(40),
+  b1: "2".repeat(40),
+  zero: "0".repeat(40),
+};
+
 const blob = (path: string): GitTreeEntry => ({ path, mode: "100644", type: "blob", sha: path });
 
 describe("GitData: blobs", () => {
@@ -125,6 +133,29 @@ describe("GitData: trees", () => {
     }),
   );
 
+  it.effect("a single entry GitHub times out on is a failure, not split", () =>
+    Effect.gen(function* () {
+      const timeout = '{"message":"Sorry, your request timed out.","status":"422"}';
+      const t = run([[422, "", timeout]], (g) => g.createTree(repo(), "base", [blob("a")]));
+      expect((yield* Effect.flip(t.effect))._tag).toBe("GitHubFailed");
+      expect(t.calls.length).toBe(1);
+    }),
+  );
+
+  it.effect("a tree is sent again after a 5xx: a repeat makes the same tree", () =>
+    Effect.gen(function* () {
+      const t = run(
+        [
+          [502, "", "{}"],
+          [201, "", '{"sha":"t1"}'],
+        ],
+        (g) => g.createTree(repo(), "base", [blob("a")]),
+      );
+      expect((yield* passingTime(t.effect))._tag).toBe("Success");
+      expect(t.calls.length).toBe(2);
+    }),
+  );
+
   it.effect("a gitlink, a symlink, an executable and a deletion go as GitHub takes them", () =>
     Effect.gen(function* () {
       const entries: Array<GitTreeEntry> = [
@@ -153,6 +184,20 @@ describe("GitData: commits", () => {
         tree: "t1",
         parents: ["head", "base"],
       });
+    }),
+  );
+
+  it.effect("a commit is sent again after a 5xx: a repeat makes one no ref points at", () =>
+    Effect.gen(function* () {
+      const t = run(
+        [
+          [502, "", "{}"],
+          [201, "", '{"sha":"c1"}'],
+        ],
+        (g) => g.createCommit(repo(), "m", "t", ["p"]),
+      );
+      expect((yield* passingTime(t.effect))._tag).toBe("Success");
+      expect(t.calls.length).toBe(2);
     }),
   );
 
@@ -225,6 +270,30 @@ describe("GitData: refs", () => {
     }),
   );
 
+  it.effect("a 5xx that says 'already exists' is no reason to read the ref", () =>
+    Effect.gen(function* () {
+      const t = run([[500, "", '{"message":"Reference already exists"}']], (g) =>
+        g.createRef(repo(), "refs/mergeloop/publish/7", "abc"),
+      );
+      expect((yield* Effect.flip(t.effect))._tag).toBe("GitHubFailed");
+      expect(t.calls.length).toBe(1);
+    }),
+  );
+
+  it.effect("the ref read after an 'already exists' names each segment encoded", () =>
+    Effect.gen(function* () {
+      const t = run(
+        [
+          [422, "", '{"message":"Reference already exists"}'],
+          [200, "", '{"object":{"sha":"abc"}}'],
+        ],
+        (g) => g.createRef(repo(), "refs/mergeloop/publish/#7", "abc"),
+      );
+      yield* t.effect;
+      expect(t.lines()[1]).toBe("GET /repos/o/r/git/ref/mergeloop/publish/%237");
+    }),
+  );
+
   it.effect("another 422 is a failure, with no read", () =>
     Effect.gen(function* () {
       const t = run([[422, "", '{"message":"Object does not exist"}']], (g) =>
@@ -237,7 +306,16 @@ describe("GitData: refs", () => {
 
   it.effect("a name that is not a full ref is refused before anything is sent", () =>
     Effect.gen(function* () {
-      for (const name of ["heads/main", "main", "refs/", "refs/a/../b", "refs//x"]) {
+      for (const name of [
+        "heads/main",
+        "main",
+        "refs/",
+        "refs/a/../b",
+        "refs/a/./b",
+        "refs//x",
+        "refs/heads",
+        "refs/x/",
+      ]) {
         const c = run([], (g) => g.createRef(repo(), name, "abc"));
         expect((yield* Effect.flip(c.effect))._tag, name).toBe("GitHubFailed");
         const d = run([], (g) => g.deleteRef(repo(), name));
@@ -254,13 +332,28 @@ describe("GitData: refs", () => {
     }),
   );
 
-  it.effect("a ref already gone is deleted: 404 and 422 succeed", () =>
+  it.effect("a ref already gone is deleted: 404, and a 422 that says it does not exist", () =>
     Effect.gen(function* () {
       for (const status of [404, 422]) {
         const t = run([[status, "", '{"message":"Reference does not exist"}']], (g) =>
           g.deleteRef(repo(), "refs/mergepatrol/publish/7"),
         );
         yield* t.effect;
+      }
+    }),
+  );
+
+  it.effect("a delete a ruleset or a protection refuses is a refusal the caller sees", () =>
+    Effect.gen(function* () {
+      for (const message of [
+        "Repository rule violations found",
+        "Cannot delete this protected branch",
+        "",
+      ]) {
+        const t = run([[422, "", JSON.stringify({ message })]], (g) =>
+          g.deleteRef(repo(), "refs/heads/main"),
+        );
+        expect((yield* Effect.flip(t.effect))._tag, message).toBe("GitHubFailed");
       }
     }),
   );
@@ -291,8 +384,8 @@ describe("GitData: moving branches", () => {
     Effect.gen(function* () {
       const t = run([[200, "", '{"data":{"updateRefs":{"clientMutationId":null}}}']], (g) =>
         g.updateBranches("R_1", [
-          { branch: "a", before: "a0", after: "a1", force: true },
-          { branch: "b/c", before: "b0", after: "b1", force: false },
+          { branch: "a", before: SHA.a0, after: SHA.a1, force: true },
+          { branch: "b/c", before: SHA.b0, after: SHA.b1, force: false },
         ]),
       );
       yield* t.effect;
@@ -302,8 +395,8 @@ describe("GitData: moving branches", () => {
         variables: {
           repo: "R_1",
           updates: [
-            { name: "refs/heads/a", beforeOid: "a0", afterOid: "a1", force: true },
-            { name: "refs/heads/b/c", beforeOid: "b0", afterOid: "b1", force: false },
+            { name: "refs/heads/a", beforeOid: SHA.a0, afterOid: SHA.a1, force: true },
+            { name: "refs/heads/b/c", beforeOid: SHA.b0, afterOid: SHA.b1, force: false },
           ],
         },
       });
@@ -313,13 +406,13 @@ describe("GitData: moving branches", () => {
   it.effect("a forced move of one branch is one forced update", () =>
     Effect.gen(function* () {
       const t = run([[200, "", '{"data":{"updateRefs":{"clientMutationId":null}}}']], (g) =>
-        g.forceUpdateBranch("R_1", "pr", "old", "new"),
+        g.forceUpdateBranch("R_1", "pr", SHA.a0, SHA.a1),
       );
       yield* t.effect;
       expect(t.body(0)).toMatchObject({
         variables: {
           repo: "R_1",
-          updates: [{ name: "refs/heads/pr", beforeOid: "old", afterOid: "new", force: true }],
+          updates: [{ name: "refs/heads/pr", beforeOid: SHA.a0, afterOid: SHA.a1, force: true }],
         },
       });
     }),
@@ -329,11 +422,57 @@ describe("GitData: moving branches", () => {
     Effect.gen(function* () {
       const answer =
         '{"data":{"updateRefs":null},"errors":[{"type":"STALE_DATA","message":"Expected branch to point to \\"old\\""}]}';
-      const t = run([[200, "", answer]], (g) => g.forceUpdateBranch("R_1", "pr", "old", "new"));
+      const t = run([[200, "", answer]], (g) => g.forceUpdateBranch("R_1", "pr", SHA.a0, SHA.a1));
       const e = yield* Effect.flip(t.effect);
       expect(e._tag).toBe("GitHubFailed");
       expect(reason(e)).toContain("update refs");
     }),
+  );
+
+  it.effect(
+    "a move is from one commit to another: no value can make it a deletion or a creation",
+    () =>
+      Effect.gen(function* () {
+        for (const [before, after] of [
+          [SHA.a0, SHA.zero],
+          [SHA.zero, SHA.a1],
+          [SHA.a0, "new"],
+          ["", SHA.a1],
+          [SHA.a0, SHA.a1.toUpperCase().replace(/1/g, "G")],
+          [SHA.a0, `${SHA.a1}\n`],
+        ]) {
+          const many = run([], (g) =>
+            g.updateBranches("R_1", [{ branch: "a", before, after, force: true }]),
+          );
+          expect((yield* Effect.flip(many.effect))._tag, `${before} -> ${after}`).toBe(
+            "GitHubFailed",
+          );
+          const one = run([], (g) => g.forceUpdateBranch("R_1", "a", before, after));
+          expect((yield* Effect.flip(one.effect))._tag).toBe("GitHubFailed");
+          expect([...many.lines(), ...one.lines()]).toEqual([]);
+        }
+        // A SHA-256 repository's commit ids are 64 digits.
+        const long = run([[200, "", '{"data":{"updateRefs":{"clientMutationId":null}}}']], (g) =>
+          g.forceUpdateBranch("R_1", "a", "c".repeat(64), "d".repeat(64)),
+        );
+        yield* long.effect;
+      }),
+  );
+
+  it.effect(
+    "a move is sent again after a 5xx: the second fails on its before if the first went through",
+    () =>
+      Effect.gen(function* () {
+        const t = run(
+          [
+            [502, "", "{}"],
+            [200, "", '{"data":{"updateRefs":{"clientMutationId":null}}}'],
+          ],
+          (g) => g.forceUpdateBranch("R_1", "pr", SHA.a0, SHA.a1),
+        );
+        expect((yield* passingTime(t.effect))._tag).toBe("Success");
+        expect(t.lines()).toEqual(["POST /graphql", "POST /graphql"]);
+      }),
   );
 
   it.effect("no moves sends nothing", () =>
@@ -353,6 +492,20 @@ describe("GitData: a PR's title", () => {
       yield* t.effect;
       expect(t.lines()).toEqual(["PATCH /repos/o/r/pulls/7"]);
       expect(t.body(0)).toEqual({ title: "fix: it" });
+    }),
+  );
+
+  it.effect("a title is sent again after a 5xx: it sets a state", () =>
+    Effect.gen(function* () {
+      const t = run(
+        [
+          [502, "", "{}"],
+          [200, "", "{}"],
+        ],
+        (g) => g.setTitle(repo(), 7, "t"),
+      );
+      expect((yield* passingTime(t.effect))._tag).toBe("Success");
+      expect(t.calls.length).toBe(2);
     }),
   );
 

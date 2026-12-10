@@ -33,16 +33,26 @@ export interface BranchMove {
 }
 
 /**
- * `name` as a full ref (`refs/<a>/<b>…`): its path without `refs/`, or a failure. Every segment
- * must be there and none `.` or `..`, so the request cannot name another ref.
+ * `name` as a full ref (`refs/<a>/<b>…`, at least two segments, as GitHub requires): its path
+ * without `refs/`, or a failure. Every segment must be there and none `.` or `..`, so the request
+ * cannot name another ref.
  */
 const fullRef = (what: string, name: string): Effect.Effect<string, GitHubFailed> => {
   const rest = name.startsWith("refs/") ? name.slice("refs/".length) : undefined;
   const segments = rest?.split("/") ?? [];
-  return rest !== undefined && segments.every((s) => s !== "" && s !== "." && s !== "..")
+  return rest !== undefined &&
+    segments.length >= 2 &&
+    segments.every((s) => s !== "" && s !== "." && s !== "..")
     ? Effect.succeed(rest)
     : Effect.fail(new GitHubFailed({ reason: `${what}: \`${name}\` is not a full ref` }));
 };
+
+/**
+ * A commit's id: 40 hex digits, or 64 in a SHA-256 repository, and not all zeros, which to
+ * `updateRefs` means "no ref": a move with it would delete the branch or create one.
+ */
+const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const isCommit = (oid: string): boolean => COMMIT.test(oid) && !/^0+$/.test(oid);
 
 /**
  * Creates the full ref `name` at `sha`, as one outside `refs/heads/` on which no workflow runs.
@@ -78,7 +88,8 @@ const createRef = (
   });
 
 /**
- * Deletes the full ref `name`, if it is there: one gone already (404, 422) succeeds. Retried:
+ * Deletes the full ref `name`, if it is there: one gone already (404, or a 422 saying it does
+ * not exist) succeeds; any other refusal, a ruleset's or a protection's, is a failure. Retried:
  * deleting a ref deleted is that success.
  *
  * Requests: 1.
@@ -88,13 +99,17 @@ const deleteRef = (api: Api_, repo: RepoName, name: string): Effect.Effect<void,
     const what = `delete ref ${name}`;
     const path = yield* fullRef(what, name);
     const res = yield* api.request("DELETE", `/repos/${repo.toString()}/git/refs/${refPath(path)}`);
-    if (ok(res) || res.status === 404 || res.status === 422) return;
+    const gone =
+      res.status === 404 ||
+      (res.status === 422 && (str(at(res.body, "message")) ?? "").includes("does not exist"));
+    if (ok(res) || gone) return;
     return yield* statusError(what, res);
   });
 
 /**
  * Makes each move, all or none: `updateRefs` is atomic. It fails if a branch is not at its
- * `before`, also one whose `after` is the same. No moves sends nothing.
+ * `before`, also one whose `after` is the same. Each move is from one commit to another: any
+ * other value is refused before anything is sent. No moves sends nothing.
  *
  * Requests: 1.
  */
@@ -102,8 +117,16 @@ const updateBranches = (
   api: Api_,
   repoId: string,
   moves: ReadonlyArray<BranchMove>,
-): Effect.Effect<void, GitHubError> =>
-  moves.length === 0
+): Effect.Effect<void, GitHubError> => {
+  const bad = moves.find((m) => !isCommit(m.before) || !isCommit(m.after));
+  if (bad !== undefined) {
+    return Effect.fail(
+      new GitHubFailed({
+        reason: `update refs: ${bad.branch} must move from one commit to another`,
+      }),
+    );
+  }
+  return moves.length === 0
     ? Effect.void
     : Effect.asVoid(
         api.graphql("update refs", UPDATE_REFS, {
@@ -116,6 +139,7 @@ const updateBranches = (
           })),
         }),
       );
+};
 
 /**
  * Sets the PR's title. Retried: it sets a state.

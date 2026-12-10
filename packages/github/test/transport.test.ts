@@ -326,6 +326,24 @@ describe("transport", () => {
     }),
   );
 
+  it.effect("a revoke is sent again after a 5xx", () =>
+    Effect.gen(function* () {
+      const { http, calls } = scripted([
+        [502, "", "{}"],
+        [204, "", ""],
+      ]);
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(revokeToken(Redacted.make("t")).pipe(Effect.provide(http))),
+      );
+      for (let i = 0; i < 40; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 second");
+      }
+      expect((yield* Fiber.join(fiber))._tag).toBe("Success");
+      expect(calls.length).toBe(2);
+    }),
+  );
+
   it.effect("aRefusedRevokeFails", () =>
     Effect.gen(function* () {
       const { http } = scripted([[403, "", '{"message":"Forbidden"}']]);

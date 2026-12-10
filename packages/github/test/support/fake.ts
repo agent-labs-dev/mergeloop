@@ -9,6 +9,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Tokens } from "../../src/auth/Tokens.ts";
 import * as Client from "../../src/Client.ts";
+import type { GitHubFailed } from "../../src/errors.ts";
+import { appLayer } from "./app.ts";
 
 /** A response: status, extra header lines (`name: value\r\n` each), body; `null` for none. */
 export type Scripted = readonly [status: number, headers: string, body: string | null];
@@ -116,11 +118,20 @@ export const scripted = (responses: ReadonlyArray<Scripted>) => {
  */
 export const serve = (responses: ReadonlyArray<Scripted>) => {
   const { http, calls } = scripted(responses);
-  const layer = Client.layer.pipe(
-    Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-    Layer.provide(http),
-  );
-  return { layer, calls, lines: () => calls.map((c) => `${c.method} ${c.path}`) };
+  return {
+    layer: clientLayer(http),
+    calls,
+    lines: () => calls.map((c) => `${c.method} ${c.path}`),
+  };
 };
+
+/**
+ * The client over `http`, as installation 1: with `tokens`, by default a token it has already;
+ * and App 42, signing with a key generated for the run.
+ */
+export const clientLayer = (
+  http: Layer.Layer<HttpClient.HttpClient>,
+  tokens: Layer.Layer<Tokens, GitHubFailed> = Tokens.layerFixed(1, INSTALLATION_TOKEN),
+) => Client.layer.pipe(Layer.provide(tokens), Layer.provide(appLayer(http)), Layer.provide(http));
 
 export const repo = (s = "o/r"): RepoName => Option.getOrThrow(RepoName.parse(s));

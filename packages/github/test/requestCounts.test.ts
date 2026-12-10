@@ -3,13 +3,11 @@
 // invocation; see the worst cases in the comments.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
-import { Tokens } from "../src/auth/Tokens.ts";
-import * as Client from "../src/Client.ts";
+import * as Option from "effect/Option";
 import { GitHub } from "../src/GitHub.ts";
 import { countRequests } from "../src/http/RequestCount.ts";
 import { Reads } from "../src/Reads.ts";
-import { answeredBy, type Call, repo, type Scripted } from "./support/fake.ts";
+import { answeredBy, type Call, clientLayer, repo, type Scripted } from "./support/fake.ts";
 
 const PR = `{"number":7,"state":"OPEN","title":"t","body":"","isDraft":false,"isCrossRepository":false,"reviewDecision":null,"baseRefName":"main","headRefName":"b","headRefOid":"h","labels":{"nodes":[{"name":"mp"}]},"files":{"nodes":[]},"url":"u","createdAt":"c","additions":0,"deletions":0,"changedFiles":0,"author":null,"latestOpinionatedReviews":{"nodes":[]},"reviewRequests":{"nodes":[]},"commits":{"nodes":[]}}`;
 
@@ -17,6 +15,8 @@ const PR = `{"number":7,"state":"OPEN","title":"t","body":"","isDraft":false,"is
 const github = (call: Call): Scripted => {
   const p = call.path;
   const ok = (body: string): Scripted => [200, "", body];
+  const write = writeAnswer(call);
+  if (write !== undefined) return write;
   if (p === "/graphql") {
     const { query } = JSON.parse(call.body) as { query: string };
     if (query.includes("c0: file")) {
@@ -66,6 +66,33 @@ const github = (call: Call): Scripted => {
   throw new Error(`no answer for ${p}`);
 };
 
+/** The writes' endpoints, one answer each. */
+const writeAnswer = (call: Call): Scripted | undefined => {
+  const p = call.path;
+  const m = call.method;
+  const ok = (body: string | null, status = 200): Scripted => [status, "", body];
+  if (p.includes("/merge-async")) return ok('{"status":"merged","details":{"sha":"m"}}');
+  if (p.endsWith("/rerun-failed-jobs")) return ok("{}", 201);
+  if (p.endsWith("/git/refs")) return ok("{}", 201);
+  if (p.includes("/git/refs/") && m === "DELETE") return ok(null, 204);
+  if (p.includes("/git/refs/") && m === "PATCH") return ok("{}");
+  if (p.endsWith("/merges")) return ok('{"sha":"m","commit":{"tree":{"sha":"t"}}}', 201);
+  if (p.endsWith("/pulls") && m === "POST") return ok('{"number":12}', 201);
+  if (p.endsWith("/labels") && m === "POST") return ok("[]", p.includes("/issues/") ? 200 : 201);
+  if (p.includes("/labels/") && m === "DELETE") return ok(null, 204);
+  if (p.includes("/issues/comments/") && m === "GET") {
+    return ok(
+      '{"id":77,"user":{"type":"Bot"},"body":"<!-- mergeloop:status -->\\nx","issue_url":"https://api.github.com/repos/o/r/issues/7"}',
+    );
+  }
+  if (p.includes("/issues/comments/") && m === "PATCH") return ok("{}");
+  if (p.endsWith("/pulls/7") && m === "PATCH") return ok("{}");
+  if (p.includes("/reviews?")) return ok('[{"id":1,"state":"CHANGES_REQUESTED","body":"mark"}]');
+  if (p.endsWith("/dismissals")) return ok("{}");
+  if (p.endsWith("/reviews") && m === "POST") return ok("{}");
+  return undefined;
+};
+
 const labels = { trigger: "mp", priority: "mp:priority", failed: "mp:failed" };
 
 /** Each read, its fixture, the requests measured, and the worst case on a large repository. */
@@ -113,6 +140,25 @@ const TABLE: ReadonlyArray<
   ["commitTree", (gh) => gh.commitTree(repo(), "c"), 1],
   ["prBody", (gh) => gh.prBody(repo(), 7), 1],
   ["unresolvedThreads", (gh) => gh.unresolvedThreads(repo(), 7), 1],
+  // The writes. Worst cases: `merge` and `mergeStatus` 3 (+ the merge commit, + the check);
+  // `rerunFailedJobs` 3 on a 403; `stickyComment` 52; `dismissReviewsMarked` 50 pages + 1 per
+  // review dismissed.
+  ["merge", (gh) => gh.merge(repo(), 7, "abc", "squash"), 1],
+  ["mergeStatus", (gh) => gh.mergeStatus(repo(), 7, "abc", "u"), 1],
+  ["rerunFailedJobs", (gh) => gh.rerunFailedJobs(repo(), "abc", 1), 1],
+  ["createBranch", (gh) => gh.createBranch(repo(), "b", "s"), 1],
+  ["deleteBranch", (gh) => gh.deleteBranch(repo(), "b"), 1],
+  ["fastForwardBranch", (gh) => gh.fastForwardBranch(repo(), "b", "s"), 1],
+  ["mergeIntoBranch", (gh) => gh.mergeIntoBranch(repo(), "b", "h", "m"), 1],
+  ["openDraftPr", (gh) => gh.openDraftPr(repo(), "h", "main", "t", "b"), 1],
+  ["createLabel", (gh) => gh.createLabel(repo(), { name: "mp", color: "c", description: "" }), 1],
+  ["addLabel", (gh) => gh.addLabel(repo(), 7, "mp"), 1],
+  ["removeLabel", (gh) => gh.removeLabel(repo(), 7, "mp"), 1],
+  // With the id kept: read it, edit it.
+  ["stickyComment", (gh) => gh.stickyComment(repo(), 7, "x", Option.some(77)), 2],
+  ["setBody", (gh) => gh.setBody(repo(), 7, "b"), 1],
+  ["dismissReviewsMarked", (gh) => gh.dismissReviewsMarked(repo(), 7, ["mark"], "m"), 2],
+  ["approve", (gh) => gh.approve(repo(), 7, "h", "b"), 1],
 ];
 
 describe("request counts", () => {
@@ -120,10 +166,7 @@ describe("request counts", () => {
     it.effect(`${method}Makes${requests}`, () =>
       Effect.gen(function* () {
         const { http, calls } = answeredBy(github);
-        const layer = Client.layer.pipe(
-          Layer.provide(Tokens.layerFixed(1, "t")),
-          Layer.provide(http),
-        );
+        const layer = clientLayer(http);
         const [, n] = yield* countRequests(GitHub.use((gh) => Reads.use((r) => read(gh, r)))).pipe(
           Effect.provide(layer),
         );

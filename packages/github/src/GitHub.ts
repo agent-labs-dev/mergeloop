@@ -8,6 +8,10 @@
 // top of that count: a request retried on a 5xx, a network failure or a timeout goes out up to 5
 // times; one answered 401 goes once more with a fresh token, whose mint is one more (and its
 // retries); a redirect is one more per hop. `countRequests` measures a call, and caps it.
+//
+// A write is retried only when repeating it is harmless, and says so; one that creates something
+// is sent once, and a 5xx or a lost reply fails it, saying GitHub may have done it. The Rust
+// retried every request, a POST that had gone through too.
 import type { CheckFailure, PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -206,11 +210,14 @@ export class GitHub extends Context.Service<
      * - 403: `refused`, saying why: without `actions: write`, whose to grant it; else GitHub's
      *   answer, as for a run still going or too old.
      * - 404, 409, 422, or any other 4xx but a rate limit: `refused`, with GitHub's answer.
-     * - A rate limit, a 5xx after retries, or a network failure: an error, for the caller to
+     * - A rate limit, a 5xx, or a network failure: an error, for the caller to
      *   try again.
      *
      * Differs on purpose: the Rust fails with one error for all of these, and the loop takes any
      * as a refusal, so a transient failure stopped the commit's reruns for good.
+     *
+     * Requests: 1, and 2 more on a 403, read as the App.
+     * Sent once: a repeat of a rerun that started would find the run going and be refused.
      */
     readonly rerunFailedJobs: (
       repo: RepoName,
@@ -230,6 +237,11 @@ export class GitHub extends Context.Service<
      *   as after a reply lost in a 502: then `merged`, with its merge commit.
      *
      * Differs on purpose: the Rust polls a pending merge every 2 seconds inside the call.
+     *
+     * Requests: 1 to 3: the merge, the PR's merge commit when GitHub gives none, and the check
+     * whether it merged.
+     * Retried, a PUT: a repeat of a merge that went through is answered as one that cannot,
+     * and the check reads it as merged.
      */
     readonly merge: (
       repo: RepoName,
@@ -240,6 +252,9 @@ export class GitHub extends Context.Service<
     /**
      * Asks once how the merge `merge` left `pending` with `uuid` went: the same outcomes, by the
      * same result's `status`, with the same check whether the PR merged at `sha` anyway.
+     *
+     * Requests: 1 to 3, as `merge`.
+     * Retried: a read.
      */
     readonly mergeStatus: (
       repo: RepoName,
@@ -257,6 +272,10 @@ export class GitHub extends Context.Service<
       number: PrNumber,
       head: string,
     ) => Effect.Effect<Option.Option<string>, GitHubError>;
+    /**
+     * Requests: 1.
+     * Sent once: a repeat of one that went through is refused, the ref existing.
+     */
     readonly createBranch: (
       repo: RepoName,
       branch: string,
@@ -265,11 +284,17 @@ export class GitHub extends Context.Service<
     /**
      * Deletes `branch`, if it is there: one already gone (404, 422) succeeds. GitHub closes the
      * PRs it heads.
+     *
+     * Requests: 1.
+     * Retried: deleting it again is the success of one already gone.
      */
     readonly deleteBranch: (repo: RepoName, branch: string) => Effect.Effect<void, GitHubError>;
     /**
      * Moves `branch` forward to `sha`, which it leads to: a push, so a PR it heads runs its
      * workflows again.
+     *
+     * Requests: 1.
+     * Retried: moving it to where it is succeeds.
      */
     readonly fastForwardBranch: (
       repo: RepoName,
@@ -279,6 +304,9 @@ export class GitHub extends Context.Service<
     /**
      * Merges `head` into `branch` on GitHub, with a merge commit and `message`. `None` when they
      * conflict, or when `branch` already has `head`.
+     *
+     * Requests: 1.
+     * Sent once: a repeat of one that went through answers 204, which would lose the merge.
      */
     readonly mergeIntoBranch: (
       repo: RepoName,
@@ -286,7 +314,12 @@ export class GitHub extends Context.Service<
       head: string,
       message: string,
     ) => Effect.Effect<Option.Option<BranchMerge>, GitHubError>;
-    /** Opens a draft PR from `head`, in the same repo, into `base`. */
+    /**
+     * Opens a draft PR from `head`, in the same repo, into `base`.
+     *
+     * Requests: 1.
+     * Sent once: a repeat would open a second PR.
+     */
     readonly openDraftPr: (
       repo: RepoName,
       head: string,
@@ -300,17 +333,32 @@ export class GitHub extends Context.Service<
      * Requests: 1.
      */
     readonly commitTree: (repo: RepoName, sha: string) => Effect.Effect<string, GitHubError>;
-    /** Creates the label, unless the repo already has it (422, `already_exists`). */
+    /**
+     * Creates the label, unless the repo already has it (422, `already_exists`).
+     *
+     * Requests: 1.
+     * Retried: a repeat is answered `already_exists`, which succeeds.
+     */
     readonly createLabel: (
       repo: RepoName,
       label: RepoConfig.LabelSpec,
     ) => Effect.Effect<void, GitHubError>;
+    /**
+     * Requests: 1.
+     * Retried: GitHub adds to the PR's set of labels. A label the PR has stays, and
+     * succeeds.
+     */
     readonly addLabel: (
       repo: RepoName,
       number: PrNumber,
       label: string,
     ) => Effect.Effect<void, GitHubError>;
-    /** Removes the label from the PR: one the PR does not have (404) succeeds. */
+    /**
+     * Removes the label from the PR: one the PR does not have (404) succeeds.
+     *
+     * Requests: 1.
+     * Retried: removing it again is that 404.
+     */
     readonly removeLabel: (
       repo: RepoName,
       number: PrNumber,
@@ -321,6 +369,11 @@ export class GitHub extends Context.Service<
      * from before, while it is MergeLoop's and still there; else the one MergeLoop posted before,
      * found by its marker, oldest first; else posts it. A caller that keeps the id never posts a
      * second comment on a replay whose listing does not show the first yet.
+     *
+     * Requests: 2 with a `known` comment there; else 1 to 50 pages of comments, and 1 to edit or
+     * post, after the 1 read of `known`: at most 52.
+     * Edits retried, as setting a body twice sets it once; posting sent once, as a repeat
+     * would post a second comment.
      */
     readonly stickyComment: (
       repo: RepoName,
@@ -353,6 +406,11 @@ export class GitHub extends Context.Service<
       repo: RepoName,
       number: PrNumber,
     ) => Effect.Effect<number, GitHubError>;
+    /**
+     * Requests: 1.
+     * Retried: setting it twice sets it once. The body is written as given: what it keeps of
+     * the one before is the caller's.
+     */
     readonly setBody: (
       repo: RepoName,
       number: PrNumber,
@@ -361,6 +419,10 @@ export class GitHub extends Context.Service<
     /**
      * Dismisses each request for changes on the PR whose body holds one of `marks`: MergeLoop's
      * own, once what it sent back no longer holds. How many it dismissed.
+     *
+     * Requests: 1 to 50 pages of reviews, and 1 per review dismissed.
+     * Retried, a PUT: a repeat of one that went through is refused and fails the call, but
+     * the next call finds that review dismissed.
      */
     readonly dismissReviewsMarked: (
       repo: RepoName,
@@ -368,7 +430,12 @@ export class GitHub extends Context.Service<
       marks: ReadonlyArray<string>,
       message: string,
     ) => Effect.Effect<number, GitHubError>;
-    /** Approves the PR at `head` as the App, with `body`. */
+    /**
+     * Approves the PR at `head` as the App, with `body`.
+     *
+     * Requests: 1.
+     * Sent once: a repeat would post a second review.
+     */
     readonly approve: (
       repo: RepoName,
       number: PrNumber,

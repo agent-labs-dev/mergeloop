@@ -246,9 +246,28 @@ importers:
 
   packages/api:
     dependencies:
+      '@mergeloop/auth':
+        specifier: workspace:*
+        version: link:../auth
       effect:
         specifier: 4.2.1
         version: 4.2.1
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^5.20261129.1
+        version: 5.20261205.1
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
+      '@effect/vitest':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1)))
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1))
 
   packages/auth:
     dependencies:
@@ -312,6 +331,37 @@ importers:
         specifier: 4.2.1
         version: 4.2.1
     devDependencies:
+      '@effect/vitest':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1)))
+      '@types/node':
+        specifier: ^24.19.4
+        version: 24.19.4
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1))
+
+  packages/mcp:
+    dependencies:
+      '@mergeloop/api':
+        specifier: workspace:*
+        version: link:../api
+      '@mergeloop/auth':
+        specifier: workspace:*
+        version: link:../auth
+      '@mergeloop/core':
+        specifier: workspace:*
+        version: link:../core
+      effect:
+        specifier: 4.2.1
+        version: 4.2.1
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^5.20261129.1
+        version: 5.20261205.1
+      '@effect/sql-sqlite-node':
+        specifier: 4.2.1
+        version: 4.2.1(effect@4.2.1)
       '@effect/vitest':
         specifier: 4.2.1
         version: 4.2.1(effect@4.2.1)(vitest@5.1.2(@types/node@24.19.4)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1)))

@@ -4,7 +4,8 @@ import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Schema from "effect/Schema";
-import { InstallationId, MergeLoopApi, RepoParams } from "./Api.ts";
+import { MergeLoopApi } from "./Api.ts";
+import { InstallationId, RepoParams } from "./Wire.ts";
 
 /** The skeleton of one repo's queue actor. */
 export class QueueStatus extends Schema.Class<QueueStatus>("QueueStatus")({

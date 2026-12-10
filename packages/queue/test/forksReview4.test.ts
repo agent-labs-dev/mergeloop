@@ -147,6 +147,25 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
     );
   });
 
+  // A maintainer's labelling, after its author spent the bound, starts the count again: it merges.
+  it.effect("aForkThatSpentItsBoundRunsAgainWhenAMaintainerLabelsIt", () => {
+    const run = refusingFork();
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* until(run, 24 * MIN);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(spent(run, 1)).toBe(Loop.FORK_SPEND);
+        run.rebase.custom = (job) => ({ result: run.rebase.rebase(job, "leave") });
+        yield* TestClock.adjust(Loop.LABEL_QUIET);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, yield* run.labelTime(1, "labeled"));
+        yield* run.quiet(500);
+        expect(run.merged()).toEqual([1]);
+      }),
+    );
+  });
+
   // F13b: closed while its job runs: the spend stays, and counts on after the reopen.
   it.effect("F13b_closingWhileItRunsKeepsWhatItSpent", () => {
     const run = Run.new(
@@ -294,17 +313,19 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
     return against(
       run,
       Effect.gen(function* () {
+        // GitHub fails a read only the job makes, after its start and rebase have spent.
         let asked = 0;
         run.onCall = (_, name) =>
           Effect.sync(() => {
-            if (name === "checks") asked += 1;
+            if (name === "workflowsRunning") asked += 1;
           });
-        run.gh.state.failingAlways = ["checks"];
+        run.gh.state.failingAlways = ["workflowsRunning"];
         yield* until(run, 20 * MIN);
         run.gh.state.failingAlways = [];
         yield* run.drain();
-        // A job started each poll of the outage: more than `FORK_SPEND`, none of them spent.
+        // A job started and rebased each poll of the outage: more than `FORK_SPEND`, none spent.
         expect(asked).toBeGreaterThan(Loop.FORK_SPEND);
+        expect(spent(run, 1)).toBeGreaterThan(Loop.FORK_SPEND);
         expect(run.merged()).toEqual([1]);
       }),
     );

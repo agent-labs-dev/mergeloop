@@ -27,6 +27,11 @@
 //   after the migration answers 409 until a person deletes the branch. A repo renamed orphans its
 //   record the same way.
 //
+// Known gap until `Pushes` is keyed by GitHub's id, not the name (`ownership.test.ts`, "TODO
+// (ledger by id)"): a name reused by another repository whose branch holds a commit MergeLoop
+// recorded for the former one (a mirror of it) is read as MergeLoop's. The push still needs the
+// installation to hold the repository, and the caller to push to it, as GitHub says now.
+//
 // Each write route, its calls in order, and what a cut after each leaves (the Worker may stop
 // between any two). G is a request to GitHub as the installation, U one as the caller, D a store
 // call.
@@ -636,7 +641,7 @@ export const repoRoutes = (d: RepoDeps) => {
             if (update === "propose") {
               yield* mayPush;
               pr = Option.some(
-                yield* Effect.mapError(
+                yield* Effect.catch(
                   onGitHub(
                     i.files.proposeFile(
                       name,
@@ -656,7 +661,7 @@ export const repoRoutes = (d: RepoDeps) => {
                       ledgerFor(d, i.id, name),
                     ),
                   ),
-                  githubFailed,
+                  githubFailed("updated the settings PR", name),
                 ),
               );
             } else if (update !== "current") {
@@ -697,9 +702,9 @@ export const repoRoutes = (d: RepoDeps) => {
                     ? [view.pull_request, found.openHead.value]
                     : yield* Effect.gen(function* () {
                         yield* mayPush;
-                        const pushed = yield* Effect.mapError(
+                        const pushed = yield* Effect.catch(
                           onGitHub(proposeSkill(d, i, name, view, base)),
-                          githubFailed,
+                          githubFailed("updated the skill PR", name),
                         );
                         return [pullRequestRef(pushed), pushed.head] as const;
                       });

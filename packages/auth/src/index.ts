@@ -3,6 +3,7 @@
 // sign in through. A port of `crates/web/src/auth.rs` and `oauth.rs`.
 export { Auth, type AuthShape } from "./Auth.ts";
 export {
+  type AdminRepo,
   bearerCaller,
   type Caller,
   type CallerOps,

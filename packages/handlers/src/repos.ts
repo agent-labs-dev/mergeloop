@@ -12,16 +12,17 @@
 // is minted. The store's rows come `REPO_PAGE` a page, by name: at most `REPO_PAGES` pages, past
 // which the read fails rather than show a repo's queue off that is on.
 //
-// `set_repo`: `repo_name`, then GitHub asked now, with the caller's own token, whether they
-// administer the repo (`caller.repoAdminNow`), then one store write. The Rust asks a signed-in user
-// nothing, and keeps a token's yes 5 minutes: a right a write depends on is asked at the write.
-// The store keys a repo by GitHub's id, which the Rust's had no need of: the installation's live
-// row of that name gives it, else GitHub, as the installation reads the repo (a mint and 1
-// request). A cut before the write leaves nothing; the write is one batch.
+// `set_repo`: `repo_name`; then GitHub asked now, with the caller's own token, which repository
+// the name is and whether they administer it (`GET /repos/{name}`: its id, its name today); then,
+// as the App, which installation holds that repository now (`GET /repos/{its name}/installation`):
+// another than the path's is 404, nothing written (`caller.repoAdminNow`). The one store write goes
+// to that id, under that name: never to a row the store has of the name, nor to what an
+// installation's token can read under it, which a public repo of another installation is. The
+// Rust asks a signed-in user nothing, keeps a token's yes 5 minutes, and keys by name. A cut
+// before the write leaves nothing; the write is one batch.
 //
-// D1: `repos` at most `REPO_PAGES`; `set_repo` 2, and 1 more for a self-hosted App's
-// credentials when it asks GitHub for the id.
-import { BadRequest, Conflict, Internal, NotFound, Unauthorized } from "@mergeloop/api/errors";
+// D1: `repos` at most `REPO_PAGES`; `set_repo` 1, and 1 more for a self-hosted App's credentials.
+import { BadRequest, Conflict, Internal, Unauthorized } from "@mergeloop/api/errors";
 import { notImplementedPort, ReposHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews } from "@mergeloop/api/routes";
 import { CurrentCaller } from "@mergeloop/auth";
@@ -35,7 +36,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { authError, internal, repo, workspace } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
-import { GitHubAccess, type GitHubAccessShape, githubError, onGitHub } from "./repoGitHub.ts";
+import { GitHubAccess, type GitHubAccessShape, githubError } from "./repoGitHub.ts";
 import { withBudget } from "./repoSettings.ts";
 
 /** Rows of the store's repos a read takes at once. */
@@ -120,29 +121,20 @@ export const make = (d: {
             onNone: () => Effect.fail(new BadRequest({ message: "not a repo" })),
             onSome: Effect.succeed,
           });
-          const id = yield* Effect.catch(
+          // GitHub's identity of the repo now, and its installation now: the write goes to that.
+          const admin = yield* Effect.catch(
             caller.repoAdminNow(typeof params.id === "number" ? params.id : -1, name),
             authError,
           );
-          const stored = yield* d.workspaces.repoId(id, name).pipe(Effect.mapError(storeFailed));
-          const ref = Option.isSome(stored)
-            ? { repoId: stored.value, name }
-            : yield* d.access.withInstallation(id, (i) =>
-                Effect.map(
-                  onGitHub(
-                    Effect.catchTag(i.installations.repository(id, name), "GitHubNotFound", () =>
-                      Effect.fail(new NotFound({ message: `No repo ${name.toString()}.` })),
-                    ),
-                  ),
-                  (r) => ({ repoId: r.repoId, name: r.name }),
-                ).pipe(withBudget(4)),
-              );
+          const id = admin.installationId;
+          const ref = { repoId: admin.repoId, name: admin.name };
           const enabled = Option.fromNullishOr(payload.enabled);
           const now = yield* Clock.currentTimeMillis;
           yield* d.workspaces.setEnabled(id, ref, enabled, now).pipe(Effect.mapError(storeFailed));
           yield* logged("repo setting changed", {
             installation: id,
-            repo: name.toString(),
+            repo: admin.name.toString(),
+            repo_id: admin.repoId,
             enabled: Option.getOrNull(enabled),
           });
         }),

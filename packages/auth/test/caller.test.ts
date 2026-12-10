@@ -338,12 +338,55 @@ describe("lib.rs workspaces and repos", () => {
   );
 
   // Not in the Rust: its `repo_admin` asks nothing of a user, and keeps a token's yes.
+  const OR = { installationId: 1, repoId: 501, name: repo("o/r") };
+
+  it.effect(
+    "an admin check for a write names GitHub's repository now, in the installation holding it now",
+    () => {
+      let now: "reused" | "transferred" = "reused";
+      const w = world({
+        github: (call) => {
+          if (call.path === "/repos/o/r") {
+            return now === "reused"
+              ? ok({ id: 1501, full_name: "o/r", permissions: { admin: true } })
+              : // The old name redirects to the repository where it went.
+                ok({ id: 501, full_name: "o2/r", permissions: { admin: true } });
+          }
+          if (call.path === "/repos/o2/r/installation") return ok({ id: 2 });
+          return github(call);
+        },
+      });
+      return w.run(
+        Effect.gen(function* () {
+          yield* session("tok");
+          const user = yield* caller(withCookies("mp_session=tok"));
+          // The name's repository today, whatever MergeLoop knew under it.
+          expect(yield* user.repoAdminNow(1, repo("o/r"))).toEqual({ ...OR, repoId: 1501 });
+          // Held by another installation now: not this workspace's, though the user's reads of
+          // installation 1 still name it.
+          now = "transferred";
+          expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toEqual({
+            status: 404,
+            message: "No repo o/r.",
+          });
+          // Each check asked the App which installation holds it, never from a cache.
+          expect(
+            w.calls.filter((c) => c.path.endsWith("/installation")).map((c) => c.path),
+          ).toEqual(["/repos/o/r/installation", "/repos/o2/r/installation"]);
+        }),
+      );
+    },
+  );
   it.effect("an admin check for a write asks GitHub now, with the caller's own token", () => {
     let admin = true;
     const w = world({
       github: (call) =>
         call.path === "/repos/o/r"
-          ? ok({ permissions: { push: true, admin: admin && call.token !== "ghu_ro" } })
+          ? ok({
+              id: 501,
+              full_name: "o/r",
+              permissions: { push: true, admin: admin && call.token !== "ghu_ro" },
+            })
           : github(call),
     });
     return w.run(
@@ -351,7 +394,7 @@ describe("lib.rs workspaces and repos", () => {
         yield* session("tok");
         yield* session("ro", { github: userToken("ghu_ro", T0_SECS + 3600) });
         const user = yield* caller(withCookies("mp_session=tok"));
-        expect(yield* user.repoAdminNow(1, repo("o/r"))).toBe(1);
+        expect(yield* user.repoAdminNow(1, repo("o/r"))).toEqual(OR);
         // A user who reads the repo, but does not administer it.
         const ro = yield* caller(withCookies("mp_session=ro"));
         expect(yield* refusal(ro.repoAdminNow(1, repo("o/r")))).toEqual({
@@ -360,7 +403,7 @@ describe("lib.rs workspaces and repos", () => {
         });
         // A token's yes is not kept: demoted on GitHub, it is refused at once.
         const y = yield* caller(bearer("ghp_y"));
-        expect(yield* y.repoAdminNow(1, repo("o/r"))).toBe(1);
+        expect(yield* y.repoAdminNow(1, repo("o/r"))).toEqual(OR);
         admin = false;
         expect(yield* refusal(y.repoAdminNow(1, repo("o/r")))).toMatchObject({ status: 403 });
         expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toMatchObject({ status: 403 });

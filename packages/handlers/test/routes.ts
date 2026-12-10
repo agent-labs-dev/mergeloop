@@ -1,10 +1,12 @@
 // Every route of this package's groups, as a request a walk sends, and every kind of caller.
 // Derived from `RoutesApi`, so a route added to a group and left out here fails the walk.
 import { RoutesApi } from "@mergeloop/api/routes";
+import { RepoConfig } from "@mergeloop/core";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
 import { ADMIN, BOT, type Fault, READ, type RepoSeed } from "./fakeGitHub.ts";
+import { INSTANCE } from "./instance.ts";
 import { CURSOR_IN_PAGE, REPOS, WS2_CURSOR } from "./seed.ts";
 
 /** The key the walk's provider refuses. */
@@ -114,6 +116,10 @@ const spoofed = (branch: string): RepoSeed =>
       [branch]: { files: { "mine.txt": { text: "a person's\n" } }, by: BOT, verified: false },
     },
   });
+/** The config file as an update leaves it: only the skill is left to update. */
+const CURRENT: RepoSeed = {
+  files: { ".mergeloop/mergeloop.yml": { text: RepoConfig.toYaml(INSTANCE, INSTANCE) } },
+};
 /** The installation holds 5,001 repos; the caller reads one of them. */
 const LARGE: RepoSeed = seeded({
   listing: [
@@ -183,6 +189,32 @@ const labelsRefused: Fault = (call) =>
   call.path.includes("/labels") && call.method === "POST"
     ? [403, "", `{"message":"${GITHUB_BODY}"}`]
     : undefined;
+
+/** GitHub fails a proposal's first write: 502, its body marked. */
+const blobsFail: Fault = (call) =>
+  call.method === "POST" && call.path.endsWith("/git/blobs")
+    ? [502, "", `{"message":"${GITHUB_BODY}"}`]
+    : undefined;
+/** A ruleset refuses MergeLoop's branch: 422, GitHub's word marked. */
+const pushRefused: Fault = (call) =>
+  call.method === "POST" && call.path.endsWith("/git/refs")
+    ? [422, "", `{"message":"Repository rule violations found ${GITHUB_BODY}"}`]
+    : undefined;
+const USER_TOKEN = `ghu_${TOKENS.user}`;
+/** The repo `name` as the signed-in user reads it: `id`, named `fullName`, theirs to administer. */
+const userReads =
+  (name: string, id: number, fullName: string): Fault =>
+  (call) =>
+    call.method === "GET" && call.path === `/repos/${name}` && call.token === USER_TOKEN
+      ? [200, "", JSON.stringify({ id, full_name: fullName, private: false, permissions: ADMIN })]
+      : undefined;
+/** `o/r`'s name reused: GitHub's `o/r` is now repo 1501, the store's 501 another. */
+const reused = userReads("o/r", 1501, "o/r");
+/** `o/r` transferred to `o2/r`, in installation 2: the old name redirects to it. */
+const transferred: Fault = (call, writes) =>
+  call.method === "GET" && /^\/repos\/(o|o2)\/r\/installation$/.test(call.path)
+    ? [200, "", JSON.stringify({ id: 2 })]
+    : userReads("o/r", 501, "o2/r")(call, writes);
 
 const json = (v: unknown) => ({ type: "application/json", text: JSON.stringify(v) });
 const form = (s: string) => ({ type: "application/x-www-form-urlencoded", text: s });
@@ -406,6 +438,11 @@ export const ROUTES: ReadonlyArray<Route> = [
   { ...(PROPOSE as Route), variant: "theirHead", github: { seed: theirHead("mergeloop/config") } },
   { ...(PROPOSE as Route), variant: "squashed", github: { seed: squashed("mergeloop/config") } },
   {
+    ...(PROPOSE as Route),
+    variant: "pushRefused",
+    github: { seed: WALK_SEED, fault: pushRefused },
+  },
+  {
     ...({
       group: "settings",
       endpoint: "proposeRepoConfig",
@@ -571,6 +608,28 @@ export const ROUTES: ReadonlyArray<Route> = [
     github: { seed: squashed("mergeloop/config") },
   },
   {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "settingsFails",
+    github: { seed: WALK_SEED, fault: blobsFail },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "skillFails",
+    github: { seed: CURRENT, fault: blobsFail },
+  },
+  {
     group: "repos",
     endpoint: "repos",
     method: "GET",
@@ -603,6 +662,26 @@ export const ROUTES: ReadonlyArray<Route> = [
     body: json({ enabled: true }),
     tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
     github: { seed: seeded({ rights: { ghu_PLANTED0user0session0token0a1: ADMIN } }) },
+  },
+  {
+    group: "repos",
+    endpoint: "setRepo",
+    variant: "reused",
+    method: "PUT",
+    path: "/api/w/1/repos/o/r",
+    body: json({ enabled: true }),
+    tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
+    github: { seed: WALK_SEED, fault: reused },
+  },
+  {
+    group: "repos",
+    endpoint: "setRepo",
+    variant: "transferred",
+    method: "PUT",
+    path: "/api/w/1/repos/o/r",
+    body: json({ enabled: true }),
+    tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
+    github: { seed: WALK_SEED, fault: transferred },
   },
   {
     group: "repos",

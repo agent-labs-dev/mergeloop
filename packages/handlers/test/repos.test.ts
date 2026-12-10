@@ -650,7 +650,7 @@ describe("each route's budget", () => {
 
 describe("where the repo routes differ from the Rust on purpose", () => {
   it.effect(
-    "set_repo keys a repo the store has no row of by GitHub's id, read as the installation",
+    "set_repo keys a repo by GitHub's id as the caller reads it, in the installation GitHub says holds it",
     () => {
       const a = app({
         seed: {
@@ -661,15 +661,17 @@ describe("where the repo routes differ from the Rust on purpose", () => {
           rights: { [USER_GITHUB]: ADMIN },
         },
         github: (call) =>
-          call.path === "/repos/o/new"
-            ? ok({
-                id: 777,
-                node_id: "R_777",
-                full_name: "o/new",
-                private: true,
-                permissions: ADMIN,
-              })
-            : github(call),
+          call.path === "/repos/o/new/installation"
+            ? ok({ id: 1 })
+            : call.path === "/repos/o/new"
+              ? ok({
+                  id: 777,
+                  node_id: "R_777",
+                  full_name: "o/new",
+                  private: true,
+                  permissions: ADMIN,
+                })
+              : github(call),
       });
       return a.run(
         Effect.gen(function* () {
@@ -681,7 +683,8 @@ describe("where the repo routes differ from the Rust on purpose", () => {
           expect(Option.map(state, (s) => [s.repo.toString(), s.enabled])).toEqual(
             Option.some(["o/new", Option.some(false)]),
           );
-          // A repo the store knows asks GitHub nothing.
+          // A repo the store knows is asked of GitHub all the same, and no installation token
+          // is minted for it: the caller's read and the App's say which repository it is.
           const before = a.repo.calls.length;
           expect(
             (yield* a.fetch(asUser("PUT", "/api/w/1/repos/o/r", { enabled: true }))).status,
@@ -1031,18 +1034,24 @@ describe("the checks before a write, each its own test", () => {
     }),
   );
 
-  it.effect("update's rewrite GitHub refuses is 502, saying what failed", () =>
-    Effect.gen(function* () {
-      const repo = new FakeGitHub({ files: { ".mergeloop/mergeloop.yml": { text: OLD_CONFIG } } });
-      repo.fault = (c) =>
-        c.path === "/repos/o/r/git/blobs" ? [422, "", '{"message":"bad blob"}'] : undefined;
-      const a = app({ repo });
-      const res = yield* a.run(
-        Effect.andThen(seed, a.fetch(asUser("POST", "/api/w/1/repos/o/r/update"))),
-      );
-      expect(res.status).toBe(502);
-      expect(res.text.startsWith("POST /repos/o/r/git/blobs: 422")).toBe(true);
-    }),
+  it.effect(
+    "update's rewrite GitHub refuses is 502, saying what failed, not what GitHub said",
+    () =>
+      Effect.gen(function* () {
+        const repo = new FakeGitHub({
+          files: { ".mergeloop/mergeloop.yml": { text: OLD_CONFIG } },
+        });
+        repo.fault = (c) =>
+          c.path === "/repos/o/r/git/blobs" ? [422, "", '{"message":"bad blob"}'] : undefined;
+        const a = app({ repo });
+        const res = yield* a.run(
+          Effect.andThen(seed, a.fetch(asUser("POST", "/api/w/1/repos/o/r/update"))),
+        );
+        expect([res.status, res.text]).toEqual([
+          502,
+          "GitHub failed while MergeLoop updated the settings PR in o/r.",
+        ]);
+      }),
   );
 
   it.effect("a repo of another installation is read and written as that installation", () => {

@@ -212,7 +212,7 @@ describe("2. a branch written only as it was read, and only MergeLoop's", () => 
   );
 
   it.effect(
-    "a push GitHub refuses, as a ruleset does, says so: creating or moving the branch",
+    "a push GitHub refuses, as a ruleset does, says so, not in its words: creating or moving the branch",
     () =>
       Effect.gen(function* () {
         const create = new FakeGitHub(withConfig());
@@ -221,9 +221,10 @@ describe("2. a branch written only as it was read, and only MergeLoop's", () => 
             ? [422, "", '{"message":"Repository rule violations found"}']
             : undefined;
         const created = yield* propose(create);
+        // GitHub's own word is logged, never shown.
         expect([created.status, created.text]).toEqual([
           409,
-          "GitHub refused MergeLoop's push: Repository rule violations found",
+          "GitHub refused MergeLoop's push: a ruleset or the branch's protection stops it.",
         ]);
         const move = new FakeGitHub(
           withConfig({
@@ -238,7 +239,9 @@ describe("2. a branch written only as it was read, and only MergeLoop's", () => 
             : undefined;
         const moved = yield* propose(move);
         expect(moved.status).toBe(409);
-        expect(moved.text.startsWith("GitHub refused MergeLoop's push: ")).toBe(true);
+        expect(moved.text).toBe(
+          "GitHub refused MergeLoop's push: a ruleset or the branch's protection stops it.",
+        );
         expect(moved.text).not.toContain("was made while");
       }),
   );
@@ -804,8 +807,9 @@ describe("the scenarios the last mutation pass found untested", () => {
       const a = app({
         repo,
         github: (call) =>
+          // The caller administers it, GitHub says; no installation of the App holds it.
           call.path === "/repos/o/gone" && call.token === USER_GITHUB
-            ? [200, "", JSON.stringify({ permissions: ADMIN })]
+            ? [200, "", JSON.stringify({ id: 777, full_name: "o/gone", permissions: ADMIN })]
             : [404, "", "{}"],
       });
       const gone = yield* a.run(

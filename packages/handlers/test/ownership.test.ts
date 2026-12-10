@@ -418,6 +418,25 @@ const holding = (when: (method: string, url: string) => boolean) => {
   return { access, held, release };
 };
 
+describe("left for the ledger keyed by GitHub's id: expected to fail until then", () => {
+  // MergeLoop recorded its push to `mergeloop/config` of `o/r` while that was repo 501. The name
+  // is now repo 1501's, whose branch holds the same commit (a mirror, or the old repo's history
+  // pushed there): the record is another repository's, yet the ledger, keyed by name, says made.
+  it.effect.fails(
+    "TODO (ledger by id): a record made for a name's former repository is not this one's",
+    () =>
+      Effect.gen(function* () {
+        const repo = new FakeGitHub({
+          ...ourPull("mergeloop/config", { [CONFIG]: { text: "version: 1\n" } }),
+          repoId: 1501,
+        });
+        const res = yield* propose(repo);
+        expect(res.status).toBe(409);
+        expect(writes(repo)).toEqual([]);
+      }),
+  );
+});
+
 describe("left for one writer a repo: each expected to fail until then", () => {
   // B5 3c: a person opens a PR from MergeLoop's branch, into another base, after MergeLoop read
   // the open PRs and before its push: opening a PR moves no ref, so the compare-and-swap passes,

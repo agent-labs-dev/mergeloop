@@ -8,9 +8,10 @@
 // - A repo whose owner or name GitHub could not have, as `..`, is no repo: false, unasked. The
 //   Rust pastes the name into the path, where `/repos/../x` reads `/x`.
 // - Sent once, as the Rust's: no retry of a 5xx. A person waits on these.
-import type { RepoName } from "@mergeloop/core";
+import { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
+import * as Option from "effect/Option";
 import type * as Redacted from "effect/Redacted";
 import { GitHubFailed } from "../errors.ts";
 import { MAX_REST_PAGES } from "../http/paging.ts";
@@ -206,6 +207,40 @@ export const canWrite = (
   token: Redacted.Redacted<string>,
   repo: RepoName,
 ): Effect.Effect<boolean, UserError> => hasPermission(client, token, repo, "push");
+
+/** A repo as GitHub names it to a token now: its id, its name today, and whether they administer it. */
+export interface RepoAsSeen {
+  readonly repoId: number;
+  readonly name: RepoName;
+  readonly admin: boolean;
+}
+
+/**
+ * `repo` as the token sees it now, followed where GitHub redirects an old name: `None` for one it
+ * cannot read. Its id is which repository it is; the name only where to look.
+ */
+export const seenAs = (
+  client: HttpClient.HttpClient,
+  token: Redacted.Redacted<string>,
+  repo: RepoName,
+): Effect.Effect<Option.Option<RepoAsSeen>, UserError> =>
+  Effect.gen(function* () {
+    const r = yield* repoAsSeen(client, token, repo);
+    if (r === undefined) return Option.none();
+    const repoId = J.u64(J.at(r, "id"));
+    const name = Option.flatMap(
+      Option.fromUndefinedOr(J.str(J.at(r, "full_name"))),
+      RepoName.parse,
+    );
+    if (repoId === undefined || Option.isNone(name)) {
+      return yield* new GitHubFailed({ reason: `GET ${repoPath(repo)}: no id or name` });
+    }
+    return Option.some({
+      repoId,
+      name: name.value,
+      admin: J.at(r, "permissions", "admin") === true,
+    });
+  });
 
 /** Whether the token's user administers the repo. */
 export const canAdmin = (

@@ -47,13 +47,10 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { authError } from "./common.ts";
 
-/** The most of a failure's text a 502 shows: enough to say why, never a whole page. */
-const SHOWN = 500;
-
 /**
  * What a call to GitHub failed with, as the Rust's `From<anyhow::Error> for ApiError` answers it:
  * a used up rate limit is 503 with `Retry-After`, saying when it resets; a branch or PR that is
- * not MergeLoop's 409, saying so, and a push GitHub refuses 409 with GitHub's word; anything else
+ * not MergeLoop's 409, saying so, and a push GitHub refuses 409, its word logged; anything else
  * 500, `internal error`, its reason only logged.
  */
 export const githubError = (
@@ -71,8 +68,14 @@ export const githubError = (
     case "NotMergeLoops":
       return Effect.succeed(new Conflict({ message: e.why }));
     case "PushRefused":
-      // A ruleset or a branch's protection: GitHub's own word, which the Rust shows too.
-      return Effect.succeed(new Conflict({ message: `GitHub refused MergeLoop's push: ${e.why}` }));
+      // A ruleset or a branch's protection. GitHub's own word, which the Rust shows, is logged.
+      return Effect.as(
+        Effect.logWarning("GitHub refused a push").pipe(Effect.annotateLogs({ why: e.why })),
+        new Conflict({
+          message:
+            "GitHub refused MergeLoop's push: a ruleset or the branch's protection stops it.",
+        }),
+      );
     case "LedgerFailed":
       return Effect.succeed(
         new Internal({ message: `MergeLoop's record of its pushes: ${e.reason}` }),
@@ -104,13 +107,23 @@ export const onGitHub = <A, R>(
   );
 
 /**
- * `github_failed`: GitHub's answer for the user, where an update runs across repos and each can
- * fail its own way. What would be 500 is 502, saying what failed, as the Rust's `{e:#}` does.
+ * `github_failed`, where an update runs across repos and each can fail its own way: what would be
+ * 500 is 502, saying which step failed for which repo, in MergeLoop's words. The Rust's `{e:#}`
+ * shows GitHub's answer too; here it goes to the log only.
  */
-export const githubFailed = (e: ApiError): ApiError =>
-  e._tag === "Internal"
-    ? new BadGateway({ message: e.message.replace(/^GitHub: /, "").slice(0, SHOWN) })
-    : e;
+export const githubFailed =
+  (step: string, repo: RepoName) =>
+  (e: ApiError): Effect.Effect<never, ApiError> =>
+    e._tag === "Internal"
+      ? Effect.andThen(
+          Effect.logError(`${step} failed`).pipe(
+            Effect.annotateLogs({ repo: repo.toString(), error: e.message }),
+          ),
+          Effect.fail(
+            new BadGateway({ message: `GitHub failed while MergeLoop ${step} in ${repo}.` }),
+          ),
+        )
+      : Effect.fail(e);
 
 const decodeCredentials = Schema.decodeUnknownEffect(Schema.fromJsonString(User.AppCredentials));
 

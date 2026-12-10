@@ -98,6 +98,8 @@ export interface RepoSeed {
   >;
   /** Each token's rights; one not named reads and pushes. GitHub takes each token named. */
   readonly rights?: Record<string, Rights>;
+  /** Which repository `o/r` is: 501 by default, another after its name is reused. */
+  readonly repoId?: number;
   /** The installation's repos, as `/installation/repositories` lists them: `o/r` and `o/secret`. */
   readonly listing?: ReadonlyArray<{
     readonly id: number;
@@ -116,7 +118,7 @@ export type Fault = (call: Call, writes: number) => Scripted | undefined;
 export class FakeGitHub {
   readonly owner = "o";
   readonly name = "r";
-  readonly repoId = 501;
+  readonly repoId: number;
   readonly blobs = new Map<string, string>();
   readonly trees = new Map<string, Map<string, File>>();
   readonly commits = new Map<string, Commit>();
@@ -138,6 +140,7 @@ export class FakeGitHub {
 
   constructor(seed: RepoSeed = {}) {
     this.rights = seed.rights ?? {};
+    this.repoId = seed.repoId ?? 501;
     this.listing = seed.listing ?? [
       { id: 501, full_name: "o/r", private: false },
       { id: 502, full_name: "o/secret", private: true, unread: true },
@@ -321,7 +324,10 @@ export class FakeGitHub {
         return [200, "", JSON.stringify({ errors: [{ message: "Resource not accessible" }] })];
       }
       const moves = v.updates.map((u) => [u.name.replace(/^refs\/heads\//, ""), u] as const);
-      if (v.repo !== "R_501" || moves.some(([b, u]) => this.refs.get(b) !== u.beforeOid)) {
+      if (
+        v.repo !== `R_${this.repoId}` ||
+        moves.some(([b, u]) => this.refs.get(b) !== u.beforeOid)
+      ) {
         return [
           200,
           "",
@@ -436,7 +442,7 @@ export class FakeGitHub {
       if (!mine && r === undefined) return undefined;
       return json(200, {
         id: this.repoId,
-        node_id: "R_501",
+        node_id: `R_${this.repoId}`,
         full_name: "o/r",
         private: false,
         ...(r === undefined ? {} : { permissions: r }),

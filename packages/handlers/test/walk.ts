@@ -51,6 +51,11 @@ interface Rule {
   readonly status: Readonly<Record<Kind, number>>;
   /** What the answer must also hold for `kind`; a reason when it does not. */
   readonly holds?: (kind: Kind, answer: Answer, step: Step) => string | undefined;
+  /**
+   * Why this refusal comes after writes: GitHub's, at the push, after the objects it would point
+   * at. Without it, a refusal that wrote is a breach.
+   */
+  readonly refusedAfterWrites?: string;
 }
 
 const all = (status: number): Record<Kind, number> => ({
@@ -273,6 +278,15 @@ export const RULES: Readonly<Record<string, Rule>> = {
   "settings.proposeRepoConfig/spoofed": repoRule(true, 409),
   "settings.proposeRepoConfig/theirHead": repoRule(true, 409),
   "settings.proposeRepoConfig/squashed": repoRule(true, 409),
+  "settings.proposeRepoConfig/pushRefused": {
+    ...repoRule(true, 409, (t) =>
+      t === "GitHub refused MergeLoop's push: a ruleset or the branch's protection stops it."
+        ? undefined
+        : `refused as ${String(t).slice(0, 120)}`,
+    ),
+    refusedAfterWrites:
+      "GitHub refuses at the push: the blobs, tree and commit before it, and the ledger's row, point at nothing",
+  },
   "settings.proposeRepoConfig/ourPull": repoRule(true, 200, (j, step) =>
     openFrom(step, "mergeloop/config").length === 1 && v(j).pull_request.number === 7
       ? undefined
@@ -322,6 +336,16 @@ export const RULES: Readonly<Record<string, Rule>> = {
   "settings.updateRepo/theirPull": repoRule(true, 409),
   "settings.updateRepo/theirHead": repoRule(true, 409),
   "settings.updateRepo/squashed": repoRule(true, 409),
+  "settings.updateRepo/settingsFails": repoRule(true, 502, (t) =>
+    t === "GitHub failed while MergeLoop updated the settings PR in o/r."
+      ? undefined
+      : `failed as ${String(t).slice(0, 120)}`,
+  ),
+  "settings.updateRepo/skillFails": repoRule(true, 200, (j) =>
+    v(j).failed === "GitHub failed while MergeLoop updated the skill PR in o/r."
+      ? undefined
+      : `the update ${JSON.stringify(j).slice(0, 160)}`,
+  ),
   "settings.updateRepo/ourPull": repoRule(true, 200, (j, step) => {
     const pr = openFrom(step, "mergeloop/config")[0];
     // The open PR has the update: it is queued, and nothing pushed to it.
@@ -354,6 +378,25 @@ export const RULES: Readonly<Record<string, Rule>> = {
   "repos.setRepo": {
     rust: "Caller, repo_name, caller.repo_admin(id, repo); here GitHub asked now whether the caller administers it, a user too; then the store",
     status: { none: 401, setup: 401, user: 403, other: 404, token: 403 },
+  },
+  "repos.setRepo/reused": {
+    rust: "as set_repo: `o/r` now names repo 1501, which the user administers; the store's 501 is another",
+    status: { none: 401, setup: 401, user: 204, other: 404, token: 403 },
+    holds: (kind, a, step) => {
+      if (kind !== "user" || a.status !== 204) return undefined;
+      const row = (id: number) =>
+        step.after.repos
+          ?.map((r) => JSON.parse(r))
+          .find((r) => r.repo_id === id && r.gone_at === null);
+      return row(1501)?.enabled === 1 && row(501)?.enabled !== 1
+        ? undefined
+        : `wrote ${JSON.stringify([row(501), row(1501)])}, not repo 1501`;
+    },
+  },
+  "repos.setRepo/transferred": {
+    rust: "as set_repo: `o/r` moved to `o2/r`, in installation 2: not this workspace's repo",
+    // A token's caller check asks GitHub which installation holds the repo: 2, so 404 there too.
+    status: { none: 401, setup: 401, user: 404, other: 404, token: 404 },
   },
   "repos.setRepo/admin": {
     rust: "as set_repo: a user GitHub says administers the repo turns it on",
@@ -680,7 +723,7 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
     const rule = RULES[key];
     if (rule === undefined) return [`${key}: no rule`];
     const out: Array<string> = [];
-    if (answer.status >= 400) {
+    if (answer.status >= 400 && rule.refusedAfterWrites === undefined) {
       const tables = changed(before, after);
       if (tables.length > 0) {
         out.push(`${key} as ${kind}: refused ${answer.status}, yet changed ${tables.join(", ")}`);
@@ -709,7 +752,11 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
       if (why !== undefined) out.push(`${key} as ${kind}: ${why}`);
     }
     if (answer.text.includes(GITHUB_BODY)) out.push(`${key} as ${kind}: shows GitHub's body`);
-    out.push(...onGitHub(step).map((b) => `${key} as ${kind}: ${b}`));
+    out.push(
+      ...onGitHub(step, rule.refusedAfterWrites !== undefined).map(
+        (b) => `${key} as ${kind}: ${b}`,
+      ),
+    );
     const most = MOST[key.split("/")[0] ?? key];
     if (most !== undefined) {
       // A failure GitHub answers is retried: its requests count past the route's own.
@@ -758,13 +805,18 @@ const OURS = ["mergeloop/config", "mergeloop/skill"];
  * a branch or PR that is not the bot's changed; a second open PR of MergeLoop's from a branch, or
  * one from a branch not MergeLoop's.
  */
-export const onGitHub = (step: Step): Array<string> => {
+export const onGitHub = (step: Step, refusedAfterWrites = false): Array<string> => {
   const out: Array<string> = [];
   const own = CALLER_TOKEN[step.kind];
   const calls = step.github.calls;
   // A refusal comes before the first write: one that wrote and then said no left GitHub changed.
   const wrote = calls.filter(isWrite);
-  if (step.answer.status >= 400 && step.answer.status < 500 && wrote.length > 0) {
+  if (
+    step.answer.status >= 400 &&
+    step.answer.status < 500 &&
+    wrote.length > 0 &&
+    !refusedAfterWrites
+  ) {
     out.push(
       `refused ${step.answer.status}, yet wrote ${wrote.map((c) => `${c.method} ${pathOf(c)}`).join(", ")}`,
     );

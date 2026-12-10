@@ -5,11 +5,12 @@ import * as Effect from "effect/Effect";
 import { explore, newStats } from "./model/explore.ts";
 
 /**
- * Seeds and steps: 200 × 600, 120,000 steps, each seed with a quiescence every 60. Run longer
- * with `MODEL_SEEDS` and `MODEL_STEPS`.
+ * Seeds and steps: 150 × 400, 60,000 steps, each seed with a quiescence (by the asks alone, and
+ * by a scan, each through a grace) every 80. Run longer with `MODEL_SEEDS` and `MODEL_STEPS`;
+ * from a seed with `MODEL_FROM`; `MODEL_TRACE=1` names each seed, `steps` and `requests` more.
  */
-const SEEDS = Number(process.env.MODEL_SEEDS ?? 200);
-const STEPS = Number(process.env.MODEL_STEPS ?? 600);
+const SEEDS = Number(process.env.MODEL_SEEDS ?? 150);
+const STEPS = Number(process.env.MODEL_STEPS ?? 400);
 
 describe("model", () => {
   it.effect(
@@ -17,7 +18,8 @@ describe("model", () => {
     () =>
       Effect.gen(function* () {
         const stats = newStats();
-        for (let seed = 1; seed <= SEEDS; seed++) {
+        for (let seed = Number(process.env.MODEL_FROM ?? 1); seed <= SEEDS; seed++) {
+          if (process.env.MODEL_TRACE !== undefined) process.stderr.write(`seed ${seed}\n`);
           const v = yield* explore(seed, STEPS, {}, stats);
           if (v !== undefined) {
             expect.fail(

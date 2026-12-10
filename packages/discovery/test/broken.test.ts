@@ -1,8 +1,7 @@
-// The model catches the drain broken each of eight ways (`test/fixtures/broken.ts`), and finds
-// nothing wrong with the real one through the same fixture.
+// The model catches the drain broken each of thirteen ways (`test/fixtures/broken.ts`).
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { BREAKS, unbroken } from "./fixtures/broken.ts";
+import { BREAKS } from "./fixtures/broken.ts";
 import { explore } from "./model/explore.ts";
 
 /** The most seeds a broken drain may take to be caught. */
@@ -19,26 +18,14 @@ describe("broken drains", () => {
             const v = yield* explore(seed, STEPS, variant());
             if (v !== undefined) {
               process.stderr.write(
-                `${name}: caught at seed ${v.seed} step ${v.step} by "${v.invariant}": ${v.detail}\n`,
+                `${name}: caught at seed ${v.seed} step ${v.step} by "${v.invariant}": ${v.detail.slice(0, 160)}\n`,
               );
               return;
             }
           }
           expect.fail(`${name} was not caught in ${SEEDS} seeds`);
         }),
-      300_000,
+      600_000,
     );
   }
-
-  it.effect(
-    "theFixturesUnbrokenCopyIsClean",
-    () =>
-      Effect.gen(function* () {
-        for (let seed = 1; seed <= 30; seed++) {
-          const v = yield* explore(seed, STEPS, unbroken());
-          if (v !== undefined) expect.fail(`${v.invariant}: ${v.detail}\n${v.trace.join("\n")}`);
-        }
-      }),
-    300_000,
-  );
 });

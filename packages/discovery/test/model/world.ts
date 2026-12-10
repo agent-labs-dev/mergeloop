@@ -6,6 +6,11 @@
 //
 // Every change says which deliveries GitHub would send, as the webhooks' table asks of them: an
 // installation, or one repository of an installation, to be read again.
+//
+// A repository's former names answer for it (GitHub redirects them to `/repositories/{id}`) until
+// another repository takes the name. One may be unreadable to GraphQL (forbidden, as under SAML):
+// GitHub sends no delivery for that. An installation's listing may be broken (5xx each time), for
+// the explorer's probes.
 
 /** A seeded generator: mulberry32. */
 export class Rng {
@@ -44,6 +49,8 @@ export interface Inst {
   /** All the account's repositories, or `selected`. */
   all: boolean;
   readonly selected: Set<number>;
+  /** Its listing answers 502, every time: for a probe. */
+  brokenListing?: boolean;
 }
 
 export interface Repo {
@@ -53,6 +60,8 @@ export interface Repo {
   private: boolean;
   config: boolean;
   deleted: boolean;
+  /** GraphQL will not show it: an error on its node. */
+  forbidden?: boolean;
 }
 
 /** A delivery's ask, and for a repository's, the name its payload carried. */
@@ -63,12 +72,17 @@ export interface Delivery {
 }
 
 const LOGINS = ["o1", "o2", "o3", "p1", "p2", "p3"];
-const NAMES = ["a", "b", "c", "d"];
+const NAMES = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+/** The App the world's installations are of. */
+export const APP_ID = 42;
 
 export class World {
   readonly accounts: Array<Account> = [];
   readonly insts: Array<Inst> = [];
   readonly repos: Array<Repo> = [];
+  /** Former full names, each still answering for its repository. */
+  readonly formerNames = new Map<string, number>();
   private nextInst = 100;
   private nextRepo = 1000;
 
@@ -116,6 +130,24 @@ export class World {
       : [{ installationId: i.id, repoId: r.id, payloadName: this.fullName(r) }];
   }
 
+  /** The repository GitHub calls `fullName` now, or called it last. */
+  byName(fullName: string): Repo | undefined {
+    const now = this.repos.find((r) => !r.deleted && this.fullName(r) === fullName);
+    if (now !== undefined) return now;
+    const id = this.formerNames.get(fullName);
+    return id === undefined ? undefined : this.repo(id);
+  }
+
+  /** `r` is about to lose its full name: the old one answers for it. */
+  private remember(r: Repo) {
+    this.formerNames.set(this.fullName(r), r.id);
+  }
+
+  /** A repository takes `fullName`: it no longer answers for another. */
+  private claim(r: Repo) {
+    this.formerNames.delete(this.fullName(r));
+  }
+
   private nameFree(account: number, name: string): boolean {
     return !this.repos.some((r) => !r.deleted && r.account === account && r.name === name);
   }
@@ -131,7 +163,8 @@ export class World {
     const account = { id: this.accounts.length + 1, login };
     this.accounts.push(account);
     const out: Array<Delivery> = [];
-    for (const name of NAMES.slice(0, 1 + this.rng.int(3))) {
+    // Now and then an account with more repositories than one read takes at the model's sizes.
+    for (const name of NAMES.slice(0, this.rng.chance(0.2) ? 7 : 1 + this.rng.int(3))) {
       this.repos.push({
         id: this.nextRepo++,
         account: account.id,
@@ -171,7 +204,7 @@ export class World {
     const r = rng.pick(live);
     const instAsk = (i: Inst | undefined): Array<Delivery> =>
       i === undefined ? [] : [{ installationId: i.id, repoId: 0 }];
-    switch (rng.int(14)) {
+    switch (rng.int(15)) {
       case 0:
         return { what: "new account", deliveries: this.newAccount() };
       case 1: {
@@ -194,7 +227,9 @@ export class World {
         const a = rng.pick(this.accounts);
         const login = rng.pick(LOGINS.filter((l) => !this.accounts.some((x) => x.login === l)));
         if (a === undefined || login === undefined) return { what: "-", deliveries: [] };
+        for (const x of this.repos) if (x.account === a.id && !x.deleted) this.remember(x);
         a.login = login;
+        for (const x of this.repos) if (x.account === a.id && !x.deleted) this.claim(x);
         return {
           what: `account ${a.id} renamed ${login}`,
           deliveries: instAsk(this.liveInst(a.id)),
@@ -227,6 +262,7 @@ export class World {
           deleted: false,
         };
         this.repos.push(repo);
+        this.claim(repo);
         const i = this.liveInst(a.id);
         if (i !== undefined && !i.all && rng.chance(0.5)) i.selected.add(repo.id);
         // Its first push, to its default branch.
@@ -245,6 +281,7 @@ export class World {
         r.deleted = true;
         const again: Repo = { ...r, id: this.nextRepo++, deleted: false, config: rng.chance(0.5) };
         this.repos.push(again);
+        this.claim(again);
         const i = this.liveInst(r.account);
         if (i?.selected.has(r.id)) i.selected.add(again.id);
         return {
@@ -257,7 +294,9 @@ export class World {
         if (r === undefined || name === undefined || !this.nameFree(r.account, name)) {
           return { what: "-", deliveries: [] };
         }
+        this.remember(r);
         r.name = name;
+        this.claim(r);
         return { what: `rename ${r.id} ${name}`, deliveries: this.repoAsk(r) };
       }
       case 10: {
@@ -267,13 +306,21 @@ export class World {
         }
         const from = this.installationOf(r);
         for (const i of this.insts) i.selected.delete(r.id);
+        this.remember(r);
         r.account = to.id;
+        this.claim(r);
         const into = this.liveInst(to.id);
         if (into !== undefined && !into.all && rng.chance(0.7)) into.selected.add(r.id);
         return {
           what: `transfer ${r.id} to ${to.id}`,
           deliveries: [...instAsk(from), ...instAsk(into), ...this.repoAsk(r)],
         };
+      }
+      case 14: {
+        // GraphQL stops showing it, or shows it again: GitHub says nothing.
+        if (r === undefined) return { what: "-", deliveries: [] };
+        r.forbidden = !r.forbidden;
+        return { what: `forbidden ${r.id} ${r.forbidden}`, deliveries: [] };
       }
       case 11: {
         if (r === undefined) return { what: "-", deliveries: [] };

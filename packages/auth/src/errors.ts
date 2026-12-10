@@ -64,6 +64,14 @@ export const describe = (e: AuthError, now: DateTime.Utc): string => {
   }
 };
 
+/**
+ * What a client is told of `e`, in a redirect: `describe`'s words, but an internal error's
+ * reason stays in the log and the client reads `internal error`. The Rust redirects with the
+ * reason; this differs on purpose.
+ */
+export const shown = (e: AuthError, now: DateTime.Utc): string =>
+  e._tag === "AuthInternal" ? "internal error" : describe(e, now);
+
 /** The limit as `@mergeloop/github` describes it. */
 const limitedOf = (e: AuthLimited): GitHubRateLimited => new GitHubRateLimited({ until: e.until });
 

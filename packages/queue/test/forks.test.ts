@@ -897,6 +897,8 @@ describe("a pin counts only while the labelling that made it stands", () => {
       run,
       Effect.gen(function* () {
         const store = yield* RepoStore;
+        // Well into the run: a pin recorded without its time would read as old.
+        yield* TestClock.adjust(2 * LABEL_LAG);
         run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v0");
         for (let i = 0; i < 3; i++) {
@@ -1000,6 +1002,63 @@ describe("a pin counts only while the labelling that made it stands", () => {
         yield* run.tick();
         expect(run.gh.writes("merge")).toEqual([]);
         expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // The `unlabeled` delivery of a label named as a retry mark clears no mark.
+  it.effect("anUnlabeledRetryMarkNameClearsNoMark", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        const mark = `retry-checks:${FAILED}`;
+        yield* store.transaction(store.setLabelHead(1, mark, "judged"));
+        yield* run.unlabeled(1, mark);
+        expect(yield* store.labelHead(1, mark)).toEqual(Option.some("judged"));
+      }),
+    );
+  });
+
+  // A merge clears the merged fork's pin, as every removal of the trigger by the queue does.
+  it.effect("aMergeClearsThePin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(yield* (yield* RepoStore).labelHead(1, TRIGGER)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // A fork waiting in the lane whose pin is cleared leaves at the next tick, before its own job:
+  // the trunk's job ahead of it goes on.
+  it.effect("aWaitingForkWhosePinIsClearedLeavesAtTheNextTick", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addPr(1);
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+          s.addForkPr(3);
+        }),
+      ),
+    );
+    run.at(30_000, () => run.unlabeled(3));
+    run.at(10 * MIN, (s) => {
+      s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(3, "pr-3-v0");
+        yield* until(run, 5 * MIN);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(3)).toContain("unpinned");
       }),
     );
   });

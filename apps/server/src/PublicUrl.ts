@@ -2,6 +2,7 @@ import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { devRoutesAtRuntime } from "./DevRoutes.ts";
 
 /**
  * Where users reach MergeLoop: `MERGEPATROL_PUBLIC_URL` of the Rust, under the new name. MCP's
@@ -20,13 +21,41 @@ const missing = () =>
     }),
   );
 
-/** Trailing slashes trimmed, as `AuthConfig` trims them. */
-const trimmed = (url: string) => url.replace(/\/+$/, "");
+const refused = (why: string) =>
+  new Config.ConfigError(
+    new ConfigProvider.SourceError({
+      message: `${PUBLIC_URL} ${why}: set it to where users reach MergeLoop, as https://mergeloop.ai.`,
+    }),
+  );
+
+/**
+ * The URL as given, its trailing slashes trimmed as `AuthConfig` trims them, if it is one
+ * MergeLoop can be reached at: http or https with a host, and https outside dev, as the cookies'
+ * `Secure` and GitHub's redirects need. Blanks or `///` would make an empty origin.
+ */
+export const checkedUrl = (
+  given: string,
+  dev: boolean,
+): Effect.Effect<string, Config.ConfigError> => {
+  const url = given.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return Effect.fail(refused("is not a URL"));
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return Effect.fail(refused("is not http or https"));
+  }
+  if (parsed.host === "") return Effect.fail(refused("has no host"));
+  if (!dev && parsed.protocol !== "https:") return Effect.fail(refused("is not https"));
+  return Effect.succeed(url);
+};
 
 const read = (dev: boolean): Effect.Effect<string, Config.ConfigError> =>
   Effect.gen(function* () {
     const set = yield* Config.option(Config.String(PUBLIC_URL));
-    if (Option.isSome(set)) return trimmed(set.value);
+    if (Option.isSome(set)) return yield* checkedUrl(set.value, dev);
     if (dev) return DEV_PUBLIC_URL;
     return yield* Effect.fail(missing());
   });
@@ -38,5 +67,14 @@ const read = (dev: boolean): Effect.Effect<string, Config.ConfigError> =>
 export const publicUrlForStack = (dev: boolean): Effect.Effect<string, Config.ConfigError> =>
   read(dev);
 
-/** At run time, as the plan bound it: unset, the Worker does not start. */
-export const publicUrlAtRuntime: Effect.Effect<string, Config.ConfigError> = read(false);
+/**
+ * At run time, as the plan bound it: unset, the Worker does not start. A dev stack is one the
+ * plan bound its dev routes to: only there may it be http.
+ */
+export const publicUrlAtRuntime: Effect.Effect<string, Config.ConfigError> = Effect.flatMap(
+  devRoutesAtRuntime,
+  (dev) =>
+    Effect.flatMap(Config.option(Config.String(PUBLIC_URL)), (set) =>
+      Option.isSome(set) ? checkedUrl(set.value, dev) : Effect.fail(missing()),
+    ),
+);

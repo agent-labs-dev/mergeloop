@@ -1,7 +1,7 @@
 // The App webhook's deliveries, read and sent again as the App itself: `HookDelivery`,
 // `hook_deliveries` and `redeliver` in `crates/github/src/app.rs`.
 //
-// Worst case, in HTTP requests: `deliveries` reads at most `MAX_DELIVERY_PAGES` pages; each page
+// Worst case, in HTTP requests: `deliveries` reads at most `maxPages` pages; each page
 // is one request when GitHub answers, and up to 30 when it is retried 5 times on a 5xx, each
 // through 5 redirects. A caller bounds it with `countRequests`. `redeliver` is sent once, never
 // retried, as a repeat makes another delivery: one request, and one more a redirect hop on
@@ -50,35 +50,36 @@ const HookDeliveryWire: Schema.Codec<HookDeliveryWire, HookDeliveryWire> = Schem
 
 const decodePage = Schema.decodeUnknownOption(Schema.Array(HookDeliveryWire));
 
-/** The most pages one listing reads, as the Rust: GitHub keeps three days, a hiccup's few pages. */
+/** The most pages one listing reads unless told: the Rust's 10. */
 export const MAX_DELIVERY_PAGES = 10;
 
 const FIRST = "/app/hook/deliveries?per_page=100";
 const PAGES = "/app/hook/deliveries?";
 
-/** A listing of deliveries: those newer than `after`, and whether it got down to it. */
+/** A listing of deliveries, in one pass from the newest: those newer than `after`. */
 export interface Listing {
   /** Newer than `after`, newest first. */
   readonly deliveries: ReadonlyArray<HookDelivery>;
-  /** It met `after`, or GitHub's last page: nothing between is left unread. */
+  /**
+   * It met `after`, an empty page, or GitHub's last page: nothing newer than `after` is left
+   * unread. `false` when it stopped at its page cap first.
+   */
   readonly reached: boolean;
-  /** When not reached, the page to go on from: a path on GitHub's API. */
-  readonly next: Option.Option<string>;
 }
 
 export class Hooks extends Context.Service<
   Hooks,
   {
     /**
-     * The webhook's deliveries newer than `after`, newest first, from the newest page or from
-     * page `from` (a `next` an earlier listing gave). Without `after`, one page. Stops at the page
-     * that reaches `after`, at an empty page, at the last, or after `MAX_DELIVERY_PAGES`: then it
-     * says where to go on from. A next page off GitHub's API or already read, or a `from` that is
-     * no page of deliveries, fails the call: the App's JWT goes nowhere else, and nothing loops.
+     * The webhook's deliveries newer than `after`, newest first, in one pass from the newest page.
+     * Without `after`, one page. Stops at the page that reaches `after`, at an empty page, at the
+     * last, or after `maxPages` (`MAX_DELIVERY_PAGES` unless given). A next page off GitHub's API,
+     * none of the deliveries', or already read, fails the call: the App's JWT goes nowhere else,
+     * and nothing loops.
      */
     readonly deliveries: (
       after: Option.Option<number>,
-      from?: string,
+      maxPages?: number,
     ) => Effect.Effect<Listing, GitHubError>;
     /** Has GitHub send delivery `id` again. Sent once: GitHub's 404 is the delivery gone. */
     readonly redeliver: (id: number) => Effect.Effect<void, GitHubError>;
@@ -135,18 +136,12 @@ export class Hooks extends Context.Service<
       };
 
       return Hooks.of({
-        deliveries: (after, from) =>
+        deliveries: (after, maxPages = MAX_DELIVERY_PAGES) =>
           Effect.gen(function* () {
-            const start = from ?? FIRST;
-            if (!start.startsWith(PAGES)) {
-              return yield* new GitHubFailed({
-                reason: "GET /app/hook/deliveries: a page to go on from that is none of its",
-              });
-            }
             const all: Array<HookDelivery> = [];
-            const seen = new Set<string>([start]);
-            let path = start;
-            for (let n = 0; n < MAX_DELIVERY_PAGES; n++) {
+            const seen = new Set<string>([FIRST]);
+            let path = FIRST;
+            for (let n = 0; n < maxPages; n++) {
               const { rows, next } = yield* page(path);
               const reached =
                 rows.length === 0 ||
@@ -158,7 +153,7 @@ export class Hooks extends Context.Service<
                 if (Option.isNone(after) || d.id > after.value) all.push(d);
               }
               if (reached || next === undefined) {
-                return { deliveries: all, reached: true, next: Option.none() };
+                return { deliveries: all, reached: true };
               }
               const to = onApi(next);
               if (to instanceof GitHubFailed) return yield* to;
@@ -170,7 +165,7 @@ export class Hooks extends Context.Service<
               seen.add(to);
               path = to;
             }
-            return { deliveries: all, reached: false, next: Option.some(path) };
+            return { deliveries: all, reached: false };
           }),
         redeliver: (id) =>
           Effect.gen(function* () {

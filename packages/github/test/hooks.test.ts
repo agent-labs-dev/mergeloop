@@ -97,11 +97,8 @@ describe("Hooks", () => {
       );
       expect(requests).toBe(MAX_DELIVERY_PAGES);
       expect(seen.deliveries.length).toBe(MAX_DELIVERY_PAGES);
-      // Not reached: where to go on from is the page after the last read.
+      // Not reached: the listing says it stopped at its cap.
       expect(seen.reached).toBe(false);
-      expect(seen.next).toEqual(
-        Option.some(`/app/hook/deliveries?per_page=100&cursor=p${MAX_DELIVERY_PAGES + 1}`),
-      );
     }),
   );
 
@@ -217,36 +214,20 @@ describe("Hooks", () => {
     }),
   );
 
-  // Not in the Rust suite: a listing goes on from the page an earlier one stopped before.
-  it.effect("aListingGoesOnFromWhereOneStopped", () =>
+  // Not in the Rust suite: a caller may read more pages than the default, and no more.
+  it.effect("aListingReadsTheCapItIsGiven", () =>
     Effect.gen(function* () {
-      const gh = hooks([[200, next("p9"), page(row(5, "b", 500), row(4, "a", 204))]]);
+      const responses: Array<Scripted> = [];
+      for (let i = 0; i < 3; i++)
+        responses.push([200, next(`p${i + 2}`), page(row(100 - i, `g${i}`, 500))]);
+      const gh = hooks(responses);
       const listing = yield* Effect.provide(
-        Hooks.use((h) =>
-          h.deliveries(Option.some(4), "/app/hook/deliveries?per_page=100&cursor=p8"),
-        ),
+        Hooks.use((h) => h.deliveries(Option.some(1), 3)),
         gh.layer,
       );
-      expect(gh.lines()).toEqual(["GET /app/hook/deliveries?per_page=100&cursor=p8"]);
-      expect(listing.deliveries.map((d) => d.id)).toEqual([5]);
-      expect(listing.reached).toBe(true);
-    }),
-  );
-
-  // Not in the Rust suite: a place to go on from that is no page of deliveries is refused, unsent.
-  it.effect("aPlaceThatIsNoPageOfDeliveriesIsRefused", () =>
-    Effect.gen(function* () {
-      const gh = hooks([]);
-      for (const from of ["/app/installations", "https://evil.example/app/hook/deliveries?x", ""]) {
-        const e = yield* Effect.flip(
-          Effect.provide(
-            Hooks.use((h) => h.deliveries(Option.some(1), from)),
-            gh.layer,
-          ),
-        );
-        expect(e._tag).toBe("GitHubFailed");
-      }
-      expect(gh.calls.length).toBe(0);
+      expect(listing.deliveries.map((d) => d.id)).toEqual([100, 99, 98]);
+      expect(listing.reached).toBe(false);
+      expect(gh.calls.length).toBe(3);
     }),
   );
 

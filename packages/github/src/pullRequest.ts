@@ -81,6 +81,17 @@ export interface StackRef {
   readonly baseRefName: string;
 }
 
+/**
+ * A label put on or taken off a PR, as its timeline shows it: GraphQL's `timelineItems(last: 20,
+ * itemTypes: [LABELED_EVENT, UNLABELED_EVENT])`, read with the PR itself, its `createdAt` in
+ * milliseconds since the epoch (GitHub's are to the second).
+ */
+export interface LabelEvent {
+  readonly kind: "labeled" | "unlabeled";
+  readonly label: string;
+  readonly at: number;
+}
+
 export interface PullRequest {
   readonly number: PrNumber;
   /** `OPEN`, `CLOSED` or `MERGED`. */
@@ -95,6 +106,8 @@ export interface PullRequest {
   readonly headRefName: string;
   readonly headRefOid: string;
   readonly labels: ReadonlyArray<string>;
+  /** The last label events on its timeline, oldest first: what says who labeled it when. */
+  readonly labelEvents: ReadonlyArray<LabelEvent>;
   /**
    * The changed files, up to 100: what the trunk's code owners are checked against. Empty when
    * the query did not ask.

@@ -181,26 +181,34 @@ export class RepoStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
 
     /**
-     * A fork PR's head when `label` went on it, as the `labeled` webhook told, and when it was
-     * recorded: 0 for a retry mark, which shares the table under its own label and no read clears.
+     * A fork PR's head when `label` went on it, as the `labeled` webhook told, and when GitHub
+     * says that labelling was: 0 for a retry mark, which shares the table under its own label.
      */
     readonly setLabelHead: (
       pr: PrNumber,
       label: string,
       headSha: string,
-      recordedAt?: number,
+      labelledAt?: number,
     ) => Effect.Effect<void, StoreError>;
+    /** PR `pr`'s head under `label`, and when that labelling was. */
+    readonly labelling: (
+      pr: PrNumber,
+      label: string,
+    ) => Effect.Effect<Option.Option<{ readonly head: string; readonly at: number }>, StoreError>;
     readonly labelHead: (
       pr: PrNumber,
       label: string,
     ) => Effect.Effect<Option.Option<string>, StoreError>;
     /** Forgets PR `pr`'s head under `label`. */
     readonly clearLabelHead: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
-    /** Each PR's head under `label`, and when it was recorded, by PR. */
-    readonly labelHeads: (
-      label: string,
-    ) => Effect.Effect<
-      ReadonlyArray<{ readonly pr: PrNumber; readonly head: string; readonly recordedAt: number }>,
+    /** Each label head but retry marks, and when its labelling was, by PR. */
+    readonly pins: Effect.Effect<
+      ReadonlyArray<{
+        readonly pr: PrNumber;
+        readonly label: string;
+        readonly head: string;
+        readonly at: number;
+      }>,
       StoreError
     >;
   }
@@ -395,32 +403,41 @@ export class RepoStore extends Context.Service<
             wrap("read last exits"),
           ),
 
-        setLabelHead: (pr, label, headSha, recordedAt = 0) =>
+        setLabelHead: (pr, label, headSha, labelledAt = 0) =>
           Effect.gen(function* () {
-            yield* naturals({ pr, recordedAt });
+            yield* naturals({ pr, labelledAt });
             yield* fits("label_heads", { pr, label, head_sha: headSha });
-            yield* sql`INSERT INTO label_heads (pr, label, head_sha, recorded_at)
-              VALUES (${pr}, ${label}, ${headSha}, ${recordedAt})
+            yield* sql`INSERT INTO label_heads (pr, label, head_sha, labelled_at)
+              VALUES (${pr}, ${label}, ${headSha}, ${labelledAt})
               ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha,
-                recorded_at = excluded.recorded_at`;
+                labelled_at = excluded.labelled_at`;
           }).pipe(wrap("save label head")),
+        labelling: (pr, label) =>
+          sql<{ head_sha: string; labelled_at: number }>`SELECT head_sha, labelled_at
+            FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
+            Effect.map((rows) =>
+              Option.map(option(rows[0]), (r) => ({ head: r.head_sha, at: r.labelled_at })),
+            ),
+            wrap("read label head"),
+          ),
         clearLabelHead: (pr, label) =>
           sql`DELETE FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
             Effect.asVoid,
             wrap("clear label head"),
           ),
-        labelHeads: (label) =>
-          sql<{ pr: number; head_sha: string; recorded_at: number }>`SELECT pr, head_sha,
-            recorded_at FROM label_heads WHERE label = ${label} ORDER BY pr`.pipe(
-            Effect.map((rows) =>
-              rows.map((r) => ({
-                pr: r.pr as PrNumber,
-                head: r.head_sha,
-                recordedAt: r.recorded_at,
-              })),
-            ),
-            wrap("read label heads"),
+        pins: sql<{ pr: number; label: string; head_sha: string; labelled_at: number }>`SELECT
+            pr, label, head_sha, labelled_at FROM label_heads
+            WHERE label NOT LIKE 'retry-checks:%' ORDER BY pr, label`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              pr: r.pr as PrNumber,
+              label: r.label,
+              head: r.head_sha,
+              at: r.labelled_at,
+            })),
           ),
+          wrap("read pins"),
+        ),
         labelHead: (pr, label) =>
           sql<{ head_sha: string }>`SELECT head_sha FROM label_heads
             WHERE pr = ${pr} AND label = ${label}`.pipe(

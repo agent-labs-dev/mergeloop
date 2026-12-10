@@ -20,6 +20,7 @@ const UNREVIEWED: PullRequest.PullRequest = {
   headRefName: "ci",
   headRefOid: "abc",
   labels: [],
+  labelEvents: [],
   files: [".github/dependabot.yml"],
   awaitsCodeOwner: false,
   fixCommits: 0,

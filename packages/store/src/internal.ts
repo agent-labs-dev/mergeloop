@@ -40,7 +40,7 @@ export const TABLE_COLUMNS = {
     "at",
     "joined_seq",
   ],
-  label_heads: ["pr", "label", "head_sha", "recorded_at"],
+  label_heads: ["pr", "label", "head_sha", "labelled_at"],
   gh_repo: ["id", "changes", "changed_at", "pruned_below"],
   gh_repo_reads: ["part", "read", "read_at", "value"],
   gh_prs: ["number", "changes", "read", "node", "changed_at"],

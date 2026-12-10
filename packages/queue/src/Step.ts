@@ -150,6 +150,22 @@ export class Pending {
     });
   };
 
+  /** PR `pr`'s head under `label` and when that labelling was, with the step's own writes. */
+  readonly labelling = (
+    pr: PrNumber,
+    label: string,
+  ): Effect.Effect<
+    Option.Option<{ readonly head: string; readonly at: number }>,
+    StoreError,
+    RepoStore
+  > => {
+    const own = this.labelHeads.findLast(([n, l]) => n === pr && l === label);
+    if (own !== undefined) {
+      return Effect.succeed(Option.map(own[2], ([head, at]) => ({ head, at })));
+    }
+    return Effect.flatMap(RepoStore, (s) => s.labelling(pr, label));
+  };
+
   readonly labelHead = (
     pr: PrNumber,
     label: string,
@@ -180,9 +196,9 @@ export class Pending {
   exit(exit: Omit<Extract<Logged, { kind: "exit" }>, "kind">): void {
     this.log.push({ kind: "exit", ...exit });
   }
-  /** `head` under `label`, recorded at `recordedAt`: 0 for a retry mark, which no read clears. */
-  setLabelHead(pr: PrNumber, label: string, head: string, recordedAt = 0): void {
-    this.labelHeads.push([pr, label, Option.some([head, recordedAt])]);
+  /** `head` under `label`, of a labelling at `labelledAt`: 0 for a retry mark. */
+  setLabelHead(pr: PrNumber, label: string, head: string, labelledAt = 0): void {
+    this.labelHeads.push([pr, label, Option.some([head, labelledAt])]);
   }
   clearLabelHead(pr: PrNumber, label: string): void {
     this.labelHeads.push([pr, label, Option.none()]);

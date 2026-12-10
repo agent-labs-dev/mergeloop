@@ -161,6 +161,8 @@ export class State {
   failingCommentsOn: Array<PrNumber> = [];
   /** How many label removals fail next. */
   failingLabelRemovals = 0;
+  /** PRs whose every label write GitHub refuses. */
+  refusingLabelsOn: Array<PrNumber> = [];
   /** How many snapshots fail next, as when GraphQL is rate limited. */
   failingSnapshots = 0;
   /** Whether the next merge never answers: GitHub merges it meanwhile, or not yet. */
@@ -239,6 +241,7 @@ export class State {
       headRefName: branch,
       headRefOid: head,
       labels: [TRIGGER],
+      labelEvents: [],
       files: [],
       awaitsCodeOwner: false,
       stack: Option.none(),
@@ -275,6 +278,34 @@ export class State {
       base = pr.headRefName;
     }
     this.stacks.set(number, [...layers]);
+  }
+
+  /** Each PR's labels as its timeline last noted them. */
+  private readonly noted = new Map<PrNumber, ReadonlyArray<string>>();
+
+  /**
+   * GitHub's timeline of each PR's labels: a label put on or taken off since the last note is an
+   * event at `now`. The harness notes before every call, so an event is timed at the first call
+   * after the change; a frozen read keeps the timeline it had when frozen.
+   */
+  noteLabels(now: number): void {
+    for (const pr of this.prs.values()) {
+      const before = this.noted.get(pr.number) ?? [];
+      const events = [...pr.labelEvents];
+      for (const l of pr.labels) {
+        if (!before.includes(l)) events.push({ kind: "labeled", label: l, at: now });
+      }
+      for (const l of before) {
+        if (!pr.labels.includes(l)) events.push({ kind: "unlabeled", label: l, at: now });
+      }
+      if (events.length !== pr.labelEvents.length) pr.labelEvents = events.slice(-20);
+      this.noted.set(pr.number, [...pr.labels]);
+    }
+  }
+
+  /** When `label` last went on, or came off, PR `number`, as its timeline shows it. */
+  labelTime(number: PrNumber, label: string, kind: "labeled" | "unlabeled"): number | undefined {
+    return this.pr(number).labelEvents.findLast((e) => e.label === label && e.kind === kind)?.at;
   }
 
   pr(number: PrNumber): Pr {
@@ -463,6 +494,8 @@ export class Fake {
   constructor(setup: (s: State) => void = () => {}) {
     this.state = new State();
     setup(this.state);
+    // The labels the PRs start with went on as the run began.
+    this.state.noteLabels(0);
   }
 
   /**
@@ -934,6 +967,9 @@ export class Fake {
       // A PR GitHub has not answers not found; a batch's draft PRs are the fake's own.
       addLabel: (_, number, label) =>
         Effect.suspend((): Effect.Effect<void, GitHubError> => {
+          if (s.refusingLabelsOn.includes(number)) {
+            return fail(`POST /issues/${number}/labels: 422 Unprocessable Entity`);
+          }
           const pr = s.prs.get(number);
           if (pr !== undefined) {
             if (!pr.labels.includes(label)) pr.labels = [...pr.labels, label];
@@ -949,8 +985,8 @@ export class Fake {
         }),
       removeLabel: (_, number, label) =>
         Effect.suspend(() => {
-          if (s.failingLabelRemovals > 0) {
-            s.failingLabelRemovals -= 1;
+          if (s.failingLabelRemovals > 0 || s.refusingLabelsOn.includes(number)) {
+            if (s.failingLabelRemovals > 0) s.failingLabelRemovals -= 1;
             return fail(`DELETE /issues/${number}/labels/${label}: 502 Bad Gateway`);
           }
           // GitHub answers a label the PR does not have, or a PR it has not, with a 404, which

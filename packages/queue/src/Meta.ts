@@ -17,6 +17,8 @@ export const META = {
   requeueAfter: "requeue_after",
   /** Runs started: what a run's id counts from. */
   runs: "runs",
+  /** The trigger label, as the last read of the repo's config named it: the one a pin may be of. */
+  trigger: "trigger",
 } as const;
 
 export const metaNumber = (key: string): Effect.Effect<number, StoreError, RepoStore> =>

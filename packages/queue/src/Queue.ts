@@ -54,6 +54,20 @@ export const OUTBOX = "outbox";
 export const WAKE = "wake";
 export const RESULTS = "results";
 
+/**
+ * Whether `label` may be a pin's: the trigger, as the last read of the repo named it, or any label
+ * before a first read, which the read then sweeps. A retry mark's name never is.
+ */
+const isTrigger = (
+  store: RepoStore["Service"],
+  label: string,
+): Effect.Effect<boolean, StoreError> =>
+  Effect.map(store.meta(META.trigger), (trigger) =>
+    label.startsWith("retry-checks:")
+      ? false
+      : Option.match(trigger, { onNone: () => true, onSome: (t) => t === label }),
+  );
+
 /** How soon a failed entry point's wakeup runs again. */
 const WAKE_RETRY = 15_000;
 
@@ -101,22 +115,32 @@ export class Queue extends Context.Service<
      */
     readonly wake: Effect.Effect<void, StoreError>;
     /**
-     * A person put `label` on fork PR `pr` at `head`, as GitHub's `labeled` webhook tells: the
-     * head a maintainer queued, Rust's `set_label_head` from `webhook.rs`, and when it was
-     * recorded, which `LABEL_LAG` counts from. In one transaction, with a wakeup; no call to GitHub. The server calls it for a fork PR only. A
-     * label named as a retry mark is not recorded: no pin is ever read or cleared as a mark.
+     * A person put `label` on fork PR `pr` at `head`, at `at`, as GitHub's `labeled` webhook tells:
+     * the head a maintainer queued, Rust's `set_label_head` from `webhook.rs`. In one transaction,
+     * with a wakeup; no call to GitHub. Only the trigger label, as the last read of the repo's
+     * config named it, is recorded, and only when its labelling is later than the one recorded:
+     * a delivery out of order never replaces a newer one.
+     *
+     * The caller's contract: call it for a fork PR's every `labeled` delivery, and `unlabeled` for
+     * every `unlabeled` one; pass as `at` the payload's `pull_request.updated_at`, in milliseconds,
+     * which this takes for the labelling's `createdAt` on the PR's timeline; and never write the
+     * table otherwise. Whether a pin stands is asked of the timeline before it counts.
      */
     readonly labeled: (
       pr: PrNumber,
       label: string,
       head: string,
+      at: number,
     ) => Effect.Effect<void, StoreError>;
     /**
-     * A person, or the queue, took `label` off PR `pr`, as GitHub's `unlabeled` webhook tells: the
-     * head recorded when it went on no longer counts. In one transaction, with a wakeup; no call
-     * to GitHub. A label named as a retry mark clears nothing.
+     * `label` came off PR `pr` at `at`, as GitHub's `unlabeled` webhook tells: a pin of a labelling
+     * no later than that is cleared. In one transaction, with a wakeup; no call to GitHub.
      */
-    readonly unlabeled: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
+    readonly unlabeled: (
+      pr: PrNumber,
+      label: string,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
@@ -298,21 +322,30 @@ export class Queue extends Context.Service<
           wake: Effect.flatMap(Clock.currentTimeMillis, (now) =>
             store.transaction(q.armBy(WAKE, now)),
           ),
-          labeled: (pr, label, head) =>
+          labeled: (pr, label, head, at) =>
             Effect.flatMap(Clock.currentTimeMillis, (now) =>
               store.transaction(
                 Effect.gen(function* () {
-                  if (!label.startsWith("retry-checks:"))
-                    yield* store.setLabelHead(pr, label, head, now);
+                  if (yield* isTrigger(store, label)) {
+                    const known = yield* store.labelling(pr, label);
+                    if (Option.isNone(known) || at > known.value.at) {
+                      yield* store.setLabelHead(pr, label, head, at);
+                    }
+                  }
                   yield* q.armBy(WAKE, now);
                 }),
               ),
             ),
-          unlabeled: (pr, label) =>
+          unlabeled: (pr, label, at) =>
             Effect.flatMap(Clock.currentTimeMillis, (now) =>
               store.transaction(
                 Effect.gen(function* () {
-                  if (!label.startsWith("retry-checks:")) yield* store.clearLabelHead(pr, label);
+                  if (yield* isTrigger(store, label)) {
+                    const known = yield* store.labelling(pr, label);
+                    if (Option.isSome(known) && known.value.at <= at) {
+                      yield* store.clearLabelHead(pr, label);
+                    }
+                  }
                   yield* q.armBy(WAKE, now);
                 }),
               ),

@@ -402,6 +402,10 @@ export const check = (s: RepoSettings): Option.Option<string> => {
   if (label === "" || label !== s.label || label.includes(",")) {
     return Option.some("label must be a GitHub label: not empty, no commas, no outer spaces");
   }
+  // The queue keeps its retry marks under `retry-checks:` names, beside the trigger's pins.
+  if (label.startsWith("retry-checks:")) {
+    return Option.some("label must not start with retry-checks:, which MergeLoop keeps for itself");
+  }
   if (s.batch_size === 0) return Option.some("batch_size: 0 merges nothing; 1 is one PR at a time");
   if (!ProviderMod.SUPPORTED.includes(s.agent.provider)) {
     return Option.some(

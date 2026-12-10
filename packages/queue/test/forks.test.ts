@@ -17,7 +17,6 @@ import { type Env, Run } from "./support/Run.ts";
 const MIN = 60_000;
 const PRIORITY = "mergeloop:priority";
 const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
-const LABEL_LAG = Duration.toMillis(Loop.LABEL_LAG);
 const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 const wake = Effect.flatMap(Queue, (q) => q.wake);
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -314,6 +313,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
         yield* TestClock.adjust(PIN_WAIT);
         yield* run.tick();
         expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        yield* TestClock.adjust(MIN);
         run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v1");
         yield* TestClock.adjust(MIN);
@@ -323,29 +323,33 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
     );
   });
 
-  // Rust: a late delivery of an earlier labeling overwrites the newer pin. It merges nothing
-  // unqueued: the PR waits, then leaves as pushed.
-  it.effect("anEarlierLabelingsLateWebhookOverwritesTheNewerPin", () => {
+  // Point 1. The Rust's late delivery of an earlier labelling overwrote the newer pin; here it is
+  // older than the pin recorded, and changes nothing: the newer pin keeps working.
+  it.effect("anEarlierLabellingsLateWebhookLeavesTheNewerPin", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
       Effect.gen(function* () {
+        const first = yield* run.labelTime(1, "labeled");
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [];
+        yield* run.unlabeled(1);
+        yield* TestClock.adjust(MIN);
         push(run, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v1");
-        yield* run.labeled(1, "pr-1-v0");
-        yield* run.tick();
-        yield* TestClock.adjust(PIN_WAIT);
-        yield* run.tick();
-        expect(yield* run.kinds(1)).toEqual(["pushed"]);
-        expect(run.merged()).toEqual([]);
+        // The first labelling's delivery, late.
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, first);
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v1"]);
       }),
     );
   });
 
   // The Rust's pin outlived its label. A maintainer takes the PR out at v0, the `unlabeled`
   // delivery lost; the author pushes v1, the maintainer queues v1, its webhook late; the author
-  // force-pushes v0 back. The Rust's poll found the head at the stale pin and queued v0. Here a
-  // read without the label, `LABEL_LAG` after the pin, cleared it.
+  // force-pushes v0 back. The Rust's poll found the head at the stale pin and queued v0. Here the
+  // PR's timeline shows the label taken off and put on again since that pin's labelling.
   it.effect("aStalePinKeptAfterTheLabelCameOffQueuesTheHeadTakenOut", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -354,7 +358,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
         yield* run.labeled(1, "pr-1-v0");
         // The maintainer takes it out at v0, before any read.
         run.gh.state.pr(1).labels = [];
-        yield* TestClock.adjust(LABEL_LAG);
+        yield* TestClock.adjust(MIN);
         yield* run.drain();
         expect(yield* run.lane()).toEqual([]);
         // The author pushes v1, which the maintainer queues; its webhook is late.
@@ -803,7 +807,7 @@ describe("a fork PR's rules", () => {
 });
 
 describe("a pin counts only while the labelling that made it stands", () => {
-  // Point 2: the `unlabeled` delivery clears the pin at once, inside the lag.
+  // The `unlabeled` delivery clears the pin at once.
   it.effect("theUnlabeledDeliveryClearsThePin", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -814,7 +818,7 @@ describe("a pin counts only while the labelling that made it stands", () => {
         run.gh.state.pr(1).labels = [];
         yield* run.unlabeled(1);
         expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.none());
-        // Labeled again at v1 within the lag, its webhook lost; the author puts v0 back.
+        // Labeled again at v1, its webhook lost; the author puts v0 back.
         push(run, "pr-1-v1");
         run.gh.state.pr(1).labels = [TRIGGER];
         push(run, "pr-1-v0");
@@ -824,10 +828,8 @@ describe("a pin counts only while the labelling that made it stands", () => {
     );
   });
 
-  // Point 2, late: queued at v0, then taken out, labeled again at v1 and v0 put back, all between
-  // two reads and within the lag, both deliveries late. No read saw the label off, so the job
-  // goes on at v0; the deliveries reach it before its merge, and it stops: the head it joined at
-  // is no longer the pin.
+  // Taken out, labeled again at v1 and v0 put back, both deliveries late: the timeline shows the
+  // label off and on again since the pin, so v0 never joins, and nothing merges.
   it.effect("lateDeliveriesStopTheJobBeforeItMergesAStalePin", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     run.gh.state.checks.set("ci", "Pending");
@@ -849,15 +851,15 @@ describe("a pin counts only while the labelling that made it stands", () => {
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
         yield* until(run, 10 * MIN);
-        expect(yield* run.kinds(1)).toContain("unpinned");
         expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([]);
       }),
     );
   });
 
-  // The one case left: both deliveries lost, all within `LABEL_LAG`. Nothing tells the queue the
-  // label was ever off, and no read without it came after the lag.
-  it.effect.fails("bothDeliveriesLostWithinTheLagStillQueueAStalePin", () => {
+  // Point 1 (the last round's residue, V5): taken out and labeled again between two reads, both
+  // deliveries lost. The timeline shows the label taken off and put on again since the pin.
+  it.effect("bothDeliveriesLostBetweenTwoReadsQueueNoStalePin", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     run.gh.state.checks.set("ci", "Pending");
     run.at(10_000, (s) => {
@@ -898,7 +900,7 @@ describe("a pin counts only while the labelling that made it stands", () => {
       Effect.gen(function* () {
         const store = yield* RepoStore;
         // Well into the run: a pin recorded without its time would read as old.
-        yield* TestClock.adjust(2 * LABEL_LAG);
+        yield* TestClock.adjust(2 * PIN_WAIT);
         run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v0");
         for (let i = 0; i < 3; i++) {
@@ -913,9 +915,9 @@ describe("a pin counts only while the labelling that made it stands", () => {
     );
   });
 
-  // Point 3: a stale pin does not survive the label's absence, once a read started `LABEL_LAG`
-  // after it.
-  it.effect("aStalePinDoesNotSurviveTheLabelsAbsence", () => {
+  // Point 3: a pin whose label the timeline shows off and on again does not stand, though no
+  // delivery said so and the row is still there.
+  it.effect("aStalePinDoesNotStandOnceTheTimelineShowsTheLabelOff", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -923,12 +925,17 @@ describe("a pin counts only while the labelling that made it stands", () => {
         const store = yield* RepoStore;
         yield* run.labeled(1, "pr-1-v0");
         run.gh.state.pr(1).labels = [];
-        yield* TestClock.adjust(LABEL_LAG - 1);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.tick();
         expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.some("pr-1-v0"));
-        yield* TestClock.adjust(1);
+        expect(yield* run.lane()).toEqual([]);
+        yield* TestClock.adjust(PIN_WAIT);
         yield* run.tick();
-        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.none());
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.merged()).toEqual([]);
       }),
     );
   });
@@ -939,12 +946,15 @@ describe("a pin counts only while the labelling that made it stands", () => {
     return against(
       run,
       Effect.gen(function* () {
+        const first = yield* run.labelTime(1, "labeled");
+        yield* TestClock.adjust(MIN);
         run.gh.state.pr(1).labels = [];
         yield* run.unlabeled(1);
-        // The labeling before it, delivered late.
-        yield* run.labeled(1, "pr-1-v0");
-        yield* TestClock.adjust(LABEL_LAG);
+        yield* TestClock.adjust(MIN);
+        // The labelling before it, delivered late.
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, first);
         yield* run.tick();
+        yield* TestClock.adjust(MIN);
         // Labeled again at v1, its webhook lost; the author puts v0 back.
         push(run, "pr-1-v1");
         run.gh.state.pr(1).labels = [TRIGGER];

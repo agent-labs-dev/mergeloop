@@ -150,7 +150,9 @@ export class Run {
     args: ReadonlyArray<unknown>,
     call: Effect.Effect<A, E>,
   ) =>
-    Effect.suspend(() => {
+    Effect.flatMap(Clock.currentTimeMillis, (now) => {
+      // GitHub's timeline has each label change before any read after it.
+      this.gh.state.noteLabels(now);
       const n = ++this.calls;
       const hook = this.onCall?.(n, name, args).pipe(Effect.orDie) ?? Effect.void;
       // Read after the hook, which may place a fault on its own call.
@@ -563,14 +565,35 @@ export class Run {
     return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
   }
 
-  /** GitHub's `unlabeled` webhook: `label` came off PR `pr`. */
-  unlabeled(pr: PrNumber, label: string = TRIGGER) {
-    return Effect.flatMap(Queue, (queue) => this.entry(queue.unlabeled(pr, label)));
+  /**
+   * When `label` last changed on PR `pr` as `kind`, its timeline noted now: the time a delivery
+   * of that change carries. A test that delivers late takes it when the change is made.
+   */
+  labelTime(pr: PrNumber, kind: "labeled" | "unlabeled", label: string = TRIGGER) {
+    return Effect.map(Clock.currentTimeMillis, (now) => {
+      this.gh.state.noteLabels(now);
+      return this.gh.state.labelTime(pr, label, kind) ?? now;
+    });
   }
 
-  /** GitHub's `labeled` webhook: `label` went on PR `pr` at `head`. */
-  labeled(pr: PrNumber, head: string, label: string = TRIGGER) {
-    return Effect.flatMap(Queue, (queue) => this.entry(queue.labeled(pr, label, head)));
+  /** GitHub's `unlabeled` webhook: `label` came off PR `pr`, at `at`, by default its last time. */
+  unlabeled(pr: PrNumber, label: string = TRIGGER, at?: number) {
+    const self = this;
+    return Effect.gen(function* () {
+      const when = at ?? (yield* self.labelTime(pr, "unlabeled", label));
+      const queue = yield* Queue;
+      yield* self.entry(queue.unlabeled(pr, label, when));
+    });
+  }
+
+  /** GitHub's `labeled` webhook: `label` went on PR `pr` at `head`, at `at`, by default its last time. */
+  labeled(pr: PrNumber, head: string, label: string = TRIGGER, at?: number) {
+    const self = this;
+    return Effect.gen(function* () {
+      const when = at ?? (yield* self.labelTime(pr, "labeled", label));
+      const queue = yield* Queue;
+      yield* self.entry(queue.labeled(pr, label, head, when));
+    });
   }
 
   /**

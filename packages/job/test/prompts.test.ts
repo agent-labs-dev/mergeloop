@@ -10,7 +10,9 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Markers from "../src/markers.ts";
 import * as Prompts from "../src/prompts.ts";
+import * as Question from "../src/question.ts";
 import * as R from "../src/review.ts";
+import * as Verdicts from "../src/verdicts.ts";
 import type { Verify } from "../src/verify.ts";
 
 const fixture = (name: string) =>
@@ -43,6 +45,8 @@ const orNull = (o: Option.Option<string>) => Option.getOrNull(o);
 const answered = Schema.decodeUnknownSync(Schema.Array(Review.Answered));
 const sentBack = Schema.decodeUnknownSync(Schema.Array(Review.SentBack));
 const depth = Schema.decodeUnknownSync(ReviewSettings.Depth);
+const aFinding = Schema.decodeUnknownSync(Review.Finding);
+const encodeVote = Schema.encodeSync(Review.Vote);
 const option = (v: unknown) => Option.fromNullishOr(v as string | null);
 
 const scope = (v: unknown): R.Scope => {
@@ -131,6 +135,28 @@ const render = (e: Input): unknown => {
         scope: scope(e.scope),
         depth: depth(e.depth),
       });
+    case "question":
+      return Question.questionPrompt({
+        base: str("base"),
+        prTitle: str("title"),
+        finding: aFinding(e.finding),
+        question: str("question"),
+        sentBack: e.sentBack as boolean,
+      });
+    case "verify":
+      return Question.verifyPrompt({
+        base: str("base"),
+        prTitle: str("title"),
+        claim: str("claim"),
+      });
+    case "claim":
+      return Verdicts.claim(aFinding(e.finding));
+    case "lastLine":
+      return orNull(Verdicts.lastLine(str("text")));
+    case "withdraws":
+      return Option.getOrNull(Verdicts.withdraws(str("text")));
+    case "vote":
+      return encodeVote(Verdicts.vote(str("text")));
     default:
       throw new Error(`no renderer for ${e.fn}`);
   }
@@ -242,6 +268,46 @@ describe("the prompts, against the Rust", () => {
         "review/approved/quick/none",
         "review/queue/standard",
       ],
+      "question_prompt: sent back, a human's question; a place, the whole PR": [
+        "question/sent-back",
+        "question/human",
+        "question/whole-pr",
+      ],
+      verify_prompt: ["verify"],
+      "claim: places, the whole PR; values trimmed as Rust trims": [
+        "claim/places",
+        "claim/whole-pr",
+      ],
+      "last_line: none, blank, last, dressed, dressing-only lines after, CRLF, U+0085, U+FEFF": [
+        "lastLine/empty",
+        "lastLine/blank-lines",
+        "lastLine/last",
+        "lastLine/dressed",
+        "lastLine/dressing-only-last",
+        "lastLine/crlf",
+        "lastLine/nel-around",
+        "lastLine/bom-around",
+        "lastLine/tab-inside-dressing",
+      ],
+      "withdraws: withdrawn, intended, stands, not last, none, ASCII case only": [
+        "withdraws/last",
+        "withdraws/intended",
+        "withdraws/stands",
+        "withdraws/not-last",
+        "withdraws/empty",
+        "withdraws/dressed",
+        "withdraws/upper-folds-differ",
+      ],
+      "vote: holds, does not hold, abstains; why before the last line, or none": [
+        "vote/holds",
+        "vote/does-not-hold",
+        "vote/stands",
+        "vote/holds-alone",
+        "vote/starred",
+        "vote/crlf",
+        "vote/non-ascii-case",
+        "vote/upper-folds-differ",
+      ],
     };
     const ids = new Set(inputs.map((e) => e.id));
     for (const [branch, want] of Object.entries(branches)) {
@@ -294,5 +360,68 @@ describe("the markers", () => {
     expect(Markers.gaveUp("MERGEPATROL_GIVE_UP:")).toEqual(Option.some(""));
     expect(Markers.newTitle("MERGEPATROL_RETITLE:")).toEqual(Option.none());
     expect(Markers.gaveUp("")).toEqual(Option.none());
+  });
+});
+
+describe("the verdicts", () => {
+  // `only_a_last_line_that_withdraws_withdraws_and_says_why`
+  it("onlyALastLineThatWithdrawsWithdrawsAndSaysWhy", () => {
+    const w = (a: string) => Option.getOrNull(Verdicts.withdraws(a));
+    expect(w("The caller holds the lock.\n\nVERDICT: withdrawn\n")).toBe("wrong");
+    expect(w("Fine.\n`verdict: withdrawn`")).toBe("wrong");
+    expect(w("It retries forever by design.\nVERDICT: intended")).toBe("intended");
+    expect(w("It still races.\nVERDICT: stands")).toBeNull();
+    expect(w("VERDICT: withdrawn\nBut on second look it races.")).toBeNull();
+    expect(w("")).toBeNull();
+  });
+
+  // `a_vote_is_its_last_line_and_anything_else_abstains`
+  it("aVoteIsItsLastLineAndAnythingElseAbstains", () => {
+    expect(Verdicts.vote("The header reaches it unchecked.\n\nVERDICT: holds\n")).toEqual({
+      verdict: "holds",
+      why: "The header reaches it unchecked.",
+    });
+    expect(Verdicts.vote("A middleware rejects it first.\n`verdict: does not hold`")).toEqual({
+      verdict: "does_not_hold",
+      why: "A middleware rejects it first.",
+    });
+    const second = Verdicts.vote("VERDICT: holds\nBut on second look a middleware stops it.");
+    expect(second.verdict).toBe("abstained");
+    expect(second.why).toContain("second look");
+    expect(Verdicts.vote("").verdict).toBe("abstained");
+    expect(Verdicts.vote("Reached.\n**VERDICT: holds.**").verdict).toBe("holds");
+  });
+
+  // `a_verifier_checks_a_recurring_finding_at_every_place`
+  it("aVerifierChecksARecurringFindingAtEveryPlace", () => {
+    const f = aFinding({
+      kind: "security",
+      title: "The token check compares with ==",
+      file: "src/auth.rs",
+      line: 41,
+      confidence: 70,
+      lean: "change",
+      finding: "f",
+      also_at: [{ file: "src/admin.rs", line: 7 }],
+    });
+    expect(Verdicts.claim(f)).toContain("where: src/auth.rs:41, src/admin.rs:7\n");
+    expect(Verdicts.claim({ ...f, file: Option.none(), also_at: [] })).toContain(
+      "where: the whole PR\n",
+    );
+  });
+
+  it("a vote's why is kept bounded, where the Rust keeps it whole", () => {
+    const long = "a\u0000".repeat(Markers.MAX_MARKER_VALUE);
+    for (const answer of [long, `${long}\nVERDICT: holds`]) {
+      const why = Verdicts.vote(answer).why;
+      expect([...why].length).toBe(Markers.MAX_MARKER_VALUE);
+      expect(why.includes("\u0000")).toBe(false);
+    }
+  });
+
+  it("a verdict after a million blank lines still reads", () => {
+    const answer = `Reached.\nVERDICT: holds${"\n \t".repeat(1_000_000)}`;
+    expect(Verdicts.vote(answer)).toEqual({ verdict: "holds", why: "Reached." });
+    expect(Option.getOrNull(Verdicts.lastLine("`*. ".repeat(100_000)))).toBeNull();
   });
 });

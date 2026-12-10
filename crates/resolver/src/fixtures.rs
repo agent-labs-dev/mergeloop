@@ -6,14 +6,16 @@
 
 use std::path::{Path, PathBuf};
 
-use mergepatrol_core::{Answered, CheckFailure, Depth, SentBack};
+use mergepatrol_core::{Answered, CheckFailure, Depth, Finding, SentBack};
 use serde_json::{Value, json};
 
+use crate::vote::{claim, verify_prompt, vote};
 use crate::{
-    FixRequest, ResolveRequest, ReviewRequest, Scope, Stopped, Verify, answered_section,
-    below_section, checks_section, commit_subject, evidence_section, fix_prompt, gave_up,
-    new_title, panel_section, prompt, report_section, rerun_section, review_prompt, scope_section,
-    sent_back_section, verify_section,
+    FixRequest, QuestionRequest, ResolveRequest, ReviewRequest, Scope, Stopped, Verify,
+    VerifyRequest, answered_section, below_section, checks_section, commit_subject,
+    evidence_section, fix_prompt, gave_up, last_line, new_title, panel_section, prompt,
+    question_prompt, report_section, rerun_section, review_prompt, scope_section,
+    sent_back_section, verify_section, withdraws,
 };
 
 fn dir() -> PathBuf {
@@ -195,6 +197,37 @@ fn render(e: &Value) -> Value {
                 transcript: here,
             }))
         }
+        "question" => {
+            let finding: Finding = serde_json::from_value(e["finding"].clone()).expect("finding");
+            let (base, title, question) = (s(e, "base"), s(e, "title"), s(e, "question"));
+            json!(question_prompt(&QuestionRequest {
+                workdir: here,
+                base: &base,
+                pr_title: &title,
+                finding: &finding,
+                question: &question,
+                sent_back: e["sentBack"].as_bool().expect("sentBack"),
+                transcript: here,
+            }))
+        }
+        "verify" => {
+            let (base, title, claim) = (s(e, "base"), s(e, "title"), s(e, "claim"));
+            json!(verify_prompt(&VerifyRequest {
+                workdir: here,
+                base: &base,
+                pr_title: &title,
+                claim: &claim,
+                transcript: here,
+                within: std::time::Duration::from_secs(1),
+            }))
+        }
+        "claim" => {
+            let finding: Finding = serde_json::from_value(e["finding"].clone()).expect("finding");
+            json!(claim(&finding))
+        }
+        "lastLine" => json!(last_line(&s(e, "text"))),
+        "withdraws" => json!(withdraws(&s(e, "text"))),
+        "vote" => json!(vote(&s(e, "text"))),
         other => panic!("no renderer for {other}"),
     }
 }

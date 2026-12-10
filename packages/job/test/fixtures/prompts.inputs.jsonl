@@ -87,3 +87,63 @@
 {"id":"review/since/deep/ci/below/answered/sent-back","fn":"review","base":"a1b2c3d","title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","body":"","trunk":"main","below":"feat/layer-1","answered":[{"finding":{"title":"Off by one","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Off by one.","file":"src/a.ts","line":12,"also_at":[{"file":"src/b ü.ts","line":null}]},"answer":{"call":"fine"},"by":"ana"},{"finding":{"title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Wörk `${x}` {braces} \\ back\\slash and 「漢字」."},"answer":{"call":"change","note":"use `<=`"},"by":"bo-b"}],"sentBack":[{"finding":{"title":"Resolved, no reply","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Resolved, no reply.","file":"src/a.ts","line":12,"also_at":[{"file":"src/b ü.ts","line":null}]},"reply":"  ","resolved":true},{"finding":{"title":"Resolved, replied","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Resolved, replied."},"reply":"Done in 3f2a.","resolved":true},{"finding":{"title":"Open, no reply","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Open, no reply.","evidence":{"command":"pnpm vitest run a.test.ts","failed":true}},"reply":"","resolved":false},{"finding":{"title":"Open, replied","confidence":80,"lean":"change","finding":"f","suggestion":"Fix Open, replied.","evidence":{"command":"pnpm vitest run a.test.ts","failed":false}},"reply":"﻿It is meant."}],"verify":{"ci":["npm run lint","go test ./..."]},"scope":"whole","depth":"standard"}
 {"id":"review/approved/quick/none","fn":"review","base":"a1b2c3d","title":"feat(queue): keep the lane moving","body":"Fixes #12.\n\n- one","trunk":"main","below":null,"answered":[],"sentBack":[],"verify":"none","scope":{"approved":"b7e0d44"},"depth":"quick"}
 {"id":"review/queue/standard","fn":"review","base":"a1b2c3d","title":"feat(queue): keep the lane moving","body":"Fixes #12.\n\n- one","trunk":"main","below":null,"answered":[],"sentBack":[],"verify":{"configured":["pnpm test","cargo test --workspace"]},"scope":{"queue":["1111111 fix: lint"]},"depth":"standard"}
+{"id":"question/sent-back","fn":"question","base":"a1b2c3d","title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","finding":{"title":"Retries forever","confidence":80,"lean":"change","finding":"It loops.﻿","suggestion":"Fix Retries forever.","file":"src/a.ts","line":12,"also_at":[{"file":"src/b ü.ts","line":null}],"unsure":"Whether it is meant."},"question":"It is by design: see ADR 4.","sentBack":true}
+{"id":"question/human","fn":"question","base":"a1b2c3d","title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","finding":{"title":"Retries forever","confidence":80,"lean":"change","finding":"It loops.﻿","suggestion":"Fix Retries forever.","file":"src/a.ts","line":12,"also_at":[{"file":"src/b ü.ts","line":null}],"unsure":"Whether it is meant."},"question":"It is by design: see ADR 4.","sentBack":false}
+{"id":"question/whole-pr","fn":"question","base":"a1b2c3d","title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","finding":{"title":"All of it","confidence":80,"lean":"change","finding":"f","suggestion":"Fix All of it."},"question":"It is by design: see ADR 4.","sentBack":true}
+{"id":"verify","fn":"verify","base":"a1b2c3d","title":"Wörk `${x}` {braces} \\ back\\slash and 「漢字」","claim":"kind: security\ntitle: t"}
+{"id":"claim/places","fn":"claim","finding":{"title":" Spaced\t","confidence":80,"lean":"change","finding":"It loops.﻿","suggestion":"Fix Retries forever.","file":"src/a.ts","line":12,"also_at":[{"file":"src/b ü.ts","line":null}],"unsure":"Whether it is meant.","kind":"public_api"}}
+{"id":"claim/whole-pr","fn":"claim","finding":{"title":"﻿All of it﻿","confidence":80,"lean":"change","finding":"f","suggestion":"Fix ﻿All of it﻿."}}
+{"id":"lastLine/empty","fn":"lastLine","text":""}
+{"id":"lastLine/blank-lines","fn":"lastLine","text":"\n \n\t\n"}
+{"id":"lastLine/last","fn":"lastLine","text":"The caller holds the lock.\n\nVERDICT: withdrawn\n"}
+{"id":"lastLine/dressed","fn":"lastLine","text":"Fine.\n`verdict: withdrawn`"}
+{"id":"lastLine/starred","fn":"lastLine","text":"Reached.\n**VERDICT: holds.**"}
+{"id":"lastLine/intended","fn":"lastLine","text":"It retries by design.\nVERDICT: intended"}
+{"id":"lastLine/stands","fn":"lastLine","text":"It still races.\nVERDICT: stands"}
+{"id":"lastLine/not-last","fn":"lastLine","text":"VERDICT: withdrawn\nBut on second look it races."}
+{"id":"lastLine/does-not-hold","fn":"lastLine","text":"A middleware rejects it first.\n`verdict: does not hold`"}
+{"id":"lastLine/holds","fn":"lastLine","text":"The header reaches it unchecked.\n\nVERDICT: holds\n"}
+{"id":"lastLine/holds-alone","fn":"lastLine","text":"VERDICT: holds"}
+{"id":"lastLine/dressing-only-last","fn":"lastLine","text":"Reached.\nVERDICT: holds\n**\n` . `"}
+{"id":"lastLine/crlf","fn":"lastLine","text":"Reached.\r\nVERDICT: HOLDS\r\n"}
+{"id":"lastLine/nel-around","fn":"lastLine","text":"Reached.\nVERDICT: holds"}
+{"id":"lastLine/bom-around","fn":"lastLine","text":"Reached.\n﻿VERDICT: holds﻿"}
+{"id":"lastLine/tab-inside-dressing","fn":"lastLine","text":"Reached.\n` VERDICT: holds\t`"}
+{"id":"lastLine/non-ascii-case","fn":"lastLine","text":"Reached.\nVERDİCT: holds"}
+{"id":"lastLine/upper-folds-differ","fn":"lastLine","text":"Reached.\nverdıct: holdſ"}
+{"id":"withdraws/empty","fn":"withdraws","text":""}
+{"id":"withdraws/blank-lines","fn":"withdraws","text":"\n \n\t\n"}
+{"id":"withdraws/last","fn":"withdraws","text":"The caller holds the lock.\n\nVERDICT: withdrawn\n"}
+{"id":"withdraws/dressed","fn":"withdraws","text":"Fine.\n`verdict: withdrawn`"}
+{"id":"withdraws/starred","fn":"withdraws","text":"Reached.\n**VERDICT: holds.**"}
+{"id":"withdraws/intended","fn":"withdraws","text":"It retries by design.\nVERDICT: intended"}
+{"id":"withdraws/stands","fn":"withdraws","text":"It still races.\nVERDICT: stands"}
+{"id":"withdraws/not-last","fn":"withdraws","text":"VERDICT: withdrawn\nBut on second look it races."}
+{"id":"withdraws/does-not-hold","fn":"withdraws","text":"A middleware rejects it first.\n`verdict: does not hold`"}
+{"id":"withdraws/holds","fn":"withdraws","text":"The header reaches it unchecked.\n\nVERDICT: holds\n"}
+{"id":"withdraws/holds-alone","fn":"withdraws","text":"VERDICT: holds"}
+{"id":"withdraws/dressing-only-last","fn":"withdraws","text":"Reached.\nVERDICT: holds\n**\n` . `"}
+{"id":"withdraws/crlf","fn":"withdraws","text":"Reached.\r\nVERDICT: HOLDS\r\n"}
+{"id":"withdraws/nel-around","fn":"withdraws","text":"Reached.\nVERDICT: holds"}
+{"id":"withdraws/bom-around","fn":"withdraws","text":"Reached.\n﻿VERDICT: holds﻿"}
+{"id":"withdraws/tab-inside-dressing","fn":"withdraws","text":"Reached.\n` VERDICT: holds\t`"}
+{"id":"withdraws/non-ascii-case","fn":"withdraws","text":"Reached.\nVERDİCT: holds"}
+{"id":"withdraws/upper-folds-differ","fn":"withdraws","text":"Reached.\nverdıct: holdſ"}
+{"id":"vote/empty","fn":"vote","text":""}
+{"id":"vote/blank-lines","fn":"vote","text":"\n \n\t\n"}
+{"id":"vote/last","fn":"vote","text":"The caller holds the lock.\n\nVERDICT: withdrawn\n"}
+{"id":"vote/dressed","fn":"vote","text":"Fine.\n`verdict: withdrawn`"}
+{"id":"vote/starred","fn":"vote","text":"Reached.\n**VERDICT: holds.**"}
+{"id":"vote/intended","fn":"vote","text":"It retries by design.\nVERDICT: intended"}
+{"id":"vote/stands","fn":"vote","text":"It still races.\nVERDICT: stands"}
+{"id":"vote/not-last","fn":"vote","text":"VERDICT: withdrawn\nBut on second look it races."}
+{"id":"vote/does-not-hold","fn":"vote","text":"A middleware rejects it first.\n`verdict: does not hold`"}
+{"id":"vote/holds","fn":"vote","text":"The header reaches it unchecked.\n\nVERDICT: holds\n"}
+{"id":"vote/holds-alone","fn":"vote","text":"VERDICT: holds"}
+{"id":"vote/dressing-only-last","fn":"vote","text":"Reached.\nVERDICT: holds\n**\n` . `"}
+{"id":"vote/crlf","fn":"vote","text":"Reached.\r\nVERDICT: HOLDS\r\n"}
+{"id":"vote/nel-around","fn":"vote","text":"Reached.\nVERDICT: holds"}
+{"id":"vote/bom-around","fn":"vote","text":"Reached.\n﻿VERDICT: holds﻿"}
+{"id":"vote/tab-inside-dressing","fn":"vote","text":"Reached.\n` VERDICT: holds\t`"}
+{"id":"vote/non-ascii-case","fn":"vote","text":"Reached.\nVERDİCT: holds"}
+{"id":"vote/upper-folds-differ","fn":"vote","text":"Reached.\nverdıct: holdſ"}

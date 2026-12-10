@@ -75,6 +75,12 @@ const place = (f: Review.Finding): string => {
   return places.length === 0 ? "" : ` (${places.join(", ")})`;
 };
 
+/** Where a finding is, alone: `file:line, file`, or the whole PR. */
+export const whereIs = (f: Review.Finding): string => {
+  const places = R.places(f);
+  return places.length === 0 ? "the whole PR" : places.join(", ");
+};
+
 export const answeredSection = (answered: ReadonlyArray<Review.Answered>): string => {
   if (answered.length === 0) return "";
   const items = answered

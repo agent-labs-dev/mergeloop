@@ -24,7 +24,9 @@ const after = (marker: string, text: string): Option.Option<string> => {
   return Option.none();
 };
 
-const bounded = (value: string): string => [...keepable(value)].slice(0, MAX_MARKER_VALUE).join("");
+/** What an agent's answer keeps of any one value: made keepable, cut to `MAX_MARKER_VALUE`. */
+export const bounded = (value: string): string =>
+  [...keepable(value)].slice(0, MAX_MARKER_VALUE).join("");
 
 /** The reason the agent gave up, if its answer says it did: empty when it gave none. */
 export const gaveUp = (text: string): Option.Option<string> =>

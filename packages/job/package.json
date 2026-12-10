@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@mergeloop/core": "workspace:*",
+    "@mergeloop/protocol": "workspace:*",
     "effect": "4.2.1"
   },
   "devDependencies": {

@@ -190,4 +190,53 @@ add(
 );
 add("review/queue/standard", "review", review({ scope: { queue: ["1111111 fix: lint"] } }));
 
+// The question and verify prompts, what a verifier is told a finding claims, and how an answer's
+// last line reads as a verdict.
+const asked = finding("Retries forever", {
+  ...here,
+  unsure: "Whether it is meant.",
+  finding: "\u0085It loops.\ufeff",
+});
+const question = {
+  base: "a1b2c3d",
+  title: odd,
+  finding: asked,
+  question: "It is by design: see ADR 4.",
+};
+add("question/sent-back", "question", { ...question, sentBack: true });
+add("question/human", "question", { ...question, sentBack: false });
+add("question/whole-pr", "question", {
+  ...question,
+  finding: finding("All of it"),
+  sentBack: true,
+});
+add("verify", "verify", { base: "a1b2c3d", title: odd, claim: "kind: security\ntitle: t" });
+add("claim/places", "claim", {
+  finding: { ...asked, kind: "public_api", title: " \u0085Spaced\t" },
+});
+add("claim/whole-pr", "claim", { finding: finding("\ufeffAll of it\ufeff") });
+const answers: ReadonlyArray<[string, string]> = [
+  ["empty", ""],
+  ["blank-lines", "\n \n\t\n"],
+  ["last", "The caller holds the lock.\n\nVERDICT: withdrawn\n"],
+  ["dressed", "Fine.\n`verdict: withdrawn`"],
+  ["starred", "Reached.\n**VERDICT: holds.**"],
+  ["intended", "It retries by design.\nVERDICT: intended"],
+  ["stands", "It still races.\nVERDICT: stands"],
+  ["not-last", "VERDICT: withdrawn\nBut on second look it races."],
+  ["does-not-hold", "A middleware rejects it first.\n`verdict: does not hold`"],
+  ["holds", "The header reaches it unchecked.\n\nVERDICT: holds\n"],
+  ["holds-alone", "VERDICT: holds"],
+  ["dressing-only-last", "Reached.\nVERDICT: holds\n**\n` . `"],
+  ["crlf", "Reached.\r\nVERDICT: HOLDS\r\n"],
+  ["nel-around", "Reached.\n\u0085VERDICT: holds\u0085"],
+  ["bom-around", "Reached.\n\ufeffVERDICT: holds\ufeff"],
+  ["tab-inside-dressing", "Reached.\n` VERDICT: holds\t`"],
+  ["non-ascii-case", "Reached.\nVERDİCT: holds"],
+  ["upper-folds-differ", "Reached.\nverd\u0131ct: hold\u017f"],
+];
+for (const fn of ["lastLine", "withdraws", "vote"]) {
+  for (const [name, text] of answers) add(`${fn}/${name}`, fn, { text });
+}
+
 process.stdout.write(entries.map((e) => `${JSON.stringify(e)}\n`).join(""));

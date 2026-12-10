@@ -1,0 +1,255 @@
+// The review an agent replies with, held to the Rust itself: `fixtures/replies.rust.jsonl` is what
+// the Rust's `parse_review` reads of `fixtures/replies.inputs.jsonl`
+// (`crates/mergepatrol/src/job/fixtures.rs`, which fails while that copy is stale).
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "@effect/vitest";
+import { ReviewOutput } from "@mergeloop/protocol";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Reply from "../src/reply.ts";
+
+const fixture = (name: string) =>
+  readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
+const jsonl = <T>(name: string): Array<T> =>
+  fixture(name)
+    .split("\n")
+    .filter((l) => l !== "")
+    .map((l) => JSON.parse(l) as T);
+
+type Input = { id: string; outcome: "resolved" | Record<string, string>; text: string };
+const inputs = jsonl<Input>("replies.inputs.jsonl");
+const rust = new Map(
+  jsonl<{ id: string; out: unknown }>("replies.rust.jsonl").map((o) => [o.id, o.out]),
+);
+
+const TAGS = {
+  gave_up: "GaveUp",
+  failed: "Failed",
+  over_turns: "OverTurns",
+  timed_out: "TimedOut",
+  unavailable: "Unavailable",
+} as const;
+
+const outcome = (o: Input["outcome"]): Reply.Outcome => {
+  if (o === "resolved") return { _tag: "Resolved" };
+  const [tag, why] = Object.entries(o)[0] as [keyof typeof TAGS, string];
+  return { _tag: TAGS[tag], why };
+};
+
+const encode = Schema.encodeSync(ReviewOutput);
+
+/** What the TypeScript reads of one answer, as the Rust's fixture holds it. */
+const read = (outcome: Reply.Outcome, text: string): unknown =>
+  Result.match(Reply.parseReview(outcome, text), {
+    onSuccess: (review) => ({ ok: JSON.stringify(encode(review)) }),
+    onFailure: (e) => ({ err: Reply.describe(e) }),
+  });
+
+const ok = (text: string) => {
+  const r = Reply.parseReview({ _tag: "Resolved" }, text);
+  if (Result.isFailure(r)) throw new Error(Reply.describe(r.failure));
+  return r.success;
+};
+
+const finding = (title: string, more: Record<string, unknown> = {}) => ({
+  title,
+  confidence: 70,
+  lean: "fine",
+  finding: "f",
+  ...more,
+});
+const review = (findings: Array<unknown>, more: Record<string, unknown> = {}) =>
+  JSON.stringify({ summary: "s", findings, ...more });
+
+describe("parseReview, against the Rust", () => {
+  it("every answer reads as the Rust reads it, byte for byte", () => {
+    expect(inputs.length).toBeGreaterThan(0);
+    for (const e of inputs) {
+      expect(rust.has(e.id), `${e.id}: not in replies.rust.jsonl; run regenerate.sh`).toBe(true);
+      expect(read(outcome(e.outcome), e.text), e.id).toStrictEqual(rust.get(e.id));
+    }
+    expect(rust.size).toBe(inputs.length);
+  });
+
+  it("the TypeScript's reading of the whole set digests as the Rust's copy does", () => {
+    const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+    const ours = inputs
+      .map((e) => `${JSON.stringify({ id: e.id, out: read(outcome(e.outcome), e.text) })}\n`)
+      .join("");
+    expect(sha(ours)).toBe(sha(fixture("replies.rust.jsonl")));
+  });
+
+  // The branches of `parse_review` and `reply_json`, each with an entry that reaches it.
+  it("every branch has an entry", () => {
+    const branches: Record<string, ReadonlyArray<string>> = {
+      "outcome: unavailable, timed out, over turns, failed, gave up": Object.keys(TAGS).map(
+        (t) => `outcome/${t}`,
+      ),
+      "the JSON: alone, in a code block; none, `}` before `{`, `{` alone, empty": [
+        "found/alone",
+        "found/code-block",
+        "not-json/none",
+        "not-json/close-before-open",
+        "not-json/open-only",
+        "not-json/empty",
+      ],
+      "does not parse: syntax, a type, a missing field, a lone surrogate in a value or key": [
+        "no-parse/bad",
+        "no-parse/wrong-type",
+        "no-parse/no-findings",
+        "no-parse/lone-surrogate",
+        "no-parse/lone-surrogate-key",
+        "no-parse/brace-in-prose-before",
+      ],
+      "numbers: a float by its fraction, exponent or -0; out of range; at the bounds": [
+        "no-parse/line-fraction",
+        "no-parse/line-exponent",
+        "no-parse/line-upper-exponent",
+        "no-parse/line-minus-zero",
+        "no-parse/line-negative",
+        "no-parse/line-too-big",
+        "no-parse/line-far-too-big",
+        "parses/line-zero",
+        "parses/line-max",
+        "parses/float-in-an-unknown-key",
+        "no-parse/confidence-256",
+      ],
+      "nesting: 127 deep parses, 128 does not; brackets in strings do not count": [
+        "parses/depth-127",
+        "no-parse/depth-128",
+        "parses/brackets-in-strings",
+      ],
+      "kept: titles trimmed as Rust trims, confidence capped, kind defaulted, settled read": [
+        "kept/no-title-dropped",
+        "kept/confidence-capped",
+        "kept/no-kind-is-other",
+        "kept/stray-settled",
+        "kept/ids-renumbered",
+        "kept/nul",
+        "kept/whole-finding",
+        "parses/duplicate-key",
+        "parses/surrogate-pair",
+      ],
+      "FINDINGS_MAX: over, at, none": ["kept/most-first-of-30", "kept/exactly-25", "kept/none"],
+    };
+    const ids = new Set(inputs.map((e) => e.id));
+    for (const [branch, want] of Object.entries(branches)) {
+      for (const id of want) expect(ids.has(id), `${branch}: ${id}`).toBe(true);
+    }
+  });
+});
+
+describe("parseReview", () => {
+  // `a_review_reads_from_the_agents_json_in_or_out_of_a_code_block`
+  it("aReviewReadsFromTheAgentsJsonInOrOutOfACodeBlock", () => {
+    const text =
+      'Here it is:\n```json\n{"summary": "s", "findings": [{"kind": "security", "title": "t", "file": "a.rs", "line": 3, "confidence": 70, "lean": "fine", "finding": "f"}, {"kind": "other", "title": " ", "confidence": 90, "lean": "fine", "finding": ""}]}\n```';
+    const r = ok(text);
+    expect(r.summary).toBe("s");
+    expect(r.findings.map((f) => f.id)).toEqual(["f1"]);
+    const sure = ok(text.replace('"confidence": 70', '"confidence": 150')).findings[0];
+    expect([sure?.confidence, sure?.kind, sure?.line]).toEqual([100, "security", Option.some(3)]);
+    expect(ok(text.replace('"kind": "security", ', "")).findings[0]?.kind).toBe("other");
+    const err = (o: Reply.Outcome, t: string) =>
+      Result.match(Reply.parseReview(o, t), { onSuccess: () => null, onFailure: (e) => e });
+    expect(err({ _tag: "Resolved" }, "I could not review it.")).toEqual({
+      _tag: "Failed",
+      message: "the agent's review is not JSON",
+    });
+    expect(err({ _tag: "Resolved" }, '{"summary": 1}')).toEqual({
+      _tag: "Failed",
+      message: "the agent's review does not parse",
+    });
+    expect(err({ _tag: "GaveUp", why: "no access" }, text)).toEqual({
+      _tag: "Failed",
+      message: "the agent gave up: no access",
+    });
+    for (const tag of ["Unavailable", "TimedOut", "OverTurns"] as const) {
+      expect(err({ _tag: tag, why: "w" }, text)).toEqual({ _tag: tag, why: "w" });
+    }
+  });
+
+  // `a_nul_an_agent_writes_in_its_json_is_kept_as_u_fffd`, of `reply_json`.
+  it("aNulAnAgentWritesInItsJsonIsKeptAsUFffd", () => {
+    const Reply_ = Schema.Struct({
+      findings: Schema.Array(Schema.Struct({ finding: Schema.String })),
+    });
+    const found = Reply.replyJson(
+      Reply_,
+      { _tag: "Resolved" },
+      '{"findings": [{"file": "a.gz", "line": 1, "finding": "reads \\u0000\\u001f"}]}',
+    );
+    expect(Result.getOrThrow(found).findings[0]?.finding).toBe("reads \uFFFD\u001f");
+  });
+});
+
+describe("parseReview bounds what it keeps, where the Rust keeps it whole", () => {
+  it("cuts every string to STRING_MAX code points, a surrogate pair whole", () => {
+    const long = "😀".repeat(Reply.STRING_MAX + 5);
+    const r = ok(review([finding(long, { checked: [long] })], { summary: long }));
+    expect([...r.summary].length).toBe(Reply.STRING_MAX);
+    expect([...(r.findings[0]?.title ?? "")].length).toBe(Reply.STRING_MAX);
+    expect([...(r.findings[0]?.checked[0] ?? "")].length).toBe(Reply.STRING_MAX);
+    expect(r.summary.isWellFormed()).toBe(true);
+  });
+
+  it("keeps CODE_MAX code lines, PLACES_MAX related and also_at places, VOTES_MAX votes", () => {
+    const n = 1_000;
+    const many = (f: (i: number) => unknown) => Array.from({ length: n }, (_, i) => f(i));
+    const r = ok(
+      review([
+        finding("t", {
+          code: many((i) => ({ number: i, kind: "added", text: "x" })),
+          related: many((i) => ({ file: "a", line: i, why: "w" })),
+          also_at: many((i) => ({ file: "a", line: i })),
+          verified: { needed: 2, votes: many(() => ({ verdict: "holds" })) },
+        }),
+      ]),
+    ).findings[0];
+    expect(r?.code.length).toBe(Reply.CODE_MAX);
+    expect(r?.related.length).toBe(Reply.PLACES_MAX);
+    expect(r?.also_at.length).toBe(Reply.PLACES_MAX);
+    expect(Option.map(r?.verified ?? Option.none(), (v) => v.votes.length)).toEqual(
+      Option.some(Reply.VOTES_MAX),
+    );
+  });
+
+  it("cuts evidence too, within what the store keeps of it", () => {
+    const output = "x".repeat(70 * 1024);
+    const e = ok(review([finding("t", { evidence: { command: "c", output } })])).findings[0]
+      ?.evidence;
+    expect(Option.map(e ?? Option.none(), (v) => v.output.length)).toEqual(
+      Option.some(Reply.STRING_MAX),
+    );
+  });
+});
+
+describe("parseReview on hostile answers", () => {
+  it("a reply nested a million deep fails to parse, without a stack overflow", () => {
+    const deep = `{"summary": "s", "findings": [], "x": ${"[".repeat(1e6)}${"]".repeat(1e6)}}`;
+    expect(read({ _tag: "Resolved" }, deep)).toEqual({ err: "the agent's review does not parse" });
+  });
+
+  it("a hundred thousand findings keep FINDINGS_MAX, the changes first", () => {
+    const findings = Array.from({ length: 100_000 }, (_, i) =>
+      finding(`n${i}`, { lean: i === 99_999 ? "change" : "fine" }),
+    );
+    const r = ok(review(findings));
+    expect(r.findings.length).toBe(Reply.FINDINGS_MAX);
+    expect(r.findings.at(-1)?.title).toBe("n99999");
+  });
+
+  it("brackets in a string past an escaped quote are not nesting", () => {
+    const brackets = "[".repeat(10_000);
+    const text = `{"summary": "\\\\\\"${brackets}", "findings": []}`;
+    expect(ok(text).summary).toBe(`\\"${brackets}`.slice(0, Reply.STRING_MAX));
+  });
+
+  it("a key that names a prototype is only a key", () => {
+    const r = ok('{"summary": "s", "findings": [], "__proto__": {"polluted": true}}');
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+    expect(r.summary).toBe("s");
+  });
+});

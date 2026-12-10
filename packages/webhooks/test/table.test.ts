@@ -305,6 +305,8 @@ describe("the table's rereads, not in the Rust", () => {
 
   it("aRepositoryEventAsksForTheRepository", () => {
     for (const action of [
+      // Made in an installation of all the account's repositories, which no other delivery says.
+      "created",
       "renamed",
       "transferred",
       "deleted",
@@ -314,7 +316,7 @@ describe("the table's rereads, not in the Rust", () => {
     ]) {
       expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual(repo);
     }
-    for (const action of ["archived", "unarchived", "created"]) {
+    for (const action of ["archived", "unarchived"]) {
       expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual([]);
     }
     // By its id alone: a name that does not parse still asks.

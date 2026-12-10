@@ -91,9 +91,12 @@ const SETTINGS_ACTIONS = new Set(["edited", "privatized", "publicized"]);
 
 /**
  * The repository events that ask for the repository's record to be read again: its name, its
- * installation, whether it is there, its default branch and its visibility are all stored.
+ * installation, whether it is there, its default branch and its visibility are all stored. A
+ * repository made in an installation of all the account's repositories is said by `created`
+ * alone.
  */
 const REPOSITORY_REREADS = new Set([
+  "created",
   "renamed",
   "transferred",
   "deleted",

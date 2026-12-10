@@ -1,6 +1,6 @@
 // `Installations`: what discovery reads. Ported from `an_old_name_answers_with_the_name_github_uses_now`
-// and `an_old_name_follows_github_s_redirect_with_the_token` in `crates/github/src/app.rs`, read
-// by id now; the rest are not in the Rust suite and say what they hold.
+// and `an_old_name_follows_github_s_redirect_with_the_token` in `crates/github/src/app.rs`; the
+// rest are not in the Rust suite and say what they hold.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -177,30 +177,8 @@ describe("Installations", () => {
     }),
   );
 
-  it.effect("theInstallationOfARepositoryIsReadByItsIdAsTheApp", () =>
-    Effect.gen(function* () {
-      const read = (answer: Scripted) => {
-        const gh = installations(() => answer);
-        return Effect.map(
-          Effect.provide(
-            Installations.use((i) => i.installationOf(42)),
-            gh.layer,
-          ),
-          (found) => [found, gh] as const,
-        );
-      };
-      const [found, gh] = yield* read([200, "", '{"id":7,"account":{"login":"o"}}']);
-      expect(found).toEqual(Option.some(7));
-      expect(gh.lines()).toEqual(["GET /repositories/42/installation"]);
-      expect(gh.calls.every(isJwt)).toBe(true);
-      expect((yield* read([404, "", "{}"]))[0]).toEqual(Option.none());
-      expect((yield* Effect.flip(read([200, "", "{}"])))._tag).toBe("GitHubFailed");
-      expect((yield* Effect.flip(read([403, "", "{}"])))._tag).toBe("GitHubFailed");
-    }),
-  );
-
-  // Rust: `an_old_name_answers_with_the_name_github_uses_now`, by id: the name GitHub uses now,
-  // not found, and an error.
+  // Rust: `an_old_name_answers_with_the_name_github_uses_now`: the name GitHub uses now, not
+  // found, and an error.
   it.effect("anOldNameAnswersWithTheNameGithubUsesNow", () =>
     Effect.gen(function* () {
       const answers: Array<Scripted> = [
@@ -209,7 +187,7 @@ describe("Installations", () => {
         ...Array.from({ length: 5 }, (): Scripted => [500, "", "{}"]),
       ];
       const gh = installations(() => answers.shift() ?? [599, "", ""]);
-      const read = Installations.use((i) => i.repository(7, 1));
+      const read = Installations.use((i) => i.repository(7, repo("o/old")));
       yield* Effect.gen(function* () {
         expect(yield* read).toEqual({
           repoId: 1,
@@ -239,26 +217,25 @@ describe("Installations", () => {
       ];
       const gh = installations(() => answers.shift() ?? [599, "", ""]);
       const found = yield* Effect.provide(
-        Installations.use((i) => i.repository(7, 1)),
+        Installations.use((i) => i.repository(7, repo("o/old"))),
         gh.layer,
       );
       expect(found.name.toString()).toBe("o/new");
       const gets = gh.calls.filter((c) => c.method === "GET");
-      expect(gets.map((c) => c.path)).toEqual(["/repositories/1", "/repositories/1"]);
+      expect(gets.map((c) => c.path)).toEqual(["/repos/o/old", "/repositories/1"]);
       expect(gets[1]?.token).toBe(TOKEN);
     }),
   );
 
-  it.effect("aRepositoryReadThatAnswersForAnotherIdOrWithoutItsFieldsFails", () =>
+  it.effect("aRepositoryReadWithoutItsFieldsFails", () =>
     Effect.gen(function* () {
       const read = (body: string) =>
         Effect.flip(
           Effect.provide(
-            Installations.use((i) => i.repository(7, 1)),
+            Installations.use((i) => i.repository(7, repo("o/a"))),
             installations(() => [200, "", body]).layer,
           ),
         );
-      expect((yield* read(repoJson(2, "o/a")))._tag).toBe("GitHubFailed");
       expect((yield* read('{"id":1,"node_id":"R_1","full_name":"o/a"}'))._tag).toBe("GitHubFailed");
       expect((yield* read(repoJson(1, "not a name")))._tag).toBe("GitHubFailed");
       expect((yield* read('{"id":1,"full_name":"o/a","private":false}'))._tag).toBe("GitHubFailed");
@@ -272,10 +249,11 @@ describe("Installations", () => {
           ? [200, "", listingPage(150, range(1, 100))]
           : [200, "", listingPage(150, range(101, 50))],
       );
-      const [repos, requests] = yield* Effect.provide(
+      const [listing, requests] = yield* Effect.provide(
         countRequests(Installations.use((i) => i.repositories(7))),
         gh.layer,
       );
+      const repos = listing._tag === "Listed" ? listing.repos : [];
       expect(repos.map((r) => r.repoId)).toEqual(range(1, 150));
       expect(repos[0]).toEqual(listed(1, "o/r1"));
       expect(gh.lines()).toEqual([
@@ -342,25 +320,24 @@ describe("Installations", () => {
           listingPage(100 * (MAX_LISTING_PAGES + 1), range(100 * (page - 1) + 1, 100)),
         ];
       });
-      const e = yield* Effect.flip(
-        Effect.provide(
-          Installations.use((i) => i.repositories(7)),
-          capped.layer,
-        ),
+      // Said at the first page, with its size.
+      const large = yield* Effect.provide(
+        Installations.use((i) => i.repositories(7)),
+        capped.layer,
       );
-      expect(e._tag === "GitHubFailed" && e.reason).toContain("more than 50 pages");
-      expect(capped.calls.filter((c) => c.method === "GET")).toHaveLength(MAX_LISTING_PAGES);
+      expect(large).toEqual({ _tag: "TooLarge", total: 100 * (MAX_LISTING_PAGES + 1) });
+      expect(capped.calls.filter((c) => c.method === "GET")).toHaveLength(1);
     }),
   );
 
   it.effect("anEmptyInstallationIsOneRequest", () =>
     Effect.gen(function* () {
       const gh = installations(() => [200, "", listingPage(0, [])]);
-      const repos = yield* Effect.provide(
+      const listing = yield* Effect.provide(
         Installations.use((i) => i.repositories(7)),
         gh.layer,
       );
-      expect(repos).toEqual([]);
+      expect(listing).toEqual({ _tag: "Listed", repos: [], pages: 1 });
       expect(gh.lines()).toHaveLength(2);
     }),
   );
@@ -383,7 +360,9 @@ describe("Installations", () => {
                 null,
               ],
             },
-            errors: [{ type: "NOT_FOUND", message: "Could not resolve to a node" }],
+            errors: [
+              { type: "NOT_FOUND", path: ["nodes", 4], message: "Could not resolve to a node" },
+            ],
           }),
         ];
       });
@@ -498,8 +477,8 @@ describe("Installations", () => {
           Installations.use((i) =>
             Effect.gen(function* () {
               yield* i.installation(7);
-              const repos = yield* i.repositories(7);
-              return yield* i.configured(7, repos);
+              const listing = yield* i.repositories(7);
+              return yield* i.configured(7, listing._tag === "Listed" ? listing.repos : []);
             }),
           ),
         ),

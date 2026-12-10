@@ -66,6 +66,7 @@ export class Pending {
   private readonly arms: Array<readonly [string, number]> = [];
   private readonly jobs: Array<JobWrite> = [];
   private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
+  private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
   private readonly metas: Array<readonly [string, string]> = [];
   private pruneBefore: Option.Option<number> = Option.none();
 
@@ -251,6 +252,10 @@ export class Pending {
   clearFailing(trunk: string, pr: PrNumber): void {
     this.failing.push([trunk, pr, false]);
   }
+  /** Fork PR `pr` spends `n` of the queue: `QueueStore.spendFork`. */
+  spendFork(pr: PrNumber, labelled: Option.Option<number>, n: number): void {
+    this.spends.push([pr, labelled, n]);
+  }
   setMeta(key: string, value: string): void {
     this.metas.push([key, value]);
   }
@@ -276,6 +281,7 @@ export class Pending {
     this.arms.push(...other.arms);
     this.jobs.push(...other.jobs);
     this.failing.push(...other.failing);
+    this.spends.push(...other.spends);
     this.metas.push(...other.metas);
     const later = (a: Option.Option<number>, b: Option.Option<number>) =>
       Option.isNone(b)
@@ -368,6 +374,7 @@ export class Pending {
             if (on) yield* q.noteFailing(trunk, pr, self.now);
             else yield* q.clearFailing(trunk, pr);
           }
+          for (const [pr, labelled, n] of self.spends) yield* q.spendFork(pr, labelled, n);
           for (const [key, value] of self.metas) yield* store.setMeta(key, value);
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);

@@ -16,7 +16,8 @@ import { type Env, Run, seed } from "./support/Run.ts";
 const SEC = 1_000;
 const MIN = 60_000;
 const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
-const FORK_BOUND = Duration.toMillis(Loop.FORK_JOB_ERRORS_FOR);
+/** Long enough for a fork failing every try to spend `FORK_SPEND`, a poll apart. */
+const SPENT_BY = 12 * MIN;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
 const until = (run: Run, at: number) =>
   run.alarms(
@@ -271,7 +272,7 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     return against(
       run,
       Effect.gen(function* () {
-        yield* until(run, FORK_BOUND + 2 * MIN);
+        yield* until(run, SPENT_BY);
         expect(run.labels(1)).toEqual([FAILED]);
       }),
     );
@@ -291,7 +292,7 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     return against(
       run,
       Effect.gen(function* () {
-        yield* until(run, 3 * MIN + 25 * 60 * MIN + 3 * MIN);
+        yield* until(run, 3 * MIN + 25 * 60 * MIN + SPENT_BY);
         expect(run.labels(1)).toEqual([FAILED]);
       }),
     );
@@ -318,7 +319,7 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
       gh.state.checksOn.set(head, new Map([["ci", "Pending"]]));
       return { result: { kind: "event", event: { kind: "Rebased", head, base: gh.state.trunk } } };
     };
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 12; i++) {
       run.at(i * 2 * MIN + 20 * SEC, (s) => {
         s.retarget(1, "dev");
         return run.webhook();
@@ -331,8 +332,9 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     return against(
       run,
       Effect.gen(function* () {
-        yield* until(run, 15 * MIN);
+        yield* until(run, 24 * MIN);
         expect(run.labels(1)).toEqual([FAILED]);
+        expect(rebases).toBeLessThanOrEqual(Loop.FORK_SPEND / 2);
       }),
     );
   });

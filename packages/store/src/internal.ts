@@ -90,7 +90,7 @@ export const TABLE_COLUMNS = {
   outbox: ["seq", "pr", "op", "replaces", "attempts", "next_at", "at"],
   merged_recently: ["pr", "until"],
   fork_waits: ["pr", "since"],
-  job_errors: ["trunk", "pr", "since"],
+  job_errors: ["trunk", "pr", "since", "spent"],
   sticky_comments: ["pr", "comment_id"],
 } as const;
 

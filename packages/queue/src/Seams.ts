@@ -41,7 +41,7 @@ export class QueueConfig extends Context.Service<
     readonly writeBudget: number;
     /**
      * Whether GitHub delivers webhooks to this MergeLoop, as Rust's `webhooks` reads it: with a
-     * secret, and to https. Without, a fork PR's pin is its head at first sight.
+     * secret, and to https. Without, no fork PR is queued, runs or merges.
      */
     readonly webhooks: boolean;
   }

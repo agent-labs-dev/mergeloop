@@ -236,6 +236,32 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aForksSpendCountsForOneLabellingAndNeverGoesBelowNothing", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const spent = Effect.map(
+        q.forkSpent(1),
+        Option.map((r) => [r.labelled, r.spent]),
+      );
+      // Without a labelling, nothing to add to.
+      yield* q.spendFork(1, Option.none(), 1);
+      expect(yield* q.forkSpent(1)).toEqual(Option.none());
+      yield* q.spendFork(1, Option.some(T0), 1);
+      yield* q.spendFork(1, Option.none(), 1);
+      yield* q.spendFork(1, Option.some(T0), 1);
+      expect(yield* spent).toEqual(Option.some([T0, 3]));
+      // Given back, never below nothing.
+      yield* q.spendFork(1, Option.none(), -5);
+      expect(yield* spent).toEqual(Option.some([T0, 0]));
+      // Another labelling starts it again.
+      yield* q.spendFork(1, Option.some(T0), 4);
+      yield* q.spendFork(1, Option.some(T0 + 9), 1);
+      expect(yield* spent).toEqual(Option.some([T0 + 9, 1]));
+      expect(yield* q.failingSince(FORK_FAILURES, 1)).toEqual(Option.some(T0 + 9));
+      expect(yield* q.pruneFailing(T0 + 1_000_000)).toBe(0);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("aStickyCommentKeepsItsId", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

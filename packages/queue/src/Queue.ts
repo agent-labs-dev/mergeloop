@@ -29,6 +29,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
+  LABEL_QUIET,
   type LoopEnv,
   type LoopError,
   laneFailed,
@@ -40,6 +41,7 @@ import {
   tickStep,
   wakeStep,
 } from "./Loop.ts";
+import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
@@ -334,7 +336,14 @@ export class Queue extends Context.Service<
             Effect.flatMap(Clock.currentTimeMillis, (now) =>
               store.transaction(
                 Effect.gen(function* () {
-                  if (yield* isTrigger(store, label)) {
+                  // A delivery from before its label was renamed or deleted, late or replayed,
+                  // puts back no pin `labelChanged` cleared.
+                  const changed = yield* store.meta(labelChangedKey(label));
+                  const after = Option.match(changed, {
+                    onNone: () => true,
+                    onSome: (u) => at > Number(u),
+                  });
+                  if (after && (yield* isTrigger(store, label))) {
                     const known = yield* store.labelling(pr, label);
                     if (Option.isNone(known) || at > known.value.at) {
                       yield* store.setLabelHead(pr, label, head, at);
@@ -352,8 +361,15 @@ export class Queue extends Context.Service<
             Effect.flatMap(Clock.currentTimeMillis, (now) =>
               store.transaction(
                 Effect.gen(function* () {
+                  // Until `LABEL_QUIET` past now, so a clock behind GitHub's by that much still
+                  // refuses every delivery of a labelling from before the change.
+                  const until = now + Duration.toMillis(LABEL_QUIET);
                   for (const name of names) {
-                    if (!RepoConfig.isRetryMark(name)) yield* store.clearLabel(name);
+                    if (RepoConfig.isRetryMark(name)) continue;
+                    yield* store.clearLabel(name);
+                    const key = labelChangedKey(name);
+                    const was = Number(Option.getOrElse(yield* store.meta(key), () => "0"));
+                    yield* store.setMeta(key, String(Math.max(was, until)));
                   }
                   yield* q.armBy(WAKE, now);
                 }),

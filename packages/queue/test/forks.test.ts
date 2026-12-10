@@ -608,7 +608,11 @@ describe("a fork PR's rules", () => {
     return Effect.gen(function* () {
       const same = yield* ejected(false);
       expect(same.kinds).toContain("ejected");
-      expect(yield* ejected(true)).toEqual(same);
+      // But its comment's last words: a fork labeled again within `LABEL_QUIET` cannot join.
+      const forked = yield* ejected(true);
+      expect({ ...forked, said: "" }).toEqual({ ...same, said: "" });
+      expect(forked.said).toContain("Ejected: required checks failed: ci.");
+      expect(forked.said).toContain("Wait 30 seconds after its label came off");
     });
   });
 
@@ -729,7 +733,7 @@ describe("a fork PR's rules", () => {
         s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
         s.addForkPr(3);
       }),
-    );
+    ).withForksLabeled();
     run.at(MIN, (s) => {
       s.push(3, "pr-3-evil");
       // The sync's read after the drop fails once.
@@ -745,8 +749,10 @@ describe("a fork PR's rules", () => {
         yield* run.alarms(() => run.merged().length > 0, 2_000);
         yield* run.drain();
         expect(run.labels(3)).toEqual([]);
+        // Queued, then dropped for the push: not refused at first sight.
+        expect((yield* run.kinds(3)).slice(0, 2)).toEqual(["enqueued", "pushed"]);
         expect(run.gh.state.comments.filter(([n]) => n === 3).at(-1)?.[1]).toMatch(
-          /^(Dequeued|Left the queue)/,
+          /^Dequeued: new commits were pushed/,
         );
       }),
     );

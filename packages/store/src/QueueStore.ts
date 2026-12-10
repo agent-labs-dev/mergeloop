@@ -188,6 +188,23 @@ export class QueueStore extends Context.Service<
     readonly failingUnder: (
       trunk: string,
     ) => Effect.Effect<ReadonlyArray<{ readonly pr: number; readonly since: number }>, StoreError>;
+    /** What fork PR `pr` has spent of the queue, and for which labelling's time. */
+    readonly forkSpent: (
+      pr: number,
+    ) => Effect.Effect<
+      Option.Option<{ readonly labelled: number; readonly spent: number }>,
+      StoreError
+    >;
+    /**
+     * Fork PR `pr` spends `n` more (less, for a refund, never below 0). With `labelled`, counted
+     * for that labelling: a count of another labelling starts again at `n`. Without, it adds to
+     * the count there is, if any.
+     */
+    readonly spendFork: (
+      pr: number,
+      labelled: Option.Option<number>,
+      n: number,
+    ) => Effect.Effect<void, StoreError>;
     /** Forgets each failure noted before `before`, but a fork's (`FORK_FAILURES`). */
     readonly pruneFailing: (before: number) => Effect.Effect<number, StoreError>;
 
@@ -385,6 +402,30 @@ export class QueueStore extends Context.Service<
             Effect.asVoid,
             wrap("clear a failing job"),
           ),
+        forkSpent: (pr) =>
+          sql<{ since: number; spent: number }>`SELECT since, spent FROM job_errors
+            WHERE trunk = ${FORK_FAILURES} AND pr = ${pr}`.pipe(
+            Effect.map((rows) =>
+              option(rows[0]).pipe(Option.map((r) => ({ labelled: r.since, spent: r.spent }))),
+            ),
+            wrap("read a fork's spend"),
+          ),
+        spendFork: (pr, labelled, n) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr });
+            if (Option.isSome(labelled)) {
+              const at = labelled.value;
+              yield* sql`INSERT INTO job_errors (trunk, pr, since, spent)
+                VALUES (${FORK_FAILURES}, ${pr}, ${at}, ${Math.max(0, n)})
+                ON CONFLICT (trunk, pr) DO UPDATE SET
+                  spent = CASE WHEN since = excluded.since
+                    THEN MAX(0, spent + ${n}) ELSE excluded.spent END,
+                  since = excluded.since`;
+            } else {
+              yield* sql`UPDATE job_errors SET spent = MAX(0, spent + ${n})
+                WHERE trunk = ${FORK_FAILURES} AND pr = ${pr}`;
+            }
+          }).pipe(wrap("count a fork's spend")),
         failingUnder: (trunk) =>
           sql<{ pr: number; since: number }>`SELECT pr, since FROM job_errors
             WHERE trunk = ${trunk} ORDER BY pr`.pipe(

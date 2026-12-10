@@ -21,6 +21,12 @@ export const META = {
   trigger: "trigger",
 } as const;
 
+/**
+ * Until when a `labeled` delivery of `label` is refused, its name renamed or deleted since: the
+ * `label` webhook's time, and `LABEL_QUIET` on. GitHub's names are the same in any case.
+ */
+export const labelChangedKey = (label: string): string => `label_changed:${label.toLowerCase()}`;
+
 export const metaNumber = (key: string): Effect.Effect<number, StoreError, RepoStore> =>
   Effect.map(
     Effect.flatMap(RepoStore, (s) => s.meta(key)),

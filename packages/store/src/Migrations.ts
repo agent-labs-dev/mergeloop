@@ -237,11 +237,14 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
     since INTEGER NOT NULL
   ) STRICT`,
 
-  // Since when the job of a PR has been failing on errors outside it.
+  // Since when the job of a PR has been failing on errors outside it. Under the trunk
+  // `FORK_FAILURES`, a fork PR's spend instead: `since` the time of the labelling it is counted
+  // for, `spent` its jobs started and rebases since.
   `CREATE TABLE job_errors (
     trunk TEXT NOT NULL,
     pr INTEGER NOT NULL,
     since INTEGER NOT NULL,
+    spent INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (trunk, pr)
   ) STRICT`,
 

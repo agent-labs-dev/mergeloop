@@ -75,7 +75,8 @@ const mergingAt = (number: number, prs: ReadonlyArray<number>, top: number, pin:
     );
   });
 
-const AMBIGUOUS = "GitHub's record of its label shows another labelling within seconds of it";
+const AMBIGUOUS =
+  "GitHub's record of its label shows another change to the label within 30 seconds";
 
 describe("point 1: every ask of a merge passes the one screening", () => {
   // N1: a resumed merge whose method GitHub refuses at once asks again only through `mayMerge`.
@@ -805,7 +806,7 @@ describe("the review's surviving mutants", () => {
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        yield* until(run, Duration.toMillis(Loop.FORK_JOB_ERRORS_FOR) + 4 * MIN);
+        yield* until(run, 12 * MIN);
         expect(run.labels(1)).toEqual([FAILED]);
       }),
     );
@@ -929,9 +930,10 @@ describe("this round's own surviving mutants", () => {
     });
   }
 
-  // Without webhooks, a timeline cut off at the trigger's labelling is no labelling to pin.
-  it.effect("withoutWebhooksATimelineCutOffAtTheLabellingPinsNothing", () => {
-    const run = Run.new(new Fake(fork));
+  // A timeline cut off at the trigger's labelling is no labelling to pin: dropped at once, as no
+  // later read mends it.
+  it.effect("aTimelineCutOffAtTheLabellingPinsNothing", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
       Effect.gen(function* () {
@@ -945,12 +947,12 @@ describe("this round's own surviving mutants", () => {
             at: 10 * SEC + i,
           })),
         ];
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, 10 * SEC);
         yield* run.tick();
         expect(yield* run.lane()).toEqual([]);
-        yield* TestClock.adjust(PIN_WAIT);
-        yield* run.tick();
         expect(run.merged()).toEqual([]);
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.lastComment()).toContain("more label changes than MergeLoop reads");
       }),
     );
   });

@@ -44,24 +44,21 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M25 (lo = last.at - LABEL_TIME_LATE): L0 at 8s (at=10s, +2s skew), U at 8s (lost), L1 at 11s (lost)
-  // Real code: lo = min(11s, 10s) - 2s = 8s <= U(8s) -> ambiguous!
-  // M25: lo = 11s - 2s = 9s > U(8s) -> STANDS and MERGES v0!
-  it.effect("M25_plus2sSkewWith3sLaterRelabelRejectedByMinLo", () => {
+  // Kills M25 (lo from the event or the delivery alone): the unlabelling 29s before the
+  // relabelling's event, its delivery 2s late. lo = min(38s, 40s) - 30s = 8s <= U(9s): ambiguous.
+  // From the delivery alone, lo = 10s > 9s, and it stands. Past `LABEL_QUIET`, never inside it.
+  it.effect("M25_theQuietCountsFromTheEarlierOfEventAndDelivery", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
       Effect.gen(function* () {
-        yield* TestClock.adjust(8 * SEC);
-        run.gh.state.pr(1).labelEvents = [{ kind: "labeled", label: TRIGGER, at: 8 * SEC }];
-        yield* run.labeled(1, "pr-1-v0", TRIGGER, 10 * SEC); // +2s late skew (inside LABEL_TIME_LATE)
-        run.gh.state.pr(1).labels = [];
-        yield* run.labelTime(1, "unlabeled"); // U at 8s (lost)
-        yield* TestClock.adjust(3 * SEC); // t = 11s
-        run.gh.state.push(1, "pr-1-v1");
-        run.gh.state.pr(1).labels = [TRIGGER];
-        yield* run.labelTime(1, "labeled"); // L1 at 11s (lost, inside until = 11s!)
-        run.gh.state.push(1, "pr-1-v0");
+        yield* TestClock.adjust(40 * SEC);
+        run.gh.state.pr(1).labelEvents = [
+          { kind: "labeled", label: TRIGGER, at: 5 * SEC },
+          { kind: "unlabeled", label: TRIGGER, at: 9 * SEC },
+          { kind: "labeled", label: TRIGGER, at: 38 * SEC },
+        ];
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, 40 * SEC);
         yield* run.tick();
         yield* TestClock.adjust(PIN_WAIT);
         yield* run.tick();
@@ -109,10 +106,10 @@ describe("distinguishing tests for surviving mutants", () => {
   });
 
   // Kills M30 (pinRefusal omits !pinnedAt(row, entry)):
-  // Active fork (or resumed_merge) gets U_now -> wait 3s -> P1 -> L_now(v1) -> P0 (zero loss, zero lag!).
-  // label_heads now has (v1, t+3s) which STANDS on the timeline, while entry.heads has [v0]!
-  // Without pinnedAt in pinRefusal, v0 MERGES!
-  it.effect("M30_relabelAfter3sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
+  // Active fork (or resumed_merge) gets U_now -> wait 31s, past `LABEL_QUIET` -> P1 -> L_now(v1) ->
+  // P0 (zero loss, zero lag). label_heads now has (v1, t+31s), which stands on the timeline,
+  // while entry.heads has [v0]: without pinnedAt in pinRefusal, v0 merges.
+  it.effect("M30_relabelAfter31sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -140,11 +137,9 @@ describe("distinguishing tests for surviving mutants", () => {
             }),
           ),
         );
-        // Maintainer unlabels at 10s, waits 3s (outside 2s ambiguity window!), author pushes v1,
-        // maintainer relabels at 13s (ALL DELIVERED!), author force-pushes v0 back!
         run.gh.state.pr(1).labels = [];
         yield* run.unlabeled(1);
-        yield* TestClock.adjust(3 * SEC);
+        yield* TestClock.adjust(31 * SEC);
         run.gh.state.push(1, "pr-1-v1");
         run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v1");
@@ -258,9 +253,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M49 (syncLane dequeued clears failing unconditionally): retargeting to `release` at 2m
-  // and back to `main` at 3m must keep `main`'s original `since = 0m` and eject by 6m (not 8m)!
-  it.effect("M49_retargetToReleaseAndBackEjectsAtOriginal5mNot8m", () => {
+  // Kills M49 (syncLane dequeued clears the fork's count): retargeting to `release` at 2m and
+  // back to `main` at 3m keeps what it spent, so it is ejected within `FORK_SPEND`'s tries.
+  it.effect("M49_retargetToReleaseAndBackKeepsWhatItSpent", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -283,13 +278,12 @@ describe("distinguishing tests for surviving mutants", () => {
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
         yield* run.alarms(
-          TestClock.testClockWith((c) =>
-            Effect.succeed(c.currentTimeMillisUnsafe() >= 6 * MIN + 30 * SEC),
-          ),
+          TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe() >= 12 * MIN)),
           5_000,
         );
-        // Must ALREADY be ejected by 6m30s (whereas M49 resets main's clock at 2m/3m -> ejects at 8m+)!
         expect(run.labels(1)).toEqual(["mergeloop:failed"]);
+        const tries = run.rebase.started.filter((id) => id.includes("/1/")).length;
+        expect(tries).toBeLessThanOrEqual(Loop.FORK_SPEND / 2);
       }),
     );
   });

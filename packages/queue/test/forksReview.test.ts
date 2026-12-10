@@ -393,12 +393,12 @@ describe("point 5: nothing the fork's author controls holds a lane past a bound"
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        const bound = 5 * MIN;
-        yield* until(run, bound + 3 * MIN);
+        yield* until(run, 12 * MIN);
         expect(run.labels(1)).toEqual([FAILED]);
         expect(run.merged()).toEqual([2]);
+        // Each try a start and a rebase: `FORK_SPEND` of them, no more.
         const tries = run.rebase.started.filter((id) => id.startsWith("main/1/")).length;
-        expect(tries).toBeLessThanOrEqual(bound / MIN + 2);
+        expect(tries).toBe(Loop.FORK_SPEND / 2);
       }),
     );
   });
@@ -527,7 +527,7 @@ describe("the review's surviving mutants", () => {
   it("theBoundsAreTheRustsOrSaySo", () => {
     expect(Duration.toMillis(Loop.PIN_WAIT)).toBe(5 * MIN);
     expect(Duration.toMillis(Loop.PULL_REF_WAIT)).toBe(30 * SEC);
-    expect(Duration.toMillis(Loop.FORK_JOB_ERRORS_FOR)).toBe(5 * MIN);
+    expect(Loop.FORK_SPEND).toBe(16);
   });
 
   // M19: queued at v0 and published as r1, then labelled again while running: the labelling the
@@ -543,12 +543,20 @@ describe("the review's surviving mutants", () => {
         }),
       ),
     );
-    // Off and on again between two of the job's reads, on again at r1, which the queue published.
+    // Off and on again while no read of the PR goes through, on again at r1, which the queue
+    // published.
+    run.at(2 * MIN - SEC, (s) => {
+      s.failingAlways = ["pullRequest", "snapshot"];
+    });
     run.at(2 * MIN, (s) => {
       s.pr(1).labels = [];
       return Effect.asVoid(run.labelTime(1, "unlabeled"));
     });
-    run.at(2 * MIN + SEC, (s) => {
+    run.at(2 * MIN + 40 * SEC, (s) => {
+      s.failingAlways = [];
+    });
+    // Past `LABEL_QUIET`, so the new labelling stands: it is the pin's head that differs.
+    run.at(2 * MIN + 31 * SEC, (s) => {
       s.pr(1).labels = [TRIGGER];
       return run.labeled(1, "pr-1-r1");
     });

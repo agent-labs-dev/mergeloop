@@ -9,7 +9,7 @@
 // its history where it was made. `repos` is joined only for the name to show. Statistics are
 // computed in SQLite and return a row per group, never per exit.
 import { Lane, ReviewStatus, type Spend, Steps } from "@mergeloop/core";
-import { type StoreError, wrap } from "@mergeloop/store/errors";
+import { StoreError, wrap } from "@mergeloop/store/errors";
 import { DAY_MS, decodeJson, iso, naturals, option } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -21,6 +21,7 @@ import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
 import { boundedList } from "./internal.ts";
 import { type AnswerFact, AnswerFacts, type FindingFact, FindingFacts } from "./Projection.ts";
+import { type Page, pageSize } from "./Workspaces.ts";
 
 /** Which PRs a read counts within the installation: one repo's or all, one author's or all. */
 export interface Slice {
@@ -168,13 +169,6 @@ export interface SpendStats {
   readonly unpriced: number;
 }
 
-/** A group's `percentile_cont(0.5)`, `percentile_cont(0.95)` and `avg`: `null` for no rows. */
-interface Percentiles {
-  readonly p50: number | null;
-  readonly p95: number | null;
-  readonly mean: number | null;
-}
-
 type ExitRowDb = {
   id: number;
   repo_id: number;
@@ -255,7 +249,8 @@ const reviewFact = (row: ReviewRowDb) =>
 /**
  * Postgres's `percentile_cont(p)` of a group of `n` ordered values, from the values `at` the
  * 1-based ranks it reads: `floor` and `ceil` of `p * (n - 1)`, interpolated as `float8_lerp`
- * does, `lo + (pos - floor(pos)) * (hi - lo)`, the one form on either side of 0.5.
+ * does, `lo + (pos - floor(pos)) * (hi - lo)`, the one form on either side of 0.5. A Postgres
+ * build that fuses that multiply and add (arm64) can differ from it in the last digit.
  */
 export const interpolate = (
   n: number,
@@ -330,6 +325,57 @@ export const reviewStats = (reviews: ReadonlyArray<ReviewFact>, days: number): R
   };
 };
 
+/**
+ * The most groups a statistic returns: repositories for `exitStats`, authors for
+ * `developerStats`, the largest first. Each costs one statement of the one batch that reads them
+ * all as one snapshot.
+ */
+export const MAX_GROUPS = 200;
+
+/** Groups, the largest `MAX_GROUPS` of them; `truncated` when there were more. */
+export interface Grouped<A> {
+  readonly rows: ReadonlyArray<A>;
+  readonly truncated: boolean;
+}
+
+/** The most lanes a page of `lanes` holds: a lane may take a Durable Object's 8 MiB. */
+export const MAX_LANES = 5;
+
+/** Where a page of lanes starts: after this repo name and trunk. */
+export interface LaneCursor {
+  readonly repo: string;
+  readonly trunk: string;
+}
+
+/** Where a page of reviews starts: after this review, newest first. */
+export interface ReviewCursor {
+  readonly createdAt: number;
+  readonly repoId: number;
+  readonly reviewId: number;
+}
+
+/** A group's ranks for the percentiles, read in the same statement as its count. */
+type Ranks = {
+  n: number;
+  lo50: number | null;
+  hi50: number | null;
+  lo95: number | null;
+  hi95: number | null;
+};
+
+/** `percentile_cont(p)` of `n` values, from the two that rank at `floor` and `ceil` of `p (n - 1)`. */
+const percentile = (n: number, lo: number | null, hi: number | null, p: number) =>
+  lo === null || hi === null
+    ? null
+    : interpolate(
+        n,
+        new Map([
+          [Math.floor(p * (n - 1)) + 1, lo],
+          [Math.ceil(p * (n - 1)) + 1, hi],
+        ]),
+        p,
+      );
+
 export class History extends Context.Service<
   History,
   {
@@ -349,7 +395,13 @@ export class History extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
     /**
      * Each repo's of the slice, by name, then the slice's together, from `fromDays` ago to
-     * `toDays` ago. The last row is there even with no exits.
+     * `toDays` ago. The last row is there even with no exits, and counts every repo of the slice.
+     * At most `MAX_GROUPS` repos, those with the most exits; `truncated` says others were left out.
+     *
+     * One snapshot: a first read finds the repos, then one batch reads their counts and every
+     * percentile's ranks; if the repos changed between, it reads again (three times at most,
+     * then fails). Cost: each repo's two ranks scan its merged exits in duration order, over all
+     * retained, not just the window's: the time is the index's last column.
      */
     readonly exitStats: (
       installationId: number,
@@ -357,22 +409,30 @@ export class History extends Context.Service<
       fromDays: number,
       toDays: number,
       now: number,
-    ) => Effect.Effect<ReadonlyArray<ExitStats>, StoreError>;
-    /** Each author's in the last `days`, by login. A deleted account's PRs count for none. */
+    ) => Effect.Effect<Grouped<ExitStats>, StoreError>;
+    /**
+     * Each author's in the last `days`, by login; the `MAX_GROUPS` with the most exits, one
+     * snapshot, at the cost `exitStats` states. A deleted account's PRs count for none.
+     *
+     * Limits: a call is three statements and a batch of at most `MAX_GROUPS` + 1; uncapped, the
+     * reviewer measured 20,000 statements for 5,000 developers. Each group's statement counts and
+     * ranks that author's merged exits of every retained day, not only the window's, so a
+     * prolific author over 13 months costs what all their exits do.
+     */
     readonly developerStats: (
       installationId: number,
       slice: Slice,
       days: number,
       now: number,
-    ) => Effect.Effect<ReadonlyArray<DeveloperStats>, StoreError>;
-    /** Of the PRs merged in the last `days`, in the order of `Steps.ALL`. Empty without any. */
+    ) => Effect.Effect<Grouped<DeveloperStats>, StoreError>;
+    /** Of the PRs merged in the last `days`, in the order of `Steps.ALL`, one snapshot. */
     readonly stepStats: (
       installationId: number,
       slice: Slice,
       days: number,
       now: number,
     ) => Effect.Effect<ReadonlyArray<StepStats>, StoreError>;
-    /** The PRs merged on each of the last `days` UTC days, today last. */
+    /** The PRs merged on each of the last `days` UTC days, today last. One statement. */
     readonly mergedByDay: (
       installationId: number,
       slice: Slice,
@@ -382,7 +442,7 @@ export class History extends Context.Service<
     /**
      * The agent runs of the last `days`, summed per model, effort and task: what Rust's
      * `spends` gave the dashboard's `llm_stats` to sum, summed here. With an author, only the
-     * runs on PRs that left the queue: a PR's author is known from its exit.
+     * runs on PRs that left the queue: a PR's author is known from its exit. One statement.
      */
     readonly spendStats: (
       installationId: number,
@@ -390,21 +450,35 @@ export class History extends Context.Service<
       days: number,
       now: number,
     ) => Effect.Effect<ReadonlyArray<SpendStats>, StoreError>;
-    /** The installation's lanes of live repos, by repo name and trunk. */
-    readonly lanes: (installationId: number) => Effect.Effect<ReadonlyArray<SavedLane>, StoreError>;
-    /** The reviews made in the last `days`, newest first. */
+    /**
+     * The installation's lanes of live repos, by repo name and trunk, up to `limit` (at most
+     * `MAX_LANES`) after `after`: each header and its entries from one batch.
+     */
+    readonly lanes: (
+      installationId: number,
+      limit: number,
+      after: Option.Option<LaneCursor>,
+    ) => Effect.Effect<Page<SavedLane, LaneCursor>, StoreError>;
+    /** The reviews made in the last `days`, newest first, a page at a time. */
     readonly reviewsSince: (
       installationId: number,
       days: number,
       now: number,
-    ) => Effect.Effect<ReadonlyArray<ReviewFact>, StoreError>;
-    /** Every review of the PRs first reviewed in the last `days`, newest first. */
+      limit: number,
+      after: Option.Option<ReviewCursor>,
+    ) => Effect.Effect<Page<ReviewFact, ReviewCursor>, StoreError>;
+    /** Every review of the PRs first reviewed in the last `days`, newest first, a page at a time. */
     readonly reviewsOfPrsSince: (
       installationId: number,
       days: number,
       now: number,
-    ) => Effect.Effect<ReadonlyArray<ReviewFact>, StoreError>;
-    /** `reviewStats` of the slice's PRs first reviewed in the last `days`. The author is ignored. */
+      limit: number,
+      after: Option.Option<ReviewCursor>,
+    ) => Effect.Effect<Page<ReviewFact, ReviewCursor>, StoreError>;
+    /**
+     * `reviewStats` of the slice's PRs first reviewed in the last `days`, as one statement. The
+     * author is ignored.
+     */
     readonly reviewStats: (
       installationId: number,
       slice: Slice,
@@ -436,76 +510,69 @@ export class History extends Context.Service<
         });
 
       /**
-       * p50, p95 and the mean of `value` per group of `group` (`NULL`: one group): the count and
-       * mean per group, then each value `percentile_cont` reads, by its rank, as one row. Rows
-       * read stay a few per group whatever its size; the indexes `exits_merged_*` and
-       * `exit_steps_by_step` hold each group's values in order, so a rank costs no sort.
+       * A group's count and the four values `percentile_cont(0.5)` and `(0.95)` read, as one
+       * row: each rank by `LIMIT 1 OFFSET`, its offset counted in the same statement. `from` is
+       * `FROM … WHERE …` over the values, `value` their column; it names the index that holds the
+       * group's values in order (`INDEXED BY`), or SQLite reads the window by time for each rank.
        */
-      const percentiles = (
-        group: string,
-        from: Statement.Fragment,
-        value: string,
-      ): Effect.Effect<Map<string, Percentiles>, unknown> =>
+      const ranks = (from: Statement.Fragment, value: string) => {
+        const v = sql.literal(value);
+        const pos = (p: number) => sql.literal(`${p} * (count(*) - 1)`);
+        const floor = (p: number) => sql`(SELECT CAST(${pos(p)} AS INTEGER) ${from})`;
+        const ceil = (p: number) =>
+          sql`(SELECT CAST(${pos(p)} AS INTEGER) + (${pos(p)} > CAST(${pos(p)} AS INTEGER)) ${from})`;
+        const at = (offset: Statement.Fragment) =>
+          sql`(SELECT ${v} ${from} ORDER BY ${v} LIMIT 1 OFFSET ${offset})`;
+        return sql<Ranks>`SELECT (SELECT count(*) ${from}) AS n,
+          ${at(floor(0.5))} AS lo50, ${at(ceil(0.5))} AS hi50,
+          ${at(floor(0.95))} AS lo95, ${at(ceil(0.95))} AS hi95`;
+      };
+
+      const quantiles = (r: Ranks | undefined) =>
+        r === undefined || r.n === 0
+          ? { p50Secs: Option.none<number>(), p95Secs: Option.none<number>() }
+          : {
+              p50Secs: option(percentile(r.n, r.lo50, r.hi50, 0.5)),
+              p95Secs: option(percentile(r.n, r.lo95, r.hi95, 0.95)),
+            };
+
+      /**
+       * Reads `groups` (its first `MAX_GROUPS + 1` rows, the largest first), then, in one batch,
+       * `groups` again, each group's `rank` statement and `extra`: one snapshot, as long as the
+       * groups read first are the batch's. Three tries, then a failure, rather than numbers
+       * from different moments.
+       */
+      const snapshot = <G extends { readonly g: string | number }>(
+        groups: Statement.Statement<G>,
+        rank: (g: G["g"]) => Statement.Statement<Ranks>,
+        extra: ReadonlyArray<Statement.Statement<object>>,
+      ) =>
         Effect.gen(function* () {
-          const v = sql.literal(value);
-          const g = sql.literal(group);
-          const where = sql`${from} AND ${v} IS NOT NULL`;
-          const groups = yield* sql<{ g: string | number | null; n: number; mean: number }>`
-            SELECT ${g} AS g, count(*) AS n, avg(${v}) AS mean ${where} GROUP BY ${g}`;
-          const wanted = groups.flatMap((row) =>
-            [
-              ...new Set(
-                [0.5, 0.95].flatMap((p) => [
-                  Math.floor(p * (row.n - 1)),
-                  Math.ceil(p * (row.n - 1)),
-                ]),
-              ),
-            ].map((offset) => ({ row, offset })),
-          );
-          const values: Array<number | undefined> = [];
-          // D1 takes a batch of 2,000 statements; 500 leaves room.
-          for (let i = 0; i < wanted.length; i += 500) {
-            const results = yield* batch.run(
-              wanted.slice(i, i + 500).map(({ row, offset }) => {
-                const mine = row.g === null ? sql`1 = 1` : sql`${g} = ${row.g}`;
-                return sql<{ v: number }>`SELECT ${v} AS v ${where} AND ${mine}
-                  ORDER BY ${v} LIMIT 1 OFFSET ${offset}`;
-              }),
-            );
-            for (const r of results) values.push(r[0]?.v);
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const first = yield* groups;
+            const kept = first.slice(0, MAX_GROUPS);
+            const results = (yield* batch.run([
+              groups,
+              ...kept.map((row) => rank(row.g)),
+              ...extra,
+            ])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
+            const again = results[0] as ReadonlyArray<G>;
+            if (JSON.stringify(again.map((r) => r.g)) !== JSON.stringify(first.map((r) => r.g))) {
+              continue;
+            }
+            return {
+              groups: again.slice(0, MAX_GROUPS),
+              truncated: again.length > MAX_GROUPS,
+              ranks: results.slice(1, 1 + kept.length).map((r) => r[0] as Ranks | undefined),
+              extra: results.slice(1 + kept.length),
+            };
           }
-          const at = new Map<string, Map<number, number>>();
-          for (const [i, { row, offset }] of wanted.entries()) {
-            const found = values[i];
-            const key = String(row.g);
-            const m = at.get(key) ?? new Map<number, number>();
-            if (found !== undefined) m.set(offset + 1, found);
-            at.set(key, m);
-          }
-          return new Map(
-            groups.map((row) => {
-              const ranks = at.get(String(row.g)) ?? new Map<number, number>();
-              return [
-                String(row.g),
-                {
-                  p50: interpolate(row.n, ranks, 0.5),
-                  p95: interpolate(row.n, ranks, 0.95),
-                  mean: row.mean,
-                },
-              ] as const;
-            }),
-          );
+          return yield* new StoreError({
+            message: "the history changed under three reads of one statistic",
+          });
         });
 
       const days = (args: Readonly<Record<string, number>>) => naturals(args);
-
-      const reviewsWhere = (extra: Statement.Fragment) =>
-        sql<ReviewRowDb>`SELECT f.repo_id, f.review_id, f.number, f.status, f.answered,
-            f.waited_secs, f.findings, f.answers, f.created_at
-          FROM review_facts f WHERE ${extra}
-          ORDER BY f.created_at DESC, f.repo_id DESC, f.review_id DESC`.pipe(
-          Effect.flatMap((rows) => Effect.forEach(rows, reviewFact)),
-        );
 
       /**
        * `prs`: the PRs first reviewed after `since`, those with a review since and none before,
@@ -517,14 +584,45 @@ export class History extends Context.Service<
         since: number,
         scope: Statement.Fragment,
       ) =>
-        sql`prs AS MATERIALIZED (SELECT DISTINCT g.repo_id, g.number
+        sql`prs AS MATERIALIZED (SELECT DISTINCT g.installation_id, g.repo_id, g.number
             FROM review_facts g INDEXED BY review_facts_by_created
             WHERE g.installation_id = ${installationId} AND g.created_at > ${since} AND ${scope}
               AND NOT EXISTS (SELECT 1 FROM review_facts o
-                WHERE o.installation_id = ${installationId} AND o.repo_id = g.repo_id
+                WHERE o.installation_id = g.installation_id AND o.repo_id = g.repo_id
                   AND o.number = g.number AND o.created_at <= ${since})),
-          f AS MATERIALIZED (SELECT r.* FROM prs JOIN review_facts r ON r.installation_id = ${installationId}
+          f AS MATERIALIZED (SELECT r.* FROM prs JOIN review_facts r
+            ON r.installation_id = prs.installation_id
             AND r.repo_id = prs.repo_id AND r.number = prs.number)`;
+
+      const REVIEW_COLUMNS = sql.literal(`f.repo_id, f.review_id, f.number, f.status, f.answered,
+        f.waited_secs, f.findings, f.answers, f.created_at`);
+
+      const reviewPage = (
+        rows: ReadonlyArray<ReviewRowDb>,
+        limit: number,
+      ): Effect.Effect<Page<ReviewFact, ReviewCursor>, StoreError> =>
+        Effect.gen(function* () {
+          const facts = yield* Effect.forEach(rows.slice(0, limit), reviewFact);
+          const last = rows[limit - 1];
+          return {
+            rows: facts,
+            next:
+              rows.length > limit && last !== undefined
+                ? Option.some({
+                    createdAt: last.created_at,
+                    repoId: last.repo_id,
+                    reviewId: last.review_id,
+                  })
+                : Option.none(),
+          };
+        });
+
+      const reviewsAfter = (after: Option.Option<ReviewCursor>) =>
+        Option.match(after, {
+          onNone: () => sql`1 = 1`,
+          onSome: (c) =>
+            sql`(f.created_at, f.repo_id, f.review_id) < (${c.createdAt}, ${c.repoId}, ${c.reviewId})`,
+        });
 
       return History.of({
         exits: (q, now) =>
@@ -564,89 +662,143 @@ export class History extends Context.Service<
             yield* days({ fromDays, toDays, now });
             const where = sql`${yield* sliced(installationId, slice)}
               AND e.at > ${now - fromDays * DAY_MS} AND e.at <= ${now - toDays * DAY_MS}`;
-            const counts = yield* sql<{
-              repo_id: number;
-              name: string;
-              merged: number;
-              ejected: number;
-              removed: number;
-            }>`SELECT e.repo_id, r.name, sum(e.outcome = 'merged') AS merged,
-                sum(e.outcome = 'ejected') AS ejected,
-                sum(e.outcome IN ${sql.literal(REMOVED)}) AS removed
-              FROM exits e ${sql.literal(NAMED)} WHERE ${where}
-              GROUP BY e.repo_id ORDER BY r.name, e.repo_id`;
-            const merged = sql`FROM exits e WHERE ${where} AND e.outcome = 'merged'`;
-            const byRepo = yield* percentiles("e.repo_id", merged, "e.duration_secs");
-            const all = yield* percentiles("NULL", merged, "e.duration_secs");
-            const p = (q: Percentiles | undefined) => ({
-              p50Secs: option(q?.p50),
-              p95Secs: option(q?.p95),
-            });
-            const sum = (k: "merged" | "ejected" | "removed") =>
-              counts.reduce((n, c) => n + c[k], 0);
-            return [
-              ...counts.map((c) => ({
-                repo: Option.some({ repoId: c.repo_id, name: c.name }),
-                merged: c.merged,
-                ejected: c.ejected,
-                removed: c.removed,
-                ...p(byRepo.get(String(c.repo_id))),
-              })),
-              {
-                repo: Option.none(),
-                merged: sum("merged"),
-                ejected: sum("ejected"),
-                removed: sum("removed"),
-                ...p(all.get("null")),
-              },
+            const counts = sql.literal(`sum(e.outcome = 'merged') AS merged,
+              sum(e.outcome = 'ejected') AS ejected,
+              sum(e.outcome IN ${REMOVED}) AS removed`);
+            const merged = sql`e.outcome = 'merged' AND e.duration_secs IS NOT NULL`;
+            const s = yield* snapshot(
+              sql<{
+                g: number;
+                name: string;
+                merged: number;
+                ejected: number;
+                removed: number;
+              }>`SELECT e.repo_id AS g, r.name, ${counts}
+                FROM exits e ${sql.literal(NAMED)} WHERE ${where}
+                GROUP BY e.repo_id ORDER BY count(*) DESC, e.repo_id LIMIT ${MAX_GROUPS + 1}`,
+              (g) =>
+                ranks(
+                  sql`FROM exits e INDEXED BY exits_merged_by_repo
+                  WHERE ${where} AND ${merged} AND e.repo_id = ${g}`,
+                  "e.duration_secs",
+                ),
+              [
+                sql<{ merged: number | null; ejected: number | null; removed: number | null }>`
+                  SELECT ${counts} FROM exits e WHERE ${where}`,
+                ranks(
+                  sql`FROM exits e INDEXED BY exits_merged WHERE ${where} AND ${merged}`,
+                  "e.duration_secs",
+                ),
+              ],
+            );
+            const [totals, all] = s.extra as unknown as [
+              ReadonlyArray<{
+                merged: number | null;
+                ejected: number | null;
+                removed: number | null;
+              }>,
+              ReadonlyArray<Ranks>,
             ];
+            const repos = s.groups
+              .map((g, i) => ({
+                repo: Option.some({ repoId: g.g, name: g.name }),
+                merged: g.merged,
+                ejected: g.ejected,
+                removed: g.removed,
+                ...quantiles(s.ranks[i]),
+              }))
+              .sort((a, b) => {
+                const x = Option.getOrThrow(a.repo);
+                const y = Option.getOrThrow(b.repo);
+                return x.name < y.name ? -1 : x.name > y.name ? 1 : x.repoId - y.repoId;
+              });
+            const t = totals[0];
+            return {
+              rows: [
+                ...repos,
+                {
+                  repo: Option.none(),
+                  merged: t?.merged ?? 0,
+                  ejected: t?.ejected ?? 0,
+                  removed: t?.removed ?? 0,
+                  ...quantiles(all[0]),
+                },
+              ],
+              truncated: s.truncated,
+            };
           }).pipe(wrap("read exit stats")),
         developerStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
             const where = sql`${yield* sliced(installationId, slice)}
               AND e.author_login IS NOT NULL AND e.at > ${now - n * DAY_MS}`;
-            const rows = yield* sql<{
-              login: string;
-              author: string;
-              merged: number;
-              ejected: number;
-              removed: number;
-            }>`WITH g AS (SELECT e.author_login AS login, max(e.id) AS last,
+            const s = yield* snapshot(
+              sql<{
+                g: string;
+                author: string;
+                merged: number;
+                ejected: number;
+                removed: number;
+              }>`WITH g AS (SELECT e.author_login AS g, max(e.id) AS last, count(*) AS total,
                   sum(e.outcome = 'merged') AS merged, sum(e.outcome = 'ejected') AS ejected,
                   sum(e.outcome IN ${sql.literal(REMOVED)}) AS removed
-                FROM exits e WHERE ${where} GROUP BY e.author_login)
-              SELECT g.login, json_extract(x.summary, '$.author') AS author, g.merged, g.ejected,
+                FROM exits e WHERE ${where} GROUP BY e.author_login
+                ORDER BY total DESC, e.author_login LIMIT ${MAX_GROUPS + 1})
+              SELECT g.g, json_extract(x.summary, '$.author') AS author, g.merged, g.ejected,
                 g.removed
-              FROM g JOIN exits x ON x.id = g.last ORDER BY g.login`;
-            const ps = yield* percentiles(
-              "e.author_login",
-              sql`FROM exits e WHERE ${where} AND e.outcome = 'merged'`,
-              "e.duration_secs",
+              FROM g JOIN exits x ON x.id = g.last ORDER BY g.total DESC, g.g`,
+              (g) =>
+                ranks(
+                  sql`FROM exits e INDEXED BY exits_merged_by_author WHERE ${where}
+                    AND e.outcome = 'merged' AND e.duration_secs IS NOT NULL
+                    AND e.author_login = ${g}`,
+                  "e.duration_secs",
+                ),
+              [],
             );
-            return yield* Effect.forEach(rows, (r) =>
-              Effect.map(decodePerson(r.author), (author) => ({
-                author,
-                merged: r.merged,
-                ejected: r.ejected,
-                removed: r.removed,
-                p50Secs: option(ps.get(r.login)?.p50),
-                p95Secs: option(ps.get(r.login)?.p95),
+            const rows = yield* Effect.forEach(s.groups, (g, i) =>
+              Effect.map(decodePerson(g.author), (author) => ({
+                login: g.g,
+                stats: {
+                  author,
+                  merged: g.merged,
+                  ejected: g.ejected,
+                  removed: g.removed,
+                  ...quantiles(s.ranks[i]),
+                },
               })),
             );
+            rows.sort((a, b) => (a.login < b.login ? -1 : a.login > b.login ? 1 : 0));
+            return { rows: rows.map((r) => r.stats), truncated: s.truncated };
           }).pipe(wrap("read developer stats")),
         stepStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
             // `exit_steps` holds merged exits' only, with their time and author: as `e`.
-            const from = sql`FROM exit_steps e
-              WHERE ${yield* sliced(installationId, slice)} AND e.at > ${now - n * DAY_MS}`;
-            const ps = yield* percentiles("e.step", from, "e.secs");
+            const where = sql`${yield* sliced(installationId, slice)} AND e.at > ${now - n * DAY_MS}`;
+            const s = yield* snapshot(
+              sql<{ g: string; mean: number }>`SELECT e.step AS g, avg(e.secs) AS mean
+                FROM exit_steps e WHERE ${where} GROUP BY e.step ORDER BY e.step`,
+              (g) =>
+                ranks(
+                  sql`FROM exit_steps e INDEXED BY exit_steps_by_step WHERE ${where} AND e.step = ${g}`,
+                  "e.secs",
+                ),
+              [],
+            );
+            const by = new Map(s.groups.map((g, i) => [g.g, { mean: g.mean, r: s.ranks[i] }]));
             return Steps.ALL.flatMap((step) => {
-              const p = ps.get(step);
-              return p === undefined
-                ? []
-                : [{ step, meanSecs: p.mean ?? 0, p50Secs: p.p50 ?? 0, p95Secs: p.p95 ?? 0 }];
+              const got = by.get(step);
+              if (got === undefined || got.r === undefined) return [];
+              const q = quantiles(got.r);
+              return [
+                {
+                  step,
+                  meanSecs: got.mean,
+                  p50Secs: Option.getOrElse(q.p50Secs, () => 0),
+                  p95Secs: Option.getOrElse(q.p95Secs, () => 0),
+                },
+              ];
             });
           }).pipe(wrap("read step stats")),
         mergedByDay: (installationId, slice, n, now) =>
@@ -700,11 +852,24 @@ export class History extends Context.Service<
               unpriced: r.unpriced,
             }));
           }).pipe(wrap("read spend stats")),
-        // One batch: a header and its entries from one version, whatever commits between.
-        lanes: (installationId) =>
+        lanes: (installationId, limit, after) =>
           Effect.gen(function* () {
-            const live = sql`JOIN repos r ON r.installation_id = l.installation_id
-              AND r.repo_id = l.repo_id AND r.gone_at IS NULL`;
+            yield* naturals({ installationId, limit });
+            if (limit < 1 || limit > MAX_LANES) {
+              return yield* new StoreError({
+                message: `a page of ${limit} lanes: 1 to ${MAX_LANES}`,
+              });
+            }
+            const past = Option.match(after, {
+              onNone: () => sql`1 = 1`,
+              onSome: (c) => sql`(r.name, l.trunk) > (${c.repo}, ${c.trunk})`,
+            });
+            // The page's lanes: live repos', not deleted.
+            const page = sql`SELECT l.repo_id, r.name, l.trunk, l.header, l.version
+              FROM lane_views l JOIN repos r ON r.installation_id = l.installation_id
+                AND r.repo_id = l.repo_id AND r.gone_at IS NULL
+              WHERE l.installation_id = ${installationId} AND l.header IS NOT NULL AND ${past}
+              ORDER BY r.name, l.trunk LIMIT ${limit + 1}`;
             const [headers, entries] = yield* batch.run([
               sql<{
                 repo_id: number;
@@ -712,22 +877,25 @@ export class History extends Context.Service<
                 trunk: string;
                 header: string;
                 version: number;
-              }>`SELECT l.repo_id, r.name, l.trunk, l.header, l.version FROM lane_views l ${live}
-                WHERE l.installation_id = ${installationId} AND l.header IS NOT NULL
-                ORDER BY r.name, l.trunk`,
+              }>`${page}`,
               sql<{ repo_id: number; trunk: string; entry: string }>`SELECT x.repo_id, x.trunk,
                   x.entry
-                FROM lane_entries x JOIN lane_views l ON l.installation_id = x.installation_id
-                  AND l.repo_id = x.repo_id AND l.trunk = x.trunk AND l.version = x.version
-                WHERE x.installation_id = ${installationId}
+                FROM (${page}) p JOIN lane_entries x ON x.installation_id = ${installationId}
+                  AND x.repo_id = p.repo_id AND x.trunk = p.trunk AND x.version = p.version
                 ORDER BY x.repo_id, x.trunk, x.position`,
             ]);
             const of = new Map<string, Array<unknown>>();
             for (const e of entries) {
               const key = `${e.repo_id}\u0000${e.trunk}`;
-              of.set(key, [...(of.get(key) ?? []), JSON.parse(e.entry)]);
+              let list = of.get(key);
+              if (list === undefined) {
+                list = [];
+                of.set(key, list);
+              }
+              list.push(JSON.parse(e.entry));
             }
-            return yield* Effect.forEach(headers, (h) =>
+            const kept = headers.slice(0, limit);
+            const lanes = yield* Effect.forEach(kept, (h) =>
               Effect.map(
                 decodeLane({
                   ...JSON.parse(h.header),
@@ -742,26 +910,37 @@ export class History extends Context.Service<
                 }),
               ),
             );
+            const last = kept.at(-1);
+            return {
+              rows: lanes,
+              next:
+                headers.length > limit && last !== undefined
+                  ? Option.some({ repo: last.name, trunk: last.trunk })
+                  : Option.none(),
+            };
           }).pipe(wrap("read lanes")),
-        reviewsSince: (installationId, n, now) =>
+        reviewsSince: (installationId, n, now, limit, after) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
-            return yield* reviewsWhere(
-              sql`f.installation_id = ${installationId} AND f.created_at > ${now - n * DAY_MS}`,
-            );
+            yield* pageSize(limit);
+            const rows = yield* sql<ReviewRowDb>`SELECT ${REVIEW_COLUMNS} FROM review_facts f
+              WHERE f.installation_id = ${installationId} AND f.created_at > ${now - n * DAY_MS}
+                AND ${reviewsAfter(after)}
+              ORDER BY f.created_at DESC, f.repo_id DESC, f.review_id DESC LIMIT ${limit + 1}`;
+            return yield* reviewPage(rows, limit);
           }).pipe(wrap("read reviews")),
-        reviewsOfPrsSince: (installationId, n, now) =>
+        reviewsOfPrsSince: (installationId, n, now, limit, after) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
+            yield* pageSize(limit);
             const rows = yield* sql<ReviewRowDb>`WITH ${ofPrsFirstReviewedSince(
               installationId,
               now - n * DAY_MS,
               sql`1 = 1`,
             )}
-              SELECT f.repo_id, f.review_id, f.number, f.status, f.answered, f.waited_secs,
-                f.findings, f.answers, f.created_at
-              FROM f ORDER BY f.created_at DESC, f.repo_id DESC, f.review_id DESC`;
-            return yield* Effect.forEach(rows, reviewFact);
+              SELECT ${REVIEW_COLUMNS} FROM f WHERE ${reviewsAfter(after)}
+              ORDER BY f.created_at DESC, f.repo_id DESC, f.review_id DESC LIMIT ${limit + 1}`;
+            return yield* reviewPage(rows, limit);
           }).pipe(wrap("read reviews of PRs")),
         reviewStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
@@ -775,80 +954,75 @@ export class History extends Context.Service<
                   slice.within.value,
                 )}))`
               : sql`1 = 1`;
-            // Each PR's reviews up to its first approval: `included`.
-            const included = sql`WITH ${ofPrsFirstReviewedSince(
+            // Each PR's reviews up to its first approval, `included`, evaluated once.
+            const [s] = yield* sql<{
+              prs: number;
+              passed: number | null;
+              first_review: number | null;
+              one_round: number | null;
+              five_plus: number | null;
+              total: number | null;
+              asked_prs: number | null;
+              answered: number | null;
+              outcomes: string | null;
+              wait: number | null;
+            }>`WITH ${ofPrsFirstReviewedSince(
               installationId,
               now - n * DAY_MS,
               sql`${scope} AND ${within}`,
             )},
-              cut AS (SELECT repo_id, number, min(CASE WHEN status = 'approved' THEN review_id END)
-                AS approved FROM f GROUP BY repo_id, number),
-              included AS (SELECT f.*, cut.approved FROM f JOIN cut USING (repo_id, number)
-                WHERE cut.approved IS NULL OR f.review_id <= cut.approved)`;
-            const [prs] = yield* sql<{
-              prs: number;
-              passed: number;
-              first_review: number;
-              one_round: number;
-              five_plus: number;
-              total: number;
-              asked_prs: number;
-              answered: number;
-            }>`${included},
-              per_pr AS (SELECT approved IS NOT NULL AS passed,
+              cut AS MATERIALIZED (SELECT repo_id, number,
+                  min(CASE WHEN status = 'approved' THEN review_id END) AS approved
+                FROM f GROUP BY repo_id, number),
+              included AS MATERIALIZED (SELECT f.*, cut.approved FROM f
+                JOIN cut USING (repo_id, number)
+                WHERE cut.approved IS NULL OR f.review_id <= cut.approved),
+              per_pr AS MATERIALIZED (SELECT approved IS NOT NULL AS passed,
                   sum(status IN ('changes', 'asks', 'failed')) + 1 AS n,
                   max(status IN ('asks', 'failed') OR answered = 1) AS asked,
                   sum(answered) AS answered
-                FROM included GROUP BY repo_id, number)
-              SELECT count(*) AS prs, coalesce(sum(passed), 0) AS passed,
-                coalesce(sum(passed AND n = 1), 0) AS first_review,
-                coalesce(sum(passed AND n <= 2), 0) AS one_round,
-                coalesce(sum(passed AND n >= 5), 0) AS five_plus,
-                coalesce(sum(CASE WHEN passed THEN n ELSE 0 END), 0) AS total,
-                coalesce(sum(asked), 0) AS asked_prs, coalesce(sum(answered), 0) AS answered
+                FROM included GROUP BY repo_id, number),
+              waits AS (SELECT waited_secs AS w,
+                  row_number() OVER (ORDER BY waited_secs) - 1 AS i, count(*) OVER () AS c
+                FROM included WHERE waited_secs IS NOT NULL)
+              SELECT count(*) AS prs, sum(passed) AS passed,
+                sum(passed AND n = 1) AS first_review, sum(passed AND n <= 2) AS one_round,
+                sum(passed AND n >= 5) AS five_plus,
+                sum(CASE WHEN passed THEN n ELSE 0 END) AS total,
+                sum(asked) AS asked_prs, sum(answered) AS answered,
+                (SELECT json_group_object(coalesce(outcome, 'open'), k) FROM (
+                  SELECT json_extract(j.value, '$.outcome') AS outcome, count(*) AS k
+                  FROM included, json_each(included.findings) j
+                  WHERE json_extract(j.value, '$.lean') = 'change'
+                    AND (json_extract(j.value, '$.sentBack') OR json_extract(j.value, '$.withdrawn')
+                      OR json_extract(j.value, '$.asked'))
+                  GROUP BY outcome)) AS outcomes,
+                (SELECT w FROM waits WHERE i = c / 2) AS wait
               FROM per_pr`;
-            const outcomes = yield* sql<{ outcome: string | null; n: number }>`${included}
-              SELECT json_extract(j.value, '$.outcome') AS outcome, count(*) AS n
-              FROM included, json_each(included.findings) j
-              WHERE json_extract(j.value, '$.lean') = 'change'
-                AND (json_extract(j.value, '$.sentBack') OR json_extract(j.value, '$.withdrawn')
-                  OR json_extract(j.value, '$.asked'))
-              GROUP BY outcome`;
-            const [wait] = yield* sql<{ w: number }>`${included},
-              w AS (SELECT waited_secs AS w, row_number() OVER (ORDER BY waited_secs) - 1 AS i,
-                count(*) OVER () AS n FROM included WHERE waited_secs IS NOT NULL)
-              SELECT w FROM w WHERE i = n / 2`;
             const changes = { fixed: 0, wrong: 0, intended: 0, dismissed: 0, open: 0 };
-            for (const o of outcomes) {
-              const k = (o.outcome ?? "open") as keyof typeof changes;
-              if (k in changes) changes[k] += o.n;
+            for (const [k, v] of Object.entries(
+              JSON.parse(s?.outcomes ?? "{}") as Record<string, number>,
+            )) {
+              if (k in changes) changes[k as keyof typeof changes] += v;
             }
-            const s = prs ?? {
-              prs: 0,
-              passed: 0,
-              first_review: 0,
-              one_round: 0,
-              five_plus: 0,
-              total: 0,
-              asked_prs: 0,
-              answered: 0,
-            };
+            const prs = s?.prs ?? 0;
+            const passed = s?.passed ?? 0;
             return {
               days: n,
-              prs: s.prs,
+              prs,
               changes,
               rounds: {
-                passed: s.passed,
-                firstReview: s.first_review,
-                oneRound: s.one_round,
-                fivePlus: s.five_plus,
-                meanReviews: s.passed > 0 ? Option.some(s.total / s.passed) : Option.none(),
-                notPassed: s.prs - s.passed,
+                passed,
+                firstReview: s?.first_review ?? 0,
+                oneRound: s?.one_round ?? 0,
+                fivePlus: s?.five_plus ?? 0,
+                meanReviews: passed > 0 ? Option.some((s?.total ?? 0) / passed) : Option.none(),
+                notPassed: prs - passed,
               },
               humans: {
-                askedPrs: s.asked_prs,
-                answered: s.answered,
-                waitP50Secs: option(wait?.w),
+                askedPrs: s?.asked_prs ?? 0,
+                answered: s?.answered ?? 0,
+                waitP50Secs: option(s?.wait),
               },
             } satisfies ReviewStats;
           }).pipe(wrap("read review stats")),

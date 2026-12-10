@@ -7,7 +7,11 @@
 // - Events and exits are keyed by the repository's own `seq`, and a replayed row changes nothing.
 // - Lanes and review facts carry a `version` the writer keeps per repository, that only grows,
 //   across a lane's deletion and re-creation too. A row lands only with a higher version than the
-//   stored one; a deleted lane is a tombstone with its own version.
+//   stored one; an equal one changes nothing; a deleted lane is a tombstone with its own version.
+// - A row is accepted only for an installation that has a `repos` row of its repository, live
+//   or former, so a write still draining after a transfer lands with the installation that made
+//   it. Any other row is refused with `retry: true`: not yet, as the repository's row is written
+//   first, never "never".
 import { Lane, Review, ReviewStatus, Spend, Steps } from "@mergeloop/core";
 import { type StoreError, wrap } from "@mergeloop/store/errors";
 import { bit, naturals, utf8Bytes } from "@mergeloop/store/internal";
@@ -19,7 +23,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
-import { chunksOf, cutText, LIST_BYTES, MAX_VALUE_BYTES, rowFits } from "./internal.ts";
+import { chunksOf, cutText, LIST_BYTES, MAX_VALUE_BYTES, recordFits } from "./internal.ts";
 
 /** What the review statistics read of one finding. */
 export const FindingFact = Schema.Struct({
@@ -74,12 +78,13 @@ export interface ExitRow extends Keyed {
   readonly at: number;
 }
 
-/** A lane as its object saved it; `None` once deleted. */
+/** A lane as its object saved it; `None` once deleted. `at`: when it was saved or deleted. */
 export interface LaneRow extends Keyed {
   readonly _tag: "Lane";
   readonly trunk: string;
   readonly lane: Option.Option<Lane.Lane>;
   readonly version: number;
+  readonly at: number;
 }
 
 /** What the statistics read of one review. */
@@ -98,10 +103,14 @@ export interface ReviewRow extends Keyed {
 
 export type ProjectionRow = EventRow | ExitRow | LaneRow | ReviewRow;
 
-/** A row `apply` would not write, by its index in the rows given, and why. */
+/**
+ * A row `apply` would not write, by its index in the rows given, and why. `retry`: it may land
+ * later (its repository is not known in its installation yet); otherwise it never will.
+ */
 export interface Refused {
   readonly index: number;
   readonly reason: string;
+  readonly retry: boolean;
 }
 
 export interface Applied {
@@ -123,7 +132,7 @@ const answersObject = toObject(AnswerFacts, "answers");
 
 /** A row's encoding: its JSON (an array, read by position), for one statement of its kind. */
 interface Encoded {
-  readonly kind: "events" | "exits" | "steps" | "reviews";
+  readonly kind: "events" | "exits" | "reviews";
   readonly json: string;
 }
 
@@ -142,8 +151,9 @@ const bindable = (json: string, what: string) => {
     : Effect.succeed(json);
 };
 
-const fits = (table: string, columns: number, texts: ReadonlyArray<string | null>) =>
-  rowFits(table, columns, texts).pipe(Effect.mapError((e) => e.message));
+const fits: typeof recordFits = (table, written) => recordFits(table, written);
+const reason = <A>(self: Effect.Effect<A, { readonly message: string }>) =>
+  Effect.mapError(self, (e) => e.message);
 
 const ids = (args: Readonly<Record<string, number>>) =>
   naturals(args).pipe(Effect.mapError((e) => e.message));
@@ -151,7 +161,7 @@ const ids = (args: Readonly<Record<string, number>>) =>
 const STATUSES: ReadonlyArray<string> = ReviewStatus.ReviewStatus.literals;
 
 /** The row's encoding, or why it is refused. */
-const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | EncodedLane, string> =>
+const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string> =>
   Effect.gen(function* () {
     yield* ids({ installationId: row.installationId, repoId: row.repoId });
     const key = [row.installationId, row.repoId];
@@ -163,7 +173,9 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
         const spend = Option.getOrNull(Spend.parse(row.kind, row.message));
         const model = spend === null ? null : Option.getOrNull(spend.model);
         const effort = spend === null ? null : Option.getOrNull(spend.effort);
-        yield* fits("events", 14, [row.kind, message, model, effort]);
+        yield* reason(
+          fits("events", { kind: row.kind, message, task: spend?.task ?? null, model, effort }),
+        );
         const json = yield* bindable(
           JSON.stringify([
             ...key,
@@ -181,7 +193,7 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
           ]),
           "event",
         );
-        return [{ kind: "events", json }];
+        return { kind: "events", json };
       }
       case "Exit": {
         yield* ids({ seq: row.seq, pr: row.pr, at: row.at });
@@ -197,15 +209,17 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
         const duration = Option.getOrNull(Option.map(row.enqueuedAt, (e) => (row.at - e) / 1000));
         const head = Option.getOrNull(row.head);
         const stepsObject = steps === undefined ? null : { ...steps };
-        yield* fits("exits", 15, [
-          row.trunk,
-          row.outcome,
-          detail,
-          JSON.stringify(summary),
-          author,
-          stepsObject === null ? null : JSON.stringify(stepsObject),
-          head,
-        ]);
+        yield* reason(
+          fits("exits", {
+            trunk: row.trunk,
+            outcome: row.outcome,
+            detail,
+            summary: JSON.stringify(summary),
+            author_login: author,
+            steps: stepsObject === null ? null : JSON.stringify(stepsObject),
+            head,
+          }),
+        );
         const json = yield* bindable(
           JSON.stringify([
             ...key,
@@ -224,33 +238,23 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
           ]),
           "exit",
         );
-        // Only a merged exit's steps are counted.
-        const stepRows: Array<Encoded> = Steps.ALL.flatMap((step) => {
-          const secs = steps?.[step];
-          return secs === undefined || row.outcome !== "merged"
-            ? []
-            : [
-                {
-                  kind: "steps" as const,
-                  json: JSON.stringify([...key, row.seq, step, secs, row.at, author]),
-                },
-              ];
-        });
-        return [{ kind: "exits", json }, ...stepRows];
+        return { kind: "exits", json };
       }
       case "Lane": {
-        yield* ids({ version: row.version });
-        yield* fits("lane_views", 5, [row.trunk]);
-        if (Option.isNone(row.lane)) return { row, header: null, entries: [] };
+        yield* ids({ version: row.version, at: row.at });
+        if (Option.isNone(row.lane)) {
+          yield* reason(fits("lane_views", { trunk: row.trunk, header: null, writer: "" }));
+          return { row, header: null, entries: [] };
+        }
         const { entries, ...header } = (yield* laneObject(row.lane.value)) as {
           entries: ReadonlyArray<unknown>;
         };
         const headerJson = JSON.stringify(header);
-        yield* fits("lane_views", 5, [row.trunk, headerJson]);
+        yield* reason(fits("lane_views", { trunk: row.trunk, header: headerJson, writer: "" }));
         const encoded: Array<string> = [];
         for (const [position, entry] of entries.entries()) {
           const json = JSON.stringify([position, entry]);
-          yield* fits("lane_entries", 6, [row.trunk, json]);
+          yield* reason(fits("lane_entries", { trunk: row.trunk, entry: json }));
           encoded.push(yield* bindable(json, "lane entry"));
         }
         return { row, header: headerJson, entries: encoded };
@@ -264,11 +268,13 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
         }
         const findings = yield* findingsObject(row.findings);
         const answers = yield* answersObject(row.answers);
-        yield* fits("review_facts", 11, [
-          row.status,
-          JSON.stringify(findings),
-          JSON.stringify(answers),
-        ]);
+        yield* reason(
+          fits("review_facts", {
+            status: row.status,
+            findings: JSON.stringify(findings),
+            answers: JSON.stringify(answers),
+          }),
+        );
         const json = yield* bindable(
           JSON.stringify([
             ...key,
@@ -284,7 +290,7 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
           ]),
           "review",
         );
-        return [{ kind: "reviews", json }];
+        return { kind: "reviews", json };
       }
     }
   });
@@ -293,15 +299,56 @@ const encode = (row: ProjectionRow): Effect.Effect<ReadonlyArray<Encoded> | Enco
 const columns = (n: number) =>
   Array.from({ length: n }, (_, i) => `json_extract(value, '$[${i}]')`).join(", ");
 
+/**
+ * How large one batch of `apply` gets. D1 documents no limit on a batch's statements or bytes,
+ * only that each statement is held to the per-statement limits, that a batch of 2,000 statements
+ * runs, and that the whole batch call must finish in 30 seconds
+ * (developers.cloudflare.com/d1/platform/limits): these stay well within what it shows working.
+ */
+export const BATCH_STATEMENTS = 500;
+export const BATCH_BYTES = 8 * 1024 * 1024;
+
+/** Statements that must commit together, and the bytes they bind. */
+interface Unit {
+  readonly statements: ReadonlyArray<Statement.Statement<object>>;
+  readonly bytes: number;
+}
+
+/** Units packed into batches of at most `BATCH_STATEMENTS` and `BATCH_BYTES`; a larger unit alone. */
+const batches = (units: ReadonlyArray<Unit>): Array<Array<Statement.Statement<object>>> => {
+  const out: Array<Array<Statement.Statement<object>>> = [];
+  let run: Array<Statement.Statement<object>> = [];
+  let bytes = 0;
+  for (const u of units) {
+    if (
+      run.length > 0 &&
+      (run.length + u.statements.length > BATCH_STATEMENTS || bytes + u.bytes > BATCH_BYTES)
+    ) {
+      out.push(run);
+      run = [];
+      bytes = 0;
+    }
+    run.push(...u.statements);
+    bytes += u.bytes;
+  }
+  if (run.length > 0) out.push(run);
+  return out;
+};
+
 export class Projection extends Context.Service<
   Projection,
   {
     /**
-     * Checks each row, then writes every row that passed, of any kinds, in one batch: all of
-     * them or none. A row that does not pass (a bad id, status or step time, a row past the size
-     * limit) is returned with why, and keeps no other row from being written: a writer retrying
-     * its outbox in order is never stuck behind it. Each statement binds at most `LIST_BYTES` of
-     * rows (a larger row alone), so no batch passes the parameter limit however many it holds.
+     * Checks each row, then writes every row that passed. A row that does not pass (a bad id,
+     * status or step time, a row past the size limit, a repository its installation does not
+     * know) is returned with why, and keeps no other row from being written: a writer retrying
+     * its outbox in order is never stuck behind it.
+     *
+     * Rows go in batches of at most `BATCH_STATEMENTS` statements and `BATCH_BYTES` bound bytes,
+     * each statement binding at most `LIST_BYTES` of rows. What must commit together does: a
+     * lane's header with all its entries, an exit with its steps. Rows of separate batches commit
+     * separately: as each row is idempotent, a writer that retries after a failure writes again
+     * only what is missing.
      */
     readonly apply: (rows: ReadonlyArray<ProjectionRow>) => Effect.Effect<Applied, StoreError>;
   }
@@ -313,83 +360,133 @@ export class Projection extends Context.Service<
       const batch = yield* Batch;
       const chunks = (rows: ReadonlyArray<string>) =>
         chunksOf(rows, utf8Bytes, LIST_BYTES).map((run) => `[${run.join(",")}]`);
+      /** The row's repository is known in its installation: its first two elements. */
+      const known = sql.literal(`EXISTS (SELECT 1 FROM repos r
+        WHERE r.installation_id = json_extract(value, '$[0]')
+          AND r.repo_id = json_extract(value, '$[1]'))`);
 
-      const laneStatements = (l: EncodedLane): Array<Statement.Statement<object>> => {
-        const { installationId, repoId, trunk, version } = l.row;
+      const laneUnit = (l: EncodedLane): Unit => {
+        const { installationId, repoId, trunk, version, at } = l.row;
+        const token = crypto.randomUUID();
         const key = sql`installation_id = ${installationId} AND repo_id = ${repoId}
           AND trunk = ${trunk}`;
-        const stored = sql`(SELECT version FROM lane_views WHERE ${key})`;
-        return [
-          sql`INSERT INTO lane_views (installation_id, repo_id, trunk, header, version)
-            VALUES (${installationId}, ${repoId}, ${trunk}, ${l.header}, ${version})
-            ON CONFLICT (installation_id, repo_id, trunk) DO UPDATE SET header = excluded.header,
-              version = excluded.version
-            WHERE excluded.version > lane_views.version`,
-          sql`DELETE FROM lane_entries WHERE ${key} AND version <> ${stored}`,
-          ...chunks(l.entries).map(
-            (c) => sql`INSERT INTO lane_entries
-                (installation_id, repo_id, trunk, position, version, entry)
-              SELECT ${installationId}, ${repoId}, ${trunk}, json_extract(value, '$[0]'),
-                ${version}, json_extract(value, '$[1]')
-              FROM json_each(${c}) WHERE ${stored} = ${version}
-              ON CONFLICT DO NOTHING`,
-          ),
-        ];
+        const entryChunks = chunks(l.entries);
+        return {
+          bytes: utf8Bytes(l.header ?? "") + entryChunks.reduce((n, c) => n + utf8Bytes(c), 0),
+          statements: [
+            // Lands, under this write's token, only with a higher version.
+            sql`INSERT INTO lane_views (installation_id, repo_id, trunk, header, version, writer, at)
+              VALUES (${installationId}, ${repoId}, ${trunk}, ${l.header}, ${version}, ${token}, ${at})
+              ON CONFLICT (installation_id, repo_id, trunk) DO UPDATE SET header = excluded.header,
+                version = excluded.version, writer = excluded.writer, at = excluded.at
+              WHERE excluded.version > lane_views.version`,
+            sql`DELETE FROM lane_entries WHERE ${key}
+              AND version <> (SELECT version FROM lane_views WHERE ${key})`,
+            // Only the write that landed adds entries: an equal version, or one under a
+            // tombstone, adds none.
+            ...entryChunks.map(
+              (c) => sql`INSERT INTO lane_entries
+                  (installation_id, repo_id, trunk, position, version, entry)
+                SELECT ${installationId}, ${repoId}, ${trunk}, json_extract(value, '$[0]'),
+                  ${version}, json_extract(value, '$[1]')
+                FROM json_each(${c})
+                WHERE (SELECT writer FROM lane_views WHERE ${key}) = ${token}
+                ON CONFLICT DO NOTHING`,
+            ),
+          ],
+        };
       };
 
       return Projection.of({
         apply: (rows) =>
           Effect.gen(function* () {
             const refused: Array<Refused> = [];
-            const byKind = { events: [], exits: [], steps: [], reviews: [] } as Record<
-              Encoded["kind"],
-              Array<string>
-            >;
-            const lanes: Array<EncodedLane> = [];
+            const encoded: Array<{ index: number; e: Encoded | EncodedLane }> = [];
             for (const [index, row] of rows.entries()) {
-              const encoded = yield* Effect.result(encode(row));
-              if (encoded._tag === "Failure") {
-                refused.push({ index, reason: encoded.failure });
-              } else if (Array.isArray(encoded.success)) {
-                for (const e of encoded.success as ReadonlyArray<Encoded>)
-                  byKind[e.kind].push(e.json);
-              } else {
-                lanes.push(encoded.success as EncodedLane);
-              }
+              const r = yield* Effect.result(encode(row));
+              if (r._tag === "Failure") refused.push({ index, reason: r.failure, retry: false });
+              else encoded.push({ index, e: r.success });
             }
-            const statements: Array<Statement.Statement<object>> = [
-              ...chunks(byKind.events).map(
-                (c) => sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message,
-                    task, done, turns, cost_usd, model, effort)
-                  SELECT ${sql.literal(columns(13))} FROM json_each(${c}) WHERE true
-                  ON CONFLICT DO NOTHING`,
+            // Which repositories their installations know, read once.
+            const pairs = [
+              ...new Set(
+                encoded.map(({ index }) => `${rows[index]?.installationId}/${rows[index]?.repoId}`),
               ),
-              ...chunks(byKind.exits).map(
-                (c) => sql`INSERT INTO exits (installation_id, repo_id, seq, trunk, pr, outcome,
-                    detail, summary, author_login, enqueued_at, duration_secs, steps, head, at)
-                  SELECT ${sql.literal(columns(14))} FROM json_each(${c}) WHERE true
-                  ON CONFLICT DO NOTHING`,
-              ),
-              ...chunks(byKind.steps).map(
-                (c) => sql`INSERT INTO exit_steps
-                    (installation_id, repo_id, seq, step, secs, at, author_login)
-                  SELECT ${sql.literal(columns(7))} FROM json_each(${c}) WHERE true
-                  ON CONFLICT DO NOTHING`,
-              ),
-              ...lanes.flatMap(laneStatements),
-              ...chunks(byKind.reviews).map(
-                (c) => sql`INSERT INTO review_facts (installation_id, repo_id, review_id, number,
-                    status, answered, waited_secs, findings, answers, created_at, version)
-                  SELECT ${sql.literal(columns(11))} FROM json_each(${c}) WHERE true
-                  ON CONFLICT (installation_id, repo_id, review_id) DO UPDATE
-                  SET number = excluded.number, status = excluded.status,
-                    answered = excluded.answered, waited_secs = excluded.waited_secs,
-                    findings = excluded.findings, answers = excluded.answers,
-                    created_at = excluded.created_at, version = excluded.version
-                  WHERE excluded.version > review_facts.version`,
-              ),
+            ].map((p) => p.split("/").map(Number));
+            const knownPairs = new Set<string>();
+            for (const run of chunksOf(pairs, (p) => utf8Bytes(JSON.stringify(p)), LIST_BYTES)) {
+              const found = yield* sql<{ installation_id: number; repo_id: number }>`
+                SELECT installation_id, repo_id FROM repos
+                WHERE (installation_id, repo_id) IN (SELECT json_extract(value, '$[0]'),
+                  json_extract(value, '$[1]') FROM json_each(${JSON.stringify(run)}))`;
+              for (const f of found) knownPairs.add(`${f.installation_id}/${f.repo_id}`);
+            }
+            const byKind: Record<Encoded["kind"], Array<string>> = {
+              events: [],
+              exits: [],
+              reviews: [],
+            };
+            const lanes: Array<EncodedLane> = [];
+            for (const { index, e } of encoded) {
+              const row = rows[index];
+              if (row === undefined) continue;
+              if (!knownPairs.has(`${row.installationId}/${row.repoId}`)) {
+                refused.push({
+                  index,
+                  reason: `repository ${row.repoId} is not known in installation ${row.installationId}`,
+                  retry: true,
+                });
+              } else if ("kind" in e) byKind[e.kind].push(e.json);
+              else lanes.push(e);
+            }
+            const units: Array<Unit> = [
+              ...chunks(byKind.events).map((c) => ({
+                bytes: utf8Bytes(c),
+                statements: [
+                  sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message,
+                      task, done, turns, cost_usd, model, effort)
+                    SELECT ${sql.literal(columns(13))} FROM json_each(${c}) WHERE ${known}
+                    ON CONFLICT DO NOTHING`,
+                ],
+              })),
+              // An exit, then the steps of the exit as it is stored: a replay's steps never.
+              ...chunks(byKind.exits).map((c) => ({
+                bytes: 2 * utf8Bytes(c),
+                statements: [
+                  sql`INSERT INTO exits (installation_id, repo_id, seq, trunk, pr, outcome,
+                      detail, summary, author_login, enqueued_at, duration_secs, steps, head, at)
+                    SELECT ${sql.literal(columns(14))} FROM json_each(${c}) WHERE ${known}
+                    ON CONFLICT DO NOTHING`,
+                  sql`INSERT INTO exit_steps
+                      (installation_id, repo_id, seq, step, secs, at, author_login)
+                    SELECT x.installation_id, x.repo_id, x.seq, s.key, s.value, x.at, x.author_login
+                    FROM json_each(${c}) k
+                      JOIN exits x ON x.installation_id = json_extract(k.value, '$[0]')
+                        AND x.repo_id = json_extract(k.value, '$[1]')
+                        AND x.seq = json_extract(k.value, '$[2]'),
+                      json_each(x.steps) s
+                    WHERE x.outcome = 'merged'
+                    ON CONFLICT DO NOTHING`,
+                ],
+              })),
+              ...lanes.map(laneUnit),
+              ...chunks(byKind.reviews).map((c) => ({
+                bytes: utf8Bytes(c),
+                statements: [
+                  sql`INSERT INTO review_facts (installation_id, repo_id, review_id, number,
+                      status, answered, waited_secs, findings, answers, created_at, version)
+                    SELECT ${sql.literal(columns(11))} FROM json_each(${c}) WHERE ${known}
+                    ON CONFLICT (installation_id, repo_id, review_id) DO UPDATE
+                    SET number = excluded.number, status = excluded.status,
+                      answered = excluded.answered, waited_secs = excluded.waited_secs,
+                      findings = excluded.findings, answers = excluded.answers,
+                      created_at = excluded.created_at, version = excluded.version
+                    WHERE excluded.version > review_facts.version`,
+                ],
+              })),
             ];
-            if (statements.length > 0) yield* batch.run(statements);
+            for (const statements of batches(units)) yield* batch.run(statements);
+            refused.sort((a, b) => a.index - b.index);
             return { applied: rows.length - refused.length, refused };
           }).pipe(wrap("apply projection")),
       });

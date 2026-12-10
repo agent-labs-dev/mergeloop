@@ -338,6 +338,24 @@ export const probe: Effect.Effect<
       }),
     );
 
+    yield* add(
+      "UPDATE … FROM, and OFFSET by a scalar subquery",
+      Effect.gen(function* () {
+        yield* run("INSERT INTO probe_kv (k, v) VALUES ('u1', 1), ('u2', 2)");
+        yield* run(
+          `UPDATE probe_kv SET v = j.v FROM (SELECT 'u1' AS k, 10 AS v) AS j WHERE probe_kv.k = j.k`,
+        );
+        const [u] = yield* run("SELECT v FROM probe_kv WHERE k = 'u1'");
+        const [o] = yield* run(
+          `SELECT (SELECT k FROM probe_kv WHERE k LIKE 'u%' ORDER BY k LIMIT 1
+            OFFSET (SELECT count(*) - 1 FROM probe_kv WHERE k LIKE 'u%')) AS k`,
+        );
+        const got = `${u?.v} ${o?.k}`;
+        yield* expectThat(got === "10 u2", got);
+        return got;
+      }),
+    );
+
     // The services' own round trips.
     yield* add(
       "round trip: a projection replayed, a version-guarded lane, the history read",
@@ -370,17 +388,18 @@ export const probe: Effect.Effect<
           trunk: "main",
           lane: Option.some(Lane.emptyLane),
           version,
+          at: now,
         });
         yield* projection.apply([exitRow, laneRow(2)]);
         yield* projection.apply([exitRow, laneRow(1)]);
-        const lanes = yield* history.lanes(INSTALLATION);
-        const stats = yield* history.exitStats(
+        const lanes = (yield* history.lanes(INSTALLATION, 5, Option.none())).rows;
+        const stats = (yield* history.exitStats(
           INSTALLATION,
           { repoId: Option.none(), within: Option.none(), author: Option.none() },
           1,
           0,
           now + 1,
-        );
+        )).rows;
         const got = `lanes ${lanes.map((l) => l.version)}, merged ${stats.at(-1)?.merged}, p50 ${Option.getOrNull(stats.at(-1)?.p50Secs ?? Option.none())}`;
         yield* expectThat(got === "lanes 2, merged 1, p50 1", got);
         return got;

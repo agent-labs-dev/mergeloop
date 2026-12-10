@@ -26,7 +26,7 @@ describe("Sessions", () => {
       const s = yield* Sessions;
       yield* s.create("old", setup(100));
       yield* s.create("live", setup(300));
-      expect(yield* s.deleteExpired(200, 100)).toEqual({ deleted: 1, remaining: 0 });
+      expect(yield* s.deleteExpired(200, 100)).toMatchObject({ sessions: 1, remaining: 0 });
       expect(yield* tokens).toEqual(["live"]);
     }).pipe(Effect.provide(Services)),
   );
@@ -66,7 +66,14 @@ describe("Sessions", () => {
       expect(yield* s.takeLoginCode("c1", 50)).toEqual({ _tag: "Taken", value: code("taken") });
       expect(yield* s.takeLoginCode("c1", 50)).toEqual({ _tag: "Missing" });
       // Nobody took c2 in time: it and its session go.
-      expect(yield* s.deleteExpired(100, 100)).toEqual({ deleted: 1, remaining: 0 });
+      // The code goes too, and is counted.
+      expect(yield* s.deleteExpired(100, 100)).toEqual({
+        sessions: 1,
+        codes: 1,
+        consents: 0,
+        deleted: 2,
+        remaining: 0,
+      });
       expect(yield* tokens).toEqual(["taken"]);
       expect(yield* s.takeLoginCode("c2", 50)).toEqual({ _tag: "Missing" });
     }).pipe(Effect.provide(Services)),
@@ -101,7 +108,7 @@ describe("Sessions", () => {
       // Differs on purpose: the late answer is final, and takes the request and its session
       // itself, where Postgres left both for `delete_expired_sessions`.
       expect(yield* s.takeConsent("r2", "b", 100)).toEqual({ _tag: "Expired" });
-      expect(yield* s.deleteExpired(100, 100)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* s.deleteExpired(100, 100)).toMatchObject({ sessions: 0, remaining: 0 });
       expect(yield* tokens).toEqual(["answered"]);
       expect(yield* s.consent("r2", "b", 50)).toEqual(Option.none());
     }).pipe(Effect.provide(Services)),
@@ -201,8 +208,8 @@ describe("Sessions", () => {
     Effect.gen(function* () {
       const s = yield* Sessions;
       yield* s.create("a", setup(100));
-      expect(yield* s.deleteExpired(99, 10)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* s.deleteExpired(100, 10)).toEqual({ deleted: 1, remaining: 0 });
+      expect(yield* s.deleteExpired(99, 10)).toMatchObject({ sessions: 0, remaining: 0 });
+      expect(yield* s.deleteExpired(100, 10)).toMatchObject({ sessions: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),
   );
 
@@ -210,9 +217,9 @@ describe("Sessions", () => {
     Effect.gen(function* () {
       const s = yield* Sessions;
       for (let i = 0; i < 5; i++) yield* s.create(`s${i}`, setup(100));
-      expect(yield* s.deleteExpired(100, 2)).toEqual({ deleted: 2, remaining: 3 });
-      expect(yield* s.deleteExpired(100, 2)).toEqual({ deleted: 2, remaining: 1 });
-      expect(yield* s.deleteExpired(100, 2)).toEqual({ deleted: 1, remaining: 0 });
+      expect(yield* s.deleteExpired(100, 2)).toMatchObject({ sessions: 2, remaining: 3 });
+      expect(yield* s.deleteExpired(100, 2)).toMatchObject({ sessions: 2, remaining: 1 });
+      expect(yield* s.deleteExpired(100, 2)).toMatchObject({ sessions: 1, remaining: 0 });
     }).pipe(Effect.provide(Services)),
   );
 

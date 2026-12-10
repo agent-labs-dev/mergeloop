@@ -10,7 +10,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import type { Swept } from "./Sessions.ts";
+import { recordFits } from "./internal.ts";
+import { REMAINING_CAP, type Swept } from "./Sessions.ts";
+import { type Page, pageSize } from "./Workspaces.ts";
 
 /** A workspace's Stripe subscription, as Stripe last told. */
 export interface Subscription {
@@ -77,10 +79,20 @@ export class Billing extends Context.Service<
       installationId: number,
       login: string,
     ) => Effect.Effect<boolean, StoreError>;
-    /** The seats' logins, ignoring ASCII case. */
-    readonly seats: (installationId: number) => Effect.Effect<ReadonlyArray<string>, StoreError>;
-    /** The live subscriptions whose quantity is not their seats, at least one. */
-    readonly unsynced: Effect.Effect<ReadonlyArray<Unsynced>, StoreError>;
+    /** The seats' logins, ignoring ASCII case, up to `limit` (at most `MAX_PAGE`) after `after`. */
+    readonly seats: (
+      installationId: number,
+      limit: number,
+      after: Option.Option<string>,
+    ) => Effect.Effect<Page<string, string>, StoreError>;
+    /**
+     * The live subscriptions whose quantity is not their seats, at least one, by installation,
+     * up to `limit` after the installation `after`.
+     */
+    readonly unsynced: (
+      limit: number,
+      after: Option.Option<number>,
+    ) => Effect.Effect<Page<Unsynced, number>, StoreError>;
     readonly recordFairUse: (
       installationId: number,
       kind: FairUse,
@@ -116,6 +128,13 @@ export class Billing extends Context.Service<
         setSubscription: (installationId, s) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, quantity: s.quantity });
+            if (Option.isSome(s.trialEnd)) yield* naturals({ trialEnd: s.trialEnd.value });
+            yield* recordFits("billing", {
+              stripe_customer: s.customer,
+              stripe_subscription: s.id,
+              stripe_item: s.item,
+              status: s.status,
+            });
             yield* sql`INSERT INTO billing (installation_id, stripe_customer, stripe_subscription,
                 stripe_item, status, quantity, trial_end)
               VALUES (${installationId}, ${s.customer}, ${s.id}, ${s.item}, ${s.status},
@@ -127,17 +146,20 @@ export class Billing extends Context.Service<
           }).pipe(wrap("save subscription")),
         setQuantity: (installationId, quantity) =>
           Effect.gen(function* () {
-            yield* naturals({ quantity });
+            yield* naturals({ installationId, quantity });
             yield* sql`UPDATE billing SET quantity = ${quantity}
               WHERE installation_id = ${installationId}`;
           }).pipe(wrap("save quantity")),
         addSeat: (installationId, login, at) =>
-          sql<{ login: string }>`INSERT INTO seats (installation_id, login, added_at)
-            VALUES (${installationId}, ${login}, ${at})
-            ON CONFLICT DO NOTHING RETURNING login`.pipe(
-            Effect.map((rows) => rows.length === 1),
-            wrap("add seat"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ installationId, at });
+            yield* recordFits("seats", { login });
+            const rows = yield* sql<{ login: string }>`INSERT INTO seats
+                (installation_id, login, added_at)
+              VALUES (${installationId}, ${login}, ${at})
+              ON CONFLICT DO NOTHING RETURNING login`;
+            return rows.length === 1;
+          }).pipe(wrap("add seat")),
         removeSeat: (installationId, login) =>
           sql<{ login: string }>`DELETE FROM seats
             WHERE installation_id = ${installationId} AND login = ${login} RETURNING login`.pipe(
@@ -145,33 +167,52 @@ export class Billing extends Context.Service<
             wrap("remove seat"),
           ),
         // GitHub logins are ASCII, where SQLite's `lower` and Postgres's agree.
-        seats: (installationId) =>
-          sql<{ login: string }>`SELECT login FROM seats WHERE installation_id = ${installationId}
-            ORDER BY lower(login), login`.pipe(
-            Effect.map((rows) => rows.map((r) => r.login)),
-            wrap("read seats"),
-          ),
-        unsynced: sql<Row & { seats: number }>`SELECT b.*, max(count(s.login), 1) AS seats
-          FROM billing b LEFT JOIN seats s USING (installation_id)
-          WHERE b.status IN ('trialing', 'active', 'past_due')
-          GROUP BY b.installation_id
-          HAVING max(count(s.login), 1) <> b.quantity
-          ORDER BY b.installation_id`.pipe(
-          Effect.map((rows) =>
-            rows.map((r) => ({
+        seats: (installationId, limit, after) =>
+          Effect.gen(function* () {
+            yield* pageSize(limit);
+            const past = Option.match(after, {
+              onNone: () => sql`1 = 1`,
+              onSome: (login) => sql`(lower(login), login) > (lower(${login}), ${login})`,
+            });
+            const rows = yield* sql<{ login: string }>`SELECT login FROM seats
+              WHERE installation_id = ${installationId} AND ${past}
+              ORDER BY lower(login), login LIMIT ${limit + 1}`;
+            const logins = rows.map((r) => r.login);
+            return {
+              rows: logins.slice(0, limit),
+              next: logins.length > limit ? Option.fromNullishOr(logins[limit - 1]) : Option.none(),
+            };
+          }).pipe(wrap("read seats")),
+        unsynced: (limit, after) =>
+          Effect.gen(function* () {
+            yield* pageSize(limit);
+            const rows = yield* sql<Row & { seats: number }>`SELECT b.*,
+                max(count(s.login), 1) AS seats
+              FROM billing b LEFT JOIN seats s USING (installation_id)
+              WHERE b.status IN ('trialing', 'active', 'past_due')
+                AND b.installation_id > ${Option.getOrElse(after, () => -1)}
+              GROUP BY b.installation_id
+              HAVING max(count(s.login), 1) <> b.quantity
+              ORDER BY b.installation_id LIMIT ${limit + 1}`;
+            const all = rows.map((r) => ({
               installationId: r.installation_id,
               subscription: subscription(r),
               seats: r.seats,
-            })),
-          ),
-          wrap("read unsynced subscriptions"),
-        ),
+            }));
+            return {
+              rows: all.slice(0, limit),
+              next:
+                all.length > limit
+                  ? Option.fromNullishOr(all[limit - 1]?.installationId)
+                  : Option.none(),
+            };
+          }).pipe(wrap("read unsynced subscriptions")),
         recordFairUse: (installationId, kind, at) =>
-          sql`INSERT INTO fair_use (installation_id, kind, at)
-            VALUES (${installationId}, ${kind}, ${at})`.pipe(
-            Effect.asVoid,
-            wrap("record fair use"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ installationId, at });
+            yield* sql`INSERT INTO fair_use (installation_id, kind, at)
+              VALUES (${installationId}, ${kind}, ${at})`;
+          }).pipe(wrap("record fair use")),
         // One statement: D1 runs one at a time, so no other refund takes the same row between.
         unrecordFairUse: (installationId, kind, at) =>
           sql`DELETE FROM fair_use WHERE rowid = (
@@ -192,7 +233,8 @@ export class Billing extends Context.Service<
             const [gone, left] = yield* batch.run([
               sql<{ at: number }>`DELETE FROM fair_use WHERE rowid IN
                 (SELECT rowid FROM fair_use WHERE at < ${before} LIMIT ${limit}) RETURNING at`,
-              sql<{ n: number }>`SELECT count(*) AS n FROM fair_use WHERE at < ${before}`,
+              sql<{ n: number }>`SELECT count(*) AS n FROM (SELECT 1 FROM fair_use
+                WHERE at < ${before} LIMIT ${REMAINING_CAP})`,
             ]);
             return { deleted: gone.length, remaining: left[0]?.n ?? 0 };
           }).pipe(wrap("prune fair use")),

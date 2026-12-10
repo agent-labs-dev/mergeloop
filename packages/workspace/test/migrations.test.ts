@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "../src/Batch.ts";
 import { primaryServices } from "../src/index.ts";
 import { migrate, migrateWith, WORKSPACE_DDL } from "../src/Migrations.ts";
@@ -36,6 +37,7 @@ describe("Migrations", () => {
         "migrations",
         "redeliveries",
         "redelivery_cursor",
+        "repo_moves",
         "repos",
         "review_facts",
         "seats",
@@ -146,5 +148,29 @@ describe("migrate, concurrently", () => {
       // Building every service ran nothing; Sqlite itself set up only its connection.
       expect(seen.statements - before).toBe(0);
     }),
+  );
+
+  it.effect("anotherMigrationUnderTheSameIdIsNoLostRace", () =>
+    Effect.gen(function* () {
+      // Our `1_mine` fails; a different `1_theirs` holds id 1. Not the same migration: a failure.
+      const real = yield* Batch;
+      const sql = yield* SqlClient.SqlClient;
+      const theirsFirst = Layer.succeed(
+        Batch,
+        Batch.of({
+          run: (statements) =>
+            Effect.andThen(
+              sql.unsafe(
+                "INSERT OR IGNORE INTO migrations (migration_id, name) VALUES (1, 'theirs')",
+              ),
+              real.run(statements),
+            ),
+        }),
+      );
+      const failed = yield* Effect.flip(
+        Effect.provide(migrateWith({ "1_mine": ["CREATE TABLE t (x INTEGER)"] }), theirsFirst),
+      );
+      expect(failed.message).toContain('"1_mine"');
+    }).pipe(Effect.provide(Sqlite)),
   );
 });

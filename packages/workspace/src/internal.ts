@@ -12,21 +12,201 @@ import * as Effect from "effect/Effect";
  */
 export const MAX_VALUE_BYTES = 2_000_000;
 
-/** What a record holds besides its text: as `@mergeloop/store`'s `rowOverhead`. */
-const overhead = (columns: number): number => 9 + 17 * columns;
+/** A column bounded only by the whole record: every write of its table writes it. */
+export const REST = Number.POSITIVE_INFINITY;
 
 /**
- * Refuses a row of `columns` columns whose text would take its record past `MAX_VALUE_BYTES`,
- * before it is written: the check of every write whose text can be large.
+ * Each table's columns, and the most UTF-8 (or BLOB) bytes each may hold: integers and reals are
+ * 0, counted in the record's overhead. A write that leaves a column as it is relies on its cap,
+ * so the caps of a table's bounded columns, with its overhead, leave room within
+ * `MAX_VALUE_BYTES` for what its `REST` columns hold. A test holds the caps to the DDL.
  */
-export const rowFits = (
-  table: string,
-  columns: number,
-  texts: ReadonlyArray<string | null | undefined>,
-  blobBytes = 0,
+export const TABLES = {
+  workspaces: {
+    installation_id: 0,
+    account: 1024,
+    account_type: 64,
+    avatar_url: 2048,
+    updated_at: 0,
+  },
+  repos: {
+    installation_id: 0,
+    repo_id: 0,
+    name: 1024,
+    gone_at: 0,
+    enabled: 0,
+    has_config: 0,
+    config_error: 16 * 1024,
+    private: 0,
+    agent: 16 * 1024,
+  },
+  repo_moves: { token: 64, repo_id: 0, name: 1024 },
+  workspace_settings: { installation_id: 0, kind: 32, settings: REST, updated_at: 0 },
+  sessions: {
+    token_hash: 128,
+    kind: 8,
+    login: 256,
+    avatar_url: 2048,
+    installations: 256 * 1024,
+    expires_at: 0,
+    checked_at: 0,
+    checking_until: 0,
+    github_nonce: 64,
+    github_ciphertext: 64 * 1024,
+  },
+  login_codes: {
+    code_hash: 128,
+    token_hash: 128,
+    challenge: 256,
+    token_nonce: 64,
+    token_ciphertext: 4096,
+    expires_at: 0,
+  },
+  consents: {
+    request_hash: 128,
+    browser_hash: 128,
+    token_hash: 128,
+    token_nonce: 64,
+    token_ciphertext: 4096,
+    client: 64 * 1024,
+    login: 256,
+    expires_at: 0,
+  },
+  secrets: {
+    scope: 64,
+    name: 1024,
+    nonce: 64,
+    ciphertext: REST,
+    hint: 1024,
+    key_id: 128,
+    updated_at: 0,
+  },
+  billing: {
+    installation_id: 0,
+    stripe_customer: 256,
+    stripe_subscription: 256,
+    stripe_item: 256,
+    status: 64,
+    quantity: 0,
+    trial_end: 0,
+  },
+  seats: { installation_id: 0, login: 256, added_at: 0 },
+  fair_use: { installation_id: 0, kind: 8, at: 0 },
+  redeliveries: { guid: 256, delivery_id: 0, tries: 0, given_up: 0, updated_at: 0 },
+  redelivery_cursor: { id: 0, last: 0 },
+  events: {
+    id: 0,
+    installation_id: 0,
+    repo_id: 0,
+    seq: 0,
+    pr: 0,
+    at: 0,
+    kind: 64,
+    message: 16 * 1024,
+    task: 16,
+    done: 0,
+    turns: 0,
+    cost_usd: 0,
+    model: 256,
+    effort: 64,
+  },
+  exits: {
+    id: 0,
+    installation_id: 0,
+    repo_id: 0,
+    seq: 0,
+    trunk: 1024,
+    pr: 0,
+    outcome: 64,
+    detail: 16 * 1024,
+    summary: REST,
+    author_login: 256,
+    enqueued_at: 0,
+    duration_secs: 0,
+    steps: 4096,
+    head: 256,
+    at: 0,
+  },
+  exit_steps: {
+    installation_id: 0,
+    repo_id: 0,
+    seq: 0,
+    step: 16,
+    secs: 0,
+    at: 0,
+    author_login: 256,
+  },
+  lane_views: {
+    installation_id: 0,
+    repo_id: 0,
+    trunk: 1024,
+    header: REST,
+    version: 0,
+    writer: 64,
+    at: 0,
+  },
+  lane_entries: {
+    installation_id: 0,
+    repo_id: 0,
+    trunk: 1024,
+    position: 0,
+    version: 0,
+    entry: REST,
+  },
+  review_facts: {
+    installation_id: 0,
+    repo_id: 0,
+    review_id: 0,
+    number: 0,
+    status: 16,
+    answered: 0,
+    waited_secs: 0,
+    findings: REST,
+    answers: REST,
+    created_at: 0,
+    version: 0,
+  },
+} as const;
+
+export type Table = keyof typeof TABLES;
+export type Column<T extends Table> = keyof (typeof TABLES)[T] & string;
+
+/** What a record holds besides its text and BLOBs: as `@mergeloop/store`'s `rowOverhead`. */
+export const rowOverhead = (table: Table): number => 9 + 17 * Object.keys(TABLES[table]).length;
+
+const bytesOfValue = (v: unknown): number =>
+  typeof v === "string" ? utf8Bytes(v) : v instanceof Uint8Array ? v.length : 0;
+
+/**
+ * The one check of a write's size, before it runs: each column written within its cap, and the
+ * whole record within `MAX_VALUE_BYTES`, counting what it writes and, for the columns it leaves as
+ * they are, their caps. Fails with the table, the column and the bytes.
+ */
+export const recordFits = <T extends Table>(
+  table: T,
+  written: Partial<Record<Column<T>, unknown>>,
 ): Effect.Effect<void, StoreError> => {
-  let bytes = overhead(columns) + blobBytes;
-  for (const t of texts) if (typeof t === "string") bytes += utf8Bytes(t);
+  const caps = TABLES[table] as Record<string, number>;
+  let bytes = rowOverhead(table);
+  for (const [column, cap] of Object.entries(caps)) {
+    if (column in written) {
+      const b = bytesOfValue((written as Record<string, unknown>)[column]);
+      if (b > cap) {
+        return Effect.fail(
+          new StoreError({
+            message: `a ${table}.${column} of ${b} bytes passes its ${cap}-byte cap`,
+            table,
+            bytes: b,
+          }),
+        );
+      }
+      bytes += b;
+    } else if (cap === REST) {
+      return Effect.die(new Error(`a ${table} write must set ${column}`));
+    } else {
+      bytes += cap;
+    }
+  }
   return bytes > MAX_VALUE_BYTES
     ? Effect.fail(
         new StoreError({

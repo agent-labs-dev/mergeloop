@@ -1,7 +1,7 @@
 // What the redelivery of failed webhooks keeps between its runs: ported from `Failed` in
 // `crates/mergepatrol/src/redeliver.rs`, which kept it in memory, so a restart forgot it.
 
-import { type StoreError, wrap } from "@mergeloop/store/errors";
+import { StoreError, wrap } from "@mergeloop/store/errors";
 import { naturals, option } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -9,7 +9,8 @@ import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import type { Swept } from "./Sessions.ts";
+import { recordFits } from "./internal.ts";
+import { REMAINING_CAP, type Swept } from "./Sessions.ts";
 
 /** A delivery fails this often for a reason a redelivery does not fix. */
 export const TRIES = 3;
@@ -22,9 +23,14 @@ export interface Delivery {
   readonly delivered: boolean;
 }
 
+/** The most deliveries one `take` takes in: GitHub lists 100 a page. */
+export const MAX_DELIVERIES = 1000;
+
 export interface Pending {
-  /** To send again, by delivery id. */
+  /** To send again, by delivery id: the oldest `limit`. */
   readonly redeliver: ReadonlyArray<{ readonly guid: string; readonly id: number }>;
+  /** More are pending than `redeliver` holds. */
+  readonly more: boolean;
   /** Tried `TRIES` times by now: given up. */
   readonly gaveUp: ReadonlyArray<string>;
 }
@@ -35,12 +41,13 @@ export class Redeliveries extends Context.Service<
     /** The newest delivery seen: where the next listing starts. */
     readonly last: Effect.Effect<Option.Option<number>, StoreError>;
     /**
-     * Takes in the deliveries since the last call, newest first, as one batch: the ones to send
-     * again, oldest first.
+     * Takes in the deliveries since the last call, newest first, at most `MAX_DELIVERIES`, as one
+     * batch: the ones to send again, oldest first, up to `limit`.
      */
     readonly take: (
       deliveries: ReadonlyArray<Delivery>,
       now: number,
+      limit: number,
     ) => Effect.Effect<Pending, StoreError>;
     /** GitHub took the redelivery: one try. */
     readonly sent: (guid: string, now: number) => Effect.Effect<void, StoreError>;
@@ -61,10 +68,18 @@ export class Redeliveries extends Context.Service<
           Effect.map((rows) => option(rows[0]?.last)),
           wrap("read redelivery cursor"),
         ),
-        take: (deliveries, now) =>
+        take: (deliveries, now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ now });
-            for (const d of deliveries) yield* naturals({ id: d.id });
+            yield* naturals({ now, limit });
+            if (deliveries.length > MAX_DELIVERIES) {
+              return yield* new StoreError({
+                message: `${deliveries.length} deliveries pass the ${MAX_DELIVERIES} one take takes`,
+              });
+            }
+            for (const d of deliveries) {
+              yield* naturals({ id: d.id });
+              yield* recordFits("redeliveries", { guid: d.guid });
+            }
             // Each guid's last word, oldest first as Rust took them in: a success drops it; a
             // failure after a success in this listing starts its tries over.
             const last = new Map<string, { id: number; delivered: boolean; restart: boolean }>();
@@ -102,24 +117,28 @@ export class Redeliveries extends Context.Service<
                 : sql`INSERT INTO redelivery_cursor (id, last) VALUES (1, ${newest.id})
                     ON CONFLICT (id) DO UPDATE SET last = excluded.last`,
               sql<{ guid: string; delivery_id: number }>`SELECT guid, delivery_id
-                FROM redeliveries WHERE given_up = 0 ORDER BY delivery_id`,
+                FROM redeliveries WHERE given_up = 0 ORDER BY delivery_id LIMIT ${limit + 1}`,
             ]);
             return {
-              redeliver: pending.map((r) => ({ guid: r.guid, id: r.delivery_id })),
+              redeliver: pending.slice(0, limit).map((r) => ({ guid: r.guid, id: r.delivery_id })),
+              more: pending.length > limit,
               gaveUp: gaveUp.map((r) => r.guid).sort(),
             };
           }).pipe(wrap("take failed deliveries")),
         sent: (guid, now) =>
-          sql`UPDATE redeliveries SET tries = tries + 1, updated_at = ${now}
-            WHERE guid = ${guid} AND given_up = 0`.pipe(Effect.asVoid, wrap("count redelivery")),
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            yield* sql`UPDATE redeliveries SET tries = tries + 1, updated_at = ${now}
+              WHERE guid = ${guid} AND given_up = 0`;
+          }).pipe(wrap("count redelivery")),
         prune: (before, limit) =>
           Effect.gen(function* () {
             yield* naturals({ before, limit });
             const [gone, left] = yield* batch.run([
               sql<{ guid: string }>`DELETE FROM redeliveries WHERE guid IN (SELECT guid
                 FROM redeliveries WHERE updated_at < ${before} LIMIT ${limit}) RETURNING guid`,
-              sql<{ n: number }>`SELECT count(*) AS n FROM redeliveries
-                WHERE updated_at < ${before}`,
+              sql<{ n: number }>`SELECT count(*) AS n FROM (SELECT 1 FROM redeliveries
+                WHERE updated_at < ${before} LIMIT ${REMAINING_CAP})`,
             ]);
             return { deleted: gone.length, remaining: left[0]?.n ?? 0 };
           }).pipe(wrap("prune redeliveries")),

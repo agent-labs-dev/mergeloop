@@ -1,6 +1,6 @@
 // `@mergeloop/vault`'s `SecretRows` port over the workspace database: the encrypted secret rows,
 // as single statements. Nothing here encrypts or decrypts.
-import { iso, naturals, utf8Bytes } from "@mergeloop/store/internal";
+import { iso, naturals } from "@mergeloop/store/internal";
 import {
   Scope,
   type SecretRow,
@@ -14,7 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
-import { bytesOf, MAX_VALUE_BYTES, rowFits } from "./internal.ts";
+import { bytesOf, recordFits } from "./internal.ts";
 
 type Row = {
   scope: string;
@@ -74,12 +74,14 @@ export const layer = Layer.effect(
         Effect.gen(function* () {
           const key = yield* keyOf(row.scope);
           const now = yield* Clock.currentTimeMillis;
-          yield* rowFits(
-            "secrets",
-            7,
-            [key, row.name, row.hint, row.keyId],
-            row.nonce.length + row.ciphertext.length,
-          ).pipe(Effect.mapError(fail("secret too large")));
+          yield* recordFits("secrets", {
+            scope: key,
+            name: row.name,
+            nonce: row.nonce,
+            ciphertext: row.ciphertext,
+            hint: row.hint,
+            key_id: row.keyId,
+          }).pipe(Effect.mapError(fail("secret too large")));
           yield* sql`INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at)
             VALUES (${key}, ${row.name}, ${row.nonce}, ${row.ciphertext}, ${row.hint},
               ${row.keyId}, ${now})
@@ -95,21 +97,21 @@ export const layer = Layer.effect(
           );
         }),
       // A compare-and-swap on the nonce, which every seal draws afresh. The row keeps its hint
-      // and `updated_at`; its size is checked with the hint it keeps.
+      // and `updated_at`; its size is checked with its hint at the hint's cap. A row too large
+      // fails: `false` is only "another write changed it".
       replaceCiphertext: (p) =>
         Effect.gen(function* () {
           const key = yield* keyOf(p.scope);
-          const fixed =
-            utf8Bytes(key) +
-            utf8Bytes(p.name) +
-            utf8Bytes(p.keyId) +
-            p.nonce.length +
-            p.ciphertext.length;
-          yield* rowFits("secrets", 7, [], fixed).pipe(Effect.mapError(fail("secret too large")));
+          yield* recordFits("secrets", {
+            scope: key,
+            name: p.name,
+            nonce: p.nonce,
+            ciphertext: p.ciphertext,
+            key_id: p.keyId,
+          }).pipe(Effect.mapError(fail("secret too large")));
           const rows = yield* sql<{ name: string }>`UPDATE secrets SET nonce = ${p.nonce},
               ciphertext = ${p.ciphertext}, key_id = ${p.keyId}
             WHERE scope = ${key} AND name = ${p.name} AND nonce = ${p.expectedNonce}
-              AND length(CAST(hint AS BLOB)) <= ${MAX_VALUE_BYTES - fixed - 128}
             RETURNING name`.pipe(Effect.mapError(fail("replace ciphertext")));
           return rows.length === 1;
         }),

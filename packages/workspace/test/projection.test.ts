@@ -1,13 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "../src/Batch.ts";
-import { History, type ReviewFact, reviewStats } from "../src/History.ts";
+import { everything, History, type ReviewFact, reviewStats } from "../src/History.ts";
 import { CUT_MARKER, MAX_VALUE_BYTES } from "../src/internal.ts";
 import {
+  BATCH_STATEMENTS,
   type FindingFact,
   type LaneRow,
   Projection,
@@ -35,6 +37,7 @@ const laneOf = (n: number, title = "") =>
 
 const laneRow = (version: number, lane = Option.some(Lane.emptyLane), trunk = "main"): LaneRow => ({
   _tag: "Lane",
+  at: T0,
   installationId: INSTALLATION,
   repoId: 1,
   trunk,
@@ -85,6 +88,88 @@ const count = (table: string) =>
   Effect.map(exec(`SELECT count(*) AS n FROM ${table}`), (rows) => rows[0]?.n);
 
 describe("Projection", () => {
+  it.effect("anEqualVersionChangesNothingEvenAcrossChunksOrUnderATombstone", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      const history = yield* History;
+      yield* repo(1, 1, "o/a");
+      const read = Effect.map(history.lanes(1, 5, Option.none()), (l) =>
+        l.rows.map((x) => [x.version, x.lane.entries.map((e) => e.number)]),
+      );
+      // Entries of about 500 KB each: three chunks a lane.
+      const big = (n: number, offset: number) =>
+        Lane.sync(
+          Lane.emptyLane,
+          Array.from({ length: n }, (_, i) => candidate(offset + i, "t".repeat(500_000))),
+        )[0];
+      yield* p.apply([laneRow(3, Option.some(big(3, 1)))]);
+      yield* p.apply([laneRow(3, Option.some(big(5, 100)))]);
+      expect(yield* read).toEqual([[3, [1, 2, 3]]]);
+      expect(yield* count("lane_entries")).toBe(3);
+      // A tombstone at 4, then a write at 4: still deleted, and no entry under it.
+      yield* p.apply([laneRow(4, Option.none())]);
+      yield* p.apply([laneRow(4, Option.some(big(2, 200)))]);
+      expect(yield* read).toEqual([]);
+      expect(yield* count("lane_entries")).toBe(0);
+      yield* p.apply([laneRow(5, Option.some(laneOf(2)))]);
+      expect(yield* read).toEqual([[5, [1, 2]]]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("anExitsStepsAreThoseOfTheExitAsStored", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      const history = yield* History;
+      yield* repo(1, 1, "o/a");
+      yield* p.apply([exit(1, 1, 1, "ejected", { steps: { waiting: 1 } })]);
+      // Replayed as merged, and with another step: the stored exit stays ejected, so no steps.
+      yield* p.apply([exit(1, 1, 1, "merged", { steps: { waiting: 1, checks: 9 } })]);
+      expect(yield* count("exit_steps")).toBe(0);
+      expect(yield* history.stepStats(1, everything, 30, T0 + 1)).toEqual([]);
+      // A merged one stored with one step: a replay with two keeps one.
+      yield* p.apply([exit(1, 2, 2, "merged", { steps: { waiting: 1 } })]);
+      yield* p.apply([exit(1, 2, 2, "merged", { steps: { waiting: 1, checks: 9 } })]);
+      expect(yield* count("exit_steps")).toBe(1);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aLargeApplyGoesInSeveralBatchesEachLaneWhole", () =>
+    Effect.gen(function* () {
+      const real = yield* Batch;
+      const batches: Array<ReadonlyArray<string>> = [];
+      const counting = Layer.succeed(
+        Batch,
+        Batch.of({
+          run: (statements) => {
+            batches.push(statements.map((st) => JSON.stringify(st.compile()[1]).slice(0, 2000)));
+            return real.run(statements);
+          },
+        }),
+      );
+      yield* repo(1, 1, "o/a");
+      // 300 lanes of 3 statements, and a lane of about 9 MB: 18 entries of a chunk each.
+      const rows: Array<LaneRow> = [
+        ...Array.from({ length: 300 }, (_, i) => laneRow(1, Option.some(laneOf(1)), `t${i}`)),
+        laneRow(1, Option.some(laneOf(18, "t".repeat(500_000))), "huge"),
+      ];
+      const r = yield* Effect.provide(
+        Effect.gen(function* () {
+          return yield* (yield* Projection).apply(rows);
+        }),
+        Layer.fresh(Projection.layer).pipe(Layer.provide(counting)),
+      );
+      expect(r).toEqual({ applied: 301, refused: [] });
+      expect(batches.length).toBeGreaterThan(1);
+      for (const b of batches) expect(b.length).toBeLessThanOrEqual(BATCH_STATEMENTS);
+      // The huge lane's header and every entry chunk, all binding its trunk, are in one batch.
+      const withHuge = batches.filter((b) => b.some((params) => params.includes('"huge"')));
+      expect(withHuge.length).toBe(1);
+      expect(withHuge[0]?.filter((params) => params.includes('"huge"')).length).toBe(2 + 18);
+      expect(yield* count("lane_entries")).toBe(318);
+      expect((yield* (yield* History).lanes(1, 5, Option.none())).next._tag).toBe("Some");
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aReplayedWriteChangesNothing", () =>
     Effect.gen(function* () {
       const p = yield* Projection;
@@ -121,20 +206,24 @@ describe("Projection", () => {
       yield* p.apply([laneRow(2, held(5))]);
       // Older, or the same version again: ignored. Within one batch, in order.
       yield* p.apply([laneRow(1, held(1)), laneRow(2, held(2))]);
-      const pr = Effect.map(history.lanes(1), (ls) => ls.map((l) => [l.version, l.lane.batchPr]));
+      const pr = Effect.map(
+        Effect.map(history.lanes(1, 5, Option.none()), (p) => p.rows),
+        (ls) => ls.map((l) => [l.version, l.lane.batchPr]),
+      );
       expect(yield* pr).toEqual([[2, Option.some(5)]]);
       yield* p.apply([laneRow(3, held(3)), laneRow(4, held(9)), laneRow(3, held(3))]);
       expect(yield* pr).toEqual([[4, Option.some(9)]]);
       // Deleted: a tombstone with its own version, so a late save cannot bring it back.
       yield* p.apply([laneRow(5, Option.none())]);
       yield* p.apply([laneRow(4, held(4))]);
-      expect(yield* history.lanes(1)).toEqual([]);
+      expect(yield* Effect.map(history.lanes(1, 5, Option.none()), (p) => p.rows)).toEqual([]);
       // A save after the delete, with a higher version, is the lane again.
       yield* p.apply([laneRow(6, held(6))]);
       expect(yield* pr).toEqual([[6, Option.some(6)]]);
 
-      const status = Effect.map(history.reviewsSince(1, 30, T0 + 1), (rs) =>
-        rs.map((r) => r.status),
+      const status = Effect.map(
+        Effect.map(history.reviewsSince(1, 30, T0 + 1, 1000, Option.none()), (p) => p.rows),
+        (rs) => rs.map((r) => r.status),
       );
       yield* p.apply([review(1, 7, "running", { version: 2 })]);
       yield* p.apply([review(1, 7, "pending", { version: 1 })]);
@@ -155,13 +244,15 @@ describe("Projection", () => {
       // Each entry's summary about 1 KB: some 5 MB, past one D1 row, within a Durable Object's.
       const big = laneOf(5_000, "t".repeat(1_000));
       yield* p.apply([laneRow(1, Option.some(big))]);
-      const [read] = yield* history.lanes(1);
+      const [read] = yield* Effect.map(history.lanes(1, 5, Option.none()), (p) => p.rows);
       expect(read?.lane.entries.length).toBe(5_000);
       expect(read?.lane).toEqual(big);
       // Replaced whole under a higher version, and shorter.
       const small = laneOf(3);
       yield* p.apply([laneRow(2, Option.some(small))]);
-      expect((yield* history.lanes(1))[0]?.lane).toEqual(small);
+      expect(
+        (yield* Effect.map(history.lanes(1, 5, Option.none()), (p) => p.rows))[0]?.lane,
+      ).toEqual(small);
       expect(yield* count("lane_entries")).toBe(3);
       // A lower version leaves it as it is, entries and all.
       yield* p.apply([laneRow(1, Option.some(big))]);
@@ -183,7 +274,7 @@ describe("Projection", () => {
       // Its record's overhead under: written, and bound within the limit (support's check).
       const under = laneOf(1, "x".repeat(room - 200));
       expect(yield* p.apply([laneRow(2, Option.some(under))])).toEqual({ applied: 1, refused: [] });
-      expect((yield* (yield* History).lanes(1))[0]?.lane).toEqual(under);
+      expect((yield* (yield* History).lanes(1, 5, Option.none())).rows[0]?.lane).toEqual(under);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -196,7 +287,7 @@ describe("Projection", () => {
       expect((yield* p.apply([laneRow(1, Option.some(lane))])).refused).toEqual([]);
       const [row] = yield* exec("SELECT length(CAST(entry AS BLOB)) AS n FROM lane_entries");
       expect(row?.n).toBeLessThan(1_900_000);
-      expect((yield* (yield* History).lanes(1))[0]?.lane).toEqual(lane);
+      expect((yield* (yield* History).lanes(1, 5, Option.none())).rows[0]?.lane).toEqual(lane);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -295,8 +386,18 @@ describe("Projection", () => {
         }),
         review(4, 8, "approved", { createdAt: T0 - DAY }),
       ]);
-      expect((yield* history.reviewsSince(1, 30, T0)).map((r) => r.reviewId)).toEqual([4, 2, 3]);
-      expect((yield* history.reviewsOfPrsSince(1, 30, T0)).map((r) => r.reviewId)).toEqual([4, 3]);
+      expect(
+        (yield* Effect.map(
+          history.reviewsSince(1, 30, T0, 1000, Option.none()),
+          (p) => p.rows,
+        )).map((r) => r.reviewId),
+      ).toEqual([4, 2, 3]);
+      expect(
+        (yield* Effect.map(
+          history.reviewsOfPrsSince(1, 30, T0, 1000, Option.none()),
+          (p) => p.rows,
+        )).map((r) => r.reviewId),
+      ).toEqual([4, 3]);
       const stats = yield* history.reviewStats(
         1,
         { repoId: Option.none(), within: Option.none(), author: Option.none() },

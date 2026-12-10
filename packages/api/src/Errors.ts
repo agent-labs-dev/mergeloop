@@ -358,6 +358,13 @@ export const isFormContentType = (contentType: string | undefined): boolean =>
   contentType?.startsWith("application/x-www-form-urlencoded") === true;
 
 export const JSON_CONTENT_TYPE = "Expected request with `Content-Type: application/json`";
+
+/**
+ * A body that is no JSON: axum's prefix, then words of its own. V8's parse error quotes the
+ * body's first characters, which may be a key sent as bare text, so it is never answered. The
+ * Rust's detail is serde's position; this differs on purpose.
+ */
+export const JSON_SYNTAX = "Failed to parse the request body as JSON: the body is not valid JSON";
 export const FORM_CONTENT_TYPE =
   "Form requests must have `Content-Type: application/x-www-form-urlencoded`";
 
@@ -451,11 +458,8 @@ const checkBody = <E, R>(
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
-      } catch (e) {
-        return HttpServerResponse.text(
-          `Failed to parse the request body as JSON: ${(e as Error).message}`,
-          { status: 400 },
-        );
+      } catch {
+        return HttpServerResponse.text(JSON_SYNTAX, { status: 400 });
       }
       // `Option<Json<T>>` given a body reads a `T` from it: `null` is no struct.
       if (parsed === null && rule === "optionalJson") {

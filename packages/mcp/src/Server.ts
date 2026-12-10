@@ -331,8 +331,9 @@ export const make = (options: McpOptions) =>
         let message: unknown;
         try {
           message = JSON.parse(raw);
-        } catch (e) {
-          return text(400, `Failed to parse the request body as JSON: ${(e as Error).message}`);
+        } catch {
+          // Never V8's words, which quote the body.
+          return text(400, Errors.JSON_SYNTAX);
         }
         const bearer = bearerOf(request.headers.authorization);
         if (Option.isNone(bearer)) return unauthorized;

@@ -12,7 +12,13 @@ export * as Checks from "./checks.ts";
 export * as CodeOwners from "./codeOwners.ts";
 export * from "./errors.ts";
 export { GitHub } from "./GitHub.ts";
-export { delivered, type HookDelivery, Hooks, MAX_DELIVERY_PAGES } from "./hooks/Hooks.ts";
+export {
+  delivered,
+  type HookDelivery,
+  Hooks,
+  type Listing,
+  MAX_DELIVERY_PAGES,
+} from "./hooks/Hooks.ts";
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";

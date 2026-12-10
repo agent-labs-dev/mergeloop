@@ -32,7 +32,7 @@ describe("Hooks", () => {
         [202, "", "{}"],
       ]);
       const seen = yield* Effect.provide(
-        Hooks.use((h) => h.deliveries(Option.some(10))),
+        Hooks.use((h) => Effect.map(h.deliveries(Option.some(10)), (l) => l.deliveries)),
         gh.layer,
       );
       expect(seen.map((d) => d.id)).toEqual([12, 11]);
@@ -59,7 +59,9 @@ describe("Hooks", () => {
         [200, next("p3"), page(row(28, "a", 204), row(27, "z", 204))],
       ]);
       const [seen, requests] = yield* Effect.provide(
-        countRequests(Hooks.use((h) => h.deliveries(Option.some(27)))),
+        countRequests(
+          Hooks.use((h) => Effect.map(h.deliveries(Option.some(27)), (l) => l.deliveries)),
+        ),
         gh.layer,
       );
       expect(seen.map((d) => d.id)).toEqual([30, 29, 28]);
@@ -76,7 +78,8 @@ describe("Hooks", () => {
         Hooks.use((h) => h.deliveries(Option.none())),
         gh.layer,
       );
-      expect(seen.map((d) => d.id)).toEqual([3]);
+      expect(seen.deliveries.map((d) => d.id)).toEqual([3]);
+      expect(seen.reached).toBe(true);
     }),
   );
 
@@ -93,7 +96,12 @@ describe("Hooks", () => {
         gh.layer,
       );
       expect(requests).toBe(MAX_DELIVERY_PAGES);
-      expect(seen.length).toBe(MAX_DELIVERY_PAGES);
+      expect(seen.deliveries.length).toBe(MAX_DELIVERY_PAGES);
+      // Not reached: where to go on from is the page after the last read.
+      expect(seen.reached).toBe(false);
+      expect(seen.next).toEqual(
+        Option.some(`/app/hook/deliveries?per_page=100&cursor=p${MAX_DELIVERY_PAGES + 1}`),
+      );
     }),
   );
 
@@ -190,6 +198,76 @@ describe("Hooks", () => {
       );
       expect(gone._tag).toBe("GitHubNotFound");
       expect(gh.calls.length).toBe(2);
+    }),
+  );
+  // Not in the Rust suite: an empty page that still names a next ends the listing, as reached.
+  it.effect("anEmptyPageWithANextEndsTheListing", () =>
+    Effect.gen(function* () {
+      const gh = hooks([
+        [200, next("p2"), page(row(9, "c", 500))],
+        [200, next("p3"), "[]"],
+      ]);
+      const listing = yield* Effect.provide(
+        Hooks.use((h) => h.deliveries(Option.some(1))),
+        gh.layer,
+      );
+      expect(listing.deliveries.map((d) => d.id)).toEqual([9]);
+      expect(listing.reached).toBe(true);
+      expect(gh.calls.length).toBe(2);
+    }),
+  );
+
+  // Not in the Rust suite: a listing goes on from the page an earlier one stopped before.
+  it.effect("aListingGoesOnFromWhereOneStopped", () =>
+    Effect.gen(function* () {
+      const gh = hooks([[200, next("p9"), page(row(5, "b", 500), row(4, "a", 204))]]);
+      const listing = yield* Effect.provide(
+        Hooks.use((h) =>
+          h.deliveries(Option.some(4), "/app/hook/deliveries?per_page=100&cursor=p8"),
+        ),
+        gh.layer,
+      );
+      expect(gh.lines()).toEqual(["GET /app/hook/deliveries?per_page=100&cursor=p8"]);
+      expect(listing.deliveries.map((d) => d.id)).toEqual([5]);
+      expect(listing.reached).toBe(true);
+    }),
+  );
+
+  // Not in the Rust suite: a place to go on from that is no page of deliveries is refused, unsent.
+  it.effect("aPlaceThatIsNoPageOfDeliveriesIsRefused", () =>
+    Effect.gen(function* () {
+      const gh = hooks([]);
+      for (const from of ["/app/installations", "https://evil.example/app/hook/deliveries?x", ""]) {
+        const e = yield* Effect.flip(
+          Effect.provide(
+            Hooks.use((h) => h.deliveries(Option.some(1), from)),
+            gh.layer,
+          ),
+        );
+        expect(e._tag).toBe("GitHubFailed");
+      }
+      expect(gh.calls.length).toBe(0);
+    }),
+  );
+
+  // Not in the Rust suite: a next page that is no page of deliveries is not followed.
+  it.effect("aNextThatIsNoPageOfDeliveriesIsNotFollowed", () =>
+    Effect.gen(function* () {
+      const gh = hooks([
+        [
+          200,
+          'link: <https://api.github.com/app/installations?page=2>; rel="next"\r\n',
+          page(row(9, "c", 500)),
+        ],
+      ]);
+      const e = yield* Effect.flip(
+        Effect.provide(
+          Hooks.use((h) => h.deliveries(Option.some(1))),
+          gh.layer,
+        ),
+      );
+      expect(e._tag).toBe("GitHubFailed");
+      expect(gh.calls.length).toBe(1);
     }),
   );
 });

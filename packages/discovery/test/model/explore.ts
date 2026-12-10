@@ -33,7 +33,7 @@
 // longer each time while another's is served at once; and the records are GitHub: with every
 // delivery delivered, by the asks alone; and after a scan.
 import { Installations } from "@mergeloop/github";
-import { Discovered, GONE_GRACE_MS, GONE_RECHECK_MS } from "@mergeloop/workspace";
+import { Discovered, GONE_GAP_MS, GONE_GRACE_MS } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -103,6 +103,8 @@ export interface Stats {
   midRunAsks: number;
   heldOff: number;
   outlived: number;
+  refused: number;
+  unconfirmable: number;
   otherApp: number;
   quiescentByAsks: number;
   quiescentByScan: number;
@@ -128,6 +130,8 @@ export const newStats = (): Stats => ({
   midRunAsks: 0,
   heldOff: 0,
   outlived: 0,
+  refused: 0,
+  unconfirmable: 0,
   otherApp: 0,
   quiescentByAsks: 0,
   quiescentByScan: 0,
@@ -251,6 +255,20 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
         b.private !== a.private ||
         b.config !== a.config;
       if (!changed) continue;
+      // Brought back as it was by a sighting of its installation: what a 404 retired.
+      const revived =
+        b?.gone === true &&
+        b.name === a.name &&
+        b.private === a.private &&
+        b.config === a.config &&
+        facts.some(
+          (f) =>
+            f.kind === "installation" &&
+            f.installationId === i &&
+            f.app === APP_ID &&
+            f.account !== undefined,
+        );
+      if (revived) continue;
       if (!member(facts, i, r)) {
         out.push({
           invariant: "tenancy",
@@ -386,18 +404,26 @@ const forgotten = (
   for (const [i, k] of before.keeping) if (after.keeping.get(i) !== k) lost.add(i);
   for (const i of before.accounts.keys()) if (!after.accounts.has(i)) lost.add(i);
   for (const i of lost) {
-    // A sighting ends a streak; within one, the first and a later 404 a grace apart.
+    // This App's answers, in time: a 200 ends a streak, and so does a gap past `GONE_GAP_MS`;
+    // the last streak must span the grace.
     let start: number | undefined;
+    let last = 0;
     let ok = false;
-    for (const s of history.get(i) ?? []) {
-      if (!s.gone) start = undefined;
-      else {
-        start ??= s.t;
+    for (const s of [...(history.get(i) ?? [])].sort((a, b) => a.t - b.t)) {
+      if (!s.gone) {
+        start = undefined;
+        ok = false;
+      } else {
+        if (start === undefined || s.t - last > GONE_GAP_MS) start = s.t;
+        last = Math.max(last, s.t);
         ok = s.t - start >= GONE_GRACE_MS;
       }
     }
     if (!ok) {
-      out.push({ invariant: "deleted only after two 404s a grace apart", detail: `${i}` });
+      out.push({
+        invariant: "deleted only after a streak of 404s through the grace",
+        detail: `${i}`,
+      });
     }
   }
   return out;
@@ -493,6 +519,18 @@ export const explore = (
 ) =>
   Effect.gen(function* () {
     resetProbe();
+    const sqlContext = yield* Effect.context<SqlClient.SqlClient>();
+    /** The store's records, from within a run's hook: none of the run's calls. */
+    const snapNow = Effect.suspend(() => {
+      const calls = probe.calls;
+      return Effect.orDie(Effect.provide(snapshot, sqlContext)).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            outside += probe.calls - calls;
+          }),
+        ),
+      );
+    });
     const rng = new Rng(seed);
     const world = new World(rng);
     const real = yield* Discovered;
@@ -599,27 +637,30 @@ export const explore = (
       }
     };
 
+    /**
+     * A run's plan: each request faulted on its own, at a rate the run draws (none, now and then,
+     * often), whatever the request before it answered; GitHub changing right after one request.
+     */
     const pickPlan = (): { plan: Plan; faulted: boolean; changed: boolean } => {
-      const at = (p: number) => (rng.chance(p) ? rng.int(12) : undefined);
-      const faults: Array<[number, Fault]> = [];
-      for (const fault of [
+      const rate = rng.pick([0, 0, 0.05, 0.15, 0.3]) ?? 0;
+      const kinds: ReadonlyArray<Fault> = [
         { status: 502, times: 5 },
         { status: 502 },
         { status: 404 },
         { status: 401 },
         { status: 403 },
+        { status: 451 },
         { status: 429, headers: { "retry-after": "60" } },
-        { crash: true as const },
-      ] as ReadonlyArray<Fault>) {
-        const k = at(0.12);
-        if (k !== undefined) faults.push([k, fault]);
-      }
-      const changeAt = at(0.3);
+      ];
+      const changeAt = rng.chance(0.3) ? rng.int(12) : undefined;
       return {
-        faulted: faults.length > 0,
+        faulted: rate > 0,
         changed: changeAt !== undefined,
         plan: {
-          at: (r) => (inner ? undefined : faults.find(([k]) => k === r.index)?.[1]),
+          at: () => {
+            if (inner || !rng.chance(rate)) return undefined;
+            return rng.chance(0.05) ? { crash: true } : rng.pick(kinds);
+          },
           after: (r) =>
             inner || r.index !== changeAt || probe.dead
               ? Effect.void
@@ -673,14 +714,33 @@ export const explore = (
     const nested = <A, E>(self: Effect.Effect<A, E, never>) =>
       Effect.gen(function* () {
         const calls = probe.calls;
-        const requests = state.ledger.requests;
         inner = true;
         const exit = yield* Effect.exit(self);
         inner = false;
         outside += probe.calls - calls;
-        nestedRequests += state.ledger.requests - requests;
         return exit;
       });
+
+    /**
+     * A run within the one being checked: the outer's request it came after, the store before
+     * and after it, its own facts, and whether it ran past the outer's hold.
+     */
+    const split: {
+      within?: {
+        readonly cut: number;
+        readonly from: Snapshot;
+        readonly to: Snapshot;
+        readonly ledger: Ledger;
+        readonly outlived: boolean;
+      };
+    } = {};
+
+    /** The run within the one being checked, as its hook left it. */
+    const innerRun = () => split.within;
+
+    /** The records apart from asks: what a run past its hold must not change. */
+    const records = (x: Snapshot) =>
+      JSON.stringify([[...x.repos], [...x.keeping], [...x.accounts], [...x.states], x.untouched]);
 
     /** A run of `effect`, checked: the violations found. */
     const checkedRun = <A, R>(
@@ -703,32 +763,87 @@ export const explore = (
         outside = 0;
         nestedRequests = 0;
         injected = [];
+        split.within = undefined;
         const calls = probe.calls;
         if (!opts.quiescent && rng.chance(0.12)) {
           probe.crashAt = probe.statements + 1 + rng.int(12);
         }
+        // A write the store refuses, as D1 refuses one, now and then.
+        const refusing = !opts.quiescent && rng.chance(0.08);
+        probe.refuseWrite = refusing;
+        probe.refused = 0;
         const exit = yield* Effect.exit(effect);
         const crashed = probe.dead;
+        const refused = probe.refused > 0;
         if (crashed) stats.crashes++;
+        if (refused) stats.refused++;
         const d1 = probe.calls - calls - outside;
         probe.dead = false;
         probe.crashAt = Number.POSITIVE_INFINITY;
+        probe.refuseWrite = false;
         stats.midRunAsks += injected.length;
         remember(state.ledger.facts);
         const out: Array<Found> = [];
+        if (Exit.isSuccess(exit)) opts.seen?.(exit.value);
+        // A refusal is its unit's failure: the run goes on, unless it lost its hold.
+        if (refused && !crashed && Exit.isFailure(exit)) {
+          const error = Cause.squash(exit.cause);
+          const reason = String((error as { reason?: unknown }).reason ?? error);
+          if (!reason.includes("no longer holds")) {
+            out.push({ invariant: "a refusal is its unit's alone", detail: reason.slice(0, 200) });
+          }
+        }
         if (Exit.isFailure(exit) && !crashed && Cause.hasDies(exit.cause)) {
           const defect = Cause.squash(exit.cause);
           if (!(defect instanceof Crash)) {
             out.push({ invariant: "no defect", detail: String(defect) });
           }
         }
-        if (Exit.isSuccess(exit)) opts.seen?.(exit.value);
         const after = yield* snapshot;
-        out.push(
-          ...unshown(before, after, state.ledger.facts),
-          ...forgotten(before, after, history),
-          ...swallowed(before, after, state.ledger, injected),
-        );
+        const outer = state.ledger;
+        const within = innerRun();
+        if (within === undefined) {
+          out.push(
+            ...unshown(before, after, outer.facts),
+            ...swallowed(before, after, outer, injected),
+          );
+        } else {
+          // Each run's writes from its own facts; a run past its hold changes nothing after it
+          // was taken over.
+          const w = within;
+          const ahead = outer.facts.filter((f) => f.at <= w.cut);
+          out.push(
+            ...unshown(before, w.from, ahead),
+            ...unshown(w.from, w.to, w.ledger.facts),
+            ...swallowed(w.from, w.to, w.ledger, []),
+          );
+          if (w.outlived) {
+            if (records(w.to) !== records(after)) {
+              out.push({
+                invariant: "a run past its hold writes nothing",
+                detail: "the outer run changed records after it was taken over",
+              });
+            }
+          } else {
+            out.push(...unshown(w.to, after, outer.facts));
+          }
+        }
+        out.push(...forgotten(before, after, history));
+        // Seen alive, and nothing gone after it in the run: not gone, whatever failed.
+        for (const [i, st] of after.states) {
+          const last = [...outer.facts, ...(within?.ledger.facts ?? [])]
+            .filter((f) => f.kind === "installation" && f.installationId === i && f.app === APP_ID)
+            .at(-1);
+          if (
+            within === undefined &&
+            last !== undefined &&
+            last.kind === "installation" &&
+            last.account !== undefined &&
+            st.gone
+          ) {
+            out.push({ invariant: "seen alive is not gone", detail: `${i}` });
+          }
+        }
         const requests = state.ledger.requests - nestedRequests;
         if (requests > budgets.github) {
           out.push({
@@ -806,11 +921,28 @@ export const explore = (
               yield* plan.after?.(r) ?? Effect.void;
               if (r.index !== k || inner || probe.dead) return;
               const at = mode === "outlive" ? now + OPTIONS.holdMs + 1 : now;
+              const from = yield* snapNow;
+              const outerLedger = state.ledger;
+              const cut = r.index;
+              state.ledger = newLedger();
+              const outerNow = state.now;
+              state.now = at;
               const exit = yield* nested<{ readonly held: boolean }, unknown>(
                 mode === "scan"
                   ? runScan(at, 60, holder("inner"), APP_ID, true)
                   : runDrain(at, 60, 40, holder("inner"), APP_ID, true),
               );
+              const ledger = state.ledger;
+              remember(ledger.facts);
+              state.ledger = outerLedger;
+              state.now = outerNow;
+              split.within = {
+                cut,
+                from,
+                to: yield* snapNow,
+                ledger,
+                outlived: mode === "outlive",
+              };
               others.push(exit);
               if (mode === "outlive") stats.outlived++;
               trace.push(`  ${mode} within`);
@@ -975,6 +1107,65 @@ export const explore = (
           const v = violation(step, found);
           if (v !== undefined) return v;
         }
+        // A live row a listing of several pages lacks, which GitHub will not answer for (451):
+        // each read that cannot confirm it is a try, waiting longer each time; it stays live.
+        const paged = rng.pick(live.filter((i) => world.reposOf(i).length > SIZES.perPage));
+        if (paged !== undefined) {
+          const id = 900_000 + paged.id;
+          yield* exec(
+            "INSERT OR REPLACE INTO repos (installation_id, repo_id, name) VALUES (?, ?, ?)",
+            paged.id,
+            id,
+            `${world.login(paged.account)}/dmca-${paged.id}`,
+          );
+          yield* deliver([{ installationId: paged.id, repoId: 0 }]);
+          const tries: Array<number> = [];
+          const waits: Array<number> = [];
+          for (let n = 0; n < 3; n++) {
+            const ask = (yield* snapshot).asks.get(keyOf(paged.id, 0));
+            if (ask === undefined) break;
+            now = Math.max(now, ask.due);
+            state.plan = {};
+            const v = violation(
+              step,
+              yield* checkedRun(
+                "unconfirmable probe",
+                { github: 60, d1: 40 },
+                runDrain(now, 60, 40, holder("probe")),
+                { quiescent: true },
+              ),
+            );
+            if (v !== undefined) return v;
+            const after = (yield* snapshot).asks.get(keyOf(paged.id, 0));
+            tries.push(after?.tries ?? -1);
+            waits.push((after?.due ?? now) - now);
+          }
+          stats.unconfirmable++;
+          const [w0 = 0, w1 = 0, w2 = 0] = waits;
+          if (JSON.stringify(tries) !== "[1,2,3]" || !(w0 < w1 && w1 < w2)) {
+            return violation(step, [
+              {
+                invariant: "no progress is a try",
+                detail: `tries ${tries.join(",")}, waits ${waits.join(",")}`,
+              },
+            ]);
+          }
+          const row = yield* exec(
+            "SELECT gone_at FROM repos WHERE installation_id = ? AND repo_id = ?",
+            paged.id,
+            id,
+          );
+          if (row[0]?.gone_at !== null) {
+            return violation(step, [
+              { invariant: "truth", detail: "a row GitHub would not answer for was retired" },
+            ]);
+          }
+          // GitHub answers again: the row goes, and the installation's read settles.
+          yield* exec("DELETE FROM repos WHERE repo_id = ?", id);
+          yield* exec("UPDATE reread_asks SET due_at = ? WHERE installation = ?", now, paged.id);
+          const settled = yield* drainQuiet(step);
+          if (settled !== undefined) return settled;
+        }
         const bad = rng.pick(live);
         const good = rng.pick(live.filter((i) => i !== bad));
         if (bad !== undefined && good !== undefined) {
@@ -1056,15 +1247,48 @@ export const explore = (
         }
         const first = yield* drainQuiet(step);
         if (first !== undefined) return first;
-        // The grace, and its second answers.
-        now += GONE_GRACE_MS + GONE_RECHECK_MS;
+        // The grace, walked as discovery's cron walks it: a run at each time an ask comes due,
+        // so a gone installation's streak goes on without a gap.
+        const graceEnd = now + GONE_GRACE_MS + GONE_GAP_MS;
+        let walked = false;
+        for (let n = 0; n < 2000; n++) {
+          const next = yield* exec("SELECT min(due_at) AS at FROM reread_asks");
+          const at = next[0]?.at;
+          if (typeof at !== "number" || at > graceEnd) {
+            walked = true;
+            break;
+          }
+          // At least an hour on each run: an installation too large to read is tried hourly.
+          now = Math.max(now + 3600_000, at);
+          state.plan = {};
+          const v = violation(
+            step,
+            yield* checkedRun(
+              "grace drain",
+              { github: 60, d1: 40 },
+              runDrain(now, 60, 40, holder("grace")),
+              { quiescent: true, seen: tallied },
+            ),
+          );
+          if (v !== undefined) return v;
+        }
+        if (!walked)
+          return violation(step, [{ invariant: "liveness", detail: "the grace never ended" }]);
+        now = Math.max(now, graceEnd);
         const second = yield* drainQuiet(step, true);
         if (second !== undefined) return second;
         const s = yield* snapshot;
         const too = large();
         const left = [...s.asks.keys()].filter((k) => !too.has(Number(k.split("/")[0])));
         if (left.length > 0) {
-          return violation(step, [{ invariant: "drains", detail: `asks left: ${left.join(" ")}` }]);
+          const states = yield* exec("SELECT * FROM installation_states");
+          const rows = yield* exec("SELECT * FROM reread_asks");
+          return violation(step, [
+            {
+              invariant: "drains",
+              detail: `asks left: ${left.join(" ")} at ${now}: ${JSON.stringify(rows)} ${JSON.stringify(states)}`,
+            },
+          ]);
         }
         const wrong = converged(world, s);
         if (withScan) stats.quiescentByScan++;

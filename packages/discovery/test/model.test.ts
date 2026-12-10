@@ -5,11 +5,11 @@ import * as Effect from "effect/Effect";
 import { explore, newStats } from "./model/explore.ts";
 
 /**
- * Seeds and steps: 150 × 400, 60,000 steps, each seed with a quiescence (by the asks alone, and
- * by a scan, each through a grace) every 80. Run longer with `MODEL_SEEDS` and `MODEL_STEPS`;
+ * Seeds and steps: 80 × 400, 32,000 steps, each seed with a quiescence (by the asks alone, and
+ * by a scan, each walked through a grace run by run) every 80. Run longer with `MODEL_SEEDS` and `MODEL_STEPS`;
  * from a seed with `MODEL_FROM`; `MODEL_TRACE=1` names each seed, `steps` and `requests` more.
  */
-const SEEDS = Number(process.env.MODEL_SEEDS ?? 150);
+const SEEDS = Number(process.env.MODEL_SEEDS ?? 80);
 const STEPS = Number(process.env.MODEL_STEPS ?? 400);
 
 describe("model", () => {

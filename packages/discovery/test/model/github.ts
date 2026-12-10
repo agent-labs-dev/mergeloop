@@ -11,7 +11,7 @@
 //   GET  /repos/{o}/{r}                          token: the repository if the token may read it
 //        (the installation has it, or it is public), else 404; a former name answers 301
 //   POST /graphql `nodes(ids:)`                  token: a node each, null with an error naming
-//        it (`NOT_FOUND`, or `FORBIDDEN` for one GraphQL will not show)
+//        it (`NOT_FOUND`, or `FORBIDDEN` for one GraphQL will not show), or null and no error
 //
 // A JWT of another App is answered as GitHub answers it: that App has none of these
 // installations. A token GitHub never minted is a 401. Every request gets an index, and the
@@ -267,6 +267,8 @@ export const githubHttp = (
     if (req.kind === "repo") {
       m = /^\/repositories\/(\d+)$/.exec(p);
       const asked = m !== null ? `#${m[1]}` : decodeURIComponent(p.slice("/repos/".length));
+      // A repository blocked for everyone (a DMCA takedown): GitHub answers 451, and nothing.
+      if (asked.includes("/dmca-")) return [451, { message: "Repository access blocked" }];
       const repo = m !== null ? world.repo(Number(m[1])) : world.byName(asked);
       if (m === null && repo !== undefined && !repo.deleted && world.fullName(repo) !== asked) {
         facts.push({ kind: "repo", at: req.index, installationId: id, asked, movedTo: repo.id });
@@ -300,7 +302,10 @@ export const githubHttp = (
           facts.push({ kind: "node", at: req.index, installationId: id, repoId, has: "missing" });
         } else if (repo.forbidden === true) {
           nodes.push(null);
-          errors.push({ type: "FORBIDDEN", path: ["nodes", n], message: "SAML enforcement" });
+          // GitHub names the node in an error, or, for one it will not resolve, says nothing.
+          if (repo.silent !== true) {
+            errors.push({ type: "FORBIDDEN", path: ["nodes", n], message: "SAML enforcement" });
+          }
           facts.push({
             kind: "node",
             at: req.index,

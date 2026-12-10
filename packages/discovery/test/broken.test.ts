@@ -1,4 +1,4 @@
-// The model catches the drain broken each of thirteen ways (`test/fixtures/broken.ts`).
+// The model catches the drain broken each of twenty-two ways (`test/fixtures/broken.ts`).
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { BREAKS } from "./fixtures/broken.ts";

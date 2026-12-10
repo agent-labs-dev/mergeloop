@@ -60,8 +60,9 @@ export interface Repo {
   private: boolean;
   config: boolean;
   deleted: boolean;
-  /** GraphQL will not show it: an error on its node. */
+  /** GraphQL will not show it: an error on its node, or (`silent`) a null node and none. */
   forbidden?: boolean;
+  silent?: boolean;
 }
 
 /** A delivery's ask, and for a repository's, the name its payload carried. */
@@ -320,6 +321,7 @@ export class World {
         // GraphQL stops showing it, or shows it again: GitHub says nothing.
         if (r === undefined) return { what: "-", deliveries: [] };
         r.forbidden = !r.forbidden;
+        r.silent = rng.chance(0.5);
         return { what: `forbidden ${r.id} ${r.forbidden}`, deliveries: [] };
       }
       case 11: {

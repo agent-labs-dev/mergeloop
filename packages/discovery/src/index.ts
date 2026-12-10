@@ -23,25 +23,38 @@
 //    run's time, for the next run's read. `retry`, a stopped run, and a write of a run that lost
 //    its lease delete nothing.
 //
-// 2. Truth at the time of writing, and nothing irreversible on GitHub's word. Every record a run
-//    writes is what `Installations` answered in that run, as the App or as the installation;
-//    nothing of a delivery's payload is written (an ask carries ids). "Gone":
-//    - An installation is gone when `GET /app/installations/{id}`, signed as the App, answers
-//      404: it is retired (its live repositories stop), and read again each `GONE_RECHECK_MS`; one
-//      later sighting undoes it. Its secrets, settings, fair-use records and account are deleted
-//      only once GitHub, as the same App, has answered 404 twice, `GONE_GRACE_MS` apart, with no
-//      sighting between (`Discovered.forget`, each statement checking it). Nothing else retires
-//      it: not a 403, a 401, a 410, a 5xx, a rate limit, a spent budget, a network failure, a
-//      suspended installation (recorded, its queues off), a token GitHub will not mint, nor a
-//      delivery's `deleted`. A run as another App does nothing at all and fails loudly.
-//    - A repository is gone from an installation when, in a run that read the installation as
-//      the App and its listing as the installation: the listing, of one page, lacks it; or, of
-//      several, lacks it and GitHub confirms it by its row's name (no such repository to the
-//      installation, another repository under that name, or, as the App, another installation or
-//      none); or its name is another listed repository's. Or when the installation is gone, or
-//      the repository is listed in another installation. One repository's read never retires
-//      anything: a 404, another id, another installation, or a node GraphQL cannot show asks for
-//      the installation instead (`escalate`).
+// 2. Truth at the time of writing, each fact kept when it is learned, and nothing irreversible
+//    on GitHub's word. Every record a run writes is what `Installations` answered in that run, as
+//    the App or as the installation; nothing of a delivery's payload is written (an ask carries
+//    ids). GitHub's answer for an installation is written on its own, before anything else of the
+//    read: a listing that fails after a 200 leaves it seen alive. An installation's states:
+//    - seen (no state, or `installation_states` all clear): `sawAlive`, on a 200 without
+//      `suspended_at`. It ends any streak and brings back what a 404 retired.
+//    - suspended: `sawAlive`, on a 200 with `suspended_at`, kept from the first such; its queues
+//      are off (`isOn`, `reposOn`); its repositories stay as they are; the next 200 without it
+//      clears it.
+//    - gone: `markGone`, on a 404 of `GET /app/installations/{id}` as the App. Its live
+//      repositories are retired, nothing is deleted, and it is read again at `goneRecheck` of
+//      its streak's age: hourly at first (a moment's 404 heals within the hour), a quarter of
+//      the age after that, at most every six hours (about 25 reads over the grace).
+//    - forgotten: once its streak is `GONE_GRACE_MS` long, `forget` deletes its secrets,
+//      settings, fair-use records and account, in chunks, each statement checking the streak.
+//    The streak, in one sentence: 404s from one App, each within `GONE_GAP_MS` (a day) of the
+//    one before, with no 200 among them; a 404 past the gap, or of another App, starts it again.
+//    Nothing else retires an installation: not a 403, a 401, a 410, a 5xx, a rate limit, a spent
+//    budget, a network failure, a suspension, a token GitHub will not mint, nor a delivery's
+//    `deleted`. A run as another App than the one kept does nothing and fails loudly. The first
+//    run after the migration, no App kept, keeps its App only once that App lists an installation
+//    the workspace knows (or the workspace knows none); wrong credentials then read one page of
+//    installations, write nothing, and fail loudly (`confirmApp`).
+//    A repository is gone from an installation when, in a run that read the installation as the
+//    App and its listing as the installation: the listing, of one page, lacks it; or, of several,
+//    lacks it and GitHub confirms it by its row's name (no such repository to the installation,
+//    another repository under that name, or, as the App, another installation or none); or its
+//    name is another listed repository's. Or when the installation is gone, or the repository is
+//    listed in another installation. One repository's read never retires anything: a 404,
+//    another id, another installation, or a node GraphQL cannot show asks for the installation
+//    instead (`escalate`).
 //
 // 3. Convergence. A run's reads are of the present and each write replaces what it covers: an
 //    installation's write makes its live repositories its listing, by id, retiring what is
@@ -65,7 +78,9 @@
 //    `D1Calls`); the rest stay asks. Every list a run hands the store is bounded by what it
 //    takes. A failing read backs off its own ask alone, `backoff(tries)`; the asks it carried
 //    stay due, served by their own reads. A read that had the whole budget and still could not
-//    finish counts a try too. A rate limit ends the run with the ask it was serving untouched.
+//    finish counts a try too, and so does a read again that confirmed nothing; the rows it could
+//    not confirm take turns, `CONFIRM_CAP` a read. The store refusing a unit's write is that
+//    unit's try; the run goes on. A rate limit ends the run with the ask it was serving untouched.
 //    Known limit: an installation of more than `MAX_LISTING_PAGES × 100` (5,000) repositories is
 //    `TooLarge`: logged with its size, its account written, its repositories left as they are, a
 //    try each time; nothing is retired from a partial listing. With every call answered at once,

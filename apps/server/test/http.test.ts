@@ -7,6 +7,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -16,6 +17,13 @@ import { ApiLive } from "../src/Http.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
+import {
+  DEV_SECRET_KEY,
+  instanceDefaultsForStack,
+  secretKeyAtRuntime,
+  secretKeyForStack,
+  setupTokenForStack,
+} from "../src/Secrets.ts";
 import { handlerServices } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
@@ -123,6 +131,57 @@ describe("the public URL", () => {
         expect(result.failure.message).toContain("MERGELOOP_PUBLIC_URL is not set");
       }
     }
+  });
+});
+
+describe("the secrets", () => {
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+  const value = <E>(r: Result.Result<Redacted.Redacted<string>, E>) =>
+    Result.map(r, Redacted.value);
+
+  it("bind the deployer's master key, and read it back running", () => {
+    const set = { MERGELOOP_SECRET_KEY: KEY };
+    expect(value(run(secretKeyForStack(false), set))).toEqual(Result.succeed(KEY));
+    expect(value(run(secretKeyAtRuntime, set))).toEqual(Result.succeed(KEY));
+  });
+
+  it("give a dev stack a key of its own, and nothing else one", () => {
+    expect(value(run(secretKeyForStack(true), {}))).toEqual(Result.succeed(DEV_SECRET_KEY));
+    for (const effect of [secretKeyForStack(false), secretKeyAtRuntime]) {
+      const result = run(effect, {});
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure.message).toContain("MERGELOOP_SECRET_KEY is not set");
+      }
+    }
+  });
+
+  it("bind a setup token only when the deployer set one, and the repo defaults as given", () => {
+    const token = "a-setup-token-of-thirty-two-chars-or-more";
+    const bound = run(setupTokenForStack, { MERGELOOP_SETUP_TOKEN: token });
+    expect(Result.map(bound, Option.map(Redacted.value))).toEqual(
+      Result.succeed(Option.some(token)),
+    );
+    expect(run(setupTokenForStack, {})).toEqual(Result.succeed(Option.none()));
+    expect(run(instanceDefaultsForStack, { MERGELOOP_MODEL: "m", OTHER: "x" })).toEqual(
+      Result.succeed({ MERGELOOP_MODEL: "m" }),
+    );
+  });
+
+  it("stop the Worker on a master key that does not parse, naming the binding alone", async () => {
+    const services = handlerServices({
+      publicUrl: "https://mergeloop.test",
+      secretKey: Redacted.make("not-a-key"),
+    }).pipe(Layer.provideMerge(Layer.fresh(stores)));
+    const exit = await Effect.runPromiseExit(Layer.build(services).pipe(Effect.scoped));
+    expect(exit._tag).toBe("Failure");
+    expect(String(exit)).toContain("MERGELOOP_SECRET_KEY");
+    expect(String(exit)).not.toContain("not-a-key");
   });
 });
 

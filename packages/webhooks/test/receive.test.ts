@@ -6,12 +6,14 @@ import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
+import type * as Supervisor from "effect/Supervisor";
 import { TestClock } from "effect/testing";
 import { Services } from "../../workspace/test/support.ts";
 import { QueueDoor, recordingDoor } from "../src/QueueDoor.ts";
@@ -543,6 +545,164 @@ describe("receive, not in the Rust", () => {
       yield* TestClock.adjust(BUDGET);
       expect((yield* Fiber.join(fiber)).status).toBe(503);
       yield* Deferred.await(interrupted);
+    }),
+  );
+
+  // `bounded`, the deadline's own step. With no time left it starts nothing: the secret answers
+  // at 4,999 ms, the clock reads 6,000, and the door is never knocked.
+  it.effect("withNoTimeLeftTheDoorIsNotKnocked", () =>
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const { door, layer: base } = world();
+      const layer = Layer.merge(
+        base,
+        Layer.succeed(
+          WebhookSecret,
+          WebhookSecret.of({
+            get: Effect.andThen(
+              Effect.andThen(Deferred.succeed(read, undefined), Effect.sleep("4999 millis")),
+              Effect.succeed(Option.some(Redacted.make(SECRET))),
+            ),
+          }),
+        ),
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("pull_request", DELIVERY).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(read);
+      yield* TestClock.adjust("6000 millis");
+      expect(yield* Fiber.join(fiber)).toEqual({
+        _tag: "Unavailable",
+        status: 503,
+        what: "budget",
+      });
+      expect(door.calls()).toBe(0);
+    }),
+  );
+
+  /**
+   * A delivery whose door hangs, watched by a supervisor that counts the fibers alive and may
+   * interrupt `receive` at a chosen moment: `"fork"`, as the dispatch's fiber starts; `"timeout"`,
+   * as the deadline's sleep wins its race, before the dispatch is stopped.
+   */
+  const watched = (at: "fork" | "timeout" | "none", door: QueueDoor["Service"]) =>
+    Effect.gen(function* () {
+      const alive = new Set<unknown>();
+      const target: { fiber?: Fiber.Fiber<unknown, unknown>; armed: boolean } = { armed: false };
+      const supervisor: Supervisor.Supervisor = {
+        onStart: (fiber) => {
+          alive.add(fiber);
+          if (at === "fork" && target.armed && target.fiber !== undefined) {
+            target.armed = false;
+            target.fiber.interruptUnsafe();
+          }
+        },
+        onEnd: (fiber, exit) => {
+          alive.delete(fiber);
+          const none =
+            Exit.isSuccess(exit) && Option.isOption(exit.value) && Option.isNone(exit.value);
+          if (at === "timeout" && target.armed && none && target.fiber !== undefined) {
+            target.armed = false;
+            target.fiber.interruptUnsafe();
+          }
+        },
+        onBlock: () => {},
+        onUnblock: () => {},
+      };
+      // The secret answers at once, on its own fiber; the next fiber forked is the dispatch's.
+      const secret = Layer.succeed(
+        WebhookSecret,
+        WebhookSecret.of({
+          get: Effect.sync(() => {
+            if (at === "fork") target.armed = true;
+            return Option.some(Redacted.make(SECRET));
+          }),
+        }),
+      );
+      const layer = Layer.mergeAll(
+        Layer.succeed(QueueDoor, door),
+        recordingRereads().layer,
+        secret,
+      );
+      const body = bytes(DELIVERY);
+      const signature = yield* sign(Redacted.make(SECRET), body);
+      const fiber = yield* Effect.forkChild(
+        receive(headers("pull_request", signature), body).pipe(
+          Effect.provide(layer),
+          Effect.withSupervisor(supervisor),
+        ),
+      );
+      target.fiber = fiber;
+      if (at === "timeout") target.armed = true;
+      return { fiber, alive };
+    });
+
+  /** A door that ignores its interruption and says whether it was asked to stop. */
+  const stubbornDoor = (entered: Deferred.Deferred<void>, asked: { stop: boolean }) =>
+    QueueDoor.of({
+      deliver: () =>
+        Effect.andThen(
+          Deferred.succeed(entered, undefined),
+          Effect.never.pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                asked.stop = true;
+              }),
+            ),
+          ),
+        ),
+    });
+
+  // An interruption of `receive` the moment its dispatch is forked still stops the dispatch.
+  it.effect("anInterruptionAsTheDispatchIsForkedStopsIt", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const asked = { stop: false };
+      const { fiber } = yield* watched("fork", stubbornDoor(entered, asked));
+      const exit = yield* Fiber.await(fiber);
+      expect(Exit.hasInterrupts(exit)).toBe(true);
+      // The door either never ran, or was asked to stop.
+      for (let i = 0; i < 20 && !asked.stop; i++) yield* Effect.yieldNow;
+      expect(asked.stop || !(yield* Deferred.isDone(entered))).toBe(true);
+    }),
+  );
+
+  // An interruption of `receive` as its deadline passes, before the dispatch is stopped, still
+  // stops it.
+  it.effect("anInterruptionAtTheDeadlineStopsTheDispatch", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const asked = { stop: false };
+      const { fiber } = yield* watched("timeout", stubbornDoor(entered, asked));
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(BUDGET);
+      yield* Fiber.await(fiber);
+      for (let i = 0; i < 20 && !asked.stop; i++) yield* Effect.yieldNow;
+      expect(asked.stop).toBe(true);
+    }),
+  );
+
+  // Behind a dependency that ignores its interruption, nothing is left but the work itself (the
+  // dispatch's fiber and the door's within it, as door and rereads run side by side): no fiber
+  // started at the deadline, to stop it, is left waiting on it.
+  it.effect("nothingButTheWorkIsLeftBehindAHungDependency", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const door = QueueDoor.of({
+        deliver: () =>
+          Effect.andThen(
+            Deferred.succeed(entered, undefined),
+            Effect.uninterruptible(Effect.never),
+          ),
+      });
+      const { fiber, alive } = yield* watched("none", door);
+      yield* Deferred.await(entered);
+      const work = new Set(alive);
+      yield* TestClock.adjust(BUDGET);
+      expect((yield* Fiber.join(fiber)).status).toBe(503);
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      expect([...alive].every((f) => work.has(f))).toBe(true);
+      expect(alive.size).toBe(2);
     }),
   );
 

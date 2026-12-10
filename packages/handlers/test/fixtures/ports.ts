@@ -6,7 +6,7 @@
 // writes before it checks the caller, one writes before the provider takes the key. And three
 // wrong ways to read history: one reads every tenant's rows, one drops a page's cursor, one
 // computes the statistics over the wrong window.
-import { Conflict, Unprocessable } from "@mergeloop/api/errors";
+import { BadGateway, Conflict, Unprocessable } from "@mergeloop/api/errors";
 import { PORTS, QueueHandlers, ReposHandlers, SettingsHandlers } from "@mergeloop/api/handlers";
 import { CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
@@ -86,6 +86,9 @@ export const doNothing = (group: Group, endpoints: ReadonlyArray<string>) =>
   ) as unknown as Layer.Layer<never, never, never>;
 
 /** Every repo the walk's workspaces have, as a user who reads them all would read them. */
+/** The seed's id of the repo `name`. */
+const seededId = (name: RepoName) =>
+  Object.values(REPOS).find((r) => r.name === name.toString())?.repoId ?? 0;
 const EVERY_REPO = Object.values(REPOS).map((r) => r.name);
 
 /** A caller who is everyone: a user of every workspace, who reads every repo. */
@@ -99,7 +102,9 @@ const everyone = {
     ]),
   repo: (id: number) => Effect.succeed(id),
   repoAdmin: (id: number) => Effect.succeed(id),
-  repoAdminNow: (id: number) => Effect.succeed(id),
+  // Any repo of that name, as the seed's: its id, whichever workspace holds it.
+  repoAdminNow: (id: number, repo: RepoName) =>
+    Effect.succeed({ installationId: id, repoId: seededId(repo), name: repo }),
   user: Effect.succeed({ login: "ada", installations: [] }),
   // Every repo's writer, with the signed-in user's GitHub token, which GitHub takes.
   githubToken: Effect.succeed(Redacted.make(`ghu_${TOKENS.user}`)),
@@ -603,6 +608,51 @@ export const writesBeforeRefusing = settingsOverAccess((i) => ({
   },
 }));
 
+/**
+ * Asks GitHub which repo the caller administers, then writes to the store's row of that name, as
+ * the Rust keys by name: after a name is reused, the former repository's.
+ */
+export const writesTheStoredRow = Layer.effect(
+  ReposHandlers,
+  Effect.gen(function* () {
+    const real = yield* ReposHandlers;
+    const workspaces = yield* Workspaces;
+    return {
+      ...real,
+      setRepo: (r: Parameters<typeof real.setRepo>[0]) =>
+        Effect.flatMap(CurrentCaller, (caller) =>
+          Effect.provideService(real.setRepo(r), CurrentCaller, {
+            ...caller,
+            repoAdminNow: (id, repo) =>
+              Effect.gen(function* () {
+                const admin = yield* caller.repoAdminNow(id, repo);
+                const stored = yield* Effect.orDie(workspaces.repoId(id, repo));
+                return { ...admin, repoId: Option.getOrElse(stored, () => admin.repoId) };
+              }),
+          }),
+        ),
+    } as never;
+  }),
+).pipe(Layer.provide(ReposLive)) as unknown as Layer.Layer<never, never, never>;
+
+/** Passes GitHub's own text on, as the Rust does: a failed proposal's 502, a refused push's 409. */
+export const showsGitHubsText = settingsOverAccess((i) => ({
+  ...i,
+  files: {
+    ...i.files,
+    proposeFile: (repo, p, ledger) =>
+      Effect.catch(i.files.proposeFile(repo, p, ledger), (e) =>
+        e._tag === "GitHubFailed"
+          ? Effect.fail(new BadGateway({ message: e.reason }) as never)
+          : e._tag === "PushRefused"
+            ? Effect.fail(
+                new Conflict({ message: `GitHub refused MergeLoop's push: ${e.why}` }) as never,
+              )
+            : Effect.fail(e),
+      ),
+  },
+}));
+
 /** Lists the installation's repos, as the Rust does, and says how many there are past the cap. */
 export const countsUnreadable = Layer.effect(
   ReposHandlers,
@@ -640,7 +690,13 @@ export const adminFromCache = Layer.effect(
         Effect.flatMap(CurrentCaller, (caller) =>
           Effect.provideService(real.setRepo(r), CurrentCaller, {
             ...caller,
-            repoAdminNow: caller.repoAdmin,
+            // The cached check, and the repo of that name as the seed has it: GitHub not asked.
+            repoAdminNow: (id, repo) =>
+              Effect.map(caller.repoAdmin(id, repo), (installationId) => ({
+                installationId,
+                repoId: seededId(repo),
+                name: repo,
+              })),
           }),
         ),
     } as never;

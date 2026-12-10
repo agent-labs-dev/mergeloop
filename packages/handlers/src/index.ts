@@ -60,8 +60,9 @@
 //    stored that GitHub does not show.
 // 12. GitHub's rate limit answers 503 with `Retry-After`, a 5xx or any other failure 500
 //    `internal error`, a refusal of the caller's labels 403 or the PR's note, a push GitHub
-//    refuses (a ruleset) 409 with its word, as the Rust's `ApiError` does: nothing of GitHub's
-//    answer reaches the client but where the Rust shows it. A list says nothing of a repo the
+//    refuses (a ruleset) 409, `update_repo`'s failed proposal 502 or its `failed`, each in
+//    MergeLoop's words: which step failed, for which repo. Nothing GitHub said reaches the
+//    client but values this code owns; its text goes to the log. A list says nothing of a repo the
 //    caller cannot read, not even how many. Each repo route runs within a budget of requests to
 //    GitHub; each module states its worst.
 //
@@ -97,8 +98,12 @@
 // - Before the installation pushes a branch or opens a PR for a caller, GitHub says whether the
 //   caller may push; the Rust lets any reader of a repo have MergeLoop push to it
 //   (`walk.ts`: "settings.proposeRepoConfig/readOnly", and the `asksNoPush` fixture).
-// - `set_repo` asks GitHub, now, whether the caller administers the repo; the Rust asks nothing
-//   of a signed-in user, and keeps a token's yes 5 minutes (`guards.test.ts` 1, `adminFromCache`).
+// - `set_repo` asks GitHub, now, which repository the name is and whether the caller administers
+//   it, then which installation holds that repository now, and writes to that one, by GitHub's
+//   id: after a name is reused, the repository of that name today; after a transfer to another
+//   installation, 404, nothing written. The Rust asks nothing of a signed-in user, keeps a token's
+//   yes 5 minutes, and writes by name (`guards.test.ts` 1, `repoIdentity.test.ts`; walk
+//   "repos.setRepo/reused" and "/transferred"; `adminFromCache`, `writesTheStoredRow`).
 // - A proposal writes only what is MergeLoop's: every open PR from the branch the bot's, whatever
 //   its base; the branch's head verified, committed by `web-flow`, authored by the bot, and
 //   recorded in `Pushes` as MergeLoop's push to that branch, so a person's squash-merge of a
@@ -128,12 +133,13 @@
 //   reads every page. It matches the store's rows by GitHub's id rather than the name, and shows
 //   a suspended installation's repos off, as the queue runs them (`repos.test.ts`,
 //   `countsUnreadable`).
-// - `set_repo` keys the row by GitHub's id: the store's live row of the name gives it, else
-//   GitHub as the installation, one more request (`repos.test.ts`).
 // - The queue is not woken after a route labels a PR (`QueueWake.notPorted`): it reads the PR at
 //   its webhook, which the Rust's wake only runs ahead of.
-// - `update_repo`'s 502 says what failed in our words, cut to 500 characters, not the Rust's
-//   `anyhow` chain; a token GitHub refuses on the push check is 401 `Sign in again first.`.
+// - `update_repo`'s 502, and its `failed`, say which step failed for which repo in fixed words;
+//   the Rust's show its `anyhow` chain, GitHub's answer in it. A push GitHub refuses is 409 in
+//   fixed words; the Rust's shows GitHub's (`repoFailureBody.test.ts`, `guards.test.ts` 2; walk
+//   "settingsFails", "skillFails", "pushRefused"; `showsGitHubsText`). A token GitHub refuses on
+//   the push check is 401 `Sign in again first.`.
 // - Each request mints the installation's token: the Rust's App keeps it across requests.
 import * as Layer from "effect/Layer";
 import { AuthLive } from "./auth.ts";

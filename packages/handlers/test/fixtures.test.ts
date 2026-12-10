@@ -22,12 +22,14 @@ import {
   readsAllTenants,
   refusesItsLeftovers,
   secondPullRequest,
+  showsGitHubsText,
   statsOverTheWrongWindow,
   storesBeforeTheAdminCheck,
   writesAnyBranch,
   writesBeforeRefusing,
   writesBeforeTheCallerCheck,
   writesBeforeTheProviderCheck,
+  writesTheStoredRow,
   writesToTheBodysWorkspace,
 } from "./fixtures/ports.ts";
 import { compare, verdicts } from "./fixtures/stats/compare.ts";
@@ -244,6 +246,28 @@ describe("what is MergeLoop's, and how a branch is written, subtly wrong", () =>
       expect(found).toContain(
         "settings.proposeRepoConfig/theirHead as user: refused 409, yet wrote DELETE /repos/o/r/issues/7/labels/mergeloop",
       );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that writes to the store's row of a name", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ repos: writesTheStoredRow }));
+      expect(found.some((b) => b.startsWith("repos.setRepo/reused as user: wrote "))).toBe(true);
+      expect(found.filter((b) => !b.startsWith("repos.setRepo/reused"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that shows GitHub's text", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: showsGitHubsText }));
+      for (const key of [
+        "settings.updateRepo/settingsFails",
+        "settings.updateRepo/skillFails",
+        "settings.proposeRepoConfig/pushRefused",
+      ]) {
+        expect(found).toContain(`${key} as user: shows GitHub's body`);
+      }
       expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
     }),
   );

@@ -5,7 +5,7 @@
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
-import { RepoConfig, RepoName } from "@mergeloop/core";
+import { RepoName } from "@mergeloop/core";
 import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -65,26 +65,9 @@ const platform = Layer.mergeAll(
   FileSystem.layerNoop({}),
 ).pipe(Layer.provideMerge(FileSystem.layerNoop({})));
 
-/** The repo defaults of the Rust tests' `web_config`. */
-export const INSTANCE: RepoConfig.RepoSettings = {
-  label: RepoConfig.DEFAULT_LABEL,
-  batch_size: 8,
-  agent: {
-    provider: "anthropic",
-    model: "m",
-    effort: "medium",
-    overrides: RepoConfig.NO_MODEL_OVERRIDES,
-  },
-  verify: [],
-  fix_ci: RepoConfig.FIX_CI_DEFAULT,
-  branches: [],
-  review: {
-    enabled: Option.none(),
-    bars: {},
-    require_resolved: Option.none(),
-    depth: Option.none(),
-  },
-};
+import { INSTANCE } from "./instance.ts";
+
+export { INSTANCE };
 
 // Every secret a route of these groups can store or read, each distinct and long enough that
 // finding it anywhere means it leaked.
@@ -182,7 +165,14 @@ export const github = (call: Call): Scripted => {
   }
   if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
   if (call.path === "/repos/o/r") {
-    return live ? ok({ permissions: { pull: true, push: true, admin: false } }) : [404, "", "{}"];
+    return live
+      ? ok({
+          id: 501,
+          full_name: "o/r",
+          private: false,
+          permissions: { pull: true, push: true, admin: false },
+        })
+      : [404, "", "{}"];
   }
   switch (`${call.method} ${call.path}`) {
     case "GET /rate_limit":

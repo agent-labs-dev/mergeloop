@@ -113,6 +113,13 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
 };
 
 /** What a caller may do, whoever it is. */
+/** A repo a caller administers, as GitHub says now: which repository, and which installation holds it. */
+export interface AdminRepo {
+  readonly installationId: number;
+  readonly repoId: number;
+  readonly name: RepoName;
+}
+
 export interface CallerOps {
   /** The signed-in user. Refuses a GitHub token: 403. */
   readonly user: Effect.Effect<SignedIn, AuthRefused>;
@@ -131,14 +138,16 @@ export interface CallerOps {
   readonly repoAdmin: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
   /**
    * As `repo`, then GitHub asked now, with the caller's own token and never from a cache,
-   * whether they administer the repo: a signed-in user as much as a token. For a write that
+   * whether they administer the repo: a signed-in user as much as a token. Then the App's
+   * installation on the repository GitHub named, asked now: another than `installationId` is
+   * 404. Its answer is that one repository, by GitHub's id, for the write to go to. For a write that
    * depends on it. Differs on purpose from the Rust's `repo_admin`, which asks nothing of a user
    * and keeps a token's yes for 5 minutes.
    */
   readonly repoAdminNow: (
     installationId: number,
     repo: RepoName,
-  ) => Effect.Effect<number, AuthError>;
+  ) => Effect.Effect<AdminRepo, AuthError>;
   /** The workspace of a repo the caller can read: 404 when MergeLoop is not installed there. */
   readonly workspaceOf: (repo: RepoName) => Effect.Effect<number, AuthError>;
   /**
@@ -157,17 +166,22 @@ export type Caller =
   | ({ readonly _tag: "Token"; readonly token: Redacted.Redacted<string> } & CallerOps);
 
 /** The installation of the App on the repo, if it has one: as the App reads it, kept `SEEN_FOR`. */
+/** The App's installation on `repo`, as GitHub says now: no cache. */
+const installationNow = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
+  User.installationFor(repo).pipe(
+    Effect.provide(
+      App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, d.http)),
+      ),
+    ),
+    Effect.mapError(internal),
+  );
+
 const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, key: string) =>
   Effect.gen(function* () {
     const seen = yield* d.seen.installations.get(key);
     if (Option.isSome(seen)) return seen;
-    const app = App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
-      Layer.provide(Layer.succeed(HttpClient.HttpClient, d.http)),
-    );
-    const id = yield* User.installationFor(repo).pipe(
-      Effect.provide(app),
-      Effect.mapError(internal),
-    );
+    const id = yield* installationNow(d, creds, repo);
     // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
     // installed is refused for up to 5 minutes. Only an installation is kept.
     if (Option.isSome(id)) yield* d.seen.installations.put(key, id.value);
@@ -251,14 +265,22 @@ const makeCaller = (
     repoAdminNow: (installationId, repo) =>
       Effect.gen(function* () {
         const id = yield* repoCall(installationId, repo);
+        const creds = yield* appCredentials(d);
+        if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
         const token = yield* githubToken;
-        const admin = yield* User.canAdmin(d.http, token, repo).pipe(
+        const seen = yield* User.seenAs(d.http, token, repo).pipe(
           // GitHub forbidding the question, as SSO or a token's scope does, is no admin: 403.
-          Effect.catchTag("GitHubForbidden", () => Effect.succeed(false)),
+          Effect.catchTag("GitHubForbidden", () => Effect.succeed(Option.none())),
           userCall(who._tag === "User" ? signInAgain : tokenRefused),
         );
-        if (!admin) return yield* refused(403, `You need admin access to ${repo} for this.`);
-        return id;
+        if (Option.isNone(seen) || !seen.value.admin) {
+          return yield* refused(403, `You need admin access to ${repo} for this.`);
+        }
+        // The repository GitHub just named, in the installation GitHub says holds it now: one
+        // whose name moved to another installation is not this workspace's.
+        const holder = yield* installationNow(d, creds.value, seen.value.name);
+        if (!Option.contains(holder, id)) return yield* noRepo(repo);
+        return { installationId: id, repoId: seen.value.repoId, name: seen.value.name };
       }),
     workspaceOf,
     installationOn,

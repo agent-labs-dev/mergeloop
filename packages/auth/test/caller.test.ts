@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { MAX_STALE, RECHECK } from "../src/constants.ts";
+import { CHECK_HOLD, MAX_STALE, RECHECK } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
 import type { Headers } from "../src/http.ts";
 import { Seen } from "../src/Seen.ts";
@@ -553,17 +553,17 @@ describe("the hourly check", () => {
         // GitHub fails the check: the session goes on with what it has.
         expect((yield* caller(withCookies("mp_session=tok")))._tag).toBe("User");
         expect(w.calls.length).toBe(1);
-        // The hold stays a minute: no other request asks GitHub meanwhile.
+        // The hold stands: no other request asks GitHub meanwhile.
         expect((yield* caller(withCookies("mp_session=tok")))._tag).toBe("User");
         expect(w.calls.length).toBe(1);
         // Past 8 hours unchecked, it no longer counts: signed out, though kept. Differs on
         // purpose: the Rust answers 500.
-        yield* TestClock.adjust(MIN);
+        yield* TestClock.adjust(CHECK_HOLD);
         expect(yield* refusal(caller(withCookies("mp_session=tok")))).toEqual({
           status: 401,
           message: "sign in first",
         });
-        expect(Option.isSome(yield* stored("tok", T0 + MIN))).toBe(true);
+        expect(Option.isSome(yield* stored("tok", T0 + CHECK_HOLD))).toBe(true);
         expect(w.calls.length).toBe(2);
         expect(
           JSON.parse(

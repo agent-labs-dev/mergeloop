@@ -33,24 +33,25 @@ export const RECHECK = HOUR;
  * as a session lasted before sessions were checked.
  */
 export const MAX_STALE = 8 * HOUR;
+/** The steps of a check before its refresh: the claim, the read after it, opening the token. */
+export const PREP_BOUND = 5 * SECOND;
+/** A refresh's call to GitHub: the user-call timeout of `packages/github`, the Rust's 30 s. */
+export const REFRESH_BOUND = 30 * SECOND;
+/** The one write a refresh's outcome needs: its token saved, or, refused, its session deleted. */
+export const SAVE_BOUND = 5 * SECOND;
 /**
- * How long a check may take, counted from the instant it claims the session: the claim, the
- * read after it, opening the token, the refresh, its save, the reads, and the last write. Every
- * step is bounded by the instant the budget ends, so a check's last write is never later than
- * `CHECK_DEADLINE` after its claim.
+ * What the hold protects, counted from the claim: the single-use refresh token, spent by the
+ * refresh and kept by its save. Their sum: by then the refresh has been answered and its token
+ * saved, or the check has given up on both. The reads and writes after the save spend nothing,
+ * and may outlive the hold.
  */
-export const CHECK_DEADLINE = 15 * SECOND;
+export const CHECK_DEADLINE = PREP_BOUND + REFRESH_BOUND + SAVE_BOUND;
 /**
- * How long a claim holds the session from other requests: four budgets, so the holder is done
- * long before another may claim, with three budgets (45 s) left for clocks that differ between
- * isolates. The Rust's hold, a minute.
+ * How long a claim holds the session from other requests: four budgets, 160 s, so a holder's
+ * refresh and save are done long before another may claim, with three budgets (120 s) left for
+ * clocks that differ between isolates.
  */
 export const CHECK_HOLD = 4 * CHECK_DEADLINE;
-/**
- * The least time a refresh leaves its save: a refresh must end this long before the budget, so
- * the save of the token GitHub just gave always has it.
- */
-export const SAVE_BOUND = 5 * SECOND;
 /** How long an MCP client has to trade its one-time code. */
 export const LOGIN_CODE = 2 * MINUTE;
 export const SETUP_SESSION = HOUR;

@@ -181,7 +181,16 @@ add("review/whole/standard/configured", "review", review({}));
 add(
   "review/since/deep/ci/below/answered/sent-back",
   "review",
-  review({ title: odd, body: "", below: "feat/layer-1", answered, sentBack, verify: ci }),
+  review({
+    title: odd,
+    body: "",
+    below: "feat/layer-1",
+    answered,
+    sentBack,
+    verify: ci,
+    scope: { since: "3f2a9c1" },
+    depth: "deep",
+  }),
 );
 add(
   "review/approved/quick/none",

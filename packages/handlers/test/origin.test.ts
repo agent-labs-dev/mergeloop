@@ -70,3 +70,30 @@ describe("a request by cookie, from elsewhere", () => {
     );
   });
 });
+
+describe("what the origin check leaves alone", () => {
+  it.effect("a bearer, even beside a cookie; a request with no cookie at all", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* session(TOKENS.user);
+        const evil = { origin: "https://evil.example", "sec-fetch-site": "cross-site" };
+        // An agent's bearer is no browser's, whatever cookie rides along.
+        const bearer = yield* a.fetch(
+          req("POST", "/api/w/1/settings/chatgpt", {
+            headers: { ...user, ...evil, authorization: `Bearer ${TOKENS.user}` },
+          }),
+        );
+        expect(bearer.status).toBe(200);
+        // A client registering from anywhere carries no cookie, so nothing of anyone's.
+        const register = yield* a.fetch(
+          req("POST", "/oauth/register", {
+            headers: { ...evil, "content-type": "application/json" },
+            body: '{"redirect_uris":["http://127.0.0.1:9/cb"]}',
+          }),
+        );
+        expect(register.status).toBe(201);
+      }),
+    );
+  });
+});

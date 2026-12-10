@@ -343,16 +343,16 @@ describe("lib.rs workspaces and repos", () => {
   it.effect(
     "an admin check for a write names GitHub's repository now, in the installation holding it now",
     () => {
-      let now: "reused" | "transferred" = "reused";
+      // What GitHub says of `o/r` now: which repository, under what name, in which installation.
+      let now = { id: 1501, name: "o/r", installation: 1 };
       const w = world({
         github: (call) => {
           if (call.path === "/repos/o/r") {
-            return now === "reused"
-              ? ok({ id: 1501, full_name: "o/r", permissions: { admin: true } })
-              : // The old name redirects to the repository where it went.
-                ok({ id: 501, full_name: "o2/r", permissions: { admin: true } });
+            return now.id === 0
+              ? ok({ full_name: now.name, permissions: { admin: true } })
+              : ok({ id: now.id, full_name: now.name, permissions: { admin: true } });
           }
-          if (call.path === "/repos/o2/r/installation") return ok({ id: 2 });
+          if (call.path === `/repos/${now.name}/installation`) return ok({ id: now.installation });
           return github(call);
         },
       });
@@ -362,21 +362,42 @@ describe("lib.rs workspaces and repos", () => {
           const user = yield* caller(withCookies("mp_session=tok"));
           // The name's repository today, whatever MergeLoop knew under it.
           expect(yield* user.repoAdminNow(1, repo("o/r"))).toEqual({ ...OR, repoId: 1501 });
-          // Held by another installation now: not this workspace's, though the user's reads of
-          // installation 1 still name it.
-          now = "transferred";
+          // Renamed: the old name redirects; the write goes under the name GitHub gives it now.
+          now = { id: 501, name: "o/r2", installation: 1 };
+          expect(yield* user.repoAdminNow(1, repo("o/r"))).toEqual({ ...OR, name: repo("o/r2") });
+          // Held by another installation now, under the same name: an answer of a minute ago,
+          // that installation 1 held it, is not now.
+          now = { id: 1501, name: "o/r", installation: 2 };
           expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toEqual({
             status: 404,
             message: "No repo o/r.",
           });
+          // Transferred, its old name redirecting: not this workspace's, though the user's reads
+          // of installation 1 still name it.
+          now = { id: 501, name: "o2/r", installation: 2 };
+          expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toEqual({
+            status: 404,
+            message: "No repo o/r.",
+          });
+          // An answer that does not say which repository it is: no write can go to it.
+          now = { id: 0, name: "o/r", installation: 1 };
+          expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toMatchObject({
+            status: 500,
+          });
           // Each check asked the App which installation holds it, never from a cache.
           expect(
             w.calls.filter((c) => c.path.endsWith("/installation")).map((c) => c.path),
-          ).toEqual(["/repos/o/r/installation", "/repos/o2/r/installation"]);
+          ).toEqual([
+            "/repos/o/r/installation",
+            "/repos/o/r2/installation",
+            "/repos/o/r/installation",
+            "/repos/o2/r/installation",
+          ]);
         }),
       );
     },
   );
+
   it.effect("an admin check for a write asks GitHub now, with the caller's own token", () => {
     let admin = true;
     const w = world({

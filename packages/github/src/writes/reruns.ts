@@ -4,12 +4,19 @@ import type { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { App } from "../auth/Tokens.ts";
 import type { RerunOutcome } from "../checks.ts";
-import { type GitHubError, GitHubFailed } from "../errors.ts";
+import { catchFailure, type GitHubError, GitHubFailed } from "../errors.ts";
 import type { Api } from "../http/Api.ts";
 import { at, type Json, show } from "../wire/json.ts";
 import { ok } from "./failure.ts";
 
 const REFUSED = "GitHub refused to run the failed jobs again";
+
+/**
+ * The statuses that refuse a rerun for good, for this run: 403, no permission or a run that
+ * cannot be rerun; 404, the run gone; 409 and 422, a run still going or too old. Any other is a
+ * failure, as a 401 after its resend, or a 408.
+ */
+export const REFUSING_STATUSES: ReadonlyArray<number> = [403, 404, 409, 422];
 
 /** What a failure to read a permission says, as the Rust's `{e:#}`. */
 const said = (e: GitHubError): string =>
@@ -35,7 +42,7 @@ const whyActionsRefused = (
   Effect.gen(function* () {
     const writes = (path: string) =>
       Effect.map(app.get(path), (v) => at(v, "permissions", "actions") === "write").pipe(
-        Effect.catchTag(["GitHubFailed", "GitHubNotFound"], (e) => Effect.succeed(said(e))),
+        catchFailure((e) => Effect.succeed(said(e))),
       );
     const requested = yield* writes("/app");
     if (typeof requested === "string") {
@@ -55,9 +62,10 @@ const whyActionsRefused = (
 
 /**
  * Runs the failed jobs of workflow run `runId` again. 2xx is `started`; 403 is `refused`, saying
- * why; any other 4xx `refused`, with GitHub's answer; a 5xx a failure. Sent once: a repeat of one
- * that went through would find the run going and be refused, and the commit's reruns would stop
- * for good.
+ * why; 404, 409 and 422 `refused`, with GitHub's answer; any other status a failure. Sent once: a
+ * repeat of one that went through would find the run going and be refused, and the commit's
+ * reruns would stop for good. A caller repeating it after a lost reply checks first whether a
+ * rerun of `runId` is under way (`checkListing`), and does not send it again if one is.
  */
 export const rerunFailedJobs = (
   api: Api["Service"],
@@ -73,10 +81,11 @@ export const rerunFailedJobs = (
       const why = yield* whyActionsRefused(app, api.installationId, res.body);
       return { kind: "refused", reason: `${REFUSED}: ${why}` } as const;
     }
-    if (res.status >= 400 && res.status < 500) {
+    if (REFUSING_STATUSES.includes(res.status)) {
       return { kind: "refused", reason: `${REFUSED}: ${res.status} ${show(res.body)}` } as const;
     }
+    const once = res.status >= 500 ? ", sent once: GitHub may have done it" : "";
     return yield* new GitHubFailed({
-      reason: `POST ${path}: ${res.status} ${show(res.body)}, sent once: GitHub may have done it`,
+      reason: `POST ${path}: ${res.status} ${show(res.body)}${once}`,
     });
   });

@@ -3,8 +3,9 @@
 // records every request, so a test asserts what was sent.
 import { inspect } from "node:util";
 import { RepoName } from "@mergeloop/core";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Tokens } from "../../src/auth/Tokens.ts";
@@ -26,6 +27,10 @@ export interface Call {
   readonly body: string;
   /** The bearer token it came with. */
   readonly token: string;
+  /** The `redirect` mode `fetch` would have been given. */
+  readonly redirect: string | undefined;
+  /** Whether the response's body was read to its end or cancelled: released. */
+  readonly released: () => boolean;
 }
 
 /**
@@ -43,9 +48,9 @@ export const expectNoSecret = (
     String(e),
     JSON.stringify(e),
     inspect(e, { depth: 10 }),
-    (e as { reason?: string }).reason ?? "",
-    (e as { what?: string }).what ?? "",
-    (e as { stack?: string }).stack ?? "",
+    (e as { reason?: string } | undefined)?.reason ?? "",
+    (e as { what?: string } | undefined)?.what ?? "",
+    (e as { stack?: string } | undefined)?.stack ?? "",
   ].join("\n");
   for (const secret of secrets) {
     if (shown.includes(secret)) throw new Error(`a secret leaked into: ${shown.slice(0, 300)}`);
@@ -64,7 +69,7 @@ const headerLines = (lines: string): Array<[string, string]> =>
 /** An `HttpClient` that answers as `answer` says, and the calls it got. */
 export const answeredBy = (answer: (call: Call) => Scripted) => {
   const calls: Array<Call> = [];
-  const client = HttpClient.make((request, url) =>
+  const client = HttpClient.make((request, url, _signal, fiber) =>
     Effect.sync(() => {
       const body =
         request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
@@ -76,13 +81,33 @@ export const answeredBy = (answer: (call: Call) => Scripted) => {
         headers: request.headers,
         body,
         token: auth.startsWith("Bearer ") ? auth.slice(7) : "",
+        redirect: Context.getOrUndefined(fiber.context, FetchHttpClient.RequestInit)?.redirect,
+        released: () => released,
       };
+      let released = false;
       calls.push(call);
       const [status, headers, text] = answer(call);
-      const empty = status === 204 || status === 304;
+      const empty = status === 204 || status === 304 || text === null;
+      // A body that says when it is read to its end, or cancelled.
+      let sent = false;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (!sent && text !== null && text !== "") {
+            sent = true;
+            controller.enqueue(new TextEncoder().encode(text));
+          } else {
+            released = true;
+            controller.close();
+          }
+        },
+        cancel() {
+          released = true;
+        },
+      });
+      if (empty) released = true;
       return HttpClientResponse.fromWeb(
         request,
-        new Response(empty ? null : text, { status, headers: headerLines(headers) }),
+        new Response(empty ? null : stream, { status, headers: headerLines(headers) }),
       );
     }),
   );

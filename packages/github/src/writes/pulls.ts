@@ -2,8 +2,9 @@
 // `crates/github/src/repo.rs`.
 import type { PrNumber, RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
+import type { App } from "../auth/Tokens.ts";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
-import type { Api } from "../http/Api.ts";
+import { type Api, statusError } from "../http/Api.ts";
 import { arr, at, str, u64 } from "../wire/json.ts";
 import { ok, writeError } from "./failure.ts";
 
@@ -12,7 +13,11 @@ type Api_ = Api["Service"];
 /** The most pages of reviews read: 5000 reviews. */
 const REVIEW_PAGES = 50;
 
-/** Opens a draft PR from `head` into `base`. Sent once: a repeat would open a second PR. */
+/**
+ * Opens a draft PR from `head` into `base`. Sent once, but a repeat after a lost reply is whole:
+ * GitHub refuses a second PR for the same head and base (422, "A pull request already exists"),
+ * and the open one's number is the answer, read with one request more.
+ */
 export const openDraftPr = (
   api: Api_,
   repo: RepoName,
@@ -20,28 +25,37 @@ export const openDraftPr = (
   base: string,
   title: string,
   body: string,
-): Effect.Effect<PrNumber, GitHubError> => {
-  const what = `open a PR from ${head}`;
-  return Effect.flatMap(
-    api.request(
+): Effect.Effect<PrNumber, GitHubError> =>
+  Effect.gen(function* () {
+    const what = `open a PR from ${head}`;
+    const res = yield* api.request(
       "POST",
       `/repos/${repo.toString()}/pulls`,
       { head, base, title, body, draft: true },
       { retries: false },
-    ),
-    (res) => {
-      if (!ok(res)) return Effect.fail(writeError(what, res));
+    );
+    if (ok(res)) {
       const number = u64(at(res.body, "number"));
-      return number === undefined
-        ? Effect.fail(new GitHubFailed({ reason: `${what}: PR number` }))
-        : Effect.succeed(number);
-    },
-  );
-};
+      if (number === undefined) return yield* new GitHubFailed({ reason: `${what}: PR number` });
+      return number;
+    }
+    const exists =
+      res.status === 422 &&
+      (arr(at(res.body, "errors")) ?? []).some((e) =>
+        (str(at(e, "message")) ?? "").startsWith("A pull request already exists"),
+      );
+    if (!exists) return yield* writeError(what, res);
+    const query = `state=open&head=${encodeURIComponent(`${repo.owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=1`;
+    const open = yield* api.rest("GET", `/repos/${repo.toString()}/pulls?${query}`);
+    const number = u64(at(open, 0, "number"));
+    if (number === undefined) return yield* writeError(what, res);
+    return number;
+  });
 
 /**
  * Sets the PR's description to `body`, exactly: what it keeps of the one before is the caller's.
- * Retried: setting it twice sets it once.
+ * Retried: setting it twice sets it once. A caller repeating it later, after a lost reply, writes
+ * over whatever the author changed in between: it reads the body again (`prBody`) first.
  */
 export const setBody = (
   api: Api_,
@@ -51,7 +65,11 @@ export const setBody = (
 ): Effect.Effect<void, GitHubError> =>
   Effect.asVoid(api.rest("PATCH", `/repos/${repo.toString()}/pulls/${number}`, { body }));
 
-/** Approves the PR at `head` as the App. Sent once: a repeat would post a second review. */
+/**
+ * Approves the PR at `head` as the App. Sent once: a repeat would post a second review. A caller
+ * repeating it after a lost reply reads the PR first, and skips it if MergeLoop's approval is
+ * there (`PullRequest.approvedByViewer`), as the Rust queue does.
+ */
 export const approve = (
   api: Api_,
   repo: RepoName,
@@ -70,12 +88,17 @@ export const approve = (
   );
 
 /**
- * Dismisses each request for changes whose body holds one of `marks`, reading the reviews page by
- * page. Retried: a dismissal is a PUT; a repeat of one that went through is refused, and the call
- * fails, but the next call finds that review dismissed and leaves it.
+ * Dismisses each request for changes that MergeLoop made, its author this App's bot, whose body
+ * holds one of `marks`, reading the reviews page by page. Differs on purpose: the Rust checked
+ * only the body, and dismissed a person's review that quotes a mark.
+ *
+ * The bot's login costs one request, `GET /app`, the first time a review is a candidate, then
+ * none for the layer's life. A dismissal GitHub refuses (422) is read again: dismissed already, as
+ * by a repeat after a lost reply, it counts, and the rest are dismissed. Retried: a PUT.
  */
 export const dismissReviewsMarked = (
   api: Api_,
+  app: App["Service"],
   repo: RepoName,
   number: PrNumber,
   marks: ReadonlyArray<string>,
@@ -83,11 +106,12 @@ export const dismissReviewsMarked = (
 ): Effect.Effect<number, GitHubError> =>
   Effect.gen(function* () {
     let dismissed = 0;
+    const reviews = `/repos/${repo.toString()}/pulls/${number}/reviews`;
     for (let page = 1; ; page++) {
-      const path = `/repos/${repo.toString()}/pulls/${number}/reviews?per_page=100&page=${page}`;
-      const reviews = arr(yield* api.rest("GET", path));
-      if (reviews === undefined) return yield* new GitHubFailed({ reason: `GET ${path}: reviews` });
-      for (const r of reviews) {
+      const path = `${reviews}?per_page=100&page=${page}`;
+      const listed = arr(yield* api.rest("GET", path));
+      if (listed === undefined) return yield* new GitHubFailed({ reason: `GET ${path}: reviews` });
+      for (const r of listed) {
         const id = u64(at(r, "id"));
         const state = str(at(r, "state"));
         if (id === undefined || state === undefined) {
@@ -95,14 +119,22 @@ export const dismissReviewsMarked = (
         }
         const body = str(at(r, "body")) ?? "";
         if (state !== "CHANGES_REQUESTED" || !marks.some((m) => body.includes(m))) continue;
-        yield* api.rest(
-          "PUT",
-          `/repos/${repo.toString()}/pulls/${number}/reviews/${id}/dismissals`,
-          { message, event: "DISMISS" },
-        );
+        if (at(r, "user", "type") !== "Bot" || at(r, "user", "login") !== (yield* app.botLogin)) {
+          continue;
+        }
+        const res = yield* api.request("PUT", `${reviews}/${id}/dismissals`, {
+          message,
+          event: "DISMISS",
+        });
+        if (!ok(res)) {
+          const now = res.status === 422 ? yield* api.rest("GET", `${reviews}/${id}`) : null;
+          if (str(at(now, "state")) !== "DISMISSED") {
+            return yield* statusError(`dismiss review ${id}`, res);
+          }
+        }
         dismissed++;
       }
-      if (reviews.length < 100) return dismissed;
+      if (listed.length < 100) return dismissed;
       if (page >= REVIEW_PAGES) {
         return yield* new GitHubFailed({ reason: `GET ${path}: more than ${REVIEW_PAGES} pages` });
       }

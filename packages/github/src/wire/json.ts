@@ -73,6 +73,10 @@ export const parseJson = (text: string): Json =>
     if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
       throw new WireError(`the integer at \`${key}\` is past 2^53 - 1`);
     }
+    // `1e309` parses as Infinity: no number GitHub means.
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new WireError(`the number at \`${key}\` is past what a double holds`);
+    }
     return value;
   }) as Json;
 

@@ -10,8 +10,9 @@
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import type { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
-import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
+import type { HttpClient, HttpClientError } from "effect/http";
+import { FetchHttpClient, HttpBody, HttpClientRequest, HttpClientResponse } from "effect/http";
+import * as Option from "effect/Option";
 import type * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -31,7 +32,7 @@ const FIRST_BACKOFF_MS = 1000;
 const TIMEOUT = "60 seconds";
 /** The longest a rate limit is said to last, whatever a header says: a day. */
 export const MAX_RATE_LIMIT_SECS = 86_400;
-/** The most redirect hops one attempt follows, as a job log's one to its storage. */
+/** The most redirects one attempt follows, as a job log's one to its storage: the next fails. */
 const MAX_HOPS = 5;
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -56,6 +57,8 @@ export const githubRequest = (
 
 /** A response: its status and headers, and its body as `read` took it. */
 export interface Sent<B> {
+  /** Where the answer came from: the last hop's URL. */
+  readonly url: string;
   readonly status: number;
   readonly headers: HeaderValues;
   readonly body: B;
@@ -72,25 +75,54 @@ interface Read<B> {
 
 type Failure = HttpClientError.HttpClientError | { readonly _tag: "TimeoutError" } | GitHubFailed;
 
+/**
+ * Takes the query out of every URL in `text`: a hop's URL may be signed, as a log's storage is,
+ * and a failure is logged.
+ */
+export const scrubUrls = (text: string): string =>
+  text.replace(/(https?:\/\/[^\s?#"'<>]*)[?#][^\s"'<>]*/g, "$1?…");
+
+/** A transport failure, said without the request's URL, which Effect's message carries. */
 const describe = (e: Failure): string =>
   e._tag === "TimeoutError"
     ? "timed out after 60s"
     : e._tag === "GitHubFailed"
       ? e.reason
-      : e.message;
+      : scrubUrls(
+          `${e.reason._tag}${"description" in e.reason && e.reason.description !== undefined ? `: ${e.reason.description}` : ""}`,
+        );
+
+/** Whether `url` is on GitHub's API host, the only one the token goes to. */
+export const onApiHost = (url: string): boolean => {
+  try {
+    return new URL(url).origin === new URL(API).origin;
+  } catch {
+    return false;
+  }
+};
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
 /**
  * The next hop of a redirect, as `fetch` would make it, but with GitHub's headers, the token
- * among them, only while it stays on GitHub's API host.
+ * among them, only while it stays on GitHub's API host. Refused, as a failure that names no URL:
+ * a location that is no URL, one that is not `https:`, and a hop to another host of a request
+ * that was not a GET, which `fetch` would turn into a GET without its body.
  */
 const hop = (
+  what: string,
   from: HttpClientRequest.HttpClientRequest,
   status: number,
   location: string,
-): HttpClientRequest.HttpClientRequest => {
-  const to = new URL(location, from.url);
+): HttpClientRequest.HttpClientRequest | GitHubFailed => {
+  const fail = (why: string) => new GitHubFailed({ reason: `${what}: a redirect ${why}` });
+  let to: URL;
+  try {
+    to = new URL(location, from.url);
+  } catch {
+    return fail("to a location that is no URL");
+  }
+  if (to.protocol !== "https:") return fail("that is not https");
   const toGet = status === 303 || ((status === 301 || status === 302) && from.method === "POST");
   if (to.origin === new URL(API).origin) {
     const next = HttpClientRequest.setUrl(from, to.href);
@@ -98,9 +130,18 @@ const hop = (
       ? HttpClientRequest.setBody(HttpClientRequest.setMethod(next, "GET"), HttpBody.empty)
       : next;
   }
+  // Only a read leaves GitHub's host: a write's redirect elsewhere, a 303's GET too, is refused.
+  if (from.method !== "GET") return fail(`of a ${from.method} to another host`);
   // Another host, as a log's storage: its URL is signed, and it gets nothing of GitHub's.
   return HttpClientRequest.get(to.href, { headers: { "user-agent": USER_AGENT } });
 };
+
+/** Lets go of a response's body unread: on Workers an unread body holds its connection. */
+const release = (res: HttpClientResponse.HttpClientResponse): Effect.Effect<void> =>
+  Option.match(HttpClientResponse.toWeb(res), {
+    onNone: () => Effect.ignore(Stream.runDrain(res.stream)),
+    onSome: (web) => Effect.promise(() => web.body?.cancel().catch(() => {}) ?? Promise.resolve()),
+  });
 
 const sendWith = <B>(
   client: HttpClient.HttpClient,
@@ -123,15 +164,23 @@ const sendWith = <B>(
             .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
           const location = res.headers.location;
           if (!REDIRECTS.has(res.status) || location === undefined) return res;
-          if (hops + 1 >= MAX_HOPS) {
+          yield* release(res);
+          if (hops >= MAX_HOPS) {
             return yield* new GitHubFailed({ reason: `${what}: more than ${MAX_HOPS} redirects` });
           }
-          request = hop(request, res.status, location);
+          const next = hop(what, request, res.status, location);
+          if (next instanceof GitHubFailed) return yield* next;
+          request = next;
         }
       });
       const sent = yield* exchange.pipe(
         Effect.flatMap((res) =>
-          Effect.map(read(res), (r) => ({ status: res.status, headers: res.headers, ...r })),
+          Effect.map(read(res), (r) => ({
+            url: request.url,
+            status: res.status,
+            headers: res.headers,
+            ...r,
+          })),
         ),
         Effect.timeout(TIMEOUT),
         Effect.result,
@@ -169,10 +218,14 @@ const sendWith = <B>(
         continue;
       }
       if (Result.isFailure(sent)) {
-        return yield* new GitHubFailed({ reason: `${what}: ${describe(sent.failure as Failure)}` });
+        // A request sent once and lost may have been done: the caller must find out.
+        const once = retries ? "" : ", sent once: GitHub may have done it";
+        return yield* new GitHubFailed({
+          reason: `${what}: ${describe(sent.failure as Failure)}${once}`,
+        });
       }
-      const { status, headers, value } = sent.success;
-      return { status, headers, body: value };
+      const { url, status, headers, value } = sent.success;
+      return { url, status, headers, body: value };
     }
   });
 

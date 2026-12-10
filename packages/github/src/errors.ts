@@ -3,6 +3,7 @@
 // `RateLimited`, and the read cache treats any failed PR read as a PR gone. Everything else ends
 // the tick, which the next one retries.
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 /**
@@ -65,3 +66,20 @@ export class GitHubBudgetExceeded extends GitHubFailed {
 
 export const isBudgetExceeded = (e: unknown): e is GitHubBudgetExceeded =>
   e instanceof GitHubBudgetExceeded;
+
+/**
+ * Handles a call's own failure, `GitHubFailed` or `GitHubNotFound`, with `f`, and passes on
+ * everything else as it is: a rate limit, and a spent budget, which has `GitHubFailed`'s tag but
+ * is the caller's limit, never an answer to fold into another. Every handler of a `GitHubFailed`
+ * in this package goes through it.
+ */
+export const catchFailure =
+  <B, E2, R2>(f: (e: GitHubFailed | GitHubNotFound) => Effect.Effect<B, E2, R2>) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A | B, E | E2, R | R2> =>
+    Effect.catch(
+      self,
+      (e: E): Effect.Effect<B, E | E2, R2> =>
+        (e instanceof GitHubFailed && !isBudgetExceeded(e)) || e instanceof GitHubNotFound
+          ? f(e)
+          : Effect.fail(e),
+    );

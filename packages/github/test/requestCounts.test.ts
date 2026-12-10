@@ -87,7 +87,12 @@ const writeAnswer = (call: Call): Scripted | undefined => {
   }
   if (p.includes("/issues/comments/") && m === "PATCH") return ok("{}");
   if (p.endsWith("/pulls/7") && m === "PATCH") return ok("{}");
-  if (p.includes("/reviews?")) return ok('[{"id":1,"state":"CHANGES_REQUESTED","body":"mark"}]');
+  if (p.includes("/reviews?")) {
+    return ok(
+      '[{"id":1,"state":"CHANGES_REQUESTED","body":"mark","user":{"login":"mergeloop[bot]","type":"Bot"}}]',
+    );
+  }
+  if (p === "/app") return ok('{"slug":"mergeloop"}');
   if (p.endsWith("/dismissals")) return ok("{}");
   if (p.endsWith("/reviews") && m === "POST") return ok("{}");
   return undefined;
@@ -140,9 +145,7 @@ const TABLE: ReadonlyArray<
   ["commitTree", (gh) => gh.commitTree(repo(), "c"), 1],
   ["prBody", (gh) => gh.prBody(repo(), 7), 1],
   ["unresolvedThreads", (gh) => gh.unresolvedThreads(repo(), 7), 1],
-  // The writes. Worst cases: `merge` and `mergeStatus` 3 (+ the merge commit, + the check);
-  // `rerunFailedJobs` 3 on a 403; `stickyComment` 52; `dismissReviewsMarked` 50 pages + 1 per
-  // review dismissed.
+  // The writes. Worst cases are in `GitHub.ts`.
   ["merge", (gh) => gh.merge(repo(), 7, "abc", "squash"), 1],
   ["mergeStatus", (gh) => gh.mergeStatus(repo(), 7, "abc", "u"), 1],
   ["rerunFailedJobs", (gh) => gh.rerunFailedJobs(repo(), "abc", 1), 1],
@@ -157,7 +160,8 @@ const TABLE: ReadonlyArray<
   // With the id kept: read it, edit it.
   ["stickyComment", (gh) => gh.stickyComment(repo(), 7, "x", Option.some(77)), 2],
   ["setBody", (gh) => gh.setBody(repo(), 7, "b"), 1],
-  ["dismissReviewsMarked", (gh) => gh.dismissReviewsMarked(repo(), 7, ["mark"], "m"), 2],
+  // The reviews, the bot's login once, the dismissal.
+  ["dismissReviewsMarked", (gh) => gh.dismissReviewsMarked(repo(), 7, ["mark"], "m"), 3],
   ["approve", (gh) => gh.approve(repo(), 7, "h", "b"), 1],
 ];
 

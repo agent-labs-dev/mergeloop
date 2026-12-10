@@ -6,32 +6,37 @@ import * as Option from "effect/Option";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
 import type { BranchMerge } from "../pullRequest.ts";
+import { branchSha } from "../reads/repo.ts";
 import { at, str } from "../wire/json.ts";
 import { ok, writeError } from "./failure.ts";
 
 type Api_ = Api["Service"];
 
 /**
- * Creates `branch` at `sha`. Sent once: a repeat of one that went through is refused (422,
- * the ref exists), which would read as a failure.
+ * Creates `branch` at `sha`. Sent once, but a repeat after a lost reply is whole: GitHub refuses
+ * it, the ref existing (422), and the branch is read; at `sha`, it is the one this created, or
+ * as good; anywhere else, the refusal is the failure.
  */
 export const createBranch = (
   api: Api_,
   repo: RepoName,
   branch: string,
   sha: string,
-): Effect.Effect<void, GitHubError> => {
-  const what = `create branch ${branch}`;
-  return Effect.flatMap(
-    api.request(
+): Effect.Effect<void, GitHubError> =>
+  Effect.gen(function* () {
+    const what = `create branch ${branch}`;
+    const res = yield* api.request(
       "POST",
       `/repos/${repo.toString()}/git/refs`,
       { ref: `refs/heads/${branch}`, sha },
       { retries: false },
-    ),
-    (res) => (ok(res) ? Effect.void : Effect.fail(writeError(what, res))),
-  );
-};
+    );
+    if (ok(res)) return;
+    const exists =
+      res.status === 422 && (str(at(res.body, "message")) ?? "").includes("already exists");
+    if (exists && (yield* branchSha(api, repo, branch)) === sha) return;
+    return yield* writeError(what, res);
+  });
 
 /**
  * Deletes `branch`, if it is there: one gone already (404, 422) succeeds. Retried: deleting a
@@ -65,8 +70,9 @@ export const fastForwardBranch = (
 
 /**
  * Merges `head` into `branch` with a merge commit: 201 is the merge, 409 (they conflict) and 204
- * (`branch` has `head`) none. Sent once: a repeat of one that went through answers 204, which
- * would lose the merge made.
+ * (`branch` has `head`) none. Sent once: a repeat of one that went through answers 204, `None`,
+ * the same as a conflict, and the merge made is lost. A caller repeating it after a lost reply
+ * first reads `branch`'s head (`branchSha`): if it moved, and has `head`, the merge went through.
  */
 export const mergeIntoBranch = (
   api: Api_,

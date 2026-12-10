@@ -26,7 +26,6 @@ describe("Migrations", () => {
         [2, "redelivery_rotation"],
         [3, "rereads"],
         [4, "reread_state"],
-        [5, "reread_streak"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
@@ -114,12 +113,13 @@ describe("Migrations", () => {
 });
 
 // D1 has no transaction a Worker holds: only `Batch` may open one, on the SQLite that has them.
+// A trigger's body (`BEGIN UPDATE ...; END`) opens none.
 it("noServiceOpensATransaction", () => {
   const dir = new URL("../src/", import.meta.url);
   const offenders = readdirSync(dir).filter(
     (f) =>
       f !== "Batch.ts" &&
-      /withTransaction|BEGIN|COMMIT/.test(readFileSync(new URL(f, dir), "utf8")),
+      /withTransaction|BEGIN(?! UPDATE)|COMMIT/.test(readFileSync(new URL(f, dir), "utf8")),
   );
   expect(offenders).toEqual([]);
 });
@@ -202,7 +202,6 @@ describe("migrate, concurrently", () => {
         [2, "redelivery_rotation"],
         [3, "rereads"],
         [4, "reread_state"],
-        [5, "reread_streak"],
       ]);
       const rows = yield* exec(
         "SELECT guid, delivery_id, tries, given_up, updated_at, attempted_at FROM redeliveries ORDER BY guid",

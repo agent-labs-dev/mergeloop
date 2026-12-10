@@ -39,6 +39,7 @@ export const TABLES = {
     config_error: 16 * 1024,
     private: 0,
     agent: 16 * 1024,
+    gone_with_installation: 0,
   },
   repo_moves: { token: 64, repo_id: 0, name: 1024 },
   workspace_settings: { installation_id: 0, kind: 32, settings: REST, updated_at: 0 },
@@ -110,9 +111,6 @@ export const TABLES = {
     installation_id: 0,
     suspended_at: 0,
     gone_at: 0,
-    gone_seen_at: 0,
-    gone_app: 0,
-    retired_at: 0,
   },
   reread_guard: { token: 64, held: 0 },
   events: {

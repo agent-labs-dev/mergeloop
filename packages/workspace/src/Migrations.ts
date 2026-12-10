@@ -325,9 +325,9 @@ export const REREADS_DDL: ReadonlyArray<string> = [
 ];
 
 /**
- * Round two of discovery: the App discovery reads as, an installation's state (gone, suspended)
- * apart from its account, the guard every write of a run carries, and the index of the
- * repositories whose queues run.
+ * Round two of discovery: the App discovery reads as, an installation's state (alive, suspended,
+ * gone) apart from its account, what a 404 retired, the guard every write of a run carries, and
+ * the index of the repositories whose queues run.
  */
 export const REREADS_STATE_DDL: ReadonlyArray<string> = [
   // The App discovery read as the first time it ran. A run as another App does nothing.
@@ -336,15 +336,23 @@ export const REREADS_STATE_DDL: ReadonlyArray<string> = [
     app_id INTEGER NOT NULL CHECK (app_id > 0)
   ) STRICT`,
   // What GitHub last showed of an installation, as the App: suspended since `suspended_at`; or
-  // not found, first at `gone_at` and last at `gone_seen_at`. No row: seen, and neither. Kept
-  // apart from `workspaces`, which a sign-in writes and which an installation may lack.
+  // gone (a 404) since `gone_at`. No row, or neither: alive. Written by one function only,
+  // `Discovered.sighted`. Kept apart from `workspaces`, which a sign-in writes and which an
+  // installation may lack.
   `CREATE TABLE installation_states (
     installation_id INTEGER PRIMARY KEY CHECK (installation_id > 0),
     suspended_at INTEGER,
     gone_at INTEGER,
-    gone_seen_at INTEGER,
-    CHECK ((gone_at IS NULL) = (gone_seen_at IS NULL))
+    CHECK (suspended_at IS NULL OR gone_at IS NULL)
   ) STRICT`,
+  // A row its installation's 404 retired: set by that sighting alone, which the next sighting of
+  // it alive brings back. Any other write of the row clears it (the trigger), so a row retired or
+  // written for any other reason is never brought back by one.
+  `ALTER TABLE repos ADD COLUMN gone_with_installation INTEGER NOT NULL DEFAULT 0
+    CHECK (gone_with_installation IN (0, 1))`,
+  `CREATE TRIGGER repos_gone_with_installation AFTER UPDATE ON repos
+    WHEN OLD.gone_with_installation = 1 AND NEW.gone_with_installation = 1
+    BEGIN UPDATE repos SET gone_with_installation = 0 WHERE rowid = NEW.rowid; END`,
   // A row a run's batch writes first and deletes last: it can be written only while that run
   // holds `reread_runs`, so a batch of a run that lost it fails whole.
   `CREATE TABLE reread_guard (
@@ -356,22 +364,12 @@ export const REREADS_STATE_DDL: ReadonlyArray<string> = [
     WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))`,
 ];
 
-/**
- * Round three of discovery: an installation's streak of 404s is one App's (`gone_app`), and what
- * a 404 retired is remembered (`retired_at`), for the next sighting to bring back.
- */
-export const REREADS_STREAK_DDL: ReadonlyArray<string> = [
-  "ALTER TABLE installation_states ADD COLUMN gone_app INTEGER",
-  "ALTER TABLE installation_states ADD COLUMN retired_at INTEGER",
-];
-
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
   "2_redelivery_rotation": REDELIVERY_ROTATION_DDL,
   "3_rereads": REREADS_DDL,
   "4_reread_state": REREADS_STATE_DDL,
-  "5_reread_streak": REREADS_STREAK_DDL,
 };
 
 /**

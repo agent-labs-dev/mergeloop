@@ -19,17 +19,14 @@
 // own release, writes nothing at all. To change the App on purpose, an operator deletes the one
 // row of `reread_app` (`DELETE FROM reread_app`); the next run confirms its App as above.
 //
-// Each fact is kept when it is learned. GitHub's answer for an installation, as the App, is
-// written on its own before anything else of the read (`sawAlive`, `markGone`), so a listing
-// that fails after a 200 leaves the installation seen alive.
-//
-// Nothing here deletes on GitHub's word until GitHub has said it all through a grace. An
-// installation GitHub says does not exist is gone (`markGone`): its live repositories retired,
-// which stops their queues, and brought back by the next sighting (`sawAlive`). Its 404s make a
-// streak: one App's, each within `GONE_GAP_MS` of the one before, and no 200 among them; a 404
-// past the gap, or of another App, starts the streak again. Its secrets, settings, fair-use
-// records and account are deleted (`forget`) only once its streak is `GONE_GRACE_MS` long: each
-// statement of the deleting batch checks it.
+// Each fact is kept when it is learned, and nothing here deletes on GitHub's word. An
+// installation's liveness (alive, suspended, gone) has one writer, `sighted`, which every read
+// that learns it calls: the installation's read, as the App, and a repository's read that finds,
+// as the App, the installation it was asked under. Nothing else writes `installation_states`.
+// Gone (a 404): its live repositories retired, each marked as the 404's (`gone_with_installation`),
+// and read again on a backing-off schedule (`goneRecheck`). Alive: what the 404 marked comes back
+// where it can, and the marks go. Its secrets, settings, fair-use records and account are never
+// touched here: deleting an uninstalled tenant's is a separate decision, not discovery's.
 //
 // A repository's write is held to what one read can say. An installation's listing retires only
 // the repositories its caller confirmed gone; one repository's read retires nothing of that
@@ -47,7 +44,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
 import { boundedList, chunksOf, LIST_BYTES, recordFits } from "./internal.ts";
-import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
 import type { Workspace } from "./Workspaces.ts";
 
 /** What to read again: the whole installation (`repoId` 0), or one repository of it. */
@@ -97,6 +93,14 @@ export interface Kept {
   readonly tried: boolean;
 }
 
+/**
+ * What GitHub, as the App, showed of an installation: it, with its account, suspended or not; or
+ * a 404.
+ */
+export type Sighting =
+  | { readonly _tag: "Alive"; readonly workspace: Workspace; readonly suspended: boolean }
+  | { readonly _tag: "Gone"; readonly installationId: number };
+
 /** A live repository of an installation, as its row holds it. */
 export interface LiveRepo {
   readonly repoId: number;
@@ -134,31 +138,24 @@ export const MAX_LIVE = 10_000;
 /** The most installations `known` returns. */
 export const MAX_KNOWN = 1000;
 
-/** How long an installation's streak of 404s must be before what it kept is deleted. */
-export const GONE_GRACE_MS = 7 * DAY_MS;
-
-/** The longest a streak of 404s goes without one: a 404 later than this after the last starts it again. */
-export const GONE_GAP_MS = DAY_MS;
-
 /** How soon an installation GitHub said does not exist is read again, at first. */
 export const GONE_RECHECK_MS = 60 * 60 * 1000;
 
-/** The longest between two reads of a gone installation: well inside `GONE_GAP_MS`. */
-export const GONE_RECHECK_MAX_MS = 6 * 60 * 60 * 1000;
+/** The longest between two reads of a gone installation. */
+export const GONE_RECHECK_MAX_MS = DAY_MS;
 
 /**
- * When a gone installation is read next, its streak `age` old: hourly at first, so a moment's 404
- * heals within the hour, then a quarter of its age, at most `GONE_RECHECK_MAX_MS`: about 25 reads
- * over the grace.
+ * When a gone installation is read next, gone `age` long: hourly at first, so a moment's 404
+ * heals within the hour, then a quarter of its age, at most daily.
  */
 export const goneRecheck = (age: number): number =>
   Math.min(GONE_RECHECK_MAX_MS, Math.max(GONE_RECHECK_MS, Math.floor(age / 4)));
 
-/** Whether a batch failed at the guard's CHECK, as SQLite and D1 say it, down its causes. */
-const guardFailed = (e: unknown): boolean => {
+/** Whether a failure, or one of its causes, says `pattern`. */
+const says = (e: unknown, pattern: RegExp): boolean => {
   for (let at = e, n = 0; at !== undefined && at !== null && n < 6; n++) {
     const message = (at as { message?: unknown }).message;
-    if (typeof message === "string" && message.includes("held = 1")) return true;
+    if (typeof message === "string" && pattern.test(message)) return true;
     at = (at as { cause?: unknown }).cause;
   }
   return false;
@@ -166,6 +163,19 @@ const guardFailed = (e: unknown): boolean => {
 
 /** A run lost its hold: the message `guarded` gives it, which its callers tell apart. */
 export const isHoldLost = (e: StoreError): boolean => e.message.includes("no longer holds");
+
+/** What SQLite and D1 say when a statement's own data breaks a constraint or a size limit. */
+const DATAS_OWN =
+  /constraint failed|SQLITE_CONSTRAINT|SQLITE_TOOBIG|too big|too long|too many SQL variables/i;
+
+/**
+ * Whose a failed write is: `HoldLost`, the run lost its hold; `Unit`, the write's own data (refused
+ * here before it reached the database, which gives no cause, or a constraint or size the
+ * database names); `Store`, anything else (a timeout, an overloaded or unreachable D1), which
+ * says nothing of the write.
+ */
+export const storeFault = (e: StoreError): "HoldLost" | "Unit" | "Store" =>
+  isHoldLost(e) ? "HoldLost" : e.cause === undefined || says(e.cause, DATAS_OWN) ? "Unit" : "Store";
 
 export class Discovered extends Context.Service<
   Discovered,
@@ -200,22 +210,29 @@ export class Discovered extends Context.Service<
     /** Keeps `appId` as discovery's App, in a batch of `holder`'s, if none is kept. */
     readonly claimApp: (holder: string, appId: number) => Effect.Effect<void, StoreError>;
     /**
-     * Up to `MAX_KNOWN` installations the workspace keeps anything of, for a first run to find
-     * among its App's: an account, a live repository, settings, secrets, or a state.
+     * Up to `MAX_KNOWN` installations the workspace keeps anything of and has not seen gone,
+     * newest first, for a first run to find among its App's: an account, a live repository,
+     * settings, secrets, or a state.
      */
     readonly known: Effect.Effect<ReadonlyArray<number>, StoreError>;
     /** Lets the run go, if `holder` still holds it; it holds it no more. */
     readonly release: (holder: string) => Effect.Effect<void, StoreError>;
     /**
-     * GitHub, as the App, showed the installation, in one batch of `holder`'s: its account; its
-     * state (suspended or not; gone no longer, its streak over); its repositories a 404 retired
-     * live again, where no live row holds their id or name; and its live repositories now, by id,
-     * up to `MAX_LIVE`.
+     * What GitHub, as the App, showed of an installation, in one batch of `holder`'s with the
+     * `served` asks it settles: the one writer of an installation's liveness.
+     * - `Alive`: its account; suspended or not, gone no longer; the repositories its 404 retired
+     *   live again, but one whose id is live anywhere, or whose name is live there or the 404
+     *   retired twice, which stays retired; no mark of the 404 left. Returns its live
+     *   repositories now, by id, up to `MAX_LIVE`.
+     * - `Gone`: gone since the first 404 of this time; its live repositories retired and marked
+     *   as its 404's. Its own ask among `served` is settled and asked again at `goneRecheck` of
+     *   how long it has been gone (unless asked again meanwhile: then just after `now`). Returns
+     *   none.
      */
-    readonly sawAlive: (
+    readonly sighted: (
       holder: string,
-      workspace: Workspace,
-      suspended: boolean,
+      sighting: Sighting,
+      served: ReadonlyArray<Asked>,
       now: number,
     ) => Effect.Effect<ReadonlyArray<LiveRepo>, StoreError>;
     /**
@@ -232,7 +249,7 @@ export class Discovered extends Context.Service<
       listing: Listed,
       settled: ReadonlyArray<Asked>,
       now: number,
-      kept?: Kept,
+      kept?: ReadonlyArray<Kept>,
     ) => Effect.Effect<void, StoreError>;
     /**
      * One repository's read, written, and its ask settled, in one batch of `holder`'s: live in
@@ -248,35 +265,6 @@ export class Discovered extends Context.Service<
       served: Asked,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
-    /**
-     * GitHub, as App `appId`, says the installation does not exist: in one batch of `holder`'s,
-     * its streak goes on (or starts again: none yet, another App's, or the last 404 more than
-     * `GONE_GAP_MS` ago), seen gone `now`; its live repositories are retired, and remembered as
-     * retired by this; the asks it carried are settled. Its own ask is settled and asked again
-     * at `goneRecheck` of its streak's age; once it may be forgotten, it is left due just after
-     * `now`, for `forget` to settle. True when it may be forgotten: a streak of App `appId`
-     * `GONE_GRACE_MS` long or longer.
-     */
-    readonly markGone: (
-      holder: string,
-      appId: number,
-      installationId: number,
-      served: ReadonlyArray<Asked>,
-      now: number,
-    ) => Effect.Effect<boolean, StoreError>;
-    /**
-     * Deletes, up to `limit` rows of each table, the secrets, settings, fair-use records and
-     * account of an installation that may be forgotten by App `appId` (`markGone`), in one batch
-     * of `holder`'s; of any other, nothing. Its billing and seats stay, as
-     * `Retention.forgetInstallation` keeps them. When nothing remains, its ask is settled, at the
-     * generation `served` took; until then it stays. Call again while `remaining` is not 0.
-     */
-    readonly forget: (
-      holder: string,
-      appId: number,
-      served: Asked,
-      limit: number,
-    ) => Effect.Effect<Swept, StoreError>;
     /** The asks are settled without a write, in one batch of `holder`'s. */
     readonly settle: (
       holder: string,
@@ -307,7 +295,7 @@ export class Discovered extends Context.Service<
     /**
      * The scan read the last page, in one batch of `holder`'s: asks for each installation of it,
      * and for every installation the workspace keeps anything of (an account, a live repository,
-     * settings, fair-use records, secrets: what `forget` deletes; or a state not yet forgettable),
+     * settings, fair-use records, secrets, or a state),
      * so one GitHub no longer lists is read, and found gone, too; and starts the scan over.
      */
     readonly askLast: (
@@ -405,7 +393,7 @@ export class Discovered extends Context.Service<
               // The guard's CHECK, as SQLite and D1 name it: no second call to find out. Any
               // other failure fails the batch whole all the same.
               Effect.mapError((cause) =>
-                guardFailed(cause)
+                says(cause, /held = 1/)
                   ? new StoreError({ message: `${holder} no longer holds the run` })
                   : cause,
               ),
@@ -436,11 +424,6 @@ export class Discovered extends Context.Service<
           WHERE workspaces.account <> excluded.account
             OR workspaces.account_type <> excluded.account_type
             OR workspaces.avatar_url <> excluded.avatar_url`;
-
-      /** A streak of App `appId`, `GONE_GRACE_MS` long. */
-      const forgettable = (installationId: number, appId: number) =>
-        sql`EXISTS (SELECT 1 FROM installation_states WHERE installation_id = ${installationId}
-          AND gone_app = ${appId} AND gone_seen_at - gone_at >= ${GONE_GRACE_MS})`;
 
       return Discovered.of({
         ask: (asks, now) =>
@@ -549,7 +532,9 @@ export class Discovered extends Context.Service<
               UNION SELECT installation_id FROM installation_states
               UNION SELECT CAST(substr(scope, 14) AS INTEGER) FROM secrets
                 WHERE scope >= 'installation:' AND scope < 'installation;')
-          WHERE installation_id > 0 ORDER BY 1 LIMIT ${MAX_KNOWN}`.pipe(
+          WHERE installation_id > 0 AND installation_id NOT IN
+            (SELECT installation_id FROM installation_states WHERE gone_at IS NOT NULL)
+          ORDER BY 1 DESC LIMIT ${MAX_KNOWN}`.pipe(
           Effect.map((rows) => rows.map((r) => r.i)),
           wrap("read the installations known"),
         ),
@@ -559,47 +544,85 @@ export class Discovered extends Context.Service<
             wrap("release the reread run"),
           ),
 
-        sawAlive: (holder, workspace, suspended, now) =>
+        sighted: (holder, sighting, served, now) =>
           Effect.gen(function* () {
+            yield* naturals({ now });
+            if (sighting._tag === "Gone") {
+              const installationId = sighting.installationId;
+              yield* integers({ installationId }, 1);
+              const own = served.filter(
+                (a) => a.installationId === installationId && a.repoId === 0,
+              );
+              const settle = yield* settling(
+                served.filter((a) => !own.includes(a)),
+                now,
+              );
+              yield* guarded(holder, [
+                sql`INSERT INTO installation_states (installation_id, gone_at)
+                  VALUES (${installationId}, ${now})
+                  ON CONFLICT (installation_id) DO UPDATE SET suspended_at = NULL,
+                    gone_at = coalesce(installation_states.gone_at, ${now})`,
+                sql`UPDATE repos SET gone_at = ${now}, gone_with_installation = 1
+                  WHERE installation_id = ${installationId} AND gone_at IS NULL`,
+                ...settle,
+                // Its own ask: settled at its generation, or due just after `now` if asked
+                // again; then asked again as long gone as it is, unless an ask is left.
+                ...(own.length === 0 ? [] : yield* settling(own, now)),
+                sql`INSERT INTO reread_asks (installation, repository, due_at)
+                  SELECT ${installationId}, 0, CAST(${now} + min(${GONE_RECHECK_MAX_MS},
+                    max(${GONE_RECHECK_MS}, (${now} - gone_at) / 4)) AS INTEGER)
+                  FROM installation_states WHERE installation_id = ${installationId}
+                  ON CONFLICT (installation, repository) DO NOTHING`,
+              ]);
+              return [];
+            }
+            const { workspace, suspended } = sighting;
             const installationId = workspace.installationId;
             yield* integers({ installationId }, 1);
-            yield* naturals({ now });
             yield* recordFits("workspaces", {
               account: workspace.account,
               account_type: workspace.accountType,
               avatar_url: workspace.avatarUrl,
             });
+            const settle = yield* settling(served, now);
             const results = yield* guarded(holder, [
               workspaceUpsert(workspace, now),
-              // What a 404 retired comes back: where no live row holds its id, or its name here.
-              sql`UPDATE repos SET gone_at = NULL
-                WHERE installation_id = ${installationId}
-                  AND gone_at = (SELECT retired_at FROM installation_states
-                    WHERE installation_id = ${installationId})
+              // What its 404 retired comes back, where no live row holds its id or its name,
+              // and no other row the 404 retired holds that name.
+              sql`UPDATE repos SET gone_at = NULL, gone_with_installation = 0
+                WHERE installation_id = ${installationId} AND gone_with_installation = 1
                   AND NOT EXISTS (SELECT 1 FROM repos o WHERE o.gone_at IS NULL
                     AND o.repo_id = repos.repo_id)
-                  AND NOT EXISTS (SELECT 1 FROM repos o WHERE o.gone_at IS NULL
-                    AND o.installation_id = ${installationId} AND o.name = repos.name)`,
+                  AND NOT EXISTS (SELECT 1 FROM repos o WHERE o.installation_id = repos.installation_id
+                    AND o.name = repos.name AND o.repo_id <> repos.repo_id
+                    AND (o.gone_at IS NULL OR o.gone_with_installation = 1))`,
+              // The rest stay retired, as any other: no later sighting brings them back.
+              sql`UPDATE repos SET gone_with_installation = 0
+                WHERE installation_id = ${installationId} AND gone_with_installation = 1`,
               sql`INSERT INTO installation_states (installation_id, suspended_at)
                 VALUES (${installationId}, ${suspended ? now : null})
-                ON CONFLICT (installation_id) DO UPDATE SET
+                ON CONFLICT (installation_id) DO UPDATE SET gone_at = NULL,
                   suspended_at = CASE WHEN ${bit(suspended)} = 1
-                    THEN coalesce(installation_states.suspended_at, ${now}) ELSE NULL END,
-                  gone_at = NULL, gone_seen_at = NULL, gone_app = NULL, retired_at = NULL`,
+                    THEN coalesce(installation_states.suspended_at, ${now}) ELSE NULL END`,
+              ...settle,
               sql<{ repo_id: number; name: string }>`SELECT repo_id, name FROM repos
                 WHERE installation_id = ${installationId} AND gone_at IS NULL
                 ORDER BY repo_id LIMIT ${MAX_LIVE}`,
             ]);
-            const live = results[3] as ReadonlyArray<{ repo_id: number; name: string }>;
+            const live = results[results.length - 1] as ReadonlyArray<{
+              repo_id: number;
+              name: string;
+            }>;
             return live.map((r) => ({ repoId: r.repo_id, name: r.name }));
-          }).pipe(wrap("write an installation seen alive")),
+          }).pipe(wrap("write what GitHub showed of an installation")),
 
         writeInstallation: (holder, installationId, listing, settled, now, kept) =>
           Effect.gen(function* () {
             yield* integers({ installationId }, 1);
             yield* naturals({ now });
             const settle = yield* settling(settled, now);
-            const keep = kept === undefined ? [] : yield* keeping(kept);
+            const keep: Array<Statement.Statement<object>> = [];
+            for (const k of kept ?? []) keep.push(...(yield* keeping(k)));
             const { repos, retire } = listing;
             if (repos.length > MAX_LISTED || retire.length > MAX_LIVE) {
               return yield* new StoreError({
@@ -696,92 +719,6 @@ export class Discovered extends Context.Service<
             return blocked[0]?.taken !== 1;
           }).pipe(wrap("write a repository's read")),
 
-        markGone: (holder, appId, installationId, served, now) =>
-          Effect.gen(function* () {
-            yield* integers({ installationId, appId }, 1);
-            yield* naturals({ now });
-            const own = served.filter((a) => a.installationId === installationId && a.repoId === 0);
-            const carried = served.filter((a) => !own.includes(a));
-            const settleCarried = yield* settling(carried, now);
-            const may = forgettable(installationId, appId);
-            const results = yield* guarded(holder, [
-              // The streak goes on, or starts again: none yet, another App's, or a gap too long.
-              sql`INSERT INTO installation_states
-                  (installation_id, gone_at, gone_seen_at, gone_app)
-                VALUES (${installationId}, ${now}, ${now}, ${appId})
-                ON CONFLICT (installation_id) DO UPDATE SET
-                  gone_at = CASE WHEN installation_states.gone_at IS NULL
-                      OR installation_states.gone_app IS NOT ${appId}
-                      OR ${now} - installation_states.gone_seen_at > ${GONE_GAP_MS}
-                    THEN ${now} ELSE installation_states.gone_at END,
-                  gone_seen_at = CASE WHEN installation_states.gone_at IS NULL
-                      OR installation_states.gone_app IS NOT ${appId}
-                      OR ${now} - installation_states.gone_seen_at > ${GONE_GAP_MS}
-                    THEN ${now} ELSE max(installation_states.gone_seen_at, ${now}) END,
-                  gone_app = ${appId}`,
-              // Its live repositories, retired, and remembered as retired by this.
-              sql`UPDATE installation_states SET retired_at = ${now}
-                WHERE installation_id = ${installationId} AND retired_at IS NULL
-                  AND EXISTS (SELECT 1 FROM repos WHERE installation_id = ${installationId}
-                    AND gone_at IS NULL)`,
-              sql`UPDATE repos SET gone_at = ${now}
-                WHERE installation_id = ${installationId} AND gone_at IS NULL`,
-              ...settleCarried,
-              // Its own ask: once it may be forgotten, left for `forget`, due just after `now`;
-              // else settled at its generation, and asked again as its streak ages, unless an
-              // ask is left already.
-              sql`DELETE FROM reread_asks WHERE installation = ${installationId}
-                AND repository = 0 AND gen = ${own[0]?.gen ?? -1} AND NOT ${may}`,
-              sql`UPDATE reread_asks SET due_at = ${now + 1}
-                WHERE installation = ${installationId} AND repository = 0
-                  AND (${may} OR ${own.length} > 0)`,
-              sql`INSERT INTO reread_asks (installation, repository, due_at)
-                SELECT ${installationId}, 0, CAST(${now} + min(${GONE_RECHECK_MAX_MS},
-                  max(${GONE_RECHECK_MS}, (${now} - gone_at) / 4)) AS INTEGER)
-                FROM installation_states WHERE installation_id = ${installationId} AND NOT ${may}
-                ON CONFLICT (installation, repository) DO NOTHING`,
-              sql<{ ok: number }>`SELECT ${may} AS ok`,
-            ]);
-            const last = results[results.length - 1] as ReadonlyArray<{ ok: number }>;
-            return last[0]?.ok === 1;
-          }).pipe(wrap("mark an installation gone")),
-
-        forget: (holder, appId, served, limit) =>
-          Effect.gen(function* () {
-            const installationId = served.installationId;
-            yield* integers({ installationId, appId }, 1);
-            yield* naturals({ gen: served.gen });
-            yield* sweepSize(limit);
-            const scope = `installation:${installationId}`;
-            const may = forgettable(installationId, appId);
-            const chunk = (table: string, where: Statement.Fragment) =>
-              sql<{ n: number }>`DELETE FROM ${sql.literal(table)} WHERE ${may} AND rowid IN
-                (SELECT rowid FROM ${sql.literal(table)} WHERE ${where} LIMIT ${limit})
-                RETURNING 1 AS n`;
-            const mine = sql`installation_id = ${installationId}`;
-            const due = (from: Statement.Fragment) =>
-              sql`(SELECT count(*) FROM (SELECT 1 ${from} LIMIT ${REMAINING_CAP}))`;
-            const left = sql`min(
-                ${due(sql`FROM secrets WHERE scope = ${scope}`)}
-                + ${due(sql`FROM workspace_settings WHERE ${mine}`)}
-                + ${due(sql`FROM fair_use WHERE ${mine}`)}
-                + ${due(sql`FROM workspaces WHERE ${mine}`)}, ${REMAINING_CAP})`;
-            const results = yield* guarded(holder, [
-              chunk("secrets", sql`scope = ${scope}`),
-              chunk("workspace_settings", mine),
-              chunk("fair_use", mine),
-              chunk("workspaces", mine),
-              // Done: its ask goes, at the generation read; one asked again since stays.
-              sql`DELETE FROM reread_asks WHERE installation = ${installationId}
-                AND repository = 0 AND gen = ${served.gen} AND ${may} AND ${left} = 0`,
-              sql<{ n: number }>`SELECT CASE WHEN ${may} THEN ${left} ELSE 0 END AS n`,
-            ]);
-            const remaining = results[5];
-            let deleted = 0;
-            for (const r of results.slice(0, 4)) deleted += r.length;
-            return { deleted, remaining: remaining[0]?.n ?? 0 };
-          }).pipe(wrap("forget an installation")),
-
         settle: (holder, served, now) =>
           Effect.gen(function* () {
             yield* naturals({ now });
@@ -844,7 +781,6 @@ export class Discovered extends Context.Service<
                     UNION SELECT installation_id FROM workspace_settings
                     UNION SELECT installation_id FROM fair_use
                     UNION SELECT installation_id FROM installation_states
-                      WHERE gone_at IS NULL OR gone_seen_at - gone_at < ${GONE_GRACE_MS}
                     UNION SELECT CAST(substr(scope, 14) AS INTEGER) FROM secrets
                       WHERE scope >= 'installation:' AND scope < 'installation;')
                 WHERE installation_id > 0

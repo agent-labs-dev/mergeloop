@@ -3,13 +3,13 @@
 // `a_repo_is_on_with_the_config_file_unless_overridden` from `crates/store/src/lib.rs` to a
 // listing. The round-two review's reproductions are named for what they hold now.
 import { describe, expect, it } from "@effect/vitest";
+import { StoreError } from "@mergeloop/store/errors";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as SqlError from "effect/sql/SqlError";
 import {
   type Asked,
   Discovered,
-  GONE_GAP_MS,
-  GONE_GRACE_MS,
   GONE_RECHECK_MAX_MS,
   GONE_RECHECK_MS,
   goneRecheck,
@@ -18,6 +18,7 @@ import {
   MAX_LISTED,
   MAX_SERVED,
   type Shown,
+  storeFault,
 } from "../src/Discovered.ts";
 import { isOn, Workspaces } from "../src/Workspaces.ts";
 import { name } from "./fixtures.ts";
@@ -68,10 +69,15 @@ const writeAll = (
   now: number,
 ) =>
   Effect.gen(function* () {
-    yield* d.sawAlive(holder, w, suspended, now);
+    yield* d.sighted(
+      holder,
+      { _tag: "Alive", workspace: w, suspended },
+      Option.isSome(listing) ? [] : served,
+      now,
+    );
     if (Option.isSome(listing)) {
       yield* d.writeInstallation(holder, w.installationId, listing.value, served, now);
-    } else yield* d.settle(holder, served, now);
+    }
   });
 
 /** The installation's own ask, as a run takes it. */
@@ -91,7 +97,7 @@ const listing = (
 ) =>
   Effect.gen(function* () {
     const d = yield* Discovered;
-    const live = yield* d.sawAlive(H, account(installationId), false, now);
+    const live = yield* alive(d, installationId, now);
     const listed = new Set(repos.map((r) => r.repoId));
     yield* d.writeInstallation(
       H,
@@ -101,6 +107,24 @@ const listing = (
       now,
     );
   });
+
+/** GitHub, as the App, showed the installation, not suspended. */
+const alive = (d: Discovered["Service"], installationId: number, now: number, holder = H) =>
+  d.sighted(
+    holder,
+    { _tag: "Alive", workspace: account(installationId), suspended: false },
+    [],
+    now,
+  );
+
+/** GitHub, as the App, answered 404 for the installation. */
+const gone = (
+  d: Discovered["Service"],
+  installationId: number,
+  now: number,
+  served: ReadonlyArray<Asked> = [],
+  holder = H,
+) => Effect.asVoid(d.sighted(holder, { _tag: "Gone", installationId }, served, now));
 
 const first = (units: ReadonlyArray<{ ask: Asked }>) => {
   const u = units[0];
@@ -361,7 +385,13 @@ describe("Discovered's one run", () => {
           ('installation:5', 'k', x'00', x'00', '', 'k', 0), ('instance', 'k', x'00', x'00', '', 'k', 0)`,
       );
       yield* exec("INSERT INTO installation_states (installation_id, suspended_at) VALUES (4, 1)");
-      expect(yield* d.known).toEqual([4, 5, 8, 9]);
+      yield* exec(
+        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (6, 'review', '{}', 0)",
+      );
+      // Newest first; one seen gone is not known, whatever it keeps.
+      yield* w.saveWorkspaces([account(7)], T0);
+      yield* exec("INSERT INTO installation_states (installation_id, gone_at) VALUES (7, 1)");
+      expect(yield* d.known).toEqual([9, 8, 6, 5, 4]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -390,14 +420,15 @@ describe("Discovered's one run", () => {
       // The first wakes, and every write of it fails whole.
       for (const write of [
         d.writeInstallation("run1", 100, { repos: [], retire: [1] }, [ask1], T0),
-        Effect.asVoid(d.sawAlive("run1", account(100), true, T0)),
+        Effect.asVoid(
+          d.sighted("run1", { _tag: "Alive", workspace: account(100), suspended: true }, [], T0),
+        ),
         d.claimApp("run1", 42),
         d.writeRepository("run1", 100, shown(1, "o100/zzz"), ask1, T0),
         d.settle("run1", [ask1], T0),
         d.escalate("run1", ask1, T0),
         d.retry("run1", ask1, T0 + 9),
-        Effect.asVoid(d.markGone("run1", 42, 100, [ask1], T0)),
-        Effect.asVoid(d.forget("run1", 42, ask1, 10)),
+        gone(d, 100, T0, [ask1], "run1"),
         d.askPage("run1", [7], 2, T0),
         d.askLast("run1", [7], T0),
       ]) {
@@ -494,142 +525,122 @@ describe("Discovered gone and suspended", () => {
       };
     });
 
-  /** 404s every `step` from `from` until `until`, as App `app`: true from the first that may forget. */
-  const streak = (id: number, from: number, until: number, step = 6 * 3600_000, app = 42) =>
+  // A 404 retires at once, marks what it retired, deletes nothing, and reads again soon.
+  it.effect("goneRetiresAtOnceDeletesNothingAndIsReadAgainSoon", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
-      let may = false;
-      for (let at = from; at <= until; at += step) may = yield* d.markGone(H, app, id, [], at);
-      return may;
-    });
-
-  // One 404 retires and deletes nothing; the deleting waits for a streak through the grace.
-  it.effect("goneIsRetiredAtOnceAndForgottenOnlyAfterAStreakThroughTheGrace", () =>
-    Effect.gen(function* () {
-      const d = yield* Discovered;
-      yield* hold("run", T0);
+      yield* hold();
       yield* seedTenant(1);
-      expect(yield* d.markGone(H, 42, 1, [], T0)).toBe(false);
-      expect((yield* rows()).map((r) => r.gone)).toEqual([1]);
-      // Asked again within the hour, for a moment's 404 to heal.
+      yield* gone(d, 1, T0);
+      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([[10, 1]]);
+      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
       expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + GONE_RECHECK_MS, tries: 0 }]);
-      // Forgetting before then deletes nothing, and keeps its ask.
-      expect(yield* d.forget(H, 42, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* asks()).toHaveLength(1);
-      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
-      expect(yield* streak(1, T0 + 6 * 3600_000, T0 + GONE_GRACE_MS - 1)).toBe(false);
-      expect(yield* d.forget(H, 42, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
-      yield* exec("DELETE FROM reread_asks");
-      yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + GONE_GRACE_MS);
-      expect(yield* d.markGone(H, 42, 1, [own(1)], T0 + GONE_GRACE_MS)).toBe(true);
-      // Left due at once, until forgetting is done.
-      expect(yield* asks()).toEqual([
-        { i: 1, r: 0, gen: 0, due: T0 + GONE_GRACE_MS + 1, tries: 0 },
+      expect(yield* exec("SELECT gone_at, suspended_at FROM installation_states")).toEqual([
+        { gone_at: T0, suspended_at: null },
       ]);
-      yield* exec(
-        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (1, 'build', '{}', 0)",
-      );
-      expect(yield* d.forget(H, 42, own(1), 1)).toEqual({ deleted: 3, remaining: 1 });
+      // Its next 404, five hours on, keeps when it went gone, and reads again later.
+      yield* gone(d, 1, T0 + 5 * GONE_RECHECK_MS, [own(1)]);
+      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([{ gone_at: T0 }]);
+      expect((yield* asks()).map((a) => a.due)).toEqual([
+        T0 + 5 * GONE_RECHECK_MS + (5 * GONE_RECHECK_MS) / 4,
+      ]);
+      // A month on: nothing deleted, and its ask is kept.
+      for (let at = T0; at <= T0 + 30 * 24 * GONE_RECHECK_MS; at += 6 * GONE_RECHECK_MS) {
+        yield* gone(d, 1, at, [own(1)]);
+      }
+      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
       expect(yield* asks()).toHaveLength(1);
-      expect(yield* d.forget(H, 42, own(1), 1)).toEqual({ deleted: 1, remaining: 0 });
-      expect(yield* asks()).toEqual([]);
-      expect(yield* kept(1)).toEqual({ secrets: 0, settings: 0, account: 0, billing: 1 });
     }).pipe(Effect.provide(Services)),
   );
 
-  // The streak: a gap over a day starts it again; so does another App's 404.
-  it.effect("aStreakWithAGapOrOfAnotherAppStartsAgain", () =>
+  // A suspended installation found gone is gone, no longer suspended.
+  it.effect("aSuspendedInstallationFoundGoneIsGone", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
-      yield* seedTenant(1);
-      expect(yield* d.markGone(H, 42, 1, [], T0)).toBe(false);
-      expect(yield* d.markGone(H, 42, 1, [], T0 + GONE_GRACE_MS)).toBe(false);
-      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([
-        { gone_at: T0 + GONE_GRACE_MS },
+      yield* writeAll(d, H, account(1), true, Option.none(), [], T0);
+      yield* gone(d, 1, T0 + 1);
+      expect(yield* exec("SELECT gone_at, suspended_at FROM installation_states")).toEqual([
+        { gone_at: T0 + 1, suspended_at: null },
       ]);
-      // A day apart exactly goes on; past it, again.
-      yield* d.markGone(H, 42, 1, [], T0 + GONE_GRACE_MS + GONE_GAP_MS);
-      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([
-        { gone_at: T0 + GONE_GRACE_MS },
-      ]);
-      yield* d.markGone(H, 42, 1, [], T0 + GONE_GRACE_MS + 2 * GONE_GAP_MS + 1);
-      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([
-        { gone_at: T0 + GONE_GRACE_MS + 2 * GONE_GAP_MS + 1 },
-      ]);
-      // A streak through the grace, of App 42; App 43's 404 starts its own.
-      const start = T0 + 30 * GONE_GAP_MS;
-      expect(yield* streak(1, start, start + GONE_GRACE_MS)).toBe(true);
-      expect(yield* d.markGone(H, 43, 1, [], start + GONE_GRACE_MS + 1)).toBe(false);
-      expect(yield* d.forget(H, 42, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* d.forget(H, 43, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
     }).pipe(Effect.provide(Services)),
   );
 
-  // A clock that goes back keeps the streak's last 404 where it was.
-  it.effect("aClockThatGoesBackDoesNotShortenTheStreak", () =>
+  // A clock that goes back does not move when it went gone.
+  it.effect("aClockThatGoesBackKeepsWhenItWentGone", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
-      yield* d.markGone(H, 42, 1, [], T0);
-      yield* d.markGone(H, 42, 1, [], T0 + 10_000);
-      yield* d.markGone(H, 42, 1, [], T0 + 5_000);
-      expect(yield* exec("SELECT gone_at, gone_seen_at FROM installation_states")).toEqual([
-        { gone_at: T0, gone_seen_at: T0 + 10_000 },
-      ]);
+      yield* gone(d, 1, T0);
+      yield* gone(d, 1, T0 + 10_000);
+      yield* gone(d, 1, T0 + 5_000);
+      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([{ gone_at: T0 }]);
     }).pipe(Effect.provide(Services)),
   );
 
-  // Re-reads are spaced as the streak ages.
-  it.effect("aGoneInstallationIsReadAgainLessOftenAsItsStreakAges", () =>
+  // Re-reads are spaced as it stays gone, at most daily.
+  it.effect("aGoneInstallationIsReadAgainLessOftenTheLongerItIsGone", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
       const nexts: Array<number> = [];
       let at = T0;
-      for (let n = 0; n < 40 && at <= T0 + GONE_GRACE_MS; n++) {
-        yield* d.markGone(H, 42, 1, [own(1)], at);
-        const [a] = yield* asks();
-        const next = Number(a?.due);
-        nexts.push(next - at);
-        yield* exec("DELETE FROM reread_asks");
-        yield* d.ask([{ installationId: 1, repoId: 0 }], next);
-        at = next;
+      for (let n = 0; n < 40; n++) {
+        yield* gone(d, 1, at, [own(1)]);
+        const due = Number((yield* asks())[0]?.due);
+        nexts.push(due - at);
+        at = due;
       }
       expect(nexts[0]).toBe(GONE_RECHECK_MS);
-      expect(Math.max(...nexts)).toBe(GONE_RECHECK_MAX_MS);
       expect(nexts.every((n, i) => i === 0 || n >= (nexts[i - 1] ?? 0))).toBe(true);
-      expect(nexts.length).toBeLessThan(40);
+      expect(Math.max(...nexts)).toBe(GONE_RECHECK_MAX_MS);
       expect(goneRecheck(0)).toBe(GONE_RECHECK_MS);
-      expect(goneRecheck(GONE_GRACE_MS)).toBe(GONE_RECHECK_MAX_MS);
-      expect(GONE_RECHECK_MAX_MS).toBeLessThan(GONE_GAP_MS);
+      expect(goneRecheck(40 * GONE_RECHECK_MAX_MS)).toBe(GONE_RECHECK_MAX_MS);
+      expect(GONE_RECHECK_MAX_MS).toBe(24 * GONE_RECHECK_MS);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("aSightingEndsTheStreakAndBringsBackWhatThe404Retired", () =>
+  // A 404 that came while the ask was asked again leaves it due at once.
+  it.effect("anAskAskedAgainWhileItsInstallationWasFoundGoneIsDueJustAfter", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
+      yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
+      const asked = first(yield* d.due(T0, 10, 0));
+      yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
+      yield* gone(d, 1, T0, [asked]);
+      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 1, due: T0 + 1, tries: 0 }]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aSightingBringsBackExactlyWhatThe404Retired", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      const w = yield* Workspaces;
+      yield* hold();
       yield* seedTenant(1);
-      yield* d.markGone(H, 42, 1, [], T0);
-      expect((yield* rows()).map((r) => r.gone)).toEqual([1]);
+      // Another row, retired in the same millisecond for its own reason.
+      yield* w.setEnabled(1, { repoId: 11, name: name("o1/b") }, Option.some(true), T0 - 1);
+      yield* w.forget(1, 11, T0);
+      yield* gone(d, 1, T0);
       // Seen alive, with no listing after it: its repository is back, settings and all.
-      const live = yield* d.sawAlive(H, account(1), false, T0 + 1);
-      expect(live).toEqual([{ repoId: 10, name: "o1/a" }]);
-      expect((yield* rows()).map((r) => r.gone)).toEqual([0]);
-      expect(yield* exec("SELECT gone_at, retired_at FROM installation_states")).toEqual([
-        { gone_at: null, retired_at: null },
+      expect(yield* alive(d, 1, T0 + 1)).toEqual([{ repoId: 10, name: "o1/a" }]);
+      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([
+        [10, 0],
+        [11, 1],
       ]);
-      expect(yield* streak(1, T0 + 2, T0 + GONE_GRACE_MS + 2)).toBe(true);
+      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([{ gone_at: null }]);
+      expect(
+        yield* exec("SELECT count(*) AS n FROM repos WHERE gone_with_installation = 1"),
+      ).toEqual([{ n: 0 }]);
+      // Two 404s, then a sighting: the second keeps the first's mark.
+      yield* gone(d, 1, T0 + 2);
+      yield* gone(d, 1, T0 + 3);
+      expect(yield* alive(d, 1, T0 + 4)).toEqual([{ repoId: 10, name: "o1/a" }]);
       // A row that moved elsewhere meanwhile is not brought back twice.
-      yield* d.markGone(H, 42, 2, [], T0 + 1);
-      yield* listing(3, [shown(10, "o3/a")], [], T0 + 2);
-      const elsewhere = yield* exec(
-        "SELECT installation_id AS i FROM repos WHERE repo_id = 10 AND gone_at IS NULL",
-      );
-      expect(elsewhere).toEqual([{ i: 3 }]);
-      yield* d.sawAlive(H, account(1), false, T0 + 3);
+      yield* gone(d, 1, T0 + 5);
+      yield* listing(3, [shown(10, "o3/a")], [], T0 + 6);
+      yield* alive(d, 1, T0 + 7);
       expect(
         yield* exec(
           "SELECT installation_id AS i FROM repos WHERE repo_id = 10 AND gone_at IS NULL",
@@ -638,48 +649,48 @@ describe("Discovered gone and suspended", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  // Forgetting settles its ask only at the generation it read.
-  it.effect("forgettingKeepsAnAskAskedAgainWhileItRead", () =>
+  // Blocker 1: a row that cannot come back stays retired, and fails nothing.
+  it.effect("aRowWhoseNameIsTakenStaysRetiredAndTheSightingIsWritten", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      const w = yield* Workspaces;
       yield* hold();
-      yield* seedTenant(1);
-      yield* streak(1, T0, T0 + GONE_GRACE_MS);
-      yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + GONE_GRACE_MS);
-      const asked = first(yield* d.due(T0 + GONE_GRACE_MS + 1, 10, 0));
-      yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + GONE_GRACE_MS + 1);
-      expect(yield* d.forget(H, 42, asked, 100)).toEqual({ deleted: 3, remaining: 0 });
-      expect((yield* asks()).map((a) => a.gen)).toEqual([asked.gen + 1]);
+      const foo = name("o1/foo");
+      yield* w.setEnabled(1, { repoId: 1, name: foo }, Option.some(true), T0 - 1000);
+      yield* w.setEnabled(1, { repoId: 2, name: foo }, Option.some(true), T0);
+      yield* gone(d, 1, T0);
+      // While gone, a third takes the name, and a second 404 retires it too: rows 2 and 3, both
+      // the 404s', of one name. Neither comes back, and the sighting stands.
+      yield* w.setEnabled(1, { repoId: 3, name: foo }, Option.some(true), T0 + 1);
+      yield* gone(d, 1, T0 + 2);
+      expect(yield* alive(d, 1, T0 + 3)).toEqual([]);
+      expect(yield* exec("SELECT gone_at FROM installation_states")).toEqual([{ gone_at: null }]);
+      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([
+        [1, 1],
+        [2, 1],
+        [3, 1],
+      ]);
+      // One the 404 retired whose name a live row took meanwhile stays retired.
+      yield* w.setEnabled(1, { repoId: 3, name: foo }, Option.some(true), T0 + 4);
+      yield* w.setEnabled(1, { repoId: 4, name: name("o1/bar") }, Option.some(true), T0 + 4);
+      yield* gone(d, 1, T0 + 5);
+      yield* w.setEnabled(1, { repoId: 2, name: foo }, Option.some(true), T0 + 6);
+      expect(yield* alive(d, 1, T0 + 7)).toEqual([
+        { repoId: 2, name: "o1/foo" },
+        { repoId: 4, name: "o1/bar" },
+      ]);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("forgettingGoesInChunksAndTouchesNoOtherTenant", () =>
+  // Blocker 1: any other write of a row clears the 404's mark.
+  it.effect("anyOtherWriteOfARowClearsThe404sMark", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
-      yield* seedTenant(1);
-      yield* seedTenant(2);
-      yield* streak(1, T0, T0 + GONE_GRACE_MS);
-      expect(yield* d.forget(H, 42, own(1), 1)).toEqual({ deleted: 3, remaining: 0 });
-      expect(yield* kept(2)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
-      yield* exec(
-        "INSERT INTO fair_use (installation_id, kind, at) VALUES (1, 'pr', 0), (1, 'pr', 1)",
-      );
-      expect(yield* d.forget(H, 42, own(1), 1)).toEqual({ deleted: 1, remaining: 1 });
-      expect(yield* d.forget(H, 42, own(1), 1)).toEqual({ deleted: 1, remaining: 0 });
-    }).pipe(Effect.provide(Services)),
-  );
-
-  // An installation not yet forgettable keeps its ask, whatever it has left to delete.
-  it.effect("forgettingWhatMayNotBeForgottenKeepsItsAsk", () =>
-    Effect.gen(function* () {
-      const d = yield* Discovered;
-      yield* hold();
-      // Nothing kept, and its ask (the re-read `markGone` left) at the generation given.
-      yield* d.markGone(H, 42, 9, [], T0);
-      expect((yield* asks()).map((a) => a.gen)).toEqual([0]);
-      expect(yield* d.forget(H, 42, own(9), 100)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* asks()).toHaveLength(1);
+      yield* listing(1, [shown(10, "o1/a"), shown(11, "o1/b")]);
+      yield* gone(d, 1, T0 + 1);
+      yield* exec("UPDATE repos SET enabled = 0 WHERE repo_id = 10");
+      expect(yield* alive(d, 1, T0 + 3)).toEqual([{ repoId: 11, name: "o1/b" }]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -730,16 +741,6 @@ describe("Discovered gone and suspended", () => {
         "EXPLAIN QUERY PLAN SELECT * FROM repos WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1)) ORDER BY installation_id, name",
       );
       expect(JSON.stringify(plan)).toContain("repos_on");
-    }).pipe(Effect.provide(Services)),
-  );
-  it.effect("aStreakOfOneAppForgetsNothingForAnother", () =>
-    Effect.gen(function* () {
-      const d = yield* Discovered;
-      yield* hold();
-      yield* seedTenant(1);
-      expect(yield* streak(1, T0, T0 + GONE_GRACE_MS)).toBe(true);
-      expect(yield* d.forget(H, 43, own(1), 100)).toEqual({ deleted: 0, remaining: 0 });
-      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
     }).pipe(Effect.provide(Services)),
   );
 });
@@ -1069,27 +1070,56 @@ describe("Discovered writes", () => {
       expect(yield* Effect.flip(d.settle(H, [zero], T0))).toMatchObject({ _tag: "StoreError" });
       expect(
         yield* Effect.flip(
-          d.writeInstallation(H, 1, { repos: [shown(1, "o/a")], retire: [] }, [], T0, {
-            asks: [zero],
-            until: T0 + 1,
-            tried: true,
-          }),
+          d.writeInstallation(H, 1, { repos: [shown(1, "o/a")], retire: [] }, [], T0, [
+            { asks: [zero], until: T0 + 1, tried: true },
+          ]),
         ),
       ).toMatchObject({ _tag: "StoreError" });
       expect(yield* rows()).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("theScanDoesNotAskForAnInstallationWhoseStreakHasRunItsGrace", () =>
+  // Nothing is forgotten, so the scan asks for a gone installation too: it is read as it says.
+  it.effect("theScanAsksForAGoneInstallationToo", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       yield* hold();
-      yield* exec(
-        `INSERT INTO installation_states (installation_id, gone_at, gone_seen_at, gone_app)
-          VALUES (12, 0, ${GONE_GRACE_MS}, 42), (13, 0, ${GONE_GRACE_MS - 1}, 42)`,
-      );
+      yield* gone(d, 12, T0 - 1);
+      yield* exec("DELETE FROM reread_asks");
       yield* d.askLast(H, [], T0);
-      expect((yield* asks()).map((a) => a.i)).toEqual([13]);
+      expect((yield* asks()).map((a) => a.i)).toEqual([12]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Blocker 3: whose a failed write is.
+  it.effect("aFailedWriteIsTheUnitsOnlyWhenItsOwnDataBrokeAConstraintOrASize", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      const sqlSaid = (message: string) =>
+        new StoreError({
+          message: "write",
+          cause: new SqlError.SqlError({
+            reason: new SqlError.UnknownError({ cause: new Error(message), message }),
+          }),
+        });
+      expect(storeFault(new StoreError({ message: "a name past 1024 bytes" }))).toBe("Unit");
+      expect(
+        storeFault(sqlSaid("UNIQUE constraint failed: repos.installation_id, repos.name")),
+      ).toBe("Unit");
+      expect(storeFault(sqlSaid("D1_ERROR: string or blob too big: SQLITE_TOOBIG"))).toBe("Unit");
+      expect(storeFault(sqlSaid("D1_ERROR: Network connection lost."))).toBe("Store");
+      expect(storeFault(sqlSaid("D1_ERROR: D1 DB is overloaded. Too many requests queued."))).toBe(
+        "Store",
+      );
+      // As the database says them: a listing keeping a row whose name it gives another.
+      yield* listing(1, [shown(1, "o/a")]);
+      const refused = yield* Effect.flip(
+        d.writeInstallation(H, 1, { repos: [shown(2, "o/a")], retire: [] }, [], T0),
+      );
+      expect(storeFault(refused)).toBe("Unit");
+      yield* d.release(H);
+      expect(storeFault(yield* Effect.flip(d.settle(H, [own(1)], T0)))).toBe("HoldLost");
     }).pipe(Effect.provide(Services)),
   );
 });

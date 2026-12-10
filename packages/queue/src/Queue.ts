@@ -15,7 +15,7 @@
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
-import type { PrNumber, RepoName } from "@mergeloop/core";
+import { type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -63,7 +63,7 @@ const isTrigger = (
   label: string,
 ): Effect.Effect<boolean, StoreError> =>
   Effect.map(store.meta(META.trigger), (trigger) =>
-    label.startsWith("retry-checks:")
+    RepoConfig.isRetryMark(label)
       ? false
       : Option.match(trigger, { onNone: () => true, onSome: (t) => t === label }),
   );
@@ -119,7 +119,8 @@ export class Queue extends Context.Service<
      * the head a maintainer queued, Rust's `set_label_head` from `webhook.rs`. In one transaction,
      * with a wakeup; no call to GitHub. Only the trigger label, as the last read of the repo's
      * config named it, is recorded, and only when its labelling is later than the one recorded:
-     * a delivery out of order never replaces a newer one.
+     * a delivery out of order never replaces a newer one. Two of one time at two heads leave a pin
+     * of no head, which never stands.
      *
      * The caller's contract: call it for a fork PR's every `labeled` delivery, and `unlabeled` for
      * every `unlabeled` one; pass as `at` the payload's `pull_request.updated_at`, in milliseconds,
@@ -330,6 +331,10 @@ export class Queue extends Context.Service<
                     const known = yield* store.labelling(pr, label);
                     if (Option.isNone(known) || at > known.value.at) {
                       yield* store.setLabelHead(pr, label, head, at);
+                    } else if (at === known.value.at && head !== known.value.head) {
+                      // Two labellings of one time at two heads: neither is taken. The pin says
+                      // so (no head), and a fork of it is dropped for it, never merged.
+                      yield* store.setLabelHead(pr, label, "", at);
                     }
                   }
                   yield* q.armBy(WAKE, now);

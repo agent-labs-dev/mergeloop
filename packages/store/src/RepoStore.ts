@@ -1,7 +1,7 @@
 // One repo's queue state: its lanes, its log, the times its PRs left, and fork PRs' label heads.
 // Ported from the lane, event, exit and label-head methods of `Store` in
 // `crates/store/src/lib.rs`, restricted to the repo whose database this is.
-import { Lane, type PrNumber, Steps } from "@mergeloop/core";
+import { Lane, type PrNumber, RepoConfig, Steps } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -427,7 +427,8 @@ export class RepoStore extends Context.Service<
           ),
         pins: sql<{ pr: number; label: string; head_sha: string; labelled_at: number }>`SELECT
             pr, label, head_sha, labelled_at FROM label_heads
-            WHERE label NOT LIKE 'retry-checks:%' ORDER BY pr, label`.pipe(
+            WHERE lower(substr(label, 1, ${RepoConfig.RETRY_MARK_PREFIX.length}))
+              != ${RepoConfig.RETRY_MARK_PREFIX} ORDER BY pr, label`.pipe(
           Effect.map((rows) =>
             rows.map((r) => ({
               pr: r.pr as PrNumber,

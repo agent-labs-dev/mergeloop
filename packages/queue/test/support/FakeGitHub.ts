@@ -331,6 +331,31 @@ export class State {
     this.frozen.set(number, [{ ...pr, state: "OPEN", labels: [...pr.labels] }, reads, query]);
   }
 
+  /** The next `reads` reads of PR `number` alone show it as it is now: a lagging `pullRequest`. */
+  readonly frozenPulls = new Map<PrNumber, [Pr, number]>();
+  freezePull(number: PrNumber, reads: number): void {
+    const pr = this.pr(number);
+    this.frozenPulls.set(number, [{ ...pr, labels: [...pr.labels] }, reads]);
+  }
+
+  /**
+   * The next `reads` reads of PR `number`, by either query, show its timeline as it is now while
+   * its labels move on: GitHub's timeline lagging its labels on one read.
+   */
+  readonly laggingTimelines = new Map<PrNumber, [ReadonlyArray<PullRequest.LabelEvent>, number]>();
+  lagTimeline(number: PrNumber, reads: number): void {
+    this.laggingTimelines.set(number, [[...this.pr(number).labelEvents], reads]);
+  }
+
+  /** PR `pr` as a read shows it: its timeline lagging, if it is. */
+  timelineAsRead(pr: Pr): Pr {
+    const lag = this.laggingTimelines.get(pr.number);
+    if (lag === undefined) return pr;
+    lag[1] -= 1;
+    if (lag[1] <= 0) this.laggingTimelines.delete(pr.number);
+    return { ...pr, labelEvents: [...lag[0]] };
+  }
+
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
   push(number: PrNumber, sha: string): void {
     const pr = this.pr(number);
@@ -681,7 +706,9 @@ export class Fake {
               const seen =
                 frozen !== undefined && frozen[2] !== (which === "labeled" ? "failed" : "labeled");
               const shown = seen ? frozen[0] : pr;
-              return (seen || live(pr)) && PullRequest.hasLabel(shown, label) ? [copy(shown)] : [];
+              return (seen || live(pr)) && PullRequest.hasLabel(shown, label)
+                ? [s.timelineAsRead(copy(shown))]
+                : [];
             });
           let labeled = query("labeled", labels.trigger);
           let failed = query("failed", labels.failed);
@@ -714,9 +741,15 @@ export class Fake {
             s.outage -= 1;
             return fail(`GET /pulls/${number}: 502 Bad Gateway`);
           }
-          const found = s.prs.get(number);
-          if (found === undefined) return notFound(`pull ${number}`);
-          const pr = copy(found);
+          const live = s.prs.get(number);
+          if (live === undefined) return notFound(`pull ${number}`);
+          const frozen = s.frozenPulls.get(number);
+          if (frozen !== undefined) {
+            frozen[1] -= 1;
+            if (frozen[1] <= 0) s.frozenPulls.delete(number);
+          }
+          const found = frozen === undefined ? live : frozen[0];
+          const pr = s.timelineAsRead(copy(found));
           const stale = s.stale.get(number);
           if (stale !== undefined) {
             pr.headRefOid = stale[0];

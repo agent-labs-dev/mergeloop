@@ -396,14 +396,22 @@ const resolveTask = (
   );
 };
 
+/**
+ * The names the queue keeps its retry marks under, beside the trigger's pins: `retry-checks:` in
+ * any case, as GitHub's label names are. The one rule for it: the config refuses such a trigger,
+ * a delivery of such a label records nothing, and the store keeps such rows out of the pins.
+ */
+export const RETRY_MARK_PREFIX = "retry-checks:";
+export const isRetryMark = (label: string): boolean =>
+  label.slice(0, RETRY_MARK_PREFIX.length).toLowerCase() === RETRY_MARK_PREFIX;
+
 /** Why these settings cannot run a queue, if they cannot. */
 export const check = (s: RepoSettings): Option.Option<string> => {
   const label = trim(s.label);
   if (label === "" || label !== s.label || label.includes(",")) {
     return Option.some("label must be a GitHub label: not empty, no commas, no outer spaces");
   }
-  // The queue keeps its retry marks under `retry-checks:` names, beside the trigger's pins.
-  if (label.startsWith("retry-checks:")) {
+  if (isRetryMark(label)) {
     return Option.some("label must not start with retry-checks:, which MergeLoop keeps for itself");
   }
   if (s.batch_size === 0) return Option.some("batch_size: 0 merges nothing; 1 is one PR at a time");

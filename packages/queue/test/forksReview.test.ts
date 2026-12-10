@@ -200,8 +200,9 @@ describe("point 1: a pin stands only while its labelling is the last on the time
     );
   });
 
-  // V6, listed: a read that still shows the label after it came off, its delivery lost, at the
-  // merge. The timeline is read with the PR, so it lags as the read does.
+  // V6, listed: reads that still show the label after it came off, its delivery lost, at the
+  // merge: the snapshot and the PR's own read both lag. The timeline is read with the PR, so it
+  // lags as the read does.
   it.effect.fails("V6_aReadLaggingTheLabelsRemovalAtTheMergeStillMerges", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -210,6 +211,7 @@ describe("point 1: a pin stands only while its labelling is the last on the time
         yield* run.labeled(1, "pr-1-v0");
         yield* mergingAt("pr-1-v0");
         run.gh.state.freeze(1, 1, "labeled");
+        run.gh.state.freezePull(1, 2);
         run.gh.state.pr(1).labels = [];
         yield* run.drain();
         expect(run.merged()).toEqual([]);
@@ -820,8 +822,9 @@ describe("this round's own surviving mutants", () => {
         run.gh.state.pr(1).labels = [TRIGGER];
         yield* run.labeled(1, "pr-1-v0");
         yield* mergingAt("pr-1-v0");
-        // The next read shows the PR as it was before both.
+        // The next reads show the PR as it was before both.
         run.gh.state.frozen.set(1, [old, 1, "labeled"]);
+        run.gh.state.frozenPulls.set(1, [old, 2]);
         yield* run.tick();
         // Not at the intent's head on that read; a job asks for its own later, on reads of its own.
         expect(run.gh.writes("merge").some(([, head]) => head === "pr-1-v0")).toBe(false);
@@ -931,8 +934,9 @@ describe("this round's own surviving mutants", () => {
     );
   });
 
-  // A pull ref still behind after `PULL_REF_WAIT` is a head that moved, until it catches up.
-  it.effect("aPullRefStillBehindAfterItsWaitIsAHeadMoved", () => {
+  // A pull ref still behind after `PULL_REF_WAIT` fails the job, as the Rust's `publish_to_fork`
+  // does: no rebase on the author's account, and the try counts toward the fork's bound.
+  it.effect("aPullRefStillBehindAfterItsWaitFailsTheJob", () => {
     const run = behindFork();
     run.rebase.custom = (job, gh) => {
       const result = run.rebase.rebase(job, "leave");
@@ -944,7 +948,10 @@ describe("this round's own surviving mutants", () => {
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
         yield* until(run, 5 * MIN);
-        expect(yield* run.kinds(1)).toContain("head-moved");
+        expect(yield* run.kinds(1)).not.toContain("head-moved");
+        // The failed tries ran again from their start until the pull ref caught up, and merged.
+        expect(run.rebase.rebases).toBeLessThanOrEqual(3);
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
       }),
     );
   });

@@ -1,0 +1,413 @@
+// Ported from the `Store` tests in `crates/store/src/lib.rs` that exercise the workspace's
+// history reads, over projection rows written as the repository objects will write them, and
+// tests of where SQLite and the projections differ from Postgres.
+import { describe, expect, it } from "@effect/vitest";
+import { Steps } from "@mergeloop/core";
+import type { StoreError } from "@mergeloop/store/errors";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { type ExitQuery, everything, History, type Slice } from "../src/History.ts";
+import { percentileCont } from "../src/internal.ts";
+import { Projection } from "../src/Projection.ts";
+import { anHourWaiting, by, event, exit, repo, summary } from "./fixtures.ts";
+import { DAY, HOUR, Services, T0 } from "./support.ts";
+
+const A = 101;
+const B = 102;
+const inRepo = (repoId: number): Slice => ({ ...everything, repoId: Option.some(repoId) });
+const byLogin = (login: string): Slice => ({ ...everything, author: Option.some(login) });
+
+const query: ExitQuery = {
+  installationId: 1,
+  slice: everything,
+  outcomes: [],
+  days: Option.some(30),
+  before: Option.none(),
+  limit: 10,
+  pr: Option.none(),
+};
+
+const run = ", $0.50, by claude-opus-5-5 at high effort";
+
+describe("History", () => {
+  it.effect("spendsAreTheAgentRunsOfTheWindow", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      yield* (yield* Projection).apply([
+        event(A, 1, 1, "resolved", `x.rs in 3 turns${run}`),
+        event(A, 2, 1, "fix", `2 turns${run}`),
+        event(A, 3, 1, "fixing", "ci"),
+        event(A, 4, 1, "unfixed", `5 turns${run}`),
+        event(B, 1, 2, "fix", "4 turns"),
+        event(A, 5, 3, "fix", "9 turns", T0 - 40 * DAY),
+      ]);
+      expect((yield* history.spends(1, everything, 30, T0)).length).toBe(4);
+      const onlyA = yield* history.spends(1, inRepo(A), 30, T0);
+      expect(onlyA.map((s) => [s.task, s.done])).toEqual([
+        ["rebase", true],
+        ["fix", true],
+        ["fix", false],
+      ]);
+      expect(onlyA[0]?.model).toEqual(Option.some("claude-opus-5-5"));
+      expect(yield* history.spends(2, everything, 30, T0)).toEqual([]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("exitsKeepThePrAndItsTimeInTheQueue", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      const projection = yield* Projection;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      const fixIt = summary({ title: "Fix it" });
+      const waited = anHourWaiting(T0);
+      yield* projection.apply([
+        exit(A, 1, 1, "merged", {
+          detail: "abc",
+          summary: fixIt,
+          enqueuedAt: T0 - HOUR,
+          steps: waited,
+          at: T0,
+        }),
+        exit(B, 1, 2, "ejected", {
+          detail: "no",
+          summary: fixIt,
+          head: "h2",
+          enqueuedAt: T0,
+          steps: Steps.stepTimes([[T0 / 1000, "enqueued"]]),
+          at: T0 + 1,
+        }),
+        // Ejected before it joined.
+        exit(B, 2, 3, "ejected", { detail: "fork", summary: fixIt, at: T0 + 2 }),
+        exit(B, 3, 4, "dequeued", { summary: fixIt, at: T0 + 3 }),
+      ]);
+      const prs = (q: ExitQuery) =>
+        Effect.map(history.exits(q, T0 + 10), (exits) => exits.map((e) => e.pr));
+
+      const exits = yield* history.exits(query, T0 + 10);
+      expect(exits.map((e) => e.pr)).toEqual([4, 3, 2, 1]);
+      const [, three, two, one] = exits as [
+        (typeof exits)[0],
+        (typeof exits)[0],
+        (typeof exits)[0],
+        (typeof exits)[0],
+      ];
+      expect(one.summary).toEqual(fixIt);
+      expect(one.detail).toBe("abc");
+      expect(one.repo).toBe("o/a");
+      expect(one.head).toEqual(Option.none());
+      expect(two.head).toEqual(Option.some("h2"));
+      expect(one.enqueuedAt).toEqual(Option.some("2026-12-08T11:00:00.000Z"));
+      expect(three.enqueuedAt).toEqual(Option.none());
+      expect(three.steps).toEqual(Option.none());
+      const waitedSecs = Option.getOrThrow(one.steps).waiting ?? 0;
+      expect(waitedSecs).toBe(3600);
+
+      const steps = yield* history.stepStats(1, everything, 30, T0 + 10);
+      expect(steps.map((s) => s.step)).toEqual(Steps.ALL);
+      // The percentile comes back from Postgres, which can round the last digit differently.
+      expect(Math.abs((steps[0]?.p50Secs ?? 0) - waitedSecs)).toBeLessThan(1e-6);
+      expect(yield* history.stepStats(1, inRepo(B), 30, T0 + 10)).toEqual([]);
+      expect(yield* prs({ ...query, slice: inRepo(A) })).toEqual([1]);
+      expect(yield* prs({ ...query, outcomes: ["ejected"] })).toEqual([3, 2]);
+      expect(yield* prs({ ...query, before: Option.some(three.cursor), limit: 1 })).toEqual([2]);
+      expect(yield* prs({ ...query, installationId: 2 })).toEqual([]);
+      expect(yield* prs({ ...query, slice: inRepo(B), pr: Option.some(3) })).toEqual([3]);
+
+      const stats = yield* history.exitStats(1, everything, 30, 0, T0 + 10);
+      expect(
+        stats.map((s) => [
+          Option.getOrNull(Option.map(s.repo, (r) => r.name)),
+          s.merged,
+          s.ejected,
+          s.removed,
+        ]),
+      ).toEqual([
+        ["o/a", 1, 0, 0],
+        ["o/b", 0, 2, 1],
+        [null, 1, 2, 1],
+      ]);
+      expect(stats[0]?.p50Secs).toEqual(Option.some(3600));
+      expect(stats[1]?.p50Secs).toEqual(Option.none());
+      // Nothing the 30 days before: only the row for every repo, empty.
+      const before = yield* history.exitStats(1, everything, 60, 30, T0 + 10);
+      expect(before.map((s) => [s.repo, s.merged])).toEqual([[Option.none(), 0]]);
+
+      expect(yield* history.mergedByDay(1, everything, 3, T0 + 10)).toEqual([0, 0, 1]);
+      expect(yield* history.mergedByDay(1, inRepo(B), 2, T0 + 10)).toEqual([0, 0]);
+
+      // Only the repos a user can read.
+      const withinB: Slice = { ...everything, within: Option.some([B]) };
+      expect(yield* prs({ ...query, slice: withinB })).toEqual([4, 3, 2]);
+      const inB = yield* history.exitStats(1, withinB, 30, 0, T0 + 10);
+      expect(
+        inB.map((s) => [Option.getOrNull(Option.map(s.repo, (r) => r.name)), s.merged]),
+      ).toEqual([
+        ["o/b", 0],
+        [null, 0],
+      ]);
+      expect(yield* history.stepStats(1, withinB, 30, T0 + 10)).toEqual([]);
+      expect(yield* history.mergedByDay(1, withinB, 3, T0 + 10)).toEqual([0, 0, 0]);
+
+      // PR 2 joined again, and left again: its last exit counts.
+      yield* projection.apply([
+        exit(B, 4, 2, "merged", { detail: "def", summary: fixIt, enqueuedAt: T0, at: T0 + 5 }),
+      ]);
+      const last = yield* history.lastExits(B, [2, 3, 9]);
+      expect(last.map((e) => [e.pr, e.outcome, e.detail])).toEqual([
+        [2, "merged", "def"],
+        [3, "ejected", "fork"],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("metricsSliceByAuthor", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      yield* (yield* Projection).apply([
+        event(A, 1, 1, "fix", `2 turns${run}`),
+        exit(A, 2, 1, "merged", {
+          detail: "abc",
+          summary: by("ann", "old"),
+          enqueuedAt: T0 - HOUR,
+          steps: anHourWaiting(T0),
+          at: T0,
+        }),
+        exit(B, 1, 2, "ejected", {
+          detail: "no",
+          summary: by("ann", "new"),
+          enqueuedAt: T0,
+          at: T0 + 1,
+        }),
+        event(B, 2, 3, "fix", `4 turns${run}`),
+        exit(B, 3, 3, "merged", {
+          detail: "def",
+          summary: by("bob", "b"),
+          enqueuedAt: T0,
+          at: T0 + 2,
+        }),
+        // A deleted account counts in every repo's numbers, but for no developer.
+        exit(B, 4, 4, "dequeued", { at: T0 + 3 }),
+        // A run on a PR still in the queue has no author yet.
+        event(B, 5, 5, "fix", `1 turns${run}`),
+      ]);
+      const now = T0 + 10;
+      const devs = yield* history.developerStats(1, everything, 30, now);
+      expect(devs.map((d) => [d.author.login, d.merged, d.ejected, d.removed])).toEqual([
+        ["ann", 1, 1, 0],
+        ["bob", 1, 0, 0],
+      ]);
+      expect(devs[0]?.author.avatarUrl).toBe("new");
+      const inB = yield* history.developerStats(1, inRepo(B), 30, now);
+      expect(inB.map((d) => [d.author.login, d.merged])).toEqual([
+        ["ann", 0],
+        ["bob", 1],
+      ]);
+      const anns = yield* history.exitStats(1, byLogin("ann"), 30, 0, now);
+      expect(
+        anns.map((s) => [Option.getOrNull(Option.map(s.repo, (r) => r.name)), s.merged, s.ejected]),
+      ).toEqual([
+        ["o/a", 1, 0],
+        ["o/b", 0, 1],
+        [null, 1, 1],
+      ]);
+      const exits = yield* history.exits({ ...query, slice: byLogin("bob") }, now);
+      expect(exits.map((e) => e.pr)).toEqual([3]);
+      expect(yield* history.mergedByDay(1, byLogin("bob"), 2, now)).toEqual([0, 1]);
+      expect(yield* history.stepStats(1, byLogin("nobody"), 30, now)).toEqual([]);
+      expect((yield* history.stepStats(1, byLogin("ann"), 30, now)).length).toBe(5);
+      expect((yield* history.spends(1, everything, 30, now)).length).toBe(3);
+      const turns = (slice: Slice) =>
+        Effect.map(history.spends(1, slice, 30, now), (s) => s.map((x) => x.turns));
+      expect(yield* turns(byLogin("ann"))).toEqual([2]);
+      expect(yield* turns(byLogin("bob"))).toEqual([4]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // New, and where SQLite differs from Postgres.
+
+  it("percentileContInterpolatesAsPostgres", () => {
+    expect(percentileCont([], 0.5)).toBeNull();
+    expect(percentileCont([7], 0.95)).toBe(7);
+    expect(percentileCont([1, 2, 3, 4], 0.5)).toBe(2.5);
+    // `0.95 * 3` is 2.8499999999999996 in a double, in Postgres's `float8` as here.
+    expect(percentileCont([1, 2, 3, 4], 0.95)).toBe(3.8499999999999996);
+    expect(percentileCont([10, 20], 0.95)).toBe(10 + 0.95 * 10);
+  });
+
+  it.effect("statisticsOfAnEmptyWindowAndOfOneRow", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      const empty = yield* history.exitStats(1, everything, 30, 0, T0);
+      expect(empty).toEqual([
+        {
+          repo: Option.none(),
+          merged: 0,
+          ejected: 0,
+          removed: 0,
+          p50Secs: Option.none(),
+          p95Secs: Option.none(),
+        },
+      ]);
+      expect(yield* history.developerStats(1, everything, 30, T0)).toEqual([]);
+      expect(yield* history.stepStats(1, everything, 30, T0)).toEqual([]);
+      expect(yield* history.mergedByDay(1, everything, 0, T0)).toEqual([]);
+      expect(yield* history.spends(1, everything, 30, T0)).toEqual([]);
+
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged", {
+          summary: by("ann"),
+          enqueuedAt: T0 - 90_500,
+          steps: { waiting: 90.5 },
+          at: T0,
+        }),
+      ]);
+      const one = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      expect(one.map((s) => [s.p50Secs, s.p95Secs])).toEqual([
+        [Option.some(90.5), Option.some(90.5)],
+        [Option.some(90.5), Option.some(90.5)],
+      ]);
+      expect(yield* history.stepStats(1, everything, 30, T0 + 1)).toEqual([
+        { step: "waiting", meanSecs: 90.5, p50Secs: 90.5, p95Secs: 90.5 },
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aMergedExitThatNeverJoinedCountsButHasNoTime", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      // `percentile_cont` skips a NULL time, as `count(*)` does not.
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged", { at: T0 }),
+        exit(A, 2, 2, "merged", { enqueuedAt: T0 - 10_000, at: T0 }),
+      ]);
+      const [repoStats] = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      expect([repoStats?.merged, repoStats?.p50Secs]).toEqual([2, Option.some(10)]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("exitsInTheSameMillisecondPageWithoutLosingOne", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      // A Worker's clock stands still within a request: every exit at T0.
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged"),
+        exit(A, 2, 2, "merged"),
+        exit(B, 1, 3, "merged"),
+        exit(B, 2, 4, "merged"),
+      ]);
+      const seen: Array<number> = [];
+      let before = Option.none<{ at: number; repoId: number; seq: number }>();
+      for (let i = 0; i < 5; i++) {
+        const page = yield* history.exits({ ...query, before, limit: 1 }, T0 + 1);
+        const [first] = page;
+        if (first === undefined) break;
+        seen.push(first.pr);
+        before = Option.some(first.cursor);
+      }
+      expect(seen).toEqual([4, 3, 2, 1]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aMergeAtMidnightCountsForTheDayItStarts", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      const midnight = Math.floor(T0 / DAY) * DAY;
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged", { at: midnight }),
+        exit(A, 2, 2, "merged", { at: midnight - 1 }),
+        // Before the window.
+        exit(A, 3, 3, "merged", { at: midnight - 2 * DAY - 1 }),
+      ]);
+      expect(yield* history.mergedByDay(1, everything, 2, T0)).toEqual([1, 1]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("authorsAndOutcomesCompareExactly", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* (yield* Projection).apply([exit(A, 1, 1, "merged", { summary: by("Ann") })]);
+      // Postgres's `=` on text: no case folding, no pattern.
+      expect(yield* history.exits({ ...query, slice: byLogin("ann") }, T0)).toEqual([]);
+      expect(yield* history.exits({ ...query, slice: byLogin("%") }, T0)).toEqual([]);
+      expect(yield* history.exits({ ...query, outcomes: ["MERGED"] }, T0)).toEqual([]);
+      expect((yield* history.exits({ ...query, slice: byLogin("Ann") }, T0)).length).toBe(1);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // A deliberate choice, as in `@mergeloop/store`: code point order, not Postgres's locale's.
+  it.effect("reposAndDevelopersSortByCodePoint", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      const names = ["o/b", "o/B", "o/a", "o/é"];
+      for (const [i, n] of names.entries()) yield* repo(1, 200 + i, n);
+      yield* (yield* Projection).apply(
+        names.map((n, i) => exit(200 + i, 1, 1, "merged", { summary: by(n.slice(2)) })),
+      );
+      const stats = yield* history.exitStats(1, everything, 30, 0, T0 + 1);
+      expect(stats.map((s) => Option.getOrNull(Option.map(s.repo, (r) => r.name)))).toEqual([
+        "o/B",
+        "o/a",
+        "o/b",
+        "o/é",
+        null,
+      ]);
+      const devs = yield* history.developerStats(1, everything, 30, T0 + 1);
+      expect(devs.map((d) => d.author.login)).toEqual(["B", "a", "b", "é"]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("theWindowIsWholeDaysOfMilliseconds", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      // `make_interval(days => 30)` from a UTC `now()`: exactly 30 × 24 hours, the edge out.
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged", { at: T0 - 30 * DAY }),
+        exit(A, 2, 2, "merged", { at: T0 - 30 * DAY + 1 }),
+      ]);
+      expect((yield* history.exits(query, T0)).map((e) => e.pr)).toEqual([2]);
+      const [all] = yield* history.exitStats(1, everything, 30, 0, T0);
+      expect(all?.merged).toBe(1);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("lastExitsTakesMorePrsThanAStatementHasParameters", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* (yield* Projection).apply(
+        [1, 120, 250].map((pr, i) => exit(A, i + 1, pr, "dequeued")),
+      );
+      const prs = Array.from({ length: 250 }, (_, i) => i + 1);
+      expect((yield* history.lastExits(A, prs)).map((e) => e.pr)).toEqual([1, 120, 250]);
+      expect(yield* history.lastExits(A, [])).toEqual([]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aNegativeOrFractionalLimitIsRefused", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      const calls: ReadonlyArray<Effect.Effect<unknown, StoreError>> = [
+        history.exits({ ...query, limit: -1 }, T0),
+        history.exits({ ...query, days: Option.some(1.5) }, T0),
+        history.mergedByDay(1, everything, -1, T0),
+        history.stepStats(1, everything, 30, T0 + 0.5),
+      ];
+      for (const refused of calls) {
+        const e = yield* Effect.flip(refused);
+        expect([e._tag, e.message]).toEqual(["StoreError", expect.stringContaining("integer")]);
+      }
+    }).pipe(Effect.provide(Services)),
+  );
+});

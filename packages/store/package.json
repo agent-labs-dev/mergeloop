@@ -6,7 +6,9 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./probe": "./src/Probe.ts"
+    "./probe": "./src/Probe.ts",
+    "./internal": "./src/internal.ts",
+    "./errors": "./src/StoreError.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

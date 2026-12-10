@@ -1,0 +1,194 @@
+// Hosted billing: each workspace's Stripe subscription, its seats, and the fair-use counts of
+// public repos. Ported from `BillingStore` in `crates/store/src/billing.rs`. Times are unix
+// milliseconds here, seconds in Postgres.
+
+import { type StoreError, wrap } from "@mergeloop/store/errors";
+import { naturals, option } from "@mergeloop/store/internal";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
+
+/** A workspace's Stripe subscription, as Stripe last told. */
+export interface Subscription {
+  readonly customer: string;
+  readonly id: string;
+  /** The subscription's one item: the seats. */
+  readonly item: string;
+  readonly status: string;
+  readonly quantity: number;
+  readonly trialEnd: Option.Option<number>;
+}
+
+/** `pr` for a PR that joined a queue, `job` for a job. */
+export type FairUse = "pr" | "job";
+
+/** A subscription whose quantity is not its workspace's seats. */
+export interface Unsynced {
+  readonly installationId: number;
+  readonly subscription: Subscription;
+  readonly seats: number;
+}
+
+type Row = {
+  installation_id: number;
+  stripe_customer: string;
+  stripe_subscription: string;
+  stripe_item: string;
+  status: string;
+  quantity: number;
+  trial_end: number | null;
+};
+
+const subscription = (r: Row): Subscription => ({
+  customer: r.stripe_customer,
+  id: r.stripe_subscription,
+  item: r.stripe_item,
+  status: r.status,
+  quantity: r.quantity,
+  trialEnd: option(r.trial_end),
+});
+
+export class Billing extends Context.Service<
+  Billing,
+  {
+    readonly subscription: (
+      installationId: number,
+    ) => Effect.Effect<Option.Option<Subscription>, StoreError>;
+    readonly setSubscription: (
+      installationId: number,
+      s: Subscription,
+    ) => Effect.Effect<void, StoreError>;
+    readonly setQuantity: (
+      installationId: number,
+      quantity: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** Gives `login` a seat: whether they had none. */
+    readonly addSeat: (
+      installationId: number,
+      login: string,
+      at: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Frees `login`'s seat: whether they had one. */
+    readonly removeSeat: (
+      installationId: number,
+      login: string,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** The seats' logins, ignoring ASCII case. */
+    readonly seats: (installationId: number) => Effect.Effect<ReadonlyArray<string>, StoreError>;
+    /** The live subscriptions whose quantity is not their seats, at least one. */
+    readonly unsynced: Effect.Effect<ReadonlyArray<Unsynced>, StoreError>;
+    readonly recordFairUse: (
+      installationId: number,
+      kind: FairUse,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** Takes back one of `kind` the workspace recorded at `at`: one statement, one row. */
+    readonly unrecordFairUse: (
+      installationId: number,
+      kind: FairUse,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** How many of `kind` the workspace recorded since `since`, inclusive. */
+    readonly fairUseSince: (
+      installationId: number,
+      kind: FairUse,
+      since: number,
+    ) => Effect.Effect<number, StoreError>;
+    /** Deletes what was recorded before `before`: how many. */
+    readonly pruneFairUse: (before: number) => Effect.Effect<number, StoreError>;
+  }
+>()("@mergeloop/workspace/Billing") {
+  static readonly layer = Layer.effect(
+    Billing,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return Billing.of({
+        subscription: (installationId) =>
+          sql<Row>`SELECT * FROM billing WHERE installation_id = ${installationId}`.pipe(
+            Effect.map((rows) => Option.map(Option.fromNullishOr(rows[0]), subscription)),
+            wrap("read subscription"),
+          ),
+        setSubscription: (installationId, s) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, quantity: s.quantity });
+            yield* sql`INSERT INTO billing (installation_id, stripe_customer, stripe_subscription,
+                stripe_item, status, quantity, trial_end)
+              VALUES (${installationId}, ${s.customer}, ${s.id}, ${s.item}, ${s.status},
+                ${s.quantity}, ${Option.getOrNull(s.trialEnd)})
+              ON CONFLICT (installation_id) DO UPDATE SET stripe_customer = excluded.stripe_customer,
+                stripe_subscription = excluded.stripe_subscription,
+                stripe_item = excluded.stripe_item, status = excluded.status,
+                quantity = excluded.quantity, trial_end = excluded.trial_end`;
+          }).pipe(wrap("save subscription")),
+        setQuantity: (installationId, quantity) =>
+          Effect.gen(function* () {
+            yield* naturals({ quantity });
+            yield* sql`UPDATE billing SET quantity = ${quantity}
+              WHERE installation_id = ${installationId}`;
+          }).pipe(wrap("save quantity")),
+        addSeat: (installationId, login, at) =>
+          sql<{ login: string }>`INSERT INTO seats (installation_id, login, added_at)
+            VALUES (${installationId}, ${login}, ${at})
+            ON CONFLICT DO NOTHING RETURNING login`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("add seat"),
+          ),
+        removeSeat: (installationId, login) =>
+          sql<{ login: string }>`DELETE FROM seats
+            WHERE installation_id = ${installationId} AND login = ${login} RETURNING login`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("remove seat"),
+          ),
+        // GitHub logins are ASCII, where SQLite's `lower` and Postgres's agree.
+        seats: (installationId) =>
+          sql<{ login: string }>`SELECT login FROM seats WHERE installation_id = ${installationId}
+            ORDER BY lower(login), login`.pipe(
+            Effect.map((rows) => rows.map((r) => r.login)),
+            wrap("read seats"),
+          ),
+        unsynced: sql<Row & { seats: number }>`SELECT b.*, max(count(s.login), 1) AS seats
+          FROM billing b LEFT JOIN seats s USING (installation_id)
+          WHERE b.status IN ('trialing', 'active', 'past_due')
+          GROUP BY b.installation_id
+          HAVING max(count(s.login), 1) <> b.quantity
+          ORDER BY b.installation_id`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              installationId: r.installation_id,
+              subscription: subscription(r),
+              seats: r.seats,
+            })),
+          ),
+          wrap("read unsynced subscriptions"),
+        ),
+        recordFairUse: (installationId, kind, at) =>
+          sql`INSERT INTO fair_use (installation_id, kind, at)
+            VALUES (${installationId}, ${kind}, ${at})`.pipe(
+            Effect.asVoid,
+            wrap("record fair use"),
+          ),
+        // One statement: D1 runs one at a time, so no other refund takes the same row between.
+        unrecordFairUse: (installationId, kind, at) =>
+          sql`DELETE FROM fair_use WHERE rowid = (
+              SELECT rowid FROM fair_use
+              WHERE installation_id = ${installationId} AND kind = ${kind} AND at = ${at} LIMIT 1)`.pipe(
+            Effect.asVoid,
+            wrap("unrecord fair use"),
+          ),
+        fairUseSince: (installationId, kind, since) =>
+          sql<{ n: number }>`SELECT count(*) AS n FROM fair_use
+            WHERE installation_id = ${installationId} AND kind = ${kind} AND at >= ${since}`.pipe(
+            Effect.map((rows) => rows[0]?.n ?? 0),
+            wrap("count fair use"),
+          ),
+        pruneFairUse: (before) =>
+          sql<{ at: number }>`DELETE FROM fair_use WHERE at < ${before} RETURNING at`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("prune fair use"),
+          ),
+      });
+    }),
+  );
+}

@@ -9,9 +9,11 @@ import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
+import { webhookServices } from "./Mount.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
+import { CRONS, registerCrons } from "./Runs.ts";
 import {
   bindingsAtRuntime,
   bindingsForStack,
@@ -48,9 +50,9 @@ const secretKey = Effect.gen(function* () {
 });
 
 /**
- * The Worker: the API, MCP, and later webhooks. Its constructor runs at plan time and once per
- * isolate: it binds resources and builds the services and the HTTP app, so a request only runs
- * the app's handler.
+ * The Worker: the API, MCP, GitHub's webhook, and the crons of `Runs.ts`. Its constructor runs at
+ * plan time and once per isolate: it binds resources (the crons too) and builds the services and
+ * the HTTP app, so a request only runs the app's handler, and a cron only its run.
  *
  * Bound: `MERGELOOP_PUBLIC_URL` and `MERGELOOP_DEV_ROUTES` as text; `MERGELOOP_SECRET_KEY`, and
  * `MERGELOOP_SETUP_TOKEN` when the deployer set one, as secrets; the deployment's repo defaults
@@ -73,18 +75,29 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const sql = yield* SQL.D1(d1);
     const queues = yield* RepoQueue;
 
-    const services = Layer.mergeAll(
-      handlerServices({ publicUrl: yield* publicUrl, secretKey: yield* secretKey }),
-      RepoQueues.durable(queues),
-    ).pipe(Layer.provideMerge(storesOn(sql)));
-
-    // Built on init's scope, which lives as long as the isolate. A `fetch` that is still an
-    // Effect producing the handler would be run, and the app rebuilt, on every request.
+    const services = webhookServices.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          handlerServices({ publicUrl: yield* publicUrl, secretKey: yield* secretKey }),
+          RepoQueues.durable(queues),
+        ),
+      ),
+      Layer.provideMerge(storesOn(sql)),
+    );
+    // Built once, on init's scope, which lives as long as the isolate: the app and the crons
+    // share it. A `fetch` that is still an Effect producing the handler would be run, and the
+    // app rebuilt, on every request.
+    const context = yield* Layer.build(services);
     const fetch = yield* ApiLive({ devRoutes: yield* devRoutes }).pipe(
-      Layer.provide(services),
+      Layer.provide(Layer.succeedContext(context)),
       Layer.provide(Http.Platform),
       HttpRouter.toHttpEffect,
     );
+    // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
+    yield* registerCrons(CRONS, context);
     return { fetch };
-  }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),
+  }).pipe(
+    Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
+    Effect.provide(Cloudflare.Workers.CronEventSourceLive),
+  ),
 ) {}

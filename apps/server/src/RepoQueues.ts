@@ -1,12 +1,13 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
-import type { RepoKey } from "@mergeloop/core";
 import type { ProbeReport } from "@mergeloop/store/probe";
+import type { DoorMessageEncoded } from "@mergeloop/webhooks";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type { Applied, DoorView } from "./Delivery.ts";
 import type RepoQueue from "./RepoQueue.ts";
 import { nextAlarm, PROBE_OBJECT, type RepoQueueState, TICK_AFTER_MS } from "./RepoQueue.ts";
 
@@ -32,59 +33,90 @@ const rpc =
       Effect.mapError((cause) => new QueueUnavailable({ key, cause })),
     );
 
-/** Each repo's queue actor, by its key. */
+/**
+ * The name of a repository's object: GitHub's id of the repository, and nothing else. Made here
+ * alone; every method takes the id.
+ */
+const nameOf = (repoId: number): string => `repo:${repoId}`;
+
+/** Whether `n` can be GitHub's id of a repository: an integer from 1 that a number holds whole. */
+const isRepoId = (n: number) => Number.isSafeInteger(n) && n > 0;
+
+/** `call` on the object of repository `repoId`; an id that is no repository's addresses nothing. */
+const onRepo =
+  (repoId: number) =>
+  <A, E>(
+    call: (name: string) => Effect.Effect<A, E, RuntimeContext>,
+  ): Effect.Effect<A, QueueUnavailable> =>
+    isRepoId(repoId)
+      ? rpc(nameOf(repoId))(() => call(nameOf(repoId)))
+      : Effect.fail(new QueueUnavailable({ key: String(repoId), cause: "not a repository id" }));
+
+/** Each repository's object, by GitHub's id of the repository. */
 export class RepoQueues extends Context.Service<
   RepoQueues,
   {
-    readonly wake: (key: RepoKey) => Effect.Effect<RepoQueueState, QueueUnavailable>;
-    readonly status: (key: RepoKey) => Effect.Effect<RepoQueueState, QueueUnavailable>;
-    /** Runs the store probe in an object of its own. Dev only: it writes. */
+    readonly wake: (repoId: number) => Effect.Effect<RepoQueueState, QueueUnavailable>;
+    readonly status: (repoId: number) => Effect.Effect<RepoQueueState, QueueUnavailable>;
+    /** Runs the store probe in an object of its own, no repository's. Dev only: it writes. */
     readonly probe: Effect.Effect<ProbeReport, QueueUnavailable>;
+    /** Hands a door message to the repository's object: `Delivery.deliver` there. */
+    readonly deliver: (
+      repoId: number,
+      message: DoorMessageEncoded,
+    ) => Effect.Effect<Applied, QueueUnavailable>;
+    /** What the door's messages left in the repository's object. */
+    readonly door: (repoId: number) => Effect.Effect<DoorView, QueueUnavailable>;
   }
 >()("@mergeloop/server/RepoQueues") {
-  /** One Durable Object per repo, named by `RepoKey.toString()`. */
+  /** One Durable Object per repository, named by `nameOf` its id. */
   static readonly durable = (queues: Cloudflare.DurableObject<RepoQueue>) =>
     Layer.succeed(
       RepoQueues,
       RepoQueues.of({
-        wake: (key) =>
-          rpc(key.toString())(() => queues.getByName(key.toString()).wake(key.toString())),
-        status: (key) =>
-          rpc(key.toString())(() => queues.getByName(key.toString()).status(key.toString())),
+        wake: (repoId) => onRepo(repoId)((name) => queues.getByName(name).wake(name)),
+        status: (repoId) => onRepo(repoId)((name) => queues.getByName(name).status(name)),
         probe: Effect.suspend(() =>
           rpc(PROBE_OBJECT)(() => queues.getByName(PROBE_OBJECT).probe()),
         ),
+        deliver: (repoId, message) =>
+          onRepo(repoId)((name) => queues.getByName(name).deliver(message)),
+        door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
       }),
     );
 
   /** Queues held in memory, whose alarms never fire, for tests that need no Worker. */
   static readonly layerMemory = Layer.sync(RepoQueues, () => {
-    const queues = new Map<string, RepoQueueState>();
-    const status = (key: RepoKey) =>
+    const queues = new Map<number, RepoQueueState>();
+    const status = (repoId: number) =>
       Effect.sync(
         () =>
-          queues.get(key.toString()) ?? {
-            key: key.toString(),
+          queues.get(repoId) ?? {
+            key: nameOf(repoId),
             wokeAt: null,
             alarmAt: null,
             ticks: 0,
           },
       );
     return RepoQueues.of({
-      wake: (key) =>
+      wake: (repoId) =>
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
-          const before = yield* status(key);
+          const before = yield* status(repoId);
           const next = {
             ...before,
             wokeAt: now,
             alarmAt: nextAlarm(before.alarmAt, now + TICK_AFTER_MS),
           };
-          queues.set(key.toString(), next);
+          queues.set(repoId, next);
           return next;
         }),
       status,
       probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "no SQLite in memory" })),
+      deliver: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
+      door: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
     });
   });
 
@@ -92,9 +124,12 @@ export class RepoQueues extends Context.Service<
   static readonly layerUnavailable = Layer.succeed(
     RepoQueues,
     RepoQueues.of({
-      wake: (key) => Effect.fail(new QueueUnavailable({ key: key.toString(), cause: "down" })),
-      status: (key) => Effect.fail(new QueueUnavailable({ key: key.toString(), cause: "down" })),
+      wake: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      status: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "down" })),
+      deliver: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
     }),
   );
 }

@@ -30,7 +30,7 @@ export interface Alarms {
 /** What an object with a store works through: the stores, and its alarm. */
 export interface QueueStore {
   readonly context: Context.Context<
-    Store.RepoStore | Store.ReadCache | Store.ReviewStore | SqlClient.SqlClient
+    Store.RepoStore | Store.ReadCache | Store.ReviewStore | Store.Heard | SqlClient.SqlClient
   >;
   readonly store: Store.RepoStore["Service"];
   readonly alarms: Alarms;
@@ -77,6 +77,17 @@ const PROBE_OBJECT_MARK = `${PROBE_PREFIX}:object`;
 /** The `meta` row the queue keeps its repo's key in: an object that has one holds a repo. */
 export const QUEUE_KEY = "queue.key";
 
+/** The `meta` rows the queue keeps besides its repo's key: its last wake, its ticks. */
+export const WOKE_AT = "queue.woke_at";
+export const TICKS = "queue.ticks";
+
+/** How long after a wake the alarm fires. */
+export const TICK_AFTER_MS = 1_000;
+
+/** The next alarm after a wake that wants one at `wanted`: an earlier pending alarm stands. */
+export const nextAlarm = (pending: number | null, wanted: number): number =>
+  pending === null ? wanted : Math.min(pending, wanted);
+
 /**
  * Whether the probe may run here: it writes, prunes the GitHub read cache and deletes the alarm,
  * so only on a dev deploy and on an object that never held a repo. Such an object is marked the
@@ -93,7 +104,8 @@ export const mayProbe = (store: Store.RepoStore["Service"], devRoutes: boolean) 
       + (SELECT count(*) FROM events) + (SELECT count(*) FROM exits)
       + (SELECT count(*) FROM label_heads) + (SELECT count(*) FROM reviews)
       + (SELECT count(*) FROM gh_repo_reads) + (SELECT count(*) FROM gh_prs)
-      + (SELECT count(*) FROM gh_values) + (SELECT count(*) FROM gh_value_prefixes) AS n`;
+      + (SELECT count(*) FROM gh_values) + (SELECT count(*) FROM gh_value_prefixes)
+      + (SELECT count(*) FROM heard_facts) + (SELECT count(*) FROM heard_deliveries) AS n`;
     if ((held?.n ?? 0) > 0) return "this object holds data that is not the probe's";
     yield* store.setMeta(PROBE_OBJECT_MARK, "1");
     return undefined;

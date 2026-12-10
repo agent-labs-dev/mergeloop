@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import { ApiLive } from "../src/Http.ts";
+import { webhookServices } from "../src/Mount.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
@@ -55,11 +56,14 @@ const serve = (
     readonly env?: Record<string, string>;
   } = {},
 ) => {
-  const services = Layer.mergeAll(
-    handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
-    options.workspaces ?? Workspaces.layerMemory(3),
-    options.queues ?? RepoQueues.layerMemory,
-  ).pipe(
+  const services = webhookServices.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
+        options.workspaces ?? Workspaces.layerMemory(3),
+        options.queues ?? RepoQueues.layerMemory,
+      ),
+    ),
     Layer.provideMerge(Layer.fresh(stores)),
     Layer.provide(
       options.env === undefined
@@ -88,8 +92,8 @@ const status = async (response: Response) => {
   return Schema.decodeUnknownSync(QueueStatus)(await response.json());
 };
 
-const queue = "/api/dev/installations/42/repos/o/r/queue";
-const wake = "/api/dev/installations/42/repos/o/r/wake";
+const queue = "/api/dev/repos/42/queue";
+const wake = "/api/dev/repos/42/wake";
 const storeProbe = "/api/dev/store-probe";
 
 const measured = (max: number) => ({ max, capped: false, refusal: "why" });
@@ -102,6 +106,8 @@ const probing = (report: ProbeReport) =>
       wake: () => Effect.die("unused"),
       status: () => Effect.die("unused"),
       probe: Effect.succeed(report),
+      deliver: () => Effect.die("unused"),
+      door: () => Effect.die("unused"),
     }),
   );
 
@@ -416,6 +422,29 @@ describe("dev routes", () => {
     expect((await get(queue)).status).toBe(404);
     expect((await get(wake, "POST")).status).toBe(404);
     expect((await get(storeProbe, "POST")).status).toBe(404);
+    expect((await get("/api/dev/repos/42/door")).status).toBe(404);
+    expect((await get("/api/dev/webhook-secret", "POST")).status).toBe(404);
+  });
+
+  it("set the dev App's webhook secret, and take it away", async () => {
+    const get = serve({ devRoutes: true });
+    const set = (secret: string | null) =>
+      get("/api/dev/webhook-secret", "POST", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret }),
+      });
+    const app = async () => ((await (await get("/api/session")).json()) as { app: unknown }).app;
+    expect(await app()).toBe(null);
+    expect((await set("hush")).status).toBe(204);
+    expect(await app()).not.toBe(null);
+    expect((await set(null)).status).toBe(204);
+    expect(await app()).toBe(null);
+  });
+
+  it("serve the door's read on a dev stack: an object out of reach is a 503", async () => {
+    const get = serve({ devRoutes: true });
+    expect((await get("/api/dev/repos/42/door")).status).toBe(503);
+    expect((await get("/api/dev/repos/x/door")).status).toBe(400);
   });
 
   it("wake records the time on the repo's own queue", async () => {
@@ -423,14 +452,14 @@ describe("dev routes", () => {
     const before = await json(await get(queue));
     expect(before).toEqual({
       status: 200,
-      body: { key: "42/o/r", woke_at: null, alarm_at: null, ticks: 0 },
+      body: { key: "repo:42", woke_at: null, alarm_at: null, ticks: 0 },
     });
 
     const woken = await status(await get(wake, "POST"));
     expect(woken.alarm_at).toBe((woken.woke_at ?? 0) + TICK_AFTER_MS);
 
-    const other = await json(await get("/api/dev/installations/43/repos/o/r/queue"));
-    expect(other.body).toMatchObject({ key: "43/o/r", woke_at: null });
+    const other = await json(await get("/api/dev/repos/43/queue"));
+    expect(other.body).toMatchObject({ key: "repo:43", woke_at: null });
   });
 
   it("a later wake keeps the earlier pending alarm", async () => {
@@ -442,12 +471,14 @@ describe("dev routes", () => {
     expect(second.alarm_at).toBe(first.alarm_at);
   });
 
-  it("refuses a repo key that would alias another", async () => {
+  it("refuses what is no repository id", async () => {
     const get = serve({ devRoutes: true });
-    expect((await get("/api/dev/installations/1/repos/a%2Fb/c/queue")).status).toBe(400);
-    expect((await get("/api/dev/installations/0/repos/a/b/queue")).status).toBe(400);
-    // Digits only: the queue's key is made of them, so `+1` and `1` would name one actor.
-    expect((await get("/api/dev/installations/+1/repos/a/b/queue")).status).toBe(400);
+    // Digits only, from 1: `+1` and `1` would name one object, and no repository has id 0.
+    for (const id of ["0", "+1", "-1", "1.5", "a%2Fb", "9007199254740992"]) {
+      expect([id, (await get(`/api/dev/repos/${id}/queue`)).status]).toEqual([id, 400]);
+      expect([id, (await get(`/api/dev/repos/${id}/door`)).status]).toEqual([id, 400]);
+    }
+    expect((await get("/api/dev/repos/1/queue")).status).toBe(200);
   });
 
   it("answer 503 when the queue actor is unavailable", async () => {

@@ -198,6 +198,80 @@ F.append({"route": f"GET {W}/events", "part": "success", "type": "Vec<EventView>
           "differs": "An integral f64: serde writes 1.0, JSON.stringify 1.",
           "json": j([{**event, "spend": {**spend, "cost_usd": 1.0}}])})
 
+# Queries and forms, as the browser or the agent sends them: `serde_urlencoded`'s input.
+def q(route, ty, text, part="query"):
+    F.append({"route": route, "part": part, "type": f"{part}:{ty}", "evidence": "types", "json": text})
+
+q(f"GET {W}/lanes", "LanesQuery", "repo=o%2Fr")
+q(f"GET {W}/lanes", "LanesQuery", "")
+q(f"GET {W}/pulls", "OpenPullsQuery", "repo=o%2Fr&author=ana")
+q(f"GET {W}/events", "EventsQuery", "repo=o%2Fr&pr=7")
+q(f"GET {W}/history", "HistoryQuery", "days=30&repo=o%2Fr&author=ana&outcome=merged&before=-76&pr=7")
+q(f"GET {W}/history", "HistoryQuery", "days=%2B7&pr=%2B7")
+q(f"GET {W}/history/stats", "HistoryQuery", "days=7&outcome=ejected&before=1&pr=0")
+q(f"GET {W}/history/review", "HistoryQuery", "days=7&repo=o%2Fr")
+q(f"GET {P}/next", "NextQuery", "after=n-7-3&wait=50&for_daemon=true")
+q(f"GET {W}/builds", "ListBuilds", "mine=true&daemon=d")
+q(f"GET {B}/task", "GetBuildTask", "claim=11&daemon=d")
+q("GET /api/v1/repos/:owner/:name/pulls", "PullsQuery", "numbers=1%2C2")
+q("GET /setup/callback", "CodeQuery", "code=c&state=s")
+q("GET /setup/installed", "InstallQuery", "installation_id=1")
+q("GET /auth/login", "LoginQuery", "installation_id=1")
+q("GET /auth/callback", "CodeQuery", "error=access_denied")
+q("GET /oauth/authorize", "AuthorizeQuery", "response_type=code&client_id=mcp_abc&user_code=ABCD&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2Fcb&state=s&code_challenge=x&code_challenge_method=S256")
+q("GET /oauth/consent", "ConsentQuery", "request=r")
+q("POST /oauth/token", "TokenForm", "grant_type=authorization_code&code=c&code_verifier=v", "form")
+q("POST /oauth/consent", "Answer", "request=r&decision=allow", "form")
+# Queries the Rust refuses.
+for route, ty, text in [(f"GET {W}/history", "HistoryQuery", "days=abc"), (f"GET {W}/history", "HistoryQuery", "days=4294967296"),
+                        (f"GET {W}/history/stats", "HistoryQuery", "days=7&outcome=bogus"), (f"GET {W}/history/review", "HistoryQuery", "days=7&before=x"),
+                        (f"GET {W}/events", "EventsQuery", "repo=o%2Fr&pr=-1"), (f"GET {W}/builds", "ListBuilds", "mine=yes"),
+                        (f"GET {P}/next", "NextQuery", "wait=1.5"), (f"GET {B}/task", "GetBuildTask", "claim=18446744073709551616"),
+                        ("POST /oauth/consent", "Answer", "request=r&decision=maybe")]:
+    q(route, ty, text, "form" if ty == "Answer" else "query")
+
+# Generated from every request above (marked `variant`): each of its keys,
+# at any depth, absent; each JSON value `null`; each query or form value empty. The Rust's own
+# type gives each one's verdict, and the route's schema must give the same.
+from urllib.parse import parse_qsl, urlencode, quote
+
+def paths(v, at=()):
+    if isinstance(v, dict):
+        for k, x in v.items():
+            yield at + (k,)
+            yield from paths(x, at + (k,))
+    elif isinstance(v, list):
+        for i, x in enumerate(v):
+            yield from paths(x, at + (i,))
+
+def edit(v, at, how):
+    if len(at) == 1:
+        if how == "absent":
+            return {k: x for k, x in v.items() if k != at[0]}
+        return {**v, at[0]: None}
+    head = at[0]
+    if isinstance(v, list):
+        return [edit(x, at[1:], how) if i == head else x for i, x in enumerate(v)]
+    return {**v, head: edit(v[head], at[1:], how)}
+
+base = [x for x in F if x["part"] in ("payload", "query", "form")]
+for x in base:
+    if x["part"] == "payload":
+        v = json.loads(x["json"])
+        if v is None:
+            continue
+        for at in paths(v):
+            if isinstance(at[-1], int):
+                continue
+            for how in ("absent", "null"):
+                F.append({**x, "variant": f"{'.'.join(map(str, at))} {how}", "json": j(edit(v, at, how))})
+    else:
+        pairs = parse_qsl(x["json"], keep_blank_values=True)
+        for k, _ in pairs:
+            for how in ("absent", "empty"):
+                kept = [(a, ("" if a == k else b)) for a, b in pairs if not (how == "absent" and a == k)]
+                F.append({**x, "variant": f"{k} {how}", "json": urlencode(kept, quote_via=quote)})
+
 with open("bodies.jsonl", "w") as f:
     for x in F:
         f.write(json.dumps(x, ensure_ascii=False) + "\n")

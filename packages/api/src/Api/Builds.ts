@@ -4,6 +4,7 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { BoolParam, InstallationId, U64, U64Param, WorkspaceParams } from "../Wire.ts";
 import { optional } from "./Views.ts";
 
@@ -133,7 +134,9 @@ export class BuildsGroup extends group(
     HttpApiEndpoint.get("buildSettings", "/api/w/:id/settings/builds", {
       params: WorkspaceParams,
       success: BuildSettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_build_settings",
       effect: "reads",
@@ -146,7 +149,9 @@ export class BuildsGroup extends group(
       params: WorkspaceParams,
       payload: Schema.Struct({ enabled: Schema.Boolean }),
       success: BuildSettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "set_build_settings",
       effect: "writes",
@@ -160,7 +165,9 @@ export class BuildsGroup extends group(
       params: WorkspaceParams,
       query: { mine: Schema.optionalKey(BoolParam), daemon: Schema.optionalKey(Schema.String) },
       success: Schema.Array(BuildView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_builds",
       effect: "reads",
@@ -176,9 +183,11 @@ export class BuildsGroup extends group(
   tool(
     HttpApiEndpoint.post("claimBuild", "/api/w/:id/builds/claim", {
       params: WorkspaceParams,
-      payload: ClaimBuild,
+      payload: Schema.UndefinedOr(ClaimBuild),
       success: Schema.NullOr(ClaimedBuildView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "claim_build",
       effect: "writes",
@@ -195,7 +204,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       payload: HeartbeatBuild,
       success: BuildView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "heartbeat_build",
       effect: "writes",
@@ -213,7 +224,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       query: { claim: U64Param, daemon: Schema.optionalKey(Schema.String) },
       success: ClaimedBuildView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_build_task",
       effect: "reads",
@@ -230,7 +243,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       payload: ReleaseBuild,
       success: BuildView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "release_build",
       effect: "writes",
@@ -248,7 +263,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       payload: MintBuildToken,
       success: BuildTokenView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "mint_build_token",
       effect: "writes",
@@ -266,7 +283,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       payload: OpenBuildPr,
       success: BuildView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "open_build_pr",
       effect: "writes",
@@ -285,7 +304,9 @@ export class BuildsGroup extends group(
       params: BuildParams,
       payload: ReportBuild,
       success: BuildView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "report_build",
       effect: "writes",

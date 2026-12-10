@@ -10,12 +10,15 @@
 //    name, effect, description and each argument's description byte for byte.
 // 7. The README lists the tools between its `<!-- tools` markers, in the table's order.
 import { describe, expect, it } from "@effect/vitest";
+import { CallerMiddleware } from "@mergeloop/auth";
+import * as Context from "effect/Context";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
-import { PATH_ARGS, routesOf, type Tool, tool, toolsOf } from "../src/Agent.ts";
+import { agentOf, PATH_ARGS, routesOf, type Tool, tool, toolsOf } from "../src/Agent.ts";
+import { Body } from "../src/Errors.ts";
 import { RoutesApi } from "../src/Routes.ts";
 import { axumPath, ROUTES, PATH_ARGS as RUST_PATH_ARGS, read, readmeTools } from "./rust.ts";
 
@@ -34,7 +37,11 @@ const ownFields = (endpoint: HttpApiEndpoint.Top): ReadonlyArray<string> => {
       ? endpoint.query?.ast
       : [...endpoint.payload.values()][0]?.schemas[0]?.ast;
   if (schema === undefined) return [];
-  const ast = SchemaAST.toType(schema);
+  const type = SchemaAST.toType(schema);
+  // A body the route may go without (`Option<Json<…>>`) still has its fields.
+  const ast = SchemaAST.isUnion(type)
+    ? (type.types.find((t) => !SchemaAST.isUndefined(t)) ?? type)
+    : type;
   return SchemaAST.isObjects(ast) ? ast.propertySignatures.map((p) => String(p.name)) : [];
 };
 
@@ -98,7 +105,11 @@ describe("the table", () => {
   it("everyArgumentTheRouteTakesIsDescribedAndNoOther", () => {
     for (const { endpoint, tool: t } of toolsOf(RoutesApi)) {
       if (t.body !== undefined) continue;
-      expect([...Object.keys(t.args)].sort(), t.name).toEqual([...ownFields(endpoint)].sort());
+      // A field the tool leaves `unlisted` is the route's, as `HistoryQuery`'s are the stats'.
+      for (const u of t.unlisted) expect(ownFields(endpoint), t.name).toContain(u);
+      expect([...Object.keys(t.args), ...t.unlisted].sort(), t.name).toEqual(
+        [...ownFields(endpoint)].sort(),
+      );
     }
   });
 
@@ -119,8 +130,46 @@ describe("the table", () => {
         effect: "reads",
         args: { a: "the a" },
         body: undefined,
+        unlisted: [],
       }),
     );
+  });
+});
+
+describe("a route's body is read as axum reads it", () => {
+  it("everyRouteThatReadsABodyChecksItInsideItsCaller", () => {
+    for (const { endpoint } of ROWS) {
+      const keys = [...endpoint.middlewares];
+      const where = `${endpoint.method} ${endpoint.path}`;
+      if (endpoint.payload.size > 0) expect(keys, where).toContain(Body);
+      // Applied in order, the last outermost: `Body` runs after the caller is known.
+      if (keys.includes(Body) && keys.includes(CallerMiddleware)) {
+        expect(keys.indexOf(Body), where).toBeLessThan(keys.indexOf(CallerMiddleware));
+      }
+    }
+  });
+});
+
+describe("the annotation is tool's and exempt's alone", () => {
+  it("anAnnotationByAnyOtherHandIsNone", () => {
+    // The key is not exported; one made with its string, and the value of a real one copied,
+    // both read as none: only what `tool` and `exempt` made counts.
+    class Forged extends Context.Service<Forged, unknown>()("@mergeloop/api/Agent") {}
+    const forged = HttpApiEndpoint.get("x", "/api/w/:id/x").annotate(Forged, {
+      _tag: "Exempt",
+      reason: "forged",
+    });
+    expect(agentOf(forged as unknown as HttpApiEndpoint.Top)).toEqual(Option.none());
+    const real = Option.getOrThrow(ROWS[0]?.agent ?? Option.none());
+    const copied = HttpApiEndpoint.get("y", "/y").annotate(Forged, { ...real });
+    expect(agentOf(copied as unknown as HttpApiEndpoint.Top)).toEqual(Option.none());
+    // The real one, carried to another endpoint, still counts: it is the same value.
+    const carried = HttpApiEndpoint.get("z", "/z").annotate(Forged, real);
+    expect(agentOf(carried as unknown as HttpApiEndpoint.Top)).toEqual(Option.some(real));
+    const rows = routesOf({
+      groups: { stray: HttpApiGroup.make("stray").add(forged) },
+    });
+    expect(rows.map((r) => Option.isNone(r.agent))).toEqual([true]);
   });
 });
 

@@ -3,7 +3,8 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
-import { RepoSegment, U32, WorkspaceParams } from "../Wire.ts";
+import { Body } from "../Errors.ts";
+import { Segment, U32, WorkspaceParams } from "../Wire.ts";
 
 export type AccessView = "new" | "trial" | "subscribed" | "ended";
 export const AccessView: Schema.Codec<AccessView> = Schema.Literals([
@@ -52,7 +53,9 @@ export class BillingGroup extends group(
     HttpApiEndpoint.get("billing", "/api/w/:id/billing", {
       params: WorkspaceParams,
       success: Schema.NullOr(BillingView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_billing",
       effect: "reads",
@@ -64,7 +67,9 @@ export class BillingGroup extends group(
     HttpApiEndpoint.post("checkout", "/api/w/:id/billing/checkout", {
       params: WorkspaceParams,
       success: RedirectView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "start_checkout",
       effect: "writes",
@@ -76,7 +81,9 @@ export class BillingGroup extends group(
     HttpApiEndpoint.post("portal", "/api/w/:id/billing/portal", {
       params: WorkspaceParams,
       success: RedirectView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "open_billing_portal",
       effect: "writes",
@@ -86,9 +93,11 @@ export class BillingGroup extends group(
   ),
   tool(
     HttpApiEndpoint.delete("freeSeat", "/api/w/:id/billing/seats/:login", {
-      params: { ...WorkspaceParams, login: RepoSegment },
+      params: { ...WorkspaceParams, login: Segment },
       success: BillingView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "free_seat",
       effect: "destroys",

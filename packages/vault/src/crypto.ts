@@ -28,11 +28,17 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const cryptoKeySymbol: unique symbol = Symbol("@mergeloop/vault/MasterKey");
 
+/**
+ * WebCrypto's key, by what `importKey` gives: the DOM lib types `CryptoKey`, but Node's types,
+ * with no DOM lib, declare it only as a value, so a package checked that way could not name it.
+ */
+type WebCryptoKey = Awaited<ReturnType<typeof globalThis.crypto.subtle.importKey>>;
+
 /** An imported, non-extractable AES-256-GCM master key and its non-secret `keyId`. */
 export interface MasterKey {
   /** Short stable identifier derived from `SHA-256("mergeloop-vault-key-id-v1:" || keyBytes)[0..8]` as hex. */
   readonly id: string;
-  readonly [cryptoKeySymbol]: CryptoKey;
+  readonly [cryptoKeySymbol]: WebCryptoKey;
 }
 
 /** A non-empty list of master keys: index 0 encrypts, all are tried for decryption. */

@@ -4,6 +4,7 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { exempt, group } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { PullStateView, PullsView } from "../v1.ts";
 import { PullNumber, RepoParams } from "../Wire.ts";
 
@@ -20,7 +21,9 @@ export class V1Group extends group(
     HttpApiEndpoint.get("pull", "/api/v1/repos/:owner/:name/pulls/:number", {
       params: { ...RepoParams, number: PullNumber },
       success: PullStateView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     FOR_OTHER_APPS,
   ),
   /** `numbers`: the PRs' numbers, comma-separated, up to 100. */
@@ -29,7 +32,9 @@ export class V1Group extends group(
       params: RepoParams,
       query: { numbers: Schema.String },
       success: PullsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     FOR_OTHER_APPS,
   ),
 ) {}

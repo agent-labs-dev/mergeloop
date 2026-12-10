@@ -3,6 +3,7 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { PullStateView as PullState, type PullStateView } from "../v1.ts";
 import { BoolParam, U8, U32, U64Param, WorkspacePullParams } from "../Wire.ts";
 
@@ -67,7 +68,9 @@ export class NeedGroup extends group(
         for_daemon: Schema.optionalKey(BoolParam),
       },
       success: NeedView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "next_need",
       effect: "reads",

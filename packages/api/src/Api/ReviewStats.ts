@@ -3,7 +3,9 @@ import { CallerMiddleware } from "@mergeloop/auth";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
-import { F64, U32, U32Param, WorkspaceParams } from "../Wire.ts";
+import { Body } from "../Errors.ts";
+import { F64, U32, WorkspaceParams } from "../Wire.ts";
+import { HistoryQuery } from "./Api.ts";
 
 export interface ChangeOutcomesView {
   readonly fixed: number;
@@ -68,9 +70,11 @@ export class ReviewStatsGroup extends group(
   tool(
     HttpApiEndpoint.get("reviewStats", "/api/w/:id/history/review", {
       params: WorkspaceParams,
-      query: { days: U32Param, repo: Schema.optionalKey(Schema.String) },
+      query: HistoryQuery,
       success: ReviewStatsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_review_stats",
       effect: "reads",
@@ -80,6 +84,7 @@ export class ReviewStatsGroup extends group(
         days: "How many days back, from 1 to 365.",
         repo: "Only this repo's, as `owner/name`.",
       },
+      unlisted: ["author", "outcome", "before", "pr"],
     },
   ),
 ) {}

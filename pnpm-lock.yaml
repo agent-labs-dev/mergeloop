@@ -212,9 +212,15 @@ importers:
       '@mergeloop/api':
         specifier: workspace:*
         version: link:../../packages/api
+      '@mergeloop/auth':
+        specifier: workspace:*
+        version: link:../../packages/auth
       '@mergeloop/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@mergeloop/mcp':
+        specifier: workspace:*
+        version: link:../../packages/mcp
       '@mergeloop/store':
         specifier: workspace:*
         version: link:../../packages/store

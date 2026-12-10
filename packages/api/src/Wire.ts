@@ -26,33 +26,52 @@ export const I64: Schema.Codec<number> = Schema.Int.check(
 export const F64: Schema.Codec<number> = Schema.Finite;
 
 /**
- * An integer in a URL, in decimal digits only, from `minimum` to `maximum`: `Number` would also
- * take `1e2` or `0x10`, which axum's `u64` refuses.
+ * The largest integer a JavaScript number holds exactly, 2^53 − 1. A Rust `u64` or `i64` past it
+ * is carried as it (or its negative): no GitHub id or MergeLoop row comes near it, so a handler
+ * answers it "no such", as the Rust answers the number it was given.
  */
-const decimal = (minimum: number, maximum: number): Schema.Codec<number, string> =>
-  Schema.String.check(Schema.isPattern(/^[0-9]+$/)).pipe(
+export const BEYOND = Number.MAX_SAFE_INTEGER;
+
+/**
+ * An integer in a URL as `str::parse` reads it: optional sign (`+` alone for an unsigned), then
+ * decimal digits only, from `min` to `max` (as `bigint`s, Rust's bounds). `Number` would also take
+ * `1e2`, `0x10` or ` 7`, which Rust refuses.
+ */
+const parsed = (signed: boolean, min: bigint, max: bigint): Schema.Codec<number, string> =>
+  Schema.String.check(
+    Schema.isPattern(signed ? /^[+-]?[0-9]+$/ : /^\+?[0-9]+$/),
+    Schema.makeFilter((s: string) => {
+      const n = BigInt(s);
+      return n >= min && n <= max
+        ? undefined
+        : `out of range for ${signed ? "i" : "u"}${max > 4_294_967_295n ? 64 : 32}`;
+    }),
+  ).pipe(
     Schema.decodeTo(
-      Schema.Int.check(Schema.isBetween({ minimum, maximum })),
-      SchemaTransformation.numberFromString,
+      Schema.Int.check(Schema.isBetween({ minimum: -BEYOND, maximum: BEYOND })),
+      SchemaTransformation.transform({
+        decode: (s: string) => {
+          const n = BigInt(s);
+          return n > BigInt(BEYOND) ? BEYOND : n < -BigInt(BEYOND) ? -BEYOND : Number(n);
+        },
+        encode: (n: number) => String(n),
+      }),
     ),
   );
 
-/** A `u64` in a path or query: `0` too, as axum reads it. */
-export const U64Param: Schema.Codec<number, string> = decimal(0, Number.MAX_SAFE_INTEGER);
+const U64_MAX = 18_446_744_073_709_551_615n;
+
+/** A `u64` in a path or query, as axum reads it: `0` and a leading `+` too. */
+export const U64Param: Schema.Codec<number, string> = parsed(false, 0n, U64_MAX);
 
 /** A `u32` in a query. */
-export const U32Param: Schema.Codec<number, string> = decimal(0, 4_294_967_295);
+export const U32Param: Schema.Codec<number, string> = parsed(false, 0n, 4_294_967_295n);
 
 /** An `i64` in a query. */
-export const I64Param: Schema.Codec<number, string> = Schema.String.check(
-  Schema.isPattern(/^[+-]?[0-9]+$/),
-).pipe(
-  Schema.decodeTo(
-    Schema.Int.check(
-      Schema.isBetween({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
-    ),
-    SchemaTransformation.numberFromString,
-  ),
+export const I64Param: Schema.Codec<number, string> = parsed(
+  true,
+  -9_223_372_036_854_775_808n,
+  9_223_372_036_854_775_807n,
 );
 
 /** A `bool` in a query, as serde reads one from a URL: `true` or `false` only. */
@@ -66,11 +85,14 @@ export const BoolParam: Schema.Codec<boolean, string> = Schema.Literals(["true",
   ),
 );
 
-/** A PR number: `PullStateView.number` is a u32. */
-export const PullNumber: Schema.Codec<number, string> = decimal(1, 4_294_967_295);
+/** A PR number in a path: the Rust's `u64`, whose handler answers one it does not know. */
+export const PullNumber: Schema.Codec<number, string> = U64Param;
 
-/** A GitHub App installation id: a workspace. */
-export const InstallationId: Schema.Codec<number, string> = decimal(1, Number.MAX_SAFE_INTEGER);
+/** A workspace in a path: the Rust's `u64`, whose handler answers "no such workspace". */
+export const InstallationId: Schema.Codec<number, string> = U64Param;
+
+/** A path segment the handler reads whole: a seat's login, a provider. Its own answer refuses one it does not know. */
+export const Segment: Schema.Codec<string> = Schema.String;
 
 /**
  * An owner or repo name as one path segment: non-empty and slash-free, as `RepoName::parse`

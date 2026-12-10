@@ -12,6 +12,15 @@ pub(crate) fn through<T: serde::Serialize + serde::de::DeserializeOwned>(
     serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
+/// A query or a form, as axum's `Query` and `Form` read one: `serde_urlencoded`. Written back as
+/// JSON, to show what it read.
+pub(crate) fn urlencoded<T: serde::Serialize + serde::de::DeserializeOwned>(
+    text: &str,
+) -> Result<String, String> {
+    let value: T = serde_urlencoded::from_str(text).map_err(|e| e.to_string())?;
+    serde_json::to_string(&value).map_err(|e| e.to_string())
+}
+
 fn main() {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();

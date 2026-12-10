@@ -6,6 +6,7 @@ import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
 import { exempt, group, tool } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import { U64Param } from "../Wire.ts";
 
 const SIGN_IN =
@@ -54,14 +55,14 @@ export class AuthGroup extends group(
     HttpApiEndpoint.post("unlock", "/api/setup/unlock", {
       payload: Unlock,
       success: HttpApiSchema.NoContent,
-    }),
+    }).middleware(Body),
     SETUP,
   ),
   exempt(
     HttpApiEndpoint.post("startManifest", "/api/setup/manifest", {
       payload: ManifestRequest,
       success: ManifestForm,
-    }),
+    }).middleware(Body),
     SETUP,
   ),
   exempt(

@@ -5,7 +5,15 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
-import { BadRequest, Conflict, NotFound, Unavailable } from "../src/Errors.ts";
+import {
+  BadRequest,
+  Conflict,
+  NotFound,
+  statusOfError,
+  toResponse,
+  Unavailable,
+  withStatus,
+} from "../src/Errors.ts";
 import { client } from "../src/Routes.ts";
 
 /** The server: each request kept, as its method, URL with its query, and body. */
@@ -28,6 +36,25 @@ const serving = (answer: (url: URL, init: RequestInit) => Response) => {
   );
   return { seen, layer };
 };
+
+describe("refusals", () => {
+  it("eachStatusIsItsClassAndBack", () => {
+    for (const status of [400, 401, 403, 404, 405, 409, 415, 422, 429, 500, 501, 502, 503]) {
+      expect(statusOfError(withStatus(status, "m")), String(status)).toBe(status);
+    }
+    expect(withStatus(429, "m")._tag).toBe("TooManyRequests");
+    expect(withStatus(502, "m")._tag).toBe("BadGateway");
+  });
+
+  it("aRateLimitSaysWholeSecondsAndAtLeastOne", () => {
+    const at = (retryAfterSecs: number | undefined) =>
+      toResponse(new Unavailable({ message: "m", retryAfterSecs })).headers["retry-after"];
+    expect(at(0)).toBe("1");
+    expect(at(0.4)).toBe("1");
+    expect(at(41.9)).toBe("41");
+    expect(at(undefined)).toBeUndefined();
+  });
+});
 
 describe("the typed client", () => {
   it.effect("aRouteIsAMethodThatReadsTheRustsJson", () => {

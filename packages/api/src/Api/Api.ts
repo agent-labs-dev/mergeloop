@@ -6,6 +6,7 @@ import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
 import { group, tool } from "../Agent.ts";
+import { Body } from "../Errors.ts";
 import {
   EjectedView,
   PullStateFields,
@@ -18,7 +19,7 @@ import {
   F64,
   I64,
   I64Param,
-  RepoSegment,
+  Segment,
   U32,
   U32Param,
   U64Param,
@@ -26,7 +27,7 @@ import {
   WorkspacePullParams,
   WorkspaceRepoParams,
 } from "../Wire.ts";
-import { RepoReviewView } from "./Review.ts";
+import { RepoReviewIn, RepoReviewView } from "./Review.ts";
 import { LaneView, optional, PersonView, ProviderId, PullFields, type PullView } from "./Views.ts";
 
 export interface SpendView {
@@ -310,7 +311,7 @@ export const RepoSettingsIn = Schema.Struct({
   fix_ci: Schema.Boolean,
   fix_ci_attempts: U32,
   branches: Schema.Array(Schema.String),
-  review: Schema.optionalKey(RepoReviewView),
+  review: Schema.optionalKey(RepoReviewIn),
 });
 
 export interface PullRequestRef {
@@ -561,8 +562,19 @@ export const QueuePull = Schema.Struct({ priority: optional(Schema.Boolean) });
 /** `SetSecret`. */
 export const SetSecret = Schema.Struct({ value: Schema.String });
 
-/** `days`, `repo` and `author` of `HistoryQuery`: what a stats route reads of it. */
-export const DAYS = U32Param;
+/**
+ * `HistoryQuery`, which the history and both stats routes read whole: the tool's arguments in
+ * the order `list_history` offers them. A stats route's tool offers fewer (`unlisted`), and the
+ * route refuses a bad value of the others as the Rust's does.
+ */
+export const HistoryQuery = {
+  days: U32Param,
+  repo: Schema.optionalKey(Schema.String),
+  author: Schema.optionalKey(Schema.String),
+  outcome: Schema.optionalKey(OutcomeView),
+  before: Schema.optionalKey(I64Param),
+  pr: Schema.optionalKey(U64Param),
+};
 
 const NoContent = HttpApiSchema.NoContent;
 
@@ -574,7 +586,9 @@ export class QueueGroup extends group(
       params: WorkspaceParams,
       query: { repo: Schema.optionalKey(Schema.String) },
       success: Schema.Array(LaneView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_queue",
       effect: "reads",
@@ -591,7 +605,9 @@ export class QueueGroup extends group(
         author: Schema.optionalKey(Schema.String),
       },
       success: Schema.Array(OpenPullView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_open_pulls",
       effect: "reads",
@@ -608,7 +624,9 @@ export class QueueGroup extends group(
       params: WorkspaceParams,
       query: { repo: Schema.String, pr: Schema.optionalKey(U64Param) },
       success: Schema.Array(EventView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_events",
       effect: "reads",
@@ -620,16 +638,11 @@ export class QueueGroup extends group(
   tool(
     HttpApiEndpoint.get("history", "/api/w/:id/history", {
       params: WorkspaceParams,
-      query: {
-        days: DAYS,
-        repo: Schema.optionalKey(Schema.String),
-        author: Schema.optionalKey(Schema.String),
-        outcome: Schema.optionalKey(OutcomeView),
-        before: Schema.optionalKey(I64Param),
-        pr: Schema.optionalKey(U64Param),
-      },
+      query: HistoryQuery,
       success: ExitsPage,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_history",
       effect: "reads",
@@ -648,13 +661,11 @@ export class QueueGroup extends group(
   tool(
     HttpApiEndpoint.get("historyStats", "/api/w/:id/history/stats", {
       params: WorkspaceParams,
-      query: {
-        days: DAYS,
-        repo: Schema.optionalKey(Schema.String),
-        author: Schema.optionalKey(Schema.String),
-      },
+      query: HistoryQuery,
       success: HistoryStatsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_history_stats",
       effect: "reads",
@@ -665,6 +676,7 @@ export class QueueGroup extends group(
         repo: "Only this repo's, as `owner/name`.",
         author: "Only this GitHub login's.",
       },
+      unlisted: ["outcome", "before", "pr"],
     },
   ),
 ) {}
@@ -676,7 +688,9 @@ export class ReposGroup extends group(
     HttpApiEndpoint.get("repos", "/api/w/:id/repos", {
       params: WorkspaceParams,
       success: Schema.Array(RepoView),
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "list_repos",
       effect: "reads",
@@ -689,7 +703,9 @@ export class ReposGroup extends group(
       params: WorkspaceRepoParams,
       payload: SetRepo,
       success: NoContent,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "set_repo",
       effect: "writes",
@@ -702,7 +718,9 @@ export class ReposGroup extends group(
     HttpApiEndpoint.get("pullStatus", "/api/w/:id/repos/:owner/:name/pulls/:number/status", {
       params: WorkspacePullParams,
       success: PullStatusView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "pull_status",
       effect: "reads",
@@ -720,7 +738,9 @@ export class PullsGroup extends group(
       params: WorkspacePullParams,
       payload: QueuePull,
       success: QueuedView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "queue_pull",
       effect: "writes",
@@ -736,7 +756,9 @@ export class PullsGroup extends group(
     HttpApiEndpoint.delete("dequeuePull", "/api/w/:id/repos/:owner/:name/pulls/:number/queue", {
       params: WorkspacePullParams,
       success: NoContent,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "dequeue_pull",
       effect: "writes",
@@ -753,7 +775,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.get("repoConfig", "/api/w/:id/repos/:owner/:name/config", {
       params: WorkspaceRepoParams,
       success: RepoConfigView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_repo_config",
       effect: "reads",
@@ -766,7 +790,9 @@ export class SettingsGroup extends group(
       params: WorkspaceRepoParams,
       payload: RepoSettingsIn,
       success: UpdatePullView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "propose_repo_config",
       effect: "writes",
@@ -782,7 +808,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.get("repoSkill", "/api/w/:id/repos/:owner/:name/skill", {
       params: WorkspaceRepoParams,
       success: SkillView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_repo_skill",
       effect: "reads",
@@ -794,7 +822,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.post("updateRepoSkill", "/api/w/:id/repos/:owner/:name/skill", {
       params: WorkspaceRepoParams,
       success: UpdatePullView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "update_repo_skill",
       effect: "writes",
@@ -806,7 +836,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.post("updateRepo", "/api/w/:id/repos/:owner/:name/update", {
       params: WorkspaceRepoParams,
       success: RepoUpdateView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "update_repo",
       effect: "writes",
@@ -818,7 +850,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.get("repoDefaults", "/api/w/:id/settings/repo-defaults", {
       params: WorkspaceParams,
       success: RepoDefaultsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_repo_defaults",
       effect: "reads",
@@ -831,7 +865,9 @@ export class SettingsGroup extends group(
       params: WorkspaceParams,
       payload: WorkspaceDefaultsIn,
       success: RepoDefaultsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "set_repo_defaults",
       effect: "writes",
@@ -847,7 +883,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.get("settings", "/api/w/:id/settings", {
       params: WorkspaceParams,
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "get_settings",
       effect: "reads",
@@ -857,10 +895,12 @@ export class SettingsGroup extends group(
   ),
   tool(
     HttpApiEndpoint.put("setApiKey", "/api/w/:id/settings/api-keys/:provider", {
-      params: { ...WorkspaceParams, provider: RepoSegment },
+      params: { ...WorkspaceParams, provider: Segment },
       payload: SetSecret,
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "set_api_key",
       effect: "writes",
@@ -871,9 +911,11 @@ export class SettingsGroup extends group(
   ),
   tool(
     HttpApiEndpoint.delete("deleteApiKey", "/api/w/:id/settings/api-keys/:provider", {
-      params: { ...WorkspaceParams, provider: RepoSegment },
+      params: { ...WorkspaceParams, provider: Segment },
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "delete_api_key",
       effect: "destroys",
@@ -885,7 +927,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.post("startChatgptLogin", "/api/w/:id/settings/chatgpt", {
       params: WorkspaceParams,
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "start_chatgpt_login",
       effect: "writes",
@@ -897,7 +941,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.delete("deleteChatgptLogin", "/api/w/:id/settings/chatgpt", {
       params: WorkspaceParams,
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "delete_chatgpt_login",
       effect: "destroys",
@@ -908,7 +954,9 @@ export class SettingsGroup extends group(
     HttpApiEndpoint.post("pollChatgptLogin", "/api/w/:id/settings/chatgpt/poll", {
       params: WorkspaceParams,
       success: SettingsView,
-    }).middleware(CallerMiddleware),
+    })
+      .middleware(Body)
+      .middleware(CallerMiddleware),
     {
       name: "poll_chatgpt_login",
       effect: "writes",

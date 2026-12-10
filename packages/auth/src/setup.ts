@@ -10,7 +10,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { secureCookies } from "./config.ts";
 import { MANIFEST_COOKIE, MANIFEST_FLOW, SESSION_COOKIE, SETUP_SESSION } from "./constants.ts";
-import { constantTimeEqual, hash, randomToken } from "./crypto.ts";
+import { hash, randomToken, secretsEqual } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, AuthRefused, describe, internal, refused, utcOf } from "./errors.ts";
 import {
@@ -63,10 +63,10 @@ export const unlock = (d: Deps, body: unknown, now: number): Effect.Effect<Reply
     if (Option.isNone(expected)) {
       return yield* refused(
         409,
-        "Setup is off: set MERGELOOP_SETUP_TOKEN to a secret of your own and deploy again, then enter it here.",
+        "Setup is off: set MERGELOOP_SETUP_TOKEN to a token generated with `openssl rand -base64 32` (at least 32 characters of printable ASCII), deploy again, then enter it here.",
       );
     }
-    if (!constantTimeEqual(Str.trim(token), Redacted.value(expected.value))) {
+    if (!(yield* secretsEqual(Str.trim(token), Redacted.value(expected.value)))) {
       return yield* refused(403, "That is not the setup token.");
     }
     const session = yield* createSession(d, { _tag: "Setup" }, Option.none(), SETUP_SESSION, now);
@@ -137,7 +137,7 @@ export const manifestCallback = (
       return yield* bounce("enter the setup token first");
     }
     const started = readCookie(headers, MANIFEST_COOKIE);
-    if (!(Option.isSome(started) && constantTimeEqual(started.value, state))) {
+    if (!(Option.isSome(started) && (yield* secretsEqual(started.value, state)))) {
       return yield* bounce("this setup link expired, or started in another browser: start again");
     }
     if (Option.isSome(d.config.hostedApp)) {

@@ -16,7 +16,7 @@ import {
   SESSION_COOKIE_AGE,
   USER_SESSION,
 } from "./constants.ts";
-import { constantTimeEqual, hash, pkce, randomToken } from "./crypto.ts";
+import { hash, pkce, randomToken, secretsEqual } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, describe, internal, utcOf } from "./errors.ts";
 import {
@@ -126,16 +126,18 @@ export const oauthErrorCode = (error: string): string =>
 const ownSignIn = (
   headers: Headers,
   state: string | undefined,
-): { readonly verifier: string } | { readonly refused: string } => {
-  const started = readCookie(headers, OAUTH_COOKIE);
-  const dot = Option.isSome(started) ? started.value.indexOf(".") : -1;
-  if (Option.isNone(started) || dot < 0) {
-    return { refused: "this sign-in link expired, or started in another browser: try again" };
-  }
-  return state !== undefined && constantTimeEqual(started.value.slice(0, dot), state)
-    ? { verifier: started.value.slice(dot + 1) }
-    : { refused: "this sign-in started in another browser: try again" };
-};
+): Effect.Effect<{ readonly verifier: string } | { readonly refused: string }> =>
+  Effect.gen(function* () {
+    const started = readCookie(headers, OAUTH_COOKIE);
+    const dot = Option.isSome(started) ? started.value.indexOf(".") : -1;
+    if (Option.isNone(started) || dot < 0) {
+      return { refused: "this sign-in link expired, or started in another browser: try again" };
+    }
+    // The two sides may differ in length: compared as digests.
+    return state !== undefined && (yield* secretsEqual(started.value.slice(0, dot), state))
+      ? { verifier: started.value.slice(dot + 1) }
+      : { refused: "this sign-in started in another browser: try again" };
+  });
 
 /**
  * `GET /auth/callback`: GitHub signed the user in. A browser's sign-in gets its session cookie;
@@ -155,9 +157,21 @@ export const loginCallback = (
   // Differs on purpose: the state is checked first, always. Any page can send a signed-in
   // visitor here; until the state is their own sign-in's, nothing of the query is acted on,
   // shown or sent on, and no cookie is touched. The Rust acted on `error` before the state.
-  const own = ownSignIn(headers, q.state);
-  if ("refused" in own) return failed(bounce(own.refused), now);
-  const verifier = own.verifier;
+  return Effect.flatMap(ownSignIn(headers, q.state), (own) =>
+    "refused" in own
+      ? failed(bounce(own.refused), now)
+      : verified(d, headers, q, own.verifier, now),
+  );
+};
+
+/** The rest of a callback whose state is the browser's own sign-in's. */
+const verified = (
+  d: Deps,
+  headers: Headers,
+  q: { readonly [name: string]: string | undefined },
+  verifier: string,
+  now: number,
+): Effect.Effect<Reply> => {
   const secure = secureCookies(d.config.publicUrl);
   // Anyone who can plant a cookie can plant this one: its code still waits on the consent page,
   // which names the site it would go to.

@@ -87,6 +87,60 @@ describe("setup across isolates", () => {
     ),
   );
 
+  it.effect("onceTheAppExistsSetupIsDoneWhateverTheToken", () =>
+    Effect.gen(function* () {
+      // Done says done: with the token unset, weak or strong, once the App is there.
+      for (const setupToken of [undefined, "admin", TOKEN]) {
+        const reply = yield* world({
+          hostedApp: false,
+          ...(setupToken === undefined ? {} : { setupToken }),
+        }).run(
+          Effect.gen(function* () {
+            const vault = yield* Vault;
+            yield* vault.set(Scope.instance, GITHUB_APP, appJson(app));
+            return yield* Effect.flatMap(Auth, (a) => a.unlock({ token: TOKEN }));
+          }),
+        );
+        expect(reply).toMatchObject({ status: 409, body: "Setup is done. Sign in with GitHub." });
+      }
+    }),
+  );
+
+  it.effect("aWeakTokenIsSetupOffAndNoGuessUnlocksIt", () =>
+    Effect.gen(function* () {
+      for (const setupToken of [
+        "admin",
+        "\ufeff",
+        "x".repeat(31),
+        `${"x".repeat(31)}\u00e9`,
+        `${"x".repeat(16)} ${"x".repeat(16)}`,
+        `${"x".repeat(32)}\u0007`,
+      ]) {
+        const w = world({ hostedApp: false, setupToken });
+        const replies = yield* w.run(
+          Effect.gen(function* () {
+            const auth = yield* Auth;
+            const out = [];
+            for (let i = 0; i < 100; i++) out.push(yield* auth.unlock({ token: `guess${i}` }));
+            out.push(yield* auth.unlock({ token: setupToken }));
+            return out;
+          }),
+        );
+        for (const r of replies) {
+          expect(statusOf(r), JSON.stringify(setupToken)).toBe(409);
+          expect(bodyOf(r)).toContain("openssl rand -base64 32");
+          expect(bodyOf(r)).not.toContain("of your own");
+        }
+      }
+      // At 32 printable characters, it unlocks.
+      const strong = "!".repeat(16) + "~".repeat(16);
+      const ok = yield* world({ hostedApp: false, setupToken: strong }).run(
+        Effect.flatMap(Auth, (a) => a.unlock({ token: strong })),
+      );
+      expect(statusOf(ok)).toBe(204);
+    }),
+  );
+
   it.effect("withoutTheTokenSetSetupIsOffAndSaysHowToTurnItOn", () =>
     Effect.gen(function* () {
       for (const setupToken of [undefined, "", "   "]) {

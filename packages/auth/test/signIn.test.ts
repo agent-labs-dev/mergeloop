@@ -33,6 +33,9 @@ import {
   world,
 } from "./support.ts";
 
+/** A setup token as a deploy makes one: 32 random bytes, base64. */
+const SETUP = "q8Zf3LkP0vYt7RmW2nXc5HbJ9sDa4GeU1oIrQyTlNwM=";
+
 /** Another isolate on the same stores: as after a restart. Nothing in memory carries over. */
 const restarted = <A, E, R>(self: Effect.Effect<A, E, R>) =>
   Effect.provide(self, Auth.layer.pipe(Layer.provide(Seen.layerMemory)));
@@ -476,7 +479,7 @@ describe("lib.rs setup", () => {
   it.effect("theCreatedAppIsStoredAndSetupEnds", () =>
     world({
       hostedApp: false,
-      setupToken: "the-setup-token",
+      setupToken: SETUP,
       github: (call: Call): Scripted =>
         call.path === "/app-manifests/c/conversions"
           ? [
@@ -508,7 +511,7 @@ describe("lib.rs setup", () => {
           analytics: null,
           pricing: null,
         });
-        const unlocked = yield* auth.unlock({ token: "  the-setup-token\n" });
+        const unlocked = yield* auth.unlock({ token: `  ${SETUP}\n` });
         expect(unlocked._tag).toBe("NoContent");
         const cookie = unlocked._tag === "NoContent" ? (unlocked.cookies[0] ?? "") : "";
         expect(cookie).toMatch(
@@ -538,7 +541,7 @@ describe("lib.rs setup", () => {
           ),
         );
         // Setup is done: the token unlocks nothing now, and the view no longer offers setup.
-        const again = yield* auth.unlock({ token: "the-setup-token" });
+        const again = yield* auth.unlock({ token: SETUP });
         expect(again).toMatchObject({ status: 409, body: "Setup is done. Sign in with GitHub." });
         const after = json(yield* auth.session(withCookies(setup)));
         expect(after.status).toBe("signed_out");
@@ -563,25 +566,25 @@ describe("lib.rs setup", () => {
 
   it.effect("setupIsDoneOnceTheAppExistsWhateverThisIsolateHolds", () =>
     // Differs on purpose: the Rust's other processes still take the token after the App exists.
-    world({ hostedApp: false, setupToken: "the-setup-token" }).run(
+    world({ hostedApp: false, setupToken: SETUP }).run(
       Effect.gen(function* () {
         const vault = yield* Vault;
         yield* vault.set(Scope.instance, GITHUB_APP, appJson(app));
-        const res = yield* Effect.flatMap(Auth, (a) => a.unlock({ token: "the-setup-token" }));
+        const res = yield* Effect.flatMap(Auth, (a) => a.unlock({ token: SETUP }));
         expect(res).toMatchObject({ status: 409, body: "Setup is done. Sign in with GitHub." });
       }),
     ),
   );
 
   it.effect("theSetupTokenIsCheckedAndTheOwnerToo", () =>
-    world({ hostedApp: false, setupToken: "the-setup-token" }).run(
+    world({ hostedApp: false, setupToken: SETUP }).run(
       Effect.gen(function* () {
         const auth = yield* Auth;
-        expect(yield* auth.unlock({ token: "the-setup-toke" })).toMatchObject({
+        expect(yield* auth.unlock({ token: SETUP.slice(0, -1) })).toMatchObject({
           status: 403,
           body: "That is not the setup token.",
         });
-        expect(yield* auth.unlock({ token: "the-setup-token-and-more" })).toMatchObject({
+        expect(yield* auth.unlock({ token: `${SETUP}-and-more` })).toMatchObject({
           status: 403,
         });
         expect(statusOf(yield* auth.unlock({}))).toBe(422);

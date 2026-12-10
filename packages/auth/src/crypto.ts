@@ -85,7 +85,7 @@ export const pkce: Effect.Effect<{ readonly verifier: string; readonly challenge
 
 /**
  * Whether two strings are the same bytes of UTF-8, in time that depends on their lengths alone:
- * `constant_time_eq`. Every comparison of a secret goes through it.
+ * `constant_time_eq`. Given only values of one length: `secretsEqual` for any other.
  */
 export const constantTimeEqual = (a: string, b: string): boolean => {
   const x = new TextEncoder().encode(a);
@@ -95,3 +95,11 @@ export const constantTimeEqual = (a: string, b: string): boolean => {
   for (let i = 0; i < n; i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
   return diff === 0;
 };
+
+/**
+ * Whether two secrets are the same, in time that tells nothing of either: their SHA-256
+ * digests, always 32 bytes, compared constant-time. Every comparison of a secret whose sides
+ * may differ in length goes through here.
+ */
+export const secretsEqual = (a: string, b: string): Effect.Effect<boolean> =>
+  Effect.map(Effect.zip(hash(a), hash(b)), ([x, y]) => constantTimeEqual(x, y));

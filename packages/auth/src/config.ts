@@ -74,6 +74,12 @@ export const secureCookies = (publicUrl: string): boolean => publicUrl.startsWit
 export const SETUP_TOKEN_ENV = "MERGELOOP_SETUP_TOKEN";
 
 /**
+ * A token setup takes: at least 32 characters, every one printable ASCII without space (0x21 to
+ * 0x7E), as `openssl rand -base64 32` makes. A shorter or odder one, `admin` say, is no secret.
+ */
+export const strongSetupToken = (token: string): boolean => /^[\x21-\x7e]{32,}$/.test(token);
+
+/**
  * The setup token, which unlocks creating the self-hosted App before it exists. A deploy-time
  * secret, so every isolate holds the same one. Setup is closed for good once the App exists in
  * the vault, whatever the token: `None` here only means setup was never turned on.
@@ -81,20 +87,22 @@ export const SETUP_TOKEN_ENV = "MERGELOOP_SETUP_TOKEN";
 export class SetupToken extends Context.Service<
   SetupToken,
   {
-    /** The token, trimmed; `None` when unset or blank: setup is off. */
+    /** The token, trimmed; `None` when unset or not `strongSetupToken`: setup is off. */
     readonly expected: Option.Option<Redacted.Redacted<string>>;
   }
 >()("@mergeloop/auth/SetupToken") {
-  /** `MERGELOOP_SETUP_TOKEN` through Effect's `Config`. Unset or blank is off, never generated. */
+  /**
+   * `MERGELOOP_SETUP_TOKEN` through Effect's `Config`. Unset, or not `strongSetupToken`, is off,
+   * exactly as unset: never generated, never weakened.
+   */
   static readonly layerConfig: Layer.Layer<SetupToken, Config.ConfigError> = Layer.effect(
     SetupToken,
     Effect.gen(function* () {
       const raw = yield* Config.option(Config.Redacted(SETUP_TOKEN_ENV));
       const trimmed = Option.map(raw, (t) => Str.trim(Redacted.value(t)));
       return SetupToken.of({
-        expected: Option.map(
-          Option.filter(trimmed, (t) => t !== ""),
-          (t) => Redacted.make(t, { label: "setup-token" }),
+        expected: Option.map(Option.filter(trimmed, strongSetupToken), (t) =>
+          Redacted.make(t, { label: "setup-token" }),
         ),
       });
     }),

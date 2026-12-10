@@ -355,6 +355,8 @@ export const sealWithNonce = (
 /**
  * Internal AES-256-GCM encryption with a fresh 96-bit random nonce, matching `Vault::encrypt`
  * in `crates/store/src/vault.rs` bit for bit (no version byte, 16-byte tag appended to ciphertext).
+ * The nonce is drawn when the effect runs, not when it is made: one seal effect run twice, as a
+ * retry or a repeat runs it, is two nonces.
  */
 export const seal = (
   key: MasterKey,
@@ -362,7 +364,7 @@ export const seal = (
   name: string,
   plaintext: string | Redacted.Redacted<string>,
 ): Effect.Effect<Sealed, VaultCryptoError> =>
-  sealWithNonce(key, scope, name, plaintext, generateNonce());
+  Effect.suspend(() => sealWithNonce(key, scope, name, plaintext, generateNonce()));
 
 /**
  * Orders candidate keys so a matching `keyIdHint` is tried first, avoiding trial decryption across

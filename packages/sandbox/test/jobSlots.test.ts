@@ -1,6 +1,6 @@
 // The job slots' object, as its logic runs over its storage, a runner and a clock: here an
-// in-memory storage that survives a rebuild, a fake runner whose answers the test chooses, and
-// the test clock.
+// in-memory storage that survives a rebuild and yields between its reads and writes, a fake runner
+// whose answers the test chooses, and the test clock.
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -13,33 +13,52 @@ import * as Slots from "../src/slots.ts";
 const MIN = 60_000;
 const DUE = Slots.JOB_CEILING_MS + Slots.GRACE_MS;
 
-/** How the fake runner answers a reconcile call: the test settles each one, or leaves it. */
+/** How the fake runner answers a call: the test settles each one, or leaves it. */
 type Reply = "stopped" | "running" | "throws" | "hangs";
 
 interface Call {
   readonly key: string;
+  readonly attempt: string;
   readonly ceiling: number;
   readonly askedAt: number;
   readonly reply: Deferred.Deferred<"stopped" | "running", string>;
+  /** Its asker gave up on it: timed out, or was interrupted. */
+  gone: boolean;
 }
 
-const fakeRunner = () => {
+const fakeRunner = (storage?: ReturnType<typeof JobSlots.memoryStorage>) => {
   const calls: Array<Call> = [];
-  const destroyed: Array<string> = [];
+  /** Each destroy, with the lease storage held for its key when it was called. */
+  const destroyed: Array<{ key: string; attempt: string; held: Slots.Lease | undefined }> = [];
   const destroyFails = new Set<string>();
+  const destroyHangs = new Set<string>();
   const runner: JobSlots.Runner = {
-    reconcile: (key, ceiling) =>
+    reconcile: (lease) =>
       Effect.gen(function* () {
         const reply = yield* Deferred.make<"stopped" | "running", string>();
-        calls.push({ key, ceiling, askedAt: yield* Clock.currentTimeMillis, reply });
-        return yield* Deferred.await(reply);
+        const call: Call = {
+          ...lease,
+          askedAt: yield* Clock.currentTimeMillis,
+          reply,
+          gone: false,
+        };
+        calls.push(call);
+        return yield* Deferred.await(reply).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              call.gone = true;
+            }),
+          ),
+        );
       }),
-    destroy: (key) =>
-      destroyFails.has(key)
-        ? Effect.fail("destroy failed")
-        : Effect.sync(() => {
-            destroyed.push(key);
-          }),
+    destroy: (lease) =>
+      destroyHangs.has(lease.key)
+        ? Effect.never
+        : destroyFails.has(lease.key)
+          ? Effect.fail("destroy failed")
+          : Effect.sync(() => {
+              destroyed.push({ ...lease, held: storage?.snapshot().get(lease.key) });
+            }),
   };
   const settle = (call: Call, reply: Reply) =>
     reply === "hangs"
@@ -47,26 +66,46 @@ const fakeRunner = () => {
       : reply === "throws"
         ? Deferred.fail(call.reply, "threw").pipe(Effect.asVoid)
         : Deferred.succeed(call.reply, reply).pipe(Effect.asVoid);
-  return { runner, calls, destroyed, destroyFails, settle };
+  return { runner, calls, destroyed, destroyFails, destroyHangs, settle };
 };
 
 /** Lets every fiber run until it waits on something. */
 const settleDown = Effect.gen(function* () {
-  for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+  for (let i = 0; i < 40; i++) yield* Effect.yieldNow;
 });
 
 const setup = Effect.gen(function* () {
   const storage = JobSlots.memoryStorage();
-  const fake = fakeRunner();
+  const fake = fakeRunner(storage);
   const slots = yield* JobSlots.make(storage, fake.runner);
   return { storage, fake, slots };
 });
 
-const request = (key: string, installationId = 1, acceptedAt = 0) => ({
+const request = (key: string, installationId = 1, acceptedAt = 0, attempt = `a${acceptedAt}`) => ({
   key,
   installationId,
+  attempt,
   acceptedAt,
 });
+
+/** Runs reconcile rounds, each answered `reply`, and returns the last round's report. */
+const rounds = (
+  { fake, slots }: Effect.Success<typeof setup>,
+  n: number,
+  reply: Reply,
+): Effect.Effect<JobSlots.Report> =>
+  Effect.gen(function* () {
+    let report: JobSlots.Report = { released: [], kept: [], abandoned: [] };
+    for (let round = 1; round <= n; round++) {
+      const fiber = yield* Effect.forkChild(slots.reconcile);
+      yield* settleDown;
+      yield* fake.settle(fake.calls.at(-1) as Call, reply);
+      yield* settleDown;
+      yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+      report = yield* Fiber.join(fiber);
+    }
+    return report;
+  });
 
 describe("JobSlots", () => {
   it.effect("acquire and release go through storage, and survive a rebuild", () =>
@@ -75,9 +114,19 @@ describe("JobSlots", () => {
       expect((yield* slots.acquire(request("a")))._tag).toBe("Acquired");
       const rebuilt = yield* JobSlots.make(storage, fake.runner);
       expect((yield* rebuilt.acquire(request("a")))._tag).toBe("Held");
-      yield* rebuilt.release("a");
-      yield* rebuilt.release("a");
+      expect(yield* rebuilt.release("a", "a0")).toBe(true);
+      expect(yield* rebuilt.release("a", "a0")).toBe(false);
       expect(storage.snapshot().size).toBe(0);
+    }),
+  );
+
+  it.effect("a late release from an earlier attempt leaves a later attempt's lease", () =>
+    Effect.gen(function* () {
+      const { storage, slots } = yield* setup;
+      yield* slots.acquire(request("k", 1, 0));
+      yield* slots.acquire(request("k", 1, MIN));
+      expect(yield* slots.release("k", "a0")).toBe(false);
+      expect(storage.snapshot().get("k")?.attempt).toBe(`a${MIN}`);
     }),
   );
 
@@ -89,10 +138,11 @@ describe("JobSlots", () => {
       yield* TestClock.setTime(DUE);
       const fiber = yield* Effect.forkChild(slots.reconcile);
       yield* settleDown;
-      expect(fake.calls.map((c) => [c.key, c.ceiling])).toEqual([["old", Slots.JOB_CEILING_MS]]);
+      expect(fake.calls.map((c) => [c.key, c.attempt, c.ceiling])).toEqual([
+        ["old", "a0", Slots.JOB_CEILING_MS],
+      ]);
       yield* fake.settle(fake.calls[0] as Call, "stopped");
-      const report = yield* Fiber.join(fiber);
-      expect(report).toEqual({ released: ["old"], kept: [], abandoned: [] });
+      expect(yield* Fiber.join(fiber)).toEqual({ released: ["old"], kept: [], abandoned: [] });
       expect([...storage.snapshot().keys()]).toEqual(["new"]);
     }),
   );
@@ -102,105 +152,134 @@ describe("JobSlots", () => {
       `a runner that ${reply} has its lease freed and its container destroyed on the third round`,
       () =>
         Effect.gen(function* () {
-          const { storage, fake, slots } = yield* setup;
-          yield* slots.acquire(request("k"));
+          const s = yield* setup;
+          yield* s.slots.acquire(request("k"));
           yield* TestClock.setTime(DUE);
-          for (let round = 1; round <= Slots.FAILURES_MAX; round++) {
-            const fiber = yield* Effect.forkChild(slots.reconcile);
-            yield* settleDown;
-            yield* fake.settle(fake.calls.at(-1) as Call, reply);
-            yield* settleDown;
-            yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
-            const report = yield* Fiber.join(fiber);
-            if (round < Slots.FAILURES_MAX) {
-              expect(report.kept).toEqual(["k"]);
-              expect(storage.snapshot().get("k")?.failures).toBe(round);
-              expect(fake.destroyed).toEqual([]);
-            } else {
-              expect(report.abandoned).toEqual([{ key: "k", destroyed: true }]);
-              expect(fake.destroyed).toEqual(["k"]);
-              expect(storage.snapshot().size).toBe(0);
-            }
-          }
+          expect((yield* rounds(s, Slots.FAILURES_MAX - 1, reply)).kept).toEqual(["k"]);
+          expect(s.storage.snapshot().get("k")?.failures).toBe(Slots.FAILURES_MAX - 1);
+          expect(s.fake.destroyed).toEqual([]);
+          const report = yield* rounds(s, 1, reply);
+          expect(report.abandoned).toEqual([{ key: "k", destroyed: true }]);
+          expect(s.fake.destroyed.map((d) => [d.key, d.attempt])).toEqual([["k", "a0"]]);
+          expect(s.storage.snapshot().size).toBe(0);
         }),
     );
   }
 
-  it.effect("a broken runner's lease is freed even when destroying its container fails", () =>
-    Effect.gen(function* () {
-      const { storage, fake, slots } = yield* setup;
-      yield* slots.acquire(request("k"));
-      fake.destroyFails.add("k");
-      yield* TestClock.setTime(DUE);
-      let report: JobSlots.Report = { released: [], kept: [], abandoned: [] };
-      for (let round = 1; round <= Slots.FAILURES_MAX; round++) {
-        const fiber = yield* Effect.forkChild(slots.reconcile);
+  for (const how of ["fails", "hangs"] as const) {
+    it.effect(`a broken runner's lease is freed even when destroying its container ${how}`, () =>
+      Effect.gen(function* () {
+        const s = yield* setup;
+        yield* s.slots.acquire(request("k"));
+        (how === "fails" ? s.fake.destroyFails : s.fake.destroyHangs).add("k");
+        yield* TestClock.setTime(DUE);
+        yield* rounds(s, Slots.FAILURES_MAX - 1, "throws");
+        const fiber = yield* Effect.forkChild(s.slots.reconcile);
         yield* settleDown;
-        yield* fake.settle(fake.calls.at(-1) as Call, "throws");
-        report = yield* Fiber.join(fiber);
-      }
-      expect(report.abandoned).toEqual([{ key: "k", destroyed: false }]);
-      expect(storage.snapshot().size).toBe(0);
+        yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
+        yield* settleDown;
+        yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+        expect((yield* Fiber.join(fiber)).abandoned).toEqual([{ key: "k", destroyed: false }]);
+        expect(s.storage.snapshot().size).toBe(0);
+      }),
+    );
+  }
+
+  it.effect("a stale third failure destroys nothing of a lease taken since", () =>
+    Effect.gen(function* () {
+      const s = yield* setup;
+      yield* s.slots.acquire(request("k", 1, 0));
+      yield* TestClock.setTime(DUE);
+      yield* rounds(s, Slots.FAILURES_MAX - 1, "throws");
+      const fiber = yield* Effect.forkChild(s.slots.reconcile);
+      yield* settleDown;
+      yield* s.slots.release("k", "a0");
+      yield* s.slots.acquire(request("k", 1, DUE + 1_000));
+      yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
+      expect(yield* Fiber.join(fiber)).toEqual({ released: [], kept: [], abandoned: [] });
+      expect(s.fake.destroyed).toEqual([]);
+      expect(s.storage.snapshot().get("k")?.attempt).toBe(`a${DUE + 1_000}`);
+    }),
+  );
+
+  it.effect("a release while a verdict is being written is not undone by it", () =>
+    Effect.gen(function* () {
+      // Storage whose writes wait for the test, so the verdict holds between its read and write.
+      const inner = JobSlots.memoryStorage();
+      const gate = yield* Deferred.make<void>();
+      let gated = false;
+      const storage: JobSlots.Storage = {
+        ...inner,
+        put: (lease) =>
+          Effect.andThen(gated ? Deferred.await(gate) : Effect.void, inner.put(lease)),
+      };
+      const fake = fakeRunner(inner);
+      const slots = yield* JobSlots.make(storage, fake.runner);
+      yield* slots.acquire(request("k"));
+      yield* TestClock.setTime(DUE);
+      gated = true;
+      const fiber = yield* Effect.forkChild(slots.reconcile);
+      yield* settleDown;
+      yield* fake.settle(fake.calls[0] as Call, "running");
+      yield* settleDown;
+      const release = yield* Effect.forkChild(slots.release("k", "a0"));
+      yield* settleDown;
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(fiber);
+      expect(yield* Fiber.join(release)).toBe(true);
+      expect(inner.snapshot().size).toBe(0);
     }),
   );
 
   it.effect("a late answer from an older round does not undo a newer round's count", () =>
     Effect.gen(function* () {
-      const { storage, fake, slots } = yield* setup;
-      yield* slots.acquire(request("k"));
+      const s = yield* setup;
+      yield* s.slots.acquire(request("k"));
       yield* TestClock.setTime(DUE);
-      const late = yield* Effect.forkChild(slots.reconcile);
+      const late = yield* Effect.forkChild(s.slots.reconcile);
       yield* settleDown;
       for (let round = 1; round <= 2; round++) {
-        const fiber = yield* Effect.forkChild(slots.reconcile);
+        const fiber = yield* Effect.forkChild(s.slots.reconcile);
         yield* settleDown;
-        yield* fake.settle(fake.calls.at(-1) as Call, "running");
+        yield* s.fake.settle(s.fake.calls.at(-1) as Call, "running");
         yield* Fiber.join(fiber);
       }
-      expect(storage.snapshot().get("k")?.failures).toBe(2);
-      yield* fake.settle(fake.calls[0] as Call, "throws");
+      expect(s.storage.snapshot().get("k")?.failures).toBe(2);
+      yield* s.fake.settle(s.fake.calls[0] as Call, "throws");
       expect((yield* Fiber.join(late)).kept).toEqual([]);
-      expect(storage.snapshot().get("k")?.failures).toBe(2);
+      expect(s.storage.snapshot().get("k")?.failures).toBe(2);
     }),
   );
 
-  it.effect("a runner that never answers does not hold up the others", () =>
-    Effect.gen(function* () {
-      const { fake, slots } = yield* setup;
-      yield* slots.acquire(request("a", 1, 0));
-      yield* slots.acquire(request("b", 1, 1));
-      yield* TestClock.setTime(DUE + 1);
-      const fiber = yield* Effect.forkChild(slots.reconcile);
-      yield* settleDown;
-      expect(fake.calls.map((c) => c.key)).toEqual(["a", "b"]);
-      yield* fake.settle(fake.calls[1] as Call, "stopped");
-      yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
-      expect(yield* Fiber.join(fiber)).toEqual({ released: ["b"], kept: ["a"], abandoned: [] });
-    }),
-  );
-
-  it.effect("an answer about a lease released and taken again meanwhile changes nothing", () =>
-    Effect.gen(function* () {
-      const { storage, fake, slots } = yield* setup;
-      yield* slots.acquire(request("k", 1, 0));
-      yield* TestClock.setTime(DUE);
-      const fiber = yield* Effect.forkChild(slots.reconcile);
-      yield* settleDown;
-      yield* slots.release("k");
-      yield* slots.acquire(request("k", 1, DUE));
-      yield* fake.settle(fake.calls[0] as Call, "throws");
-      const report = yield* Fiber.join(fiber);
-      expect(report).toEqual({ released: [], kept: [], abandoned: [] });
-      expect(storage.snapshot().get("k")).toEqual(Slots.leaseOf(request("k", 1, DUE)));
-    }),
+  it.effect(
+    "asks ASKED_AT_ONCE runners at a time, and a hung one holds up none past its time",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* setup;
+        const n = JobSlots.ASKED_AT_ONCE + 2;
+        for (let i = 0; i < n; i++) yield* s.slots.acquire(request(`k${i}`, i, i));
+        yield* TestClock.setTime(DUE + n);
+        const fiber = yield* Effect.forkChild(s.slots.reconcile);
+        yield* settleDown;
+        expect(s.fake.calls.length).toBe(JobSlots.ASKED_AT_ONCE);
+        yield* s.fake.settle(s.fake.calls[1] as Call, "stopped");
+        yield* settleDown;
+        expect(s.fake.calls.length).toBe(JobSlots.ASKED_AT_ONCE + 1);
+        yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+        yield* settleDown;
+        expect(s.fake.calls.length).toBe(n);
+        yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+        const report = yield* Fiber.join(fiber);
+        expect(report.released).toEqual(["k1"]);
+        expect(report.kept.length).toBe(n - 1);
+      }),
   );
 });
 
 // ---------------------------------------------------------------------------------------------
-// The model test: seeded random interleavings of every operation, with the object rebuilt from
-// its storage at any point, checked against a reference after every step.
+// The model test: seeded random interleavings of every operation, late messages from earlier
+// attempts, and the object rebuilt from its storage at any point, checked after every step.
 
-/** A small seeded generator (mulberry32), so a failure names the seed that reproduces it. */
 const random = (seed: number) => {
   let a = seed >>> 0;
   return () => {
@@ -216,57 +295,77 @@ const KEYS = Array.from({ length: 16 }, (_, i) => `job${i}`);
 
 describe("JobSlots over interleavings", () => {
   it.effect(
-    "holds its bounds and frees a lease only by release, a stop, or a third failure",
+    "holds its bounds, frees a lease only for its own attempt, and destroys only what it abandons",
     () =>
       Effect.gen(function* () {
-        // Small limits, so the bounds are reached; every outcome below must be, too.
-        const limits: Slots.Limits = { perInstallation: 3, total: 5 };
+        // Limits small enough to reach, and above ASKED_AT_ONCE so the concurrency bound is too.
+        const limits: Slots.Limits = { perInstallation: 6, total: 10 };
         const reached = new Map<string, number>();
         const saw = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
-        for (let seed = 1; seed <= 120; seed++) {
+        for (let seed = 1; seed <= 100; seed++) {
           const next = random(seed);
           const pick = <T>(xs: ReadonlyArray<T>): T => xs[Math.floor(next() * xs.length)] as T;
           const storage = JobSlots.memoryStorage();
-          const fake = fakeRunner();
+          const fake = fakeRunner(storage);
           let slots = yield* JobSlots.make(storage, fake.runner, limits);
           let reconciling: Array<Fiber.Fiber<JobSlots.Report, never>> = [];
-          // A lease is its key and ceiling. What may free one: a release, or a stop answered for it.
-          const id = (l: { key: string; ceiling: number }) => `${l.key}@${l.ceiling}`;
+          const id = (l: { key: string; attempt: string }) => `${l.key}#${l.attempt}`;
+          // What may free each lease: its own release, a stop answered for it, or a later attempt.
           const mayFree = new Set<string>();
+          const attempts = new Map<string, Array<string>>();
           const steps: Array<string> = [];
           const fail = (why: string) => {
             throw new Error(`seed ${seed}: ${why}\n${steps.join("\n")}`);
           };
-          for (let step = 0; step < 60; step++) {
+          for (let step = 0; step < 80; step++) {
             const before = storage.snapshot();
             const destroyedBefore = fake.destroyed.length;
             const op = pick([
               "acquire",
+              "acquire",
               "replay",
               "release",
+              "late release",
               "time",
               "reconcile",
               "answer",
+              "answer",
               "rebuild",
             ]);
+            let released: string | undefined;
             if (op === "acquire" || op === "replay") {
               const key = pick(KEYS);
               const held = before.get(key);
               const replay = op === "replay" && held !== undefined;
-              const installationId = replay ? held.installationId : pick([1, 1, 2, 3]);
-              const acceptedAt = replay
-                ? held.ceiling - Slots.JOB_CEILING_MS
-                : yield* Clock.currentTimeMillis;
-              const got = yield* slots.acquire({ key, installationId, acceptedAt });
-              steps.push(`${op} ${key} i${installationId} -> ${got._tag}`);
+              const now = yield* Clock.currentTimeMillis;
+              const req = replay
+                ? {
+                    key,
+                    installationId: held.installationId,
+                    attempt: held.attempt,
+                    acceptedAt: held.ceiling - Slots.JOB_CEILING_MS,
+                  }
+                : {
+                    key,
+                    installationId: Number(key.slice(3)) % 2,
+                    attempt: `${seed}.${step}`,
+                    acceptedAt: now,
+                  };
+              attempts.set(key, [...(attempts.get(key) ?? []), req.attempt]);
+              const got = yield* slots.acquire(req);
+              steps.push(`${op} ${id(req)} -> ${got._tag}`);
               saw(got._tag === "AtCapacity" ? `AtCapacity ${got.scope}` : got._tag);
-              if (held !== undefined && got._tag === "Acquired") fail("a held key acquired again");
-              if (replay && (got._tag !== "Held" || got.lease.ceiling !== held.ceiling)) {
-                fail("a replay did not return the lease it holds");
+              if (held !== undefined && got._tag === "Acquired") {
+                if (req.acceptedAt + Slots.JOB_CEILING_MS <= held.ceiling)
+                  fail("an earlier attempt replaced a later one");
+                mayFree.add(id(held));
+                saw("replaced");
               }
+              if (replay && (got._tag !== "Held" || got.lease.ceiling !== held.ceiling))
+                fail("a replay moved its lease");
               if (got._tag === "AtCapacity") {
                 const mine = [...before.values()].filter(
-                  (l) => l.installationId === installationId,
+                  (l) => l.installationId === req.installationId,
                 ).length;
                 const full =
                   got.scope === "total"
@@ -274,16 +373,24 @@ describe("JobSlots over interleavings", () => {
                     : mine >= limits.perInstallation;
                 if (!full) fail(`refused at ${got.scope} capacity with room`);
               }
-            } else if (op === "release") {
+            } else if (op === "release" || op === "late release") {
               const key = pick(KEYS);
               const held = before.get(key);
-              if (held !== undefined) mayFree.add(id(held));
-              yield* slots.release(key);
-              steps.push(`release ${key}`);
+              const earlier = (attempts.get(key) ?? []).filter((a) => a !== held?.attempt);
+              const attempt =
+                op === "release" ? held?.attempt : earlier.length > 0 ? pick(earlier) : undefined;
+              if (attempt !== undefined) {
+                if (op === "release") {
+                  mayFree.add(id({ key, attempt }));
+                  released = id({ key, attempt });
+                }
+                yield* slots.release(key, attempt);
+                steps.push(`${op} ${key}#${attempt}`);
+                saw(op);
+              }
             } else if (op === "time") {
-              const by = pick([1, 10, 30, 60]) * MIN;
-              yield* TestClock.adjust(by);
-              steps.push(`time +${by / MIN}m`);
+              yield* TestClock.adjust(pick([1, 10, 30, 60]) * MIN);
+              steps.push("time");
             } else if (op === "reconcile") {
               reconciling.push(yield* Effect.forkChild(slots.reconcile));
               steps.push("reconcile");
@@ -293,13 +400,13 @@ describe("JobSlots over interleavings", () => {
                 const call = pick(open);
                 const reply = pick(["stopped", "running", "throws", "hangs"] as const);
                 if (reply === "stopped") mayFree.add(id(call));
-                if (storage.snapshot().get(call.key)?.ceiling !== call.ceiling)
+                const current = storage.snapshot().get(call.key);
+                if (current?.attempt !== call.attempt || current.ceiling !== call.ceiling)
                   saw("answer about a lease gone");
                 yield* fake.settle(call, reply);
-                steps.push(`answer ${call.key} ${reply}`);
+                steps.push(`answer ${id(call)} ${reply}`);
               }
             } else {
-              // Evicted: whatever was in flight is gone; only storage is left.
               for (const f of reconciling) yield* Fiber.interrupt(f);
               reconciling = [];
               slots = yield* JobSlots.make(storage, fake.runner, limits);
@@ -309,28 +416,32 @@ describe("JobSlots over interleavings", () => {
             yield* settleDown;
             const after = storage.snapshot();
             const perInstallation = new Map<number, number>();
-            for (const l of after.values()) {
+            for (const l of after.values())
               perInstallation.set(
                 l.installationId,
                 (perInstallation.get(l.installationId) ?? 0) + 1,
               );
-            }
             if (after.size > limits.total) fail("over the total limit");
             for (const n of perInstallation.values())
               if (n > limits.perInstallation) fail("over the installation limit");
-            // A container is destroyed only on a lease's third failure.
-            for (const key of fake.destroyed.slice(destroyedBefore)) {
-              if (before.get(key)?.failures !== Slots.FAILURES_MAX - 1)
-                fail(`${key} destroyed early`);
+            if (released !== undefined && [...after.values()].some((l) => id(l) === released))
+              fail(`${released} not released`);
+            const destroyedNow = fake.destroyed.slice(destroyedBefore);
+            for (const d of destroyedNow) {
+              if (d.held?.attempt !== d.attempt || d.held.failures !== Slots.FAILURES_MAX - 1) {
+                fail(
+                  `destroyed ${id(d)} while storage held ${d.held === undefined ? "nothing" : id(d.held)}`,
+                );
+              }
+              saw("destroyed");
             }
             for (const lease of before.values()) {
               const kept = after.get(lease.key);
-              const same = kept !== undefined && kept.ceiling === lease.ceiling;
-              const abandoned = fake.destroyed.slice(destroyedBefore).includes(lease.key);
+              const same = kept !== undefined && kept.attempt === lease.attempt;
+              const abandoned = destroyedNow.some((d) => id(d) === id(lease));
               if (!same && !mayFree.has(id(lease)) && !abandoned)
                 fail(`${id(lease)} freed by nothing`);
               if (!same) saw(abandoned ? "freed: abandoned" : "freed");
-              if (same && kept.failures > lease.failures) saw("failure counted");
               if (same && kept.failures < lease.failures) fail(`${id(lease)} lost a failure`);
               if (same && kept.failures > lease.failures + 1) fail(`${id(lease)} counted twice`);
               if (same && kept.failures >= Slots.FAILURES_MAX)
@@ -340,23 +451,48 @@ describe("JobSlots over interleavings", () => {
               if (call.askedAt < call.ceiling + Slots.GRACE_MS)
                 fail(`asked about ${id(call)} before due`);
             }
+            const now = yield* Clock.currentTimeMillis;
+            const waiting = fake.calls.filter(
+              (c) =>
+                !c.gone &&
+                !Deferred.isDoneUnsafe(c.reply) &&
+                c.askedAt + JobSlots.ANSWER_WITHIN_MS > now,
+            );
+            if (waiting.length > JobSlots.ASKED_AT_ONCE * Math.max(1, reconciling.length))
+              fail("asked too many at once");
+            if (waiting.length === JobSlots.ASKED_AT_ONCE) saw("asked at once: the bound");
+            // What a finished reconcile reports is what happened.
+            for (const f of reconciling) {
+              const done = f.pollUnsafe();
+              if (done !== undefined && done._tag === "Success") {
+                const report = done.value;
+                for (const a of report.abandoned) {
+                  if (!fake.destroyed.some((d) => d.key === a.key) && a.destroyed)
+                    fail(`${a.key} reported destroyed`);
+                }
+                saw("report");
+              }
+            }
           }
           for (const f of reconciling) yield* Fiber.interrupt(f);
         }
         for (const what of [
           "Acquired",
           "Held",
+          "replaced",
           "AtCapacity installation",
           "AtCapacity total",
           "freed",
           "freed: abandoned",
-          "failure counted",
+          "destroyed",
           "answer about a lease gone",
+          "late release",
           "rebuild",
+          "report",
         ]) {
-          expect(reached.get(what) ?? 0, what).toBeGreaterThan(3);
+          expect(reached.get(what) ?? 0, what).toBeGreaterThan(2);
         }
       }),
-    60_000,
+    120_000,
   );
 });

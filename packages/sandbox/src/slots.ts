@@ -24,6 +24,8 @@ export interface Lease {
   /** The runner's key: one job. */
   readonly key: string;
   readonly installationId: number;
+  /** The runner's attempt at the job: every call about this lease names it. */
+  readonly attempt: string;
   /** When the job must be over: its acceptance plus `JOB_CEILING_MS`. */
   readonly ceiling: number;
   /** When reconcile starts to ask about it: `ceiling + GRACE_MS`. */
@@ -37,14 +39,18 @@ export type Leases = ReadonlyMap<string, Lease>;
 export interface AcquireRequest {
   readonly key: string;
   readonly installationId: number;
+  /** A new one on each attempt; a replay sends the same. */
+  readonly attempt: string;
   /** When the runner accepted the job: a replay sends the same. */
   readonly acceptedAt: number;
 }
 
 export type Acquired =
   | { readonly _tag: "Acquired"; readonly lease: Lease }
-  /** A replay: the lease the key already holds, unchanged. */
+  /** A replay: the lease the attempt already holds, unchanged. */
   | { readonly _tag: "Held"; readonly lease: Lease }
+  /** The key holds a lease for a later attempt, or another at the same time. */
+  | { readonly _tag: "Superseded" }
   | { readonly _tag: "AtCapacity"; readonly scope: "installation" | "total" }
   /** The key holds a lease for another installation. */
   | { readonly _tag: "KeyReused" };
@@ -54,6 +60,7 @@ export const leaseOf = (req: AcquireRequest): Lease => {
   return {
     key: req.key,
     installationId: req.installationId,
+    attempt: req.attempt,
     ceiling,
     expiresAt: ceiling + GRACE_MS,
     failures: 0,
@@ -63,9 +70,12 @@ export const leaseOf = (req: AcquireRequest): Lease => {
 export const acquire = (leases: Leases, req: AcquireRequest, limits = LIMITS): Acquired => {
   const held = leases.get(req.key);
   if (held !== undefined) {
-    return held.installationId === req.installationId
-      ? { _tag: "Held", lease: held }
-      : { _tag: "KeyReused" };
+    if (held.installationId !== req.installationId) return { _tag: "KeyReused" };
+    if (held.attempt === req.attempt) return { _tag: "Held", lease: held };
+    // A runner starts a new attempt only once the last one ended: its lease goes, and the new
+    // one takes no second slot. An earlier attempt's late acquire takes nothing.
+    const lease = leaseOf(req);
+    return lease.ceiling > held.ceiling ? { _tag: "Acquired", lease } : { _tag: "Superseded" };
   }
   let mine = 0;
   for (const l of leases.values()) if (l.installationId === req.installationId) mine++;

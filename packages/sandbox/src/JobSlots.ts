@@ -15,19 +15,19 @@ export interface Storage {
   readonly transaction: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
 
+/** Which lease a call is about: a runner acts only if it names its current attempt. */
+export type LeaseId = Pick<Slots.Lease, "key" | "attempt" | "ceiling">;
+
 /** The runner of one job, as the slots reach it. */
 export interface Runner {
   /**
-   * Past the lease's `ceiling`: destroy the job's containers, then say whether they are confirmed
-   * stopped. Destroys before it reads its own storage, so a runner whose storage is broken still
-   * stops what it runs.
+   * Past the lease's `ceiling`: destroy the attempt's containers, then say whether they are
+   * confirmed stopped. Destroys before it reads its own storage, so a runner whose storage is
+   * broken still stops what it runs. An attempt that is not its current one is over: "stopped".
    */
-  readonly reconcile: (
-    key: string,
-    ceiling: number,
-  ) => Effect.Effect<"stopped" | "running", unknown>;
-  /** Destroys the job's container and touches nothing else: for a runner that fails reconcile. */
-  readonly destroy: (key: string) => Effect.Effect<void, unknown>;
+  readonly reconcile: (lease: LeaseId) => Effect.Effect<"stopped" | "running", unknown>;
+  /** Destroys the attempt's container and touches nothing else: for a runner that fails reconcile. */
+  readonly destroy: (lease: LeaseId) => Effect.Effect<void, unknown>;
 }
 
 /** How long a runner has to answer. */
@@ -52,11 +52,34 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         }),
       );
 
-    /** Frees a lease: only once its job's containers are confirmed stopped. Idempotent. */
-    const release = (key: string) => storage.remove(key);
+    /** Whether storage still holds `lease` as it was read: same attempt, count and ceiling. */
+    const unchanged = (lease: Slots.Lease) =>
+      Effect.map(storage.all, (all) => {
+        const now = all.get(lease.key);
+        return (
+          now !== undefined &&
+          now.attempt === lease.attempt &&
+          now.installationId === lease.installationId &&
+          now.ceiling === lease.ceiling &&
+          now.failures === lease.failures
+        );
+      });
+
+    /**
+     * Frees the lease of `attempt`, once its containers are confirmed stopped. A release from
+     * another attempt, earlier or late, frees nothing. Idempotent.
+     */
+    const release = (key: string, attempt: string) =>
+      storage.transaction(
+        Effect.gen(function* () {
+          if ((yield* storage.all).get(key)?.attempt !== attempt) return false;
+          yield* storage.remove(key);
+          return true;
+        }),
+      );
 
     const answer = (lease: Slots.Lease) =>
-      runner.reconcile(lease.key, lease.ceiling).pipe(
+      runner.reconcile({ key: lease.key, attempt: lease.attempt, ceiling: lease.ceiling }).pipe(
         Effect.timeoutOption(ANSWER_WITHIN_MS),
         Effect.map(
           (a): Slots.Answer =>
@@ -69,28 +92,44 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         Effect.catchCause(() => Effect.succeed<Slots.Answer>({ _tag: "Failed", reason: "threw" })),
       );
 
-    /** Asks one lease's runner, then applies the verdict if the lease is as it was asked. */
+    /** Writes `write` only if the lease is still as it was asked about. */
+    const ifUnchanged = (lease: Slots.Lease, write: Effect.Effect<void>) =>
+      storage.transaction(
+        Effect.gen(function* () {
+          if (!(yield* unchanged(lease))) return false;
+          yield* write;
+          return true;
+        }),
+      );
+
+    /**
+     * Asks one lease's runner, then applies the verdict if the lease is as it was asked. A lease
+     * to abandon is checked before its container is destroyed, and the runner checks the attempt.
+     */
     const ask = (lease: Slots.Lease) =>
       Effect.gen(function* () {
         const verdict = Slots.judge(lease, yield* answer(lease));
-        const destroyed =
-          verdict._tag === "Abandon"
-            ? yield* runner.destroy(lease.key).pipe(
-                Effect.timeoutOption(ANSWER_WITHIN_MS),
-                Effect.map((d) => d._tag === "Some"),
-                Effect.catchCause(() => Effect.succeed(false)),
-              )
-            : false;
-        const applied = yield* storage.transaction(
-          Effect.gen(function* () {
-            const now = (yield* storage.all).get(lease.key);
-            // Released, taken again, or counted by another reconcile meanwhile: not ours to judge.
-            if (now?.ceiling !== lease.ceiling || now.failures !== lease.failures) return false;
-            if (verdict._tag === "Keep") yield* storage.put(verdict.lease);
-            else yield* storage.remove(lease.key);
-            return true;
-          }),
-        );
+        if (verdict._tag !== "Abandon") {
+          const write =
+            verdict._tag === "Keep" ? storage.put(verdict.lease) : storage.remove(lease.key);
+          return {
+            key: lease.key,
+            verdict,
+            destroyed: false,
+            applied: yield* ifUnchanged(lease, write),
+          };
+        }
+        if (!(yield* storage.transaction(unchanged(lease)))) {
+          return { key: lease.key, verdict, destroyed: false, applied: false };
+        }
+        const destroyed = yield* runner
+          .destroy({ key: lease.key, attempt: lease.attempt, ceiling: lease.ceiling })
+          .pipe(
+            Effect.timeoutOption(ANSWER_WITHIN_MS),
+            Effect.map((d) => d._tag === "Some"),
+            Effect.catchCause(() => Effect.succeed(false)),
+          );
+        const applied = yield* ifUnchanged(lease, storage.remove(lease.key));
         return { key: lease.key, verdict, destroyed, applied };
       });
 
@@ -116,15 +155,26 @@ export const memoryStorage = () => {
   let leases = new Map<string, Slots.Lease>();
   const lock = Semaphore.makeUnsafe(1);
   const storage: Storage & { readonly snapshot: () => Slots.Leases } = {
-    all: Effect.sync(() => new Map(leases)),
+    // Each yields first, as a storage call over the network would, so a call outside a
+    // transaction can land between another's read and write.
+    all: Effect.andThen(
+      Effect.yieldNow,
+      Effect.sync(() => new Map(leases)),
+    ),
     put: (lease) =>
-      Effect.sync(() => {
-        leases.set(lease.key, lease);
-      }),
+      Effect.andThen(
+        Effect.yieldNow,
+        Effect.sync(() => {
+          leases.set(lease.key, lease);
+        }),
+      ),
     remove: (key) =>
-      Effect.sync(() => {
-        leases.delete(key);
-      }),
+      Effect.andThen(
+        Effect.yieldNow,
+        Effect.sync(() => {
+          leases.delete(key);
+        }),
+      ),
     transaction: (effect) =>
       Semaphore.withPermit(
         lock,

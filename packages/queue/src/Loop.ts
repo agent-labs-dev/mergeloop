@@ -90,11 +90,12 @@
 // - Counted: each job it starts and each rebase, 1 each, at most `FORK_SPEND` (16) a labelling.
 // - Where: `job_errors`, row (`FORK_FAILURES`, PR): `since` the labelling's time, `spent` the sum.
 // - Cleared: by a new labelling or a merge; a day after the labelling, once the PR is unlabeled.
-// The start past the bound ejects the fork; a failure on the trunk's clock gives a job's spend
-// back, as that clock bounds it. The author can make no labelling. A healthy run spends 2, 3 when
-// the trunk moves once (a second move ejects any PR). A job of a fork that ends by its author's
-// doing (a refused push, a draft, edits off, a retarget, a close and reopen) is retried, and
-// spends again. Its time at a lane's head is the runs' own bounds (`CHECKS_TIMEOUT` a published
+// Nothing counted happens past the bound: a start, or a job's rebase, that would pass it ejects
+// the fork instead. A failure on the trunk's clock gives back what its run spent, once, as that
+// clock bounds it; an ejection GitHub fails is tried again as one. The author can make no
+// labelling. A healthy run spends 2, 3 when the trunk moves once (a second move ejects any PR). A
+// job of a fork that ends by its author's doing (a refused push, a draft, edits off, a retarget, a
+// close and reopen) is retried, and spends again. Its time at a lane's head is the runs' own bounds (`CHECKS_TIMEOUT` a published
 // head, at most 2 rebases a run), times the runs its spend allows.
 //
 // A unit whose label write GitHub refuses in a sync is set aside for the tick, as one the read
@@ -1410,6 +1411,12 @@ const spendForkStart = (
 
 const overspentWhy = `its jobs and rebases since its label went on reached ${FORK_SPEND}, as its author can make them end at will`;
 
+/** What a fork's job waits on once its spend reached `FORK_SPEND`: its ejection. */
+const overspent = {
+  kind: "eject",
+  reason: encodeReason({ kind: "Fork", reason: overspentWhy }),
+} as const;
+
 const merged = (
   repo: RepoName,
   p: Pending,
@@ -1627,7 +1634,7 @@ const tickLane = (
     const agent = !(yield* (yield* Prep).takesAgentWork(number, top(unit).headRefOid));
     const started = (yield* metaNumber(META.runs)) + 1;
     p.setMeta(META.runs, String(started));
-    const overspent = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
+    const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
     const run: JobRun = {
       kind: "job",
       id: `${trunk}/${number}/${started}`,
@@ -1650,9 +1657,7 @@ const tickLane = (
       jobs: 0,
       fixesCounted: fixAttempts === 0,
       syncedAt: p.now,
-      waiting: overspent
-        ? { kind: "eject", reason: encodeReason({ kind: "Fork", reason: overspentWhy }) }
-        : { kind: "none" },
+      waiting: atBound ? overspent : { kind: "none" },
     };
     p.saveRun(trunk, run);
     p.arm(laneKey(trunk), p.now);
@@ -2632,8 +2637,16 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
   });
 
 /** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */
-const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, never, QueueConfig> =>
+const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    // A fork's rebase spends one more of the queue: past the bound, it ends as a start would.
+    if (isFork(now)) {
+      const known = yield* (yield* QueueStore).forkSpent(now.number);
+      if (Option.exists(known, (k) => k.spent >= FORK_SPEND)) {
+        return save(c, { waiting: overspent }, c.p.now);
+      }
+      c.p.spendFork(now.number, Option.none(), 1);
+    }
     const timeout = ms((yield* QueueConfig).jobTimeout);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
@@ -2653,8 +2666,6 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, never,
       })),
       ...task,
     };
-    // A fork's rebase spends one more of the queue.
-    if (isFork(now)) c.p.spendFork(now.number, Option.none(), 1);
     c.p.addJob({
       id,
       trunk: c.trunk,
@@ -3502,6 +3513,12 @@ export const laneFailed = (
         p.deleteRun(trunk);
         p.arm(TICK, p.now + poll);
       }
+      return true;
+    }
+    // An ejection GitHub failed is tried again as one at the next poll: its run gave back what it
+    // spent, if anything, when it came to eject, and gives back nothing more.
+    if (run.waiting.kind === "eject") {
+      p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
     if (run.waiting.kind === "sandbox") {

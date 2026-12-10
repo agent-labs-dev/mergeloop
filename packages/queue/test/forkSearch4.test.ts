@@ -79,7 +79,9 @@ interface ScenarioOpts {
     | "labelChanged_at_pullHead"
     | "review_hold_at_mergeStatus"
     | "draft_at_checks"
-    | "edits_off_at_pullRequest";
+    | "edits_off_at_pullRequest"
+    | "edits_off_short_of_bound_at_pullRequest"
+    | "edits_off_ejection_fails_at_pullRequest";
   /** Each rebase of #1 publishes a new head that passes: an author's loop never runs out. */
   readonly greenRebase?: boolean;
 }
@@ -155,15 +157,23 @@ const runScenario = (
     let kindsAtRetarget = -1;
     let looping = true;
     let spun = false;
-    // Every run of #1 the store shows at any call to GitHub: what it spent in job starts.
+    // Every run of #1 the store shows at any call to GitHub before it ejects: what it spent in job
+    // starts. A run first seen ejecting was started past the bound, and spent nothing.
     const runsOf1 = new Set<string>();
     const sampleRuns = Effect.gen(function* () {
       const q = yield* QueueStore;
       for (const trunk of ["main", "release", "dev"]) {
         const r = Option.getOrUndefined(yield* q.run(trunk)) as
-          | { kind?: string; id?: string; unit?: { number?: number } }
+          | { kind?: string; id?: string; unit?: { number?: number }; waiting?: { kind?: string } }
           | undefined;
-        if (r?.kind === "job" && r.unit?.number === 1 && r.id !== undefined) runsOf1.add(r.id);
+        if (
+          r?.kind === "job" &&
+          r.unit?.number === 1 &&
+          r.id !== undefined &&
+          r.waiting?.kind !== "eject"
+        ) {
+          runsOf1.add(r.id);
+        }
       }
     }).pipe(Effect.orDie);
 
@@ -213,6 +223,7 @@ const runScenario = (
 
     {
       let tripped = false;
+      let held = 0;
       run.onCall = (_, name, args) =>
         Effect.gen(function* () {
           yield* sampleRuns;
@@ -223,6 +234,25 @@ const runScenario = (
           if (opts.onCallHook === "draft_at_checks") {
             if (name === "checks" && greenRebases > 0) run.gh.state.pr(1).isDraft = true;
             else if (name === "snapshot") run.gh.state.pr(1).isDraft = false;
+            return;
+          }
+          // Jobs held one short of the bound, then one let run: its rebase is past the bound.
+          if (opts.onCallHook === "edits_off_short_of_bound_at_pullRequest") {
+            if (name === "pullRequest" && args[1] === 1 && held < Loop.FORK_SPEND - 1) {
+              if (run.gh.state.pr(1).maintainerCanModify) held += 1;
+              run.gh.state.pr(1).maintainerCanModify = false;
+            } else if (name === "snapshot") run.gh.state.pr(1).maintainerCanModify = true;
+            return;
+          }
+          // Jobs held to the bound, then GitHub failing each read of its ejection, as a 502 would.
+          if (opts.onCallHook === "edits_off_ejection_fails_at_pullRequest") {
+            if (name === "pullRequest" && args[1] === 1) {
+              const r = Option.getOrUndefined(yield* (yield* QueueStore).run("main")) as
+                | { waiting?: { kind?: string } }
+                | undefined;
+              if (r?.waiting?.kind === "eject") run.gh.state.failNext = ["pullHead"];
+              run.gh.state.pr(1).maintainerCanModify = false;
+            } else if (name === "snapshot") run.gh.state.pr(1).maintainerCanModify = true;
             return;
           }
           if (opts.onCallHook === "edits_off_at_pullRequest") {
@@ -673,8 +703,7 @@ const runScenario = (
           mergedBase: "",
           webhooks: useWebhooks,
         };
-        // The run that ejects it starts no job: one more run than spent, for each labelling.
-        if (spun || runsSeen.size + ids.length > (Loop.FORK_SPEND + 1) * labellings) {
+        if (spun || runsSeen.size + ids.length > Loop.FORK_SPEND * labellings) {
           return {
             family: opts.family,
             kind: "cost" as const,
@@ -988,7 +1017,12 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
           const seq = Array.from({ length: 12 }, () => cycle).flat();
           yield* search(st, seq, { family: `I_${name}`, greenRebase: true });
         }
-        for (const hook of ["draft_at_checks", "edits_off_at_pullRequest"] as const) {
+        for (const hook of [
+          "draft_at_checks",
+          "edits_off_at_pullRequest",
+          "edits_off_short_of_bound_at_pullRequest",
+          "edits_off_ejection_fails_at_pullRequest",
+        ] as const) {
           yield* search(st, ["alarms_30s", "alarms_30s", "alarms_30s"], {
             family: `I_${hook}`,
             onCallHook: hook,

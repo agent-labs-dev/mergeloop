@@ -361,8 +361,8 @@ class Reader {
     this.lo = 0;
     this.u64 = undefined;
     if (b[this.pos] === 0x30) {
+      // One leading zero: a digit after it is refused by what follows a value.
       this.pos++;
-      if (isDigit(b[this.pos])) return false;
     } else if (isDigit(b[this.pos])) {
       while (isDigit(b[this.pos])) {
         if (!this.push((b[this.pos] as number) - 0x30)) {

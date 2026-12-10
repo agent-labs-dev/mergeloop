@@ -76,9 +76,9 @@ const commits = L.fold(
   L.object({ added: ADDED, removed: REMOVED, modified: MODIFIED }),
   [COMMITS_LISTED, ...TOUCH],
   {
+    // A list begins with its touches empty: the key's slots are cleared before its value.
     begin: (s) => {
       s[COMMITS_LISTED] = true;
-      for (const t of TOUCH) s[t] = null;
     },
     // No allocation: it runs once a commit.
     step: (s) => {

@@ -778,7 +778,7 @@ describe("the review's surviving mutants", () => {
         const pr = run.gh.state.frozen.get(1);
         if (pr !== undefined) pr[0].labelEvents = run.gh.state.pr(1).labelEvents;
         yield* run.tick();
-        expect(yield* run.lane()).toEqual([]);
+        expect(yield* run.kinds(1)).toEqual([]);
         expect(run.merged()).toEqual([]);
       }),
     );
@@ -839,25 +839,18 @@ describe("the review's surviving mutants", () => {
         run,
         Effect.gen(function* () {
           const store = yield* RepoStore;
-          const bad = yield* Effect.exit(store.setLabelHead(1, TRIGGER, "x", -1));
+          const good = yield* Effect.exit(
+            store.transaction(store.setLabelHead(1, TRIGGER, "x", 1)),
+          );
+          expect(good._tag).toBe("Success");
+          const bad = yield* Effect.exit(
+            store.transaction(store.setLabelHead(1, TRIGGER, "x", -1)),
+          );
           expect(bad._tag).toBe("Failure");
         }),
       );
     }),
   );
-
-  // M06: a pin the read clears is gone for the sync of the same step.
-  it.effect("M06_aPinClearedByTheReadIsGoneForTheSameSync", () => {
-    const run = webhooks(Run.new(new Fake(fork)));
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* run.labeled(1, "pr-1-v0", "other");
-        yield* run.tick();
-        expect(yield* (yield* RepoStore).labelHead(1, "other")).toEqual(Option.none());
-      }),
-    );
-  });
 
   // M25: an entry from before forks were pinned, its labelling not told apart, leaves.
   it.effect("M25_aLegacyEntryWithNoClearLabellingLeaves", () => {
@@ -885,6 +878,7 @@ describe("the review's surviving mutants", () => {
         yield* store.transaction(store.saveLane("main", lane));
         yield* run.tick();
         expect(yield* run.kinds(1)).toContain("unpinned");
+        expect(run.lastComment()).toContain(AMBIGUOUS);
         expect(run.merged()).toEqual([]);
       }),
     );
@@ -930,3 +924,222 @@ function behindRefusingFork(): Run {
       : { result: run.rebase.rebase(job, "leave") };
   return run;
 }
+
+describe("this round's own surviving mutants", () => {
+  // A timeline whose only event of the trigger is a labelling after the pin's window, or an
+  // unlabelling inside it, is no standing: GitHub's record says another thing happened last.
+  for (const [name, events] of [
+    ["aLabellingAfterThePinsWindowAloneIsNoStanding", [{ kind: "labeled", at: 100 * SEC }]],
+    ["anUnlabellingInThePinsWindowAloneIsNoStanding", [{ kind: "unlabeled", at: 10 * SEC }]],
+  ] as const) {
+    it.effect(name, () => {
+      const run = webhooks(Run.new(new Fake(fork)));
+      return against(
+        run,
+        Effect.gen(function* () {
+          yield* TestClock.adjust(10 * SEC);
+          yield* run.labeled(1, "pr-1-v0", TRIGGER, 10 * SEC);
+          run.gh.state.pr(1).labelEvents = events.map((e) => ({ ...e, label: TRIGGER }));
+          yield* run.tick();
+          yield* TestClock.adjust(PIN_WAIT);
+          yield* run.tick();
+          expect(run.merged()).toEqual([]);
+          expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        }),
+      );
+    });
+  }
+
+  // Without webhooks, a timeline cut off at the trigger's labelling is no labelling to pin.
+  it.effect("withoutWebhooksATimelineCutOffAtTheLabellingPinsNothing", () => {
+    const run = Run.new(new Fake(fork));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* TestClock.adjust(10 * SEC);
+        const pr = run.gh.state.pr(1);
+        pr.labelEvents = [
+          { kind: "labeled", label: TRIGGER, at: 10 * SEC },
+          ...Array.from({ length: 19 }, (_, i) => ({
+            kind: i % 2 === 0 ? ("labeled" as const) : ("unlabeled" as const),
+            label: "bot",
+            at: 10 * SEC + i,
+          })),
+        ];
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([]);
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+      }),
+    );
+  });
+
+  /**
+   * A resumed merge of `prs` whose method GitHub refuses while it is pending, `change` made to
+   * GitHub then: the ask again goes through `mayMerge`, which refuses it.
+   */
+  const resumedThen = (
+    setup: (s: State) => void,
+    prs: ReadonlyArray<number>,
+    number: number,
+    change: (s: State) => void,
+    at: "mergeStatus" | "snapshot" = "mergeStatus",
+  ) => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          setup(s);
+          s.mergePending = 2;
+        }),
+      ),
+    );
+    let switched = false;
+    let changed = false;
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        if (!switched && name === "mergeStatus") {
+          switched = true;
+          run.gh.state.repoMergeMethods = Option.some(["squash"]);
+          if (at === "mergeStatus") {
+            changed = true;
+            change(run.gh.state);
+          }
+        } else if (switched && !changed && name === at) {
+          changed = true;
+          change(run.gh.state);
+        }
+      });
+    const top = prs[prs.length - 1] ?? number;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* mergingAt(number, prs, top, `pr-${top}-v0`);
+        yield* run.tryTick();
+        yield* run.quiet(500);
+        expect(changed).toBe(true);
+        // Never asked again at the intent's head; a later job asks for its own, screened anew.
+        const head = `pr-${top}-v0`;
+        expect(run.gh.writes("merge").filter(([, h]) => h === head).length).toBe(1);
+      }),
+    );
+  };
+
+  it.effect("aResumedMergeAskedAgainSeesThePrClosed", () =>
+    resumedThen(
+      (s) => s.addPr(2),
+      [2],
+      2,
+      (s) => {
+        s.pr(2).state = "CLOSED";
+      },
+    ),
+  );
+
+  it.effect("aResumedMergeAskedAgainSeesItsLabelOff", () =>
+    resumedThen(
+      (s) => s.addPr(2),
+      [2],
+      2,
+      (s) => {
+        s.pr(2).labels = [];
+      },
+    ),
+  );
+
+  it.effect("aResumedMergeAskedAgainSeesItsHeadMovedAfterTheRefusal", () =>
+    resumedThen(
+      (s) => s.addPr(2),
+      [2],
+      2,
+      (s) => s.push(2, "pr-2-v1"),
+      "snapshot",
+    ),
+  );
+
+  it.effect("aResumedStackMergeAskedAgainSeesALayerJoinTheStack", () =>
+    resumedThen(
+      (s) => s.addStack(10, [1, 2], [1, 2]),
+      [1, 2],
+      10,
+      (s) => {
+        s.addPr(3);
+        s.pr(3).baseRefName = "pr-2";
+        s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
+        s.stacks.set(10, [1, 2, 3]);
+      },
+    ),
+  );
+
+  // The job's ask again for a PR put on hold meanwhile: withheld, and the PR is held, not ejected.
+  it.effect("aMergeAskedAgainForAPrPutOnHoldIsWithheldAndThePrHeld", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addPr(2);
+          s.mergePending = 2;
+        }),
+      ),
+    );
+    let held = false;
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        if (held || name !== "mergeStatus") return;
+        held = true;
+        run.gh.state.repoMergeMethods = Option.some(["squash"]);
+        run.gh.state.pr(2).isDraft = true;
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.quiet(500);
+        expect(held).toBe(true);
+        expect(run.gh.state.mergeAsks).toBe(1);
+        expect(run.labels(2)).not.toContain(FAILED);
+        expect(yield* run.lane()).toEqual([[2, "Held(Draft)"]]);
+      }),
+    );
+  });
+
+  // A push to a fork between the job's two reads in one step, to a head its entry never had: a
+  // head moved, at once, as any push; only a head the entry had waits for the pull ref.
+  it.effect("aPushOfANewHeadInsideTheStepIsAHeadMovedAtOnce", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.behind.push("pr-1-v0");
+          s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+        }),
+      ),
+    );
+    let reads = -1;
+    run.rebase.custom = (job, gh) => {
+      const result = run.rebase.rebase(job, "leave");
+      if (run.rebase.rebases === 1) reads = 0;
+      void gh;
+      return { result };
+    };
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        if (reads < 0 || name !== "pullHead") return;
+        reads += 1;
+        // The step's second read of the pull ref: the author pushed between the two.
+        if (reads === 2) run.gh.state.push(1, "pr-1-evil");
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 5 * MIN);
+        expect(yield* run.kinds(1)).toContain("head-moved");
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+});

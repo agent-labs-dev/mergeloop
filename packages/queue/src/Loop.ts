@@ -677,7 +677,9 @@ export const readRepo = (
       p.setMeta(META.trigger, labels.trigger);
     }
     const shown = snap.labeled.map((pr) => pr.number);
-    for (const pin of yield* store.pins) {
+    for (const pin of yield* store.labelRows) {
+      // Retry marks share the table under their own names: never swept as pins.
+      if (RepoConfig.isRetryMark(pin.label)) continue;
       const old = !shown.includes(pin.pr) && p.now - pin.at >= ms(KEEP_FOR);
       if (pin.label !== labels.trigger || old) p.clearLabelHead(pin.pr, pin.label);
     }
@@ -1924,9 +1926,6 @@ const mayMerge = (
     } else {
       const now = yield* gh.stackLayers(repo, merge.number);
       if (now.join() !== merge.prs.join()) return Option.some("its stack changed");
-      if (layers.some((l) => !Option.exists(l.stack, (st) => st.number === merge.number))) {
-        return Option.some("a PR of it left its stack");
-      }
     }
     const pr = layers.find((l) => l.number === merge.top);
     if (pr === undefined) return Option.some("its top is not among its PRs");

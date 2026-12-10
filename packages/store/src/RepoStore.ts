@@ -1,7 +1,7 @@
 // One repo's queue state: its lanes, its log, the times its PRs left, and fork PRs' label heads.
 // Ported from the lane, event, exit and label-head methods of `Store` in
 // `crates/store/src/lib.rs`, restricted to the repo whose database this is.
-import { Lane, type PrNumber, RepoConfig, Steps } from "@mergeloop/core";
+import { Lane, type PrNumber, Steps } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -201,8 +201,8 @@ export class RepoStore extends Context.Service<
     ) => Effect.Effect<Option.Option<string>, StoreError>;
     /** Forgets PR `pr`'s head under `label`. */
     readonly clearLabelHead: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
-    /** Each label head but retry marks, and when its labelling was, by PR. */
-    readonly pins: Effect.Effect<
+    /** Every label head, retry marks too, and when its labelling was, by PR. */
+    readonly labelRows: Effect.Effect<
       ReadonlyArray<{
         readonly pr: PrNumber;
         readonly label: string;
@@ -425,10 +425,8 @@ export class RepoStore extends Context.Service<
             Effect.asVoid,
             wrap("clear label head"),
           ),
-        pins: sql<{ pr: number; label: string; head_sha: string; labelled_at: number }>`SELECT
-            pr, label, head_sha, labelled_at FROM label_heads
-            WHERE lower(substr(label, 1, ${RepoConfig.RETRY_MARK_PREFIX.length}))
-              != ${RepoConfig.RETRY_MARK_PREFIX} ORDER BY pr, label`.pipe(
+        labelRows: sql<{ pr: number; label: string; head_sha: string; labelled_at: number }>`SELECT
+            pr, label, head_sha, labelled_at FROM label_heads ORDER BY pr, label`.pipe(
           Effect.map((rows) =>
             rows.map((r) => ({
               pr: r.pr as PrNumber,
@@ -437,7 +435,7 @@ export class RepoStore extends Context.Service<
               at: r.labelled_at,
             })),
           ),
-          wrap("read pins"),
+          wrap("read label rows"),
         ),
         labelHead: (pr, label) =>
           sql<{ head_sha: string }>`SELECT head_sha FROM label_heads

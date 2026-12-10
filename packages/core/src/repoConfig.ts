@@ -399,7 +399,7 @@ const resolveTask = (
 /**
  * The names the queue keeps its retry marks under, beside the trigger's pins: `retry-checks:` in
  * any case, as GitHub's label names are. The one rule for it: the config refuses such a trigger,
- * a delivery of such a label records nothing, and the store keeps such rows out of the pins.
+ * a delivery of such a label records nothing, and the read never sweeps such a row as a pin.
  */
 export const RETRY_MARK_PREFIX = "retry-checks:";
 export const isRetryMark = (label: string): boolean =>

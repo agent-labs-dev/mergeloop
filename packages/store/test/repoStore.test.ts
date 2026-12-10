@@ -63,7 +63,7 @@ describe("RepoStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("aPinKeepsItsLabellingsTimeAndRetryMarksAreNoPins", () =>
+  it.effect("aLabelHeadKeepsItsLabellingsTime", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;
       yield* store.setLabelHead(7, "mp", "a", 10);
@@ -71,8 +71,9 @@ describe("RepoStore", () => {
       yield* store.setLabelHead(7, "retry-checks:failed", "x");
       yield* store.setLabelHead(8, "mp", "c", 30);
       expect(yield* store.labelling(7, "mp")).toEqual(Option.some({ head: "b", at: 20 }));
-      expect(yield* store.pins).toEqual([
+      expect(yield* store.labelRows).toEqual([
         { pr: 7, label: "mp", head: "b", at: 20 },
+        { pr: 7, label: "retry-checks:failed", head: "x", at: 0 },
         { pr: 8, label: "mp", head: "c", at: 30 },
       ]);
       yield* store.clearLabelHead(7, "mp");

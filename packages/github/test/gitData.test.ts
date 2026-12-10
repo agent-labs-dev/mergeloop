@@ -433,7 +433,7 @@ describe("GitData: moving branches", () => {
     "a move is from one commit to another: no value can make it a deletion or a creation",
     () =>
       Effect.gen(function* () {
-        for (const [before, after] of [
+        for (const [before, after] of <Array<[string, string]>>[
           [SHA.a0, SHA.zero],
           [SHA.zero, SHA.a1],
           [SHA.a0, "new"],

@@ -1,0 +1,90 @@
+// A GitHub that answers each request with the next scripted response, or as a function says: a
+// port of `fake` in `crates/github/src/app.rs`, as an Effect `HttpClient` instead of a socket. It
+// records every request, so a test asserts what was sent.
+import { RepoName } from "@mergeloop/core";
+import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { Tokens } from "../../src/auth/Tokens.ts";
+import * as Client from "../../src/Client.ts";
+
+/** A response: status, extra header lines (`name: value\r\n` each), body. */
+export type Scripted = readonly [status: number, headers: string, body: string];
+
+/** A request the fake got. */
+export interface Call {
+  readonly method: string;
+  /** Path and query, as `/repos/o/r/pulls/7?per_page=100`. */
+  readonly path: string;
+  readonly headers: { readonly [name: string]: string };
+  readonly body: string;
+  /** The bearer token it came with. */
+  readonly token: string;
+}
+
+/** The token of the installation the fake acts as, as the Rust fake's. */
+export const INSTALLATION_TOKEN = "t";
+
+const headerLines = (lines: string): Array<[string, string]> =>
+  lines
+    .split("\r\n")
+    .filter((l) => l !== "")
+    .map((l) => {
+      const i = l.indexOf(":");
+      return [l.slice(0, i).trim(), l.slice(i + 1).trim()];
+    });
+
+/** An `HttpClient` that answers as `answer` says, and the calls it got. */
+export const answeredBy = (answer: (call: Call) => Scripted) => {
+  const calls: Array<Call> = [];
+  const client = HttpClient.make((request, url) =>
+    Effect.sync(() => {
+      const body =
+        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+      const auth = request.headers.authorization ?? "";
+      const call: Call = {
+        method: request.method,
+        path: `${url.pathname}${url.search}`,
+        headers: request.headers,
+        body,
+        token: auth.startsWith("Bearer ") ? auth.slice(7) : "",
+      };
+      calls.push(call);
+      const [status, headers, text] = answer(call);
+      const empty = status === 204 || status === 304;
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(empty ? null : text, { status, headers: headerLines(headers) }),
+      );
+    }),
+  );
+  return { http: Layer.succeed(HttpClient.HttpClient, client), calls };
+};
+
+/** An `HttpClient` that answers each request with the next of `responses`. */
+export const scripted = (responses: ReadonlyArray<Scripted>) => {
+  let next = 0;
+  return answeredBy((call) => {
+    const r = responses[next++];
+    // The Rust fake hangs here; failing loudly says which request was not expected.
+    if (r === undefined)
+      throw new Error(`the fake has no response for ${call.method} ${call.path}`);
+    return r;
+  });
+};
+
+/**
+ * The client, acting as installation 1 with a token already, against scripted responses; and
+ * the request lines it sent, as `GET /x?y`: the Rust fake's `serve`.
+ */
+export const serve = (responses: ReadonlyArray<Scripted>) => {
+  const { http, calls } = scripted(responses);
+  const layer = Client.layer.pipe(
+    Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
+    Layer.provide(http),
+  );
+  return { layer, calls, lines: () => calls.map((c) => `${c.method} ${c.path}`) };
+};
+
+export const repo = (s = "o/r"): RepoName => Option.getOrThrow(RepoName.parse(s));

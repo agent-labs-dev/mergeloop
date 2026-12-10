@@ -1,0 +1,203 @@
+// REST and GraphQL as one installation: `request`, `rest`, `graphql`, `graphql_missing_ok` and
+// `all_pages` of `crates/github/src/app.rs` and `checks.rs`. Every read and write is built on it.
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import { HttpClient, type HttpClientError } from "effect/http";
+import * as Layer from "effect/Layer";
+import type * as Stream from "effect/Stream";
+import { Tokens } from "../auth/Tokens.ts";
+import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
+import * as J from "../wire/json.ts";
+import {
+  githubRequest,
+  isSuccess,
+  jsonOf,
+  type Method,
+  type Sent,
+  sendStream,
+  sendText,
+} from "./transport.ts";
+
+/** The most a page of a REST list holds. */
+export const PER_PAGE = 100;
+
+/** A response whose status the caller branches on. */
+export interface Response {
+  readonly status: number;
+  readonly body: J.Json;
+}
+
+/** The error of a non-2xx answer to a call that needs a 2xx: a 404 is not found. */
+export const statusError = (what: string, res: Response): GitHubError =>
+  res.status === 404
+    ? new GitHubNotFound({ what })
+    : new GitHubFailed({ reason: `${what}: ${res.status} ${J.show(res.body)}` });
+
+export class Api extends Context.Service<
+  Api,
+  {
+    readonly installationId: number;
+    /** A REST call whose status the caller reads. Only a rate limit or a transport failure fails it. */
+    readonly request: (
+      method: Method,
+      path: string,
+      body?: J.Json,
+    ) => Effect.Effect<Response, GitHubError>;
+    /** A REST call that must answer 2xx: 404 is `GitHubNotFound`, another status `GitHubFailed`. */
+    readonly rest: (
+      method: Method,
+      path: string,
+      body?: J.Json,
+    ) => Effect.Effect<J.Json, GitHubError>;
+    /**
+     * A GET whose 2xx body `consume` reads as it streams. Another status comes back with its
+     * body as text.
+     */
+    readonly stream: <A>(
+      path: string,
+      consume: (
+        body: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>,
+      ) => Effect.Effect<A, HttpClientError.HttpClientError>,
+    ) => Effect.Effect<Sent<{ readonly ok: A } | { readonly text: string }>, GitHubError>;
+    /** A GraphQL query's `data`: any error in the answer fails it. */
+    readonly graphql: (
+      name: string,
+      query: string,
+      variables: J.Json,
+    ) => Effect.Effect<J.Json, GitHubError>;
+    /**
+     * A GraphQL query whose answer may lack what does not exist: `NOT_FOUND` errors beside the
+     * data are let through. Any other error fails it.
+     */
+    readonly graphqlMissingOk: (
+      name: string,
+      query: string,
+      variables: J.Json,
+    ) => Effect.Effect<J.Json, GitHubError>;
+    /**
+     * Every item of the list under `key`, page by page, 100 a page, until a short page or
+     * `total_count` items. `path` has its query started: `?` at its end, or a parameter.
+     */
+    readonly allPages: (path: string, key: string) => Effect.Effect<Array<J.Json>, GitHubError>;
+  }
+>()("@mergeloop/github/Api") {
+  static readonly layer: Layer.Layer<Api, never, HttpClient.HttpClient | Tokens> = Layer.effect(
+    Api,
+    Effect.gen(function* () {
+      const client = yield* HttpClient.HttpClient;
+      const tokens = yield* Tokens;
+      const build = (method: Method, path: string, body?: J.Json) =>
+        Effect.map(tokens.token, (t) => githubRequest(method, path, t, body));
+
+      const request = (method: Method, path: string, body?: J.Json) =>
+        Effect.map(sendText(client, `${method} ${path}`, build(method, path, body)), (sent) => {
+          const { status, body: json } = jsonOf(sent);
+          return { status, body: json };
+        });
+
+      const rest = (method: Method, path: string, body?: J.Json) =>
+        Effect.flatMap(request(method, path, body), (res) =>
+          isSuccess(res.status)
+            ? Effect.succeed(res.body)
+            : Effect.fail(statusError(`${method} ${path}`, res)),
+        );
+
+      const graphqlWith =
+        (missingOk: boolean) => (name: string, query: string, variables: J.Json) =>
+          Effect.flatMap(
+            sendText(
+              client,
+              "POST /graphql",
+              build("POST", "/graphql", graphqlBody(query, variables)),
+            ),
+            (sent) => graphqlData(name, missingOk, sent.status, sent.body),
+          );
+
+      const allPages = (path: string, key: string) =>
+        Effect.gen(function* () {
+          const all: Array<J.Json> = [];
+          for (let page = 1; ; page++) {
+            const sep = path.endsWith("?") ? "" : "&";
+            const res = yield* rest("GET", `${path}${sep}per_page=${PER_PAGE}&page=${page}`);
+            const items = J.arr(J.at(res, key)) ?? [];
+            all.push(...items);
+            const total = J.u64(J.at(res, "total_count")) ?? 0;
+            if (items.length < PER_PAGE || all.length >= total) return all;
+          }
+        });
+
+      return Api.of({
+        installationId: tokens.installationId,
+        request,
+        rest,
+        stream: (path, consume) => sendStream(client, `GET ${path}`, build("GET", path), consume),
+        graphql: graphqlWith(false),
+        graphqlMissingOk: graphqlWith(true),
+        allPages,
+      });
+    }),
+  );
+}
+
+/**
+ * The request body of a query. A query asks for its own cost too, so the log shows what spends
+ * the rate limit; a mutation cannot ask. Exactly the Rust's, double space included.
+ */
+export const graphqlBody = (query: string, variables: J.Json): J.Json => {
+  const i = query.indexOf("{");
+  const asked =
+    i >= 0 && !query.trimStart().startsWith("mutation")
+      ? `${query.slice(0, i + 1)} rateLimit { cost remaining resetAt } ${query.slice(i + 1)}`
+      : query;
+  return { query: asked, variables };
+};
+
+/**
+ * The `data` of a GraphQL answer, its cost logged and taken out. Errors that are all `NOT_FOUND`
+ * fail as `GitHubNotFound`, unless `missingOk` lets them through beside the data.
+ */
+export const graphqlData = (
+  name: string,
+  missingOk: boolean,
+  status: number,
+  text: string,
+): Effect.Effect<J.Json, GitHubError> =>
+  Effect.gen(function* () {
+    if (!isSuccess(status)) {
+      return yield* new GitHubFailed({ reason: `GraphQL ${name}: ${status} ${text}` });
+    }
+    let res: J.Json;
+    try {
+      res = JSON.parse(text) as J.Json;
+    } catch (e) {
+      return yield* new GitHubFailed({ reason: `GraphQL ${name}: ${String(e)}` });
+    }
+    const data = J.at(res, "data");
+    const errors = J.at(res, "errors");
+    const listed = J.arr(errors);
+    const allNotFound = listed?.every((e) => J.at(e, "type") === "NOT_FOUND") ?? false;
+    // What the call names is not there: the error names it, as `Could not resolve to a
+    // PullRequest with the number of 7.`
+    const failed = () =>
+      allNotFound && (listed?.length ?? 0) > 0
+        ? new GitHubNotFound({ what: `GraphQL ${name}: ${J.show(errors)}` })
+        : new GitHubFailed({ reason: `GraphQL ${name}: ${J.show(errors)}` });
+    if (missingOk && data === null) return yield* failed();
+    // `res.get("errors")`: present, even as `null`.
+    const hasErrors = Object.hasOwn(J.obj(res) ?? {}, "errors");
+    if (hasErrors && !(missingOk && allNotFound)) return yield* failed();
+    const fields = J.obj(data);
+    if (fields !== undefined && Object.hasOwn(fields, "rateLimit")) {
+      const { rateLimit, ...rest } = fields;
+      yield* Effect.logInfo("GraphQL cost").pipe(
+        Effect.annotateLogs({
+          query: name,
+          cost: J.u64(J.at(rateLimit, "cost")) ?? null,
+          remaining: J.u64(J.at(rateLimit, "remaining")) ?? null,
+          resetAt: J.str(J.at(rateLimit, "resetAt")) ?? null,
+        }),
+      );
+      return rest;
+    }
+    return data;
+  });

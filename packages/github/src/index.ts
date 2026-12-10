@@ -1,6 +1,17 @@
+export {
+  App,
+  type MintedToken,
+  revokeToken,
+  type Scope,
+  scopedToken,
+  type Token,
+  Tokens,
+} from "./auth/Tokens.ts";
+export * as Client from "./Client.ts";
 export * as Checks from "./checks.ts";
 export * as CodeOwners from "./codeOwners.ts";
 export * from "./errors.ts";
 export { GitHub } from "./GitHub.ts";
+export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";

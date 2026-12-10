@@ -81,13 +81,14 @@ export interface Configured {
   /** The default branch has a config file, at any of `RepoConfig.CONFIG_PATH_ALL`. */
   readonly withConfig: ReadonlySet<number>;
   /**
-   * GitHub showed no repository for these (`NOT_FOUND`): deleted, or gone from the installation,
-   * since they were listed.
+   * GitHub said of these `NOT_FOUND`: deleted, or gone from the installation, since they were
+   * listed.
    */
   readonly missing: ReadonlySet<number>;
   /**
-   * GitHub would not show these (an error on the node: forbidden, SAML, a DMCA takedown): whether
-   * they have the file is not known. The rest were shown, with or without it.
+   * GitHub would not show these (an error on the node: forbidden, SAML, a DMCA takedown; or a
+   * null node it says nothing of): whether they have the file is not known. The rest were shown,
+   * with or without it.
    */
   readonly unreadable: ReadonlySet<number>;
 }
@@ -298,6 +299,7 @@ const listing = (api: Api["Service"], options: InstallationsOptions) =>
     const what = "GET /installation/repositories";
     const all: Array<ListedRepo> = [];
     const ids = new Set<number>();
+    const names = new Set<string>();
     let total: number | undefined;
     for (let page = 1; ; page++) {
       const body = yield* api.rest(
@@ -322,7 +324,13 @@ const listing = (api: Api["Service"], options: InstallationsOptions) =>
         if (ids.has(repo.repoId)) {
           return yield* new GitHubFailed({ reason: `${what}: repository ${repo.repoId} twice` });
         }
+        // Two repositories under one name: they swapped names between two pages.
+        const name = repo.name.toString();
+        if (names.has(name)) {
+          return yield* new GitHubFailed({ reason: `${what}: the name ${name} twice` });
+        }
         ids.add(repo.repoId);
+        names.add(name);
         all.push(repo);
       }
       if (all.length === total)
@@ -386,7 +394,9 @@ const configured = (
         const node = nodes[i];
         const error = failedNodes.get(i);
         if (J.isNull(node)) {
-          if (error === "NOT_FOUND" || error === undefined) missing.add(repo.repoId);
+          // `NOT_FOUND`: gone since it was listed. Any other error, or none (a node GitHub will
+          // not resolve, and says nothing of): whether it has the file is not known.
+          if (error === "NOT_FOUND") missing.add(repo.repoId);
           else unreadable.add(repo.repoId);
           continue;
         }

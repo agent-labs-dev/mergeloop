@@ -26,7 +26,7 @@ import {
 } from "../src/mcpClient.ts";
 import { nameOf, validChallenge, validName, validUserCode } from "../src/oauth.ts";
 import { hosted, loopback, redirectAllowed } from "../src/redirects.ts";
-import { recent } from "../src/Seen.ts";
+import { recent, SEEN_CAP } from "../src/Seen.ts";
 import { checkDue, stillValid } from "../src/sessions.ts";
 import { installed } from "../src/setup.ts";
 import { installDestination } from "../src/signIn.ts";
@@ -393,6 +393,39 @@ describe("seen", () => {
       expect(r.get("k", 1000 + 5 * 60_000)).toEqual(Option.none());
       expect(r.get("k", 999)).toEqual(Option.none());
       expect(r.get("other", 1000)).toEqual(Option.none());
+    }),
+  );
+});
+
+describe("seen at its cap", () => {
+  it.effect("theCapEvictsTheOldestFirst", () =>
+    Effect.sync(() => {
+      const r = recent<number>();
+      for (let i = 0; i <= SEEN_CAP; i++) r.put(`k${i}`, i, 1000);
+      expect(r.size()).toBe(SEEN_CAP);
+      expect(r.get("k0", 1000)).toEqual(Option.none());
+      expect(r.get("k1", 1000)).toEqual(Option.some(1));
+      expect(r.get(`k${SEEN_CAP}`, 1000)).toEqual(Option.some(SEEN_CAP));
+      // Put again, an entry goes to the back: the next to go is the one after it.
+      r.put("k1", 1, 1001);
+      r.put("new", 0, 1001);
+      expect(r.get("k1", 1001)).toEqual(Option.some(1));
+      expect(r.get("k2", 1001)).toEqual(Option.none());
+      expect(r.size()).toBe(SEEN_CAP);
+    }),
+  );
+
+  it.effect("theExpiredGoFromTheFrontAsNewOnesComeIn", () =>
+    Effect.sync(() => {
+      const r = recent<number>();
+      r.put("a", 1, 0);
+      r.put("b", 2, 1000);
+      r.put("c", 3, 5 * 60_000 + 500);
+      // `a` expired and went; `b` is live and stays, and stops the sweep.
+      expect(r.size()).toBe(2);
+      expect(r.get("b", 5 * 60_000 + 500)).toEqual(Option.some(2));
+      // A clock that went back sees nothing put after it.
+      expect(r.get("c", 1000)).toEqual(Option.none());
     }),
   );
 });

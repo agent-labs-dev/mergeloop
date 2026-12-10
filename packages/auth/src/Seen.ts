@@ -14,6 +14,8 @@ export const SEEN_CAP = 10_000;
 export interface Recent<V> {
   readonly get: (key: string, now: number) => Option.Option<V>;
   readonly put: (key: string, value: V, now: number) => void;
+  /** How many entries it holds, live or not yet swept. */
+  readonly size: () => number;
 }
 
 export const recent = <V>(): Recent<V> => {
@@ -24,18 +26,31 @@ export const recent = <V>(): Recent<V> => {
       const e = map.get(key);
       return e !== undefined && live(e.at, now) ? Option.some(e.value) : Option.none();
     },
+    // A `Map` keeps insertion order, and entries go in as time grows: the oldest are at the
+    // front. A put sweeps the expired off the front, up to the first live one, and at the cap
+    // lets the oldest go. A clock that went back breaks the order only until those expire.
     put: (key, value, now) => {
-      for (const [k, e] of map) if (!live(e.at, now)) map.delete(k);
+      for (const [k, e] of map) {
+        if (live(e.at, now)) break;
+        map.delete(k);
+      }
       map.delete(key);
-      while (map.size >= SEEN_CAP) {
+      if (map.size >= SEEN_CAP) {
         const oldest = map.keys().next();
-        if (oldest.done === true) break;
-        map.delete(oldest.value);
+        if (oldest.done !== true) map.delete(oldest.value);
       }
       map.set(key, { at: now, value });
     },
+    size: () => map.size,
   };
 };
+
+/**
+ * The key of a repository in a map of what GitHub said: `owner/name` in lower case, as GitHub's
+ * names ignore case. Every key built from a repository's name goes through here.
+ */
+export const repoKey = (repo: { readonly owner: string; readonly name: string }): string =>
+  `${repo.owner}/${repo.name}`.toLowerCase();
 
 /** The repos of a workspace that a signed-in user can read, as `owner/name`. */
 export interface Readable {
@@ -62,8 +77,8 @@ export class Seen extends Context.Service<
     readonly reads: Recent<true>;
     /** The repos of each installation each signed-in user's token reads: `<hash> <id>`. */
     readonly repos: Recent<Readable>;
-    /** The App's installation on each repo, or none: `<owner/name>`. */
-    readonly installations: Recent<Option.Option<number>>;
+    /** The App's installation on each repo: `<owner/name>`. Only an installation is kept. */
+    readonly installations: Recent<number>;
     /** Whether each token's user administers a repo: `<hash> <owner/name>`. */
     readonly admins: Recent<boolean>;
     /** The repos each token's user may push to: `<hash> <owner/name>`. */

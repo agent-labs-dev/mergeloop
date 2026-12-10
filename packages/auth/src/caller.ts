@@ -17,7 +17,7 @@ import { hash } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, type AuthRefused, internal, refused } from "./errors.ts";
 import { type Headers, sessionToken } from "./http.ts";
-import { type Readable, readable, readableContains } from "./Seen.ts";
+import { type Readable, readable, readableContains, repoKey } from "./Seen.ts";
 import {
   currentSession,
   openUserToken,
@@ -92,7 +92,7 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
       Effect.gen(function* () {
         const token = yield* githubToken;
         const now = yield* Clock.currentTimeMillis;
-        const key = `${yield* hash(Redacted.value(token))} ${repo}`;
+        const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
         if (Option.isSome(d.seen.writers.get(key, now))) return true;
         const may = yield* User.canWrite(d.http, token, repo).pipe(userCall(signInAgain));
         // Only a yes is kept: one just given push access need not wait.
@@ -139,9 +139,9 @@ export type Caller =
 /** The installation of the App on the repo, if it has one: as the App reads it, kept `SEEN_FOR`. */
 const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, now: number) =>
   Effect.gen(function* () {
-    const key = repo.toString();
+    const key = repoKey(repo);
     const seen = d.seen.installations.get(key, now);
-    if (Option.isSome(seen)) return seen.value;
+    if (Option.isSome(seen)) return seen;
     const app = App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
       Layer.provide(Layer.succeed(HttpClient.HttpClient, d.http)),
     );
@@ -149,7 +149,9 @@ const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, now
       Effect.provide(app),
       Effect.mapError(internal),
     );
-    d.seen.installations.put(key, id, now);
+    // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
+    // installed is refused for up to 5 minutes. Only an installation is kept.
+    if (Option.isSome(id)) d.seen.installations.put(key, id.value, now);
     return id;
   });
 
@@ -177,7 +179,7 @@ const makeCaller = (
       if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
       const token = yield* githubToken;
       const now = yield* Clock.currentTimeMillis;
-      const key = `${yield* hash(Redacted.value(token))} ${repo}`;
+      const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
       if (Option.isNone(d.seen.reads.get(key, now))) {
         const reads = yield* User.canRead(d.http, token, repo).pipe(userCall(tokenRefused));
         if (!reads) return yield* noRepo(repo);
@@ -219,7 +221,7 @@ const makeCaller = (
         const id = yield* repoCall(installationId, repo);
         if (who._tag === "User") return id;
         const now = yield* Clock.currentTimeMillis;
-        const key = `${yield* hash(Redacted.value(who.token))} ${repo}`;
+        const key = `${yield* hash(Redacted.value(who.token))} ${repoKey(repo)}`;
         const seen = d.seen.admins.get(key, now);
         const admin = Option.isSome(seen)
           ? seen.value

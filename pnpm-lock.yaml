@@ -221,6 +221,12 @@ importers:
       '@mergeloop/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@mergeloop/discovery':
+        specifier: workspace:*
+        version: link:../../packages/discovery
+      '@mergeloop/github':
+        specifier: workspace:*
+        version: link:../../packages/github
       '@mergeloop/handlers':
         specifier: workspace:*
         version: link:../../packages/handlers
@@ -233,6 +239,9 @@ importers:
       '@mergeloop/vault':
         specifier: workspace:*
         version: link:../../packages/vault
+      '@mergeloop/webhooks':
+        specifier: workspace:*
+        version: link:../../packages/webhooks
       '@mergeloop/workspace':
         specifier: workspace:*
         version: link:../../packages/workspace

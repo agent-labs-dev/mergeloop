@@ -2,15 +2,18 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Test from "@alchemy.run/test/Vitest";
 import { expect } from "@effect/vitest";
 import { Health } from "@mergeloop/api";
-import { MergeLoopDevApi, type QueueStatus } from "@mergeloop/api/dev";
+import type { QueueStatus } from "@mergeloop/api/dev";
 import { RoutesApi } from "@mergeloop/api/routes";
+import { sign } from "@mergeloop/webhooks";
 import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import Stack from "../../../alchemy.run.ts";
 import pkg from "../package.json" with { type: "json" };
+import { ServerDevApi } from "../src/DevApi.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 
 // `dev: true` runs the stack in local workerd with emulated D1 and Durable Objects, keeping
@@ -65,11 +68,11 @@ test(
     });
     expect([stripe.status, yield* stripe.text]).toEqual([404, "billing is off"]);
 
-    // A dev stack serves the dev routes.
-    const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });
-    const params = { installation: 1, owner: "acme", name: "widgets" };
+    // A dev stack serves the dev routes, by repository id: an object this case alone uses.
+    const api = yield* HttpApiClient.make(ServerDevApi, { baseUrl: url });
+    const params = { repo_id: 4101 };
     const woken = yield* api.dev.wake({ params });
-    expect(woken.key).toBe("1/acme/widgets");
+    expect(woken.key).toBe("repo:4101");
     expect(woken.ticks).toBe(0);
     expect(woken.alarm_at).toBe((woken.woke_at ?? 0) + TICK_AFTER_MS);
 
@@ -85,18 +88,17 @@ test(
         times: 40,
       }),
     );
-    expect(ticked).toMatchObject({ key: "1/acme/widgets", alarm_at: null });
+    expect(ticked).toMatchObject({ key: "repo:4101", alarm_at: null });
     expect(ticked.ticks).toBeGreaterThan(0);
     expect(ticked.woke_at).toBe(again.woke_at);
 
-    const other = yield* api.dev.queue({ params: { ...params, installation: 2 } });
-    expect(other).toMatchObject({ key: "2/acme/widgets", woke_at: null, ticks: 0 });
+    const other = yield* api.dev.queue({ params: { repo_id: 4102 } });
+    expect(other).toMatchObject({ key: "repo:4102", woke_at: null, ticks: 0 });
 
-    // An owner holding `%2F` would alias another repo's actor: refused.
-    const aliased = yield* HttpClient.get(
-      `${url}/api/dev/installations/1/repos/acme%2Fwidgets/x/queue`,
-    );
-    expect(aliased.status).toBe(400);
+    // No repository has id 0, or a name: refused, no object addressed.
+    for (const id of ["0", "acme", "1.5"]) {
+      expect((yield* HttpClient.get(`${url}/api/dev/repos/${id}/queue`)).status).toBe(400);
+    }
   }),
   { timeout: 120_000 },
 );
@@ -106,7 +108,7 @@ test(
   Effect.gen(function* () {
     const { url } = yield* stack;
     yield* Test.getWhenReady(`${url}/api/health`);
-    const api = yield* HttpApiClient.make(MergeLoopDevApi, { baseUrl: url });
+    const api = yield* HttpApiClient.make(ServerDevApi, { baseUrl: url });
     // Twice: a run leaves nothing a second run would trip on.
     for (const run of [1, 2]) {
       const report = yield* api.dev.storeProbe();
@@ -119,4 +121,64 @@ test(
     }
   }),
   { timeout: 300_000 },
+);
+
+test(
+  "a signed delivery leaves its change mark in its repository's object",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    yield* Test.getWhenReady(`${url}/api/health`);
+    const api = yield* HttpApiClient.make(ServerDevApi, { baseUrl: url });
+    const post = (body: Uint8Array, signature: string, delivery: string) =>
+      HttpClient.post(`${url}/webhooks/github`, {
+        headers: {
+          "content-type": "application/json",
+          "x-github-event": "push",
+          "x-github-delivery": delivery,
+          "x-hub-signature-256": signature,
+        },
+        body: HttpBody.uint8Array(body, "application/json"),
+      });
+    const body = new TextEncoder().encode(
+      JSON.stringify({
+        ref: "refs/heads/main",
+        installation: { id: 7 },
+        repository: { id: 4242, full_name: "acme/widgets", default_branch: "main" },
+      }),
+    );
+
+    // No webhook secret yet: webhooks are off.
+    const off = yield* post(body, yield* sign(Redacted.make("hush"), body), "d-0");
+    expect(off.status).toBe(404);
+
+    // This case's App, taken away however the case ends: no other case sees it.
+    yield* api.dev.webhookSecret({ payload: { secret: "hush" } });
+    yield* Effect.addFinalizer(() =>
+      Effect.ignore(api.dev.webhookSecret({ payload: { secret: null } })),
+    );
+    const forged = yield* post(body, yield* sign(Redacted.make("guess"), body), "d-1");
+    expect(forged.status).toBe(401);
+
+    // To the default branch: it marks the branch and the repo, and asks for the repository again,
+    // so the drain after it runs in `waitUntil` (and, the dev App's key being no key, logs that
+    // it could not start).
+    const heard = yield* post(body, yield* sign(Redacted.make("hush"), body), "d-2");
+    expect(heard.status).toBe(204);
+    const door = (yield* api.dev.door({ params: { repo_id: 4242 } })) as {
+      repoId: string;
+      installation: string;
+      marks: { repo: number; values: ReadonlyArray<readonly [string, number]> };
+    };
+    expect(door.repoId).toBe("4242");
+    expect(door.installation).toBe("7");
+    expect(door.marks.repo).toBe(1);
+    expect(door.marks.values).toEqual([["ref:main", 1]]);
+
+    // The same delivery again: applied once.
+    const again = yield* post(body, yield* sign(Redacted.make("hush"), body), "d-2");
+    expect(again.status).toBe(204);
+    const after = (yield* api.dev.door({ params: { repo_id: 4242 } })) as typeof door;
+    expect(after.marks).toEqual(door.marks);
+  }).pipe(Effect.scoped),
+  { timeout: 120_000 },
 );

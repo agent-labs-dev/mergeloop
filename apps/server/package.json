@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --project unit",
+    "test": "vitest run --project unit --project memory",
     "test:dev": "vitest run --project dev"
   },
   "dependencies": {
@@ -15,10 +15,13 @@
     "@mergeloop/api": "workspace:*",
     "@mergeloop/auth": "workspace:*",
     "@mergeloop/core": "workspace:*",
+    "@mergeloop/discovery": "workspace:*",
+    "@mergeloop/github": "workspace:*",
     "@mergeloop/handlers": "workspace:*",
     "@mergeloop/mcp": "workspace:*",
     "@mergeloop/store": "workspace:*",
     "@mergeloop/vault": "workspace:*",
+    "@mergeloop/webhooks": "workspace:*",
     "@mergeloop/workspace": "workspace:*",
     "alchemy": "2.0.0-beta.88",
     "effect": "4.2.1"

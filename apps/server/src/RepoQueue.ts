@@ -4,11 +4,20 @@ import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { deliver, view } from "./Delivery.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
-import { alarmChecks, buildStore, mayProbe, QUEUE_KEY } from "./QueueStore.ts";
+import {
+  alarmChecks,
+  buildStore,
+  mayProbe,
+  nextAlarm,
+  QUEUE_KEY,
+  TICK_AFTER_MS,
+  TICKS,
+  WOKE_AT,
+} from "./QueueStore.ts";
 
-/** How long after a wake the alarm fires. */
-export const TICK_AFTER_MS = 1_000;
+export { nextAlarm, TICK_AFTER_MS } from "./QueueStore.ts";
 
 export interface RepoQueueState {
   readonly key: string;
@@ -20,18 +29,11 @@ export interface RepoQueueState {
 /** The name of the object the store probe runs in: no repo's, as a `RepoKey` holds slashes. */
 export const PROBE_OBJECT = "mergeloop-store-probe";
 
-/** The `meta` rows the queue keeps besides its repo's key (`QUEUE_KEY`): its last wake, its ticks. */
-const WOKE_AT = "queue.woke_at";
-const TICKS = "queue.ticks";
-
-/** The next alarm after a wake that wants one at `wanted`: an earlier pending alarm stands. */
-export const nextAlarm = (pending: number | null, wanted: number): number =>
-  pending === null ? wanted : Math.min(pending, wanted);
-
 /**
- * One repo's queue actor, addressed by `RepoKey.toString()`: the single writer of that repo's
- * queue, kept in the object's own SQLite through `@mergeloop/store`. For now it only records
- * wakes and counts alarm ticks.
+ * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
+ * through `@mergeloop/store`, addressed by GitHub's id of the repository (`RepoQueues`). It applies
+ * the webhooks' door messages (`deliver`, `Delivery.ts`); for the rest, it only records wakes and
+ * counts alarm ticks.
  */
 export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
   "RepoQueue",
@@ -42,7 +44,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     return Effect.gen(function* () {
       const queueStore = yield* buildStore(state);
       const { store, alarms, context } = queueStore;
-
       const number = (o: Option.Option<string>) => Option.map(o, Number);
       const read = (key: string) =>
         Effect.gen(function* () {
@@ -78,6 +79,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
             }),
           ),
+        /** A webhook delivery's message, as `QueueDoor` sends it: `Delivery.deliver`. */
+        deliver: (message: unknown) => provideStore(deliver(store, alarms, message)),
+        /** What the door's messages left here. Read only; the dev route serves it. */
+        door: () => provideStore(store.transaction(view(alarms))),
         alarm: () =>
           store.transaction(
             Effect.gen(function* () {

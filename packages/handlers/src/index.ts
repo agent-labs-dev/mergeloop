@@ -105,7 +105,7 @@ export {
   stripeConfig,
 } from "./Stripe.ts";
 export { providerView, SettingsLive } from "./settings.ts";
-export { WebhooksLive } from "./webhooks.ts";
+export { stripeRoute, WebhooksLive } from "./webhooks.ts";
 
 /** The groups this package serves, by their name in `RoutesApi`. */
 export const GROUPS = [

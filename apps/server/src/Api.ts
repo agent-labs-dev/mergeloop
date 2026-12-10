@@ -7,19 +7,12 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
-import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
+import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
-import { PUBLIC_URL, publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
+import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
-import {
-  instanceDefaultsForStack,
-  SECRET_KEY,
-  SETUP_TOKEN,
-  secretKeyAtRuntime,
-  secretKeyForStack,
-  setupTokenForStack,
-} from "./Secrets.ts";
+import { bindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { handlerServices, storesOn } from "./Services.ts";
 
 export { DEV_ROUTES } from "./DevRoutes.ts";
@@ -62,18 +55,7 @@ const secretKey = Effect.gen(function* () {
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
   Effect.gen(function* () {
-    const dev = yield* stackIsDev;
-    const setupToken = yield* setupTokenForStack;
-    return {
-      main: import.meta.url,
-      env: {
-        [DEV_ROUTES]: dev ? "true" : "false",
-        [PUBLIC_URL]: yield* publicUrlForStack(dev),
-        [SECRET_KEY]: yield* secretKeyForStack(dev),
-        ...(Option.isSome(setupToken) ? { [SETUP_TOKEN]: setupToken.value } : {}),
-        ...(yield* instanceDefaultsForStack),
-      },
-    };
+    return { main: import.meta.url, env: yield* bindingsForStack(yield* stackIsDev) };
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);

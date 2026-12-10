@@ -1,5 +1,7 @@
--- The workspace database of `@mergeloop/workspace`, in place of the probe's one table: its
--- `WORKSPACE_DDL`, which a test holds this file to. `workspaces` held nothing but the probe's count.
+-- Written by scripts/migrations.mts from @mergeloop/workspace's migration of this name: edit
+-- that, and write this again. On D1 only these files run; the package's `migrate` is for tests.
+-- The probe's table of the first PR, whose columns the workspace's `workspaces` does not share.
+-- It holds nothing: only spike stages ever ran `0001`, and they are destroyed.
 DROP TABLE workspaces;
 
 CREATE TABLE workspaces (

@@ -112,4 +112,82 @@ for (const [fn, mark] of [
   }
 }
 
+// The review prompt's sections, each branch, and the prompt itself at each depth and scope.
+const finding = (title: string, more: Record<string, unknown> = {}) => ({
+  title,
+  confidence: 80,
+  lean: "change",
+  finding: "f",
+  suggestion: `Fix ${title}.`,
+  ...more,
+});
+const here = { file: "src/a.ts", line: 12, also_at: [{ file: "src/b ü.ts", line: null }] };
+const answered = [
+  { finding: finding("Off by one", here), answer: { call: "fine" }, by: "ana" },
+  { finding: finding(odd), answer: { call: "change", note: "use `<=`" }, by: "bo-b" },
+];
+const failed = { command: "pnpm vitest run a.test.ts", failed: true };
+const sentBack = [
+  { finding: finding("Resolved, no reply", here), reply: "  ", resolved: true },
+  { finding: finding("Resolved, replied"), reply: "\u0085Done in 3f2a.\u0085", resolved: true },
+  { finding: finding("Open, no reply", { evidence: failed }), reply: "", resolved: false },
+  {
+    finding: finding("Open, replied", { evidence: { ...failed, failed: false } }),
+    reply: "\ufeffIt is meant.",
+  },
+];
+add("answeredSection/none", "answeredSection", { answered: [] });
+add("answeredSection/fine-and-change", "answeredSection", { answered });
+add("sentBackSection/none", "sentBackSection", { sentBack: [] });
+add("sentBackSection/every-reply", "sentBackSection", { sentBack });
+const scopes: ReadonlyArray<[string, unknown]> = [
+  ["whole", "whole"],
+  ["since", { since: "3f2a9c1" }],
+  ["approved", { approved: "b7e0d44" }],
+  ["queue-commits", { queue: ["1111111 fix: lint", "2222222 chore: resolve"] }],
+  ["queue-empty", { queue: [] }],
+];
+for (const [name, scope] of scopes) add(`scopeSection/${name}`, "scopeSection", { scope });
+for (const [name, approved, queue, reviewed] of [
+  ["all", "b7e0d44", ["1111111 fix: lint"], "3f2a9c1"],
+  ["queue-and-reviewed", null, ["1111111 fix: lint"], "3f2a9c1"],
+  ["queue", null, ["1111111 fix: lint"], null],
+  ["reviewed", null, [], "3f2a9c1"],
+  ["nothing", null, [], null],
+] as const) {
+  add(`scopeOf/${name}`, "scopeOf", { approved, queue, reviewed });
+}
+add("belowSection/none", "belowSection", { below: null });
+add("belowSection/some", "belowSection", { below: "feat/layer-1" });
+for (const depth of ["quick", "standard", "deep"]) {
+  for (const fn of ["reportSection", "evidenceSection", "rerunSection", "panelSection"]) {
+    add(`${fn}/${depth}`, fn, { depth });
+  }
+}
+const review = (more: Record<string, unknown>) => ({
+  base: "a1b2c3d",
+  title: "feat(queue): keep the lane moving",
+  body: "Fixes #12.\n\n- one",
+  trunk: "main",
+  below: null,
+  answered: [],
+  sentBack: [],
+  verify: configured,
+  scope: "whole",
+  depth: "standard",
+  ...more,
+});
+add("review/whole/standard/configured", "review", review({}));
+add(
+  "review/since/deep/ci/below/answered/sent-back",
+  "review",
+  review({ title: odd, body: "", below: "feat/layer-1", answered, sentBack, verify: ci }),
+);
+add(
+  "review/approved/quick/none",
+  "review",
+  review({ scope: { approved: "b7e0d44" }, depth: "quick", verify: "none" }),
+);
+add("review/queue/standard", "review", review({ scope: { queue: ["1111111 fix: lint"] } }));
+
 process.stdout.write(entries.map((e) => `${JSON.stringify(e)}\n`).join(""));

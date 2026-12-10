@@ -6,12 +6,14 @@
 
 use std::path::{Path, PathBuf};
 
-use mergepatrol_core::CheckFailure;
+use mergepatrol_core::{Answered, CheckFailure, Depth, SentBack};
 use serde_json::{Value, json};
 
 use crate::{
-    FixRequest, ResolveRequest, Stopped, Verify, checks_section, commit_subject, fix_prompt,
-    gave_up, new_title, prompt, verify_section,
+    FixRequest, ResolveRequest, ReviewRequest, Scope, Stopped, Verify, answered_section,
+    below_section, checks_section, commit_subject, evidence_section, fix_prompt, gave_up,
+    new_title, panel_section, prompt, report_section, rerun_section, review_prompt, scope_section,
+    sent_back_section, verify_section,
 };
 
 fn dir() -> PathBuf {
@@ -41,6 +43,54 @@ fn verify(v: &Value) -> Verify {
         return Verify::Configured(strings(c));
     }
     Verify::Ci(strings(&v["ci"]))
+}
+
+/// A `Scope`'s values, which it borrows.
+enum Scoped {
+    Whole,
+    Since(String),
+    Approved(String),
+    Queue(Vec<String>),
+}
+
+impl Scoped {
+    fn of(v: &Value) -> Self {
+        if v == "whole" {
+            Scoped::Whole
+        } else if let Some(at) = v.get("since") {
+            Scoped::Since(at.as_str().expect("a sha").to_owned())
+        } else if let Some(at) = v.get("approved") {
+            Scoped::Approved(at.as_str().expect("a sha").to_owned())
+        } else {
+            Scoped::Queue(strings(&v["queue"]))
+        }
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        match self {
+            Scoped::Whole => Scope::Whole,
+            Scoped::Since(at) => Scope::Since(at),
+            Scoped::Approved(at) => Scope::Approved(at),
+            Scoped::Queue(commits) => Scope::QueueCommits(commits),
+        }
+    }
+}
+
+fn scope_json(scope: Scope<'_>) -> Value {
+    match scope {
+        Scope::Whole => json!("whole"),
+        Scope::Since(at) => json!({ "since": at }),
+        Scope::Approved(at) => json!({ "approved": at }),
+        Scope::QueueCommits(commits) => json!({ "queue": commits }),
+    }
+}
+
+fn depth(e: &Value) -> Depth {
+    serde_json::from_value(e["depth"].clone()).expect("a depth")
+}
+
+fn optional(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_owned)
 }
 
 /// What one entry renders as: a prompt, or what a parser reads, `null` for nothing.
@@ -96,6 +146,55 @@ fn render(e: &Value) -> Value {
         "gaveUp" => json!(gave_up(&s(e, "text"))),
         "newTitle" => json!(new_title(&s(e, "text"))),
         "commitSubject" => json!(commit_subject(&s(e, "text"))),
+        "answeredSection" => {
+            let answered: Vec<Answered> =
+                serde_json::from_value(e["answered"].clone()).expect("answered");
+            json!(answered_section(&answered))
+        }
+        "sentBackSection" => {
+            let sent_back: Vec<SentBack> =
+                serde_json::from_value(e["sentBack"].clone()).expect("sent back");
+            json!(sent_back_section(&sent_back))
+        }
+        "scopeSection" => json!(scope_section(Scoped::of(&e["scope"]).scope())),
+        "scopeOf" => {
+            let (approved, queue, reviewed) = (
+                optional(&e["approved"]),
+                strings(&e["queue"]),
+                optional(&e["reviewed"]),
+            );
+            scope_json(Scope::of(approved.as_deref(), &queue, reviewed.as_deref()))
+        }
+        "belowSection" => json!(below_section(optional(&e["below"]).as_deref())),
+        "reportSection" => json!(report_section(depth(e))),
+        "evidenceSection" => json!(evidence_section(depth(e))),
+        "rerunSection" => json!(rerun_section(depth(e))),
+        "panelSection" => json!(panel_section(depth(e))),
+        "review" => {
+            let answered: Vec<Answered> =
+                serde_json::from_value(e["answered"].clone()).expect("answered");
+            let sent_back: Vec<SentBack> =
+                serde_json::from_value(e["sentBack"].clone()).expect("sent back");
+            let (base, title, body, trunk) =
+                (s(e, "base"), s(e, "title"), s(e, "body"), s(e, "trunk"));
+            let below = optional(&e["below"]);
+            let scoped = Scoped::of(&e["scope"]);
+            let verify = verify(&e["verify"]);
+            json!(review_prompt(&ReviewRequest {
+                workdir: here,
+                base: &base,
+                pr_title: &title,
+                pr_body: &body,
+                trunk: &trunk,
+                below: below.as_deref(),
+                answered: &answered,
+                sent_back: &sent_back,
+                verify: &verify,
+                scope: scoped.scope(),
+                depth: depth(e),
+                transcript: here,
+            }))
+        }
         other => panic!("no renderer for {other}"),
     }
 }

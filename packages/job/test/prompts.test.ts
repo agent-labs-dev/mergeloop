@@ -5,9 +5,12 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
+import { Review, ReviewSettings } from "@mergeloop/core";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Markers from "../src/markers.ts";
 import * as Prompts from "../src/prompts.ts";
+import * as R from "../src/review.ts";
 import type { Verify } from "../src/verify.ts";
 
 const fixture = (name: string) =>
@@ -36,6 +39,32 @@ const verify = (v: unknown): Verify =>
       : { _tag: "Ci", commands: (v as { ci: Array<string> }).ci };
 
 const orNull = (o: Option.Option<string>) => Option.getOrNull(o);
+
+const answered = Schema.decodeUnknownSync(Schema.Array(Review.Answered));
+const sentBack = Schema.decodeUnknownSync(Schema.Array(Review.SentBack));
+const depth = Schema.decodeUnknownSync(ReviewSettings.Depth);
+const option = (v: unknown) => Option.fromNullishOr(v as string | null);
+
+const scope = (v: unknown): R.Scope => {
+  if (v === "whole") return { _tag: "Whole" };
+  const o = v as { since?: string; approved?: string; queue?: Array<string> };
+  if (o.since !== undefined) return { _tag: "Since", reviewed: o.since };
+  if (o.approved !== undefined) return { _tag: "Approved", at: o.approved };
+  return { _tag: "QueueCommits", commits: o.queue ?? [] };
+};
+
+const scopeJson = (s: R.Scope): unknown => {
+  switch (s._tag) {
+    case "Whole":
+      return "whole";
+    case "Since":
+      return { since: s.reviewed };
+    case "Approved":
+      return { approved: s.at };
+    case "QueueCommits":
+      return { queue: s.commits };
+  }
+};
 
 /** What the TypeScript renders of one input, as the Rust's fixture holds it. */
 const render = (e: Input): unknown => {
@@ -71,6 +100,37 @@ const render = (e: Input): unknown => {
       return orNull(Markers.newTitle(str("text")));
     case "commitSubject":
       return orNull(Markers.commitSubject(str("text")));
+    case "answeredSection":
+      return R.answeredSection(answered(e.answered));
+    case "sentBackSection":
+      return R.sentBackSection(sentBack(e.sentBack));
+    case "scopeSection":
+      return R.scopeSection(scope(e.scope));
+    case "scopeOf":
+      return scopeJson(R.scopeOf(option(e.approved), e.queue as Array<string>, option(e.reviewed)));
+    case "belowSection":
+      return R.belowSection(option(e.below));
+    case "reportSection":
+      return R.reportSection(depth(e.depth));
+    case "evidenceSection":
+      return R.evidenceSection(depth(e.depth));
+    case "rerunSection":
+      return R.rerunSection(depth(e.depth));
+    case "panelSection":
+      return R.panelSection(depth(e.depth));
+    case "review":
+      return R.reviewPrompt({
+        base: str("base"),
+        prTitle: str("title"),
+        prBody: str("body"),
+        trunk: str("trunk"),
+        below: option(e.below),
+        answered: answered(e.answered),
+        sentBack: sentBack(e.sentBack),
+        verify: verify(e.verify),
+        scope: scope(e.scope),
+        depth: depth(e.depth),
+      });
     default:
       throw new Error(`no renderer for ${e.fn}`);
   }
@@ -81,7 +141,7 @@ describe("the prompts, against the Rust", () => {
     expect(inputs.length).toBeGreaterThan(0);
     for (const e of inputs) {
       expect(rust.has(e.id), `${e.id}: not in prompts.rust.jsonl; run regenerate.sh`).toBe(true);
-      expect(render(e), e.id).toBe(rust.get(e.id));
+      expect(render(e), e.id).toStrictEqual(rust.get(e.id));
     }
     expect(rust.size).toBe(inputs.length);
   });
@@ -144,6 +204,44 @@ describe("the prompts, against the Rust", () => {
         "gaveUp/bom-around",
         "newTitle/no-space",
       ],
+      "answered_section: none; fine, a change; a place, the whole PR": [
+        "answeredSection/none",
+        "answeredSection/fine-and-change",
+      ],
+      "sent_back_section: none; resolved or not, with a reply or none; evidence failed or not, none":
+        ["sentBackSection/none", "sentBackSection/every-reply"],
+      "scope_section: Whole, Since, Approved, QueueCommits (some, none)": [
+        "scopeSection/whole",
+        "scopeSection/since",
+        "scopeSection/approved",
+        "scopeSection/queue-commits",
+        "scopeSection/queue-empty",
+      ],
+      "Scope::of: approved first, then queue commits, then reviewed, else whole": [
+        "scopeOf/all",
+        "scopeOf/queue-and-reviewed",
+        "scopeOf/queue",
+        "scopeOf/reviewed",
+        "scopeOf/nothing",
+      ],
+      "below_section: none, a branch": ["belowSection/none", "belowSection/some"],
+      "report, evidence, rerun, panel sections: quick, standard, deep": [
+        "reportSection/quick",
+        "reportSection/standard",
+        "reportSection/deep",
+        "evidenceSection/standard",
+        "evidenceSection/deep",
+        "rerunSection/standard",
+        "rerunSection/deep",
+        "panelSection/quick",
+        "panelSection/deep",
+      ],
+      "review_prompt: each scope and depth, with and without the sections": [
+        "review/whole/standard/configured",
+        "review/since/deep/ci/below/answered/sent-back",
+        "review/approved/quick/none",
+        "review/queue/standard",
+      ],
     };
     const ids = new Set(inputs.map((e) => e.id));
     for (const [branch, want] of Object.entries(branches)) {
@@ -178,7 +276,7 @@ describe("the markers", () => {
   // Differs from the Rust on purpose: what a marker carries is kept as a stored string must be,
   // a NUL as U+FFFD, and at most `MAX_MARKER_VALUE` characters; the Rust keeps it whole.
   it("a marker's value is keepable and bounded", () => {
-    expect(Markers.gaveUp("MERGEPATROL_GIVE_UP: a\u0000b")).toEqual(Option.some("a�b"));
+    expect(Markers.gaveUp("MERGEPATROL_GIVE_UP: a\u0000b")).toEqual(Option.some("a\uFFFDb"));
     const long = "é".repeat(Markers.MAX_MARKER_VALUE + 50);
     const kept = Option.getOrThrow(Markers.newTitle(`MERGEPATROL_RETITLE: ${long}`));
     expect([...kept].length).toBe(Markers.MAX_MARKER_VALUE);

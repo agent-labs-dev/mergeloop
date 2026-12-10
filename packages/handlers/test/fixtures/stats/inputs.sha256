@@ -1,0 +1,11 @@
+4a2f36172d260206c360f9472b3a3b9c11d9fb4d014c0540292c8a805a01312b  packages/handlers/test/fixtures/stats/Cargo.lock
+95d7234c8453e461d83cb357a5a1a482056ea8b12a3f8cfe8d329acf7bb46242  packages/handlers/test/fixtures/stats/Cargo.toml
+f66f861c5a090eaec10da2fd19bb83746524a4437b09749e8ce16423042780a4  packages/handlers/test/fixtures/stats/src/main.rs
+ea11206944919c1b372fe21dcf2862d7ae0ba5634dda88a713323f6d171a0130  packages/handlers/test/fixtures/stats/src/pg.rs
+aad0ed9303ee7c83b90a9603527f8eabd2bf05fe66ed907c7876180e8d775305  packages/handlers/test/fixtures/stats/src/web.rs
+558e9dc86d23f675fd9d4ba4d7fde33febfda6ffaca42ed1093d09891db87242  packages/handlers/test/fixtures/stats/store.sql.txt
+21f988594444ba5f549e7d909c3682a612891f9a578eded21ed84f536ca860db  crates/core/src/lane.rs
+0441c06da1ea63fb4db25ab2cca0ec70fa37875ed724fef8350ea70b1f5db72a  crates/core/src/review.rs
+25c3c225368c5b5b560b1e1345dc9e060026d55f4c1f6fc5bd4d68fb2d8c55ab  crates/core/src/spend.rs
+ae83ac8b9bef19ca6c79e0d491b6d9dbb2eb1b3a49fdc42dd8643334cb304d83  crates/core/src/steps.rs
+a1b43895b5d439aceacd675c26406a1906819e63ea5a7edec59d0ab573b4aa71  packages/handlers/test/fixtures/stats/histories.ts: histories()

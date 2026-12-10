@@ -85,6 +85,7 @@ const everythingOf = (installationId: number) =>
         (p) => p.rows,
       )).length,
       reviewStats: (yield* h.reviewStats(installationId, everything, 30, NOW)).prs,
+      named: (yield* h.reposNamed(installationId, ["a/r", "b/r"])).map((r) => r.name),
     };
   });
 
@@ -110,7 +111,9 @@ describe("tenancy", () => {
 
       // GitHub moved it to B, as `b/r`: B's rows are B's from now on.
       yield* w.setHasConfig(B, { repoId: R, name: name("b/r") }, true, T0 + 1);
-      expect(yield* everythingOf(A)).toEqual({ ...before, lanes: [] });
+      // A's own history stays A's; the repo's name is B's now, so A names no live repo.
+      expect(yield* everythingOf(A)).toEqual({ ...before, lanes: [], named: [] });
+      expect(before.named).toEqual(["a/r"]);
       expect(before.exits).toEqual([[1, "a/r", "A's secret"]]);
       expect(yield* everythingOf(B)).toEqual({
         exits: [],
@@ -124,6 +127,7 @@ describe("tenancy", () => {
         reviews: 0,
         reviewsOfPrs: 0,
         reviewStats: 0,
+        named: ["b/r"],
       });
       expect((yield* Effect.map(w.reposOf(A, 1000, Option.none()), (p) => p.rows)).length).toBe(0);
       expect(

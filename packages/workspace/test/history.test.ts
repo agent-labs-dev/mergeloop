@@ -6,10 +6,11 @@ import { Steps } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Statement from "effect/sql/Statement";
 import { type ExitQuery, everything, History, interpolate, type Slice } from "../src/History.ts";
 import { Projection } from "../src/Projection.ts";
 import { anHourWaiting, by, event, exit, repo, summary } from "./fixtures.ts";
-import { DAY, HOUR, Services, T0 } from "./support.ts";
+import { DAY, exec, HOUR, Services, T0 } from "./support.ts";
 
 const A = 101;
 const B = 102;
@@ -455,6 +456,105 @@ describe("History", () => {
         const e = yield* Effect.flip(refused);
         expect([e._tag, e.message]).toEqual(["StoreError", expect.stringContaining("integer")]);
       }
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("reposNamedAreTheInstallationsLiveReposByExactName", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      yield* repo(2, 103, "o/c");
+      const named = (installationId: number, names: ReadonlyArray<string>) =>
+        Effect.map(history.reposNamed(installationId, names), (rs) =>
+          rs.map((r) => [r.repoId, r.name]).sort(),
+        );
+      expect(yield* named(1, ["o/a", "o/b", "o/c", "O/A", "o/a"])).toEqual([
+        [A, "o/a"],
+        [B, "o/b"],
+      ]);
+      expect(yield* named(2, ["o/a", "o/c"])).toEqual([[103, "o/c"]]);
+      expect(yield* named(1, [])).toEqual([]);
+      // More names than one bound list holds go in runs, as one batch.
+      const many = Array.from({ length: 40_000 }, (_, i) => `owner-${i}/a-repository-${i}`);
+      expect(yield* named(1, [...many, "o/b"])).toEqual([[B, "o/b"]]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("spendStatsSayWhichRunOfEachGroupCameFirst", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* (yield* Projection).apply([
+        event(A, 1, 1, "fix", "1 turns, $0.10, by m at low effort"),
+        event(A, 2, 1, "fix", "1 turns, $0.10, by m at high effort"),
+        event(A, 3, 1, "resolved", "a in 1 turns, $0.10, by m at low effort"),
+        event(A, 4, 1, "fix", "1 turns, $0.10, by m at low effort"),
+      ]);
+      const rows = (yield* history.spendStats(1, everything, 30, T0)).rows;
+      const ids = (yield* exec("SELECT id, seq FROM events ORDER BY seq")).map((r) => r.id);
+      expect(rows.map((r) => [r.effort, r.task, r.first])).toEqual([
+        [Option.some("high"), "fix", ids[1]],
+        [Option.some("low"), "fix", ids[0]],
+        [Option.some("low"), "rebase", ids[2]],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("developerStatsBindOnlyTheReposWithAnExitOfTheWindowAndRankEachGroupFromOneRead", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      yield* repo(1, B, "o/b");
+      yield* (yield* Projection).apply([
+        exit(A, 1, 1, "merged", { summary: by("ann"), enqueuedAt: T0 - 60_000 }),
+        exit(B, 1, 2, "merged", { summary: by("bo"), enqueuedAt: T0 - 120_000, at: T0 - 40 * DAY }),
+      ]);
+      // A user who reads a thousand repos, two of them these.
+      const within = [A, B, ...Array.from({ length: 1000 }, (_, i) => 5000 + i)];
+      const slice: Slice = { ...everything, within: Option.some(within) };
+      const seen: Array<{ text: string; params: ReadonlyArray<unknown> }> = [];
+      const got = yield* history.developerStats(1, slice, 30, T0).pipe(
+        Effect.provideService(Statement.CurrentTransformer, (st) =>
+          Effect.sync(() => {
+            const [text, params] = st.compile();
+            seen.push({ text: text.replace(/\s+/g, " "), params });
+            return st;
+          }),
+        ),
+      );
+      expect(got.rows.map((r) => [r.author.login, r.p50Secs])).toEqual([["ann", Option.some(60)]]);
+      const ranked = seen.filter((s) => s.text.includes("vals AS MATERIALIZED"));
+      expect(ranked.length).toBe(1);
+      for (const r of ranked) {
+        // The table once, the values after.
+        expect(r.text.match(/FROM exits/g)?.length).toBe(1);
+        // Of the thousand, only the repo with an exit of the window is bound.
+        expect(r.params.filter((p) => typeof p === "string" && p.startsWith("["))).toEqual([
+          JSON.stringify([A]),
+        ]);
+      }
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("percentilesReadTheirRanksFromTheBottom", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "o/a");
+      // 21 merged exits of 1 to 21 seconds: the median is the 11th, the 95th the 20th.
+      yield* (yield* Projection).apply(
+        Array.from({ length: 21 }, (_, i) =>
+          exit(A, i + 1, i + 1, "merged", {
+            summary: by("ann"),
+            enqueuedAt: T0 - HOUR - (i + 1) * 1000,
+            at: T0 - HOUR,
+          }),
+        ),
+      );
+      const all = (yield* history.exitStats(1, everything, 30, 0, T0)).rows.at(-1);
+      expect([all?.p50Secs, all?.p95Secs]).toEqual([Option.some(11), Option.some(20)]);
+      const dev = (yield* history.developerStats(1, everything, 30, T0)).rows[0];
+      expect([dev?.p50Secs, dev?.p95Secs]).toEqual([Option.some(11), Option.some(20)]);
     }).pipe(Effect.provide(Services)),
   );
 });

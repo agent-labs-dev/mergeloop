@@ -4,7 +4,7 @@
 import type { D1Client } from "@effect/sql-d1/D1Client";
 import * as D1 from "@effect/sql-d1/D1Client";
 import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
-import { InstanceDefaults, ModelProviders } from "@mergeloop/handlers";
+import { InstanceDefaults, ModelProviders, Stripe } from "@mergeloop/handlers";
 import { SECRET_KEY_ENV, Vault } from "@mergeloop/vault";
 import { Batch, primaryServices } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
@@ -46,7 +46,13 @@ export interface HandlerOptions {
  * isolate's own.
  */
 export const handlerServices = (options: HandlerOptions) =>
-  Layer.mergeAll(Auth.layer, InstanceDefaults.layerConfig, ModelProviders.notPorted).pipe(
+  Layer.mergeAll(
+    Auth.layer,
+    InstanceDefaults.layerConfig,
+    ModelProviders.notPorted,
+    // Billing is on where Stripe's bindings are set: the plan reads, Stripe's calls are 501.
+    Stripe.layerConfig,
+  ).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Seen.layerMemory,

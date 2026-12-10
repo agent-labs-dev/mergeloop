@@ -28,6 +28,21 @@ describe("Billing", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  it.effect("seatCountIsTheWorkspacesOwn", () =>
+    Effect.gen(function* () {
+      const b = yield* Billing;
+      expect(yield* b.seatCount(1)).toBe(0);
+      yield* b.addSeat(1, "bob", 5);
+      yield* b.addSeat(1, "Ada", 6);
+      yield* b.addSeat(2, "cy", 7);
+      expect([yield* b.seatCount(1), yield* b.seatCount(2), yield* b.seatCount(3)]).toEqual([
+        2, 1, 0,
+      ]);
+      yield* b.removeSeat(1, "bob");
+      expect(yield* b.seatCount(1)).toBe(1);
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aSeatIsTakenOnceAndFreed", () =>
     Effect.gen(function* () {
       const b = yield* Billing;

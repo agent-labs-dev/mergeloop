@@ -292,6 +292,42 @@ describe("the Worker's wiring", () => {
     ).toBe(409);
   });
 
+  const STRIPE = {
+    MERGELOOP_STRIPE_SECRET_KEY: "sk_test_PLANTED0stripe0key",
+    MERGELOOP_STRIPE_WEBHOOK_SECRET: "whsec_PLANTED0stripe0webhook",
+    MERGELOOP_STRIPE_PRICE: "price_1",
+  };
+
+  it("binds Stripe's three when all are set, as secrets but the price; none when none", () => {
+    const base = { MERGELOOP_PUBLIC_URL: "https://mergeloop.ai", MERGELOOP_SECRET_KEY: KEY };
+    const on = run(bindingsForStack(false), { ...base, ...STRIPE });
+    if (Result.isFailure(on)) throw new Error(String(on.failure));
+    expect(Redacted.isRedacted(on.success.MERGELOOP_STRIPE_SECRET_KEY)).toBe(true);
+    expect(Redacted.isRedacted(on.success.MERGELOOP_STRIPE_WEBHOOK_SECRET)).toBe(true);
+    expect(on.success.MERGELOOP_STRIPE_PRICE).toBe("price_1");
+    const off = run(bindingsForStack(false), base);
+    if (Result.isFailure(off)) throw new Error(String(off.failure));
+    expect(Object.keys(off.success).filter((k) => k.includes("STRIPE"))).toEqual([]);
+    // Some but not all: the deploy stops, as the Rust's start does.
+    const { MERGELOOP_STRIPE_PRICE: _, ...two } = STRIPE;
+    const partial = run(bindingsForStack(false), { ...base, ...two });
+    expect(Result.isFailure(partial)).toBe(true);
+    if (Result.isFailure(partial))
+      expect(String(partial.failure)).toContain("MERGELOOP_STRIPE_PRICE");
+  });
+
+  it("serves billing only when Stripe's bindings turn it on", async () => {
+    const hook = (env?: Record<string, string>) =>
+      (env === undefined ? serve() : serve({ env }))("/webhooks/stripe", "POST", {
+        headers: { "stripe-signature": "t=1,v1=00" },
+        body: "{}",
+      });
+    const off = await hook();
+    expect([off.status, await off.text()]).toEqual([404, "billing is off"]);
+    const on = await hook(STRIPE);
+    expect([on.status, await on.text()]).toEqual([501, "Not implemented yet: calling Stripe"]);
+  });
+
   it("binds the model providers as not ported: each call is 501", async () => {
     const providers = await Effect.runPromise(
       Effect.scoped(

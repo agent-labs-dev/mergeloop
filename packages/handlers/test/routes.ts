@@ -4,6 +4,7 @@ import { RoutesApi } from "@mergeloop/api/routes";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
+import { CURSOR_IN_PAGE, REPOS, WS2_CURSOR } from "./seed.ts";
 
 /** The key the walk's provider refuses. */
 export const REFUSED_KEY = "sk-the-provider-refuses-this";
@@ -302,6 +303,169 @@ export const ROUTES: ReadonlyArray<Route> = [
     path: "/api/w/1/settings/review",
     body: json(REVIEW),
     tool: { name: "set_review_settings", args: { workspace: 1, settings: REVIEW } },
+  },
+  {
+    group: "queue",
+    endpoint: "lanes",
+    method: "GET",
+    path: "/api/w/1/lanes",
+    tool: { name: "list_queue", args: { workspace: 1 } },
+  },
+  {
+    group: "queue",
+    endpoint: "openPulls",
+    method: "GET",
+    path: "/api/w/1/pulls",
+    tool: { name: "list_open_pulls", args: { workspace: 1 } },
+  },
+  {
+    group: "queue",
+    endpoint: "events",
+    method: "GET",
+    path: "/api/w/1/events?repo=o/r",
+    tool: { name: "list_events", args: { workspace: 1, repo: "o/r" } },
+  },
+  {
+    group: "queue",
+    endpoint: "events",
+    variant: "otherRepo",
+    method: "GET",
+    path: `/api/w/1/events?repo=${REPOS.other.name}`,
+    tool: { name: "list_events", args: { workspace: 1, repo: REPOS.other.name } },
+  },
+  {
+    group: "queue",
+    endpoint: "events",
+    variant: "unread",
+    method: "GET",
+    path: `/api/w/1/events?repo=${REPOS.unread.name}`,
+    tool: { name: "list_events", args: { workspace: 1, repo: REPOS.unread.name } },
+  },
+  {
+    group: "queue",
+    endpoint: "history",
+    method: "GET",
+    path: "/api/w/1/history?days=30",
+    tool: { name: "list_history", args: { workspace: 1, days: 30 } },
+  },
+  {
+    group: "queue",
+    endpoint: "history",
+    variant: "otherRepo",
+    method: "GET",
+    path: `/api/w/1/history?days=30&repo=${REPOS.other.name}`,
+    tool: { name: "list_history", args: { workspace: 1, days: 30, repo: REPOS.other.name } },
+  },
+  {
+    group: "queue",
+    endpoint: "history",
+    variant: "unread",
+    method: "GET",
+    path: `/api/w/1/history?days=30&repo=${REPOS.unread.name}`,
+    tool: { name: "list_history", args: { workspace: 1, days: 30, repo: REPOS.unread.name } },
+  },
+  {
+    group: "queue",
+    endpoint: "history",
+    variant: "cursor",
+    method: "GET",
+    path: `/api/w/1/history?days=30&before=${WS2_CURSOR}`,
+    tool: { name: "list_history", args: { workspace: 1, days: 30, before: WS2_CURSOR } },
+  },
+  // A second page, with each filter: none of its rows may fail the filter.
+  ...(
+    [
+      ["outcome", { outcome: "ejected" }],
+      ["author", { author: "bob" }],
+      ["repo", { repo: REPOS.other.name }],
+    ] as const
+  ).map(
+    ([variant, filter]): Route => ({
+      group: "queue",
+      endpoint: "history",
+      variant: `cursor+${variant}`,
+      method: "GET",
+      path: `/api/w/1/history?days=30&before=${CURSOR_IN_PAGE}&${new URLSearchParams(filter)}`,
+      tool: {
+        name: "list_history",
+        args: { workspace: 1, days: 30, before: CURSOR_IN_PAGE, ...filter },
+      },
+    }),
+  ),
+  {
+    group: "queue",
+    endpoint: "historyStats",
+    method: "GET",
+    path: "/api/w/1/history/stats?days=30",
+    tool: { name: "get_history_stats", args: { workspace: 1, days: 30 } },
+  },
+  {
+    group: "queue",
+    endpoint: "historyStats",
+    variant: "otherRepo",
+    method: "GET",
+    path: `/api/w/1/history/stats?days=30&repo=${REPOS.other.name}`,
+    tool: {
+      name: "get_history_stats",
+      args: { workspace: 1, days: 30, repo: REPOS.other.name },
+    },
+  },
+  {
+    group: "reviewStats",
+    endpoint: "reviewStats",
+    method: "GET",
+    path: "/api/w/1/history/review?days=30",
+    tool: { name: "get_review_stats", args: { workspace: 1, days: 30 } },
+  },
+  {
+    group: "reviewStats",
+    endpoint: "reviewStats",
+    variant: "otherRepo",
+    method: "GET",
+    path: `/api/w/1/history/review?days=30&repo=${REPOS.other.name}`,
+    tool: { name: "get_review_stats", args: { workspace: 1, days: 30, repo: REPOS.other.name } },
+  },
+  {
+    group: "billing",
+    endpoint: "billing",
+    method: "GET",
+    path: "/api/w/1/billing",
+    tool: { name: "get_billing", args: { workspace: 1 } },
+  },
+  {
+    group: "billing",
+    endpoint: "checkout",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+  },
+  {
+    group: "billing",
+    endpoint: "portal",
+    method: "POST",
+    path: "/api/w/1/billing/portal",
+    tool: { name: "open_billing_portal", args: { workspace: 1 } },
+  },
+  {
+    group: "billing",
+    endpoint: "freeSeat",
+    method: "DELETE",
+    path: "/api/w/1/billing/seats/ada",
+    tool: { name: "free_seat", args: { workspace: 1, login: "ada" } },
+  },
+  {
+    group: "webhooks",
+    endpoint: "github",
+    method: "POST",
+    path: "/webhooks/github",
+    body: json({ zen: "walk" }),
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.updated", data: { object: { id: "sub_1" } } }),
   },
 ];
 

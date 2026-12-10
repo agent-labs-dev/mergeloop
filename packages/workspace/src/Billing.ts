@@ -85,6 +85,8 @@ export class Billing extends Context.Service<
       limit: number,
       after: Option.Option<string>,
     ) => Effect.Effect<Page<string, string>, StoreError>;
+    /** How many seats the workspace has: one statement. */
+    readonly seatCount: (installationId: number) => Effect.Effect<number, StoreError>;
     /**
      * The live subscriptions whose quantity is not their seats, at least one, by installation,
      * up to `limit` after the installation `after`.
@@ -165,6 +167,12 @@ export class Billing extends Context.Service<
             WHERE installation_id = ${installationId} AND login = ${login} RETURNING login`.pipe(
             Effect.map((rows) => rows.length === 1),
             wrap("remove seat"),
+          ),
+        seatCount: (installationId) =>
+          sql<{ n: number }>`SELECT count(*) AS n FROM seats
+            WHERE installation_id = ${installationId}`.pipe(
+            Effect.map((rows) => rows[0]?.n ?? 0),
+            wrap("count seats"),
           ),
         // GitHub logins are ASCII, where SQLite's `lower` and Postgres's agree.
         seats: (installationId, limit, after) =>

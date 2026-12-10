@@ -1,7 +1,8 @@
 // The Worker's routes: every route of `RoutesApi`, and the dev routes on a dev stack.
 //
 // What it answers today: the probe, the dev routes, MCP's protocol, and `@mergeloop/handlers`'
-// groups: sessions and sign-in with first-run setup, the OAuth server, the workspace's settings.
+// groups: sessions and sign-in with first-run setup, the OAuth server, the workspace's settings,
+// the queue's history and statistics, the workspace's plan and Stripe's webhook.
 // Every other route's port answers 501 until its ticket lands (`notImplementedExcept`). Who calls
 // comes from `Auth` over the Worker's sessions (`callersFromAuth`): the route's caller and MCP's
 // bearer together, the caller's check on the request's one clock.

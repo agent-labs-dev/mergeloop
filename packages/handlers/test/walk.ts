@@ -25,6 +25,7 @@ import {
   type Route,
   TOKENS,
 } from "./routes.ts";
+import { CURSOR_IN_PAGE, leaked, seedHistory } from "./seed.ts";
 import {
   type Answer,
   type AppOptions,
@@ -92,6 +93,79 @@ const signedIn = (a: Answer): boolean | undefined => {
   }
 };
 
+/** The answer's JSON, or `undefined` when it is none. */
+const jsonOf = (a: Answer): unknown => {
+  try {
+    return JSON.parse(a.text) as unknown;
+  } catch {
+    return undefined;
+  }
+};
+
+/** `workspaceRule(200)`, the user's view also holding what `view` asks of it. */
+const readRule = (
+  rust: string,
+  view: (json: unknown) => string | undefined,
+  extra: Partial<Record<Kind, number>> = {},
+): Rule => {
+  const base = workspaceRule(200);
+  return {
+    rust,
+    status: { ...base.status, ...extra },
+    holds: (kind, a) => {
+      const why = base.holds?.(kind, a);
+      if (why !== undefined || a.status !== 200) return why;
+      const json = jsonOf(a);
+      try {
+        return view(json);
+      } catch {
+        return `not the view: ${a.text.slice(0, 80)}`;
+      }
+    },
+  };
+};
+
+type ExitsPage = { exits: Array<{ repo: string; id: number }>; next: number | null };
+
+/** A page of the readable repo's exits, full, with the cursor to the next. */
+const fullPage = (j: unknown) => {
+  const p = j as ExitsPage;
+  if (p.exits.length !== 50) return `a page of ${p.exits.length}, not 50`;
+  if (p.exits.some((e) => e.repo !== "o/r")) return "an exit of a repo the user cannot read";
+  if (p.next !== p.exits.at(-1)?.id) return `next ${p.next}, not the page's last id`;
+  return undefined;
+};
+
+/** A page below the cursor whose every row passes `keep`, and which holds some. */
+const filtered = (keep: (e: Record<string, unknown>) => boolean) => (j: unknown) => {
+  const p = j as { exits: Array<Record<string, unknown>> };
+  if (p.exits.length === 0) return "an empty second page";
+  if (p.exits.some((e) => (e.id as number) >= CURSOR_IN_PAGE))
+    return "a row at or above the cursor";
+  return p.exits.every(keep) ? undefined : "a row the filter would drop";
+};
+
+const emptyPage = (j: unknown) =>
+  JSON.stringify(j) === '{"exits":[],"next":null}' ? undefined : "another repo's exits";
+
+/** As `caller.repo(id, repo)`: a user who reads it, or a token whose repo is the workspace's. */
+const eventsRule = (ok: number): Rule => ({
+  rust: "Caller, repo_name, then caller.repo(id, repo): a token that reads the repo goes on; then 501 here",
+  status: { none: 401, setup: 401, user: ok, other: 404, token: ok },
+});
+
+/** A route not ported here: whatever it is called by, past the caller, 501 as before. */
+const notPorted = (status: Readonly<Record<Kind, number>>): Rule => ({
+  rust: "not in this slice: 501 past the middleware, as every unported route",
+  status,
+});
+
+/** `caller.workspace(id)` then billing on, then Stripe: 501 here. */
+const stripeRule = (rust: string): Rule => ({
+  rust,
+  status: { none: 401, setup: 401, user: 501, other: 404, token: 403 },
+});
+
 export const RULES: Readonly<Record<string, Rule>> = {
   "auth.session": {
     rust: "no Caller: the view of whatever session the request holds; a token or a setup session is no user",
@@ -154,6 +228,75 @@ export const RULES: Readonly<Record<string, Rule>> = {
   "settings.pollChatgptLogin": workspaceRule(200),
   "reviewSettings.reviewSettings": workspaceRule(200),
   "reviewSettings.setReviewSettings": workspaceRule(200),
+  "queue.lanes": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
+  "queue.openPulls": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
+  "queue.events": eventsRule(501),
+  "queue.events/otherRepo": eventsRule(404),
+  "queue.events/unread": {
+    ...eventsRule(404),
+    // A token reads `o/secret` on GitHub, so it goes on: as the Rust's, to its events.
+    status: { none: 401, setup: 401, user: 404, other: 404, token: 404 },
+  },
+  "queue.history": readRule(
+    "Caller, caller.workspace_repos(id): a user's, of the repos they read",
+    fullPage,
+  ),
+  "queue.history/otherRepo": readRule(
+    "as history: another installation's repo is no repo here",
+    emptyPage,
+  ),
+  "queue.history/unread": readRule("as history: a repo the user cannot read is none", emptyPage),
+  "queue.history/cursor": readRule(
+    "as history: a cursor is a position, so another workspace's pages this one's",
+    fullPage,
+  ),
+  "queue.history/cursor+outcome": readRule(
+    "as history: a second page keeps the filter",
+    filtered((e) => e.outcome === "ejected"),
+  ),
+  "queue.history/cursor+author": readRule(
+    "as history: a second page keeps the filter",
+    filtered((e) => (e.author as { login: string } | null)?.login === "bob"),
+  ),
+  "queue.history/cursor+repo": readRule(
+    "as history: a second page keeps the filter, another installation's repo none",
+    emptyPage,
+  ),
+  "queue.historyStats": readRule("as history", (j) => {
+    const v = j as { current: Array<{ repo: string | null; merged: number }> };
+    const repos = v.current.map((c) => c.repo);
+    return JSON.stringify(repos) === '["o/r",null]' ? undefined : `repos ${JSON.stringify(repos)}`;
+  }),
+  "queue.historyStats/otherRepo": readRule("as history", (j) => {
+    const v = j as { developers: Array<unknown>; steps: Array<unknown>; llms: Array<unknown> };
+    return v.developers.length + v.steps.length + v.llms.length === 0
+      ? undefined
+      : "another installation's repo's numbers";
+  }),
+  "reviewStats.reviewStats": readRule("as history", (j) =>
+    (j as { prs: number }).prs === 3 ? undefined : `prs ${(j as { prs: number }).prs}, not 3`,
+  ),
+  "reviewStats.reviewStats/otherRepo": readRule("as history", (j) =>
+    (j as { prs: number }).prs === 0 ? undefined : "another installation's reviews",
+  ),
+  "billing.billing": readRule("Caller, caller.workspace(id), then the plan", (j) => {
+    const v = j as { access: string; seats: Array<string>; manageable: boolean };
+    return JSON.stringify([v.access, v.seats, v.manageable]) === '["ended",["ada","bob"],true]'
+      ? undefined
+      : `the plan ${JSON.stringify(v)}`;
+  }),
+  "billing.checkout": stripeRule("caller.workspace(id), billing on, the account, then Stripe"),
+  "billing.portal": stripeRule("caller.workspace(id), billing on, a customer, then Stripe"),
+  "billing.freeSeat": readRule("caller.workspace(id), billing on, then the seat", (j) =>
+    JSON.stringify((j as { seats: Array<string> }).seats) === '["bob"]'
+      ? undefined
+      : "not ada's seat freed",
+  ),
+  "webhooks.github": notPorted(all(501)),
+  "webhooks.stripe": {
+    rust: "no Caller: billing on, then Stripe's signature: 501 here",
+    status: all(501),
+  },
 };
 
 /**
@@ -204,6 +347,7 @@ export const seed = Effect.gen(function* () {
     yield* settings.set(id, "repo_defaults", RepoConfig.workspaceFromSettings(INSTANCE), T0);
     yield* settings.set(id, "review", ReviewSettings.DEFAULT_SETTINGS, T0);
   }
+  yield* seedHistory;
   return new URL(asked.page, "http://x").searchParams.get("request") ?? "";
 });
 
@@ -361,6 +505,10 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
         `${key} as ${kind}: cacheable (${answer.headers["cache-control"] ?? "no Cache-Control"})`,
       );
     }
+    // A refusal may echo what the request named, as `No repo o2/…`: only what it did not is a leak.
+    const asked = `${route.path} ${route.body?.text ?? ""}`;
+    const seen = leaked(answer.text).filter((m) => !leaked(asked).includes(m));
+    if (seen.length > 0) out.push(`${key} as ${kind}: holds ${seen.join(", ")}`);
     const others = changed(rowsOf(before, OTHER_WORKSPACE), rowsOf(after, OTHER_WORKSPACE));
     if (others.length > 0) {
       out.push(`${key} as ${kind}: changed the other workspace's ${others.join(", ")}`);

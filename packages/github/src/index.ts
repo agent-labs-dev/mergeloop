@@ -22,3 +22,4 @@ export {
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";
+export * as User from "./user/index.ts";

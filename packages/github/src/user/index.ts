@@ -4,4 +4,5 @@ export * from "./asUser.ts";
 export * from "./errors.ts";
 export * from "./installation.ts";
 export * from "./setup.ts";
+export * from "./timeout.ts";
 export * from "./token.ts";

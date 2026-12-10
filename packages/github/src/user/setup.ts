@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { API, isSuccess, sendText, USER_AGENT } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
+import { withUserTimeout } from "./timeout.ts";
 
 /** GitHub's site, where a user signs in and an App is created. */
 export const WEB = "https://github.com";
@@ -198,7 +199,9 @@ export const convertManifest = (
       }),
       HttpClientRequest.setBody(HttpBody.empty),
     );
-    const sent = yield* sendText(client, what, Effect.succeed(request), { retries: false });
+    const sent = yield* sendText(client, what, Effect.succeed(request), { retries: false }).pipe(
+      withUserTimeout(what),
+    );
     if (!isSuccess(sent.status)) {
       return yield* new GitHubFailed({
         reason: `GitHub did not convert the manifest code: ${sent.status}`,

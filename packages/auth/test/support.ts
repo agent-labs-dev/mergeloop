@@ -7,7 +7,9 @@ import { User } from "@mergeloop/github";
 import { Vault, type VaultShape } from "@mergeloop/vault";
 import { Batch, migrate, primaryServices, type Session, Sessions } from "@mergeloop/workspace";
 import * as ConfigProvider from "effect/ConfigProvider";
+import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -59,6 +61,12 @@ export interface Options {
   readonly publicUrl?: string;
   /** `MERGELOOP_SETUP_TOKEN`, as the deploy sets it. Unset by default: setup is off. */
   readonly setupToken?: string;
+  /** How long GitHub takes to answer a request to `url`, in ms of the test clock. Default: 0. */
+  readonly delayMs?: (method: string, url: string) => number;
+  /** Wraps the session store the flows see: to show them a read as another request left it. */
+  readonly sessions?: (
+    sessions: Context.Service.Shape<typeof Sessions>,
+  ) => Context.Service.Shape<typeof Sessions>;
   /** Wraps the vault the flows see: to show them a store as another isolate left it. */
   readonly vault?: (vault: VaultShape) => VaultShape;
   readonly pricing?: PricingView;
@@ -77,7 +85,29 @@ export const world = (options: Options = {}) => {
     Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
   );
   const db = Layer.effectDiscard(migrate).pipe(Layer.provideMerge(sqlite));
-  const stores = primaryServices.pipe(Layer.provideMerge(db));
+  const realStores = primaryServices.pipe(Layer.provideMerge(db));
+  const wrapSessions = options.sessions;
+  const stores =
+    wrapSessions === undefined
+      ? realStores
+      : Layer.effect(Sessions, Effect.map(Sessions, wrapSessions)).pipe(
+          Layer.provideMerge(realStores),
+        );
+  const delay = options.delayMs;
+  const http =
+    delay === undefined
+      ? fake.http
+      : Layer.effect(
+          HttpClient.HttpClient,
+          Effect.map(HttpClient.HttpClient, (inner) =>
+            HttpClient.make((request) =>
+              Effect.andThen(
+                Effect.sleep(delay(request.method, request.url)),
+                inner.execute(request),
+              ),
+            ),
+          ),
+        ).pipe(Layer.provide(fake.http));
   const real = Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provideMerge(stores));
   const wrap = options.vault;
   const vault =
@@ -98,7 +128,7 @@ export const world = (options: Options = {}) => {
       ...(hosted === false ? {} : { hostedApp: hosted }),
       ...(options.pricing === undefined ? {} : { pricing: options.pricing }),
     }),
-    fake.http,
+    http,
   ).pipe(Layer.provideMerge(vault));
   // Fresh: a world nested in another builds its own `Auth` and `Seen`, not the outer's.
   const layer = Layer.fresh(Auth.layer).pipe(

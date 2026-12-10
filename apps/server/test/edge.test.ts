@@ -12,7 +12,14 @@ import { describe, expect, it, vi } from "vitest";
 import { devApp } from "../src/DevApi.ts";
 import { oneAtATime } from "../src/Mount.ts";
 import { AFTER_DELIVERY } from "../src/Runs.ts";
-import { BODY_BYTES_IN_FLIGHT, Drain, REQUEST_BUDGET, Refused, readBody } from "../src/Webhooks.ts";
+import {
+  BODY_BYTES_IN_FLIGHT,
+  Drain,
+  REQUEST_BUDGET,
+  Refused,
+  readBody,
+  SMALL_CHUNK,
+} from "../src/Webhooks.ts";
 import { makeWorld, type Options, SECRET, T0, type World } from "./mount/harness.ts";
 import { body, TARGETS } from "./mount/walk.ts";
 
@@ -469,5 +476,35 @@ describe("readBody, at the isolate's bound", () => {
       Effect.flip(readBody(chunks(...Array(25).fill(MiB), 1), undefined, roomy(), { bytes: 0 })),
     );
     expect(refused instanceof Refused && refused.status).toBe(413);
+  });
+
+  it("gives back the bytes in the order they came, whatever sizes they came in", async () => {
+    // Small chunks are copied into blocks and large ones kept: the two kinds interleaved, a
+    // block filled and passed, a small chunk last, and a body of small chunks alone.
+    for (const sizes of [
+      [1, SMALL_CHUNK, 3, SMALL_CHUNK + 7, 2],
+      [...Array<number>(3000).fill(1), SMALL_CHUNK, 500, 500, 500],
+      [SMALL_CHUNK - 1, SMALL_CHUNK - 1, 1],
+      [5],
+    ]) {
+      let next = 0;
+      const parts = sizes.map((n) => Uint8Array.from({ length: n }, () => next++ % 251));
+      const sent = new Request("http://test/", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            for (const p of parts) controller.enqueue(p);
+            controller.close();
+          },
+        }),
+        duplex: "half",
+      } as RequestInit);
+      const total = sizes.reduce((a, b) => a + b, 0);
+      const taken = { bytes: 0 };
+      const body = await Effect.runPromise(readBody(sent, total, { bytes: 0 }, taken));
+      expect(taken.bytes).toBe(total);
+      expect(body.length).toBe(total);
+      expect(body.every((b, i) => b === i % 251)).toBe(true);
+    }
   });
 });

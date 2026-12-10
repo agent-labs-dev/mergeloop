@@ -5,10 +5,12 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
-import { ApiLive, publicUrlAtRuntime } from "../src/Http.ts";
+import { ApiLive } from "../src/Http.ts";
+import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
 import { Workspaces } from "../src/Workspaces.ts";
@@ -80,15 +82,32 @@ describe("system", () => {
 });
 
 describe("the public URL", () => {
-  it("is MERGELOOP_PUBLIC_URL without its trailing slashes, else the Rust's default", () => {
-    const read = (env: Record<string, string>) =>
-      Effect.runSync(
-        Effect.gen(function* () {
-          return yield* publicUrlAtRuntime;
-        }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
-      );
-    expect(read({ MERGELOOP_PUBLIC_URL: "https://mergeloop.ai//" })).toBe("https://mergeloop.ai");
-    expect(read({})).toBe("http://localhost:8080");
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+
+  it("is MERGELOOP_PUBLIC_URL without its trailing slashes", () => {
+    const set = { MERGELOOP_PUBLIC_URL: "https://mergeloop.ai//" };
+    expect(run(publicUrlForStack(false), set)).toEqual(Result.succeed("https://mergeloop.ai"));
+    expect(run(publicUrlAtRuntime, set)).toEqual(Result.succeed("https://mergeloop.ai"));
+  });
+
+  it("defaults to localhost on a dev stack alone", () => {
+    expect(run(publicUrlForStack(true), {})).toEqual(Result.succeed("http://localhost:8080"));
+  });
+
+  it("unset outside dev, stops the plan and the Worker, saying what to set", () => {
+    for (const effect of [publicUrlForStack(false), publicUrlAtRuntime]) {
+      const result = run(effect, {});
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure._tag).toBe("ConfigError");
+        expect(result.failure.message).toContain("MERGELOOP_PUBLIC_URL is not set");
+      }
+    }
   });
 });
 
@@ -162,6 +181,8 @@ describe("dev routes", () => {
     const get = serve({ devRoutes: true });
     expect((await get("/api/dev/installations/1/repos/a%2Fb/c/queue")).status).toBe(400);
     expect((await get("/api/dev/installations/0/repos/a/b/queue")).status).toBe(400);
+    // Digits only: the queue's key is made of them, so `+1` and `1` would name one actor.
+    expect((await get("/api/dev/installations/+1/repos/a/b/queue")).status).toBe(400);
   });
 
   it("answer 503 when the queue actor is unavailable", async () => {

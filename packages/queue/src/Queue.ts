@@ -142,6 +142,13 @@ export class Queue extends Context.Service<
       label: string,
       at: number,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * A repo admin renamed or deleted labels, as GitHub's `label` webhook tells (`edited` with a
+     * new name: the old name and the new; `deleted`: the name). GitHub sends no `unlabeled` or
+     * `labeled` for it, and a PR's past events take the label's new name: so no pin of any of
+     * `names` stands after it, on any PR. In one transaction, with a wakeup; no call to GitHub.
+     */
+    readonly labelChanged: (names: ReadonlyArray<string>) => Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
@@ -336,6 +343,17 @@ export class Queue extends Context.Service<
                       // so (no head), and a fork of it is dropped for it, never merged.
                       yield* store.setLabelHead(pr, label, "", at);
                     }
+                  }
+                  yield* q.armBy(WAKE, now);
+                }),
+              ),
+            ),
+          labelChanged: (names) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              store.transaction(
+                Effect.gen(function* () {
+                  for (const name of names) {
+                    if (!RepoConfig.isRetryMark(name)) yield* store.clearLabel(name);
                   }
                   yield* q.armBy(WAKE, now);
                 }),

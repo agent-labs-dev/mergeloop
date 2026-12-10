@@ -78,6 +78,8 @@ describe("RepoStore", () => {
       ]);
       yield* store.clearLabelHead(7, "mp");
       expect(yield* store.labelHead(7, "mp")).toEqual(Option.none());
+      yield* store.clearLabel("mp");
+      expect(yield* store.labelHead(8, "mp")).toEqual(Option.none());
       expect(yield* store.labelHead(7, "retry-checks:failed")).toEqual(Option.some("x"));
     }).pipe(Effect.provide(Stores)),
   );

@@ -613,6 +613,11 @@ export class Run {
     );
   }
 
+  /** GitHub's `label` webhook: a repo admin renamed `names[0]` to `names[1]`, or deleted it. */
+  labelChanged(names: ReadonlyArray<string>) {
+    return Effect.flatMap(Queue, (queue) => this.entry(queue.labelChanged(names)));
+  }
+
   /** GitHub's `unlabeled` webhook: `label` came off PR `pr`, at `at`, by default its last time. */
   unlabeled(pr: PrNumber, label: string = TRIGGER, at?: number) {
     const self = this;

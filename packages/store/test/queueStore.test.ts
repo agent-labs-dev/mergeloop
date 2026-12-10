@@ -3,7 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { QueueStore } from "../src/QueueStore.ts";
+import { FORK_FAILURES, QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { Stores, T0 } from "./support.ts";
 
@@ -218,6 +218,21 @@ describe("QueueStore", () => {
       yield* q.clearFailing("main", 1);
       expect(yield* q.failingSince("main", 1)).toEqual(Option.none());
       expect(yield* q.pruneFailing(T0 + 101)).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aForksFailuresAreListedAndNeverPrunedByAge", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.noteFailing(FORK_FAILURES, 1, T0);
+      yield* q.noteFailing(FORK_FAILURES, 2, T0 + 5);
+      yield* q.noteFailing("main", 3, T0);
+      expect(yield* q.failingUnder(FORK_FAILURES)).toEqual([
+        { pr: 1, since: T0 },
+        { pr: 2, since: T0 + 5 },
+      ]);
+      expect(yield* q.pruneFailing(T0 + 1_000)).toBe(1);
+      expect(yield* q.failingSince(FORK_FAILURES, 1)).toEqual(Option.some(T0));
     }).pipe(Effect.provide(Stores)),
   );
 

@@ -92,6 +92,12 @@ const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
     };
   });
 
+/**
+ * The key a fork PR's own failures are counted under, in place of a trunk: one count a PR, on
+ * whichever trunk it fails, which only its leaving the queue clears. `:` is in no branch name.
+ */
+export const FORK_FAILURES = ":fork";
+
 export class QueueStore extends Context.Service<
   QueueStore,
   {
@@ -178,6 +184,11 @@ export class QueueStore extends Context.Service<
     ) => Effect.Effect<void, StoreError>;
     readonly clearFailing: (trunk: string, pr: number) => Effect.Effect<void, StoreError>;
     /** Deletes the failures first seen before `before`, of jobs long gone: how many. */
+    /** Each PR's failing since, under `trunk`, by PR. */
+    readonly failingUnder: (
+      trunk: string,
+    ) => Effect.Effect<ReadonlyArray<{ readonly pr: number; readonly since: number }>, StoreError>;
+    /** Forgets each failure noted before `before`, but a fork's (`FORK_FAILURES`). */
     readonly pruneFailing: (before: number) => Effect.Effect<number, StoreError>;
 
     /** The id of the status comment on PR `pr`, once it exists. */
@@ -374,8 +385,15 @@ export class QueueStore extends Context.Service<
             Effect.asVoid,
             wrap("clear a failing job"),
           ),
+        failingUnder: (trunk) =>
+          sql<{ pr: number; since: number }>`SELECT pr, since FROM job_errors
+            WHERE trunk = ${trunk} ORDER BY pr`.pipe(
+            Effect.map((rows) => rows.map((r) => ({ pr: r.pr, since: r.since }))),
+            wrap("read failing jobs"),
+          ),
         pruneFailing: (before) =>
-          sql<{ pr: number }>`DELETE FROM job_errors WHERE since < ${before} RETURNING pr`.pipe(
+          sql<{ pr: number }>`DELETE FROM job_errors WHERE since < ${before}
+            AND trunk != ${FORK_FAILURES} RETURNING pr`.pipe(
             Effect.map((rows) => rows.length),
             wrap("prune failing jobs"),
           ),

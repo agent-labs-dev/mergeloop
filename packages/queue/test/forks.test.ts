@@ -784,8 +784,9 @@ describe("a fork PR's rules", () => {
     );
   });
 
-  // Rust: an author who turns edits off between the hold and the push fails the job's publish,
-  // an error outside the PR: the job runs again, and the next pass holds it.
+  // Rust: an author who turns edits off between the hold and the push fails the job's publish.
+  // Here it counts on the fork's own bound (`ForkRefused`); the job runs again, and the next pass
+  // holds it.
   it.effect("aRebaseTheQueueMayNotPushToTheForkHoldsItAtTheNextPass", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -805,7 +806,7 @@ describe("a fork PR's rules", () => {
         };
         const failed = yield* run.tryTick();
         const error = Result.isFailure(failed) ? (failed.failure as StepFailed).failure : undefined;
-        expect(error?._tag).toBe("JobFailed");
+        expect(error?._tag).toBe("ForkRefused");
         expect(yield* run.lane()).toEqual([[1, "Active"]]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();

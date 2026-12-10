@@ -199,6 +199,8 @@ export class RepoStore extends Context.Service<
       pr: PrNumber,
       label: string,
     ) => Effect.Effect<Option.Option<string>, StoreError>;
+    /** Forgets every PR's head under `label`. */
+    readonly clearLabel: (label: string) => Effect.Effect<void, StoreError>;
     /** Forgets PR `pr`'s head under `label`. */
     readonly clearLabelHead: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
     /** Every label head, retry marks too, and when its labelling was, by PR. */
@@ -419,6 +421,11 @@ export class RepoStore extends Context.Service<
               Option.map(option(rows[0]), (r) => ({ head: r.head_sha, at: r.labelled_at })),
             ),
             wrap("read label head"),
+          ),
+        clearLabel: (label) =>
+          sql`DELETE FROM label_heads WHERE label = ${label}`.pipe(
+            Effect.asVoid,
+            wrap("clear a label's heads"),
           ),
         clearLabelHead: (pr, label) =>
           sql`DELETE FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(

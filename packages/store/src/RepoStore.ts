@@ -180,7 +180,12 @@ export class RepoStore extends Context.Service<
       prs: ReadonlyArray<PrNumber>,
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
 
-    /** A fork PR's head when `label` went on it, as the `labeled` webhook told. */
+    /**
+     * A fork PR's head when `label` went on it, as the `labeled` webhook told: what the queue
+     * merges, if it merges it, and cannot read back from GitHub, so nothing else evicts it; one
+     * row per PR and label. Deliveries come in no order, so an older labeling can replace a newer
+     * one: the queue checks it against its own read of the PR.
+     */
     readonly setLabelHead: (
       pr: PrNumber,
       label: string,

@@ -5,7 +5,7 @@ import * as Exit from "effect/Exit";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TABLE_COLUMNS } from "../src/internal.ts";
-import { migrate, migrateWith, REPO_STORE_DDL } from "../src/Migrations.ts";
+import { HEARD_DDL, migrate, migrateWith, REPO_STORE_DDL } from "../src/Migrations.ts";
 import { DO_MAX_STATEMENT_BYTES, exec, Sqlite, seen } from "./support.ts";
 
 /** A migration of one statement. */
@@ -27,7 +27,10 @@ const many = (n: number) =>
 describe("Migrations", () => {
   it.effect("applyOnceAndAgainSafely", () =>
     Effect.gen(function* () {
-      expect(yield* migrate).toEqual([[1, "repo_store"]]);
+      expect(yield* migrate).toEqual([
+        [1, "repo_store"],
+        [2, "heard"],
+      ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
         "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -40,6 +43,8 @@ describe("Migrations", () => {
         "gh_repo_reads",
         "gh_value_prefixes",
         "gh_values",
+        "heard_deliveries",
+        "heard_facts",
         "label_heads",
         "lanes",
         "meta",
@@ -132,7 +137,9 @@ describe("Migrations", () => {
   );
 
   it("haveNoStatementNearTheStatementLimit", () => {
-    const widest = Math.max(...REPO_STORE_DDL.map((d) => new TextEncoder().encode(d).length));
+    const widest = Math.max(
+      ...[...REPO_STORE_DDL, ...HEARD_DDL].map((d) => new TextEncoder().encode(d).length),
+    );
     expect(widest).toBeLessThan(DO_MAX_STATEMENT_BYTES / 10);
   });
 

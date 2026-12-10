@@ -443,6 +443,12 @@ const scenarios: ReadonlyArray<Scenario> = [
           [1, "ejected"],
           [2, "ejected"],
         ]);
+        // Every layer's retry mark, at the head its checks failed on.
+        const store = yield* RepoStore;
+        for (const n of [1, 2]) {
+          const mark = yield* store.labelHead(n, `retry-checks:${FAILED}`);
+          expect(mark).toEqual(Option.some(`pr-${n}-r1`));
+        }
       }),
     gap: ejectedReadAsCancelled([1, 2]),
   },

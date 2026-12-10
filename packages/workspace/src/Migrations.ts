@@ -356,12 +356,22 @@ export const REREADS_STATE_DDL: ReadonlyArray<string> = [
     WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))`,
 ];
 
+/**
+ * Round three of discovery: an installation's streak of 404s is one App's (`gone_app`), and what
+ * a 404 retired is remembered (`retired_at`), for the next sighting to bring back.
+ */
+export const REREADS_STREAK_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE installation_states ADD COLUMN gone_app INTEGER",
+  "ALTER TABLE installation_states ADD COLUMN retired_at INTEGER",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
   "2_redelivery_rotation": REDELIVERY_ROTATION_DDL,
   "3_rereads": REREADS_DDL,
   "4_reread_state": REREADS_STATE_DDL,
+  "5_reread_streak": REREADS_STREAK_DDL,
 };
 
 /**

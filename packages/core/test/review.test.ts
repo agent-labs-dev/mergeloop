@@ -484,15 +484,17 @@ describe("review", () => {
     // A combining mark is a `char` of its own: the cut may fall between it and its base.
     expect(R.clip("éé", 3)).toBe("é…");
     expect(R.clip("éé", 4)).toBe("éé");
-    // Release Rust wraps `max - 1` at 0.
+    // Nothing fits in 0. On purpose not the Rust, whose `max - 1` underflows there.
     expect(R.clip("", 0)).toBe("");
-    expect(R.clip("ab", 0)).toBe("ab…");
+    expect(R.clip("ab", 0)).toBe("");
     expect(R.clip("x".repeat(400), R.TITLE_CHARS)).toBe(`${"x".repeat(299)}…`);
   });
 
   it("threadTitleTrimsAsRustDoesAndFoldsDashes", () => {
     expect(R.threadTitle("  The --Lock-- Races\n")).toBe("the -lock- races");
-    expect(R.threadTitle("a---b")).toBe("a--b");
+    // Every run of dashes folds to one. On purpose not the Rust, which gave `a--b` here.
+    expect(R.threadTitle("a---b")).toBe("a-b");
+    expect(R.threadTitle("a ----> b")).toBe("a -> b");
     // U+0085 is Rust whitespace, U+FEFF is not; JavaScript's `trim` has them the other way.
     expect(R.threadTitle("\u0085Title\u0085")).toBe("title");
     expect(R.threadTitle("﻿Title")).toBe("﻿title");
@@ -519,11 +521,20 @@ describe("review", () => {
     expect(R.REPLY_MARKS).toEqual(["<!-- mergeloop-reply -->", "<!-- mergepatrol-reply -->"]);
   });
 
-  it("titledFoldsOnlyAsciiCaseAndTrimsRustWhitespace", () => {
+  it("aTitleWithAnArrowOfDashesReadsBackFromItsThread", () => {
+    const title = "Retry loop ---> never ends";
+    const comment = `<!-- mergeloop-finding: ${R.threadTitle(title)} -->\nbody`;
+    expect(R.findingTitle(comment)).toEqual(Option.some(R.threadTitle(title)));
+    expect(R.titled({ ...finding("other", 90, "change"), title }, title)).toBe(true);
+  });
+
+  it("titledFoldsCaseAsThreadTitleDoesAndTrimsRustWhitespace", () => {
     const f = { ...finding("other", 90, "change"), title: "Straße Ü" };
     expect(R.titled(f, " STRAßE Ü\u0085")).toBe(true);
-    // Only ASCII folds: `ü` is not `Ü`, `SS` is not `ß`.
-    expect(R.titled(f, "straße ü")).toBe(false);
+    // Full Unicode lowering, as `threadTitle`. On purpose not the Rust, which folded ASCII only.
+    expect(R.titled(f, "straße ü")).toBe(true);
+    expect(R.threadTitle("Straße Ü")).toBe(R.threadTitle("straße ü"));
+    // Lowering is not case folding: `SS` is still not `ß`.
     expect(R.titled(f, "STRASSE Ü")).toBe(false);
     expect(R.titled(f, "﻿Straße Ü")).toBe(false);
   });
@@ -554,6 +565,20 @@ describe("review", () => {
       R.issueUrl({ ...f, title: "\u{1F41B}".repeat(81), finding: "x".repeat(2000) }, repo, 1),
     );
     expect(long).toContain(`title=${"%F0%9F%90%9B".repeat(80)}&body=Found`);
+  });
+
+  it("twoFindingsWithALineAndNoFileMergeByTitle", () => {
+    // A line counts only with its file. On purpose not the Rust, which never merged these.
+    const f = (id: string, line: number): R.Finding => ({
+      ...finding("other", 90, "change"),
+      id,
+      title: "The lock races",
+      line: Option.some(line),
+    });
+    expect(R.mergeReviews([[f("a", 10)], [f("b", 400)]]).length).toBe(1);
+    // With files, lines far apart are still two issues.
+    const placed = (id: string, line: number) => ({ ...f(id, line), file: Option.some("a.rs") });
+    expect(R.mergeReviews([[placed("a", 10)], [placed("b", 400)]]).length).toBe(2);
   });
 
   it("aCapKeepsTiesInTheOrderFound", () => {

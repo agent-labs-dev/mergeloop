@@ -1,0 +1,696 @@
+// Ported from the tests in `crates/store/src/review.rs` and `crates/store/tests/repeated_outcomes.rs`.
+import { describe, expect, it } from "@effect/vitest";
+import { Review, type ReviewStatus } from "@mergeloop/core";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import {
+  asks,
+  type ReviewAnswers,
+  type ReviewDone,
+  type ReviewRecord,
+  ReviewStore,
+} from "../src/ReviewStore.ts";
+import { DAY, exec, HOUR, Stores, T0 } from "./support.ts";
+
+const STALE = 600_000;
+
+/** A clock that moves on a millisecond at each reading, as Postgres's `now()` does between calls. */
+const clock = () => {
+  let t = T0;
+  return () => {
+    t += 1;
+    return t;
+  };
+};
+
+const decodeJudged = Schema.decodeUnknownSync(Review.Judged);
+
+const judged = (id: string, asked: boolean, overrides: Record<string, unknown> = {}) =>
+  decodeJudged({
+    id,
+    kind: "security",
+    title: "t",
+    file: "a.rs",
+    line: 3,
+    confidence: 60,
+    lean: "fine",
+    finding: "f",
+    unsure: "u",
+    checked: ["c"],
+    would_clear: "w",
+    suggestion: "s",
+    evidence: { command: "cargo test", failed: true },
+    asked,
+    bar: 90,
+    ...overrides,
+  });
+
+const done = (
+  status: ReviewStatus.ReviewStatus,
+  findings: ReadonlyArray<Review.Judged> = [],
+  overrides: Partial<ReviewDone> = {},
+): ReviewDone => ({
+  status,
+  error: Option.none(),
+  refused: false,
+  ranOut: Option.none(),
+  summary: "s",
+  findings,
+  asked: [],
+  ...overrides,
+});
+
+const asksDone = (): ReviewDone => done("asks", [judged("f1", true)], { asked: ["mona"] });
+
+const outcomes = (r: ReviewRecord) => r.findings.map((f) => f.outcome);
+
+const get = <A>(o: Option.Option<A>): A => Option.getOrThrow(o);
+
+const answers = (entries: ReadonlyArray<readonly [string, Review.Answer]>): Review.Answers =>
+  new Map(entries);
+
+describe("ReviewStore", () => {
+  /** A finished review of `head` of #8, with `findings`. */
+  const finished = (
+    now: () => number,
+    head: string,
+    status: ReviewStatus.ReviewStatus,
+    findings: ReadonlyArray<Review.Judged>,
+  ) =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(8, head, Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      expect(yield* store.finishReview(r.id, claim, done(status, findings), now())).toBe(true);
+      return r.id;
+    });
+
+  it.effect("anApprovalHoldsForAHeadWithTheSameChanges", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "a", Option.some("d"), Option.none(), now());
+      expect(r.diffId).toEqual(Option.some("d"));
+      const carry = (before: string, after: string) => store.carryReview(7, before, after, now());
+      expect(yield* carry("a", "b")).toBe(false);
+      yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", r.id);
+
+      expect(yield* carry("a", "b")).toBe(true);
+      const b = get(yield* store.latestReview(7));
+      expect([b.headSha, b.status]).toEqual(["b", "approved"]);
+      expect(b.diffId).toEqual(Option.some("d"));
+      expect(yield* carry("a", "b")).toBe(false);
+
+      // A queue fix's review waits, stale, for the head: starting it saves the head's id, and
+      // keeps the approved head it reads on from.
+      yield* store.reviewQueueChange(7, "b", "fixed", now());
+      const fixed = yield* store.startReview(
+        7,
+        "fixed",
+        Option.some("f"),
+        Option.some("other"),
+        now(),
+      );
+      expect(fixed.diffId).toEqual(Option.some("f"));
+      expect(fixed.sinceHead).toEqual(Option.some("b"));
+      expect(yield* carry("b", "fixed")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPushOnAnApprovedHeadReadsOnFromIt", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(
+        7,
+        "pushed",
+        Option.some("e"),
+        Option.some("approved"),
+        now(),
+      );
+      expect(r.status).toBe("pending");
+      expect(r.sinceHead).toEqual(Option.some("approved"));
+      const claimed = get(yield* store.claimReview(STALE, now()));
+      expect(claimed.sinceHead).toEqual(Option.some("approved"));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aWindowTakesThePrsFirstReviewedInItWithAllTheirReviews", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      // #1 was first reviewed 40 days ago, and a rebase carried its approval today.
+      const old = yield* store.startReview(1, "a", Option.none(), Option.none(), now());
+      const carried = yield* store.startReview(1, "b", Option.none(), Option.none(), now());
+      yield* exec("UPDATE reviews SET created_at = ? WHERE id = ?", T0 - 40 * DAY, old.id);
+      // #2 was first reviewed 10 days ago, and again today.
+      const first = yield* store.startReview(2, "c", Option.none(), Option.none(), now());
+      const again = yield* store.startReview(2, "d", Option.none(), Option.none(), now());
+      yield* exec("UPDATE reviews SET created_at = ? WHERE id = ?", T0 - 10 * DAY, first.id);
+
+      const ids = (rs: ReadonlyArray<ReviewRecord>) => rs.map((r) => r.id);
+      expect(ids(yield* store.reviewsOfPrsSince(30, now()))).toEqual([again.id, first.id]);
+      expect(ids(yield* store.reviewsOfPrsSince(60, now()))).toEqual([
+        again.id,
+        first.id,
+        carried.id,
+        old.id,
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("eachChangeKeepsWhatBecameOfItAndHowLongAHumanTook", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const change = (id: string, asked: boolean) =>
+        judged(id, asked, { lean: "change", sent_back: !asked });
+      let id = yield* finished(now, "aaa", "asks", [change("f1", true), change("f2", true)]);
+      expect(get(yield* store.review(id)).waitedSecs).toEqual(Option.none());
+      const a: ReviewAnswers = {
+        answers: answers([
+          ["f1", { call: "fine" }],
+          ["f2", { call: "change", note: "" }],
+        ]),
+        by: "mona",
+        note: "",
+        status: "changes",
+      };
+      expect(yield* store.answerReview(id, a, now())).toBe(true);
+      let r = get(yield* store.review(id));
+      expect(outcomes(r)).toEqual([Option.some("dismissed"), Option.none()]);
+      expect(Option.isSome(r.waitedSecs)).toBe(true);
+
+      // The next head's review settles the rest, once.
+      yield* store.settleFindings(id, [["f2", "fixed"]], now());
+      yield* store.settleFindings(id, [["f2", "wrong"]], now());
+      r = get(yield* store.review(id));
+      expect(outcomes(r)).toEqual([Option.some("dismissed"), Option.some("fixed")]);
+
+      // Withdrawn on the author's reply, and the rest resolved with no push.
+      id = yield* finished(now, "bbb", "changes", [change("f1", false), change("f2", false)]);
+      yield* store.withdrawFinding(id, "f1", "intended", now());
+      yield* store.markThreaded(id, ["f2"], now());
+      expect(yield* store.approveResolved(id, now())).toBe(true);
+      expect(yield* store.approveResolved(id, now())).toBe(false);
+      r = get(yield* store.review(id));
+      expect(r.findings.map((f) => f.threaded)).toEqual([false, true]);
+      expect(outcomes(r)).toEqual([Option.some("intended"), Option.some("dismissed")]);
+      expect(r.waitedSecs).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aWithdrawnFindingLetsThePrOnOnceNothingIsSentBack", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(8, "bbb", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      const back = (id: string) => judged(id, false, { sent_back: true });
+      const findings = [back("f1"), back("f2"), judged("f3", false)];
+      expect(yield* store.finishReview(r.id, claim, done("changes", findings), now())).toBe(true);
+      // The author's reply to a finding sent back is taken like a human's question.
+      yield* store.addQuestion(r.id, "f1", "the caller holds the lock", "bot", now());
+      const [taken, q] = get(yield* store.claimQuestion(STALE, now()));
+      expect([taken.id, q.id]).toEqual([r.id, "q1"]);
+      // Not sent back: nothing to withdraw.
+      expect(yield* store.withdrawFinding(r.id, "f3", "wrong", now())).toEqual(Option.none());
+      expect(yield* store.withdrawFinding(r.id, "f1", "wrong", now())).toEqual(
+        Option.some("changes"),
+      );
+      expect(yield* store.withdrawFinding(r.id, "f2", "wrong", now())).toEqual(
+        Option.some("approved"),
+      );
+      const after = get(yield* store.review(r.id));
+      expect(after.status).toBe("approved");
+      expect(after.findings.slice(0, 2).every((f) => f.withdrawn && !f.sent_back)).toBe(true);
+      expect(outcomes(after)).toEqual([Option.some("wrong"), Option.some("wrong"), Option.none()]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // The Rust test raced two retries with `tokio::join!` on two connections; one at a time, the
+  // second of a pair finds the review pending.
+  it.effect("authorRetriesAreAtomicExactHeadAndIndependentlyBounded", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const review = yield* store.startReview(7, "head-a", Option.none(), Option.none(), now());
+      expect(yield* store.retryAuthorReview(review.id, "head-a", 3, now())).toBe(false);
+      for (let attempt = 0; attempt <= 3; attempt++) {
+        const claimed = get(yield* store.claimReview(STALE, now()));
+        expect(yield* store.retryAuthorReview(review.id, "head-a", 3, now())).toBe(false);
+        const failed = done("failed", [], {
+          error: Option.some("worker timeout"),
+          summary: "",
+        });
+        expect(yield* store.finishReview(review.id, claimed.claim, failed, now())).toBe(true);
+        expect(yield* store.retryAuthorReview(review.id, "head-b", 3, now())).toBe(false);
+        const first = yield* store.retryAuthorReview(review.id, "head-a", 3, now());
+        const duplicate = yield* store.retryAuthorReview(review.id, "head-a", 3, now());
+        expect(Number(first) + Number(duplicate)).toBe(attempt < 3 ? 1 : 0);
+      }
+      const fresh = yield* store.startReview(8, "approved", Option.none(), Option.none(), now());
+      const claim = get(yield* store.claimReview(STALE, now()));
+      expect(claim.id).toBe(fresh.id);
+      expect(yield* store.finishReview(fresh.id, claim.claim, done("approved"), now())).toBe(true);
+      expect(yield* store.retryAuthorReview(fresh.id, "approved", 3, now())).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("exactHeadLookupFindsAnOlderHeadAfterThePrReturnsToIt", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const first = yield* store.startReview(7, "head-a", Option.none(), Option.none(), now());
+      yield* store.startReview(7, "head-b", Option.none(), Option.none(), now());
+      expect(get(yield* store.latestReview(7)).headSha).toBe("head-b");
+      expect(get(yield* store.reviewAtHead(7, "head-a")).id).toBe(first.id);
+      expect(yield* store.reviewAtHead(7, "missing")).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aReviewRunsOncePerHeadAndWaitsForItsAnswers", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      expect(r.status).toBe("pending");
+      // The same head is the same review.
+      expect((yield* store.startReview(7, "aaa", Option.none(), Option.none(), now())).id).toBe(
+        r.id,
+      );
+
+      const claimed = get(yield* store.claimReview(STALE, now()));
+      expect([claimed.id, claimed.status]).toEqual([r.id, "running"]);
+      expect(yield* store.claimReview(STALE, now())).toEqual(Option.none());
+
+      const d = done("asks", [judged("f1", true), judged("f2", false)], { asked: ["mona"] });
+      expect(yield* store.finishReview(r.id, claimed.claim, d, now())).toBe(true);
+      expect(yield* store.finishReview(r.id, claimed.claim, d, now())).toBe(false);
+      let latest = get(yield* store.latestReview(7));
+      expect(latest.status).toBe("asks");
+      expect(asks(latest).length).toBe(1);
+      expect(latest.findings).toEqual(d.findings);
+
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", now());
+      expect(q.id).toBe("q1");
+      const [taken, tq] = get(yield* store.claimQuestion(STALE, now()));
+      expect([taken.id, tq.id]).toEqual([r.id, "q1"]);
+      // Asked while the worker answers q1: no second worker takes q1 again.
+      yield* store.addQuestion(r.id, "f1", "and?", "mona", now());
+      expect(yield* store.claimQuestion(STALE, now())).toEqual(Option.none());
+      yield* store.answerQuestion(r.id, taken.claim, "q1", { answer: "because" }, now());
+      const [again, next] = get(yield* store.claimQuestion(STALE, now()));
+      expect(next.id).toBe("q2");
+      yield* store.answerQuestion(r.id, again.claim, "q2", { error: "no key" }, now());
+      expect(yield* store.claimQuestion(STALE, now())).toEqual(Option.none());
+
+      // A PR is told once per review where its answers go.
+      expect(yield* store.nudgeReview(r.id, now())).toBe(true);
+      expect(yield* store.nudgeReview(r.id, now())).toBe(false);
+      // A note that failed to post is tried again.
+      yield* store.releaseNudge(r.id);
+      expect(yield* store.nudgeReview(r.id, now())).toBe(true);
+
+      const a: ReviewAnswers = {
+        answers: answers([["f1", { call: "change", note: "fix it" }]]),
+        by: "mona",
+        note: "",
+        status: "changes",
+      };
+      expect(yield* store.answerReview(r.id, a, now())).toBe(true);
+      expect(yield* store.answerReview(r.id, a, now())).toBe(false);
+      latest = get(yield* store.review(r.id));
+      expect(latest.status).toBe("changes");
+      expect(latest.answers).toEqual(a.answers);
+      expect(latest.questions[0]?.answer).toEqual(Option.some("because"));
+      expect(latest.questions[1]?.error).toEqual(Option.some("no key"));
+
+      // A review gone stale, as its worker read an older head, is started again.
+      const stale = yield* store.startReview(9, "x", Option.none(), Option.none(), now());
+      yield* store.staleReview(stale.id, stale.claim, now());
+      const restarted = yield* store.startReview(9, "x", Option.none(), Option.none(), now());
+      expect([restarted.id, restarted.status]).toEqual([stale.id, "pending"]);
+
+      // Sent back: no approval to carry over a rebase.
+      yield* store.carryReview(7, "aaa", "rebased", now());
+      expect((yield* store.reviewsOf(7, 10)).length).toBe(1);
+      // Nor anything for the queue's agent to go on from.
+      yield* store.reviewQueueChange(7, "aaa", "fixed", now());
+      expect((yield* store.reviewsOf(7, 10)).length).toBe(1);
+
+      // A push: a new head, a new review, which the latest one is.
+      const pushed = yield* store.startReview(7, "bbb", Option.none(), Option.none(), now());
+      expect(pushed.id).not.toBe(r.id);
+      expect((yield* store.latestReviews([7])).map((x) => x.id)).toEqual([pushed.id]);
+      expect((yield* store.reviewsOf(7, 10)).length).toBe(2);
+      expect((yield* store.reviewsSince(30, now())).length).toBe(3);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aFailedRunWaitsBeforeItIsTriedAgain", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      yield* store.retryReview(r.id, claim, "the sandbox broke", 60_000, now());
+      expect(yield* store.claimReview(STALE, now())).toEqual(Option.none());
+      const after = get(yield* store.review(r.id));
+      expect([after.status, after.attempts]).toEqual(["pending", 1]);
+      // A run a restart cut short is taken again once stale.
+      const other = yield* store.startReview(8, "ccc", Option.none(), Option.none(), now());
+      get(yield* store.claimReview(STALE, now()));
+      expect(Option.map(yield* store.claimReview(0, now()), (x) => x.id)).toEqual(
+        Option.some(other.id),
+      );
+      // Once its wait is over, the failed run is due again.
+      expect(Option.map(yield* store.claimReview(STALE, T0 + 61_000), (x) => x.id)).toEqual(
+        Option.some(r.id),
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theNextWorkerTakesWhatARestartCutShortAtOnce", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const cut = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      get(yield* store.claimReview(STALE, now()));
+      const asked = yield* store.startReview(8, "bbb", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      yield* store.finishReview(asked.id, claim, asksDone(), now());
+      yield* store.addQuestion(asked.id, "f1", "why?", "mona", now());
+      get(yield* store.claimQuestion(STALE, now()));
+      expect(yield* store.claimReview(STALE, now())).toEqual(Option.none());
+      expect(yield* store.claimQuestion(STALE, now())).toEqual(Option.none());
+
+      expect(yield* store.releaseReviews(now())).toBe(2);
+
+      expect(get(yield* store.claimReview(STALE, now())).id).toBe(cut.id);
+      const [r] = get(yield* store.claimQuestion(STALE, now()));
+      expect([r.id, r.status]).toEqual([asked.id, "asks"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aWorkerThatLostTheQueueLockChangesNothing", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const old = get(yield* store.claimReview(STALE, now())).claim;
+      const asked = yield* store.startReview(8, "bbb", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      const d = asksDone();
+      yield* store.finishReview(asked.id, claim, d, now());
+      const q = yield* store.addQuestion(asked.id, "f1", "why?", "mona", now());
+      const [taken] = get(yield* store.claimQuestion(STALE, now()));
+
+      // The next instance takes the lock and both runs, while the old worker runs on.
+      yield* store.releaseReviews(now());
+      const fresh = get(yield* store.claimReview(STALE, now())).claim;
+      const [retaken] = get(yield* store.claimQuestion(STALE, now()));
+
+      expect(yield* store.finishReview(r.id, old, d, now())).toBe(false);
+      yield* store.retryReview(r.id, old, "late", 60_000, now());
+      yield* store.staleReview(r.id, old, now());
+      const held = get(yield* store.review(r.id));
+      expect([held.status, held.attempts]).toEqual(["running", 0]);
+      expect(
+        yield* store.answerQuestion(asked.id, taken.claim, q.id, { answer: "late" }, now()),
+      ).toBe(false);
+      const open = get(yield* store.review(asked.id));
+      expect(Review.pending(open.questions[0] as Review.Question)).toBe(true);
+
+      expect(yield* store.finishReview(r.id, fresh, d, now())).toBe(true);
+      expect(
+        yield* store.answerQuestion(asked.id, retaken.claim, q.id, { answer: "because" }, now()),
+      ).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theQueuesAgentChangingAnApprovedPrStartsAReviewOfThatChange", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      const approved = done("approved", [judged("f1", false)]);
+      yield* store.finishReview(r.id, claim, approved, now());
+      yield* store.reviewQueueChange(7, "aaa", "fixed", now());
+      let next = get(yield* store.latestReview(7));
+      expect(next.status).toBe("stale");
+      expect(next.sinceHead).toEqual(Option.some("aaa"));
+      expect(yield* store.claimReview(0, now())).toEqual(Option.none());
+      expect(next.findings).toEqual([]);
+
+      // A second fix before that review ends goes on from the same approval.
+      yield* store.reviewQueueChange(7, "fixed", "fixed again", now());
+      const last = get(yield* store.latestReview(7));
+      expect(last.headSha).toBe("fixed again");
+      expect(last.sinceHead).toEqual(Option.some("aaa"));
+
+      // Once that review approves, the next fix goes on from it.
+      const started = yield* store.startReview(
+        7,
+        "fixed again",
+        Option.none(),
+        Option.none(),
+        now(),
+      );
+      expect(started.sinceHead).toEqual(Option.some("aaa"));
+      expect(started.status).toBe("pending");
+      const again = get(yield* store.claimReview(STALE, now())).claim;
+      yield* store.finishReview(last.id, again, approved, now());
+      yield* store.reviewQueueChange(7, "fixed again", "fixed once more", now());
+      next = get(yield* store.latestReview(7));
+      expect(next.sinceHead).toEqual(Option.some("fixed again"));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("anApprovalHoldsForTheHeadsTheQueueMakes", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      const approved = done("approved", [judged("f1", false)]);
+      yield* store.finishReview(r.id, claim, approved, now());
+      yield* store.carryReview(7, "aaa", "rebased", now());
+      const carried = get(yield* store.latestReview(7));
+      expect(carried.headSha).toBe("rebased");
+      expect(carried.status).toBe("approved");
+      expect(carried.findings).toEqual(approved.findings);
+      // Nothing waits for the agent.
+      expect(yield* store.claimReview(0, now())).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // From `crates/store/tests/repeated_outcomes.rs`: settling a recurring finding settles each
+  // request counted by review stats.
+  describe("repeatedOutcomes", () => {
+    const recurring = (now: () => number, head: string, asked: boolean) =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const r = yield* store.startReview(8, head, Option.none(), Option.none(), now());
+        const claim = get(yield* store.claimReview(STALE, now()));
+        expect(claim.id).toBe(r.id);
+        const finding = decodeJudged({
+          id: "f1",
+          kind: "other",
+          title: "Retry never stops",
+          confidence: 100,
+          lean: "change",
+          finding: "The retry loop has no bound.",
+          sent_back: !asked,
+          asked,
+          threaded: true,
+          bar: 80,
+        });
+        const d = done(asked ? "asks" : "changes", [finding], { summary: "" });
+        expect(yield* store.finishReview(r.id, claim.claim, d, now())).toBe(true);
+        return r.id;
+      });
+
+    const bothSettled = (first: number, second: number, outcome: Review.Outcome) =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const reviews = yield* store.reviewsOf(8, 10);
+        expect(reviews.length).toBe(2);
+        for (const id of [second, first]) {
+          const r = reviews.find((x) => x.id === id) as ReviewRecord;
+          expect(r.findings[0]?.outcome).toEqual(Option.some(outcome));
+        }
+      });
+
+    it.effect("withdrawingARecurringFindingSettlesEveryRequest", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const now = clock();
+        const first = yield* recurring(now, "first", false);
+        const second = yield* recurring(now, "second", false);
+        yield* store.withdrawFinding(second, "f1", "wrong", now());
+        yield* bothSettled(first, second, "wrong");
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect("anIntendedRecurringFindingSettlesEveryRequest", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const now = clock();
+        const first = yield* recurring(now, "first", false);
+        const second = yield* recurring(now, "second", false);
+        yield* store.withdrawFinding(second, "f1", "intended", now());
+        yield* bothSettled(first, second, "intended");
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect("resolvingARecurringThreadSettlesEveryRequest", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const now = clock();
+        const first = yield* recurring(now, "first", false);
+        const second = yield* recurring(now, "second", false);
+        expect(yield* store.approveResolved(second, now())).toBe(true);
+        yield* bothSettled(first, second, "dismissed");
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect("aHumanDismissingARecurringFindingSettlesEveryRequest", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const now = clock();
+        const first = yield* recurring(now, "first", false);
+        const second = yield* recurring(now, "second", true);
+        const a: ReviewAnswers = {
+          answers: answers([["f1", { call: "fine" }]]),
+          by: "mona",
+          note: "",
+          status: "approved",
+        };
+        expect(yield* store.answerReview(second, a, now())).toBe(true);
+        yield* bothSettled(first, second, "dismissed");
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect("reclaimingAStaleReviewLeaseCountsAgainstAttempts", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const now = clock();
+        const review = yield* store.startReview(9, "head", Option.none(), Option.none(), now());
+        const first = get(yield* store.claimReview(STALE, now()));
+        expect(first.attempts).toBe(0);
+        yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0 - 2 * HOUR, review.id);
+        const reclaimed = get(yield* store.claimReview(STALE, now()));
+        expect(reclaimed.id).toBe(review.id);
+        expect(reclaimed.attempts).toBe(1);
+      }).pipe(Effect.provide(Stores)),
+    );
+  });
+
+  // New in the per-repo store.
+
+  it.effect("aCarriedReviewKeepsItsQuestions", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      yield* store.finishReview(r.id, claim, done("approved", [judged("f1", false)]), now());
+      yield* store.addQuestion(r.id, "f1", "why?", "mona", now());
+      expect(yield* store.carryReview(7, "aaa", "rebased", now())).toBe(true);
+      const carried = get(yield* store.latestReview(7));
+      expect(carried.questions.map((q) => [q.id, q.question])).toEqual([["q1", "why?"]]);
+      // Its own: a question on one is not on the other.
+      yield* store.addQuestion(carried.id, "f1", "and?", "mona", now());
+      expect(get(yield* store.review(r.id)).questions.length).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("answersKeepCodePointOrderAsABTreeMap", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), now());
+      const { claim } = get(yield* store.claimReview(STALE, now()));
+      yield* store.finishReview(r.id, claim, asksDone(), now());
+      // `JSON.stringify` would put the integer-like key first, and UTF-16 order puts U+FFFD
+      // before an astral character; serde writes code point order.
+      const a: ReviewAnswers = {
+        answers: answers([
+          ["\u{1F600}", { call: "fine" }],
+          ["b", { call: "fine" }],
+          ["10", { call: "fine" }],
+          ["�", { call: "fine" }],
+          ["2", { call: "change", note: "n" }],
+        ]),
+        by: "mona",
+        note: "",
+        status: "approved",
+      };
+      yield* store.answerReview(r.id, a, now());
+      const [row] = (yield* exec(
+        "SELECT answers FROM reviews WHERE id = ?",
+        r.id,
+      )) as ReadonlyArray<{
+        answers: string;
+      }>;
+      expect(row?.answers).toBe(
+        '{"10":{"call":"fine"},"2":{"call":"change","note":"n"},"b":{"call":"fine"},"�":{"call":"fine"},"\u{1F600}":{"call":"fine"}}',
+      );
+      expect([...get(yield* store.review(r.id)).answers.keys()]).toEqual([
+        "10",
+        "2",
+        "b",
+        "�",
+        "\u{1F600}",
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aHumansWaitRoundsHalfAwayFromZero", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, claim, asksDone(), T0);
+      const a: ReviewAnswers = { answers: new Map(), by: "mona", note: "", status: "approved" };
+      yield* store.answerReview(r.id, a, T0 + 2_500);
+      expect(get(yield* store.review(r.id)).waitedSecs).toEqual(Option.some(3));
+      // An answer before the ask, as a clock set back would make, waited no time.
+      yield* exec("UPDATE reviews SET answered_at = ? WHERE id = ?", T0 - 5_000, r.id);
+      expect(get(yield* store.review(r.id)).waitedSecs).toEqual(Option.some(0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theNextQuestionUsesThePartialIndex", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN SELECT 1 FROM review_questions q
+         WHERE q.review = 1 AND q.answer IS NULL AND q.error IS NULL`,
+      )) as ReadonlyArray<{ detail: string }>;
+      expect(plan.map((p) => p.detail).join("\n")).toContain("review_questions_open");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("latestReviewsTakesManyPrs", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const now = clock();
+      for (const [pr, head] of [
+        [3, "a"],
+        [1, "b"],
+        [3, "c"],
+      ] as const) {
+        yield* store.startReview(pr, head, Option.none(), Option.none(), now());
+      }
+      const prs = Array.from({ length: 200 }, (_, i) => i + 1);
+      expect((yield* store.latestReviews(prs)).map((r) => [r.number, r.headSha])).toEqual([
+        [1, "b"],
+        [3, "c"],
+      ]);
+      expect(yield* store.latestReviews([])).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+});

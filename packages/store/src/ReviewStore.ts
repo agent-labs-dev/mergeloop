@@ -1,0 +1,751 @@
+// The agent's reviews of the repo's queued PRs, one per PR head. Ported from `ReviewStore` in
+// `crates/store/src/review.rs`, for the repo whose database this is.
+//
+// A review is claimed with a fence, `claim`, that every claim bumps: a worker's writes count only
+// while it holds the latest. Postgres picked the next review with `FOR UPDATE SKIP LOCKED`; the
+// repo's object is the only writer, so it picks the next eligible row, in the same order.
+import { type PrNumber, Review, ReviewStatus, Str } from "@mergeloop/core";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { bit, DAY_MS, decodeJson, encodeJson, iso, nullable, option } from "./internal.ts";
+import { StoreError, wrap } from "./StoreError.ts";
+
+/** How long a claimed run may go without finishing before another worker takes it again. */
+export const STALE_MS = 45 * 60_000;
+
+/** A review as stored. */
+export interface ReviewRecord {
+  readonly id: number;
+  readonly number: PrNumber;
+  readonly headSha: string;
+  /**
+   * A commit of `head` whose changes a review approved: the approved head, or one a rebase made
+   * of it. Only the commits after it need reading. `None` reads the whole PR.
+   */
+  readonly sinceHead: Option.Option<string>;
+  /** What the head changes since it left its base, from GitHub: `None` if it was not read. */
+  readonly diffId: Option.Option<string>;
+  readonly status: ReviewStatus.ReviewStatus;
+  /** Which taking of it this is: a worker's writes count only while it is the latest. */
+  readonly claim: number;
+  /** Why the agent could not review: a human reviews the whole PR. */
+  readonly error: Option.Option<string>;
+  /** The agent does not review this PR at all, so a retry gives the same answer. */
+  readonly refused: boolean;
+  /** The run reached its time or turns on this budget, which a retry reaches again. */
+  readonly ranOut: Option.Option<Review.RanOut>;
+  readonly attempts: number;
+  readonly summary: string;
+  readonly findings: ReadonlyArray<Review.Judged>;
+  readonly asked: ReadonlyArray<string>;
+  /** By finding id, in code point order as Rust's `BTreeMap`. */
+  readonly answers: Review.Answers;
+  readonly answeredBy: Option.Option<string>;
+  readonly note: string;
+  readonly questions: ReadonlyArray<Review.Question>;
+  /** How long it waited on a human, from asking to their answer. `None` until they answer. */
+  readonly waitedSecs: Option.Option<number>;
+  /** RFC 3339. */
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+/** The findings the agent asks a human about. */
+export const asks = (review: ReviewRecord): ReadonlyArray<Review.Judged> =>
+  review.findings.filter((f) => f.asked);
+
+/** What a finished run of the agent found. */
+export interface ReviewDone {
+  /** `asks`, `changes`, `approved` or `failed`. */
+  readonly status: ReviewStatus.ReviewStatus;
+  readonly error: Option.Option<string>;
+  /** The agent does not review this PR at all: `error` says why. */
+  readonly refused: boolean;
+  /** The run reached its time or turns, and on which budget: `error` says how. */
+  readonly ranOut: Option.Option<Review.RanOut>;
+  readonly summary: string;
+  readonly findings: ReadonlyArray<Review.Judged>;
+  readonly asked: ReadonlyArray<string>;
+}
+
+/** A human's answers to a review's asks. */
+export interface ReviewAnswers {
+  readonly answers: Review.Answers;
+  readonly by: string;
+  readonly note: string;
+  /** `approved` or `changes`. */
+  readonly status: ReviewStatus.ReviewStatus;
+}
+
+/** The agent's answer to a question, or why it has none: Rust's `Result<String, String>`. */
+export type QuestionAnswer = { readonly answer: string } | { readonly error: string };
+
+type Row = {
+  id: number;
+  number: number;
+  head_sha: string;
+  since_head: string | null;
+  diff_id: string | null;
+  status: string;
+  claim: number;
+  error: string | null;
+  refused: number;
+  ran_out: string | null;
+  attempts: number;
+  summary: string;
+  findings: string;
+  asked: string;
+  answers: string;
+  answered_by: string | null;
+  note: string;
+  created_at: number;
+  updated_at: number;
+  asked_at: number | null;
+  answered_at: number | null;
+};
+
+type QuestionRow = {
+  review: number;
+  id: string;
+  finding: string;
+  question: string;
+  asked_by: string;
+  answer: string | null;
+  error: string | null;
+};
+
+const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, error, refused, ran_out,
+  attempts, summary, findings, asked, answers, answered_by, note, created_at, updated_at,
+  asked_at, answered_at`;
+
+const Findings = Schema.Array(Review.Judged);
+const decodeFindings = decodeJson(Findings, "findings");
+const encodeFindings = encodeJson(Findings);
+const decodeRanOut = decodeJson(Review.RanOut, "ran out");
+const encodeRanOut = encodeJson(Review.RanOut);
+const decodeAsked = decodeJson(Schema.Array(Schema.String), "asked");
+const decodeAnswerMap = decodeJson(Schema.Record(Schema.String, Review.Answer), "answers");
+const encodeAnswer = Schema.encodeSync(Review.Answer);
+
+const byCodePoint = <A>(entries: Iterable<readonly [string, A]>): Array<readonly [string, A]> =>
+  [...entries].sort(([a], [b]) => Str.compareCodePoints(a, b));
+
+/** Answers as serde writes a `BTreeMap`: keys in code point order, which `JSON.stringify` of an object does not keep. */
+const encodeAnswers = (answers: Review.Answers): string =>
+  `{${byCodePoint(answers)
+    .map(([id, answer]) => `${JSON.stringify(id)}:${JSON.stringify(encodeAnswer(answer))}`)
+    .join(",")}}`;
+
+const decodeAnswers = (text: string): Effect.Effect<Review.Answers, StoreError> =>
+  Effect.map(decodeAnswerMap(text), (o) => new Map(byCodePoint(Object.entries(o))));
+
+/** Postgres `EXTRACT(EPOCH FROM answered_at - asked_at)::INT`, which rounds half away from zero. */
+const waited = (row: Row): Option.Option<number> => {
+  if (row.answered_at === null || row.asked_at === null) return Option.none();
+  const secs = (row.answered_at - row.asked_at) / 1000;
+  return Option.some(Math.max(Math.sign(secs) * Math.round(Math.abs(secs)), 0));
+};
+
+const question = (q: QuestionRow): Review.Question => ({
+  id: q.id,
+  finding: q.finding,
+  question: q.question,
+  by: q.asked_by,
+  answer: option(q.answer),
+  error: option(q.error),
+});
+
+const parseStatus = (s: string): Effect.Effect<ReviewStatus.ReviewStatus, StoreError> =>
+  Option.match(ReviewStatus.parse(s), {
+    onNone: () => Effect.fail(new StoreError({ message: `bad status ${JSON.stringify(s)}` })),
+    onSome: Effect.succeed,
+  });
+
+export class ReviewStore extends Context.Service<
+  ReviewStore,
+  {
+    readonly review: (id: number) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
+    /** The PR's newest review, of whatever head. */
+    readonly latestReview: (pr: PrNumber) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
+    /** The newest review of this exact PR head, independent of reviews of intervening heads. */
+    readonly reviewAtHead: (
+      pr: PrNumber,
+      head: string,
+    ) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
+    /** The newest review of each of these PRs that has one, by PR. */
+    readonly latestReviews: (
+      prs: ReadonlyArray<PrNumber>,
+    ) => Effect.Effect<ReadonlyArray<ReviewRecord>, StoreError>;
+    /** The PR's reviews, newest first, up to `limit`. */
+    readonly reviewsOf: (
+      pr: PrNumber,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<ReviewRecord>, StoreError>;
+    /**
+     * The review of the PR at `head`: the one there is, or a new one, pending, of a head that
+     * changes what `diffId` says, which reads only what came after `since` when it has one. A
+     * stale one is pending again, and keeps what it goes on from.
+     */
+    readonly startReview: (
+      pr: PrNumber,
+      head: string,
+      diffId: Option.Option<string>,
+      since: Option.Option<string>,
+      now: number,
+    ) => Effect.Effect<ReviewRecord, StoreError>;
+    /** Re-queues a failed review when its author requests another bounded attempt. */
+    readonly retryAuthorReview: (
+      id: number,
+      head: string,
+      maxAttempts: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Takes the next review to run: a pending one due by `now`, or one whose run has gone `stale`
+     * milliseconds since a worker took it, as a restart leaves it. It is running once taken.
+     */
+    readonly claimReview: (
+      stale: number,
+      now: number,
+    ) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
+    /**
+     * Ends a running review with what the agent found. False if it is no longer running, or the
+     * worker no longer holds `claim`.
+     */
+    readonly finishReview: (
+      id: number,
+      claim: number,
+      done: ReviewDone,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Puts a running review back to wait `after` milliseconds, once more, for an error outside the PR. */
+    readonly retryReview: (
+      id: number,
+      claim: number,
+      error: string,
+      after: number,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** The PR moved on before the review finished. */
+    readonly staleReview: (
+      id: number,
+      claim: number,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** Lets go of every review and question a worker took, and ends those claims: how many. */
+    readonly releaseReviews: (now: number) => Effect.Effect<number, StoreError>;
+    /**
+     * `after` changes what `before` did. An approval of `before` holds for `after`, which is not
+     * reviewed again. False if `before` has no approval, or `after` has a review already.
+     */
+    readonly carryReview: (
+      pr: PrNumber,
+      before: string,
+      after: string,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * The queue's agent changed an approved PR from `before` to `after`, which waits, stale, for
+     * a review of that change alone. A review not yet approved passes on the approval it goes from.
+     */
+    readonly reviewQueueChange: (
+      pr: PrNumber,
+      before: string,
+      after: string,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
+    readonly answerReview: (
+      id: number,
+      answers: ReviewAnswers,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Marks the review as having told the PR how to answer it. False if it told it already, or it no longer waits on a human. */
+    readonly nudgeReview: (id: number, now: number) => Effect.Effect<boolean, StoreError>;
+    /** Undoes `nudgeReview`, as when posting the note failed. */
+    readonly releaseNudge: (id: number) => Effect.Effect<void, StoreError>;
+    /** A human's question for the agent. Returns it, with its id. */
+    readonly addQuestion: (
+      id: number,
+      finding: string,
+      question: string,
+      by: string,
+      now: number,
+    ) => Effect.Effect<Review.Question, StoreError>;
+    /** Takes the next review with a question waiting, as `claimReview` does. */
+    readonly claimQuestion: (
+      stale: number,
+      now: number,
+    ) => Effect.Effect<Option.Option<readonly [ReviewRecord, Review.Question]>, StoreError>;
+    /** The agent's answer to a question. False if the worker no longer holds `claim`. */
+    readonly answerQuestion: (
+      id: number,
+      claim: number,
+      question: string,
+      answer: QuestionAnswer,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * The agent withdrew a finding it sent back to the author. A review that held the PR for the
+     * author alone, and now holds it for nothing, approves it. The status after, or `None` if the
+     * finding was not sent back.
+     */
+    readonly withdrawFinding: (
+      id: number,
+      finding: string,
+      outcome: Review.Outcome,
+      now: number,
+    ) => Effect.Effect<Option.Option<ReviewStatus.ReviewStatus>, StoreError>;
+    /** What became of these findings, by id. A finding keeps the first outcome it was given. */
+    readonly settleFindings: (
+      id: number,
+      outcomes: ReadonlyArray<readonly [string, Review.Outcome]>,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** These findings of the review have a thread on the PR. */
+    readonly markThreaded: (
+      id: number,
+      findings: ReadonlyArray<string>,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * The author resolved every thread of a review that held the PR for them alone: it approves.
+     * False if it no longer holds for them alone.
+     */
+    readonly approveResolved: (id: number, now: number) => Effect.Effect<boolean, StoreError>;
+    /** The reviews of the last `days`, newest first. */
+    readonly reviewsSince: (
+      days: number,
+      now: number,
+    ) => Effect.Effect<ReadonlyArray<ReviewRecord>, StoreError>;
+    /** Every review of the PRs first reviewed in the last `days`, newest first. */
+    readonly reviewsOfPrsSince: (
+      days: number,
+      now: number,
+    ) => Effect.Effect<ReadonlyArray<ReviewRecord>, StoreError>;
+  }
+>()("@mergeloop/store/ReviewStore") {
+  static readonly layer = Layer.effect(
+    ReviewStore,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const columns = sql.literal(COLUMNS);
+
+      /** The rows as records, with their questions. */
+      const records = (rows: ReadonlyArray<Row>) =>
+        Effect.gen(function* () {
+          if (rows.length === 0) return [];
+          const ids = JSON.stringify(rows.map((r) => r.id));
+          const questions = yield* sql<QuestionRow>`SELECT review, id, finding, question, asked_by,
+              answer, error
+            FROM review_questions WHERE review IN (SELECT value FROM json_each(${ids}))
+            ORDER BY review, position`;
+          return yield* Effect.forEach(rows, (row) =>
+            Effect.gen(function* () {
+              return {
+                id: row.id,
+                number: row.number,
+                headSha: row.head_sha,
+                sinceHead: option(row.since_head),
+                diffId: option(row.diff_id),
+                status: yield* parseStatus(row.status),
+                claim: row.claim,
+                error: option(row.error),
+                refused: row.refused === 1,
+                ranOut:
+                  row.ran_out === null
+                    ? Option.none()
+                    : Option.some(yield* decodeRanOut(row.ran_out)),
+                attempts: row.attempts,
+                summary: row.summary,
+                findings: yield* decodeFindings(row.findings),
+                asked: yield* decodeAsked(row.asked),
+                answers: yield* decodeAnswers(row.answers),
+                answeredBy: option(row.answered_by),
+                note: row.note,
+                questions: questions.filter((q) => q.review === row.id).map(question),
+                waitedSecs: waited(row),
+                createdAt: iso(row.created_at),
+                updatedAt: iso(row.updated_at),
+              } satisfies ReviewRecord;
+            }),
+          );
+        });
+
+      const first = (rows: ReadonlyArray<Row>) =>
+        Effect.map(records(rows.slice(0, 1)), (rs) => option(rs[0]));
+
+      const byId = (id: number) =>
+        Effect.flatMap(sql<Row>`SELECT ${columns} FROM reviews WHERE id = ${id}`, first);
+
+      const reviewsOf = (pr: PrNumber, limit: number) =>
+        Effect.flatMap(
+          sql<Row>`SELECT ${columns} FROM reviews WHERE number = ${pr}
+            ORDER BY id DESC LIMIT ${limit}`,
+          records,
+        );
+
+      /**
+       * What review `id` just settled, given to the same open findings of the PR's earlier
+       * reviews: each time a finding was raised is settled with it.
+       */
+      const carryBackOutcomes = (
+        id: number,
+        settled: ReadonlyArray<readonly [string, Review.Outcome]>,
+        now: number,
+      ) =>
+        Effect.gen(function* () {
+          if (settled.length === 0) return;
+          const rows = yield* sql<{ id: number; findings: string; answers: string }>`
+            SELECT e.id, e.findings, e.answers FROM reviews e, reviews r
+            WHERE r.id = ${id} AND e.number = r.number AND e.id < r.id
+            ORDER BY e.id DESC`;
+          for (const row of rows) {
+            const findings = yield* decodeFindings(row.findings);
+            const answers = yield* decodeAnswers(row.answers);
+            const [carried, changed] = Review.carryBack(findings, answers, settled);
+            if (changed) {
+              yield* sql`UPDATE reviews SET findings = ${encodeFindings(carried)},
+                  updated_at = ${now} WHERE id = ${row.id}`;
+            }
+          }
+        });
+
+      /**
+       * Changes a review's findings. `edit` gets them with the review's status and whether a
+       * human answered it, and returns them with the status to save, or `None` to save nothing.
+       */
+      const editFindings = (
+        id: number,
+        now: number,
+        edit: (
+          findings: ReadonlyArray<Review.Judged>,
+          status: ReviewStatus.ReviewStatus,
+          answered: boolean,
+        ) => Option.Option<readonly [ReadonlyArray<Review.Judged>, ReviewStatus.ReviewStatus]>,
+      ) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const [row] = yield* sql<{
+              findings: string;
+              status: string;
+              answered_by: string | null;
+            }>`
+              SELECT findings, status, answered_by FROM reviews WHERE id = ${id}`;
+            if (row === undefined) {
+              return yield* new StoreError({ message: `no review ${id}` });
+            }
+            const before = yield* decodeFindings(row.findings);
+            const edited = edit(before, yield* parseStatus(row.status), row.answered_by !== null);
+            if (Option.isNone(edited)) return Option.none<ReviewStatus.ReviewStatus>();
+            const [findings, status] = edited.value;
+            yield* sql`UPDATE reviews SET findings = ${encodeFindings(findings)},
+                status = ${status}, updated_at = ${now} WHERE id = ${id}`;
+            yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
+            return Option.some(status);
+          }),
+        );
+
+      /** `UPDATE … RETURNING id` ran on one row. */
+      const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
+
+      return ReviewStore.of({
+        review: (id) => byId(id).pipe(wrap("read a review")),
+
+        latestReview: (pr) =>
+          reviewsOf(pr, 1).pipe(
+            Effect.map((rs) => option(rs[0])),
+            wrap("read the latest review"),
+          ),
+
+        reviewAtHead: (pr, head) =>
+          sql<Row>`SELECT ${columns} FROM reviews WHERE number = ${pr} AND head_sha = ${head}
+            ORDER BY created_at DESC, id DESC LIMIT 1`.pipe(
+            Effect.flatMap(first),
+            wrap("read a review at a head"),
+          ),
+
+        latestReviews: (prs) =>
+          sql<Row>`SELECT ${columns} FROM reviews WHERE id IN (
+              SELECT max(id) FROM reviews
+              WHERE number IN (SELECT value FROM json_each(${JSON.stringify(prs)}))
+              GROUP BY number
+            )
+            ORDER BY number`.pipe(Effect.flatMap(records), wrap("read the latest reviews")),
+
+        reviewsOf: (pr, limit) => reviewsOf(pr, limit).pipe(wrap("read a PR's reviews")),
+
+        startReview: (pr, head, diffId, since, now) =>
+          Effect.gen(function* () {
+            // A stale review of the head waits for the agent again.
+            yield* sql`INSERT INTO reviews
+                (number, head_sha, diff_id, since_head, created_at, updated_at)
+              VALUES (${pr}, ${head}, ${nullable(diffId)}, ${nullable(since)}, ${now}, ${now})
+              ON CONFLICT (number, head_sha) DO UPDATE
+              SET status = 'pending', claimed_at = NULL, updated_at = ${now},
+                  diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
+              WHERE reviews.status = 'stale'`;
+            const found = yield* sql<Row>`SELECT ${columns} FROM reviews
+              WHERE number = ${pr} AND head_sha = ${head}`.pipe(Effect.flatMap(first));
+            return yield* Option.match(found, {
+              onNone: () => Effect.fail(new StoreError({ message: "the review is gone" })),
+              onSome: Effect.succeed,
+            });
+          }).pipe(wrap("start a review")),
+
+        retryAuthorReview: (id, head, maxAttempts, now) =>
+          sql`UPDATE reviews
+            SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
+                claimed_at = NULL, retry_at = NULL, updated_at = ${now}
+            WHERE id = ${id} AND head_sha = ${head} AND status = 'failed' AND refused = 0
+              AND ran_out IS NULL AND author_attempts < ${maxAttempts}
+            RETURNING id`.pipe(Effect.map(one), wrap("retry an author's review")),
+
+        claimReview: (stale, now) =>
+          sql<{ id: number }>`UPDATE reviews SET status = 'running', claim = claim + 1,
+              attempts = attempts + CASE WHEN status = 'running' THEN 1 ELSE 0 END,
+              claimed_at = ${now}, updated_at = ${now}
+            WHERE id = (
+              SELECT id FROM reviews
+              WHERE (status = 'pending' AND (retry_at IS NULL OR retry_at <= ${now}))
+                 OR (status = 'running' AND claimed_at < ${now - stale})
+              ORDER BY id LIMIT 1
+            )
+            RETURNING id`.pipe(
+            Effect.flatMap((rows) =>
+              rows[0] === undefined ? Effect.succeed(Option.none()) : byId(rows[0].id),
+            ),
+            wrap("claim a review"),
+          ),
+
+        finishReview: (id, claim, done, now) =>
+          Effect.suspend(
+            () => sql`UPDATE reviews SET status = ${done.status}, error = ${nullable(done.error)},
+                summary = ${done.summary}, findings = ${encodeFindings(done.findings)},
+                asked = ${JSON.stringify(done.asked)}, refused = ${bit(done.refused)},
+                ran_out = ${Option.match(done.ranOut, { onNone: () => null, onSome: encodeRanOut })},
+                claimed_at = NULL, retry_at = NULL, updated_at = ${now},
+                asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END
+              WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+              RETURNING id`,
+          ).pipe(Effect.map(one), wrap("finish a review")),
+
+        retryReview: (id, claim, error, after, now) =>
+          sql`UPDATE reviews SET status = 'pending', error = ${error}, attempts = attempts + 1,
+              claimed_at = NULL, retry_at = ${now + after}, updated_at = ${now}
+            WHERE id = ${id} AND status = 'running' AND claim = ${claim}`.pipe(
+            Effect.asVoid,
+            wrap("retry a review"),
+          ),
+
+        staleReview: (id, claim, now) =>
+          sql`UPDATE reviews SET status = 'stale', claimed_at = NULL, updated_at = ${now}
+            WHERE id = ${id} AND claim = ${claim}`.pipe(Effect.asVoid, wrap("stale a review")),
+
+        releaseReviews: (now) =>
+          sql`UPDATE reviews
+            SET status = CASE status WHEN 'running' THEN 'pending' ELSE status END,
+                claim = claim + 1, claimed_at = NULL, updated_at = ${now}
+            WHERE claimed_at IS NOT NULL
+            RETURNING id`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("release reviews"),
+          ),
+
+        carryReview: (pr, before, after, now) =>
+          sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [carried] = yield* sql<{ id: number }>`INSERT INTO reviews
+                    (number, head_sha, diff_id, status, summary, findings, asked, answers,
+                     answered_by, note, created_at, updated_at)
+                  SELECT number, ${after}, diff_id, status, summary, findings, asked, answers,
+                    answered_by, note, ${now}, ${now}
+                  FROM reviews
+                  WHERE number = ${pr} AND head_sha = ${before} AND status = 'approved'
+                  ON CONFLICT DO NOTHING
+                  RETURNING id`;
+                if (carried === undefined) return false;
+                yield* sql`INSERT INTO review_questions
+                    (review, position, id, finding, question, asked_by, answer, error)
+                  SELECT ${carried.id}, q.position, q.id, q.finding, q.question, q.asked_by,
+                    q.answer, q.error
+                  FROM review_questions q JOIN reviews r ON r.id = q.review
+                  WHERE r.number = ${pr} AND r.head_sha = ${before}`;
+                return true;
+              }),
+            )
+            .pipe(wrap("carry a review")),
+
+        reviewQueueChange: (pr, before, after, now) =>
+          sql`INSERT INTO reviews (number, head_sha, status, since_head, created_at, updated_at)
+            SELECT number, ${after}, 'stale',
+              CASE status WHEN 'approved' THEN head_sha ELSE since_head END, ${now}, ${now}
+            FROM reviews
+            WHERE number = ${pr} AND head_sha = ${before}
+              AND (status = 'approved' OR since_head IS NOT NULL)
+            ON CONFLICT DO NOTHING`.pipe(Effect.asVoid, wrap("review a queue change")),
+
+        answerReview: (id, a, now) =>
+          sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [row] = yield* sql<{ findings: string }>`SELECT findings FROM reviews
+                  WHERE id = ${id} AND status IN ('asks', 'failed')`;
+                if (row === undefined) return false;
+                const before = yield* decodeFindings(row.findings);
+                const findings = Review.settleAnswers(before, a.answers);
+                yield* sql`UPDATE reviews SET status = ${a.status},
+                    answers = ${encodeAnswers(a.answers)}, answered_by = ${a.by}, note = ${a.note},
+                    findings = ${encodeFindings(findings)}, answered_at = ${now},
+                    updated_at = ${now}
+                  WHERE id = ${id}`;
+                yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
+                return true;
+              }),
+            )
+            .pipe(wrap("answer a review")),
+
+        nudgeReview: (id, now) =>
+          sql`UPDATE reviews SET nudged_at = ${now}
+            WHERE id = ${id} AND status IN ('asks', 'failed') AND nudged_at IS NULL
+            RETURNING id`.pipe(Effect.map(one), wrap("nudge a review")),
+
+        releaseNudge: (id) =>
+          sql`UPDATE reviews SET nudged_at = NULL WHERE id = ${id}`.pipe(
+            Effect.asVoid,
+            wrap("release a nudge"),
+          ),
+
+        addQuestion: (id, finding, text, by, now) =>
+          sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [review] = yield* sql<{ n: number }>`SELECT
+                    (SELECT count(*) FROM review_questions WHERE review = ${id}) AS n
+                  FROM reviews WHERE id = ${id}`;
+                if (review === undefined) {
+                  return yield* new StoreError({ message: `no review ${id}` });
+                }
+                const position = review.n + 1;
+                const q: Review.Question = {
+                  id: `q${position}`,
+                  finding,
+                  question: text,
+                  by,
+                  answer: Option.none(),
+                  error: Option.none(),
+                };
+                yield* sql`INSERT INTO review_questions
+                    (review, position, id, finding, question, asked_by)
+                  VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by})`;
+                // A worker answering an earlier question keeps it: it takes this one once done.
+                yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
+                return q;
+              }),
+            )
+            .pipe(wrap("add a question")),
+
+        claimQuestion: (stale, now) =>
+          sql<{ id: number }>`UPDATE reviews SET claim = claim + 1, claimed_at = ${now}
+            WHERE id = (
+              SELECT r.id FROM reviews r
+              WHERE r.status IN ('asks', 'changes')
+                AND EXISTS (SELECT 1 FROM review_questions q
+                  WHERE q.review = r.id AND q.answer IS NULL AND q.error IS NULL)
+                AND (r.claimed_at IS NULL OR r.claimed_at < ${now - stale})
+              ORDER BY r.updated_at, r.id LIMIT 1
+            )
+            RETURNING id`.pipe(
+            Effect.flatMap((rows) =>
+              rows[0] === undefined ? Effect.succeed(Option.none()) : byId(rows[0].id),
+            ),
+            Effect.map(
+              Option.flatMap((review) =>
+                Option.map(
+                  Option.fromNullishOr(review.questions.find(Review.pending)),
+                  (q) => [review, q] as const,
+                ),
+              ),
+            ),
+            wrap("claim a question"),
+          ),
+
+        answerQuestion: (id, claim, questionId, answer, now) =>
+          sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [held] = yield* sql`SELECT 1 FROM reviews
+                  WHERE id = ${id} AND claim = ${claim}`;
+                if (held === undefined) return false;
+                // The first question by that id, as Rust's `find`.
+                const answered = "answer" in answer ? answer.answer : null;
+                const failed = "error" in answer ? answer.error : null;
+                yield* sql`UPDATE review_questions
+                  SET answer = coalesce(${answered}, answer), error = coalesce(${failed}, error)
+                  WHERE review = ${id} AND position = (SELECT min(position)
+                    FROM review_questions WHERE review = ${id} AND id = ${questionId})`;
+                yield* sql`UPDATE reviews SET claimed_at = NULL, updated_at = ${now}
+                  WHERE id = ${id}`;
+                return true;
+              }),
+            )
+            .pipe(wrap("answer a question")),
+
+        withdrawFinding: (id, finding, outcome, now) =>
+          editFindings(id, now, (findings, status, answered) => {
+            const i = findings.findIndex((f) => f.finding.id === finding && f.sent_back);
+            const f = findings[i];
+            if (f === undefined) return Option.none();
+            const next = findings.map((g, j) =>
+              j === i ? Review.settle({ ...f, sent_back: false, withdrawn: true }, outcome) : g,
+            );
+            // Only the agent's own hold lifts: a human's request for changes stands.
+            const after =
+              status === "changes" && !answered ? Review.reviewStatus(next, false) : status;
+            return Option.some([next, after] as const);
+          }).pipe(wrap("withdraw a finding")),
+
+        settleFindings: (id, outcomes, now) =>
+          editFindings(id, now, (findings, status) => {
+            const next = [...findings];
+            for (const [finding, outcome] of outcomes) {
+              const i = next.findIndex((f) => f.finding.id === finding);
+              const f = next[i];
+              if (f !== undefined) next[i] = Review.settle(f, outcome);
+            }
+            return Option.some([next, status] as const);
+          }).pipe(Effect.asVoid, wrap("settle findings")),
+
+        markThreaded: (id, ids, now) =>
+          editFindings(id, now, (findings, status) =>
+            Option.some([
+              findings.map((f) => (ids.includes(f.finding.id) ? { ...f, threaded: true } : f)),
+              status,
+            ] as const),
+          ).pipe(Effect.asVoid, wrap("mark findings threaded")),
+
+        approveResolved: (id, now) =>
+          editFindings(id, now, (findings, status, answered) =>
+            status === "changes" && !answered
+              ? Option.some([Review.dismissSentBack(findings), "approved"] as const)
+              : Option.none(),
+          ).pipe(Effect.map(Option.isSome), wrap("approve a resolved review")),
+
+        reviewsSince: (days, now) =>
+          sql<Row>`SELECT ${columns} FROM reviews WHERE created_at > ${now - days * DAY_MS}
+            ORDER BY id DESC`.pipe(Effect.flatMap(records), wrap("read recent reviews")),
+
+        reviewsOfPrsSince: (days, now) =>
+          sql<Row>`SELECT ${columns} FROM reviews WHERE number IN (
+              SELECT number FROM reviews GROUP BY number
+              HAVING min(created_at) > ${now - days * DAY_MS})
+            ORDER BY id DESC`.pipe(Effect.flatMap(records), wrap("read the reviews of recent PRs")),
+      });
+    }),
+  );
+}

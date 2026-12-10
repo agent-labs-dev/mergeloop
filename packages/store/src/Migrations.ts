@@ -1,0 +1,163 @@
+// The per-repo database's schema. Each repo's `RepoQueue` Durable Object holds one, and is its
+// only writer. Derived from the Postgres tables after `crates/store/migrations/0035`, keyed by
+// repo no longer: the database is the repo's.
+//
+// Conventions: times are INTEGER unix milliseconds; JSON is TEXT; booleans are INTEGER 0 or 1.
+// Tables are STRICT, so a value of the wrong type fails as it did in Postgres instead of being
+// stored under SQLite's type affinity.
+import * as Effect from "effect/Effect";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
+
+const statements = (...ddl: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    for (const statement of ddl) yield* sql.unsafe(statement);
+  });
+
+/** Each statement of the first migration: the DDL, in order. */
+export const REPO_STORE_DDL: ReadonlyArray<string> = [
+  // What the object knows of its repo: its installation, its name.
+  `CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  ) STRICT`,
+
+  // One lane per trunk: the serialized `Lane`. `version` counts its saves.
+  `CREATE TABLE lanes (
+    trunk TEXT PRIMARY KEY,
+    lane TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+  ) STRICT`,
+
+  // The queue's log. `effect_key` makes a write idempotent: a step replayed after a crash
+  // records its event once. NULL never conflicts.
+  `CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    effect_key TEXT UNIQUE
+  ) STRICT`,
+  "CREATE INDEX events_by_pr ON events (pr, seq)",
+
+  // Each time a PR left the queue. `joined_seq` is the `enqueued` event it left from, NULL for
+  // a PR that left before it joined: what `hasLeft` compares, as times can tie.
+  `CREATE TABLE exits (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    enqueued_at INTEGER,
+    steps TEXT,
+    head TEXT,
+    at INTEGER NOT NULL,
+    joined_seq INTEGER
+  ) STRICT`,
+  "CREATE INDEX exits_by_pr ON exits (pr, seq)",
+
+  // A fork PR's head when a label went on it.
+  `CREATE TABLE label_heads (
+    pr INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    PRIMARY KEY (pr, label)
+  ) STRICT`,
+
+  // What the queue last read of the repo from GitHub. One row, once the queue reads the repo;
+  // `changes` counts the changes webhooks marked.
+  `CREATE TABLE gh_repo (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    changes INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER,
+    config_read INTEGER,
+    config_read_at INTEGER,
+    config TEXT,
+    config_path TEXT,
+    repository_read INTEGER,
+    repository_read_at INTEGER,
+    labels TEXT,
+    repository TEXT
+  ) STRICT`,
+  `CREATE TABLE gh_prs (
+    number INTEGER PRIMARY KEY,
+    changes INTEGER NOT NULL DEFAULT 1,
+    read INTEGER NOT NULL DEFAULT 0,
+    node TEXT,
+    changed_at INTEGER
+  ) STRICT`,
+  `CREATE TABLE gh_values (
+    key TEXT PRIMARY KEY,
+    changes INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER,
+    read INTEGER,
+    read_at INTEGER,
+    value TEXT
+  ) STRICT`,
+  `CREATE TABLE gh_value_prefixes (
+    prefix TEXT PRIMARY KEY,
+    changed_at INTEGER NOT NULL
+  ) STRICT`,
+
+  // The agent's reviews, one per PR head.
+  `CREATE TABLE reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    since_head TEXT,
+    diff_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'running', 'asks', 'failed', 'approved', 'changes', 'stale')),
+    claim INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),
+    ran_out TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    author_attempts INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    findings TEXT NOT NULL DEFAULT '[]',
+    asked TEXT NOT NULL DEFAULT '[]',
+    answers TEXT NOT NULL DEFAULT '{}',
+    answered_by TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    retry_at INTEGER,
+    nudged_at INTEGER,
+    asked_at INTEGER,
+    answered_at INTEGER,
+    UNIQUE (number, head_sha)
+  ) STRICT`,
+  "CREATE INDEX reviews_by_pr ON reviews (number, id DESC)",
+  "CREATE INDEX reviews_todo ON reviews (id) WHERE status IN ('pending', 'running')",
+  "CREATE INDEX reviews_recent ON reviews (created_at)",
+
+  // A review's questions, in the order asked: `position` 1, 2, … and `id` `q1`, `q2`, ….
+  `CREATE TABLE review_questions (
+    review INTEGER NOT NULL REFERENCES reviews (id),
+    position INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    finding TEXT NOT NULL,
+    question TEXT NOT NULL,
+    asked_by TEXT NOT NULL,
+    answer TEXT,
+    error TEXT,
+    PRIMARY KEY (review, position)
+  ) STRICT`,
+  "CREATE INDEX review_questions_open ON review_questions (review) WHERE answer IS NULL AND error IS NULL",
+];
+
+/** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
+export const migrations = {
+  "1_repo_store": statements(...REPO_STORE_DDL),
+};
+
+/** Brings the database up to date: the migrations it has not run yet, by id and name. */
+export const migrate = Migrator.make({})({
+  loader: Migrator.fromRecord(migrations),
+  table: "migrations",
+});

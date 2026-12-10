@@ -6,12 +6,15 @@
 // sealing every real scope/name shape (`instance/github-app`, `installation:<id>` provider keys,
 // ChatGPT login/device-login, and `session/*`, `login-code/*`, `consent/*`), plus empty, long,
 // non-ASCII, BOM-prefixed, and emoji-hint payloads.
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import { loadMasterKeys } from "../src/config.ts";
 import {
   aad,
   constantTimeEqual,
@@ -19,16 +22,14 @@ import {
   deriveKeyId,
   hintOf,
   importMasterKey,
-  loadMasterKeys,
   NONCE_BYTES,
   open,
   parseMasterKeys,
-  Scope,
-  SECRET_KEY_ENV,
   seal,
   sealWithNonce,
   TAG_BYTES,
-} from "../src/index.ts";
+} from "../src/crypto.ts";
+import { makeInMemorySecretRows, Scope, SECRET_KEY_ENV, Vault } from "../src/index.ts";
 import rustFixtures from "./fixtures/rust-vault.json" with { type: "json" };
 
 interface RustFixture {
@@ -45,6 +46,8 @@ interface RustFixture {
 
 const fixtures = rustFixtures as ReadonlyArray<RustFixture>;
 
+const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const NEW = "HwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const WRONG_KEY = "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE="; // 32 x 0x41
 
 const fromHex = (hex: string): Uint8Array => {
@@ -62,12 +65,13 @@ const flipBit = (bytes: Uint8Array, byteIndex: number, bitMask = 0x01): Uint8Arr
 };
 
 describe("Rust ground-truth fixtures", () => {
-  it.effect("opens every Rust-encrypted fixture bit-for-bit and matches default hints", () =>
+  it.effect("opens every Rust-encrypted fixture through Vault.get and Vault.open bit-for-bit", () =>
     Effect.gen(function* () {
       expect(fixtures.length).toBeGreaterThanOrEqual(17);
 
       for (const f of fixtures) {
-        const keys = yield* parseMasterKeys(Redacted.make(f.key));
+        const rows = makeInMemorySecretRows();
+        const layer = Vault.layerFromKeys(Redacted.make(f.key)).pipe(Layer.provide(rows.layer));
         const scope = yield* Scope.fromKey(f.scope);
         const nonce = fromHex(f.nonce_hex);
         const ciphertext = fromHex(f.ciphertext_hex);
@@ -75,18 +79,38 @@ describe("Rust ground-truth fixtures", () => {
         expect(nonce.byteLength).toBe(NONCE_BYTES);
         expect(ciphertext.byteLength).toBeGreaterThanOrEqual(TAG_BYTES);
 
-        const opened = yield* open(keys, scope, f.name, { nonce, ciphertext });
-        expect(Redacted.value(opened.plaintext)).toBe(f.plaintext);
-        expect(opened.isCurrent).toBe(true);
-        expect(opened.keyId).toBe(keys[0].id);
+        if (f.kind === "sealed") {
+          // Opens every Rust `Vault::seal` fixture through the public `Vault.open` entry point
+          // (kills any mutation that changes the scope bound by `Vault.seal`/`Vault.open`).
+          yield* Effect.gen(function* () {
+            const vault = yield* Vault;
+            const opened = yield* vault.open(f.name, { nonce, ciphertext });
+            expect(Redacted.value(opened.value)).toBe(f.plaintext);
+            expect(opened.isCurrent).toBe(true);
+            expect(opened.keyId).toBe(vault.currentKeyId);
+          }).pipe(Effect.provide(layer));
+        } else {
+          rows.seed({
+            scope,
+            name: f.name,
+            nonce,
+            ciphertext,
+            hint: f.hint ?? "",
+            updatedAt: "2025-01-01T00:00:00.000Z",
+            keyId: null,
+          });
+          yield* Effect.gen(function* () {
+            const vault = yield* Vault;
+            const got = Option.getOrThrow(yield* vault.get(scope, f.name));
+            expect(Redacted.value(got.value)).toBe(f.plaintext);
+            expect(got.isCurrent).toBe(true);
+            expect(got.keyId).toBe(vault.currentKeyId);
+          }).pipe(Effect.provide(layer));
 
-        // Verify default hint matches Rust's `chars().rev().take(4)` on rows without custom hints.
-        if (
-          f.kind === "row" &&
-          f.id !== "instance-github-app" &&
-          f.id !== "installation-chatgpt-login"
-        ) {
-          expect(hintOf(f.plaintext)).toBe(f.hint);
+          // Verify default hint matches Rust's `chars().rev().take(4)` on rows without custom hints.
+          if (f.id !== "instance-github-app" && f.id !== "installation-chatgpt-login") {
+            expect(hintOf(f.plaintext)).toBe(f.hint);
+          }
         }
       }
     }),
@@ -139,12 +163,40 @@ describe("Rust ground-truth fixtures", () => {
         // 6. Wrong key.
         const badKey = yield* Effect.exit(open(wrongKeys, scope, f.name, { nonce, ciphertext }));
         expect(Exit.isFailure(badKey)).toBe(true);
+
+        // For sealed fixtures, also verify Vault.open refuses tampered name and wrong key.
+        if (f.kind === "sealed") {
+          const rows = makeInMemorySecretRows();
+          const wrongLayer = Vault.layerFromKeys(Redacted.make(WRONG_KEY)).pipe(
+            Layer.provide(rows.layer),
+          );
+          const wrongVaultOpen = yield* Effect.exit(
+            Effect.gen(function* () {
+              const v = yield* Vault;
+              return yield* v.open(f.name, { nonce, ciphertext });
+            }).pipe(Effect.provide(wrongLayer)),
+          );
+          expect(Exit.isFailure(wrongVaultOpen)).toBe(true);
+        }
       }
     }),
   );
 });
 
-describe("Cryptography primitives and key configuration", () => {
+describe("Public surface, cryptography primitives, and key configuration", () => {
+  it("keeps low-level sealWithNonce and free seal/open out of public exports", async () => {
+    const pub = await import("../src/index.ts");
+    expect("sealWithNonce" in pub).toBe(false);
+    expect("seal" in pub).toBe(false);
+    expect("open" in pub).toBe(false);
+    expect("parseMasterKeys" in pub).toBe(false);
+    expect("importMasterKey" in pub).toBe(false);
+    expect("generateNonce" in pub).toBe(false);
+    expect("Vault" in pub).toBe(true);
+    expect("SecretRows" in pub).toBe(true);
+    expect("Scope" in pub).toBe(true);
+  });
+
   it("computes AAD and hints identically to Rust", () => {
     const dec = new TextDecoder();
     expect(dec.decode(aad(Scope.instance, "github-app"))).toBe("instance/github-app");
@@ -174,9 +226,7 @@ describe("Cryptography primitives and key configuration", () => {
 
   it("strict base64 decoder matches Rust general_purpose::STANDARD", () => {
     expect(decodeStandardBase64("")).toEqual(new Uint8Array(0));
-    expect(decodeStandardBase64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")?.byteLength).toBe(
-      32,
-    );
+    expect(decodeStandardBase64(KEY)?.byteLength).toBe(32);
     // Reject URL-safe alphabet, missing padding, interior whitespace/CRLF, non-canonical trailing bits.
     expect(decodeStandardBase64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")).toBeNull();
     expect(decodeStandardBase64("AAECAwQF\nBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")).toBeNull();
@@ -184,6 +234,109 @@ describe("Cryptography primitives and key configuration", () => {
     // '9' (61 = 0b111101) has non-zero trailing bit vs '8' (60 = 0b111100).
     expect(decodeStandardBase64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh9=")).toBeNull();
   });
+
+  it.effect("imports keys as non-extractable and zeroes raw key buffers after import", () => {
+    const importSpy = vi.spyOn(globalThis.crypto.subtle, "importKey");
+    return Effect.gen(function* () {
+      const keys = yield* parseMasterKeys(Redacted.make(`${NEW}, ${KEY}`));
+      expect(keys.length).toBe(2);
+      expect(importSpy).toHaveBeenCalledTimes(2);
+      for (const call of importSpy.mock.calls) {
+        // 4th argument to crypto.subtle.importKey is `extractable`: must be false.
+        expect(call[3]).toBe(false);
+        // Best-effort zeroing: the Uint8Array passed to importKey is zeroed after import.
+        const keyData = call[1];
+        expect(keyData).toBeInstanceOf(Uint8Array);
+        if (keyData instanceof Uint8Array) {
+          expect(keyData.every((b) => b === 0)).toBe(true);
+        }
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          importSpy.mockRestore();
+        }),
+      ),
+    );
+  });
+
+  it.effect("matches Rust str::trim on U+0085 (trimmed) and U+FEFF (not trimmed)", () =>
+    Effect.gen(function* () {
+      const runWithEnv = (env: Record<string, string>) =>
+        loadMasterKeys.pipe(
+          Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromEnv({ env })),
+        );
+
+      // U+0085 (NEL) is Unicode White_Space in Rust str::trim, unlike JS String.prototype.trim.
+      const nelWrapped = yield* parseMasterKeys(Redacted.make(`\u0085${KEY}\u0085`));
+      expect(nelWrapped.length).toBe(1);
+
+      const nelOnly = yield* Effect.flip(runWithEnv({ [SECRET_KEY_ENV]: "\u0085" }));
+      expect(nelOnly._tag).toBe("VaultConfigError");
+      expect(nelOnly.message).toContain("MERGELOOP_SECRET_KEY is not set");
+
+      // U+FEFF (BOM) is NOT whitespace in Rust str::trim, unlike JS String.prototype.trim.
+      const bomWrapped = yield* Effect.flip(parseMasterKeys(Redacted.make(`\uFEFF${KEY}`)));
+      expect(bomWrapped._tag).toBe("VaultConfigError");
+      expect(bomWrapped.message).toBe("MERGELOOP_SECRET_KEY is not base64");
+
+      const bomOnly = yield* Effect.flip(runWithEnv({ [SECRET_KEY_ENV]: "\uFEFF" }));
+      expect(bomOnly._tag).toBe("VaultConfigError");
+      expect(bomOnly.message).toBe("MERGELOOP_SECRET_KEY is not base64");
+    }),
+  );
+
+  it.effect("rejects duplicate master keys in configuration", () =>
+    Effect.gen(function* () {
+      const dup = yield* Effect.flip(parseMasterKeys(Redacted.make(`${KEY}, ${KEY}`)));
+      expect(dup._tag).toBe("VaultConfigError");
+      expect(dup.message).toBe("MERGELOOP_SECRET_KEY contains duplicate keys");
+    }),
+  );
+
+  it.effect("rejects ill-formed UTF-16 (lone surrogates) instead of silently writing U+FFFD", () =>
+    Effect.gen(function* () {
+      const [key] = yield* parseMasterKeys(Redacted.make(KEY));
+      const err1 = yield* Effect.flip(seal(key, Scope.instance, "bad-high", "abc\uD800def"));
+      expect(err1._tag).toBe("VaultCryptoError");
+      expect(err1.message).toBe("plaintext for bad-high is not well-formed UTF-16");
+
+      const err2 = yield* Effect.flip(seal(key, Scope.instance, "bad-low", "abc\uDFFFdef"));
+      expect(err2._tag).toBe("VaultCryptoError");
+      expect(err2.message).toBe("plaintext for bad-low is not well-formed UTF-16");
+
+      // Properly paired surrogate (astral emoji) is well-formed and round-trips cleanly.
+      const good = yield* seal(key, Scope.instance, "emoji", "key-🔑");
+      const opened = yield* open([key], Scope.instance, "emoji", good);
+      expect(Redacted.value(opened.value)).toBe("key-🔑");
+    }),
+  );
+
+  it.effect("open reports isCurrent false when a non-current key decrypts", () =>
+    Effect.gen(function* () {
+      const [keyNew, keyOld] = yield* parseMasterKeys(Redacted.make(`${NEW}, ${KEY}`));
+      const sealedOld = yield* seal(keyOld as typeof keyNew, Scope.installation(7), "k", "secret");
+      const openedOld = yield* open(
+        [keyNew, keyOld as typeof keyNew],
+        Scope.installation(7),
+        "k",
+        sealedOld,
+      );
+      expect(Redacted.value(openedOld.value)).toBe("secret");
+      expect(openedOld.keyId).toBe(keyOld?.id);
+      expect(openedOld.isCurrent).toBe(false);
+
+      const sealedNew = yield* seal(keyNew, Scope.installation(7), "k", "secret");
+      const openedNew = yield* open(
+        [keyNew, keyOld as typeof keyNew],
+        Scope.installation(7),
+        "k",
+        sealedNew,
+      );
+      expect(openedNew.keyId).toBe(keyNew.id);
+      expect(openedNew.isCurrent).toBe(true);
+    }),
+  );
 
   it.effect("derives a stable 16-hex-char key_id distinct per key", () =>
     Effect.gen(function* () {
@@ -200,9 +353,7 @@ describe("Cryptography primitives and key configuration", () => {
 
   it.effect("rejects bad nonce lengths on sealWithNonce and open", () =>
     Effect.gen(function* () {
-      const keys = yield* parseMasterKeys(
-        Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
-      );
+      const keys = yield* parseMasterKeys(Redacted.make(KEY));
       const badSeal = yield* Effect.flip(
         sealWithNonce(keys[0], Scope.instance, "token", "hi", new Uint8Array(11)),
       );
@@ -277,49 +428,45 @@ describe("Cryptography primitives and key configuration", () => {
       expect(shortKey.message).toBe("MERGELOOP_SECRET_KEY must be 32 bytes");
 
       // Trailing comma produces an empty entry -> 0 bytes -> must be 32 bytes.
-      const trailingComma = yield* Effect.flip(
-        runWithEnv({ [SECRET_KEY_ENV]: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=," }),
-      );
+      const trailingComma = yield* Effect.flip(runWithEnv({ [SECRET_KEY_ENV]: `${KEY},` }));
       expect(trailingComma._tag).toBe("VaultConfigError");
       expect(trailingComma.message).toBe("MERGELOOP_SECRET_KEY must be 32 bytes");
 
       // Valid multi-key config with spaces around comma.
-      const ok = yield* runWithEnv({
-        [SECRET_KEY_ENV]:
-          " HwECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8= , AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8= ",
-      });
+      const ok = yield* runWithEnv({ [SECRET_KEY_ENV]: ` ${NEW} , ${KEY} ` });
       expect(ok.length).toBe(2);
       expect(ok[0].id).not.toBe(ok[1]?.id);
     }),
   );
 
-  it.effect("produces 100,000 unique nonces across 100,000 seals", () =>
-    Effect.gen(function* () {
-      const keys = yield* parseMasterKeys(
-        Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
-      );
-      const count = 100_000;
-      const seen = new Set<string>();
-      const batchSize = 1_000;
+  it.effect(
+    "produces 100,000 unique nonces across 100,000 seals",
+    () =>
+      Effect.gen(function* () {
+        const keys = yield* parseMasterKeys(Redacted.make(KEY));
+        const count = 100_000;
+        const seen = new Set<string>();
+        const batchSize = 1_000;
 
-      for (let offset = 0; offset < count; offset += batchSize) {
-        const batch = yield* Effect.forEach(
-          Array.from({ length: batchSize }, (_, i) => i),
-          () => seal(keys[0], Scope.instance, "session/nonce-test", "v"),
-          { concurrency: "unbounded" },
-        );
-        for (const item of batch) {
-          expect(item.nonce.byteLength).toBe(NONCE_BYTES);
-          let hex = "";
-          for (const b of item.nonce) {
-            hex += b.toString(16).padStart(2, "0");
+        for (let offset = 0; offset < count; offset += batchSize) {
+          const batch = yield* Effect.forEach(
+            Array.from({ length: batchSize }, (_, i) => i),
+            () => seal(keys[0], Scope.instance, "session/nonce-test", "v"),
+            { concurrency: "unbounded" },
+          );
+          for (const item of batch) {
+            expect(item.nonce.byteLength).toBe(NONCE_BYTES);
+            let hex = "";
+            for (const b of item.nonce) {
+              hex += b.toString(16).padStart(2, "0");
+            }
+            seen.add(hex);
           }
-          seen.add(hex);
         }
-      }
 
-      expect(seen.size).toBe(count);
-    }),
+        expect(seen.size).toBe(count);
+      }),
+    30_000,
   );
 
   it.effect("never leaks key material or plaintext in errors or formatted causes", () =>
@@ -345,26 +492,20 @@ describe("Cryptography primitives and key configuration", () => {
         }
       };
 
-      // Invalid base64 key containing sentinel.
       checkNoLeak(yield* Effect.exit(parseMasterKeys(Redacted.make(`!!${keySentinel}!!`))));
+      checkNoLeak(yield* Effect.exit(parseMasterKeys(Redacted.make(btoa(keySentinel)))));
 
-      // Valid base64 encoding sentinel (wrong byte length).
-      const b64Sentinel = btoa(keySentinel);
-      checkNoLeak(yield* Effect.exit(parseMasterKeys(Redacted.make(b64Sentinel))));
-
-      // Decrypt failure with wrong key must not leak key or plaintext.
-      const k1 = yield* parseMasterKeys(
-        Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
-      );
+      const k1 = yield* parseMasterKeys(Redacted.make(KEY));
       const k2 = yield* parseMasterKeys(Redacted.make(WRONG_KEY));
       const sealed = yield* seal(k1[0], Scope.installation(7), "api-key", plainSentinel);
       checkNoLeak(yield* Effect.exit(open(k2, Scope.installation(7), "api-key", sealed)));
-
-      // Bad nonce error must not leak plaintext.
       checkNoLeak(
         yield* Effect.exit(
           sealWithNonce(k1[0], Scope.installation(7), "api-key", plainSentinel, new Uint8Array(4)),
         ),
+      );
+      checkNoLeak(
+        yield* Effect.exit(seal(k1[0], Scope.installation(7), "api-key", `${plainSentinel}\uD800`)),
       );
     }),
   );

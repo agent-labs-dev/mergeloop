@@ -1,5 +1,13 @@
 // Well-known secret names in the `secrets` table, matching `crates/store/src/vault.rs`.
 // Kept identical to the Rust strings because they are part of the stored AAD.
+//
+// IMPORTANT: Secret names MUST be compile-time constants chosen by code, never caller/user input.
+// The vault's AAD is `"{scope.key()}/{name}"` and `Vault.seal(name, value)` binds `Scope.instance`,
+// so AAD does not separate a `secrets`-table row in `Scope.instance` from an external `Vault.seal`
+// value under the same `name` (this is the Rust format and cannot change without breaking stored
+// data). Keeping `secrets`-table instance names (`github-app`) and external `seal` prefixes
+// (`session/<hash>`, `login-code/<hash>`, `consent/<hash>`) disjoint in code prevents cross-context
+// ciphertext substitution.
 
 /** Structurally identical to `@mergeloop/core`'s `Provider`. */
 export type Provider = "anthropic" | "openai" | "openrouter";

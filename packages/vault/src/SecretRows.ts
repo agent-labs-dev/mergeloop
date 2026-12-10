@@ -1,4 +1,22 @@
 // Storage port for encrypted secret rows, plus an in-memory implementation for tests.
+//
+// Implementer contract (e.g. Cloudflare D1 / SQLite, single statements or atomic `D1.batch`,
+// 100-bound-parameter limit):
+// - `put` MUST write `nonce`, `ciphertext`, `key_id`, `hint`, and `updated_at` in ONE atomic
+//   statement, always writing `nonce`, `ciphertext`, and `key_id` together. Updating `key_id`
+//   separately from `nonce`/`ciphertext` could leave a row labelled with the current key while
+//   still sealed by an old key, making it invisible to `rotateSweep` and permanently lost once
+//   the old key is dropped.
+// - `replaceCiphertext` MUST be a single atomic compare-and-swap statement updating `nonce`,
+//   `ciphertext`, and `key_id` together while preserving `hint` and `updated_at`, returning `true`
+//   only if the row matched and was updated (e.g. `meta.changes === 1` on D1). Implementers may
+//   compare on the 12-byte `expectedNonce` (equivalent to comparing `expectedCiphertext` because
+//   every seal draws a fresh 96-bit CSPRNG nonce, and cheaper / smaller bound parameter on D1) or
+//   on `expectedCiphertext`.
+// - `listUnrotated` MUST page rows where `key_id IS NULL OR key_id != currentKeyId` ordered by
+//   `(scope, name)` in Unicode code-point / UTF-8 byte order (SQLite `BINARY` collation), strictly
+//   after `after` when given, and return raw `scopeKey` strings without parsing them so a single
+//   unparseable or out-of-range (`> 2^53 - 1`) scope row cannot stall a page.
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -8,13 +26,14 @@ import { constantTimeEqual, constantTimeEqualStrings } from "./crypto.ts";
 import type { SecretRowsError } from "./errors.ts";
 import { Scope } from "./scope.ts";
 
-/** Identifies one row in the secrets table. */
-export interface SecretRef {
-  readonly scope: Scope;
+/** Cursor identifying a row's position in `(scopeKey, name)` order. */
+export interface SecretCursor {
+  /** Raw stored scope string (e.g. `"instance"` or `"installation:7"`). */
+  readonly scopeKey: string;
   readonly name: string;
 }
 
-/** An encrypted secret row as kept in storage. */
+/** An encrypted secret row as kept in storage (fetched by parsed `Scope` and `name`). */
 export interface SecretRow {
   readonly scope: Scope;
   readonly name: string;
@@ -30,6 +49,20 @@ export interface SecretRow {
   readonly keyId: string | null;
 }
 
+/**
+ * Row returned by `listUnrotated`: carries the raw `scopeKey` string so `rotateSweep` parses
+ * `Scope.fromKey` per row and a single corrupt or `> 2^53 - 1` scope row cannot abort the page.
+ */
+export interface UnrotatedSecretRow {
+  readonly scopeKey: string;
+  readonly name: string;
+  readonly nonce: Uint8Array;
+  readonly ciphertext: Uint8Array;
+  readonly hint: string;
+  readonly updatedAt: string;
+  readonly keyId: string | null;
+}
+
 /** Input to `SecretRows.put`: everything except `updatedAt`, which the store sets on write. */
 export interface SecretRowWrite {
   readonly scope: Scope;
@@ -40,22 +73,34 @@ export interface SecretRowWrite {
   readonly keyId: string;
 }
 
-/** Conditional ciphertext replacement used during lazy and sweep key rotation. */
+/**
+ * Atomic compare-and-swap ciphertext replacement used during lazy id-recording and `rotateSweep`.
+ * Both `expectedNonce` (12 bytes) and `expectedCiphertext` come from the row read before sealing;
+ * database implementers (e.g. Cloudflare D1) may guard the `UPDATE ... WHERE` on `nonce = ?`
+ * (equivalent and cheaper) or on `ciphertext = ?`.
+ */
 export interface ReplaceCiphertextParams {
   readonly scope: Scope;
   readonly name: string;
+  readonly expectedNonce: Uint8Array;
   readonly expectedCiphertext: Uint8Array;
   readonly nonce: Uint8Array;
   readonly ciphertext: Uint8Array;
   readonly keyId: string;
 }
 
-/** Result of listing rows not yet sealed under the current master key. */
+/** Result of listing one bounded page of rows not yet sealed under the current master key. */
 export interface UnrotatedPage {
-  /** Up to `limit` rows whose `keyId` is `null` or differs from `currentKeyId`, ordered by `(scope, name)`. */
-  readonly rows: ReadonlyArray<SecretRow>;
-  /** Total rows in the store whose `keyId` is `null` or differs from `currentKeyId`. */
-  readonly total: number;
+  /**
+   * Up to `limit` rows strictly after `after` whose `keyId` is `null` or differs from
+   * `currentKeyId`, ordered by `(scopeKey, name)` in code-point order.
+   */
+  readonly rows: ReadonlyArray<UnrotatedSecretRow>;
+  /**
+   * Number of unrotated rows strictly after the last row in `rows` (or strictly after `after` when
+   * `rows` is empty, e.g. `limit === 0`). Zero means this page reached the end of the sweep.
+   */
+  readonly remaining: number;
 }
 
 export interface SecretRowsShape {
@@ -63,25 +108,34 @@ export interface SecretRowsShape {
     scope: Scope,
     name: string,
   ) => Effect.Effect<Option.Option<SecretRow>, SecretRowsError>;
-  readonly put: (row: SecretRowWrite) => Effect.Effect<void, SecretRowsError>;
-  readonly delete: (scope: Scope, name: string) => Effect.Effect<void, SecretRowsError>;
+
   /**
-   * Replaces `nonce`, `ciphertext`, and `keyId` while preserving `hint` and `updatedAt`, only if
-   * the stored `ciphertext` still equals `expectedCiphertext`. Returns whether a row was updated.
+   * Upserts the row in ONE atomic statement, writing `nonce`, `ciphertext`, `key_id`, `hint`, and
+   * `updated_at` together.
+   */
+  readonly put: (row: SecretRowWrite) => Effect.Effect<void, SecretRowsError>;
+
+  readonly delete: (scope: Scope, name: string) => Effect.Effect<void, SecretRowsError>;
+
+  /**
+   * Single atomic compare-and-swap statement: updates `nonce`, `ciphertext`, and `key_id` together
+   * while preserving `hint` and `updated_at`, only if the stored row still matches `expectedNonce`
+   * / `expectedCiphertext`. Returns `true` iff the row matched and was replaced.
    */
   readonly replaceCiphertext: (
     params: ReplaceCiphertextParams,
   ) => Effect.Effect<boolean, SecretRowsError>;
+
   /**
-   * Lists up to `limit` rows whose `keyId` is `null` or differs from `currentKeyId`, ordered by
-   * `(Scope.key(scope), name)` in code-point order, plus the total count of such rows.
-   * When `after` is given, only rows strictly after `(Scope.key(after.scope), after.name)` are
-   * returned in `rows` (while `total` remains the total count of unrotated rows).
+   * Lists up to `limit` rows where `key_id IS NULL OR key_id != currentKeyId`, strictly after
+   * `after` (`(scope, name) > (after.scopeKey, after.name)` in code-point / `BINARY` order),
+   * along with `remaining`: how many such rows exist strictly after the returned `rows`.
+   * Must return raw `scopeKey` strings without failing the page on invalid scope values.
    */
   readonly listUnrotated: (
     currentKeyId: string,
     limit: number,
-    after?: SecretRef,
+    after?: SecretCursor,
   ) => Effect.Effect<UnrotatedPage, SecretRowsError>;
 }
 
@@ -94,7 +148,7 @@ export class SecretRows extends Context.Service<SecretRows, SecretRowsShape>()(
     Layer.sync(SecretRows, () => makeInMemorySecretRows().service);
 }
 
-/** Code-point comparison matching Rust/UTF-8 `ORDER BY scope, name`. */
+/** Code-point comparison matching Rust/UTF-8 and SQLite `BINARY` `ORDER BY scope, name`. */
 const compareCodePoints = (a: string, b: string): number => {
   const as = Array.from(a);
   const bs = Array.from(b);
@@ -111,8 +165,18 @@ const compareRowKey = (aScope: string, aName: string, bScope: string, bName: str
   return s !== 0 ? s : compareCodePoints(aName, bName);
 };
 
-const cloneRow = (row: SecretRow): SecretRow => ({
-  scope: row.scope,
+interface StoredRow {
+  readonly scopeKey: string;
+  readonly name: string;
+  readonly nonce: Uint8Array;
+  readonly ciphertext: Uint8Array;
+  readonly hint: string;
+  readonly updatedAt: string;
+  readonly keyId: string | null;
+}
+
+const cloneUnrotated = (row: StoredRow): UnrotatedSecretRow => ({
+  scopeKey: row.scopeKey,
   name: row.name,
   nonce: new Uint8Array(row.nonce),
   ciphertext: new Uint8Array(row.ciphertext),
@@ -121,16 +185,29 @@ const cloneRow = (row: SecretRow): SecretRow => ({
   keyId: row.keyId,
 });
 
-const mapKey = (scope: Scope, name: string): string => `${Scope.key(scope)}\0${name}`;
+const toSecretRow = (scope: Scope, row: StoredRow): SecretRow => ({
+  scope,
+  name: row.name,
+  nonce: new Uint8Array(row.nonce),
+  ciphertext: new Uint8Array(row.ciphertext),
+  hint: row.hint,
+  updatedAt: row.updatedAt,
+  keyId: row.keyId,
+});
+
+const mapKey = (scopeKey: string, name: string): string => `${scopeKey}\0${name}`;
 
 /** Handle for an in-memory `SecretRows` instance, exposing direct row inspection/seeding for tests. */
 export interface InMemorySecretRows {
   readonly service: SecretRowsShape;
   readonly layer: Layer.Layer<SecretRows>;
-  /** Direct raw map access for test setup (e.g. seeding legacy rows with `keyId: null`). */
+  /** Seeds a row by parsed `Scope` (e.g. legacy rows with `keyId: null`). */
   readonly seed: (row: SecretRow) => void;
+  /** Seeds a raw row by `scopeKey` string (e.g. an invalid or `> 2^53 - 1` scope for testing). */
+  readonly seedRaw: (row: UnrotatedSecretRow) => void;
   readonly inspect: (scope: Scope, name: string) => SecretRow | undefined;
-  readonly all: () => ReadonlyArray<SecretRow>;
+  readonly inspectRaw: (scopeKey: string, name: string) => UnrotatedSecretRow | undefined;
+  readonly all: () => ReadonlyArray<UnrotatedSecretRow>;
   readonly clear: () => void;
 }
 
@@ -138,21 +215,45 @@ export interface InMemorySecretRows {
 export const makeInMemorySecretRows = (options?: {
   readonly onReplaceCiphertext?: (
     params: ReplaceCiphertextParams,
+    defaultImpl: () => Effect.Effect<boolean, SecretRowsError>,
   ) => Effect.Effect<boolean, SecretRowsError> | undefined;
 }): InMemorySecretRows => {
-  const store = new Map<string, SecretRow>();
+  const store = new Map<string, StoredRow>();
+
+  const defaultReplace = (
+    params: ReplaceCiphertextParams,
+  ): Effect.Effect<boolean, SecretRowsError> =>
+    Effect.sync(() => {
+      const key = mapKey(Scope.key(params.scope), params.name);
+      const existing = store.get(key);
+      if (existing === undefined) return false;
+      if (
+        !constantTimeEqual(existing.nonce, params.expectedNonce) ||
+        !constantTimeEqual(existing.ciphertext, params.expectedCiphertext)
+      ) {
+        return false;
+      }
+      store.set(key, {
+        ...existing,
+        nonce: new Uint8Array(params.nonce),
+        ciphertext: new Uint8Array(params.ciphertext),
+        keyId: params.keyId,
+      });
+      return true;
+    });
 
   const service: SecretRowsShape = {
     get: (scope, name) =>
       Effect.sync(() => {
-        const found = store.get(mapKey(scope, name));
-        return found === undefined ? Option.none() : Option.some(cloneRow(found));
+        const found = store.get(mapKey(Scope.key(scope), name));
+        return found === undefined ? Option.none() : Option.some(toSecretRow(scope, found));
       }),
 
     put: (row) =>
       Effect.map(Clock.currentTimeMillis, (now) => {
-        store.set(mapKey(row.scope, row.name), {
-          scope: row.scope,
+        const scopeKey = Scope.key(row.scope);
+        store.set(mapKey(scopeKey, row.name), {
+          scopeKey,
           name: row.name,
           nonce: new Uint8Array(row.nonce),
           ciphertext: new Uint8Array(row.ciphertext),
@@ -164,52 +265,34 @@ export const makeInMemorySecretRows = (options?: {
 
     delete: (scope, name) =>
       Effect.sync(() => {
-        store.delete(mapKey(scope, name));
+        store.delete(mapKey(Scope.key(scope), name));
       }),
 
     replaceCiphertext: (params) => {
-      const override = options?.onReplaceCiphertext?.(params);
-      if (override !== undefined) return override;
-      return Effect.sync(() => {
-        const key = mapKey(params.scope, params.name);
-        const existing = store.get(key);
-        if (existing === undefined) return false;
-        if (!constantTimeEqual(existing.ciphertext, params.expectedCiphertext)) {
-          return false;
-        }
-        store.set(key, {
-          ...existing,
-          nonce: new Uint8Array(params.nonce),
-          ciphertext: new Uint8Array(params.ciphertext),
-          keyId: params.keyId,
-        });
-        return true;
-      });
+      const override = options?.onReplaceCiphertext?.(params, () => defaultReplace(params));
+      return override !== undefined ? override : defaultReplace(params);
     },
 
     listUnrotated: (currentKeyId, limit, after) =>
       Effect.sync(() => {
-        const unrotated: Array<SecretRow> = [];
+        const unrotated: Array<StoredRow> = [];
         for (const row of store.values()) {
           if (row.keyId === null || !constantTimeEqualStrings(row.keyId, currentKeyId)) {
             unrotated.push(row);
           }
         }
-        unrotated.sort((a, b) =>
-          compareRowKey(Scope.key(a.scope), a.name, Scope.key(b.scope), b.name),
-        );
-        const total = unrotated.length;
-        const cap = Math.max(0, limit);
-        const afterScope = after !== undefined ? Scope.key(after.scope) : undefined;
+        unrotated.sort((a, b) => compareRowKey(a.scopeKey, a.name, b.scopeKey, b.name));
         const filtered =
-          after !== undefined && afterScope !== undefined
+          after !== undefined
             ? unrotated.filter(
-                (r) => compareRowKey(Scope.key(r.scope), r.name, afterScope, after.name) > 0,
+                (r) => compareRowKey(r.scopeKey, r.name, after.scopeKey, after.name) > 0,
               )
             : unrotated;
+        const cap = Math.max(0, limit);
+        const pageRows = filtered.slice(0, cap).map(cloneUnrotated);
         return {
-          rows: filtered.slice(0, cap).map(cloneRow),
-          total,
+          rows: pageRows,
+          remaining: Math.max(0, filtered.length - pageRows.length),
         };
       }),
   };
@@ -218,13 +301,29 @@ export const makeInMemorySecretRows = (options?: {
     service,
     layer: Layer.succeed(SecretRows, service),
     seed: (row) => {
-      store.set(mapKey(row.scope, row.name), cloneRow(row));
+      const scopeKey = Scope.key(row.scope);
+      store.set(mapKey(scopeKey, row.name), {
+        scopeKey,
+        name: row.name,
+        nonce: new Uint8Array(row.nonce),
+        ciphertext: new Uint8Array(row.ciphertext),
+        hint: row.hint,
+        updatedAt: row.updatedAt,
+        keyId: row.keyId,
+      });
+    },
+    seedRaw: (row) => {
+      store.set(mapKey(row.scopeKey, row.name), cloneUnrotated(row));
     },
     inspect: (scope, name) => {
-      const found = store.get(mapKey(scope, name));
-      return found === undefined ? undefined : cloneRow(found);
+      const found = store.get(mapKey(Scope.key(scope), name));
+      return found === undefined ? undefined : toSecretRow(scope, found);
     },
-    all: () => Array.from(store.values(), cloneRow),
+    inspectRaw: (scopeKey, name) => {
+      const found = store.get(mapKey(scopeKey, name));
+      return found === undefined ? undefined : cloneUnrotated(found);
+    },
+    all: () => Array.from(store.values(), cloneUnrotated),
     clear: () => {
       store.clear();
     },

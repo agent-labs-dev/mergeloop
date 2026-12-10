@@ -7,11 +7,15 @@ import type { D1Client } from "@effect/sql-d1/D1Client";
 import * as D1 from "@effect/sql-d1/D1Client";
 import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
 import {
+  FAIR_USE_JOBS,
+  FAIR_USE_PRS,
   GitHubAccess,
   InstanceDefaults,
   ModelProviders,
+  PRICE_USD,
   QueueWake,
   Stripe,
+  TRIAL_DAYS,
 } from "@mergeloop/handlers";
 import { SECRET_KEY_ENV, Vault } from "@mergeloop/vault";
 import { Batch, primaryServices } from "@mergeloop/workspace";
@@ -21,6 +25,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Workspaces } from "./Workspaces.ts";
@@ -40,6 +45,14 @@ export const storesOn = (client: D1Client & SqlClient.SqlClient) =>
       ),
     ),
   );
+
+/** `PricingView::new`, as the session carries it: the billing handlers' own numbers. */
+const PLAN = {
+  priceUsd: PRICE_USD,
+  trialDays: TRIAL_DAYS,
+  fairUsePrs: FAIR_USE_PRS,
+  fairUseJobs: FAIR_USE_JOBS,
+};
 
 export interface HandlerOptions {
   /** Where users reach MergeLoop: GitHub's redirects, the cookies' `Secure`, MCP's metadata. */
@@ -67,7 +80,15 @@ export const handlerServices = (options: HandlerOptions) =>
       Layer.mergeAll(
         Seen.layerMemory,
         SetupToken.layerConfig,
-        AuthConfig.make({ publicUrl: options.publicUrl }),
+        // The session names the plan exactly where billing is on, as the Rust's.
+        Layer.unwrap(
+          Effect.gen(function* () {
+            const billing = yield* Stripe;
+            return Option.isSome(billing)
+              ? AuthConfig.make({ publicUrl: options.publicUrl, pricing: PLAN })
+              : AuthConfig.make({ publicUrl: options.publicUrl });
+          }),
+        ).pipe(Layer.provide(Stripe.layerConfig)),
         FetchHttpClient.layer,
         // A key that does not parse stops the Worker, as an unset one does. The vault's
         // messages describe the key's shape, never its bytes.

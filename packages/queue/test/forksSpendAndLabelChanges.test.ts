@@ -1,5 +1,6 @@
-// The forks re-check of 65b0f401: each finding, as what must hold. Every finding's test here
-// failed on 65b0f401, but the residue's, which are `fails` tests.
+// A fork's spend counted however its jobs end, a label change's pins staying cleared, webhooks off
+// meaning no fork runs, the screening's last read, what a maintainer is told, and the cutover.
+// The known limits are `fails` tests.
 import { describe, expect, it } from "@effect/vitest";
 import { Job, Lane, RepoConfig } from "@mergeloop/core";
 import { Loop } from "@mergeloop/queue";
@@ -123,9 +124,9 @@ function greenForkAndAnother(): { run: Run; rebases: () => number } {
   return { run, rebases: () => rebases };
 }
 
-describe("point 1: a fork's author cannot make the queue work for nothing", () => {
-  // F13: closed and reopened before each bound, again and again: what it spent stays spent.
-  it.effect("F13_closingAndReopeningKeepsWhatItSpent", () => {
+describe("a fork's jobs and rebases count, however each job ends", () => {
+  // closed and reopened before each bound, again and again: what it spent stays spent.
+  it.effect("closingAndReopeningKeepsWhatItSpent", () => {
     const run = refusingFork();
     for (let i = 1; i <= 6; i++) {
       run.at(i * 3 * MIN, (s) => {
@@ -166,8 +167,8 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
     );
   });
 
-  // F13b: closed while its job runs: the spend stays, and counts on after the reopen.
-  it.effect("F13b_closingWhileItRunsKeepsWhatItSpent", () => {
+  // closed while its job runs: the spend stays, and counts on after the reopen.
+  it.effect("closingWhileItRunsKeepsWhatItSpent", () => {
     const run = Run.new(
       new Fake((s) => {
         fork(s);
@@ -203,9 +204,9 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
     );
   });
 
-  // F14a: a draft at each merge and back before the next read: each start and rebase spends, the
+  // a draft at each merge and back before the next read: each start and rebase spends, the
   // fork is ejected within its spend, and the PR behind it merges.
-  it.effect("F14a_aDraftToggledAtTheMergeIsEjectedWithinItsSpend", () => {
+  it.effect("aDraftToggledAtTheMergeIsEjectedWithinItsSpend", () => {
     const { run, rebases } = greenForkAndAnother();
     run.onCall = (_, name) =>
       Effect.sync(() => {
@@ -225,8 +226,8 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
     );
   });
 
-  // F14b: edits switched off at each rebase and on before the next read: the same.
-  it.effect("F14b_editsToggledAtTheRebaseAreEjectedWithinTheSpend", () => {
+  // edits switched off at each rebase and on before the next read: the same.
+  it.effect("editsToggledAtTheRebaseAreEjectedWithinTheSpend", () => {
     const run = Run.new(
       new Fake((s) => {
         s.required = ["ci"];
@@ -332,7 +333,7 @@ describe("point 1: a fork's author cannot make the queue work for nothing", () =
   });
 });
 
-describe("point 2: a pin a label change cleared stays cleared", () => {
+describe("a pin a label change cleared stays cleared", () => {
   /** The trigger renamed away and another label, on the new head, renamed to it: both told. */
   const swap = (run: Run) =>
     Effect.gen(function* () {
@@ -344,8 +345,8 @@ describe("point 2: a pin a label change cleared stays cleared", () => {
       yield* run.labelChanged(["new-ml", TRIGGER]);
     });
 
-  // F15a: the first labelling's delivery late, after both changes: no pin, and v0 never merges.
-  it.effect("F15a_aDeliveryFromBeforeARenameArrivingAfterItPinsNothing", () => {
+  // the first labelling's delivery late, after both changes: no pin, and v0 never merges.
+  it.effect("aDeliveryFromBeforeARenameArrivingAfterItPinsNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -364,8 +365,8 @@ describe("point 2: a pin a label change cleared stays cleared", () => {
     );
   });
 
-  // F15b: the same delivery again, replayed after both changes: the same.
-  it.effect("F15b_aReplayedDeliveryAfterARenamePinsNothing", () => {
+  // the same delivery again, replayed after both changes: the same.
+  it.effect("aReplayedDeliveryAfterARenamePinsNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -404,10 +405,10 @@ describe("point 2: a pin a label change cleared stays cleared", () => {
     );
   });
 
-  // Residue (F15c): the swap with its `label` deliveries lost. The window is the tie's: the other
+  // A known limit: the swap with its `label` deliveries lost. The window is the tie's: the other
   // label went on within [at - LABEL_TIME_LATE, at + LABEL_TIME_EARLY] of the pin's delivery time,
   // and the renames may come hours later.
-  it.effect.fails("F15c_aRenameSwapHoursLaterWithItsDeliveriesLostMergesTheOldHead", () => {
+  it.effect.fails("aRenameHoursLaterWithItsDeliveriesLostLeavesNoPinStanding", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -429,9 +430,9 @@ describe("point 2: a pin a label change cleared stays cleared", () => {
   });
 });
 
-describe("point 3: without webhooks, no fork runs or merges", () => {
-  // F16b: a merge resumed after webhooks went off is not asked.
-  it.effect("F16b_aResumedForkMergeWithoutWebhooksIsNotAsked", () => {
+describe("without webhooks, no fork runs or merges", () => {
+  // a merge resumed after webhooks went off is not asked.
+  it.effect("aResumedForkMergeWithoutWebhooksIsNotAsked", () => {
     const run = Run.new(new Fake(fork));
     return against(
       run,
@@ -447,8 +448,8 @@ describe("point 3: without webhooks, no fork runs or merges", () => {
     );
   });
 
-  // F16c: a fork's job running as webhooks went off stops at its next step.
-  it.effect("F16c_aRunningForkJobWithoutWebhooksStops", () => {
+  // a fork's job running as webhooks went off stops at its next step.
+  it.effect("aRunningForkJobWithoutWebhooksStops", () => {
     const run = Run.new(new Fake(fork));
     return against(
       run,
@@ -514,8 +515,8 @@ describe("point 3: without webhooks, no fork runs or merges", () => {
   });
 });
 
-describe("point 4: the screening's last look is the last before the ask", () => {
-  // F18: retargeted while the screening reads the pull ref: the read after it sees it.
+describe("the screening's last look is the last before the ask", () => {
+  // retargeted while the screening reads the pull ref: the read after it sees it.
   for (const to of ["dev", "release"]) {
     it.effect(`F18_aRetargetDuringTheScreeningMergesNothing_${to}`, () => {
       const run = webhooks(
@@ -552,10 +553,10 @@ describe("point 4: the screening's last look is the last before the ask", () => 
   }
 });
 
-describe("point 5: a maintainer is told what to do", () => {
-  // F17: labeled again 15s after MergeLoop took the label off: told at once to wait 30 seconds,
+describe("a maintainer is told what to do", () => {
+  // labeled again 15s after MergeLoop took the label off: told at once to wait 30 seconds,
   // not after `PIN_WAIT`; labeled 31s after, it joins and merges.
-  it.effect("F17_aRelabelWithinTheQuietIsDroppedAtOnceAndSaysToWait", () => {
+  it.effect("aRelabelWithinTheQuietIsDroppedAtOnceAndSaysToWait", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -585,8 +586,8 @@ describe("point 5: a maintainer is told what to do", () => {
     );
   });
 
-  // F17b: a bot's 19 label changes in the 30s before the labelling: dropped at once, told why.
-  it.effect("F17b_aFloodBeforeTheLabellingIsDroppedAtOnce", () => {
+  // a bot's 19 label changes in the 30s before the labelling: dropped at once, told why.
+  it.effect("aFloodBeforeTheLabellingIsDroppedAtOnce", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -610,9 +611,9 @@ describe("point 5: a maintainer is told what to do", () => {
   });
 });
 
-describe("point 6: an ejection is not abandoned for a lagging read", () => {
-  // F19: the ejection's own read lags the timeline once: it ejects, and rebases no more.
-  it.effect("F19_aLaggingReadInAnEjectionEjects", () => {
+describe("an ejection is not abandoned for a lagging read", () => {
+  // the ejection's own read lags the timeline once: it ejects, and rebases no more.
+  it.effect("aLaggingReadInAnEjectionEjects", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -646,11 +647,11 @@ describe("point 6: an ejection is not abandoned for a lagging read", () => {
   });
 });
 
-describe("point 7: at cutover", () => {
-  // F20: a queued fork from the Rust's is not carried. Its PR, labeled, with no entry and no pin,
+describe("at cutover", () => {
+  // a queued fork from the Rust's is not carried. Its PR, labeled, with no entry and no pin,
   // is dropped by the tick `PIN_WAIT` after its first read, with a comment asking for the label
   // again; nothing merges. A pin row carried with no time stands for nothing either.
-  it.effect("F20_aForkLabeledBeforeCutoverIsAskedToBeLabeledAgain", () => {
+  it.effect("aForkLabeledBeforeCutoverIsAskedToBeLabeledAgain", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -670,7 +671,7 @@ describe("point 7: at cutover", () => {
     );
   });
 
-  it.effect("F20_aPinCarriedWithNoTimeMergesNothing", () => {
+  it.effect("aPinCarriedWithNoTimeMergesNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -687,11 +688,11 @@ describe("point 7: at cutover", () => {
   });
 });
 
-describe("residue: a delivery's time more than `LABEL_QUIET` off its labelling's", () => {
-  // P1: `updated_at` 31s past `createdAt`, the unlabelling and relabelling 31s apart: the old head
+describe("known limit: a delivery's time more than `LABEL_QUIET` off its labelling's", () => {
+  // `updated_at` 31s past `createdAt`, the unlabelling and relabelling 31s apart: the old head
   // merges. An ordinary late delivery cannot do this: its payload's time is fixed when GitHub
-  // makes it (live check 7); only GitHub stamping it more than 30s late can.
-  it.effect.fails("P1_aDeliveryStamped31sLateMergesTheOldHead", () => {
+  // makes it; only GitHub stamping it more than 30s late can.
+  it.effect.fails("aDeliveryStampedPastTheQuietMatchesNoLabelling", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,

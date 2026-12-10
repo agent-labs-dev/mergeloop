@@ -1,6 +1,5 @@
-// The forks re-check of 39f57bf3: each new sequence it found, as what must hold, the wrong loops
-// no test caught, and a test for each mutant it left alive. Every finding's test failed on
-// 39f57bf3. A pin stands only when the trigger's last event on the PR's timeline is a labelling
+// The tie between a pin and its labelling on the timeline. A pin stands only when the trigger's
+// last event on the PR's timeline is a labelling
 // inside the pin's window, with no other event of the trigger in it, on a read that has not cut
 // the window off; and every ask of a merge passes `mayMerge`.
 import { describe, expect, it } from "@effect/vitest";
@@ -78,9 +77,9 @@ const mergingAt = (number: number, prs: ReadonlyArray<number>, top: number, pin:
 const AMBIGUOUS =
   "GitHub's record of its label shows another change to the label within 30 seconds";
 
-describe("point 1: every ask of a merge passes the one screening", () => {
-  // N1: a resumed merge whose method GitHub refuses at once asks again only through `mayMerge`.
-  it.effect("N1_aResumedMergeAskedAgainAtOnceIsScreened", () => {
+describe("every ask of a merge passes the one screening", () => {
+  // a resumed merge whose method GitHub refuses at once asks again only through `mayMerge`.
+  it.effect("aResumedMergeAskedAgainAtOnceIsScreened", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     let tripped = false;
     // Inside the step, as a webhook delivered while it runs: the hook runs where Queue is.
@@ -106,8 +105,8 @@ describe("point 1: every ask of a merge passes the one screening", () => {
     );
   });
 
-  // N2: a resumed merge asked again sees the PR become a stack's layer over an unpinned fork.
-  it.effect("N2_aResumedMergeAskedAgainSeesThePrBecomeAStacksLayer", () => {
+  // a resumed merge asked again sees the PR become a stack's layer over an unpinned fork.
+  it.effect("aResumedMergeAskedAgainSeesThePrBecomeAStacksLayer", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -126,7 +125,7 @@ describe("point 1: every ask of a merge passes the one screening", () => {
         s.addForkPr(1);
         s.pr(1).labels = [];
         s.pr(1).stack = Option.some({ number: 10, baseRefName: "main" });
-        s.push(1, "pr-1-evil-unpinned");
+        s.push(1, "pr-1-pushed-unpinned");
         s.pr(2).baseRefName = "pr-1";
         s.pr(2).stack = Option.some({ number: 10, baseRefName: "main" });
         s.stacks.set(10, [1, 2]);
@@ -177,7 +176,7 @@ describe("point 1: every ask of a merge passes the one screening", () => {
     );
   });
 
-  // The review's M53: the author pushes while the resumed merge is pending: no ask again.
+  // The author pushes while the resumed merge is pending: no ask again.
   it.effect("aResumedMergeAskedAgainSeesItsHeadMoved", () => {
     const run = webhooks(
       Run.new(
@@ -208,7 +207,7 @@ describe("point 1: every ask of a merge passes the one screening", () => {
     );
   });
 
-  // The review's M54: unlabelled and labelled again at another head while the resumed merge is
+  // Unlabelled and labelled again at another head while the resumed merge is
   // pending: the label is on, the pin is not the head merged.
   it.effect("aResumedForkMergeAskedAgainAfterARelabelIsRefused", () => {
     const run = webhooks(
@@ -246,7 +245,7 @@ describe("point 1: every ask of a merge passes the one screening", () => {
     );
   });
 
-  // The review's M55: a merge asked again for a PR whose label came off is withheld, and the PR
+  // A merge asked again for a PR whose label came off is withheld, and the PR
   // leaves cancelled, never ejected with `failed`.
   it.effect("aMergeWithheldForALabelOffLeavesThePrCancelledNotEjected", () => {
     const run = webhooks(
@@ -275,10 +274,10 @@ describe("point 1: every ask of a merge passes the one screening", () => {
   });
 });
 
-describe("point 2: the tie tolerates seconds of skew, both ways, and fails closed", () => {
-  // N4: the delivery a second late matches a later labelling's time: an unlabelling in the window
+describe("the tie tolerates seconds of skew, both ways, and fails closed", () => {
+  // the delivery a second late matches a later labelling's time: an unlabelling in the window
   // makes it ambiguous, and nothing merges.
-  it.effect("N4_aDeliveryASecondLateNeverMatchesALaterLabelling", () => {
+  it.effect("aDeliveryASecondLateNeverMatchesALaterLabelling", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -373,10 +372,10 @@ describe("point 2: the tie tolerates seconds of skew, both ways, and fails close
   });
 });
 
-describe("point 3: a truncated timeline is never read as a whole one", () => {
-  // N3: a same-second unlabel and relabel, then 19 other label events push the trigger's history
+describe("a truncated timeline is never read as a whole one", () => {
+  // a same-second unlabel and relabel, then 19 other label events push the trigger's history
   // out of the last 20: the read knows it was cut off, and nothing merges.
-  it.effect("N3_aTimelineCutOffInsideThePinsWindowIsAmbiguous", () => {
+  it.effect("aTimelineCutOffInsideThePinsWindowIsAmbiguous", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -439,9 +438,9 @@ describe("point 3: a truncated timeline is never read as a whole one", () => {
   });
 });
 
-describe("point 4: no fork PR loops past a bound without counting as failing", () => {
-  // N5: a fork whose GitHub Actions check fails is no prep's to hold: `agent` keeps its meaning.
-  it.effect("N5_aForksFailingActionsCheckIsNeverHeldForThePrep", () => {
+describe("no fork PR loops past a bound without counting as failing", () => {
+  // a fork whose GitHub Actions check fails is no prep's to hold: `agent` keeps its meaning.
+  it.effect("aForksFailingActionsCheckIsNeverHeldForThePrep", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -477,9 +476,9 @@ describe("point 4: no fork PR loops past a bound without counting as failing", (
       ),
     );
 
-  // N6: the author puts back a head the queue rebased, again and again: each counts as a failed
+  // the author puts back a head the queue rebased, again and again: each counts as a failed
   // try, and the fork is ejected within its bound; the PR behind it merges.
-  it.effect("N6_puttingBackARebasedHeadCountsAndEndsInAnEjection", () => {
+  it.effect("puttingBackARebasedHeadCountsAndEndsInAnEjection", () => {
     const run = behindForkAndAnother();
     let rebases = 0;
     run.rebase.custom = (job, gh) => {
@@ -507,9 +506,9 @@ describe("point 4: no fork PR loops past a bound without counting as failing", (
     );
   });
 
-  // N9: a pull ref that never shows the queue's push fails the job at `PULL_REF_WAIT`, as the
+  // a pull ref that never shows the queue's push fails the job at `PULL_REF_WAIT`, as the
   // Rust's does; the fork is ejected within its bound.
-  it.effect("N9_aPullRefThatNeverShowsThePushEndsInAnEjection", () => {
+  it.effect("aPullRefThatNeverShowsThePushEndsInAnEjection", () => {
     const run = behindForkAndAnother();
     let rebases = 0;
     run.rebase.custom = (job, gh) => {
@@ -534,9 +533,9 @@ describe("point 4: no fork PR loops past a bound without counting as failing", (
   });
 });
 
-describe("point 5: a GitHub outage does not eject a healthy fork", () => {
-  // N11: GitHub's 502s for six minutes: the fork waits as anyone's would, and merges after.
-  it.effect("N11_aSixMinuteOutageEjectsNoHealthyFork", () => {
+describe("a GitHub outage does not eject a healthy fork", () => {
+  // GitHub's 502s for six minutes: the fork waits as anyone's would, and merges after.
+  it.effect("aSixMinuteOutageEjectsNoHealthyFork", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -560,7 +559,7 @@ describe("point 5: a GitHub outage does not eject a healthy fork", () => {
   });
 });
 
-describe("point 6: a defence that cannot be reached fails the step if it is", () => {
+describe("a defence that cannot be reached fails the step if it is", () => {
   // A fork stack reaching a job's start is a defect: seeded active, its ejection refused, the
   // sync sets it aside, so it never starts; were set-aside broken, the start fails loudly.
   it.effect("aForkStackWhoseEjectionIsRefusedNeverStartsAJob", () => {
@@ -586,9 +585,9 @@ describe("point 6: a defence that cannot be reached fails the step if it is", ()
   });
 });
 
-describe("point 7: one retry-mark rule, and honest fail-closed cases", () => {
-  // N7: a label named as a retry mark, in any case, is no pin, and leaves no row.
-  it.effect("N7_aRetryMarkNameInAnyCaseLeavesNoRow", () => {
+describe("one retry-mark rule, and honest fail-closed cases", () => {
+  // a label named as a retry mark, in any case, is no pin, and leaves no row.
+  it.effect("aRetryMarkNameInAnyCaseLeavesNoRow", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -622,7 +621,7 @@ describe("point 7: one retry-mark rule, and honest fail-closed cases", () => {
 
   // N8, listed: a trigger renamed before the next read: the delivery of the new name is not taken,
   // and the fork is dropped as unpinned; nothing merges.
-  it.effect("N8_aTriggerRenamedBeforeTheNextReadDropsTheForkAndMergesNothing", () => {
+  it.effect("aTriggerRenamedBeforeTheNextReadDropsTheForkAndMergesNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -644,7 +643,7 @@ describe("point 7: one retry-mark rule, and honest fail-closed cases", () => {
 
   // N10, listed: a fork labelled over a day ago, closed while a read ran, reopened: its pin was
   // swept, and it is dropped as unpinned; nothing merges.
-  it.effect("N10_aDayOldForkClosedAndReopenedIsDroppedAndMergesNothing", () => {
+  it.effect("aDayOldForkClosedAndReopenedIsDroppedAndMergesNothing", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -673,9 +672,9 @@ describe("point 7: one retry-mark rule, and honest fail-closed cases", () => {
   });
 });
 
-describe("the review's surviving mutants", () => {
-  // M23: a fork held over a day while labeled keeps its pin, and merges once released.
-  it.effect("M23_aForkHeldOverADayKeepsItsPin", () => {
+describe("the tie, case by case", () => {
+  // a fork held over a day while labeled keeps its pin, and merges once released.
+  it.effect("aForkHeldOverADayKeepsItsPin", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -699,9 +698,9 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M28: a queued fork taken out and labelled again, both deliveries lost, leaves at the next sync
+  // a queued fork taken out and labelled again, both deliveries lost, leaves at the next sync
   // while another runs: not kept until its own job.
-  it.effect("M28_aQueuedForkRelabelledUnseenLeavesAtTheNextSync", () => {
+  it.effect("aQueuedForkRelabelledUnseenLeavesAtTheNextSync", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -732,8 +731,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M29: a fresh delivery on a read whose timeline lags: the fork waits, then joins.
-  it.effect("M29_aForkOnAReadBehindItsDeliveryWaitsThenJoins", () => {
+  // a fresh delivery on a read whose timeline lags: the fork waits, then joins.
+  it.effect("aForkOnAReadBehindItsDeliveryWaitsThenJoins", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -765,8 +764,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M43: a waiting fork whose sync ejection GitHub refuses is set aside: the PR behind it runs.
-  it.effect("M43_aWaitingForkWhoseEjectionIsRefusedIsSetAside", () => {
+  // a waiting fork whose sync ejection GitHub refuses is set aside: the PR behind it runs.
+  it.effect("aWaitingForkWhoseEjectionIsRefusedIsSetAside", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -797,8 +796,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M52: a fork whose job failed, retargeted and back (a restart), starts no new count.
-  it.effect("M52_aRestartStartsNoNewCountForAFork", () => {
+  // a fork whose job failed, retargeted and back (a restart), starts no new count.
+  it.effect("aRestartStartsNoNewCountForAFork", () => {
     const run = behindRefusingFork();
     run.at(2 * MIN, (s) => s.retarget(1, "release"));
     run.at(3 * MIN, (s) => s.retarget(1, "main"));
@@ -812,8 +811,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M05: a pin's labelling time is a time.
-  it.effect("M05_aPinsLabellingTimeIsANaturalNumber", () =>
+  // a pin's labelling time is a time.
+  it.effect("aPinsLabellingTimeIsANaturalNumber", () =>
     Effect.gen(function* () {
       const run = Run.new(new Fake(fork));
       return yield* against(
@@ -833,8 +832,8 @@ describe("the review's surviving mutants", () => {
     }),
   );
 
-  // M25: an entry from before forks were pinned leaves: no head of it is known queued.
-  it.effect("M25_aLegacyEntryWithNoClearLabellingLeaves", () => {
+  // an entry from before forks were pinned leaves: no head of it is known queued.
+  it.effect("aLegacyEntryWithNoClearLabellingLeaves", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -864,7 +863,7 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // The unlabeled delivery wakes the queue (kept from the last round's M47).
+  // The unlabeled delivery wakes the queue.
   it.effect("theUnlabeledDeliveryWakesTheQueue", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -905,7 +904,7 @@ function behindRefusingFork(): Run {
   return run;
 }
 
-describe("this round's own surviving mutants", () => {
+describe("the tie, more cases", () => {
   // A timeline whose only event of the trigger is a labelling after the pin's window, or an
   // unlabelling inside it, is no standing: GitHub's record says another thing happened last.
   for (const [name, events] of [
@@ -1111,7 +1110,7 @@ describe("this round's own surviving mutants", () => {
         if (reads < 0 || name !== "pullHead") return;
         reads += 1;
         // The step's second read of the pull ref: the author pushed between the two.
-        if (reads === 2) run.gh.state.push(1, "pr-1-evil");
+        if (reads === 2) run.gh.state.push(1, "pr-1-pushed");
       });
     return against(
       run,

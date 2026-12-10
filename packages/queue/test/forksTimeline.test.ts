@@ -1,6 +1,7 @@
-// The forks review of 27500376: each sequence it found, as what must hold, and a test for each
-// mutant it left alive. Every test here failed on 27500376. A pin stands only while GitHub's own
-// timeline says the labelling that made it is the last thing that happened to the trigger label.
+// A fork's pin and GitHub's timeline: a pin stands only while the PR's timeline says the
+// labelling that made it is the last thing that happened to the trigger label; and the rules
+// around it: a refused label write sets a unit aside, an ask again is screened again, a merge's
+// checks are the merging commit's, and a running PR that becomes a stack's layer restarts.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop, Queue, WAKE } from "@mergeloop/queue";
@@ -73,9 +74,9 @@ const mergingAt = (pin: string) =>
     );
   });
 
-describe("point 1: a pin stands only while its labelling is the last on the timeline", () => {
-  // V1: a late `labeled(v0)` after `unlabeled` and `labeled(v1)`, no delivery lost.
-  it.effect("V1_aLateEarlierLabelledDeliveryNeverReplacesTheNewerPin", () => {
+describe("a pin stands only while its labelling is the last on the timeline", () => {
+  // a late `labeled(v0)` after `unlabeled` and `labeled(v1)`, no delivery lost.
+  it.effect("aLateEarlierLabelledDeliveryNeverReplacesTheNewerPin", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -98,8 +99,8 @@ describe("point 1: a pin stands only while its labelling is the last on the time
     );
   });
 
-  // V3: the queue read the label off and dequeued the fork; the pin it leaves counts for nothing.
-  it.effect("V3_aPinOfALabelTheQueueSawComeOffMergesNothing", () => {
+  // the queue read the label off and dequeued the fork; the pin it leaves counts for nothing.
+  it.effect("aPinOfALabelTheQueueSawComeOffMergesNothing", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -130,9 +131,9 @@ describe("point 1: a pin stands only while its labelling is the last on the time
     );
   });
 
-  // V10: evicted between a drop's label write and its commit, then queued again at v1 with the
+  // evicted between a drop's label write and its commit, then queued again at v1 with the
   // delivery lost, v0 put back: the timeline shows the label off and on since the pin.
-  it.effect("V10_anEvictionInADropLeavesAPinThatMergesNothing", () => {
+  it.effect("anEvictionInADropLeavesAPinThatMergesNothing", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -147,7 +148,7 @@ describe("point 1: a pin stands only while its labelling is the last on the time
         yield* run.labeled(1, "pr-1-v0");
         yield* run.tick();
         yield* TestClock.adjust(30 * SEC);
-        run.gh.state.push(1, "pr-1-evil");
+        run.gh.state.push(1, "pr-1-pushed");
         let armed = false;
         run.onCall = (n, name, args) =>
           Effect.sync(() => {
@@ -171,10 +172,10 @@ describe("point 1: a pin stands only while its labelling is the last on the time
     );
   });
 
-  // V6, listed: reads that still show the label after it came off, its delivery lost, at the
+  // A known limit: reads that still show the label after it came off, its delivery lost, at the
   // merge: the snapshot and the PR's own read both lag. The timeline is read with the PR, so it
   // lags as the read does.
-  it.effect.fails("V6_aReadLaggingTheLabelsRemovalAtTheMergeStillMerges", () => {
+  it.effect.fails("aReadLaggingTheLabelsRemovalAtTheMergeIsSeen", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -191,9 +192,9 @@ describe("point 1: a pin stands only while its labelling is the last on the time
   });
 });
 
-describe("point 2: a refused label write sets the unit aside; a fork stack is a fork", () => {
-  // V2: a waiting stack gains an unpinned fork layer and its ejection is refused once.
-  it.effect("V2_aForkStackWhoseEjectionIsRefusedIsSetAsideNotRun", () => {
+describe("a refused label write sets the unit aside; a fork stack is a fork", () => {
+  // a waiting stack gains an unpinned fork layer and its ejection is refused once.
+  it.effect("aForkStackWhoseEjectionIsRefusedIsSetAsideNotRun", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -217,7 +218,7 @@ describe("point 2: a refused label write sets the unit aside; a fork stack is a 
         s.pr(3).baseRefName = "pr-2";
         s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
         s.stacks.set(10, [2, 3]);
-        s.push(3, "pr-3-evil-unpinned");
+        s.push(3, "pr-3-unpinned-unpinned");
         s.failNext = ["addLabel"];
         yield* run.drain();
         expect(run.merged()).toEqual([1]);
@@ -227,8 +228,8 @@ describe("point 2: a refused label write sets the unit aside; a fork stack is a 
     );
   });
 
-  // R2: a waiting fork whose drop GitHub refuses is set aside, and the PR behind it merges.
-  it.effect("R2_aWaitingForkWhoseDropIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
+  // a waiting fork whose drop GitHub refuses is set aside, and the PR behind it merges.
+  it.effect("aWaitingForkWhoseDropIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -250,7 +251,7 @@ describe("point 2: a refused label write sets the unit aside; a fork stack is a 
           [2, "Waiting"],
           [3, "Waiting"],
         ]);
-        run.gh.state.push(2, "pr-2-evil");
+        run.gh.state.push(2, "pr-2-pushed");
         run.gh.state.refusingLabelsOn = [2];
         run.gh.state.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
         yield* run.alarms(() => run.merged().includes(3), 2_000);
@@ -267,9 +268,9 @@ describe("point 2: a refused label write sets the unit aside; a fork stack is a 
   });
 });
 
-describe("point 3: an ask again passes what the first ask did", () => {
-  // V4: the retry after a merge method is refused screens the PR again: its label is off.
-  it.effect("V4_aMergeAskedAgainAfterAMethodRefusalIsScreenedAgain", () => {
+describe("an ask again passes what the first ask did", () => {
+  // the retry after a merge method is refused screens the PR again: its label is off.
+  it.effect("aMergeAskedAgainAfterAMethodRefusalIsScreenedAgain", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -330,9 +331,9 @@ describe("point 3: an ask again passes what the first ask did", () => {
   });
 });
 
-describe("point 4: the checks that gate a merge are the merging commit's", () => {
-  // P5: the pull ref lags the queue's push: the checks waited on are the published head's.
-  it.effect("P5_aLaggingPullRefNeverGatesTheMergeOnTheOldHeadsChecks", () => {
+describe("the checks that gate a merge are the merging commit's", () => {
+  // the pull ref lags the queue's push: the checks waited on are the published head's.
+  it.effect("aLaggingPullRefNeverGatesTheMergeOnTheOldHeadsChecks", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -361,7 +362,7 @@ describe("point 4: the checks that gate a merge are the merging commit's", () =>
   });
 });
 
-describe("point 5: nothing the fork's author controls holds a lane past a bound", () => {
+describe("nothing the fork's author controls holds a lane past a bound", () => {
   const refusingFork = () => {
     const run = webhooks(
       Run.new(
@@ -436,9 +437,9 @@ describe("point 5: nothing the fork's author controls holds a lane past a bound"
   });
 });
 
-describe("point 6: a running PR that becomes a stack's layer is seen as one", () => {
-  // V9: the running PR restarts, and the tick ejects the stack with its fork layer.
-  it.effect("V9_aRunningPrStackedOverAForkRestartsAndMergesNothingOfIt", () => {
+describe("a running PR that becomes a stack's layer is seen as one", () => {
+  // the running PR restarts, and the tick ejects the stack with its fork layer.
+  it.effect("aRunningPrStackedOverAForkRestartsAndMergesNothingOfIt", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -457,7 +458,7 @@ describe("point 6: a running PR that becomes a stack's layer is seen as one", ()
         s.addForkPr(1);
         s.pr(1).labels = [];
         s.pr(1).stack = Option.some({ number: 10, baseRefName: "main" });
-        s.push(1, "pr-1-evil-unpinned");
+        s.push(1, "pr-1-pushed-unpinned");
         s.pr(2).baseRefName = "pr-1";
         s.pr(2).stack = Option.some({ number: 10, baseRefName: "main" });
         s.stacks.set(10, [1, 2]);
@@ -470,7 +471,7 @@ describe("point 6: a running PR that becomes a stack's layer is seen as one", ()
   });
 });
 
-describe("point 7: the pin's table holds only what is read", () => {
+describe("the pin's table holds only what is read", () => {
   it.effect("aDeliveryForAnotherLabelWritesNothingOnceTheTriggerIsKnown", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -522,17 +523,17 @@ describe("point 7: the pin's table holds only what is read", () => {
   });
 });
 
-describe("the review's surviving mutants", () => {
-  // M01: the bounds are what the header says.
+describe("a fork's pin, case by case", () => {
+  // the bounds are what the header says.
   it("theBoundsAreTheRustsOrSaySo", () => {
     expect(Duration.toMillis(Loop.PIN_WAIT)).toBe(5 * MIN);
     expect(Duration.toMillis(Loop.PULL_REF_WAIT)).toBe(30 * SEC);
     expect(Loop.FORK_SPEND).toBe(16);
   });
 
-  // M19: queued at v0 and published as r1, then labelled again while running: the labelling the
+  // queued at v0 and published as r1, then labelled again while running: the labelling the
   // entry joined by no longer stands, whichever of its heads the new one is at.
-  it.effect("M19_aLabellingAgainAtAPublishedHeadStopsTheRun", () => {
+  it.effect("aLabellingAgainAtAPublishedHeadStopsTheRun", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -574,8 +575,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M26: a fork behind its trunk whose fork is gone is ejected: nothing can push a rebase.
-  it.effect("M26_aForkBehindItsTrunkWhoseForkIsGoneIsEjected", () => {
+  // a fork behind its trunk whose fork is gone is ejected: nothing can push a rebase.
+  it.effect("aForkBehindItsTrunkWhoseForkIsGoneIsEjected", () => {
     const run = Run.new(
       new Fake((s) => {
         fork(s);
@@ -608,8 +609,8 @@ describe("the review's surviving mutants", () => {
       }),
     ).withForksLabeled();
 
-  // M32: the read a job makes while it waits ejects no fork: its labels are the tick's.
-  it.effect("M32_theReadAJobMakesWhileItWaitsEjectsNoFork", () => {
+  // the read a job makes while it waits ejects no fork: its labels are the tick's.
+  it.effect("theReadAJobMakesWhileItWaitsEjectsNoFork", () => {
     const run = forkFromAnOrgBehindAnother();
     return against(
       run,
@@ -639,8 +640,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M37: a queued fork ejected in the sync says why, not that it left the queue.
-  it.effect("M37_aQueuedForkEjectedInTheSyncKeepsItsEjectionsComment", () => {
+  // a queued fork ejected in the sync says why, not that it left the queue.
+  it.effect("aQueuedForkEjectedInTheSyncKeepsItsEjectionsComment", () => {
     const run = forkFromAnOrgBehindAnother();
     run.at(MIN, (s) => {
       s.behind.push("pr-3-v0");
@@ -661,8 +662,8 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M47: the `unlabeled` delivery wakes the queue.
-  it.effect("M47_theUnlabeledDeliveryWakesTheQueue", () => {
+  // the `unlabeled` delivery wakes the queue.
+  it.effect("theUnlabeledDeliveryWakesTheQueue", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -675,9 +676,9 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M49: the read a job makes while it waits starts a fork's wait for its pin, stored with the
+  // the read a job makes while it waits starts a fork's wait for its pin, stored with the
   // job's step.
-  it.effect("M49_theReadAJobMakesStartsAForksWaitForItsPin", () => {
+  it.effect("theReadAJobMakesStartsAForksWaitForItsPin", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -709,7 +710,7 @@ describe("the review's surviving mutants", () => {
   });
 });
 
-describe("this round's own surviving mutants", () => {
+describe("a fork's pin, more cases", () => {
   // Two events of the trigger in one second: the timeline cannot tell which labelling a pin of that
   // second is of. Labelled at v0, taken off, pushed and labelled again at v1 in the same second, the
   // second delivery lost; the author puts v0 back.

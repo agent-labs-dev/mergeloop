@@ -1,5 +1,4 @@
-// The fourth re-check's reproductions (`loop-recheck4.md`), each as what must hold: F1 to F7 and
-// F9 failed on 2561ceda, and the re-check's own pass over B1 to B11 stays.
+// The loop's edge cases, each as what must hold, and the known gaps as `fails` tests.
 import { describe, expect, it } from "@effect/vitest";
 import { Queue } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -23,8 +22,8 @@ const MARK = `retry-checks:${FAILED}`;
 const ejected = (run: Run) =>
   Effect.map(run.exits(), (exits) => exits.filter(([, o]) => o === "ejected"));
 
-describe("the fourth re-check's findings", () => {
-  // F1: the memory of a merge comes before the re-queue.
+describe("the loop's edge cases", () => {
+  // the memory of a merge comes before the re-queue.
   it.effect("aReadThatLagsAMergeQueuesNothingAgainOfThePr", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -58,7 +57,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F2: a read that lags the failed label loses the PR no retry mark.
+  // a read that lags the failed label loses the PR no retry mark.
   it.effect("aReadThatLagsAnEjectionKeepsItsRetryMark", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -93,7 +92,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F3: a retried ejection after a sandbox result reads the PR again.
+  // a retried ejection after a sandbox result reads the PR again.
   it.effect("aRetriedEjectionAfterARebaseSeesThePrMergedMeanwhile", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -188,7 +187,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F4: a merged PR carries no failed label.
+  // a merged PR carries no failed label.
   it.effect("aMergeAfterAHalfWrittenEjectionTakesTheFailedLabelOff", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -241,7 +240,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F5: the body names the issues before the merge is asked for, and never after.
+  // the body names the issues before the merge is asked for, and never after.
   it.effect("theBodyIsWrittenBeforeTheMergeOrNotAtAll", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -264,7 +263,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F9: a read that fails on one failed PR skips it, as a refused write does.
+  // a read that fails on one failed PR skips it, as a refused write does.
   it.effect("aReQueueReadThatFailsSkipsItsPrAndKeepsTheOthers", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -349,7 +348,7 @@ describe("the fourth re-check's findings", () => {
     );
   });
 
-  // F7: a PR merged outside the queue is remembered as merged.
+  // a PR merged outside the queue is remembered as merged.
   it.effect("aPrMergedOutsideIsNotTakenBackByAReadThatStillShowsItOpen", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -378,7 +377,7 @@ describe("the fourth re-check's findings", () => {
 
 // Not fixed: the Rust's own `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` ejects a PR pushed
 // to during its rebase, and a step tried again cannot be told from its first try without state.
-describe("the fourth re-check's findings left as gaps", () => {
+describe("the loop's known gaps", () => {
   it.effect.fails(
     "knownGap: a retried ejection after a rebase sees a push meanwhile and runs again",
     () => {
@@ -413,9 +412,9 @@ describe("the fourth re-check's findings left as gaps", () => {
   );
 });
 
-// F8, listed: a rejected merge whose ejection labels GitHub refuses runs into the pending-merge
+// A known gap: a rejected merge whose ejection labels GitHub refuses runs into the pending-merge
 // bound, and its job starts over, half an hour on; the Rust ran it again at the next tick.
-describe("the fourth re-check's F8", () => {
+describe("a rejected merge whose labels are refused", () => {
   it.effect("aRejectedMergeWhoseLabelsAreRefusedStartsOverAtThePendingBound", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -442,8 +441,8 @@ describe("the fourth re-check's F8", () => {
   });
 });
 
-describe("the fourth re-check's pass over B1 to B11", () => {
-  it.effect("b1aAMergeRejectedWhoseLabelsAreRefusedHoldsItsLane", () => {
+describe("the loop's edge cases, more", () => {
+  it.effect("aMergeRejectedWhoseLabelsAreRefusedHoldsItsLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -466,7 +465,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b1bAPrRetargetedWhileItsLabelsAreRefusedMovesToItsNewLane", () => {
+  it.effect("aPrRetargetedWhileItsLabelsAreRefusedMovesToItsNewLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
@@ -495,7 +494,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b1cAJobErrorEjectionWhoseLabelsAreRefusedHoldsItsLane", () => {
+  it.effect("aJobErrorEjectionWhoseLabelsAreRefusedHoldsItsLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -520,7 +519,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b1dAChecksEjectionOnALaggingPrWhoseLabelsAreRefusedHoldsItsLane", () => {
+  it.effect("aChecksEjectionOnALaggingPrWhoseLabelsAreRefusedHoldsItsLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -545,7 +544,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b2AReQueueWhoseFailedLabelStaysIsQueuedWithIt", () => {
+  it.effect("aReQueueWhoseFailedLabelStaysIsQueuedWithIt", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -566,7 +565,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b5AnEjectionWhoseFailedLabelIsRefusedOnceKeepsItsMark", () => {
+  it.effect("anEjectionWhoseFailedLabelIsRefusedOnceKeepsItsMark", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -595,7 +594,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b6AHalfWrittenReQueuePushedToIsQueuedAndRebased", () => {
+  it.effect("aHalfWrittenReQueuePushedToIsQueuedAndRebased", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -629,7 +628,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b8APersonsRemovalOfTheTriggerIsNeverUndone", () => {
+  it.effect("aPersonsRemovalOfTheTriggerIsNeverUndone", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -652,7 +651,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b9AReQueueRefusedIsTriedOnceAPoll", () => {
+  it.effect("aReQueueRefusedIsTriedOnceAPoll", () => {
     const run = Run.new(
       new Fake((s) => {
         for (let n = 1; n <= 21; n++) {
@@ -683,7 +682,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b10aAnEjectionRetriedAfterAnOutsideMergeSaysMergedOutside", () => {
+  it.effect("anEjectionRetriedAfterAnOutsideMergeSaysMergedOutside", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -713,7 +712,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b10cACancelWhoseRemovalsAreRefusedCancelsCleanly", () => {
+  it.effect("aCancelWhoseRemovalsAreRefusedCancelsCleanly", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -736,7 +735,7 @@ describe("the fourth re-check's pass over B1 to B11", () => {
     );
   });
 
-  it.effect("b11AFlappingPrWhoseCommentsAreRefusedPilesUpNoRows", () => {
+  it.effect("aFlappingPrWhoseCommentsAreRefusedPilesUpNoRows", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);

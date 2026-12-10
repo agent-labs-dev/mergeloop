@@ -1,4 +1,4 @@
-// A test for each stack mutant the stacks review found surviving, named for the rule it holds.
+// A stack's rules, one test each, named for the rule it holds.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Pending } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
@@ -31,8 +31,8 @@ const held = (s: Fake["state"]) => {
   s.pr(1).isDraft = true;
 };
 
-describe("the stacks review's survivors", () => {
-  // M03: a layer the snapshot listed labeled is not read again.
+describe("a stack's rules", () => {
+  // a layer the snapshot listed labeled is not read again.
   it.effect("aStacksLabeledLayersAreTakenFromTheSnapshot", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     const reads: Array<unknown> = [];
@@ -49,7 +49,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M04: a stack whose read lists no layer is no unit.
+  // a stack whose read lists no layer is no unit.
   it.effect("aStackReadWithNoOpenLayerIsNoUnit", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -67,7 +67,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M14: a stack labeled on every layer still loses a stale `failed`.
+  // a stack labeled on every layer still loses a stale `failed`.
   it.effect("aWhollyLabeledStackWithAStaleFailedLabelLosesIt", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -85,7 +85,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M18: taking a stack out writes only to the layers still labeled.
+  // taking a stack out writes only to the layers still labeled.
   it.effect("aStackTakenOutLosesTheLabelOnlyFromTheLayersCarryingIt", () => {
     const run = Run.new(new Fake(held));
     return against(
@@ -101,7 +101,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M20: labeling puts the trigger on every layer before any loses `failed`: stopped between the
+  // labeling puts the trigger on every layer before any loses `failed`: stopped between the
   // two, the stack is wholly labeled, and the next tick finishes it.
   it.effect("aLabelingStoppedBeforeTheFailedLabelsComeOffLeavesEveryLayerLabeled", () => {
     const run = Run.new(
@@ -132,7 +132,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M23: a rate limit inside a stack's labels waits for its time.
+  // a rate limit inside a stack's labels waits for its time.
   it.effect("aRateLimitInAStacksLabelsWaitsForItsTime", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
     let limitedAt = -1;
@@ -157,7 +157,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M32: a layer leaving a waiting stack leaves with its own title.
+  // a layer leaving a waiting stack leaves with its own title.
   it.effect("aLayerLeavingAWaitingStackLeavesWithItsTitle", () => {
     const run = Run.new(new Fake(held));
     return against(
@@ -175,7 +175,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M36: a fork PR alone is not a fork stack: forks are not ported, and it is not ejected.
+  // a fork PR alone is not a fork stack: forks are not ported, and it is not ejected.
   it.effect("aForkPrAloneIsNotEjectedAsAForkStack", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -195,7 +195,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M38: the sync while a job runs keeps a queued stack that gained a fork layer, for the tick.
+  // the sync while a job runs keeps a queued stack that gained a fork layer, for the tick.
   it.effect("aQueuedStackThatGainsAForkLayerWhileAJobRunsIsEjectedNotDequeued", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -220,7 +220,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M39, M43: a fork layer's ejection comment is the last word on it.
+  // A fork layer's ejection comment is the last word on it.
   it.effect("aForkLayerAddedToAQueuedStackKeepsItsEjectionComment", () => {
     const run = Run.new(new Fake(held));
     return against(
@@ -237,7 +237,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M46: a layer that leaves a stack and stays queued on its own is not told it left.
+  // a layer that leaves a stack and stays queued on its own is not told it left.
   it.effect("aLayerUnstackedThatStaysQueuedIsNotToldItLeft", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -260,7 +260,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M47: a layer that leaves one stack for a fork stack keeps the fork stack's ejection comment.
+  // a layer that leaves one stack for a fork stack keeps the fork stack's ejection comment.
   it.effect("aLayerMovedFromAStackToAForkStackKeepsItsEjectionComment", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -289,7 +289,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M51: a layer joining a stack the billing gate holds is told what the gate says.
+  // a layer joining a stack the billing gate holds is told what the gate says.
   it.effect("aLayerJoiningAStackTheGateHoldsIsToldWhatTheGateSays", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.billing = {
@@ -309,7 +309,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M52: a layer joining a stack held to get ready is told it is getting ready.
+  // a layer joining a stack held to get ready is told it is getting ready.
   it.effect("aLayerJoiningAStackGettingReadyIsToldSo", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.prep = {
@@ -328,7 +328,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M53: a layer joining an active stack is not told it waits in its place.
+  // a layer joining an active stack is not told it waits in its place.
   it.effect("aLayerJoiningAnActiveStackIsNotToldItWaits", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.gh.state.outage = 1;
@@ -345,7 +345,7 @@ describe("the stacks review's survivors", () => {
     );
   });
 
-  // M55: a stack merged by a resumed merge's run leaves with its layers' titles.
+  // a stack merged by a resumed merge's run leaves with its layers' titles.
   it.effect("aStackMergedByAResumedRunLeavesWithItsLayersTitles", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -383,7 +383,7 @@ describe("the stacks review's survivors", () => {
         expect(yield* exits(run)).toEqual([]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // #3 leaves twice, the Rust's F11, listed.
+        // #3 leaves twice, as the Rust's does.
         expect(yield* exits(run)).toEqual([
           [1, "ejected"],
           [2, "ejected"],
@@ -428,7 +428,7 @@ describe("the stacks review's survivors", () => {
   });
 });
 
-// M57, a reordered running stack restarting, is `stacksReview.test.ts`'s
-// `aStackReorderedWhileRunningRestartsAndMergesInItsNewOrder`. M46 and M47 are equivalent: a
+// A reordered running stack restarting is `stacksEdgeCases.test.ts`'s
+// `aStackReorderedWhileRunningRestartsAndMergesInItsNewOrder`. Not tested, as nothing differs: a
 // layer still queued elsewhere carries the label, of which `commentLeft` says nothing; a layer
 // whose fork stack this sync ejected has its exit in this step, so `exitLeft` returns none of it.

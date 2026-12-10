@@ -1,4 +1,4 @@
-// The forks re-check of 58fc6e06: a scenario for each mutant its pass left alive (`/tmp/loop-forks3-g4n/survivor-kills.test.ts`), as it wrote them.
+// A fork's pin and spend, case by case: each scenario fails if the rule it is named for is broken.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop } from "@mergeloop/queue";
@@ -25,9 +25,9 @@ function webhooks(run: Run): Run {
   return run;
 }
 
-describe("distinguishing tests for surviving mutants", () => {
-  // Kills M12 (LABEL_TIME_EARLY = 5s): delivery 2s early must NOT match its labelling
-  it.effect("M12_delivery2sEarlyDoesNotStand", () => {
+describe("a fork's pin and spend, case by case", () => {
+  // (LABEL_TIME_EARLY = 5s): delivery 2s early must NOT match its labelling
+  it.effect("delivery2sEarlyDoesNotStand", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -44,10 +44,10 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M25 (lo from the event or the delivery alone): the unlabelling 29s before the
+  // (lo from the event or the delivery alone): the unlabelling 29s before the
   // relabelling's event, its delivery 2s late. lo = min(38s, 40s) - 30s = 8s <= U(9s): ambiguous.
   // From the delivery alone, lo = 10s > 9s, and it stands. Past `LABEL_QUIET`, never inside it.
-  it.effect("M25_theQuietCountsFromTheEarlierOfEventAndDelivery", () => {
+  it.effect("theQuietCountsFromTheEarlierOfEventAndDelivery", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -68,9 +68,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M29 (forkPin queued entry omits standing === "ambiguous"):
+  // Fails if forkPin queued entry omits standing === "ambiguous":
   // Held fork whose timeline is flooded with 19 non-trigger events must be dropped by syncLane!
-  it.effect("M29_heldForkWithAmbiguousTimelineDroppedInSyncLane", () => {
+  it.effect("heldForkWithAmbiguousTimelineDroppedInSyncLane", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -105,11 +105,11 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M30 (pinRefusal omits !pinnedAt(row, entry)):
+  // Fails if pinRefusal omits !pinnedAt(row, entry):
   // Active fork (or resumed_merge) gets U_now -> wait 31s, past `LABEL_QUIET` -> P1 -> L_now(v1) ->
   // P0 (zero loss, zero lag). label_heads now has (v1, t+31s), which stands on the timeline,
   // while entry.heads has [v0]: without pinnedAt in pinRefusal, v0 merges.
-  it.effect("M30_relabelAfter31sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
+  it.effect("relabelAfter31sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -150,9 +150,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M41 (mergeAsk first ask skips mayMerge): PR unlabeled during mergeAsk's `branchRules` call
+  // (mergeAsk first ask skips mayMerge): PR unlabeled during mergeAsk's `branchRules` call
   // (after preMerge already passed!) must be withheld by mayMerge!
-  it.effect("M41_unlabelDuringMergeAskBranchRulesWithheldByMayMerge", () => {
+  it.effect("unlabelDuringMergeAskBranchRulesWithheldByMayMerge", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     let tripped = false;
     run.onCall = (_, name) =>
@@ -177,9 +177,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M42 (mergeOutcome case screened omits clearing lane.merging):
+  // Fails if mergeOutcome case screened omits clearing lane.merging:
   // After merge-withheld, lane.merging MUST be cleared immediately (checked on savedLane).
-  it.effect("M42_mergeWithheldClearsLaneMergingImmediately", () => {
+  it.effect("mergeWithheldClearsLaneMergingImmediately", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -208,9 +208,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M46 (preMerge omits forkBehind): author puts v0 back specifically at mergeAsk (after
+  // (preMerge omits forkBehind): author puts v0 back specifically at mergeAsk (after
   // awaitingChecks passed, > PULL_REF_WAIT after publish) -> preMerge must raise JobFailed (NOT HeadMoved)!
-  it.effect("M46_authorPushesV0BackAtMergeAskFailsJobViaPreMergeForkBehind", () => {
+  it.effect("authorPushesV0BackAtMergeAskFailsJobViaPreMergeForkBehind", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -253,9 +253,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M49 (syncLane dequeued clears the fork's count): retargeting to `release` at 2m and
+  // (syncLane dequeued clears the fork's count): retargeting to `release` at 2m and
   // back to `main` at 3m keeps what it spent, so it is ejected within `FORK_SPEND`'s tries.
-  it.effect("M49_retargetToReleaseAndBackKeepsWhatItSpent", () => {
+  it.effect("retargetToReleaseAndBackKeepsWhatItSpent", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -288,9 +288,9 @@ describe("distinguishing tests for surviving mutants", () => {
     );
   });
 
-  // Kills M48 (laneFailed omits isCrossRepository check): a same-repo PR must survive 6 minutes
+  // (laneFailed omits isCrossRepository check): a same-repo PR must survive 6 minutes
   // of `JobFailed` (30m JOB_ERRORS_FOR bound, NOT 5m FORK_JOB_ERRORS_FOR)!
-  it.effect("M48_sameRepoPrSurvivesSixMinutesOfJobFailed", () => {
+  it.effect("sameRepoPrSurvivesSixMinutesOfJobFailed", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {

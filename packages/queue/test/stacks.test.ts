@@ -123,7 +123,7 @@ describe("a stack as one unit", () => {
     );
   });
 
-  // M39: a cancel where a layer loses its label as the cancel writes.
+  // a cancel where a layer loses its label as the cancel writes.
   it.effect("aCancelWhereALayerLosesItsLabelMidwayLeavesNoLayerLabeled", () => {
     const run = Run.onTheLane(new Fake((s) => s.addStack(10, [1, 2, 3], [1, 2, 3])));
     run.gh.andThen((s) => {

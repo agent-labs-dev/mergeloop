@@ -1,5 +1,4 @@
-// The second re-check's nine bugs, each as a scenario against the queue: every one failed on
-// 73ce92c3. Those of them that tested a mechanism since gone (the parks, the re-queue intents,
+// Who is in the queue, each as a scenario against the queue. Those of them that tested a mechanism since gone (the parks, the re-queue intents,
 // the leave state) went with it; these are the behaviours that still hold.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";

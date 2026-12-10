@@ -1,5 +1,6 @@
-// The forks re-check of 58fc6e06: each finding, as what must hold. Every finding's test here
-// failed on 58fc6e06.
+// A fork merges only into the trunk it was queued for, needs webhooks, has its jobs counted, and
+// leaves no pin standing after its label is renamed or deleted; a delivery's skew past the tie's
+// bounds fails closed.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop } from "@mergeloop/queue";
@@ -92,8 +93,8 @@ const pendingThen = (run: Run, change: (s: State) => void) => {
   return () => changed;
 };
 
-describe("point 1: a merge goes into the trunk it was queued for, past the Rust's checks", () => {
-  // F1: retargeted while its merge is pending, the method switched: never merged into the other
+describe("a merge goes into the trunk it was queued for, past the Rust's checks", () => {
+  // retargeted while its merge is pending, the method switched: never merged into the other
   // branch, nothing lost and nothing lagging. Not only a fork's.
   for (const forked of [true, false]) {
     it.effect(
@@ -193,15 +194,15 @@ describe("point 1: a merge goes into the trunk it was queued for, past the Rust'
   });
 });
 
-describe("point 2: no fork is queued without webhooks", () => {
-  // F9 (V7): the author watches for the label and pushes before the first read: nothing merges.
-  it.effect("F9_anAuthorPushingBeforeTheFirstReadMergesNothingWithoutWebhooks", () => {
+describe("no fork is queued without webhooks", () => {
+  // Without webhooks, a push before the first read merges nothing.
+  it.effect("anAuthorPushingBeforeTheFirstReadMergesNothingWithoutWebhooks", () => {
     const run = Run.new(new Fake(fork));
     return against(
       run,
       Effect.gen(function* () {
         yield* TestClock.adjust(2 * SEC);
-        run.gh.state.push(1, "pr-1-v-evil");
+        run.gh.state.push(1, "pr-1-pushed");
         yield* run.drain();
         expect(run.merged()).toEqual([]);
         expect(mergedFrom(run, 1)).toEqual([]);
@@ -210,8 +211,8 @@ describe("point 2: no fork is queued without webhooks", () => {
     );
   });
 
-  // V8: an entry with no recorded head, from before forks were pinned, never merges.
-  it.effect("V8_anEntryWithNoRecordedHeadNeverMerges", () => {
+  // an entry with no recorded head, from before forks were pinned, never merges.
+  it.effect("anEntryWithNoRecordedHeadNeverMerges", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -229,7 +230,7 @@ describe("point 2: no fork is queued without webhooks", () => {
           },
         ]);
         yield* store.transaction(store.saveLane("main", lane));
-        run.gh.state.push(1, "pr-1-v-evil");
+        run.gh.state.push(1, "pr-1-pushed");
         yield* run.drain();
         expect(run.merged()).toEqual([]);
       }),
@@ -261,9 +262,9 @@ function refusingFork(setup: (s: State) => void = () => {}): Run {
   return run;
 }
 
-describe("point 3: the author cannot hold a lane or reset the bound", () => {
-  // F5: retargeted to a second trunk, the fork's count goes on: one count a PR, not a trunk.
-  it.effect("F5_aRetargetToAnotherTrunkStartsNoFreshCount", () => {
+describe("the author cannot hold a lane or reset the bound", () => {
+  // retargeted to a second trunk, the fork's count goes on: one count a PR, not a trunk.
+  it.effect("aRetargetToAnotherTrunkStartsNoFreshCount", () => {
     const run = refusingFork((s) => {
       s.addBranch("release");
       s.config = Option.some("version: 1\nbranches: [release]\n");
@@ -278,8 +279,8 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     );
   });
 
-  // F5b: a day on hold, still labeled, prunes nothing of its count: ejected at its next failure.
-  it.effect("F5b_aDayOnHoldKeepsTheCount", () => {
+  // a day on hold, still labeled, prunes nothing of its count: ejected at its next failure.
+  it.effect("aDayOnHoldKeepsTheCount", () => {
     const run = refusingFork();
     run.at(3 * MIN, (s) => {
       s.pr(1).maintainerCanModify = false;
@@ -298,9 +299,9 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     );
   });
 
-  // F6: retargeted away and back while it runs, again and again: each restart counts, and the
+  // retargeted away and back while it runs, again and again: each restart counts, and the
   // fork is ejected within its bound.
-  it.effect("F6_retargetingAwayAndBackCountsAndEnds", () => {
+  it.effect("retargetingAwayAndBackCountsAndEnds", () => {
     const run = Run.new(
       new Fake((s) => {
         s.required = ["ci"];
@@ -339,8 +340,8 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
     );
   });
 
-  // F6b: retargeted and back between two reads of the tick, the PR behind it still merges.
-  it.effect("F6b_aRapidRetargetStarvesNoPrBehind", () => {
+  // retargeted and back between two reads of the tick, the PR behind it still merges.
+  it.effect("aRapidRetargetStarvesNoPrBehind", () => {
     const run = Run.new(
       new Fake((s) => {
         s.required = ["ci"];
@@ -384,10 +385,10 @@ describe("point 3: the author cannot hold a lane or reset the bound", () => {
   });
 });
 
-describe("point 4: a healthy fork is not ejected by what nobody did", () => {
-  // F4: a GitHub outage it survived starts no fork's own clock: one sandbox failure after it
+describe("a healthy fork is not ejected by what nobody did", () => {
+  // a GitHub outage it survived starts no fork's own clock: one sandbox failure after it
   // ejects nothing.
-  it.effect("F4_anOutageItSurvivedPrimesNoForksClock", () => {
+  it.effect("anOutageItSurvivedPrimesNoForksClock", () => {
     const run = Run.new(
       new Fake((s) => {
         fork(s);
@@ -426,9 +427,9 @@ describe("point 4: a healthy fork is not ejected by what nobody did", () => {
     );
   });
 
-  // F7: one read whose timeline lags during the job: the fork waits for the next, keeps its
+  // one read whose timeline lags during the job: the fork waits for the next, keeps its
   // place, and merges.
-  it.effect("F7_aLaggingReadDuringTheJobWaitsAndDropsNothing", () => {
+  it.effect("aLaggingReadDuringTheJobWaitsAndDropsNothing", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -478,7 +479,7 @@ describe("point 4: a healthy fork is not ejected by what nobody did", () => {
   });
 });
 
-describe("point 5: a label renamed or deleted leaves no pin standing", () => {
+describe("a label renamed or deleted leaves no pin standing", () => {
   // A `label` event naming a retry mark's key clears no retry mark: only pins go.
   it.effect("aLabelEventNamingARetryMarkKeepsTheMark", () => {
     const run = webhooks(Run.new(new Fake(fork)));
@@ -493,9 +494,9 @@ describe("point 5: a label renamed or deleted leaves no pin standing", () => {
     );
   });
 
-  // F3: the trigger renamed away, another label put on at v1 and renamed to the trigger: the
+  // the trigger renamed away, another label put on at v1 and renamed to the trigger: the
   // `label` deliveries clear the pins, and v0 never merges.
-  it.effect("F3_aRenameSwapWithItsDeliveriesMergesNothing", () => {
+  it.effect("aRenameSwapWithItsDeliveriesMergesNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -518,8 +519,8 @@ describe("point 5: a label renamed or deleted leaves no pin standing", () => {
     );
   });
 
-  // E2: the trigger deleted and made again, put on at v1 with that delivery lost: no pin stands.
-  it.effect("E2_aDeleteAndRecreateMergesNothing", () => {
+  // the trigger deleted and made again, put on at v1 with that delivery lost: no pin stands.
+  it.effect("aDeleteAndRecreateMergesNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -539,9 +540,9 @@ describe("point 5: a label renamed or deleted leaves no pin standing", () => {
     );
   });
 
-  // Residue: the rename swap with its `label` deliveries lost. The pin's labelling was renamed
+  // A known limit: the rename swap with its `label` deliveries lost. The pin's labelling was renamed
   // away, so the trigger's history shows only the renamed labelling: nothing tells.
-  it.effect.fails("F3_aRenameSwapWithItsDeliveriesLostMergesTheOldHead", () => {
+  it.effect.fails("aRenameWithItsDeliveriesLostLeavesNoPinStanding", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -570,7 +571,7 @@ describe("point 5: a label renamed or deleted leaves no pin standing", () => {
   });
 });
 
-describe("point 6: skew past the bounds fails closed", () => {
+describe("skew past the bounds fails closed", () => {
   // The quiet before a labelling counts from the earlier of its delivery and its event: a delivery
   // a second early, the label taken off 31s before the event, is ambiguous.
   it.effect("theQuietCountsFromAnEarlyDelivery", () => {
@@ -594,9 +595,9 @@ describe("point 6: skew past the bounds fails closed", () => {
     );
   });
 
-  // F2: the delivery 3s late, a second past `LABEL_TIME_LATE`, the later labelling 1s early:
+  // the delivery 3s late, a second past `LABEL_TIME_LATE`, the later labelling 1s early:
   // every delivery arrives, and the old head never merges.
-  it.effect("F2_aDeliveryThreeSecondsLateNeverMatchesALaterLabelling", () => {
+  it.effect("aDeliveryThreeSecondsLateNeverMatchesALaterLabelling", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,

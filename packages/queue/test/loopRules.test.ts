@@ -1,4 +1,4 @@
-// A test for each mutant the fourth re-check found surviving, named for the rule it holds.
+// The loop's rules, one test each, named for the rule it holds.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Pending } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -34,8 +34,7 @@ const timed = (run: Run, also: (at: number, name: string) => void = () => {}) =>
   return calls;
 };
 
-describe("the fourth re-check's survivors", () => {
-  // M02.
+describe("the loop's rules", () => {
   it.effect("aMergeIsRememberedForADay", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
     let at = -1;
@@ -53,16 +52,12 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M03.
   it.effect("aRefusedLabelSaysWhatGitHubSaid", () =>
     Effect.sync(() => {
       const refused = new Loop.LabelsRefused({ reason: "DELETE: 502 Bad Gateway" });
       expect(Loop.describe(refused)).toContain("502 Bad Gateway");
     }),
   );
-
-  // M04.
   it.effect("aReadWhileAJobRunsWritesNothing", () => {
     const run = Run.new(new Fake(failedWithGreenHead));
     return against(
@@ -79,8 +74,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M05.
   it.effect("aReQueuePassWithPrsLeftToReadGoesOnAtOnce", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -103,7 +96,7 @@ describe("the fourth re-check's survivors", () => {
     );
   });
 
-  // M12: GitHub promises no order.
+  // GitHub promises no order.
   it.effect("aReQueuePassReadsEveryFailedPrWhateverOrderGitHubListsThem", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -131,8 +124,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M15.
   it.effect("aFailedForkPrIsNotQueuedAgain", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -149,8 +140,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M16.
   it.effect("aFailedPrOnHoldIsNotQueuedAgain", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -167,8 +156,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M21.
   it.effect("aFailedPrPushedBackToItsEjectedHeadIsNotQueuedAgain", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -189,8 +176,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M23.
   it.effect("aFailedLabelTakenOffAsTheReQueueWritesIsQueuedAgain", () => {
     const run = Run.new(new Fake(failedWithGreenHead));
     run.onCall = (_, name, args) =>
@@ -209,8 +194,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M24.
   it.effect("aRateLimitInAReQueueWaitsForItsTime", () => {
     const run = Run.new(new Fake(failedWithGreenHead));
     let limitedAt = -1;
@@ -233,8 +216,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M29.
   it.effect("aRateLimitInAnEjectionsLabelsWaitsForItsTime", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -263,8 +244,6 @@ describe("the fourth re-check's survivors", () => {
       }),
     );
   });
-
-  // M32.
   it.effect("anEjectionNotForItsChecksIsNotQueuedAgainOnAGreenPush", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
     run.rebase.fail = "conflict";
@@ -288,5 +267,5 @@ describe("the fourth re-check's survivors", () => {
   });
 });
 
-// M08 went with the pruning of retry marks, M44 with the body in the outbox. M39, the cancel's
+// Gone with the code they tested: the pruning of retry marks, the body outside the outbox. The cancel's
 // write to a layer that lost its label as the cancel wrote, needs a stack: no single PR reaches it.

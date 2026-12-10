@@ -14,13 +14,12 @@ const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUns
 const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 const exits = (run: Run) => Effect.map(run.exits(), (es) => es.map(([n, o]) => [n, o] as const));
 
-// The stacks review's reproductions (`loop-stacks-review.md`), each as what must hold: F1 to F4
-// failed on 1dcc9c3a; the rest are the Rust's ways, kept and listed.
-describe("the stacks review's findings", () => {
-  // F1a (N): A waiting/restarted stack at the head of its lane whose labelLayers write is refused
+// A stack's edge cases, each as what must hold; those marked as the Rust's are its ways, kept.
+describe("a stack's edge cases", () => {
+  // A waiting/restarted stack at the head of its lane whose labelLayers write is refused
   // stays `Waiting` in `lane` via `read.left`, is omitted from `read.units`, and crashes `tickLane`
   // with `QueueFailed("the lane's next entry is not on GitHub")`, rolling back the whole trunk!
-  it.effect("f1aAWaitingStackWhoseLabelIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
+  it.effect("aWaitingStackWhoseLabelIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -59,9 +58,9 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F1b (N): A waiting stack at the front of its lane has a layer unlabeled by a person; GitHub
+  // A waiting stack at the front of its lane has a layer unlabeled by a person; GitHub
   // refuses removing trigger from the other layer -> crashes tickLane with QueueFailed and blocks PR #4!
-  it.effect("f1bAWaitingStackWhoseRemovalIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
+  it.effect("aWaitingStackWhoseRemovalIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -92,10 +91,10 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F1c (N): An `Active` stack whose run was deleted by `laneFailed` (within JOB_ERRORS_FOR) has
+  // An `Active` stack whose run was deleted by `laneFailed` (within JOB_ERRORS_FOR) has
   // a refused label write on the next tick -> `Lane.active` picks it, `us.find` returns undefined
   // -> crashes `tickLane` with `QueueFailed`!
-  it.effect("f1cAnActiveStackWhoseRemovalIsRefusedIsSetAsideWithoutFailingItsTrunk", () => {
+  it.effect("anActiveStackWhoseRemovalIsRefusedIsSetAsideWithoutFailingItsTrunk", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.gh.state.outage = 1; // fail the first pullRequest in laneStep -> laneFailed deletes run, keeps Active!
     return against(
@@ -118,11 +117,11 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F2 (N): `tickStep` strips `trigger` from a waiting stack in a running trunk via `labelLayers`,
+  // `tickStep` strips `trigger` from a waiting stack in a running trunk via `labelLayers`,
   // then skips syncing that trunk (`q.run(trunk)` is Some), leaving the stale `labeled: [2, 3]`
   // entry in the lane. If the user re-queues by adding `trigger` to one layer before
   // `syncWhileRunning` runs (e.g. during another PR's rebase!), the next `TICK` strips it back off!
-  it.effect("f2APersonsRelabelWhileAnotherJobRunsIsKept", () => {
+  it.effect("aPersonsRelabelWhileAnotherJobRunsIsKept", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -159,9 +158,9 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F3 (N): Merge memory at Loop.ts:504-506 drops a stack unit instead of leaving it in `left`
+  // Merge memory at Loop.ts:504-506 drops a stack unit instead of leaving it in `left`
   // when `stackLayers` lags after an outside merge -> falsely dequeues remaining open layers!
-  it.effect("f3AQueuedStackALaggingReadListsWithAMergedLayerKeepsItsPlace", () => {
+  it.effect("aQueuedStackALaggingReadListsWithAMergedLayerKeepsItsPlace", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -194,9 +193,9 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F4a (N): Fork stack `eject` in `syncLane` does not catch `LabelsRefused` -> fails the whole
+  // Fork stack `eject` in `syncLane` does not catch `LabelsRefused` -> fails the whole
   // trunk and blocks PR #3 on `main`!
-  it.effect("f4aAForkStackWhoseEjectionIsRefusedHoldsNoOtherPr", () => {
+  it.effect("aForkStackWhoseEjectionIsRefusedHoldsNoOtherPr", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(3);
@@ -221,11 +220,11 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F4b (N): Fork stack `[1 (labeled), 2 (fork, unlabeled)]`: `eject` calls redundant
+  // Fork stack `[1 (labeled), 2 (fork, unlabeled)]`: `eject` calls redundant
   // `removeLabel(2, TRIGGER)`. If that fails 502 after `removeLabel(1, TRIGGER)` succeeded,
   // `tickLane` rolls back `p`, and next tick sees no trigger anywhere -> BOTH layers permanently
   // orphaned with `[FAILED]`, ZERO exits, ZERO comments!
-  it.effect("f4bAForkStackEjectionTakesTheTriggerOnlyOffTheLayerCarryingIt", () => {
+  it.effect("aForkStackEjectionTakesTheTriggerOnlyOffTheLayerCarryingIt", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1]);
@@ -303,7 +302,7 @@ describe("the stacks review's findings", () => {
   });
 
   // Point 2 (R): `requeue` on upper layer #2 calls `branchRules(repo, "pr-1")` instead of `"main"`.
-  it.effect("f8ARequeueOfAnUpperLayerReadsTheRulesOfTheLayerBeneath", () => {
+  it.effect("aRequeueOfAnUpperLayerReadsTheRulesOfTheLayerBeneath", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], []);
@@ -332,7 +331,7 @@ describe("the stacks review's findings", () => {
   });
 
   // Point 3a: Resumed merge where ONLY prefix #1 landed and #2 stayed open!
-  it.effect("f6AResumedMergeThatLandedOnlyTheLowerLayerSaysItMergedOutside", () => {
+  it.effect("aResumedMergeThatLandedOnlyTheLowerLayerSaysItMergedOutside", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
     return against(
       run,
@@ -433,7 +432,7 @@ describe("the stacks review's findings", () => {
 
   // Point 3d (R): `resumeMerge` does not check lower layer #1's head, so a push to #1 while down
   // still passes `open` and calls `gh.merge`!
-  it.effect("f7AResumedMergeChecksOnlyTheTopsHead", () => {
+  it.effect("aResumedMergeChecksOnlyTheTopsHead", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
     return against(
       run,
@@ -455,7 +454,7 @@ describe("the stacks review's findings", () => {
 
   // Point 4 (R): Person removes trigger from #3 while initial labeling was half-written ->
   // next tick sees #1 labeled with `queued = []` and re-labels #2 and #3!
-  it.effect("f10AHalfLabeledStackWhoseFirstLabelComesOffIsLabeledAgain", () => {
+  it.effect("aHalfLabeledStackWhoseFirstLabelComesOffIsLabeledAgain", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2, 3], [3])));
     let adds = 0;
     run.onCall = (_, name) =>
@@ -573,7 +572,7 @@ describe("the stacks review's findings", () => {
 
   // Point 5f (R): Unstacking a layer that keeps `mergeloop` writes `dequeued` exit AFTER its
   // standalone `enqueued` event, poisoning `hasLeft` so its eventual `merged` exit is skipped!
-  it.effect("f9AnUnstackedLayerKeepingItsLabelMergesWithNoMergedExit", () => {
+  it.effect("anUnstackedLayerKeepingItsLabelMergesWithNoMergedExit", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -604,9 +603,9 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F2, through several ticks: a job runs long; the person takes the stack out, puts it back, takes
+  // Through several ticks: a job runs long; the person takes the stack out, puts it back, takes
   // it out and puts it back again. Each tick's sync records what its read wrote.
-  it.effect("f2APersonsLabelsAreTheirsThroughSeveralTicksOfAnotherJob", () => {
+  it.effect("aPersonsLabelsAreTheirsThroughSeveralTicksOfAnotherJob", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -646,8 +645,8 @@ describe("the stacks review's findings", () => {
     );
   });
 
-  // F11, listed: a fork layer stacked on a queued stack leaves twice in its history.
-  it.effect("f11AForkLayerAddedToAQueuedStackHasTwoExits", () => {
+  // As the Rust's: a fork layer stacked on a queued stack leaves twice in its history.
+  it.effect("aForkLayerAddedToAQueuedStackHasTwoExits", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);

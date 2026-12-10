@@ -1,5 +1,4 @@
-// The forks closure check of 9ce5053f: a fork's spend is the bound, and a refund returns only what
-// its run spent, once. Each test here failed on 9ce5053f.
+// A fork's spend never passes its bound, and a refund returns only what its run spent, once.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop } from "@mergeloop/queue";
 import { QueueStore } from "@mergeloop/store";

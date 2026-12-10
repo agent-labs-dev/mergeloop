@@ -1,6 +1,6 @@
-// The forks re-check of 65b0f401: a test for each of its surviving mutants whose code is still
-// here. M30 and M34 were of the fork count's clears on a restart's ejection and a cancel, which
-// are gone: a fork's spend goes only with a merge, a new labelling, or the day's sweep.
+// A fork's spend, its wait for a pin and label changes, case by case: each fails if the rule it
+// is named for is broken. A fork's spend goes only with a merge, a new labelling, or the day's
+// sweep.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop, WAKE } from "@mergeloop/queue";
@@ -34,10 +34,10 @@ function webhooks(run: Run): Run {
   return run;
 }
 
-describe("the re-check's surviving mutants", () => {
-  // Kills M02 (readRepo FORK_FAILURES sweep omits >= KEEP_FOR):
+describe("a fork's spend and wait, case by case", () => {
+  // Fails if readRepo FORK_FAILURES sweep omits >= KEEP_FOR:
   // A PR with FORK_FAILURES temporarily absent from snapshot (unlabeled < 24h) must NOT be swept before KEEP_FOR.
-  it.effect("M02_readRepoDoesNotSweepForkFailuresBefore24h", () => {
+  it.effect("readRepoDoesNotSweepForkFailuresBefore24h", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -58,9 +58,9 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M03 (readRepo omits FORK_FAILURES sweep loop completely):
+  // Fails if readRepo omits FORK_FAILURES sweep loop completely:
   // An unlabeled PR's FORK_FAILURES row older than 24h MUST be swept by readRepo.
-  it.effect("M03_readRepoSweepsUnlabeledForkFailuresAfter24h", () => {
+  it.effect("readRepoSweepsUnlabeledForkFailuresAfter24h", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -81,11 +81,11 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M09 (pinStanding lo = at - LABEL_QUIET instead of Math.min(last.at, at) - LABEL_QUIET):
+  // Fails if pinStanding lo = at - LABEL_QUIET instead of Math.min(last.at, at) - LABEL_QUIET:
   // Unlabel at 9s, relabel at 38s with +2s late skew (at=40s, within LABEL_TIME_LATE):
   // Real code: lo = min(38s, 40s) - 30s = 8s <= U(9s) -> ambiguous!
-  // M09: lo = 40s - 30s = 10s > U(9s) -> stands and merges!
-  it.effect("M09_lateDeliveryQuietCountsFromEarlierEventTimeNotDeliveryTime", () => {
+  // lo = 40s - 30s = 10s > U(9s) -> stands and merges!
+  it.effect("lateDeliveryQuietCountsFromEarlierEventTimeNotDeliveryTime", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -106,9 +106,9 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // M11: a fork that failed, unlabeled while it waits, labeled again 6m later: the new labelling
+  // a fork that failed, unlabeled while it waits, labeled again 6m later: the new labelling
   // starts its spend afresh, and it merges.
-  it.effect("M11_aForkLabeledAgainStartsItsSpendAfresh", () => {
+  it.effect("aForkLabeledAgainStartsItsSpendAfresh", () => {
     const run = Run.new(
       new Fake((s) => {
         fork(s);
@@ -151,10 +151,10 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M16 (mayMerge passes stale l.headRefOid instead of prHead to ReviewGate.hold):
+  // Fails if mayMerge passes stale l.headRefOid instead of prHead to ReviewGate.hold:
   // Fork rebased to r1; pullHead shows r1 (matching merge.head), but gh.pullRequest lags and shows v0.
   // ReviewGate approves v0 (stale) but holds r1 -> must be held, NOT merged!
-  it.effect("M16_mayMergePassesFreshPrHeadNotStaleGraphqlHeadToReviewGate", () => {
+  it.effect("mayMergePassesFreshPrHeadNotStaleGraphqlHeadToReviewGate", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -207,10 +207,10 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M24 (judge omits endForkWait(now.number) after pinRefusal clears):
+  // Fails if judge omits endForkWait(now.number) after pinRefusal clears:
   // Active fork hits 1 lagging timeline read at 1m, recovers at 1m15s, then hits 1 MORE lagging read at 7m:
-  // Real code cleared forkWait on recovery, so at 7m it waits and merges; M24 drops immediately at 7m!
-  it.effect("M24_judgeClearsForkWaitOnRecoverySoLaterSingleLagDoesNotDrop", () => {
+  // The wait was cleared on recovery, so at 7m it waits and merges; were it not, it drops at 7m.
+  it.effect("judgeClearsForkWaitOnRecoverySoLaterSingleLagDoesNotDrop", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -239,9 +239,9 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M28 (finish restarted sets forked = true -> ejects same-repo PRs after 5m of restarts):
+  // Fails if finish restarted sets forked = true -> ejects same-repo PRs after 5m of restarts:
   // A same-repo PR retargeted repeatedly over 7m must NOT be ejected!
-  it.effect("M28_sameRepoPrRestartsOverSixMinutesDoNotEject", () => {
+  it.effect("sameRepoPrRestartsOverSixMinutesDoNotEject", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -280,8 +280,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M39 (Queue.labelChanged omits q.armBy(WAKE, now)):
-  it.effect("M39_labelChangedArmsWake", () => {
+  // Fails if queue.labelChanged omits q.armBy(WAKE, now):
+  it.effect("labelChangedArmsWake", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -292,8 +292,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M40 (Queue.labelChanged clears only names[0], ignoring names[1]):
-  it.effect("M40_labelChangedClearsSecondNameToo", () => {
+  // Fails if queue.labelChanged clears only names[0], ignoring names[1]:
+  it.effect("labelChangedClearsSecondNameToo", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -306,8 +306,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M20 (resumeMerge topSha branch omits clearFailing(FORK_FAILURES)):
-  it.effect("M20_resumeMergeAlreadyLandedClearsForkFailures", () => {
+  // Fails if resumeMerge topSha branch omits clearFailing(FORK_FAILURES):
+  it.effect("resumeMergeAlreadyLandedClearsForkFailures", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -349,8 +349,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M21 (resumeMerge sha branch omits clearFailing(FORK_FAILURES)):
-  it.effect("M21_resumeMergeDirectMergeClearsForkFailures", () => {
+  // Fails if resumeMerge sha branch omits clearFailing(FORK_FAILURES):
+  it.effect("resumeMergeDirectMergeClearsForkFailures", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -385,8 +385,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M35 (resumeStep omits clearFailing(FORK_FAILURES)):
-  it.effect("M35_resumeStepPendingMergeClearsForkFailures", () => {
+  // Fails if resumeStep omits clearFailing(FORK_FAILURES):
+  it.effect("resumeStepPendingMergeClearsForkFailures", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -428,8 +428,8 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Proper unit-test kill for M10 (Review 3's M30: pinRefusal omits !pinnedAt(row, entry)) using 31s gap!
-  it.effect("M10_relabelAfter31sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
+  // Fails if pinRefusal omits !pinnedAt(row, entry), with a 31s gap.
+  it.effect("relabelAfter31sGapWithAllDeliveriesMustNotMergeV0ViaPinRefusal", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -472,10 +472,10 @@ describe("the re-check's surviving mutants", () => {
     );
   });
 
-  // Kills M31 (finish omits p.clearFailing(trunk, number)):
+  // Fails if finish omits p.clearFailing(trunk, number):
   // Same-repo PR hits 1 GitHub 502 outage, then goes on hold (finish(held) MUST clear trunk failure),
   // then 35m later hits 1 more GitHub 502 -> must NOT eject on try #1!
-  it.effect("M31_finishHeldClearsTrunkFailureClock", () => {
+  it.effect("finishHeldClearsTrunkFailureClock", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {

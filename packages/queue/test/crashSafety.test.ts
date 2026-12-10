@@ -715,7 +715,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         s.addForkPr(1);
         s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
       });
-      run.at(MIN, (s) => s.push(1, "pr-1-evil"));
+      run.at(MIN, (s) => s.push(1, "pr-1-pushed"));
       return run;
     },
     seed: pinnedAt("pr-1-v0"),
@@ -747,7 +747,7 @@ const scenarios: ReadonlyArray<Scenario> = [
         s.addForkPr(1);
         s.pr(1).isDraft = true;
       });
-      run.at(MIN, (s) => s.push(1, "pr-1-evil"));
+      run.at(MIN, (s) => s.push(1, "pr-1-pushed"));
       return run;
     },
     seed: pinnedAt("pr-1-v0"),

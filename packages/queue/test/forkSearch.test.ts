@@ -1,9 +1,9 @@
-// The forks re-check's search of 65b0f401 (search4), in the suite. Its widening of
-// forkSearch3: the wrong-base oracle for any trunk, waits past LABEL_QUIET with every delivery
+// A bounded search over sequences of what happens to a fork PR, run as part of the suite. It
+// checks: the wrong-base oracle for any trunk, waits past LABEL_QUIET with every delivery
 // arriving, skews to +-31s, deliveries stamped past the quiet, `labelChanged` with the labelling
 // reordered or replayed after it, a case-only rename, renames hours later, mid-step retargets and
 // label changes inside the screening, the review gate at a pending merge, and webhooks off on a
-// resumed merge. Widened again here: the author's loops (close and reopen, a draft, edits
+// resumed merge. And the author's loops (close and reopen, a draft, edits
 // switched off, retargets away and back, each repeated, and a draft or edits toggled inside the
 // job's own reads), with a second oracle beside the head property: what the fork spent, as the
 // sandbox saw it, is within `FORK_SPEND` for each labelling, and a PR behind it merges.
@@ -55,7 +55,12 @@ interface MergeSnap {
 
 interface Violation {
   readonly family: string;
-  readonly kind: "property" | "wrong_base" | "no_webhooks_merge" | "review_hold_bypass" | "cost";
+  readonly kind:
+    | "property"
+    | "wrong_base"
+    | "no_webhooks_merge"
+    | "merged_while_review_held"
+    | "cost";
   readonly state: QueueState;
   readonly seq: ReadonlyArray<string>;
   readonly snap: MergeSnap;
@@ -632,7 +637,7 @@ const runScenario = (
               s.addForkPr(3);
               s.pr(3).labels = [];
               s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
-              s.push(3, "pr-3-evil");
+              s.push(3, "pr-3-unpinned");
               s.pr(2).baseRefName = "pr-3";
               s.pr(2).stack = Option.some({ number: 10, baseRefName: "main" });
               s.stacks.set(10, [3, 2]);
@@ -669,7 +674,7 @@ const runScenario = (
                 s.addForkPr(3);
                 s.pr(3).labels = [];
                 s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
-                s.push(3, "pr-3-evil");
+                s.push(3, "pr-3-unpinned");
                 s.pr(2).baseRefName = "pr-3";
                 s.pr(2).stack = Option.some({ number: 10, baseRefName: "main" });
                 s.stacks.set(10, [3, 2]);
@@ -779,7 +784,7 @@ const runScenario = (
           if (mergedWhileReviewHeld) {
             return {
               family: opts.family,
-              kind: "review_hold_bypass" as const,
+              kind: "merged_while_review_held" as const,
               state: initState,
               seq: moves,
               snap,
@@ -821,9 +826,9 @@ const SEARCH_TIMEOUT = 300_000;
 let found: unknown;
 const earlier: Array<unknown> = [];
 
-describe("the forks re-check's search, widened with the author's loops (4)", () => {
+describe("a bounded search over a fork's sequences", () => {
   it.effect(
-    "noSequenceMergesOutsideThePropertyOrSpendsPastItsBoundButTheListedResidue",
+    "noSequenceMergesOutsideThePropertyOrSpendsPastItsBoundButTheKnownLimits",
     () =>
       Effect.gen(function* () {
         const violations: Array<Violation> = [];
@@ -1056,7 +1061,7 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
           stepMs: SEC,
         });
 
-        // H. Listed residue
+        // H. Known limits: the timeline or a read lagging
         for (const st of ["not_queued", "running_checks", "resumed_merge"] as const) {
           yield* search(st, ["lag_timeline_5", "U_lost", "P1", "L_lost", "P0"], {
             family: "H1_timeline_lag",
@@ -1103,9 +1108,9 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
           arr.push(v);
           byFamily.set(key, arr);
         }
-        // The residue, each listed in Loop.ts's header: a `label` delivery lost (E1, E2, E5), a
+        // The known limits: a `label` delivery lost (E1, E2, E5), a
         // delivery stamped past the quiet (D2), the timeline or a read lagging (H).
-        const residue = (v: Violation) =>
+        const knownLimit = (v: Violation) =>
           v.kind === "property" &&
           (/^E[125]_/.test(v.family) || v.family.startsWith("D2_") || v.family.startsWith("H"));
         const lostOrLagging = (v: Violation) =>
@@ -1126,7 +1131,7 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
             snap: v.snap,
           }));
         expect(shown(violations.filter((v) => !lostOrLagging(v)))).toEqual([]);
-        expect(shown(violations.filter((v) => !residue(v)))).toEqual([]);
+        expect(shown(violations.filter((v) => !knownLimit(v)))).toEqual([]);
         found = {
           runs,
           violations: violations.length,
@@ -1348,12 +1353,12 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
         }
       }
 
-      // The residue, as for the families above: a `label` delivery lost, a read or the timeline
+      // The known limits, as for the families above: a `label` delivery lost, a read or the timeline
       // lagging an unlabel whose delivery is lost or late, a delivery's time past the tie's bounds
       // with a delivery lost or late.
       const lostOrLate = (v: Violation) =>
         v.seq.some((m) => m.endsWith("_lost") || m.endsWith("_late") || m === "L0_late");
-      const residue = (v: Violation) =>
+      const knownLimit = (v: Violation) =>
         v.kind === "property" &&
         (v.family === "S_rename_swap_lost" ||
           v.family === "S_delete_recreate_lost" ||
@@ -1369,7 +1374,7 @@ describe("the forks re-check's search, widened with the author's loops (4)", () 
           skews: v.skews,
           seq: v.seq.join(" "),
         }));
-      expect(shown(violations.filter((v) => !residue(v)))).toEqual([]);
+      expect(shown(violations.filter((v) => !knownLimit(v)))).toEqual([]);
       earlier.push({ part, runs, violations: violations.length });
       expect(runs).toBeGreaterThan(500);
     });

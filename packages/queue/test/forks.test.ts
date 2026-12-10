@@ -1,7 +1,6 @@
 // A fork PR, beyond the Rust's own tests: it merges only at a head a maintainer queued, whatever
 // order the labeled webhook and the polls come in, and its labels follow a same-repo PR's rules.
-// Each sequence says what the Rust does with it. The ones where the Rust is exploitable are
-// `fails` tests: they assert what should hold, and fail as the Rust does.
+// Each sequence says what the Rust does with it.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop, Queue, type StepFailed, WAKE } from "@mergeloop/queue";
@@ -223,7 +222,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        push(run, "pr-1-evil");
+        push(run, "pr-1-pushed");
         yield* run.tick();
         yield* TestClock.adjust(PIN_WAIT);
         yield* run.tick();
@@ -250,7 +249,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        push(run, "pr-1-evil");
+        push(run, "pr-1-pushed");
         yield* run.drain();
         expect(run.merged()).toEqual([]);
         expect(yield* run.kinds(1)).toContain("pushed");
@@ -266,7 +265,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        push(run, "pr-1-evil");
+        push(run, "pr-1-pushed");
         push(run, "pr-1-v0");
         yield* run.drain();
         expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
@@ -288,7 +287,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        run.gh.andThen((s) => s.push(1, "pr-1-evil"));
+        run.gh.andThen((s) => s.push(1, "pr-1-pushed"));
         yield* run.drain();
         expect(yield* run.kinds(1)).toContain("pushed");
         push(run, "pr-1-v0");
@@ -701,7 +700,7 @@ describe("a fork PR's rules", () => {
         s.addForkPr(3);
       }),
     ).withForksLabeled();
-    run.at(MIN, (s) => s.push(3, "pr-3-evil"));
+    run.at(MIN, (s) => s.push(3, "pr-3-unpinned"));
     run.at(10 * MIN, (s) => {
       s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
     });
@@ -735,7 +734,7 @@ describe("a fork PR's rules", () => {
       }),
     ).withForksLabeled();
     run.at(MIN, (s) => {
-      s.push(3, "pr-3-evil");
+      s.push(3, "pr-3-unpinned");
       // The sync's read after the drop fails once.
       s.failNext.push("pullRequest");
     });
@@ -778,7 +777,7 @@ describe("a fork PR's rules", () => {
           yield* TestClock.adjust(10_000);
           yield* queue.step();
         }
-        run.gh.state.push(3, "pr-3-evil");
+        run.gh.state.push(3, "pr-3-unpinned");
         for (let i = 0; i < 20; i++) {
           for (const c of run.rebase.completions.splice(0))
             yield* queue.jobFinished(c.id, c.result);
@@ -879,7 +878,7 @@ describe("a pin counts only while the labelling that made it stands", () => {
     );
   });
 
-  // Point 1 (the last round's residue, V5): taken out and labeled again between two reads, both
+  // Taken out and labeled again between two reads, both
   // deliveries lost. The timeline shows the label taken off and put on again since the pin.
   it.effect("bothDeliveriesLostBetweenTwoReadsQueueNoStalePin", () => {
     const run = webhooks(Run.new(new Fake(fork)));

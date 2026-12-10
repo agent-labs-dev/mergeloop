@@ -27,76 +27,64 @@
 // entry as it was, or does not join, and every pick of a lane's entries passes it over for that
 // tick (`setAside`); nothing is stored, and the next tick decides again from what GitHub shows.
 //
-// A fork PR is the Rust's too: it merges only at a head its lane entry holds (`heads`), the one
-// its label went on at and each the queue published itself. The pin is the head the `labeled`
-// webhook recorded (`Queue.labeled`); a fork's head is its pull ref. Without webhooks no fork is
-// queued, runs or merges: nothing then says which head a maintainer labeled, and the Rust's
-// first-sight pin let the author's push before the first read merge. Every decision about a fork
-// reads its pin through one function (`forkLabelling`), which has none without webhooks: its join,
-// each step of its job, and the screening of its merge. The PR is told webhooks are needed. A
-// read that finds the PR at no pin waits for it `PIN_WAIT` from the first
-// read that waited; the wait's start is stored (`fork_waits`), the one thing forks store, and goes
-// when the PR joins or is dropped, or a read finds it unlabeled. A fork pushed to is dropped, its
-// labels off as an ejection's: in the tick's sync, or by the job's step. It is never batched,
-// fixed, run with an agent, or queued again by a push.
+// A fork PR merges only at a head a maintainer labeled, or one the queue published from it, and
+// only while that labelling still stands on GitHub. How:
+// - The pin: the `labeled` webhook records the head and the time of the labelling
+//   (`Queue.labeled`); a fork's head is its pull ref. Without webhooks no fork is queued, runs or
+//   merges, and the PR is told webhooks are needed. Every decision about a fork reads its pin
+//   through `forkLabelling`: its join, each step of its job, and the screening of its merge.
+// - Whether the pin stands is asked of the PR's timeline, read with the PR (`pinStanding`): the
+//   trigger's last event is a labelling from `LABEL_TIME_LATE` before to `LABEL_TIME_EARLY` after
+//   the pin's time, no other event of the trigger falls in that window, after it, or in the
+//   `LABEL_QUIET` before it, and the read did not cut its history off (`TIMELINE_EVENTS`).
+// - A read that finds no pin waits `PIN_WAIT` from the first read that waited (`fork_waits`, the
+//   one thing forks store), and a read behind the labelling (`lags`) is waited for the same way; a
+//   queued fork keeps its place meanwhile. A fork pushed to is dropped, its labels off as an
+//   ejection's. It is never batched, fixed, run with an agent, or queued again by a push.
+// - A label renamed or deleted leaves no pin of its names standing (`Queue.labelChanged`), and a
+//   `labeled` delivery of those names from before the change pins nothing: each name keeps the
+//   change's time, `LABEL_QUIET` on, in the repo's meta (`labelChangedKey`). Deliveries are
+//   ordered by their labelling's time: an older one never replaces a newer pin, nor clears one.
+//   Clearing rows is housekeeping; a row nobody cleared merges nothing.
+// - Every ask of a merge goes through `askMerge`, which asks `mayMerge` first: each PR open,
+//   labeled and on no hold; the unit the shape it was; merging into the trunk it was queued,
+//   rebased and checked for; its top at the head; no review holding it; a fork's head one its
+//   entry holds and its pin standing. The read of the PRs that says all this is the last request
+//   before the ask. There is no other call to merge.
+// - A fork's cost to the queue is counted: each job it starts and each rebase, 1 each, at most
+//   `FORK_SPEND` (16) a labelling, in `job_errors` under `FORK_FAILURES` (`since` the labelling's
+//   time, `spent` the count). A new labelling or a merge clears it, and so does a day after the
+//   labelling once the PR is unlabeled. Nothing counted happens past the bound: the start, or the
+//   rebase, that would pass it ejects the fork. A failure on the trunk's clock gives back what its
+//   run spent, once, and an ejection GitHub fails is tried again as one. A healthy run spends 2,
+//   or 3 when the trunk moves once.
 //
-// A pin counts only while the labelling that made it stands, where the Rust's outlived its label,
-// and whether it stands is asked of GitHub when it matters, not inferred from the store: the pin's
-// row keeps the labelling's time, and the PR's timeline, read with the PR, must show that
-// labelling as the last thing that happened to the trigger label (`pinStanding`). GitHub cannot
-// put on a label that is on, so a second labelling always follows an unlabelling: the pin stands
-// when the trigger's last event is a labelling inside a window around the pin's time
-// (`LABEL_TIME_LATE` before it to `LABEL_TIME_EARLY` after), no other event of the trigger falls
-// in it, after it, or in the `LABEL_QUIET` before it, and the read has not cut that off
-// (`TIMELINE_EVENTS`). Anything it cannot tell apart fails closed, and the fork is told so: at
-// once when no later read could mend it (`ambiguous`), with what to do: wait `LABEL_QUIET` after
-// the label came off, then label again. It is asked when a fork would join, at each sync of its entry and each step of its job, and in
-// `mayMerge`. A read behind the pin's labelling (`lags`) is waited for, `PIN_WAIT` at most, by a
-// fork about to join and by its job alike; a queued fork keeps its place meanwhile. A label a repo
-// admin renames or deletes leaves no pin of its names standing (`Queue.labelChanged`): GitHub
-// sends no `unlabeled` for it, and the PR's past events take the label's new name. A `labeled`
-// delivery of those names from before the change, late or replayed, pins nothing after it: each
-// name keeps the change's time, `LABEL_QUIET` on, in the repo's meta (`labelChangedKey`).
+// Assumed of GitHub, with the constants they set: a `labeled` delivery's `pull_request.updated_at`
+// is within `LABEL_TIME_LATE` (2s) after and `LABEL_TIME_EARLY` (1s) before its labelling's
+// `createdAt`, and never more than `LABEL_QUIET` (30s) after it; GraphQL's `timelineItems(last:
+// 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT])` lists the label events in order, read with the
+// PR as freshly as its labels; a rename or a delete of a label sends a `label` delivery; a fork's
+// pull ref shows a push within `PULL_REF_WAIT` (30s); the host's clock keeps GitHub's time. A
+// checklist kept with the operators verifies these before forks are switched on.
 //
-// Every ask of a merge goes through one function, `askMerge`, which asks `mayMerge` first: each PR
-// open, labeled and on no hold; the unit the shape it was; merging into the trunk it was queued,
-// rebased and checked for; its top at the head; no review holding it; a fork's head one its entry
-// holds and its pin standing; all as GitHub shows it at that moment. The read of the PRs that says
-// where they merge, that each is open and labeled, and that a fork's pin stands, is the last
-// request before the ask: the pull ref, the stack and the review gate are asked before it. There
-// is no other call to merge: the job's
-// first ask, its ask again after a refused method, and a resumed merge's first and again. The job
-// screens the PR before too, to end it as its state calls for; the ask passes `mayMerge` whatever
-// the caller checked. A queued fork whose labelling no longer stands, or whose pin is not the head
-// it joined at, leaves as unpinned.
-// Clearing rows is housekeeping: the `unlabeled` delivery, the queue's own removals, and a read
-// that finds a row of another label, or a day old for a PR not labeled; a row nobody cleared
-// merges nothing. Deliveries are ordered by their labelling's time: an older one never replaces a
-// newer pin, nor clears one.
+// What fails closed, and what the PR is told:
+// - A pin that does not stand, or a read that has not caught up by `PIN_WAIT`: the fork is dropped
+//   as unpinned, its labels off, with a comment saying what MergeLoop could not tell.
+// - A labelling inside the quiet after its label came off, or a timeline it cannot tell apart
+//   (`ambiguous`): dropped at once, told to wait 30 seconds and add the label again.
+// - A queued fork whose labelling no longer stands, or whose head is not one its entry holds:
+//   leaves as unpinned, its job stops, and a resumed merge is not asked.
+// - A fork past `FORK_SPEND`: ejected, `failed` on it, with a comment saying its jobs and rebases
+//   reached the bound for its labelling.
+// - Webhooks off: no fork joins, and the PR is told webhooks are needed.
+// - At cutover, forks queued by the Rust are not carried, as its pins have no time of labelling: a
+//   fork still labeled is dropped after `PIN_WAIT` with a comment asking for the label again, and
+//   joins as usual once webhooks are live. A lane entry carried with no heads leaves the same way.
 //
-// Assumed of GitHub, never yet checked against it (the live checks under "at cutover" set them):
-// a `labeled` delivery's `pull_request.updated_at` is within `LABEL_TIME_LATE` after, and
-// `LABEL_TIME_EARLY` before, its labelling's `createdAt`, for a fork to join; and never more than
-// `LABEL_QUIET` after it, for no fork to merge a head it was not labeled at. A delivery past the
-// first bounds is never matched to its labelling; one up to `LABEL_QUIET` late is never matched to
-// a later one either, as that one's unlabelling falls in the quiet before it; GraphQL's `timelineItems(last: 20,
-// itemTypes: [LABELED_EVENT, UNLABELED_EVENT])` lists every label's events in order, and is read
-// with the PR as consistently as its labels. A mismatch fails closed: the pin does not stand, the
-// fork waits up to `PIN_WAIT` (not at all when no later read could mend it) and is dropped as
-// unpinned, never merged, with a comment that says what MergeLoop could not tell. A fork's author can flood the timeline (a labeler bot reacting to its
-// title or files) only to make it wait and leave, never to make it merge.
-//
-// What a fork PR may cost the queue is bounded by counting the cost, however each job ended:
-// - Counted: each job it starts and each rebase, 1 each, at most `FORK_SPEND` (16) a labelling.
-// - Where: `job_errors`, row (`FORK_FAILURES`, PR): `since` the labelling's time, `spent` the sum.
-// - Cleared: by a new labelling or a merge; a day after the labelling, once the PR is unlabeled.
-// Nothing counted happens past the bound: a start, or a job's rebase, that would pass it ejects
-// the fork instead. A failure on the trunk's clock gives back what its run spent, once, as that
-// clock bounds it; an ejection GitHub fails is tried again as one. The author can make no
-// labelling. A healthy run spends 2, 3 when the trunk moves once (a second move ejects any PR). A
-// job of a fork that ends by its author's doing (a refused push, a draft, edits off, a retarget, a
-// close and reopen) is retried, and spends again. Its time at a lane's head is the runs' own bounds (`CHECKS_TIMEOUT` a published
-// head, at most 2 rebases a run), times the runs its spend allows.
+// The server keeps `Queue.labeled`'s contract: every fork PR's `labeled` and `unlabeled` delivery,
+// each with its payload's `pull_request.updated_at`; every `label` delivery that renames or deletes
+// a label to `Queue.labelChanged` (`edited`: `changes.name.from` and `label.name`; `deleted`:
+// `label.name`); the table never written otherwise.
 //
 // A unit whose label write GitHub refuses in a sync is set aside for the tick, as one the read
 // left. A stack with a PR from a fork reaching a job, a job's step or a merge's screening is a
@@ -119,7 +107,7 @@
 //   that says why (`crashSafety.test.ts`, `requeuedUnsaid`).
 // - A rejected merge whose ejection labels GitHub refuses polls the ended merge until the pending
 //   bound, then runs the job again, half an hour on; the Rust ran it again at the next tick
-//   (`recheck.test.ts`, F8).
+//   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
 // - An eviction between a fork stack's labels and the tick's commit leaves its layers carrying
@@ -128,26 +116,26 @@
 // - A stack merge GitHub lands in part, and a cut right after it: the replay reads the landed
 //   layer as left, and the open ones leave and join again, where the run not cut keeps their
 //   place. Both paths are the Rust's (`crashSafety.test.ts`, `prefixReplayedAsLeft`).
-// - F6: a resumed stack merge where only a lower layer landed records that layer as merged
+// - A resumed stack merge where only a lower layer landed records that layer as merged
 //   outside, with a comment saying so, and leaves its trigger label on it; the upper layers run
-//   again and merge (`stacksReview.test.ts`).
-// - F7: a resumed stack merge checks only the top layer's head: a push to a lower layer while the
-//   queue was down is merged with the stack unrebased (`stacksReview.test.ts`). To fix first.
-// - F8: a re-queue of an upper stack layer reads the branch rules of the layer beneath it, which
+//   again and merge (`stacksEdgeCases.test.ts`).
+// - A resumed stack merge checks only the top layer's head: a push to a lower layer while the
+//   queue was down is merged with the stack unrebased (`stacksEdgeCases.test.ts`). To fix first.
+// - A re-queue of an upper stack layer reads the branch rules of the layer beneath it, which
 //   has none, not the trunk's: a failed or pending required check does not hold it back
-//   (`stacksReview.test.ts`). To fix first.
-// - F9: a layer unstacked while it keeps its label leaves the stack's entry as dequeued after it
-//   joined on its own, so when it merges no merged exit is recorded (`stacksReview.test.ts`).
-// - F10: a stack half labeled, then a person takes the label off the layer they labeled, is
+//   (`stacksEdgeCases.test.ts`). To fix first.
+// - A layer unstacked while it keeps its label leaves the stack's entry as dequeued after it
+//   joined on its own, so when it merges no merged exit is recorded (`stacksEdgeCases.test.ts`).
+// - A stack half labeled, then a person takes the label off the layer they labeled, is
 //   labeled again whole and merges: its entry never saved which layers were labeled.
-// - F11: a fork layer stacked on a queued stack leaves twice in its history, ejected and
-//   dequeued (`stacksReview.test.ts`).
+// - A fork layer stacked on a queued stack leaves twice in its history, ejected and
+//   dequeued (`stacksEdgeCases.test.ts`).
 // - A stack's ejection GitHub refuses after one layer lost the trigger reads, on the step tried
 //   again, as a person taking the stack out: it leaves cancelled, `failed` on every layer and its
 //   retry mark kept, as the Rust's does (`stacks.test.ts`, a `fails` test). So does an eviction
 //   there (`crashSafety.test.ts`, `ejectedReadAsCancelled`).
 // - An ejection tried again does not see a push since its first try: the Rust's next tick ran the
-//   job again on the new head (`recheck.test.ts`, a `fails` test). Its first try may not see one,
+//   job again on the new head (`loopEdgeCases.test.ts`, a `fails` test). Its first try may not see one,
 //   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
 //   tell itself from the first without state.
 // - An eviction between a fork drop's labels and the tick's commit leaves a fork not yet queued
@@ -155,105 +143,6 @@
 //   labels and its job step's commit reads as a person's removal, as an ejection's. The Rust's
 //   crash there leaves the drop recorded. The pin's row stays, and counts for nothing
 //   (`crashSafety.test.ts`, `forkDropUnsaid`, `syncDropReadAsLeft`, `pushedReadAsCancelled`).
-//
-// The fork property's residue, each shown by `forkSearch3.test.ts` and a test:
-// - V6: the label taken off just before a merge is asked, its `unlabeled` delivery lost or late,
-//   on reads of GitHub (the snapshot and the PR's own) that still show the label and its timeline:
-//   the merge goes. Inherent to reading GitHub; bounded by how far a read lags, and GitHub refuses
-//   a merge at another head (`forksReview.test.ts`, a `fails` test).
-// - The timeline lagging the labels on one and the same read, both deliveries lost or late: an old
-//   labelling still reads as the last. Whether GitHub can do this is the third live check; until
-//   then it stands beside V6.
-// - A trigger renamed in the config: a delivery of the new name before the next read is not taken,
-//   and the fork is dropped as unpinned (`forksReview2.test.ts`, N8). It must be labeled again.
-// - A fork labeled over a day ago, closed while a read ran and reopened: its pin was swept with
-//   the PRs not labeled, and it is dropped as unpinned (`forksReview2.test.ts`, N10).
-// - A label renamed or deleted with GitHub's `label` delivery lost. Another label went on the new
-//   head inside the tie's window of the pin's delivery time (`LABEL_TIME_LATE` before it to
-//   `LABEL_TIME_EARLY` after); then, at any time after, even hours, a repo admin renames the
-//   trigger away and that label to the trigger, with no `label` delivery arriving: the trigger's
-//   history shows only that labelling, in the window, and the pin stands for the old head
-//   (`forksReview4.test.ts`, F15c, a `fails` test). Needs: a maintainer's label on the new head
-//   within those seconds, a repo admin's two renames, both `label` deliveries lost, and the
-//   author's push back. So does the trigger deleted and made again, put on at the new head, its
-//   `label` and `labeled` deliveries both lost (`forkSearch4.test.ts`, E2).
-// - A `labeled` delivery whose `pull_request.updated_at` GitHub stamps more than `LABEL_QUIET`
-//   after its labelling (`forksReview4.test.ts`, P1, a `fails` test; `forkSearch4.test.ts`, D2).
-//   An ordinary late delivery cannot: its payload is fixed when GitHub makes it (live check 7).
-//   Needs GitHub itself to stamp it so, the label off and on again past the quiet, and the
-//   author's push back; the first live check aborts on it.
-// - A sandbox's own failure inside a fork's job reports as a refused push does: what the job
-//   returns cannot tell them apart, so it spends of `FORK_SPEND` with no refund. A job timing out,
-//   or failing to start, is told apart, and counts on the trunk's clock.
-// - A retarget in the one request between the screening's last read and GitHub's merge, which
-//   takes no expected base: the merge goes into the new base. Beside V6; needs the author's
-//   retarget to land within that request's round trip.
-//
-// At cutover:
-// - Queued forks are not carried. The Rust's pin table has no time of labelling, so no pin of it
-//   can stand, and none is migrated: nothing merges from a carried pin (`forksReview4.test.ts`,
-//   F20). A fork PR still labeled at cutover joins no lane: the tick's `forkPin` finds no pin,
-//   waits `PIN_WAIT` from its first read, and drops it as unpinned, its labels off, with a comment
-//   asking a maintainer to wait `LABEL_QUIET` and add the label again. With webhooks live, that
-//   labelling is pinned and the fork joins. A lane entry carried anyway with no heads leaves the
-//   same way at its next read.
-// - The assumptions above must be checked against a live repo before forks are trusted. Each check
-//   needs: a test repo with the App installed, subscribed to the `pull_request` and `label`
-//   events, and webhooks delivered to a logging endpoint; a second account with a fork of it and
-//   an open PR from that fork; a maintainer's token; a repo admin's token; and the GraphQL query
-//   the queue reads a PR with. Log for each delivery its `X-GitHub-Event`, `X-GitHub-Delivery`,
-//   `action`, `label.name`, `changes.name.from`, `pull_request.updated_at` and
-//   `pull_request.head.sha`, and the time it was received. Any result marked ABORT switches forks
-//   off until the code is changed for it.
-//   1. Time: put the trigger on and off the PR 40 times, by the UI and by
-//      `POST`/`DELETE /repos/{o}/{r}/issues/{n}/labels`, 5s apart. For each, read the PR's
-//      `timelineItems(last: 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT])` and pair each event
-//      with its `labeled` or `unlabeled` delivery. Record `updated_at - createdAt` for both kinds.
-//      ABORT if any is more than `LABEL_QUIET` after, or `LABEL_QUIET` before; set
-//      `LABEL_TIME_LATE` and `LABEL_TIME_EARLY` to cover every one seen, each under `LABEL_QUIET`.
-//   2. Edits at once: label the PR while the fork's author comments, edits the title and pushes,
-//      scripted to land at offsets from -500ms to +500ms of the label's request, logging the head
-//      before and after each push; and add two labels in one `POST`. ABORT if a `labeled`
-//      payload's `head.sha` is a commit pushed after the label went on, or if `updated_at` runs
-//      more than `LABEL_QUIET` past `createdAt`. Past `LABEL_TIME_LATE` but within it, record it:
-//      such edits make the fork wait and leave, never merge.
-//   3. Read at once: on each `POST` or `DELETE` of the trigger, poll from that request's response
-//      at 0ms, 200ms, 1s and 2s, and again on each `labeled` and `unlabeled` delivery at the same
-//      offsets, by both queries the queue makes (the repo's labeled PRs, and the PR alone). ABORT
-//      if a read's `labels` shows the change and its `timelineItems` does not (the timeline lagging
-//      the labels); then the residue beside V6 is real.
-//   4. Duplicate add: with the trigger on, add it again by REST and by GraphQL
-//      `addLabelsToLabelable`. ABORT if a `LabeledEvent` or a `labeled` delivery comes of it: the
-//      tie assumes a second labelling always follows an unlabelling.
-//   5. Rename and delete, as the repo admin: rename the trigger (and once by case alone,
-//      `mergeloop` to `MergeLoop`), then delete it and make it again, the PR labeled each time.
-//      ABORT if: no `label` delivery (`X-GitHub-Event: label`) comes of a rename, its `action` is
-//      not `edited`, or its `changes.name.from` and `label.name` are not the old and new names; no
-//      `label` delivery with `action: deleted` and `label.name` comes of the delete; or, after the
-//      delete, a `LabeledEvent` in the PR's `timelineItems(last: 20)` still names the trigger.
-//      Record, in the raw GraphQL JSON, whether a deleted label's events stay as `label: null`
-//      nodes (still taking a place among the 20) or vanish, and what the label made again shows:
-//      `Queue.labelChanged` and the timeline's reader rest on both.
-//   6. Truncation: after the trigger's labelling, add and remove 20 other labels (40 events).
-//      ABORT if `timelineItems(last: 20)` returns fewer than 20 items while the trigger's event is
-//      no longer among them: `cutOff` takes a short list for the whole history. That it no longer
-//      shows the trigger's event, with 20 returned, is as assumed.
-//   7. Redelivery: redeliver a `labeled` delivery minutes later, after a comment and a push, by the
-//      App's settings or `POST /app/hook/deliveries/{id}/attempts`. ABORT if its `updated_at` or
-//      `head.sha` is not the original's.
-//   8. Pull ref: push to the fork and poll `GET /repos/{o}/{r}/git/ref/pull/{n}/head` every 100ms,
-//      as `pullHead` reads it; push a rebase by `--force-with-lease` too. Record how long it takes
-//      to show each push. Then label the PR right after a push. ABORT if any takes longer than
-//      `PULL_REF_WAIT`, or a `labeled` payload's `head.sha` is one the pull ref has yet to show
-//      after `PIN_WAIT`.
-//   9. Case: name the repo's label `MergeLoop` with `label: mergeloop` in the config. Record what
-//      the payload, `labels` and the events call it, and whether a case-only rename sends a
-//      `label` delivery (check 5): a difference fails closed (the fork waits and leaves), never
-//      open.
-// - The server, wired to this, keeps `Queue.labeled`'s contract: every fork PR's `labeled` and
-//   `unlabeled` delivery, each with its payload's `pull_request.updated_at`; every `label` delivery
-//   that renames or deletes a label to `Queue.labelChanged` (`edited`: `changes.name.from` and
-//   `label.name`; `deleted`: `label.name`); the table never written otherwise.
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
@@ -350,8 +239,8 @@ export const NO_CHECKS_GRACE = Duration.seconds(120);
 export const JOB_ERRORS_FOR = Duration.minutes(30);
 /**
  * What a fork PR may spend of the queue for one labelling: its jobs started and its rebases, one
- * each, however each job ended. Its author can end a job at will (a refused push, a draft, edits
- * switched off, a retarget, a close and reopen): past this, the fork is ejected at its next start.
+ * each, however each job ended (a refused push, a draft, edits switched off, a retarget, a close
+ * and reopen each run it again). The start or rebase that would pass it ejects the fork instead.
  * A job that fails outside it, on the trunk's clock, gives its spend back. A clean run spends 2.
  */
 export const FORK_SPEND = 16;
@@ -1409,7 +1298,7 @@ const spendForkStart = (
     return false;
   });
 
-const overspentWhy = `its jobs and rebases since its label went on reached ${FORK_SPEND}, as its author can make them end at will`;
+const overspentWhy = `its jobs and rebases since its label went on reached ${FORK_SPEND},`;
 
 /** What a fork's job waits on once its spend reached `FORK_SPEND`: its ejection. */
 const overspent = {

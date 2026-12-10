@@ -3,6 +3,7 @@
 // while the first is still spending the single-use refresh token. A fiber is joined with the test
 // clock standing still: had it not ended by then, the join would never return.
 import { describe, expect, it } from "@effect/vitest";
+import { Vault } from "@mergeloop/vault";
 import { type Session, Sessions } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -158,6 +159,45 @@ describe("the check's deadline", () => {
         stale = Option.some({ ...fresh, checkedAt: T0 - RECHECK });
         expect((yield* caller)._tag).toBe("User");
         expect(w.calls.length).toBe(0);
+      }),
+    );
+  });
+
+  it.effect("aRefreshGitHubAnsweredIsSavedEvenAsTheDeadlineFalls", () => {
+    // GitHub answers the refresh just before the deadline, and the save takes past it: the old
+    // refresh token is spent, so the new one must land, or the session is lost at its next check.
+    let saves = 0;
+    const w = world({
+      delayMs: (_, url) => (url.endsWith("/login/oauth/access_token") ? CHECK_DEADLINE - 1000 : 0),
+      github: (call: Call) =>
+        call.path === "/login/oauth/access_token"
+          ? ok({ access_token: "ghu_new", expires_in: 28800, refresh_token: "ghr_new" })
+          : ok({ installations: [] }),
+      sessions: (s) => ({
+        ...s,
+        update: (tokenHash, next) => {
+          saves++;
+          return Effect.andThen(Effect.sleep(saves === 1 ? 5000 : 0), s.update(tokenHash, next));
+        },
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* due();
+        const first = yield* Effect.forkChild(caller);
+        yield* advance(CHECK_DEADLINE + 10_000);
+        yield* Fiber.join(first);
+        const stored = Option.getOrThrow(
+          yield* Effect.flatMap(Sessions, (s) =>
+            Effect.flatMap(hash("tok"), (h) => s.session(h, T0)),
+          ),
+        );
+        const vault = yield* Vault;
+        const opened = yield* vault.open(
+          `session/${yield* hash("tok")}`,
+          Option.getOrThrow(stored.github),
+        );
+        expect(Redacted.value(opened.value)).toContain("ghu_new");
       }),
     );
   });

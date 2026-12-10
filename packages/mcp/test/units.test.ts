@@ -1,10 +1,11 @@
 // The derivations' own rules, where no route of the table shows them: an argument type no route
 // has yet, keys no answer holds yet, a status no handler answers yet.
 import { describe, expect, it } from "@effect/vitest";
+import * as Errors from "@mergeloop/api/errors";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { fromRoute } from "../src/Call.ts";
+import { callError, fromRoute } from "../src/Call.ts";
 import { stringify } from "../src/Json.ts";
 import { argType } from "../src/Listing.ts";
 
@@ -13,6 +14,15 @@ describe("argType", () => {
     expect(argType(Schema.Finite.ast)).toEqual({ type: "number" });
     expect(argType(Schema.Int.ast)).toEqual({ type: "integer" });
     expect(argType(Schema.NullOr(Schema.Number).ast)).toEqual({ type: "number" });
+  });
+
+  it("anIntegerCheckInsideAGroupIsAnInteger", () => {
+    // `isInt32` is a group of checks, `isInt` within it.
+    expect(argType(Schema.Number.check(Schema.isInt32()).ast)).toEqual({ type: "integer" });
+  });
+
+  it("oneLiteralIsAnEnumOfOne", () => {
+    expect(argType(Schema.Literal("only").ast)).toEqual({ type: "string", enum: ["only"] });
   });
 
   it("aUnionOfLiteralsIsAnEnumAndNoOtherUnionIs", () => {
@@ -38,7 +48,53 @@ describe("stringify", () => {
   });
 });
 
+describe("callError", () => {
+  it("aRefusalOfAKindKeepsItsKindAndItsStatus", () => {
+    expect(callError(Errors.refused("may_not_push", "no"))).toEqual({
+      _tag: "Refused",
+      refusal: "may_not_push",
+      status: 403,
+      text: "no",
+    });
+    expect(callError(Errors.refused("lost", "gone"))).toEqual({
+      _tag: "Refused",
+      refusal: "lost",
+      status: 409,
+      text: "gone",
+    });
+    expect(callError(new Errors.Unavailable({ message: "down" }))).toEqual({
+      _tag: "Status",
+      status: 503,
+      text: "down",
+    });
+  });
+});
+
 describe("fromRoute", () => {
+  it("onlyA2xxIsAnAnswer", () => {
+    const at = (status: number) =>
+      Effect.runSyncExit(
+        fromRoute({ status, text: "t", refusal: undefined, retryAfter: undefined }),
+      );
+    expect(at(200)).toEqual(Exit.succeed("t"));
+    expect(at(299)).toEqual(Exit.succeed("t"));
+    expect(at(300)).toEqual(Exit.fail({ _tag: "Status", status: 300, text: "t" }));
+    expect(at(199)).toEqual(Exit.fail({ _tag: "Status", status: 199, text: "t" }));
+  });
+
+  it("retryAfterIsWholeSecondsAsU64ReadsThem", () => {
+    const at = (retryAfter: string) =>
+      Effect.runSyncExit(fromRoute({ status: 503, text: "t", refusal: undefined, retryAfter }));
+    expect(at("30s")).toEqual(Exit.fail({ _tag: "Status", status: 503, text: "t" }));
+    expect(at("1.5")).toEqual(Exit.fail({ _tag: "Status", status: 503, text: "t" }));
+    expect(at("-1")).toEqual(Exit.fail({ _tag: "Status", status: 503, text: "t" }));
+    expect(at("18446744073709551616")).toEqual(
+      Exit.fail({ _tag: "Status", status: 503, text: "t" }),
+    );
+    expect(at("+30")).toEqual(Exit.fail({ _tag: "Limited", secs: 30, text: "t" }));
+    expect(at(" 0 ")).toEqual(Exit.fail({ _tag: "Limited", secs: 0, text: "t" }));
+  });
+
   it("onlyA503WithRetryAfterIsARateLimit", () => {
     const answer = (status: number) =>
       Effect.runSyncExit(

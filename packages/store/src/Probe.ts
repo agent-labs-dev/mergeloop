@@ -13,7 +13,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { MAX_ROW_BYTES, rowOverhead, utf8Bytes } from "./internal.ts";
-import { migrate, REPO_STORE_DDL } from "./Migrations.ts";
+import { HEARD_DDL, migrate, REPO_STORE_DDL } from "./Migrations.ts";
 import { ReadCache } from "./ReadCache.ts";
 import { RepoStore } from "./RepoStore.ts";
 import { QUESTION_CAPS, QUESTIONS_MAX, ReviewStore } from "./ReviewStore.ts";
@@ -176,8 +176,8 @@ const judged = (id: string, asked: boolean) =>
 
 const SCRATCH = ["probe_strict", "probe_ret", "probe_ints", "probe_auto", "probe_tx", "probe_row"];
 
-/** The tables `REPO_STORE_DDL` creates, read from it. */
-const STORE_TABLES = REPO_STORE_DDL.flatMap((ddl) => {
+/** The tables the migrations create, read from their DDL. */
+const STORE_TABLES = [...REPO_STORE_DDL, ...HEARD_DDL].flatMap((ddl) => {
   const m = /^CREATE TABLE (\w+)/.exec(ddl);
   return m?.[1] === undefined ? [] : [m[1]];
 });

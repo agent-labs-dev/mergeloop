@@ -169,9 +169,40 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX review_questions_open ON review_questions (review) WHERE answer IS NULL AND error IS NULL",
 ];
 
+/**
+ * Each statement of the second migration: what the repo's webhook deliveries left for the queue
+ * to take (`Heard`), and the deliveries already applied, so a redelivery applies nothing twice.
+ * Not yet deployed anywhere, so edited in place rather than followed by a third.
+ */
+export const HEARD_DDL: ReadonlyArray<string> = [
+  // A fact a delivery stated of a PR: `pushed` (to `head`), `labeled` (`label` went on it). One
+  // row per PR, kind and label; a new delivery for it replaces the row, so `gen`, which
+  // AUTOINCREMENT never hands out twice, is the fact's generation. `label` and `head` are ''
+  // where the kind has none. A fork PR's head when labeled is `label_heads`', not a fact here.
+  `CREATE TABLE heard_facts (
+    gen INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pushed', 'labeled')),
+    label TEXT NOT NULL,
+    head TEXT NOT NULL,
+    delivery TEXT NOT NULL,
+    heard_at INTEGER NOT NULL,
+    UNIQUE (pr, kind, label)
+  ) STRICT`,
+  "CREATE INDEX heard_facts_by_kind ON heard_facts (kind, gen)",
+  "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
+  // GitHub's id of each delivery applied here, while GitHub may still send it again.
+  `CREATE TABLE heard_deliveries (
+    delivery TEXT PRIMARY KEY,
+    heard_at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX heard_deliveries_by_age ON heard_deliveries (heard_at)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
+  "2_heard": statements(...HEARD_DDL),
 };
 
 /**

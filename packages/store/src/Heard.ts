@@ -1,0 +1,215 @@
+// What the repo's webhook deliveries left for its queue to take: the facts a delivery states of a
+// PR that the queue acts on (`pushed`, `labeled` of `@mergeloop/webhooks`' `QueueDoor`), and which
+// deliveries were applied already. The change marks a delivery makes are `ReadCache`'s; a fork
+// PR's head when a label went on it is `RepoStore`'s `label_heads`, as in the Rust, where nothing
+// of these evicts it: the queue cannot read it back from GitHub.
+//
+// Applying a delivery twice changes nothing more: a delivery applied here is recorded with its
+// facts, in the same transaction, and `applied` says so of a redelivery, which the caller then
+// skips whole.
+//
+// Each fact has a generation (`gen`), from a sequence that never gives a number twice: every new
+// delivery for a PR, kind and label replaces its fact under a new one, whatever it says, so a
+// label removed and put on again, or a head that went A, B, A, is a new fact. The queue reads
+// facts with their generations and `clear` drops a fact only at the generation it read.
+//
+// Bounded: at most `MAX_FACTS` facts of each kind, so one kind never makes room for another, and
+// `MAX_DELIVERIES` deliveries, the oldest dropped past that; a fact the queue has not taken in
+// `FACT_KEEP_MS` is dropped, its PR long gone or the queue long off; a delivery is kept
+// `DELIVERY_KEEP_MS`, as long as GitHub keeps one to send again. Every `keep` prunes, so the
+// tables never pass their bounds.
+import type { PrNumber } from "@mergeloop/core";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
+import { capped, DAY_MS, integers, naturals, utf8Bytes } from "./internal.ts";
+import { type StoreError, wrap } from "./StoreError.ts";
+
+/** The most facts of one kind kept: a few per PR of a busy repo's open PRs. */
+export const MAX_FACTS = 1_000;
+
+/** How long a fact the queue has not taken is kept. */
+export const FACT_KEEP_MS = 30 * DAY_MS;
+
+/** The most deliveries kept as applied. */
+export const MAX_DELIVERIES = 1_000;
+
+/** How long a delivery is kept as applied: GitHub keeps a delivery, to send again, three days. */
+export const DELIVERY_KEEP_MS = 3 * DAY_MS;
+
+/**
+ * The longest delivery id kept, in bytes. GitHub's are 36-character GUIDs; the header is not
+ * signed, so a longer one is no id of GitHub's, and is treated as none: never skipped.
+ */
+export const MAX_DELIVERY_ID = 128;
+
+/** The longest label and head kept, in bytes: `CAPS.label` and `CAPS.sha` of the payload. */
+export const MAX_LABEL = 1_024;
+export const MAX_HEAD = 256;
+
+/** The kinds of fact, each kept within `MAX_FACTS` of its own. */
+export const KINDS = ["pushed", "labeled"] as const;
+
+/** A fact a delivery stated of a PR. */
+export type Fact =
+  /**
+   * PR `pr` was pushed to, at `head`. A hint: deliveries come in no order, so an older push can
+   * replace a newer one. The queue checks it against its own read of the PR, never takes `head`
+   * as the PR's head.
+   */
+  | { readonly kind: "pushed"; readonly pr: PrNumber; readonly head: string }
+  /** `label` went on open PR `pr`. */
+  | { readonly kind: "labeled"; readonly pr: PrNumber; readonly label: string };
+
+/** A fact as kept: its generation, the delivery that stated it, and when it was heard. */
+export interface KeptFact {
+  readonly fact: Fact;
+  /** Raised by every new delivery for its PR, kind and label; `clear` drops it only at this. */
+  readonly gen: number;
+  readonly delivery: string;
+  readonly heardAt: number;
+}
+
+type Row = {
+  gen: number;
+  pr: number;
+  kind: Fact["kind"];
+  label: string;
+  head: string;
+  delivery: string;
+  heard_at: number;
+};
+
+const columns = (f: Fact) => ({
+  pr: f.pr,
+  kind: f.kind,
+  label: f.kind === "labeled" ? f.label : "",
+  head: f.kind === "pushed" ? f.head : "",
+});
+
+const factOf = (r: Row): Fact =>
+  r.kind === "pushed"
+    ? { kind: "pushed", pr: r.pr, head: r.head }
+    : { kind: "labeled", pr: r.pr, label: r.label };
+
+/** The delivery id a delivery is known by here: `""`, none, for one past `MAX_DELIVERY_ID`. */
+export const deliveryKey = (delivery: string): string =>
+  utf8Bytes(delivery) > MAX_DELIVERY_ID || delivery.includes("\u0000") ? "" : delivery;
+
+export class Heard extends Context.Service<
+  Heard,
+  {
+    /** Whether `delivery` was applied here already. A delivery without an id never was. */
+    readonly applied: (delivery: string) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Keeps `facts`, records `delivery` as applied, and prunes, in one transaction: run it in
+     * the transaction that applies the delivery's change marks.
+     */
+    readonly keep: (
+      delivery: string,
+      facts: ReadonlyArray<Fact>,
+      now: number,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * Every fact kept, in the order heard: what the queue takes. A `pushed` fact is a hint to
+     * check against the queue's own read of the PR (`Fact`).
+     */
+    readonly facts: Effect.Effect<ReadonlyArray<KeptFact>, StoreError>;
+    /**
+     * Drops each of `taken` that is still at the generation it was read at: a fact heard again
+     * since stays, for the queue's next take. How many it dropped.
+     */
+    readonly clear: (taken: ReadonlyArray<KeptFact>) => Effect.Effect<number, StoreError>;
+  }
+>()("@mergeloop/store/Heard") {
+  static readonly layer = Layer.effect(
+    Heard,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+
+      const prune = (now: number) =>
+        Effect.gen(function* () {
+          yield* sql`DELETE FROM heard_facts WHERE heard_at < ${now - FACT_KEEP_MS}`;
+          for (const kind of KINDS) {
+            yield* sql`DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts
+              WHERE kind = ${kind} ORDER BY gen DESC LIMIT -1 OFFSET ${MAX_FACTS})`;
+          }
+          yield* sql`DELETE FROM heard_deliveries WHERE heard_at < ${now - DELIVERY_KEEP_MS}`;
+          yield* sql`DELETE FROM heard_deliveries WHERE rowid IN (SELECT rowid FROM heard_deliveries
+            ORDER BY heard_at DESC, rowid DESC LIMIT -1 OFFSET ${MAX_DELIVERIES})`;
+        });
+
+      return Heard.of({
+        applied: (delivery) => {
+          const key = deliveryKey(delivery);
+          return key === ""
+            ? Effect.succeed(false)
+            : sql<{ n: number }>`SELECT count(*) AS n FROM heard_deliveries
+                WHERE delivery = ${key}`.pipe(
+                Effect.map((rows) => (rows[0]?.n ?? 0) > 0),
+                wrap("read whether a delivery was applied"),
+              );
+        },
+
+        keep: (delivery, facts, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ now });
+            for (const f of facts) {
+              const c = columns(f);
+              yield* integers({ pr: c.pr }, 1);
+              yield* capped("label", c.label, MAX_LABEL);
+              yield* capped("head", c.head, MAX_HEAD);
+            }
+            const key = deliveryKey(delivery);
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                if (key !== "") {
+                  yield* sql`INSERT INTO heard_deliveries (delivery, heard_at)
+                    VALUES (${key}, ${now}) ON CONFLICT (delivery) DO NOTHING`;
+                }
+                for (const f of facts) {
+                  const c = columns(f);
+                  // A new row, so a new generation: the one before it of its key goes.
+                  yield* sql`DELETE FROM heard_facts
+                    WHERE pr = ${c.pr} AND kind = ${c.kind} AND label = ${c.label}`;
+                  yield* sql`INSERT INTO heard_facts (pr, kind, label, head, delivery, heard_at)
+                    VALUES (${c.pr}, ${c.kind}, ${c.label}, ${c.head}, ${key}, ${now})`;
+                }
+                yield* prune(now);
+              }),
+            );
+          }).pipe(wrap("keep what a delivery stated")),
+
+        facts: sql<Row>`SELECT gen, pr, kind, label, head, delivery, heard_at FROM heard_facts
+          ORDER BY gen`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              fact: factOf(r),
+              gen: r.gen,
+              delivery: r.delivery,
+              heardAt: r.heard_at,
+            })),
+          ),
+          wrap("read the facts heard"),
+        ),
+
+        clear: (taken) =>
+          sql
+            .withTransaction(
+              Effect.gen(function* () {
+                let dropped = 0;
+                for (const t of taken) {
+                  yield* integers({ gen: t.gen }, 1);
+                  const gone = yield* sql`DELETE FROM heard_facts WHERE gen = ${t.gen}
+                    RETURNING gen`;
+                  dropped += gone.length;
+                }
+                return dropped;
+              }),
+            )
+            .pipe(wrap("clear the facts taken")),
+      });
+    }),
+  );
+}

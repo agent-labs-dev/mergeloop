@@ -1,0 +1,284 @@
+// What a repo's deliveries left for its queue: kept once, replaced by PR, kind and label under a
+// new generation, bounded per kind, pruned, and taken by the queue's read and clear. The caps and
+// ages are written as numbers here, not read from the code under test.
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { deliveryKey, type Fact, Heard, type KeptFact } from "../src/Heard.ts";
+import { RepoStore } from "../src/RepoStore.ts";
+import { exec, Stores, T0 } from "./support.ts";
+
+const DAY = 86_400_000;
+const pushed = (pr: number, head: string): Fact => ({ kind: "pushed", pr, head });
+const labeled = (pr: number, label: string): Fact => ({ kind: "labeled", pr, label });
+
+const facts = Effect.flatMap(Heard, (h) => h.facts);
+/** The facts without their generations, which only their order says anything of. */
+const plain = Effect.map(facts, (fs) => fs.map(({ gen: _, ...f }) => f));
+const count = (table: string) =>
+  Effect.map(
+    exec(`SELECT count(*) AS n FROM ${table}`),
+    (rows) => (rows[0] as { n: number } | undefined)?.n ?? -1,
+  );
+
+describe("Heard", () => {
+  it.effect("keeps each fact with its delivery and time, in the order heard", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [pushed(5, "a1"), labeled(5, "queue")], T0);
+      yield* heard.keep("d-2", [labeled(6, "queue")], T0 + 1);
+      expect(yield* plain).toEqual([
+        { fact: pushed(5, "a1"), delivery: "d-1", heardAt: T0 },
+        { fact: labeled(5, "queue"), delivery: "d-1", heardAt: T0 },
+        { fact: labeled(6, "queue"), delivery: "d-2", heardAt: T0 + 1 },
+      ]);
+      const gens = (yield* facts).map((f) => f.gen);
+      expect(gens).toEqual([...gens].sort((a, b) => a - b));
+      expect(new Set(gens).size).toBe(3);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("orders facts heard at one time by when they were heard, not by their PR", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [pushed(9, "a")], T0);
+      yield* heard.keep("d-2", [pushed(3, "b")], T0);
+      yield* heard.keep("d-3", [pushed(6, "c")], T0);
+      expect((yield* facts).map((f) => f.fact.pr)).toEqual([9, 3, 6]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("says a delivery was applied once it is kept, and of no other", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      expect(yield* heard.applied("d-1")).toBe(false);
+      yield* heard.keep("d-1", [], T0);
+      expect(yield* heard.applied("d-1")).toBe(true);
+      expect(yield* heard.applied("d-2")).toBe(false);
+      // No id: never applied, never recorded.
+      yield* heard.keep("", [pushed(1, "a")], T0);
+      expect(yield* heard.applied("")).toBe(false);
+      expect(yield* count("heard_deliveries")).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("treats an id past 128 bytes, or holding a NUL, as none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const long = "x".repeat(129);
+      const atCap = "y".repeat(128);
+      expect(deliveryKey(long)).toBe("");
+      expect(deliveryKey("a\u0000b")).toBe("");
+      expect(deliveryKey(atCap)).toBe(atCap);
+      // Multibyte: bytes count, not characters.
+      expect(deliveryKey("é".repeat(64))).not.toBe("");
+      expect(deliveryKey(`${"é".repeat(64)}x`)).toBe("");
+      yield* heard.keep(long, [], T0);
+      yield* heard.keep(atCap, [], T0);
+      expect(yield* heard.applied(long)).toBe(false);
+      expect(yield* heard.applied(atCap)).toBe(true);
+      expect(yield* count("heard_deliveries")).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("replaces a PR's fact of a kind and label with a newer one", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [pushed(5, "a1")], T0);
+      yield* heard.keep("d-2", [pushed(5, "a2")], T0 + 5);
+      // Another label, another PR: their own.
+      yield* heard.keep("d-3", [labeled(5, "q"), labeled(5, "r"), pushed(6, "a1")], T0 + 6);
+      expect(yield* plain).toEqual([
+        { fact: pushed(5, "a2"), delivery: "d-2", heardAt: T0 + 5 },
+        { fact: labeled(5, "q"), delivery: "d-3", heardAt: T0 + 6 },
+        { fact: labeled(5, "r"), delivery: "d-3", heardAt: T0 + 6 },
+        { fact: pushed(6, "a1"), delivery: "d-3", heardAt: T0 + 6 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("gives a fact heard again a new generation, whatever it says", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [labeled(5, "q")], T0);
+      const [first] = yield* facts;
+      yield* heard.keep("d-2", [labeled(5, "q")], T0 + 1);
+      const [again] = yield* facts;
+      expect(again?.gen).toBeGreaterThan(first?.gen ?? Number.POSITIVE_INFINITY);
+      expect(again?.delivery).toBe("d-2");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("drops a fact not taken in 30 days, and a delivery past 3 days", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("old", [pushed(1, "a")], T0);
+      yield* heard.keep("mid", [pushed(2, "b")], T0 + 3 * DAY);
+      // At the edge, both stay.
+      yield* heard.keep("edge", [], T0 + 3 * DAY);
+      expect(yield* heard.applied("old")).toBe(true);
+      yield* heard.keep("next", [], T0 + 3 * DAY + 1);
+      expect(yield* heard.applied("old")).toBe(false);
+      expect(yield* heard.applied("mid")).toBe(true);
+      expect((yield* facts).map((f) => f.fact.pr)).toEqual([1, 2]);
+      yield* heard.keep("", [], T0 + 30 * DAY);
+      expect((yield* facts).map((f) => f.fact.pr)).toEqual([1, 2]);
+      yield* heard.keep("", [], T0 + 30 * DAY + 1);
+      expect((yield* facts).map((f) => f.fact.pr)).toEqual([2]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps at most 1,000 facts of each kind and 1,000 deliveries, the newest", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("l", [labeled(1, "q")], T0);
+      for (let i = 1; i <= 1003; i++) yield* heard.keep(`d-${i}`, [pushed(i, "h")], T0 + i);
+      // A thousand pushes made room only among pushes.
+      expect(yield* count("heard_facts")).toBe(1001);
+      expect(yield* count("heard_deliveries")).toBe(1000);
+      const kept = yield* facts;
+      expect(kept[0]?.fact).toEqual(labeled(1, "q"));
+      expect(kept[1]?.fact.pr).toBe(4);
+      expect(kept.at(-1)?.fact.pr).toBe(1003);
+      expect(yield* heard.applied("d-3")).toBe(false);
+      expect(yield* heard.applied("d-4")).toBe(true);
+      for (let i = 1; i <= 1001; i++) yield* heard.keep("", [labeled(i, "q")], T0 + 2000 + i);
+      const labels = (yield* facts).filter((f) => f.fact.kind === "labeled");
+      expect(labels.length).toBe(1000);
+      expect(labels[0]?.fact.pr).toBe(2);
+      expect((yield* facts).filter((f) => f.fact.kind === "pushed").length).toBe(1000);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("past the cap, drops the oldest delivery among those heard at one time", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      for (let i = 1; i <= 1001; i++) yield* heard.keep(`d-${i}`, [], T0);
+      expect(yield* heard.applied("d-1")).toBe(false);
+      expect(yield* heard.applied("d-2")).toBe(true);
+      expect(yield* heard.applied("d-1001")).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("clears only what is still at the generation the queue read", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [pushed(5, "a1"), labeled(5, "q"), labeled(6, "q")], T0);
+      const taken = yield* facts;
+      // Heard while the queue worked: PR 5 pushed again, and the label put on PR 6 again.
+      yield* heard.keep("d-2", [pushed(5, "a2"), labeled(6, "q")], T0 + 1);
+      expect(yield* heard.clear(taken)).toBe(1);
+      expect((yield* plain).map((f) => f.fact)).toEqual([pushed(5, "a2"), labeled(6, "q")]);
+      expect(yield* heard.clear(taken)).toBe(0);
+      expect(yield* heard.clear(yield* facts)).toBe(2);
+      expect(yield* facts).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps a re-label heard after the read, and a head that went A, B, A", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d1", [labeled(5, "q"), pushed(6, "A")], T0);
+      const taken = yield* facts;
+      yield* heard.keep("d2", [labeled(5, "q"), pushed(6, "B")], T0 + 1);
+      yield* heard.keep("d3", [pushed(6, "A")], T0 + 2);
+      expect(yield* heard.clear(taken)).toBe(0);
+      expect((yield* facts).map((f) => f.fact)).toEqual([labeled(5, "q"), pushed(6, "A")]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("clears the generation given, and no older one", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d1", [labeled(5, "q")], T0);
+      yield* heard.keep("d2", [labeled(6, "q")], T0 + 1);
+      const [older, newer] = yield* facts;
+      expect(yield* heard.clear(newer === undefined ? [] : [newer])).toBe(1);
+      expect((yield* facts).map((f) => f.gen)).toEqual([older?.gen]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("never hands out a generation twice, though the fact it named is gone", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d1", [labeled(5, "q")], T0);
+      const taken = yield* facts;
+      expect(yield* heard.clear(taken)).toBe(1);
+      yield* heard.keep("d2", [labeled(5, "q")], T0 + 1);
+      // The queue clearing what it read before, again, drops nothing heard since.
+      expect(yield* heard.clear(taken)).toBe(0);
+      expect((yield* facts).length).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses to clear at a generation that is none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const none: KeptFact = { fact: labeled(5, "q"), gen: 0, delivery: "", heardAt: T0 };
+      expect((yield* Effect.flip(heard.clear([none])))._tag).toBe("StoreError");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps all of a delivery or none: a refused fact keeps nothing of it", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const refused = [
+        [pushed(5, "a"), pushed(0, "a")],
+        [pushed(5, "a"), pushed(1.5, "a")],
+        [pushed(5, "a"), labeled(5, "l".repeat(1025))],
+        [pushed(5, "a"), pushed(6, "h".repeat(257))],
+      ] as const;
+      for (const fs of refused) {
+        const failed = yield* Effect.flip(heard.keep("d-x", fs, T0));
+        expect(failed._tag).toBe("StoreError");
+      }
+      yield* Effect.flip(heard.keep("d-x", [], -1));
+      expect(yield* facts).toEqual([]);
+      expect(yield* heard.applied("d-x")).toBe(false);
+      // At the caps, kept.
+      yield* heard.keep("d-y", [labeled(1, "l".repeat(1024)), pushed(1, "h".repeat(256))], T0);
+      expect((yield* facts).length).toBe(2);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps a delivery whole or not at all when the database refuses a part of it", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* exec(`CREATE TRIGGER refuse_666 BEFORE INSERT ON heard_facts WHEN NEW.pr = 666
+        BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+      const failed = yield* Effect.flip(heard.keep("d-1", [pushed(5, "a"), pushed(666, "b")], T0));
+      expect(failed._tag).toBe("StoreError");
+      expect(yield* facts).toEqual([]);
+      expect(yield* heard.applied("d-1")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("rolls a keep back with the transaction it runs in", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const store = yield* RepoStore;
+      yield* store
+        .transaction(
+          Effect.andThen(heard.keep("d-1", [pushed(5, "a")], T0), Effect.fail("evicted" as const)),
+        )
+        .pipe(Effect.ignore);
+      expect(yield* facts).toEqual([]);
+      expect(yield* heard.applied("d-1")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a fork PR's head when labeled", () => {
+  it.effect("is never dropped to make room for facts the queue can read back", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const store = yield* RepoStore;
+      yield* store.setLabelHead(5, "q", "a1");
+      for (let i = 1; i <= 1001; i++) {
+        yield* heard.keep(`p${i}`, [pushed(100 + i, "h"), labeled(100 + i, "q")], T0 + i);
+      }
+      yield* heard.keep("late", [], T0 + 31 * DAY);
+      expect(Option.getOrNull(yield* store.labelHead(5, "q"))).toBe("a1");
+    }).pipe(Effect.provide(Stores)),
+  );
+});

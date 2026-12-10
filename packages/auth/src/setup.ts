@@ -7,6 +7,7 @@ import { GITHUB_APP, Scope } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { secureCookies } from "./config.ts";
 import { MANIFEST_COOKIE, MANIFEST_FLOW, SESSION_COOKIE, SETUP_SESSION } from "./constants.ts";
@@ -115,6 +116,10 @@ export const startManifest = (
 /**
  * `GET /setup/callback`: GitHub created the App. Stores its credentials, then sends the user to
  * install it. Any failure goes back to the dashboard, which shows it.
+ *
+ * Until the state is verified, nothing is touched: the query may be anyone's. From then on,
+ * every way out goes through `finishSetup`, which ends the setup session and clears the flow's
+ * cookies.
  */
 export const manifestCallback = (
   d: Deps,
@@ -129,44 +134,66 @@ export const manifestCallback = (
   return Effect.gen(function* () {
     const code = q.code;
     const state = q.state;
-    if (code === undefined || state === undefined)
-      return yield* bounce("GitHub did not create the App");
+    if (code === undefined || state === undefined || state === "") {
+      return yield* failed(bounce("GitHub did not create the App"), now);
+    }
     // The cookie only ties the callback to the browser: whoever calls can set it. The setup
     // session, which the setup token unlocked, is what lets the App be created.
-    if (!isSetup(yield* currentSession(d, headers, now))) {
-      return yield* bounce("enter the setup token first");
-    }
+    const session = yield* Effect.result(currentSession(d, headers, now));
+    if (Result.isFailure(session)) return yield* failed(session.failure, now);
+    if (!isSetup(session.success)) return yield* failed(bounce("enter the setup token first"), now);
     const started = readCookie(headers, MANIFEST_COOKIE);
     if (!(Option.isSome(started) && (yield* secretsEqual(started.value, state)))) {
-      return yield* bounce("this setup link expired, or started in another browser: start again");
+      return yield* failed(
+        bounce("this setup link expired, or started in another browser: start again"),
+        now,
+      );
     }
+    const outcome = yield* Effect.result(createApp(d, code));
+    return yield* finishSetup(d, headers, outcome, now);
+  });
+};
+
+/**
+ * What a verified callback makes of the code: the App, stored. A failure after GitHub made the
+ * App, which is then not ours, names it, by slug and URL.
+ */
+const createApp = (d: Deps, code: string): Effect.Effect<User.AppCredentials, AuthError> =>
+  Effect.gen(function* () {
     if (Option.isSome(d.config.hostedApp)) {
       return yield* bounce("this MergeLoop uses the hosted GitHub App");
     }
-    if (Option.isSome(yield* appCredentials(d)))
+    // Before the code is traded: an App GitHub made for nothing is one to delete by hand.
+    if (Option.isSome(yield* appCredentials(d))) {
       return yield* bounce("the GitHub App already exists");
+    }
     const creds = yield* User.convertManifest(d.http, code).pipe(Effect.mapError(internal));
+    const unused = (why: string) =>
+      `${why}: the one GitHub just created, ${creds.slug}, is unused and can be deleted in its owner's GitHub settings (${creds.htmlUrl})`;
     const stored = Schema.encodeSync(Schema.fromJsonString(User.AppCredentials))(creds);
     // The check above and this write are not one step: of two callbacks at once, both may pass
     // it. The write is, and only the first stores its App.
     const first = yield* d.vault
       .setIfAbsent(Scope.instance, GITHUB_APP, Redacted.make(stored))
-      .pipe(Effect.mapError(internal));
-    // Setup is over either way: the session that unlocked it ends.
-    yield* endSetupSession(d, headers);
-    if (!first) {
-      return yield* bounce(
-        `the GitHub App already exists: the one GitHub just created, ${creds.slug}, is unused and can be deleted in its owner's GitHub settings (${creds.htmlUrl})`,
+      .pipe(
+        Effect.catch((e) =>
+          Effect.andThen(
+            Effect.logError("a GitHub App was created and could not be stored").pipe(
+              Effect.annotateLogs({ app: creds.slug, url: creds.htmlUrl, error: e._tag }),
+            ),
+            Effect.fail(bounce(unused("the GitHub App could not be stored"))),
+          ),
+        ),
       );
+    if (!first) {
+      yield* Effect.logWarning("a GitHub App was created after another was stored").pipe(
+        Effect.annotateLogs({ app: creds.slug, url: creds.htmlUrl }),
+      );
+      return yield* bounce(unused("the GitHub App already exists"));
     }
     yield* Effect.logInfo("GitHub App created").pipe(Effect.annotateLogs({ app: creds.slug }));
-    const secure = secureCookies(d.config.publicUrl);
-    return redirect(User.installUrl(creds), [
-      clearCookie(MANIFEST_COOKIE, secure),
-      clearCookie(SESSION_COOKIE, secure),
-    ]);
-  }).pipe(Effect.catch((e: AuthError) => failed(e, now)));
-};
+    return creds;
+  });
 
 /** Deletes the request's setup session: setup is over. */
 const endSetupSession = (d: Deps, headers: Headers): Effect.Effect<void, AuthError> =>
@@ -176,6 +203,31 @@ const endSetupSession = (d: Deps, headers: Headers): Effect.Effect<void, AuthErr
       Effect.flatMap(hash(Redacted.value(t)), (h) =>
         d.sessions.delete(h).pipe(Effect.mapError(internal)),
       ),
+  });
+
+/**
+ * The one way out of a verified setup callback: the setup session ends and the flow's cookies
+ * clear, whatever the outcome. Ending the session failing after the App was stored is logged,
+ * and is no error: setup succeeded.
+ */
+const finishSetup = (
+  d: Deps,
+  headers: Headers,
+  outcome: Result.Result<User.AppCredentials, AuthError>,
+  now: number,
+): Effect.Effect<Reply> =>
+  Effect.gen(function* () {
+    const ended = yield* Effect.result(endSetupSession(d, headers));
+    if (Result.isFailure(ended)) {
+      yield* Effect.logError("could not end the setup session").pipe(
+        Effect.annotateLogs({ error: describe(ended.failure, utcOf(now)) }),
+      );
+    }
+    const secure = secureCookies(d.config.publicUrl);
+    const clear = [clearCookie(MANIFEST_COOKIE, secure), clearCookie(SESSION_COOKIE, secure)];
+    if (Result.isSuccess(outcome)) return redirect(User.installUrl(outcome.success), clear);
+    const reply = yield* failed(outcome.failure, now);
+    return reply._tag === "Redirect" ? { ...reply, cookies: [...reply.cookies, ...clear] } : reply;
   });
 
 /** Why a sign-in or the setup stopped, for the dashboard to show. */

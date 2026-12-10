@@ -469,6 +469,8 @@ describe("lib.rs setup", () => {
         expect(both.startsWith("/?error=")).toBe(true);
         expect(both).not.toContain("expired");
         expect(both).not.toContain("setup%20token");
+        // That verified callback consumed its flow, the setup session too: unlocked again here.
+        yield* setupSession("setup");
         expect(yield* callback("mp_session=setup")).toContain("expired");
         // Anyone can set the cookie to match the state: without the setup session, refused.
         expect(yield* callback("mp_manifest=x", "x")).toContain("setup%20token");

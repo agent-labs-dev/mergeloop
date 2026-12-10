@@ -236,11 +236,14 @@ export interface RepoSnapshot {
   readonly mergeMethod: string;
   /** Of `squash`, `rebase` and `merge`, those the repo's settings allow. */
   readonly mergeMethods: ReadonlyArray<string>;
-  /** Open PRs with the trigger label, oldest first. */
+  /** Open PRs with the trigger label, oldest first: by `createdAt` as text, then by number. */
   readonly labeled: ReadonlyArray<PullRequest>;
-  /** Open PRs with the failed label, eligible for a later author retry. */
+  /**
+   * Open PRs with the failed label, eligible for a later author retry, in the order of the PR
+   * nodes (`SnapshotParts.prs`: by number), not by age. A PR with both labels is in both lists.
+   */
   readonly failed: ReadonlyArray<PullRequest>;
-  /** Queue labels the repo does not have yet. */
+  /** Queue labels the repo does not have yet, of trigger, priority and failed, in that order. */
   readonly missingLabels: ReadonlyArray<string>;
 }
 
@@ -251,7 +254,10 @@ export interface RepoSnapshot {
 export interface SnapshotParts {
   /** The repository, without its PRs. */
   readonly repository: unknown;
-  /** PR nodes. The snapshot keeps those open and labeled. */
+  /**
+   * The open PRs with the trigger label and those with the failed label, each once, by number.
+   * The snapshot keeps those open and labeled.
+   */
   readonly prs: ReadonlyArray<unknown>;
 }
 
@@ -266,6 +272,13 @@ export interface BranchMerge {
  * or tries again.
  */
 export type MergeOutcome =
+  /** Merged, as `sha` on the base. */
   | { readonly kind: "merged"; readonly sha: string }
   /** GitHub's reason, without its full stop. */
-  | { readonly kind: "rejected"; readonly reason: string };
+  | { readonly kind: "rejected"; readonly reason: string }
+  /**
+   * GitHub's asynchronous merge has yet to finish: ask `GitHub.mergeStatus` with `uuid` later.
+   * The Rust polls it every 2 seconds inside the call instead, which here would hold a request
+   * open for as long as GitHub takes.
+   */
+  | { readonly kind: "pending"; readonly uuid: string };

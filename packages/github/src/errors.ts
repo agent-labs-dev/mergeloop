@@ -1,12 +1,16 @@
-// How a call to GitHub fails, as far as the queue tells failures apart. The Rust returns
-// `anyhow::Error` and the loop downcasts only `RateLimited`; the read cache treats any failed PR
-// read as a PR gone. Everything else ends the tick, which the next one retries.
+// How a call to GitHub fails. Every method of `GitHub` and `Reads` fails with `GitHubError`;
+// callers catch the tags they act on. The Rust returns `anyhow::Error`: the loop downcasts only
+// `RateLimited`, and the read cache treats any failed PR read as a PR gone. Everything else ends
+// the tick, which the next one retries.
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 /**
- * GitHub's rate limit is used up, past the longest wait for it. The caller should stop calling
- * until `until`: the loop sleeps until then instead of ticking.
+ * GitHub's rate limit is used up until `until`. A service raises it as soon as a response tells
+ * it the limit and its reset, and never waits for it, as the Rust waits up to 10 minutes inside
+ * the call: the caller stops calling until then, as a Durable Object by an alarm at `until`.
+ * The Rust's loop finds it under the context its callers add (`downcast_ref`); here a caller
+ * that adds context keeps this error as it is, so its tag still tells it.
  */
 export class GitHubRateLimited extends Schema.TaggedError<GitHubRateLimited>()(
   "GitHubRateLimited",
@@ -27,9 +31,9 @@ export const describeRateLimited = (limited: GitHubRateLimited, now: DateTime.Ut
 };
 
 /**
- * What the call reads is not on GitHub: a PR, a branch, a commit or a file deleted or never
- * there. Raised only by reads; a write that finds its target gone does what the Rust does with
- * the 404, as its method says.
+ * What the call names is not on GitHub: a repo, a PR, a branch, a commit or a workflow run
+ * deleted, expired or never there. A write that finds its target gone does what the Rust does
+ * with the 404 where its method says so; otherwise it raises this.
  */
 export class GitHubNotFound extends Schema.TaggedError<GitHubNotFound>()("GitHubNotFound", {
   /** What was not found, as `pull 7` or `ref heads/main`, for the log. */
@@ -45,8 +49,5 @@ export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFail
   reason: Schema.String,
 }) {}
 
-/** How a write, or a read of what is always there, fails. */
-export type GitHubError = GitHubRateLimited | GitHubFailed;
-
-/** How a read of what may be gone fails. */
-export type GitHubReadError = GitHubRateLimited | GitHubNotFound | GitHubFailed;
+/** How any call of `GitHub` or `Reads` fails. */
+export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;

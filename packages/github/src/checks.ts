@@ -8,6 +8,7 @@ import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
+import * as SchemaIssue from "effect/SchemaIssue";
 
 /** A check's state, as serde names the unit variants. */
 export type CheckState = "Pending" | "Passed" | "Failed";
@@ -15,19 +16,30 @@ export type CheckState = "Pending" | "Passed" | "Failed";
 const CHECK_STATES = ["Pending", "Passed", "Failed"] as const;
 const CheckStateName = Schema.Literals(CHECK_STATES);
 
-/** Written `"Pending"`; serde_json also reads `{"Pending":null}`. */
-export const CheckState: Schema.Codec<CheckState, CheckState | { readonly [k: string]: null }> =
+/** serde_json's map form of a unit variant: exactly one key, a variant, holding `null`. */
+const unitVariantObject = Schema.makeFilter((o: { readonly [key: string]: unknown }) => {
+  const keys = Object.keys(o);
+  const [key] = keys;
+  if (key === undefined || keys.length !== 1) return "expected an object of one key, the variant";
+  if (!(CHECK_STATES as ReadonlyArray<string>).includes(key)) {
+    return `unknown variant \`${key}\`, expected one of \`Pending\`, \`Passed\`, \`Failed\``;
+  }
+  return o[key] === null ? undefined : "invalid type: expected unit variant";
+});
+
+/** Written `"Pending"`; serde_json also reads `{"Pending":null}`, and nothing else. */
+export const CheckState: Schema.Codec<CheckState, CheckState | { readonly [k: string]: unknown }> =
   Schema.Union([
     CheckStateName,
-    ...CHECK_STATES.map((state) =>
-      Schema.Struct({ [state]: Schema.Null }).pipe(
-        Schema.decodeTo(Schema.Literal(state), {
-          decode: SchemaGetter.transform(() => state),
-          encode: SchemaGetter.transform(() => ({ [state]: null })),
+    Schema.Record(Schema.String, Schema.Unknown)
+      .check(unitVariantObject)
+      .pipe(
+        Schema.decodeTo(CheckStateName, {
+          decode: SchemaGetter.transform((o) => Object.keys(o)[0] as CheckState),
+          encode: SchemaGetter.transform((state) => ({ [state]: null })),
         }),
       ),
-    ),
-  ]) as unknown as Schema.Codec<CheckState, CheckState | { readonly [k: string]: null }>;
+  ]) as unknown as Schema.Codec<CheckState, CheckState | { readonly [k: string]: unknown }>;
 
 /** What ended a failed job, as GitHub Actions concluded the job and its steps. */
 export type JobFailure =
@@ -58,102 +70,166 @@ export interface FailedJob {
 }
 
 /**
- * The checks on one commit, by name. Check runs and commit statuses both count. The maps and
- * the set are read in code point order, as Rust's `BTreeMap` and `BTreeSet` hold them, however
- * they were built.
+ * What GitHub answered a request to run a workflow run's failed jobs again. A refusal is
+ * permanent for that run: the queue stops rerunning the commit and tells the user why. A
+ * transient failure is a `GitHubError` instead, and the queue tries again.
  */
-export interface Checks {
-  readonly byName: ReadonlyMap<string, CheckState>;
-  /** The checks that passed without running: skipped, or neutral. */
-  readonly skipped: ReadonlySet<string>;
-  /**
-   * Whether a workflow run on the commit has yet to finish: queued behind its `concurrency`
-   * group, waiting for an approval, or running. Its jobs may not have check runs yet. `None`
-   * when no GitHub Actions check run is on the commit, so the workflow runs were not read:
-   * `GitHub.workflowsRunning` reads them.
-   */
-  readonly workflowsRunning: Option.Option<boolean>;
-  /**
-   * The failed checks that GitHub Actions can run again, each with its workflow run, which is
-   * on its first attempt. What failed again on a later attempt, or is no Actions job, stays
-   * failed.
-   */
-  readonly reruns: ReadonlyMap<string, number>;
-}
-
-/** Rust's `Checks::default()`. */
-export const emptyChecks: Checks = {
-  byName: new Map(),
-  skipped: new Set(),
-  workflowsRunning: Option.none(),
-  reruns: new Map(),
-};
+export type RerunOutcome =
+  | { readonly kind: "started" }
+  /** Why, for the user: a missing `actions: write` permission says whose to grant it. */
+  | { readonly kind: "refused"; readonly reason: string };
 
 const byCodePoint = <A>(entries: Iterable<readonly [string, A]>): Array<readonly [string, A]> =>
   [...entries].sort(([a], [b]) => Str.compareCodePoints(a, b));
 
 const sortedKeys = (keys: Iterable<string>): Array<string> => [...keys].sort(Str.compareCodePoints);
 
-/** A `BTreeMap<String, V>`: a JSON object, its keys written in code point order. */
+/**
+ * The checks on one commit, by name. Check runs and commit statuses both count. Built only by
+ * `Checks.make` and `ChecksJson`, which sort: its maps and set iterate in code point order, as
+ * Rust's `BTreeMap` and `BTreeSet` do, and the loop reads them in that order.
+ */
+export class Checks {
+  private constructor(
+    readonly byName: ReadonlyMap<string, CheckState>,
+    /** The checks that passed without running: skipped, or neutral. */
+    readonly skipped: ReadonlySet<string>,
+    /**
+     * Whether a workflow run on the commit has yet to finish: queued behind its `concurrency`
+     * group, waiting for an approval, or running. Its jobs may not have check runs yet. `None`
+     * when no GitHub Actions check run is on the commit, so the workflow runs were not read:
+     * `GitHub.workflowsRunning` reads them.
+     */
+    readonly workflowsRunning: Option.Option<boolean>,
+    /**
+     * The failed checks that GitHub Actions can run again, each with its workflow run, which is
+     * on its first attempt. What failed again on a later attempt, or is no Actions job, stays
+     * failed.
+     */
+    readonly reruns: ReadonlyMap<string, number>,
+  ) {}
+
+  /**
+   * Checks of these parts, each missing one empty, as Rust's `Checks::default()` has it. Of two
+   * entries of one name, the later stays, as `BTreeMap::insert` keeps it.
+   */
+  static make(parts: {
+    readonly byName?: Iterable<readonly [string, CheckState]>;
+    readonly skipped?: Iterable<string>;
+    readonly workflowsRunning?: Option.Option<boolean>;
+    readonly reruns?: Iterable<readonly [string, number]>;
+  }): Checks {
+    return new Checks(
+      new Map(byCodePoint(new Map(parts.byName ?? []))),
+      new Set(sortedKeys(new Set(parts.skipped ?? []))),
+      parts.workflowsRunning ?? Option.none(),
+      new Map(byCodePoint(new Map(parts.reruns ?? []))),
+    );
+  }
+
+  /** Rust's `Checks::default()`. */
+  static readonly empty: Checks = Checks.make({});
+}
+
+/** A `BTreeMap<String, V>` as a JSON object. */
 const btreeMap = <A, E>(
   value: Schema.Codec<A, E>,
 ): Schema.Codec<ReadonlyMap<string, A>, { readonly [k: string]: E }> =>
   Schema.Record(Schema.String, value).pipe(
     Schema.decodeTo(Schema.ReadonlyMap(Schema.String, Schema.toType(value)), {
       decode: SchemaGetter.transform(
-        (o: { readonly [k: string]: A }) => new Map(byCodePoint(Object.entries(o))),
+        (o: { readonly [k: string]: A }) => new Map(Object.entries(o)),
       ),
-      encode: SchemaGetter.transform((m: ReadonlyMap<string, A>) =>
-        Object.fromEntries(byCodePoint(m)),
-      ),
+      encode: SchemaGetter.transform((m: ReadonlyMap<string, A>) => Object.fromEntries(m)),
     } as never),
   ) as unknown as Schema.Codec<ReadonlyMap<string, A>, { readonly [k: string]: E }>;
 
-/** `#[serde(default)]` on a `BTreeMap<String, V>`: a missing key reads as empty. */
+/** `#[serde(default)]` on a `BTreeMap<String, V>`: a missing key reads as empty; `null` does not. */
 const defaultBtreeMap = <A, E>(value: Schema.Codec<A, E>) =>
   btreeMap(value).pipe(Schema.withDecodingDefaultKey(Effect.succeed({})));
 
-/** `#[serde(default)]` on a `BTreeSet<String>`: a sorted array; duplicates read as one. */
+/** `#[serde(default)]` on a `BTreeSet<String>`: an array; a missing key reads as empty. */
 const defaultBtreeSet = Serde.defaultArray(Schema.String).pipe(
   Schema.decodeTo(Schema.ReadonlySet(Schema.String), {
-    decode: SchemaGetter.transform((a: ReadonlyArray<string>) => new Set(sortedKeys(a))),
-    encode: SchemaGetter.transform((s: ReadonlySet<string>) => sortedKeys(s)),
+    decode: SchemaGetter.transform((a: ReadonlyArray<string>) => new Set(a)),
+    encode: SchemaGetter.transform((s: ReadonlySet<string>) => [...s]),
   }),
 );
 
-/**
- * `Checks` as serde reads and writes it, the read cache's `checks:<sha>`: `by_name` required,
- * the rest defaulted when missing. `JSON.stringify` of its encoding writes a key that is an
- * array index, as a check named `"3"`, before the others: `checksJson` writes serde's bytes.
- */
-export const Checks: Schema.Codec<Checks, ChecksEncoded> = Schema.Struct({
-  byName: btreeMap(CheckState),
-  skipped: defaultBtreeSet,
-  workflowsRunning: Serde.nullOr(Schema.Boolean),
-  reruns: defaultBtreeMap(Serde.U64),
-}).pipe(
-  Schema.encodeKeys({
-    byName: "by_name",
-    workflowsRunning: "workflows_running",
-  }),
-) as unknown as Schema.Codec<Checks, ChecksEncoded>;
-
-/** The JSON form, as serde reads it. */
-export interface ChecksEncoded {
-  readonly by_name: { readonly [name: string]: CheckState | { readonly [k: string]: null } };
+/** The JSON object form of `Checks`, as serde reads it. */
+interface ChecksObject {
+  readonly by_name: { readonly [name: string]: unknown };
   readonly skipped?: ReadonlyArray<string>;
   readonly workflows_running?: boolean | null;
   readonly reruns?: { readonly [name: string]: number };
 }
 
-const jsonObject = (entries: Iterable<readonly [string, unknown]>): string =>
-  `{${byCodePoint(entries)
+const CHECKS_FIELDS = ["by_name", "skipped", "workflows_running", "reruns"] as const;
+
+const ChecksFields = Schema.Struct({
+  byName: btreeMap(CheckState),
+  skipped: defaultBtreeSet,
+  workflowsRunning: Serde.nullOr(Schema.Boolean),
+  reruns: defaultBtreeMap(Serde.U64),
+}).pipe(Schema.encodeKeys({ byName: "by_name", workflowsRunning: "workflows_running" }));
+
+/**
+ * serde_json's JSON text, parsed. A struct reads from an object, or from an array of its fields
+ * in declaration order, where a missing trailing field with a default takes it.
+ */
+const parseStruct = (
+  text: string,
+  fields: ReadonlyArray<string>,
+  required: number,
+): Effect.Effect<unknown, SchemaIssue.Issue> => {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    return Effect.fail(new SchemaIssue.InvalidValue({ message: String(e) }, text));
+  }
+  if (!Array.isArray(json)) return Effect.succeed(json);
+  if (json.length < required || json.length > fields.length) {
+    return Effect.fail(
+      new SchemaIssue.InvalidValue({ message: `invalid length ${json.length}` }, text),
+    );
+  }
+  return Effect.succeed(Object.fromEntries(json.map((v, i) => [fields[i], v])));
+};
+
+/** A JSON object of `entries`, its keys in code point order, as serde writes a `BTreeMap`. */
+const jsonObject = (o: { readonly [k: string]: unknown }): string =>
+  `{${byCodePoint(Object.entries(o))
     .map(([k, v]) => `${JSON.stringify(k)}:${JSON.stringify(v)}`)
     .join(",")}}`;
 
-/** The JSON text `serde_json::to_string` writes for `checks`, every key in serde's order. */
-export const checksJson = (checks: Checks): string =>
-  `{"by_name":${jsonObject(checks.byName)},"skipped":${JSON.stringify(sortedKeys(checks.skipped))},"workflows_running":${JSON.stringify(Option.getOrNull(checks.workflowsRunning))},"reruns":${jsonObject(checks.reruns)}}`;
+/**
+ * `Checks` as the JSON text serde reads and writes, the read cache's `checks:<sha>`. Reads what
+ * serde_json reads: `by_name` required, the rest defaulted when missing. Writes its bytes: fields
+ * in declaration order, map keys and set members in code point order, a key such as `"10"`
+ * included, which `JSON.stringify` of an object would move ahead. Validates both ways.
+ */
+export const ChecksJson: Schema.Codec<Checks, string> = Schema.String.pipe(
+  Schema.decodeTo(ChecksFields, {
+    decode: SchemaGetter.transformEffect((text: string) => parseStruct(text, CHECKS_FIELDS, 1)),
+    encode: SchemaGetter.transform(
+      (o: ChecksObject) =>
+        `{"by_name":${jsonObject(o.by_name)},"skipped":${JSON.stringify(sortedKeys(o.skipped ?? []))},"workflows_running":${JSON.stringify(o.workflows_running ?? null)},"reruns":${jsonObject(o.reruns ?? {})}}`,
+    ),
+  } as never),
+  Schema.decodeTo(
+    Schema.declare((u): u is Checks => u instanceof Checks),
+    {
+      decode: SchemaGetter.transform((f: typeof ChecksFields.Type) => Checks.make(f)),
+      encode: SchemaGetter.transform((c: Checks) => ({
+        byName: c.byName,
+        skipped: c.skipped,
+        workflowsRunning: c.workflowsRunning,
+        reruns: c.reruns,
+      })),
+    } as never,
+  ),
+) as unknown as Schema.Codec<Checks, string>;
 
 /**
  * The verdict for `required`, with the checks that failed, or else those still pending. With no
@@ -165,7 +241,7 @@ export const verdict = (
 ): readonly [CheckState, ReadonlyArray<string>] => {
   const relevant: ReadonlyArray<readonly [string, CheckState]> =
     required.length === 0
-      ? byCodePoint(checks.byName)
+      ? [...checks.byName]
       : required.map((n) => [n, checks.byName.get(n) ?? "Pending"]);
   const named = (state: CheckState): Array<string> =>
     relevant.filter(([, s]) => s === state).map(([n]) => n);
@@ -197,19 +273,48 @@ export const unreported = (checks: Checks, required: ReadonlyArray<string>): Arr
 /** The merge methods, in the order to fall back on when the repo's default is not allowed. */
 export const MERGE_METHODS = ["squash", "rebase", "merge"] as const;
 
-/** What a branch's rules ask of a merge into it. */
-export const BranchRules = Schema.Struct({
-  /** The status checks that must pass. */
+const BranchRulesFields = Schema.Struct({
+  /** The status checks that must pass, sorted in code point order and without repeats. */
   checks: Schema.Array(Schema.String),
   /**
    * The PR must also be up to date with the branch: GitHub merges only a PR that has every
-   * commit of the branch.
+   * commit of the branch. Also set when MergeLoop cannot read the branch's classic protection,
+   * which may ask it: a batch would be refused on a strict branch.
    */
   strict: Schema.Boolean,
-  /** Of `squash`, `rebase` and `merge`, those the rulesets allow. */
+  /** Of `squash`, `rebase` and `merge`, those the rulesets allow, in that order. */
   mergeMethods: Schema.Array(Schema.String),
 }).pipe(Schema.encodeKeys({ mergeMethods: "merge_methods" }));
-export type BranchRules = typeof BranchRules.Type;
+
+/** serde_json's other form of a struct: an array of its fields in declaration order. */
+const BranchRulesSeq = Schema.Tuple([
+  Schema.Array(Schema.String),
+  Schema.Boolean,
+  Schema.Array(Schema.String),
+]).pipe(
+  Schema.decodeTo(Schema.toType(BranchRulesFields), {
+    decode: SchemaGetter.transform(([checks, strict, mergeMethods]) => ({
+      checks,
+      strict,
+      mergeMethods,
+    })),
+    encode: SchemaGetter.transform((r) => [r.checks, r.strict, r.mergeMethods] as const),
+  }),
+);
+
+/**
+ * What a branch's rules ask of a merge into it: the read cache's `rules:<branch>`, as serde
+ * reads and writes it. It holds no map, so `JSON.stringify` of its encoding is serde's bytes.
+ */
+export const BranchRules = Schema.Union([
+  BranchRulesFields,
+  BranchRulesSeq,
+]) as unknown as Schema.Codec<
+  typeof BranchRulesFields.Type,
+  | typeof BranchRulesFields.Encoded
+  | readonly [ReadonlyArray<string>, boolean, ReadonlyArray<string>]
+>;
+export type BranchRules = typeof BranchRulesFields.Type;
 
 /** Rust's `BranchRules::default()`: no checks, not strict, every method allowed. */
 export const defaultBranchRules: BranchRules = {
@@ -231,7 +336,7 @@ export interface ListedCheckRun {
   readonly status: string;
   readonly conclusion: Option.Option<string>;
   readonly suite: Option.Option<number>;
-  /** When it finished, as GitHub's UTC timestamp. */
+  /** When it finished, as GitHub's UTC timestamp: see `CheckListing` on comparing them. */
   readonly completedAt: Option.Option<string>;
 }
 
@@ -254,6 +359,9 @@ export interface ListedWorkflowRun {
 /**
  * Every check run and workflow run on one commit, as GitHub lists them: what a check-related
  * ejection is kept with, to tell a race with a run GitHub had not listed yet from a real failure.
+ * `rerunning` compares `completedAt` with `runStartedAt` as text, which orders them only as
+ * whole-second UTC timestamps ending in `Z`, `2026-12-08T10:00:00Z`, as these endpoints return
+ * them: a client normalises any other form to that one.
  */
 export interface CheckListing {
   readonly checkRuns: ReadonlyArray<ListedCheckRun>;

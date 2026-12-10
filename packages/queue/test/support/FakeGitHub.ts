@@ -99,6 +99,8 @@ export class State {
   checks: CheckMap = new Map([["ci", "Passed"]]);
   checksOn = new Map<string, CheckMap>();
   comments: Array<[PrNumber, string]> = [];
+  /** Each merge GitHub took, and the head it was asked to merge at. */
+  mergedHeads: Array<[PrNumber, string]> = [];
   /** The PRs whose request for changes MergeLoop dismissed, in order. */
   dismissed: Array<PrNumber> = [];
   /** The PRs MergeLoop approved, and the head it approved, in order. */
@@ -492,6 +494,7 @@ export class Fake {
     if (allowed.some((m) => !m.includes(method))) {
       return { kind: "rejected", reason: `${method} merges are not allowed on this repository` };
     }
+    s.mergedHeads.push([number, sha]);
     const layers = s.upTo(number).filter((n) => !s.merged.includes(n));
     if (Option.isSome(s.landsPrefix)) {
       const landed = layers.slice(0, s.landsPrefix.value);

@@ -154,6 +154,21 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aForksWaitKeepsItsStartUntilItEndsOrItsPrIsNoLongerLabeled", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      expect(yield* q.forkWait(1)).toEqual(Option.none());
+      yield* q.startForkWait(1, T0);
+      yield* q.startForkWait(1, T0 + 5);
+      yield* q.startForkWait(2, T0 + 1);
+      expect(yield* q.forkWait(1)).toEqual(Option.some(T0));
+      expect(yield* q.keepForkWaits([2])).toBe(1);
+      expect(yield* q.forkWait(1)).toEqual(Option.none());
+      yield* q.endForkWait(2);
+      expect(yield* q.forkWait(2)).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("aMergeIsRememberedUntilItsTimeAndThenForgotten", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

@@ -6,7 +6,6 @@ import { todo } from "../support/conformance.ts";
 
 describe("loop_tests", () => {
   todo("aSuspectOfAFailedBatchIsRebased", "batches");
-  todo("aGreenForkPrBehindTheTrunkNeedsNoEditsByMaintainers", "forks");
   todo("aMergeClosesTheIssuesThePrsCommitsClose", "batches");
   // Its first half, a single PR, is ported in `loopTests.test.ts` under the Rust test's name.
   todo("aBatchMergesWithAMethodTheTrunksRulesetAllows", "batches");
@@ -87,7 +86,6 @@ describe("loop_tests", () => {
   todo("aRecheckHoldsAcrossARestart", "fixes");
   todo("aCheckThatFailsAgainAfterTheAgentGaveUpEjectsWithNoSecondFix", "fixes");
   todo("aMergedPrLeavesNoRefsInTheCache", "git cache");
-  todo("aPrEjectedWhileTheLaneSyncsKeepsTheCommentThatSaysWhy", "forks");
   todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("gettingReadySaysSoOnceHoweverManyStepsItTakes", "prep");
   todo("aBatchPrRunsItsChecksWithTheLabelsItsPrsCarry", "batches");
@@ -110,21 +108,7 @@ describe("loop_tests", () => {
   todo("aStackThatBreaksABatchIsOneSuspectAndIsEjectedWhole", "batches");
   todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "fixes");
   todo("aBatchWithAStackPicksUpWhereItWasAfterARestart", "batches");
-  todo("aForkPrIsRebasedCheckedAndMerged", "forks");
-  todo("aForkPrIsNeverTestedInABatch", "forks");
-  todo("aPushToAForkPrAfterItWasQueuedTakesItOutOfTheQueue", "forks");
-  todo("aForkPrPushedToSinceItsLabelWentOnIsNotQueued", "forks");
-  todo("aForkPrGoesByItsPullRefWhichThePrLagsBehind", "forks");
-  todo("withWebhooksAForkPrWaitsForTheLabeledWebhook", "forks");
-  todo("aForkPrLabeledAgainWaitsAfreshForItsWebhook", "forks");
-  todo("withWebhooksAForkPrWhoseWebhookNeverComesLeaves", "forks");
-  todo("aForkPrQueuesAtTheHeadItsLabelWentOnAt", "forks");
-  todo("noAgentFixesAForkPrWhoseChecksFail", "forks");
-  todo("aForkPrThatNeedsARebaseWaitsUntilItsAuthorAllowsEdits", "forks");
-  todo("aForkPrOnTheTrunkNeedsNoEditsByMaintainers", "forks");
-  todo("aForkPrBehindTheTrunkFromAnOrganizationIsEjected", "forks");
-  todo("aForkPrBehindTheTrunkThatChangesWorkflowsIsEjected", "forks");
-  todo("aForkPrWhoseCiWaitsForApprovalIsHeldUntilAMaintainerApproves", "forks");
+  todo("aForkPrIsNeverTestedInABatch", "batches");
   todo("aPrivateRepoWaitsOnHoldUntilSubscribed", "billing");
   todo("aPublicRepoOverItsFairUseWaitsForTheHour", "billing");
   todo("aBuiltPrIsItsDevelopersForSeatsAndHistory", "billing");

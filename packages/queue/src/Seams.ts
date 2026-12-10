@@ -39,6 +39,11 @@ export class QueueConfig extends Context.Service<
     readonly callBudget: number;
     /** The GitHub writes one alarm makes at most, across all its deliveries. The rest stay due. */
     readonly writeBudget: number;
+    /**
+     * Whether GitHub delivers webhooks to this MergeLoop, as Rust's `webhooks` reads it: with a
+     * secret, and to https. Without, a fork PR's pin is its head at first sight.
+     */
+    readonly webhooks: boolean;
   }
 >()("@mergeloop/queue/QueueConfig") {
   static readonly layer = (config: Partial<QueueConfig["Service"]> = {}) =>
@@ -50,6 +55,7 @@ export class QueueConfig extends Context.Service<
         stepBudget: config.stepBudget ?? 64,
         callBudget: config.callBudget ?? 800,
         writeBudget: config.writeBudget ?? 50,
+        webhooks: config.webhooks ?? false,
       }),
     );
 }

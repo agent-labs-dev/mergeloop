@@ -187,8 +187,10 @@ describe("the stacks review's survivors", () => {
       run,
       Effect.gen(function* () {
         yield* run.tryTick();
-        expect(yield* run.exits()).toEqual([]);
-        expect(run.labels(1)).toEqual([TRIGGER]);
+        // It joins at its head and runs, as a fork PR does: no ejection, no failed label.
+        expect((yield* run.exits()).filter(([, kind]) => kind === "ejected")).toEqual([]);
+        expect(run.labels(1)).not.toContain(FAILED);
+        expect(run.gh.state.comments.some(([, body]) => body.includes("from a fork"))).toBe(false);
       }),
     );
   });

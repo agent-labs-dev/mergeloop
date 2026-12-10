@@ -228,6 +228,14 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
     until INTEGER NOT NULL
   ) STRICT`,
 
+  // Since when the queue has waited for a fork PR's pin: the head its label went on at, which the
+  // labeled webhook records. Rust's `Unpinned`, kept in memory there, and here across evictions.
+  // A row goes when the PR joins or is dropped, or a read finds it no longer labeled.
+  `CREATE TABLE fork_waits (
+    pr INTEGER PRIMARY KEY,
+    since INTEGER NOT NULL
+  ) STRICT`,
+
   // Since when the job of a PR has been failing on errors outside it.
   `CREATE TABLE job_errors (
     trunk TEXT NOT NULL,

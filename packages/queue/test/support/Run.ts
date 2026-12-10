@@ -28,7 +28,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
-import { type Fake, Hung, type Intercept } from "./FakeGitHub.ts";
+import { type Fake, Hung, type Intercept, TRIGGER } from "./FakeGitHub.ts";
 import { Scripted } from "./Scripted.ts";
 
 export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -561,6 +561,11 @@ export class Run {
   /** A webhook: something changed on GitHub. */
   webhook() {
     return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
+  }
+
+  /** GitHub's `labeled` webhook: `label` went on PR `pr` at `head`. */
+  labeled(pr: PrNumber, head: string, label: string = TRIGGER) {
+    return Effect.flatMap(Queue, (queue) => this.entry(queue.labeled(pr, label, head)));
   }
 
   /**

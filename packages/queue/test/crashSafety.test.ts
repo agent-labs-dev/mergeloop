@@ -68,6 +68,7 @@ interface Ended {
   readonly log: ReadonlyArray<ReadonlyArray<unknown>>;
 }
 
+const PRIORITY = "mergeloop:priority";
 const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
 
 /**
@@ -132,6 +133,69 @@ const forkStackUnsaid: Gap = {
         },
         log: log.filter((e) => !(e[0] === "stickyComment" && of(e[1]) && said(e[2]))),
       },
+    ];
+  },
+};
+
+/**
+ * A fork PR's drop in a sync, its trigger label off, the tick's commit cut: the replay reads it
+ * no longer labeled, so it is out with no event or comment of why, and keeps its priority label
+ * if the cut came before that came off. The Rust's crash there leaves the drop recorded, and
+ * nothing said either. All else is the whole run's.
+ */
+const forkDropUnsaid = (kind: string): Gap => ({
+  window: took(["removeLabel", 1, TRIGGER]),
+  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
+    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
+    const outcome: Outcome = {
+      ...o,
+      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
+      statusComments: o.statusComments.filter((c) => !(c.pr === 1 && said(c.body))),
+      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
+    };
+    const unsaid = log.filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])));
+    const priority = (e: ReadonlyArray<unknown>) =>
+      e[0] === "removeLabel" && e[1] === 1 && e[2] === PRIORITY;
+    return [
+      { outcome, log: unsaid },
+      { outcome, log: unsaid.filter((e) => !priority(e)) },
+    ];
+  },
+});
+
+/**
+ * A fork PR's drop for a push while its job ran, its trigger label off, the step's commit cut:
+ * the replay reads the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`).
+ * It leaves cancelled, with the comment that says so. The Rust's crash there leaves the same, and
+ * the drop recorded before it.
+ */
+const pushedReadAsCancelled: Gap = {
+  window: took(["removeLabel", 1, TRIGGER]),
+  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
+    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
+    const outcome: Outcome = {
+      ...o,
+      comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
+      statusComments: o.statusComments.map((c) =>
+        c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
+      ),
+      events: o.events
+        .filter(([n, k]) => !(n === 1 && k === "pushed"))
+        .map(([n, k, m]) =>
+          n === 1 && k === "dequeued"
+            ? ([n, "cancelled", "the label was removed"] as const)
+            : ([n, k, m] as const),
+        ),
+      exits: o.exits.map(([n, k, t]) => [n, n === 1 ? "cancelled" : k, t] as const),
+    };
+    const left = log.map((e) =>
+      e[0] === "stickyComment" && e[1] === 1 && said(e[2]) ? [e[0], e[1], LEFT, ...e.slice(3)] : e,
+    );
+    const priority = (e: ReadonlyArray<unknown>) =>
+      e[0] === "removeLabel" && e[1] === 1 && e[2] === PRIORITY;
+    return [
+      { outcome, log: left },
+      { outcome, log: left.filter((e) => !priority(e)) },
     ];
   },
 };
@@ -207,6 +271,24 @@ const requeuedUnsaid: Gap = {
 };
 
 const MIN = 60_000;
+
+const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
+
+/** A run whose GitHub delivers webhooks, with a required check: where a fork PR is pinned. */
+const forkRun = (setUp: (s: Fake["state"]) => void) => {
+  const run = Run.new(
+    new Fake((s) => {
+      s.required = ["ci"];
+      setUp(s);
+    }),
+  );
+  run.config = { ...run.config, webhooks: true };
+  return run;
+};
+
+/** The labeled webhook recorded PR 1's head as `head` before the run. */
+const pinnedAt = (head: string) => () =>
+  Effect.flatMap(RepoStore, (store) => store.transaction(store.setLabelHead(1, TRIGGER, head)));
 
 const rebaseOnly = (run: Run) => (task: string) => {
   // The Rust's sandboxes of these tests are `unreachable!` but for the rebase.
@@ -555,6 +637,83 @@ const scenarios: ReadonlyArray<Scenario> = [
     gap: forkStackUnsaid,
   },
   {
+    name: "aForkPrPinnedByALateWebhookMerges",
+    make: () => {
+      const run = forkRun((s) => s.addForkPr(1));
+      run.at(MIN, () => run.labeled(1, "pr-1-v0"));
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1]);
+        expect(yield* (yield* QueueStore).forkWait(1)).toEqual(Option.none());
+      }),
+  },
+  {
+    name: "aForkPrPushedSinceItsLabelIsDropped",
+    make: () => {
+      const run = forkRun((s) => {
+        s.addForkPr(1);
+        s.push(1, "pr-1-v1");
+      });
+      run.at(PIN_WAIT + MIN, () => {});
+      return run;
+    },
+    seed: pinnedAt("pr-1-v0"),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        expect(run.labels(1)).toEqual([]);
+      }),
+    gap: forkDropUnsaid("pushed"),
+  },
+  {
+    name: "aForkPrWhoseWebhookNeverComesLeavesWhenItsWaitRunsOut",
+    make: () => {
+      const run = forkRun((s) => s.addForkPr(1));
+      run.at(PIN_WAIT + MIN, () => {});
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.labels(1)).toEqual([]);
+      }),
+    gap: forkDropUnsaid("unpinned"),
+  },
+  {
+    name: "aForkPrPushedToWhileQueuedIsDropped",
+    make: () => {
+      const run = forkRun((s) => {
+        s.addForkPr(1);
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+      });
+      run.at(MIN, (s) => s.push(1, "pr-1-evil"));
+      return run;
+    },
+    seed: pinnedAt("pr-1-v0"),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect((yield* run.kinds(1)).slice(-2)).toEqual(["pushed", "dequeued"]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.merged()).toEqual([]);
+      }),
+    gap: pushedReadAsCancelled,
+  },
+  {
+    name: "aForkPrWhoseCheckFailsIsEjected",
+    make: () =>
+      forkRun((s) => {
+        s.addForkPr(1);
+        s.behind.push("pr-1-v0");
+        s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+      }),
+    seed: pinnedAt("pr-1-v0"),
+    check: (run) => Effect.sync(() => expect(run.labels(1)).toEqual([FAILED])),
+    gap: ejectedReadAsCancelled([1]),
+  },
+  {
     name: "aLayerJoinsAndLeavesAStandingStack",
     make: () => {
       const run = Run.new(
@@ -696,6 +855,11 @@ const outcome = (run: Run) =>
         label: string;
         head_sha: string;
       }>`SELECT pr, label, head_sha FROM label_heads ORDER BY pr, label`).map((m) => ({ ...m })),
+      // Every fork PR's wait for its pin: its start is what an eviction must keep.
+      forkWaits: (yield* (yield* SqlClient.SqlClient)<{
+        pr: number;
+        since: number;
+      }>`SELECT pr, since FROM fork_waits ORDER BY pr`).map((w) => ({ ...w })),
       // Every job row, started or not: one written outside its commit shows as one more.
       jobs: (yield* (yield* SqlClient.SqlClient)<{
         id: string;

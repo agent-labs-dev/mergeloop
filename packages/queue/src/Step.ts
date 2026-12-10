@@ -52,6 +52,11 @@ export class Pending {
   private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
   private readonly ops: Array<Op> = [];
   private readonly merges: Array<readonly [PrNumber, number]> = [];
+  private readonly waits: Array<
+    | { readonly kind: "start"; readonly pr: PrNumber; readonly since: number }
+    | { readonly kind: "end"; readonly pr: PrNumber }
+    | { readonly kind: "keep"; readonly labeled: ReadonlyArray<PrNumber> }
+  > = [];
   private mergesBefore: Option.Option<number> = Option.none();
   private limit = 0;
   private stickyBefore: Option.Option<number> = Option.none();
@@ -96,6 +101,26 @@ export class Pending {
   readonly run = (trunk: string): Effect.Effect<Option.Option<unknown>, StoreError, QueueStore> => {
     if (this.runs.has(trunk)) return Effect.succeed(Option.fromNullishOr(this.runs.get(trunk)));
     return Effect.flatMap(QueueStore, (q) => q.run(trunk));
+  };
+
+  /** Since when the queue has waited for fork PR `pr`'s pin, with the step's own writes. */
+  readonly forkWait = (
+    pr: PrNumber,
+  ): Effect.Effect<Option.Option<number>, StoreError, QueueStore> => {
+    const waits = this.waits;
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.forkWait(pr)),
+      (stored) => {
+        let since = stored;
+        for (const w of waits) {
+          if (w.kind === "start" && w.pr === pr && Option.isNone(since))
+            since = Option.some(w.since);
+          else if (w.kind === "end" && w.pr === pr) since = Option.none();
+          else if (w.kind === "keep" && !w.labeled.includes(pr)) since = Option.none();
+        }
+        return since;
+      },
+    );
   };
 
   /** The job `id` as the store has it: the step's own job writes are not read back. */
@@ -159,6 +184,17 @@ export class Pending {
   write(op: Op): void {
     this.ops.push(op);
   }
+  /** The queue waits for fork PR `pr`'s pin from `since`, unless it waits already. */
+  startForkWait(pr: PrNumber, since: number): void {
+    this.waits.push({ kind: "start", pr, since });
+  }
+  endForkWait(pr: PrNumber): void {
+    this.waits.push({ kind: "end", pr });
+  }
+  /** Ends the waits of the PRs no longer labeled: a new label waits afresh. */
+  keepForkWaits(labeled: ReadonlyArray<PrNumber>): void {
+    this.waits.push({ kind: "keep", labeled });
+  }
   /** The queue merged `pr`: no read takes it in a lane before `until`. */
   rememberMerged(pr: PrNumber, until: number): void {
     this.merges.push([pr, until]);
@@ -212,6 +248,7 @@ export class Pending {
     this.labelHeads.push(...other.labelHeads);
     this.ops.push(...other.ops);
     this.merges.push(...other.merges);
+    this.waits.push(...other.waits);
     this.limit = Math.max(this.limit, other.limit);
     this.arms.push(...other.arms);
     this.jobs.push(...other.jobs);
@@ -289,6 +326,11 @@ export class Pending {
           // A status comment shows its last write only: one GitHub refused gives way to the next.
           for (const op of self.ops) {
             yield* q.enqueue({ pr: op.pr, op, replaces: "comment" }, self.now);
+          }
+          for (const w of self.waits) {
+            if (w.kind === "start") yield* q.startForkWait(w.pr, w.since);
+            else if (w.kind === "end") yield* q.endForkWait(w.pr);
+            else yield* q.keepForkWaits(w.labeled);
           }
           for (const [pr, until] of self.merges) yield* q.rememberMerged(pr, until);
           if (Option.isSome(self.mergesBefore)) yield* q.forgetMerged(self.mergesBefore.value);

@@ -38,6 +38,7 @@ describe("Migrations", () => {
       expect(tables.map((t) => t.name)).toEqual([
         "events",
         "exits",
+        "fork_waits",
         "gh_prs",
         "gh_repo",
         "gh_repo_reads",

@@ -89,6 +89,7 @@ export const TABLE_COLUMNS = {
   jobs: ["id", "trunk", "pr", "spec", "started_at", "deadline", "started", "result", "finished_at"],
   outbox: ["seq", "pr", "op", "replaces", "attempts", "next_at", "at"],
   merged_recently: ["pr", "until"],
+  fork_waits: ["pr", "since"],
   job_errors: ["trunk", "pr", "since"],
   sticky_comments: ["pr", "comment_id"],
 } as const;

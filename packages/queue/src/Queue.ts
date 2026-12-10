@@ -15,7 +15,7 @@
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
-import type { RepoName } from "@mergeloop/core";
+import type { PrNumber, RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -100,6 +100,17 @@ export class Queue extends Context.Service<
      * poll reads now, as the Rust's `Wakers` cut the waits short.
      */
     readonly wake: Effect.Effect<void, StoreError>;
+    /**
+     * A person put `label` on fork PR `pr` at `head`, as GitHub's `labeled` webhook tells: the
+     * head a maintainer queued, Rust's `set_label_head` from `webhook.rs`. Recorded in one
+     * transaction, with a wakeup; no call to GitHub. The server calls it for a fork PR only. A
+     * label named as a retry mark is not recorded: no pin is ever read or cleared as a mark.
+     */
+    readonly labeled: (
+      pr: PrNumber,
+      label: string,
+      head: string,
+    ) => Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
@@ -281,6 +292,16 @@ export class Queue extends Context.Service<
           wake: Effect.flatMap(Clock.currentTimeMillis, (now) =>
             store.transaction(q.armBy(WAKE, now)),
           ),
+          labeled: (pr, label, head) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              store.transaction(
+                Effect.gen(function* () {
+                  if (!label.startsWith("retry-checks:"))
+                    yield* store.setLabelHead(pr, label, head);
+                  yield* q.armBy(WAKE, now);
+                }),
+              ),
+            ),
           jobFinished: (id, result) =>
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;

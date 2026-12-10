@@ -309,13 +309,14 @@ describe("mutants", () => {
       new Fake((s) => {
         s.addBranch("release");
         s.config = Option.some("version: 1\nbranches: [release]\n");
-        // A fork PR, which this slice has not ported: `main` fails every tick.
+        // A batch, which this slice has not ported: `main` fails every tick.
         s.addPr(3);
-        s.pr(3).isCrossRepository = true;
+        s.addPr(4);
         s.addPr(2);
         s.retarget(2, "release");
       }),
     );
+    run.settings = { ...run.settings, batch_size: 2 };
     let limitedAt = -1;
     const calls = timed(run, (at, name) => {
       if (name === "branchSha" && limitedAt < 0) {

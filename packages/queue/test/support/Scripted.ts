@@ -28,6 +28,8 @@ export class Scripted {
   /** The model provider will not run the rebase's agent. */
   unavailable: string | undefined;
   readonly fixes: Array<Array<string>> = [];
+  /** Each head a job published, and the head it published it from. */
+  readonly publishedFrom = new Map<string, string>();
   fixWorks = true;
   fixFails: string | undefined;
   fixGivesUp: string | undefined;
@@ -92,6 +94,30 @@ export class Scripted {
     if (this.unavailable !== undefined) {
       return { kind: "error", reason: this.unavailable, agentUnavailable: this.unavailable };
     }
+    const [only] = job.layers;
+    const fork = !job.stacked && only !== undefined && only.isCrossRepository;
+    // Rust's `rebase_and_publish`: a fork's author may have pushed since the queue checked its pin.
+    if (fork && s.head(only.number) !== only.headRefOid) return event({ kind: "HeadMoved" });
+    if (fork && this.conflictsOn.includes(job.number)) {
+      return event({
+        kind: "RebaseFailed",
+        reason: `a conflict. MergeLoop runs no agent on a PR from a fork, so rebase it onto \`${job.trunk}\` yourself`,
+        heads: this.gh.fetched(layers),
+      });
+    }
+    // Rust's `publish_to_fork`: GitHub refuses the push unless the author allows edits. The script
+    // publishes a fork on the trunk as the Rust's fake does: only one behind needs the push.
+    if (
+      fork &&
+      s.behind.includes(only.headRefOid) &&
+      !(s.prs.get(only.number)?.maintainerCanModify ?? false)
+    ) {
+      return {
+        kind: "error",
+        reason: "publishing to the fork failed: permission denied",
+        agentUnavailable: null,
+      };
+    }
     if (this.conflictsOn.includes(job.number)) {
       return conflicts === "resolve"
         ? event({
@@ -109,7 +135,10 @@ export class Scripted {
     let head = "";
     for (const pr of job.layers) {
       head = `${pr.headRefName}-r${n}`;
+      this.publishedFrom.set(head, pr.headRefOid);
       s.push(pr.number, head);
+      // Rust's `publish_to_fork` waits for the pull ref to show its push.
+      if (fork) s.stalePullRefs.delete(pr.number);
     }
     return event({ kind: "Rebased", head, base: s.trunkOf(job.trunk) });
   }

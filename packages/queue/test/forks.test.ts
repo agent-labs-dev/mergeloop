@@ -1,0 +1,674 @@
+// A fork PR, beyond the Rust's own tests: it merges only at a head a maintainer queued, whatever
+// order the labeled webhook and the polls come in, and its labels follow a same-repo PR's rules.
+// Each sequence says what the Rust does with it. The ones where the Rust is exploitable are
+// `fails` tests: they assert what should hold, and fail as the Rust does.
+import { describe, expect, it } from "@effect/vitest";
+import { Lane } from "@mergeloop/core";
+import { Loop, Queue, type StepFailed } from "@mergeloop/queue";
+import { QueueStore, RepoStore } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
+import { FAILED, Fake, type State, TRIGGER } from "./support/FakeGitHub.ts";
+import { type Env, Run } from "./support/Run.ts";
+
+const MIN = 60_000;
+const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
+const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
+const wake = Effect.flatMap(Queue, (q) => q.wake);
+
+function fork(s: State) {
+  s.required = ["ci"];
+  s.addForkPr(1);
+}
+
+/** Its head behind the trunk, with a failed check: only a rebase gets it merged. */
+function behindAndFailing(s: State) {
+  s.behind.push("pr-1-v0");
+  s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+}
+
+/** GitHub delivers webhooks to this MergeLoop. */
+function webhooks(run: Run): Run {
+  run.config = { ...run.config, webhooks: true };
+  return run;
+}
+
+/**
+ * The heads a maintainer queued that PR `n`'s merges came from: each merged head traced back
+ * through the queue's own publishes.
+ */
+function mergedFrom(run: Run, n: number): Array<string> {
+  return run.gh.state.mergedHeads
+    .filter(([m]) => m === n)
+    .map(([, head]) => {
+      let h = head;
+      for (;;) {
+        const from = run.rebase.publishedFrom.get(h);
+        if (from === undefined) return h;
+        h = from;
+      }
+    });
+}
+
+/** The author pushes `head` to the fork. */
+const push = (run: Run, head: string) => run.gh.state.push(1, head);
+
+describe("a fork PR merges only at a head a maintainer queued", () => {
+  // Rust: the webhook's head is the pin; the poll finds the head at it and queues it.
+  it.effect("theWebhookBeforeThePollPinsTheHead", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+
+  // Rust: the poll waits for the webhook; it joins once the webhook comes.
+  it.effect("aPollBeforeTheWebhookWaitsForIt", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([]);
+        yield* TestClock.adjust(MIN);
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+
+  // Rust: the same; and a webhook delivered twice records the same head twice.
+  it.effect("aWebhookDeliveredTwicePinsTheSameHead", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+
+  // Rust: without the webhook it waits `PIN_WAIT`, then drops the PR as unpinned.
+  it.effect("aLostWebhookLeavesThePrUnqueued", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT - 1);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual([]);
+        yield* TestClock.adjust(1);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.labels(1)).toEqual([]);
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: the pin is the trigger label's; another label's webhook pins nothing.
+  it.effect("aWebhookForAnotherLabelPinsNothing", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0", "bug");
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([]);
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: a label named as a retry mark overwrites the mark, the two sharing a key. Here neither
+  // is ever read or written as the other.
+  it.effect("aLabelNamedAsARetryMarkIsNoPinAndLeavesTheMark", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        const mark = `retry-checks:${FAILED}`;
+        yield* store.transaction(store.setLabelHead(1, mark, "judged"));
+        yield* run.labeled(1, "pr-1-v0", mark);
+        expect(yield* store.labelHead(1, mark)).toEqual(Option.some("judged"));
+      }),
+    );
+  });
+
+  // Rust: the pin is the head at the label; a push before the first read leaves the pull ref past
+  // it, and after `PIN_WAIT` the PR is dropped as pushed.
+  it.effect("aPushBetweenTheLabelAndTheFirstReadIsNeverQueued", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-evil");
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        expect(run.lastComment()).toContain("after its label went on");
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: the pull ref lagging the push shows the pinned head: the PR joins at it, and the job
+  // finds the push on its first read of the pull ref.
+  it.effect("aPushThePullRefLagsIsFoundBeforeTheMerge", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.pullRefLagReads = 1;
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-evil");
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toContain("pushed");
+        expect(run.labels(1)).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: a force-push back to the pin before the first read: the head is the one queued.
+  it.effect("aForcePushBackToThePinBeforeTheFirstReadMergesThePin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-evil");
+        push(run, "pr-1-v0");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+
+  // Rust: a push once queued drops it, at the next read; a force-push back after is too late.
+  it.effect("aForcePushBackAfterTheDropDoesNotQueueItAgain", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.checks.set("ci", "Pending");
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.andThen((s) => s.push(1, "pr-1-evil"));
+        yield* run.drain();
+        expect(yield* run.kinds(1)).toContain("pushed");
+        push(run, "pr-1-v0");
+        run.gh.state.checks.set("ci", "Passed");
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: dropped, then labeled again at the new head: the new webhook pins it, and it merges.
+  it.effect("aPrLabeledAgainAfterItsDropMergesAtTheNewHead", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-v1");
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v1");
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v1"]);
+      }),
+    );
+  });
+
+  // Rust: a late delivery of an earlier labeling overwrites the newer pin. It merges nothing
+  // unqueued: the PR waits, then leaves as pushed.
+  it.effect("anEarlierLabelingsLateWebhookOverwritesTheNewerPin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        push(run, "pr-1-v1");
+        yield* run.labeled(1, "pr-1-v1");
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust's, exploitable: the pin outlives the label. A maintainer takes the PR out at v0; the
+  // author pushes v1, the maintainer queues v1, its webhook late; the author force-pushes v0 back:
+  // the poll finds the head at the stale pin and queues v0, which the maintainer took out.
+  it.effect.fails("aStalePinKeptAfterTheLabelCameOffQueuesTheHeadTakenOut", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.tick();
+        // The maintainer takes it out at v0.
+        run.gh.state.pr(1).labels = [];
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(yield* run.lane()).toEqual([]);
+        // The author pushes v1, which the maintainer queues; its webhook is late.
+        push(run, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        // The author puts v0 back before the poll.
+        push(run, "pr-1-v0");
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        yield* run.labeled(1, "pr-1-v1");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).not.toContain("pr-1-v0");
+      }),
+    );
+  });
+
+  // Rust's, exploitable: the same after the queue dropped the PR for a push. The head queued
+  // before the drop is still accepted after it, by a re-label whose webhook never comes.
+  it.effect.fails("aHeadQueuedBeforeADropIsStillAcceptedAfterIt", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-v1");
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        // Labeled again at v1, its webhook lost; the author puts v0 back.
+        run.gh.state.pr(1).labels = [TRIGGER];
+        push(run, "pr-1-v0");
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+});
+
+describe("a fork PR queued before forks were pinned", () => {
+  // Rust's `fork_pin`: an entry with no heads takes the head it has, whatever was pushed since it
+  // was queued. Exploitable as the Rust's, for the lanes carried over from it.
+  it.effect("takesTheHeadItHasAtItsNextRead", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        const [lane] = Lane.sync(Lane.emptyLane, [
+          {
+            number: 1,
+            priority: false,
+            hold: Option.none(),
+            summary: Lane.emptyPrSummary,
+            layers: [],
+            pin: Option.none(),
+            labeled: [],
+          },
+        ]);
+        yield* store.transaction(store.saveLane("main", lane));
+        push(run, "pr-1-pushed-since");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-pushed-since"]);
+      }),
+    );
+  });
+});
+
+describe("without webhooks", () => {
+  // Rust: the pin is the head at first sight; a push between the label and the first poll is
+  // queued. Nothing tells the label's head without the webhook.
+  it.effect("aForkPrIsPinnedAtTheHeadTheFirstPollSees", () => {
+    const run = Run.new(new Fake(fork));
+    return against(
+      run,
+      Effect.gen(function* () {
+        push(run, "pr-1-pushed-before-the-poll");
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-pushed-before-the-poll"]);
+      }),
+    );
+  });
+
+  // Rust: a recorded pin counts with webhooks off too.
+  it.effect("aRecordedPinStillCounts", () => {
+    const run = Run.new(new Fake(fork));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        push(run, "pr-1-v1");
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+});
+
+describe("the wait for a pin", () => {
+  // The Rust kept it in memory, so a restart started it again; here it is stored.
+  it.effect("startsAtTheFirstReadThatWaitsAndEndsWhenThePrJoins", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        yield* run.tick();
+        expect(yield* q.forkWait(1)).toEqual(Option.some(0));
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(yield* q.forkWait(1)).toEqual(Option.some(0));
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.tick();
+        expect(yield* q.forkWait(1)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  it.effect("endsWhenAReadFindsThePrNoLongerLabeled", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        yield* run.tick();
+        run.gh.state.pr(1).labels = [];
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(yield* q.forkWait(1)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  it.effect("endsWhenThePrIsDropped", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(yield* q.forkWait(1)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // An eviction between two reads keeps the wait's start: it runs out `PIN_WAIT` after the first.
+  it.effect("survivesAnEviction", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT / 2);
+        // The next read is cut at its commit, and replayed.
+        run.commitFault = run.commits + 1;
+        yield* run.tick();
+        expect(run.evictions).toBeGreaterThan(0);
+        yield* TestClock.adjust(PIN_WAIT / 2);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+      }),
+    );
+  });
+});
+
+describe("a fork PR's rules", () => {
+  // Rust: a failed fork PR is never queued again by a push: `requeue` skips it.
+  it.effect("aPushToAnEjectedForkPrNeverQueuesItAgain", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        fork(s);
+        behindAndFailing(s);
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.labels(1)).toEqual([FAILED]);
+        push(run, "pr-1-v1");
+        run.gh.state.checksOn.set("pr-1-v1", new Map([["ci", "Passed"]]));
+        for (let i = 0; i < 3; i++) {
+          yield* TestClock.adjust(10 * MIN);
+          yield* run.tick();
+        }
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(yield* run.kinds(1)).not.toContain("requeued");
+      }),
+    );
+  });
+
+  // Rust: a fork's ejection for its checks is a same-repo PR's, fixes off: the same label writes,
+  // in the same order, the same retry mark and the same words.
+  it.effect("aForkEjectedForItsChecksWritesAsASameRepoPrDoes", () => {
+    const ejected = (forked: boolean) =>
+      Effect.gen(function* () {
+        const run = Run.new(
+          new Fake((s) => {
+            s.required = ["ci"];
+            if (forked) s.addForkPr(1);
+            else s.addPr(1);
+            behindAndFailing(s);
+            s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+          }),
+        );
+        run.settings = { ...run.settings, fix_ci: { ...run.settings.fix_ci, enabled: false } };
+        return yield* against(
+          run,
+          Effect.gen(function* () {
+            yield* run.drain();
+            const store = yield* RepoStore;
+            const labels = run.gh.log
+              .filter(([name]) => name === "addLabel" || name === "removeLabel")
+              .map(([name, , label]) => [name, label]);
+            return {
+              labels,
+              mark: yield* store.labelHead(1, `retry-checks:${FAILED}`),
+              said: run.lastComment(),
+              kinds: yield* run.kinds(1),
+            };
+          }),
+        );
+      });
+    return Effect.gen(function* () {
+      const same = yield* ejected(false);
+      expect(same.kinds).toContain("ejected");
+      expect(yield* ejected(true)).toEqual(same);
+    });
+  });
+
+  // Rust: a fork PR's job runs no agent, and is asked to fix nothing.
+  it.effect("aForkPrsJobKnowsItIsAForkAndHasNoFixBudget", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        fork(s);
+        behindAndFailing(s);
+      }),
+    );
+    run.rebase.conflictsOn = [1];
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.rebase.fixes).toEqual([]);
+        expect(run.lastComment()).toContain("MergeLoop runs no agent on a PR from a fork");
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+    );
+  });
+
+  // The fork ejection in a sync: a refusal sets the fork aside for the tick, and the trunk goes
+  // on; the next tick ejects it. The Rust failed the tick.
+  it.effect("aForkEjectionGitHubRefusesSetsTheForkAsideAndTheTrunkGoesOn", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        fork(s);
+        s.pr(1).headRepository = Option.some({
+          nameWithOwner: "org/r",
+          owner: { kind: "Organization" },
+        });
+        s.behind.push("pr-1-v0");
+        s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+        s.addPr(2);
+        s.failNext = ["addLabel"];
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        yield* run.drain();
+        expect(run.merged()).toEqual([2]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("a fork that an organization owns");
+      }),
+    );
+  });
+
+  // The same for a drop: GitHub refusing its label sets the fork aside, the trunk goes on.
+  it.effect("aDropGitHubRefusesSetsTheForkAsideAndTheTrunkGoesOn", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.addPr(2);
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        run.gh.state.failingLabelRemovals = 1;
+        yield* run.tick();
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        yield* run.drain();
+        expect(run.merged()).toEqual([2]);
+        expect(yield* run.kinds(1)).toContain("unpinned");
+        expect(run.labels(1)).toEqual([]);
+      }),
+    );
+  });
+
+  // The tick syncs a running trunk's other entries: it drops a fork pushed to, and the job goes on.
+  it.effect("aForkPushedWhileAnotherRunsIsDroppedByATickAndTheJobGoesOn", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.addPr(1);
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
+        s.addForkPr(3);
+      }),
+    );
+    run.at(MIN, (s) => s.push(3, "pr-3-evil"));
+    run.at(10 * MIN, (s) => {
+      s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* run.alarms(() => run.merged().length > 0, 2_000);
+        expect(run.merged()).toEqual([1]);
+        const removed = run.gh.log.findIndex(([name, n]) => name === "removeLabel" && n === 3);
+        const merged = run.gh.log.findIndex(([name]) => name === "merge");
+        expect(removed).toBeGreaterThanOrEqual(0);
+        expect(removed).toBeLessThan(merged);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(3)).toContain("pushed");
+        expect(run.labels(3)).toEqual([]);
+      }),
+    );
+  });
+
+  // Rust: an author who turns edits off between the hold and the push fails the job's publish,
+  // an error outside the PR: the job runs again, and the next pass holds it.
+  it.effect("aRebaseTheQueueMayNotPushToTheForkHoldsItAtTheNextPass", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        fork(s);
+        s.behind.push("pr-1-v0");
+        s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        // Edits go off once the job has decided to rebase, before its push.
+        run.rebase.custom = (job, gh) => {
+          gh.state.pr(1).maintainerCanModify = false;
+          run.rebase.custom = undefined;
+          return { result: run.rebase.rebase(job, "leave") };
+        };
+        const failed = yield* run.tryTick();
+        const error = Result.isFailure(failed) ? (failed.failure as StepFailed).failure : undefined;
+        expect(error?._tag).toBe("JobFailed");
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, 'Held(ForkEditsOff { trunk: "main" })']]);
+        expect(run.merged()).toEqual([]);
+        run.gh.state.pr(1).maintainerCanModify = true;
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+});

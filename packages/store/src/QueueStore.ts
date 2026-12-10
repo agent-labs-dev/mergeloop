@@ -189,6 +189,13 @@ export class QueueStore extends Context.Service<
      */
     readonly pruneStickyComments: (before: number) => Effect.Effect<number, StoreError>;
 
+    /** Since when the queue has waited for fork PR `pr`'s pin, if it has. */
+    readonly forkWait: (pr: number) => Effect.Effect<Option.Option<number>, StoreError>;
+    /** The queue waits for fork PR `pr`'s pin from `since`, unless it waits already. */
+    readonly startForkWait: (pr: number, since: number) => Effect.Effect<void, StoreError>;
+    readonly endForkWait: (pr: number) => Effect.Effect<void, StoreError>;
+    /** Ends the waits of every PR but those of `labeled`: how many. */
+    readonly keepForkWaits: (labeled: ReadonlyArray<number>) => Effect.Effect<number, StoreError>;
     /** The queue merged PR `pr`: no read takes it in a lane before `until`. */
     readonly rememberMerged: (pr: number, until: number) => Effect.Effect<void, StoreError>;
     /** The PRs the queue merged that no read takes in at `now`. */
@@ -399,6 +406,29 @@ export class QueueStore extends Context.Service<
             wrap("prune sticky comments"),
           ),
 
+        forkWait: (pr) =>
+          sql<{ since: number }>`SELECT since FROM fork_waits WHERE pr = ${pr}`.pipe(
+            Effect.map((rows) => option(rows[0]?.since)),
+            wrap("read a fork's wait"),
+          ),
+        startForkWait: (pr, since) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr, since });
+            yield* sql`INSERT INTO fork_waits (pr, since) VALUES (${pr}, ${since})
+              ON CONFLICT (pr) DO NOTHING`;
+          }).pipe(wrap("start a fork's wait")),
+        endForkWait: (pr) =>
+          sql`DELETE FROM fork_waits WHERE pr = ${pr}`.pipe(
+            Effect.asVoid,
+            wrap("end a fork's wait"),
+          ),
+        keepForkWaits: (labeled) =>
+          sql<{ pr: number }>`DELETE FROM fork_waits
+            WHERE pr NOT IN (SELECT value FROM json_each(${JSON.stringify(labeled)}))
+            RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("keep the labeled forks' waits"),
+          ),
         rememberMerged: (pr, until) =>
           Effect.gen(function* () {
             yield* naturals({ pr, until });

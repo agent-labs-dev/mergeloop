@@ -12,6 +12,11 @@ export interface LayerSpec {
   readonly number: PrNumber;
   readonly headRefName: string;
   readonly headRefOid: string;
+  /**
+   * A fork PR's: its head is its pull ref, `refs/pull/{number}/head`, and its job gets no agent,
+   * as its code could read the agent's key; a conflict fails the job.
+   */
+  readonly isCrossRepository: boolean;
 }
 
 /**

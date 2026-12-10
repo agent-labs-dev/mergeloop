@@ -1,13 +1,11 @@
 // A tool call as a call of its route: `request` and `answer` of `crates/web/src/mcp.rs`. The path
 // parameters come from their arguments, and the others are the query of a GET, or the JSON body
-// of anything else. The route's answer is the tool's: its text, or its refusal with its status,
+// of anything else, handed to the route already separated (`RouteInput`), never as a URL. The route's answer is the tool's: its text, or its refusal with its status,
 // the refusal's kind and how long to wait.
 import type { Tool } from "@mergeloop/api";
 import * as Errors from "@mergeloop/api/errors";
-import { percentEncode } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { HttpClientRequest } from "effect/http";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as Option from "effect/Option";
 import { keysOf, stringify } from "./Json.ts";
@@ -30,8 +28,22 @@ const isObject = (u: unknown): u is Record<string, unknown> =>
   typeof u === "object" && u !== null && !Array.isArray(u);
 
 /**
- * The route's request for a call of `tool` with `args`, as `bearer`. The workspace of a call that
- * names a repo and no workspace is `workspaceOf` the repo.
+ * A tool call's input to its route, already separated: the path's parameters by name, the query
+ * of a GET, the JSON body of anything else. Nothing here is parsed as a URL or matched by a
+ * router: `Dispatch` runs this endpoint, and only it, with exactly these.
+ */
+export interface RouteInput {
+  readonly endpoint: HttpApiEndpoint.Top;
+  readonly params: Readonly<Record<string, string>>;
+  readonly query: Readonly<Record<string, string>>;
+  /** The JSON body, as serde_json writes the arguments; none for a GET. */
+  readonly body: string | undefined;
+  readonly authorization: string;
+}
+
+/**
+ * `request` of `mcp.rs`: the route's input for a call of `tool` with `input`, as `bearer`. The
+ * workspace of a call that names a repo and no workspace is `workspaceOf` the repo.
  */
 export const toolRequest = (
   endpoint: HttpApiEndpoint.Top,
@@ -39,7 +51,7 @@ export const toolRequest = (
   input: unknown,
   bearer: string,
   workspaceOf: (repo: RepoName) => Effect.Effect<number, ApiError>,
-): Effect.Effect<HttpClientRequest.HttpClientRequest, ApiError> =>
+): Effect.Effect<RouteInput, ApiError> =>
   Effect.gen(function* () {
     if (!isObject(input)) return yield* bad("Bad arguments: not an object.");
     const args = new Map(Object.entries(input));
@@ -68,37 +80,33 @@ export const toolRequest = (
       repo = typeof given === "string" ? RepoName.parse(given) : Option.none();
       if (Option.isNone(repo)) return yield* bad("`repo` must be owner/name.");
     }
-    let url = endpoint.path;
+    const params: Record<string, string> = {};
     for (const p of path) {
       if (p.param === "id" && Option.isSome(repo) && !args.has("workspace")) {
-        const id = yield* workspaceOf(repo.value);
-        url = url.replace(":id", percentEncode(String(id)));
+        params.id = String(yield* workspaceOf(repo.value));
         continue;
       }
       if (p.param === "owner" && Option.isSome(repo)) {
         args.delete("repo");
-        url = url.replace(":owner/:name", `${repo.value.owner}/${repo.value.name}`);
+        params.owner = repo.value.owner;
+        params.name = repo.value.name;
         continue;
       }
-      const value = yield* scalar(p.name, args.get(p.name));
+      params[p.param] = yield* scalar(p.name, args.get(p.name));
       args.delete(p.name);
-      url = url.replace(`:${p.param}`, percentEncode(value));
     }
-    const headers = { authorization: `Bearer ${bearer}` };
+    const authorization = `Bearer ${bearer}`;
     if (endpoint.method === "GET") {
-      const query: Array<string> = [];
-      for (const k of keysOf(Object.fromEntries(args))) {
-        query.push(`${k}=${percentEncode(yield* scalar(k, args.get(k)))}`);
-      }
-      if (query.length > 0) url = `${url}?${query.join("&")}`;
-      return HttpClientRequest.get(`http://mergeloop${url}`, { headers });
+      const query: Record<string, string> = {};
+      for (const k of keysOf(Object.fromEntries(args))) query[k] = yield* scalar(k, args.get(k));
+      return { endpoint, params, query, body: undefined, authorization };
     }
     const body =
       tool.body === undefined ? Object.fromEntries(args) : (args.get(tool.body.name) ?? null);
-    return HttpClientRequest.make(endpoint.method as "POST")(`http://mergeloop${url}`, {
-      headers,
-    }).pipe(HttpClientRequest.bodyText(stringify(body), "application/json"));
+    return { endpoint, params, query: {}, body: stringify(body), authorization };
   });
+
+const U64_MAX = 18_446_744_073_709_551_615n;
 
 /** `ApiError` as a tool call meets it: a route's refusal keeps its status and text as they were. */
 export type CallError =
@@ -115,8 +123,10 @@ export type CallError =
 /** An `ApiError` met before the route answered: building its request. */
 export const callError = (e: ApiError): CallError => {
   if (e._tag === "Internal") return { _tag: "Internal" };
-  if (e._tag === "Unavailable") return { _tag: "Limited", secs: e.retryAfterSecs, text: e.message };
-  if (e.refusal !== undefined) {
+  if (e._tag === "Unavailable" && e.retryAfterSecs !== undefined) {
+    return { _tag: "Limited", secs: e.retryAfterSecs, text: e.message };
+  }
+  if ("refusal" in e && e.refusal !== undefined) {
     return {
       _tag: "Refused",
       refusal: e.refusal,
@@ -149,9 +159,10 @@ export const fromRoute = (answer: RouteAnswer): Effect.Effect<string, CallError>
       text: answer.text,
     });
   }
+  // `retry_after`: the header as `u64::from_str` reads it, trimmed, a leading `+` allowed.
   const secs = answer.status === 503 ? answer.retryAfter?.trim() : undefined;
-  if (secs !== undefined && /^[0-9]+$/.test(secs)) {
-    return Effect.fail({ _tag: "Limited", secs: Number(secs), text: answer.text });
+  if (secs !== undefined && /^\+?[0-9]+$/.test(secs) && BigInt(secs) <= U64_MAX) {
+    return Effect.fail({ _tag: "Limited", secs: Number(BigInt(secs)), text: answer.text });
   }
   return Effect.fail({ _tag: "Status", status: answer.status, text: answer.text });
 };

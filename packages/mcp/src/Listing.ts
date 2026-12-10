@@ -77,7 +77,11 @@ const fieldsOf = (
   readonly ast: SchemaAST.AST;
   readonly optional: boolean;
 }> => {
-  const ast = SchemaAST.toType(schema);
+  const type = SchemaAST.toType(schema);
+  // A body the route may go without, as `Option<Json<…>>`: its fields are still the arguments.
+  const ast = SchemaAST.isUnion(type)
+    ? (type.types.find((t) => !SchemaAST.isUndefined(t)) ?? type)
+    : type;
   if (!SchemaAST.isObjects(ast)) throw new Error(`not a struct: ${ast._tag}`);
   return ast.propertySignatures.map((p) => ({
     name: String(p.name),
@@ -113,11 +117,13 @@ export const ownArgs = (endpoint: HttpApiEndpoint.Top, tool: Tool): ReadonlyArra
     ];
   }
   if (own === undefined) return [];
-  return fieldsOf(own).map((f) => {
-    const description = tool.args[f.name];
-    if (description === undefined) throw new Error(`${tool.name}: no description of ${f.name}`);
-    return { name: f.name, schema: argType(f.ast), description, required: !f.optional };
-  });
+  return fieldsOf(own)
+    .filter((f) => !tool.unlisted.includes(f.name))
+    .map((f) => {
+      const description = tool.args[f.name];
+      if (description === undefined) throw new Error(`${tool.name}: no description of ${f.name}`);
+      return { name: f.name, schema: argType(f.ast), description, required: !f.optional };
+    });
 };
 
 /** Every argument of the tool: the path's, then its own. */

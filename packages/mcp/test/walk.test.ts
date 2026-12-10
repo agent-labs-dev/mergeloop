@@ -183,6 +183,17 @@ describe("calls", () => {
           expect(params, tool.name).toEqual(expected);
           // The others, in the query or the body: exactly the arguments the route takes.
           const own = ownArgs(endpoint, tool, args);
+          // The route was handed exactly these, and no path argument besides: a GET's query as
+          // strings, anything else's body as serde_json writes the object.
+          if (endpoint.method === "GET") {
+            expect(call?.rawQuery, tool.name).toEqual(
+              Object.fromEntries(Object.entries(own).map(([k, v]) => [k, String(v)])),
+            );
+          } else {
+            expect(call?.rawBody, tool.name).toBe(
+              stringify(tool.body === undefined ? own : own[tool.body.name]),
+            );
+          }
           const got = endpoint.method === "GET" ? call?.query : call?.payload;
           if (tool.body !== undefined) {
             expect(got, tool.name).toEqual(own[tool.body.name]);
@@ -192,6 +203,44 @@ describe("calls", () => {
             expect(got, tool.name).toEqual(own);
           }
         }
+      }),
+    );
+  });
+
+  it.effect("everyRequiredArgumentLeftOutIsNamedAndNoRouteRuns", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        let checked = 0;
+        for (const { endpoint, tool } of TOOLS) {
+          const route = rustRouteOf(endpoint);
+          const required = (
+            rustListing(route) as { readonly inputSchema: { readonly required: string[] } }
+          ).inputSchema.required;
+          for (const name of required) {
+            const args = argumentsOf(route);
+            delete args[name];
+            a.calls.length = 0;
+            const r = resultOf((yield* a.fetch(toolCall(tool.name, args))).text).result;
+            expect([r.isError, r.content[0]?.text], `${tool.name} without ${name}`).toEqual([
+              true,
+              `Bad arguments: missing field \`${name}\`.`,
+            ]);
+            expect(a.calls, tool.name).toEqual([]);
+            checked++;
+          }
+        }
+        // Every required argument of every tool, as the Rust's listing has them: 71.
+        expect(checked).toBe(
+          ROUTES.flatMap((r) =>
+            r.agent._tag === "Tool"
+              ? (rustListing(r) as { readonly inputSchema: { readonly required: string[] } })
+                  .inputSchema.required
+              : [],
+          ).length,
+        );
+        expect(checked).toBe(71);
       }),
     );
   });

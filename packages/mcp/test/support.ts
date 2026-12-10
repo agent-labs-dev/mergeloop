@@ -3,8 +3,8 @@
 // faked, the clock at `T0`. A group's port is a spy unless the test gives it one: each route
 // answers `spied`, and the spy keeps what it decoded.
 
-import { ApiErrors } from "@mergeloop/api/errors";
-import { type GroupName, HandlersLive, notImplemented, PORTS } from "@mergeloop/api/handlers";
+import { ApiErrors, Body } from "@mergeloop/api/errors";
+import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as Effect from "effect/Effect";
@@ -18,7 +18,7 @@ import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { type Options, world } from "../../auth/test/support.ts";
-import { appWithoutMcp, Dispatch, layer as mcpLayer } from "../src/index.ts";
+import { McpAuth, serving } from "../src/index.ts";
 
 export { bearer, session, T0 } from "../../auth/test/support.ts";
 
@@ -30,6 +30,10 @@ export interface Spied {
   readonly query: unknown;
   readonly payload: unknown;
   readonly authorization: string | undefined;
+  /** The query as the route was handed it, before decoding. */
+  readonly rawQuery: unknown;
+  /** The body as the route was handed it, before decoding. */
+  readonly rawBody: string;
 }
 
 const platform = Layer.mergeAll(
@@ -55,7 +59,9 @@ const spyPort = (name: string, calls: Array<Spied>) =>
         readonly payload?: unknown;
         readonly request: HttpServerRequest.HttpServerRequest;
       }) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
+          const rawQuery = yield* HttpServerRequest.ParsedSearchParams;
+          const rawBody = yield* Effect.orDie(request.request.text);
           calls.push({
             group: name,
             endpoint: e.identifier,
@@ -63,6 +69,8 @@ const spyPort = (name: string, calls: Array<Spied>) =>
             query: request.query,
             payload: request.payload,
             authorization: request.request.headers.authorization,
+            rawQuery,
+            rawBody,
           });
           return HttpServerResponse.text("spied");
         }),
@@ -90,16 +98,10 @@ export const app = (options: AppOptions = {}) => {
           : (Layer.succeed(PORTS[n] as never, spyPort(n, calls) as never) as Layer.Layer<never>)),
     )
     .reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
-  const middlewares = Layer.mergeAll(ApiErrors.layer, CallerMiddleware.layer);
-  const dispatch = Dispatch.fromApp(appWithoutMcp).pipe(
-    Layer.provide(ports),
-    Layer.provide(middlewares),
-    Layer.provide(platform),
-  );
+  const middlewares = Layer.mergeAll(ApiErrors.layer, Body.layer, CallerMiddleware.layer);
   const routes = HttpApiBuilder.layer(RoutesApi).pipe(
-    Layer.provide(HandlersLive),
-    Layer.provide(mcpLayer({ version: "0.1.0" })),
-    Layer.provide(dispatch),
+    Layer.provide(serving({ version: "0.1.0" })),
+    Layer.provide(McpAuth.layer),
     Layer.provide(ports),
     Layer.provide(middlewares),
     Layer.provide(platform),

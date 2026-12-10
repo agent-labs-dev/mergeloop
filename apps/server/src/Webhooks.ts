@@ -196,10 +196,11 @@ const MAX_BLOCK = 1024 * 1024;
  * isolate's bound; joined once at the end. Interrupted or refused, it cancels the stream.
  *
  * A chunk of `SMALL_CHUNK` bytes or more is kept as it came. A smaller one is copied into a
- * block, and a full block is followed by one an eighth the size of what such chunks have
- * brought so far (at least `FIRST_BLOCK`, at most `MAX_BLOCK`). So what is held is what was
- * counted and a part more, whatever sizes it came in: a quarter at the very worst, one small
- * chunk between each two kept ones.
+ * block. A full block is kept whole, and followed by one an eighth the size of what such chunks
+ * have brought so far (at least `FIRST_BLOCK`, at most `MAX_BLOCK`). A block part full when a
+ * kept chunk comes gives up a copy of what it holds, no larger, and is filled again from its
+ * start: a view of it would keep the whole block alive for each few bytes. So what is held is
+ * what was counted and one block more, whatever sizes it came in and in whatever order.
  */
 export const readBody = (
   web: Request,
@@ -221,10 +222,16 @@ export const readBody = (
       let block: Uint8Array | undefined;
       let used = 0;
       let small = 0;
-      // The block's used part takes its place among the chunks, in the order the bytes came.
+      // What the block holds takes its place among the chunks, in the order the bytes came: the
+      // block itself when full, else a copy of its used part, the block kept to fill again.
       const seal = () => {
-        if (block !== undefined && used > 0) chunks.push(block.subarray(0, used));
-        block = undefined;
+        if (block === undefined || used === 0) return;
+        if (used === block.byteLength) {
+          chunks.push(block);
+          block = undefined;
+        } else {
+          chunks.push(block.slice(0, used));
+        }
         used = 0;
       };
       try {

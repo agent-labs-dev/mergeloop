@@ -1,0 +1,37 @@
+{
+  "name": "@mergeloop/server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project unit --project memory",
+    "test:dev": "vitest run --project dev"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/sql-d1": "4.2.1",
+    "@effect/sql-sqlite-do": "4.2.1",
+    "@mergeloop/api": "workspace:*",
+    "@mergeloop/auth": "workspace:*",
+    "@mergeloop/core": "workspace:*",
+    "@mergeloop/discovery": "workspace:*",
+    "@mergeloop/github": "workspace:*",
+    "@mergeloop/handlers": "workspace:*",
+    "@mergeloop/mcp": "workspace:*",
+    "@mergeloop/store": "workspace:*",
+    "@mergeloop/vault": "workspace:*",
+    "@mergeloop/webhooks": "workspace:*",
+    "@mergeloop/workspace": "workspace:*",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@alchemy.run/test": "2.0.0-beta.88",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@effect/platform-node": "4.2.1",
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "vitest": "^5.1.2"
+  }
+}

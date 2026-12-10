@@ -1,0 +1,212 @@
+// The Worker's bounded runs as the GitHub App: discovery's `drain` and `scan`, the webhooks'
+// `sweep`, each on a cron of its own, and the drain once more after a delivery that asked for a
+// reread (`Webhooks.ts`).
+//
+// Each scheduled run is one bounded run, within a time limit shorter than its schedule's
+// interval, and logged, its failure too: Alchemy's cron source swallows a failure, so a run
+// that is not logged here is not seen. Overlapping invocations are safe: `drain` and `scan` hold
+// discovery's lease (`Discovered.hold`), so a second finds it held and does nothing; the sweep
+// holds its own (`Redeliveries.hold`, `SWEEP_ONCE`), past its 4-minute limit and well under its
+// interval, and every write it makes carries it: two sweeps at once would each count a try of
+// the same delivery.
+//
+// Subrequests, worst case, each invocation against a Worker's 1,000:
+// - drain: `RUN_BUDGET` 400 to GitHub, `D1_BUDGET` 100 to D1, the App's credentials 1: 501.
+// - scan: `SCAN_BUDGET` 100 to GitHub; D1, `SCAN_PAGES + 3` and a first run's two for its App;
+//   the App's credentials 1: 156.
+// - sweep: its `RUN_BUDGET` 100 to GitHub, 48 to D1, its hold and release 2, the webhook secret
+//   and the App's credentials 2: 152.
+// - a delivery: the secret 1, its object 1, its asks 1 (`MAX_ASKS` a statement; a delivery asks
+//   for one), then the drain after it, 501: 504. At most one such drain runs in an isolate at a
+//   time, and none for a delivery its object had applied already.
+
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import { drain, drainHolding, RELEASE_MS, scan } from "@mergeloop/discovery";
+import { App, Hooks, Installations, User } from "@mergeloop/github";
+import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import { sweep } from "@mergeloop/webhooks";
+import { Redeliveries } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
+import type * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+
+/** A run could not start as the App: its credentials did not read, or its key did not import. */
+export class AppUnavailable extends Data.TaggedError("AppUnavailable")<{
+  readonly reason: string;
+}> {}
+
+const decodeCredentials = Schema.decodeUnknownEffect(Schema.fromJsonString(User.AppCredentials));
+
+/**
+ * `run`, as the App the vault keeps: `None`, logged, before the App exists. The credentials are
+ * read each run, as the vault's webhook secret is, so an App made or changed takes at once.
+ */
+export const asApp = <A, E, R>(run: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const vault = yield* Vault;
+    const stored = yield* Effect.mapError(
+      vault.get(Scope.instance, GITHUB_APP),
+      (e) => new AppUnavailable({ reason: `the vault: ${e._tag}` }),
+    );
+    if (Option.isNone(stored)) {
+      yield* Effect.logInfo("no GitHub App yet: nothing to run");
+      return Option.none<A>();
+    }
+    // The parse error would quote the JSON, which holds the App's secrets.
+    const creds = yield* Effect.mapError(
+      decodeCredentials(Redacted.value(stored.value.value)),
+      () => new AppUnavailable({ reason: "the stored GitHub App does not parse" }),
+    );
+    // A key that does not import is the App's failure, not the run's.
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const app = yield* Effect.mapError(
+          Layer.build(App.layer({ appId: creds.id, privateKey: creds.pem })),
+          (e) => new AppUnavailable({ reason: e.reason }),
+        );
+        return Option.some(yield* Effect.provide(run, app));
+      }),
+    );
+  });
+
+/** One scheduled run: its cron, the time it may take, and the run. */
+export interface Run<R> {
+  readonly cron: string;
+  readonly limit: Duration.Duration;
+  readonly run: Effect.Effect<unknown, unknown, R>;
+}
+
+/**
+ * The drain serves what deliveries and the scan asked for: every two minutes, so an ask a
+ * delivery's own drain did not reach waits at most that. Ten minutes at most, under its lease's
+ * twenty, so the run lets the lease go itself.
+ */
+export const DRAIN = {
+  cron: "*/2 * * * *",
+  limit: Duration.minutes(10),
+  run: asApp(drain.pipe(Effect.provide(Installations.layer))),
+};
+
+/**
+ * The scan asks for every installation, for the deliveries that were lost: hourly, at a minute
+ * no other run starts on.
+ */
+export const SCAN = {
+  cron: "17 * * * *",
+  limit: Duration.minutes(10),
+  run: asApp(scan.pipe(Effect.provide(Installations.layer))),
+};
+
+/**
+ * How long a sweep holds the one sweep: its 4-minute limit, and its release's bound, with 25
+ * seconds to spare before the next start, 5 minutes after it: a release that fails and a cron
+ * that fires a little early still find the hold over.
+ */
+export const SWEEP_HOLD_MS = 4 * 60_000 + 35_000;
+
+/**
+ * One sweep, holding the one sweep (`Redeliveries.hold`) for `SWEEP_HOLD_MS` under a holder of
+ * its own: another found holding it does nothing. Every write the sweep makes carries the hold
+ * (`Redeliveries.heldBy`), so a sweep that outlives it, and whose hold the next has taken,
+ * writes nothing more. Its release is bounded: past it, the hold ends at its own time.
+ */
+export const SWEEP_ONCE = Effect.gen(function* () {
+  const store = yield* Redeliveries;
+  const now = yield* Clock.currentTimeMillis;
+  const holder = crypto.randomUUID();
+  if (!(yield* store.hold(holder, now, now + SWEEP_HOLD_MS))) {
+    yield* Effect.logInfo("another sweep is running: this one does nothing");
+    return { held: true } as const;
+  }
+  return yield* sweep.pipe(
+    Effect.provideService(Redeliveries, store.heldBy(holder)),
+    Effect.ensuring(
+      Effect.ignore(
+        Effect.timeoutOption(
+          Effect.interruptible(store.release(holder)),
+          Duration.millis(RELEASE_MS),
+        ),
+      ),
+    ),
+  );
+});
+
+/** The sweep has GitHub send failed deliveries again: every five minutes, as the Rust's loop. */
+export const SWEEP = {
+  cron: "*/5 * * * *",
+  limit: Duration.minutes(4),
+  run: asApp(SWEEP_ONCE.pipe(Effect.provide(Hooks.layer))),
+};
+
+/** The drain after a delivery: within the 30 seconds workerd keeps `waitUntil` work after it. */
+export const AFTER_DELIVERY = Duration.seconds(20);
+
+/**
+ * How long the drain after a delivery holds discovery's one run: a little over its own limit,
+ * so a run the platform kills keeps the scheduled drains and scans out that long, not the
+ * twenty minutes a cron's run holds.
+ */
+export const HOLD_AFTER_DELIVERY_MS = 30_000;
+
+/** The drain after a delivery, holding the run for `HOLD_AFTER_DELIVERY_MS`. */
+export const DRAIN_AFTER_DELIVERY = asApp(
+  drainHolding(HOLD_AFTER_DELIVERY_MS).pipe(Effect.provide(Installations.layer)),
+);
+
+/**
+ * `run`, once: within `limit`, after which it is interrupted (a drain or a scan lets its lease
+ * go as it stops), and logged however it ends. Never fails.
+ */
+export const once = <R>(
+  name: string,
+  run: Effect.Effect<unknown, unknown, R>,
+  limit: Duration.Duration,
+) =>
+  run.pipe(
+    Effect.timeoutOption(limit),
+    Effect.flatMap((done) =>
+      Option.isSome(done)
+        ? Effect.logInfo(`${name}: done`).pipe(Effect.annotateLogs({ result: done.value }))
+        : Effect.logWarning(`${name}: stopped at its time limit`).pipe(
+            Effect.annotateLogs({ limitMs: Duration.toMillis(limit) }),
+          ),
+    ),
+    Effect.catchCause((cause) =>
+      Effect.logError(`${name}: failed`).pipe(Effect.annotateLogs({ cause })),
+    ),
+  );
+
+/** A run on a schedule: its name in the log, its cron, its limit, and the run. */
+export interface Scheduled<R> {
+  readonly name: string;
+  readonly cron: string;
+  readonly limit: Duration.Duration;
+  readonly run: Effect.Effect<unknown, unknown, R>;
+}
+
+/** The Worker's scheduled runs, each on its own cron. */
+export const CRONS = [
+  { name: "drain", ...DRAIN },
+  { name: "scan", ...SCAN },
+  { name: "sweep", ...SWEEP },
+] as const;
+
+/**
+ * Registers each of `crons` on its own schedule: bound to the Worker at plan, and at run time
+ * each invocation of a cron runs its own run once (`once`), on `context`.
+ */
+export const registerCrons = <R>(crons: ReadonlyArray<Scheduled<R>>, context: Context.Context<R>) =>
+  Effect.forEach(
+    crons,
+    (c) =>
+      Cloudflare.Workers.cron(c.cron, () =>
+        once(c.name, c.run, c.limit).pipe(Effect.provide(context)),
+      ),
+    { discard: true },
+  );

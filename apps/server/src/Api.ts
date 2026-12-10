@@ -1,0 +1,103 @@
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
+import * as Alchemy from "alchemy";
+import * as Http from "alchemy/Http";
+import * as Effect from "effect/Effect";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { Database } from "./Database.ts";
+import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import { ApiLive } from "./Http.ts";
+import { webhookServices } from "./Mount.ts";
+import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
+import RepoQueue from "./RepoQueue.ts";
+import { RepoQueues } from "./RepoQueues.ts";
+import { CRONS, registerCrons } from "./Runs.ts";
+import {
+  bindingsAtRuntime,
+  bindingsForStack,
+  secretKeyAtRuntime,
+  secretKeyForStack,
+} from "./Secrets.ts";
+import { handlerServices, storesOn } from "./Services.ts";
+
+export { DEV_ROUTES } from "./DevRoutes.ts";
+
+/** Whether the stack being planned runs in dev (`alchemy dev`, `Test.make({ dev: true })`). */
+const stackIsDev = Effect.serviceOption(Alchemy.AlchemyContext).pipe(
+  Effect.map((context) => Option.isSome(context) && context.value.dev),
+);
+
+// `AlchemyContext` exists only while the stack is planned, and Alchemy binds no dev flag into
+// the Worker, so `Alchemy.ALCHEMY_DEV` reads false inside workerd. The plan binds `DEV_ROUTES`
+// and the running Worker reads it back; unset reads false, so the dev routes fail closed.
+const devRoutes = Effect.gen(function* () {
+  if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* stackIsDev;
+  return yield* devRoutesAtRuntime;
+});
+
+/** As `devRoutes`: at plan, what the plan binds; running, what it bound. */
+const publicUrl = Effect.gen(function* () {
+  if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* publicUrlForStack(yield* stackIsDev);
+  return yield* publicUrlAtRuntime;
+});
+
+/** As `publicUrl`, for the vault's master keys. */
+const secretKey = Effect.gen(function* () {
+  if ((yield* Alchemy.ALCHEMY_PHASE) === "plan") return yield* secretKeyForStack(yield* stackIsDev);
+  return yield* secretKeyAtRuntime;
+});
+
+/**
+ * The Worker: the API, MCP, GitHub's webhook, and the crons of `Runs.ts`. Its constructor runs at
+ * plan time and once per isolate: it binds resources (the crons too) and builds the services and
+ * the HTTP app, so a request only runs the app's handler, and a cron only its run.
+ *
+ * Bound: `MERGELOOP_PUBLIC_URL` and `MERGELOOP_DEV_ROUTES` as text; `MERGELOOP_SECRET_KEY`, and
+ * `MERGELOOP_SETUP_TOKEN` when the deployer set one, as secrets; the deployment's repo defaults
+ * (`MERGELOOP_LABEL` and the rest) as given. The database is `Database`, the workspace stores on
+ * it; GitHub is reached with `fetch`.
+ */
+export default class Api extends Cloudflare.Worker<Api>()(
+  "Api",
+  Effect.gen(function* () {
+    // This runs running too, where no `AlchemyContext` says the stack is dev: there the
+    // bindings' checks read dev from the dev routes the plan bound, as every other read does.
+    const env =
+      (yield* Alchemy.ALCHEMY_PHASE) === "plan"
+        ? yield* bindingsForStack(yield* stackIsDev)
+        : yield* bindingsAtRuntime;
+    return { main: import.meta.url, env };
+  }),
+  Effect.gen(function* () {
+    const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
+    const sql = yield* SQL.D1(d1);
+    const queues = yield* RepoQueue;
+
+    const services = webhookServices.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          handlerServices({ publicUrl: yield* publicUrl, secretKey: yield* secretKey }),
+          RepoQueues.durable(queues),
+        ),
+      ),
+      Layer.provideMerge(storesOn(sql)),
+    );
+    // Built once, on init's scope, which lives as long as the isolate: the app and the crons
+    // share it. A `fetch` that is still an Effect producing the handler would be run, and the
+    // app rebuilt, on every request.
+    const context = yield* Layer.build(services);
+    const fetch = yield* ApiLive({ devRoutes: yield* devRoutes }).pipe(
+      Layer.provide(Layer.succeedContext(context)),
+      Layer.provide(Http.Platform),
+      HttpRouter.toHttpEffect,
+    );
+    // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
+    yield* registerCrons(CRONS, context);
+    return { fetch };
+  }).pipe(
+    Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
+    Effect.provide(Cloudflare.Workers.CronEventSourceLive),
+  ),
+) {}

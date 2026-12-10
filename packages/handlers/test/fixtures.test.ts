@@ -1,0 +1,300 @@
+// The walks can fail: for each group, a port that does nothing and one that ignores the caller,
+// and three that store a model key subtly wrong, each in place of the group's real port; the
+// caller walk names what each breaks.
+import { describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import { expect } from "vitest";
+import { GROUPS } from "../src/index.ts";
+import {
+  adminFromCache,
+  anyBotIsOurs,
+  asksNoPush,
+  authorOnly,
+  bodyElsewhere,
+  countsUnreadable,
+  cursorDropsItsFilters,
+  doEverything,
+  doNothing,
+  forcedPush,
+  labelsAsTheApp,
+  pageWithoutCursor,
+  queuesHeadItDidNotMake,
+  readsAllTenants,
+  refusesItsLeftovers,
+  secondPullRequest,
+  showsGitHubsText,
+  statsOverTheWrongWindow,
+  storesBeforeTheAdminCheck,
+  writesAnyBranch,
+  writesBeforeRefusing,
+  writesBeforeTheCallerCheck,
+  writesBeforeTheProviderCheck,
+  writesTheStoredRow,
+  writesToTheBodysWorkspace,
+} from "./fixtures/ports.ts";
+import { compare, verdicts } from "./fixtures/stats/compare.ts";
+import { ROUTES } from "./routes.ts";
+import { breaches, cuts, walk } from "./walk.ts";
+
+const endpointsOf = (g: (typeof GROUPS)[number]) =>
+  ROUTES.filter((r) => r.group === g).map((r) => r.endpoint);
+
+describe.each(GROUPS)("the caller walk, with %s's port swapped", (group) => {
+  it.effect("rejects a port that does nothing", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ [group]: doNothing(group, endpointsOf(group)) }));
+      expect(found.length).toBeGreaterThan(0);
+      // Only the swapped group breaks: the walk tells the groups apart.
+      expect(found.filter((b) => !b.startsWith(`${group}.`))).toEqual([]);
+    }),
+  );
+
+  // Neither webhook reads a caller or a browser: there is no caller to ignore.
+  it.effect.skipIf(group === "webhooks")("rejects a port that ignores the caller", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ [group]: doEverything(group) }));
+      expect(found.length).toBeGreaterThan(0);
+      expect(found.filter((b) => !b.startsWith(`${group}.`))).toEqual([]);
+    }),
+  );
+});
+
+describe("the caller walk, with a model key stored subtly wrong", () => {
+  it.effect.each([
+    ["in the workspace the body names", writesToTheBodysWorkspace, "changed the other workspace's"],
+    ["before the caller is checked", writesBeforeTheCallerCheck, "yet changed secrets"],
+    ["before the provider takes it", writesBeforeTheProviderCheck, "yet changed secrets"],
+  ] as const)("rejects a port that stores it %s", ([, port, why]) =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: port }));
+      expect(found.some((b) => b.startsWith("settings.setApiKey") && b.includes(why))).toBe(true);
+      expect(found.filter((b) => !b.startsWith("settings.setApiKey"))).toEqual([]);
+    }),
+  );
+});
+
+describe("history read subtly wrong", () => {
+  it.effect("the walk rejects a port that reads every tenant's rows", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ queue: readsAllTenants }));
+      // Workspace 2's history of the repo that moved: its marks in workspace 1's answers.
+      expect(found.some((b) => b.startsWith("queue.history as user: holds planted0ws2"))).toBe(
+        true,
+      );
+      expect(found.filter((b) => !b.startsWith("queue."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port whose cursor drops its filters", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ queue: cursorDropsItsFilters }));
+      for (const f of ["outcome", "author"]) {
+        expect(found).toContain(`queue.history/cursor+${f} as user: a row the filter would drop`);
+      }
+      expect(found).toContain("queue.history/cursor+repo as user: another repo's exits");
+      expect(found.filter((b) => !b.startsWith("queue.history/cursor+"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that answers a page without its cursor", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ queue: pageWithoutCursor }));
+      expect(found).toContain("queue.history as user: next null, not the page's last id");
+      expect(found.filter((b) => !b.startsWith("queue.history"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the comparison with the Rust rejects statistics over the wrong window", () =>
+    Effect.gen(function* () {
+      const wrong = verdicts(yield* compare({ queue: statsOverTheWrongWindow }));
+      const paths = new Set(wrong.map((d) => d.path.replace(/\/\d+/g, "/#")));
+      // Counts move, not just a sum's last digit.
+      expect(paths.has("/current/#/merged")).toBe(true);
+      expect(paths.has("/developers/#/merged") || paths.has("/developers/#/author")).toBe(true);
+      // The walk alone does not see it: every status and shape is right.
+      expect(breaches(yield* walk({ queue: statsOverTheWrongWindow }))).toEqual([]);
+    }),
+  );
+});
+
+describe("a repo changed on GitHub subtly wrong", () => {
+  it.effect("the walk rejects a port that labels a PR with the App's token", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: labelsAsTheApp }));
+      expect(
+        found.some(
+          (b) =>
+            b.startsWith("settings.proposeRepoConfig as user") &&
+            b.includes("labels written with a token not the caller's"),
+        ),
+      ).toBe(true);
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that opens a second PR where one is open", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: secondPullRequest }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/ourPull as user: a PR of MergeLoop's from mergeloop/config-again",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that writes to a branch it did not make", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: writesAnyBranch }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/theirBranch as user: changed mergeloop/config, not MergeLoop's",
+      );
+      expect(found).toContain(
+        "settings.updateRepoSkill/theirBranch as user: changed mergeloop/skill, not MergeLoop's",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that pushes for a caller GitHub was not asked about", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: asksNoPush }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/readOnly as user: 200, the Rust's rule says 403",
+      );
+      expect(
+        found.some((b) =>
+          b.endsWith("wrote to the repo without asking GitHub whether the caller may push"),
+        ),
+      ).toBe(true);
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that stores `enabled` before GitHub said the caller may", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ repos: storesBeforeTheAdminCheck }));
+      // A token that reads the repo but does not administer it, and another workspace's user.
+      expect(found).toContain("repos.setRepo as token: refused 403, yet changed repos");
+      expect(found).toContain("repos.setRepo as other: refused 404, yet changed repos");
+      expect(found.filter((b) => !b.startsWith("repos.setRepo"))).toEqual([]);
+    }),
+  );
+});
+
+describe("what is MergeLoop's, and how a branch is written, subtly wrong", () => {
+  it.effect("the walk rejects a port that takes any bot's PR for MergeLoop's", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: anyBotIsOurs }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/otherBot as user: 200, the Rust's rule says 409",
+      );
+      expect(found.some((b) => b.endsWith("changed PR #7, not MergeLoop's"))).toBe(true);
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that updates the PR's body but pushes elsewhere", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: bodyElsewhere }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/ourPull as user: PR #7's description changed, its branch did not",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that force-pushes, however it read the branch", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: forcedPush }));
+      expect(
+        found.some(
+          (b) =>
+            b.startsWith("settings.proposeRepoConfig/ourPull as user: a forced push") ||
+            b.startsWith("settings.proposeRepoConfig as user: a forced push"),
+        ),
+      ).toBe(true);
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that takes a branch for MergeLoop's by its author field", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: authorOnly }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/spoofed as user: changed mergeloop/config, not MergeLoop's",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that queues a head it did not make", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: queuesHeadItDidNotMake }));
+      expect(found).toContain(
+        "settings.updateRepo/theirHead as user: 200, the Rust's rule says 409",
+      );
+      expect(found).toContain(
+        "settings.updateRepo/squashed as user: 200, the Rust's rule says 409",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that writes before it refuses", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: writesBeforeRefusing }));
+      expect(found).toContain(
+        "settings.proposeRepoConfig/theirHead as user: refused 409, yet wrote DELETE /repos/o/r/issues/7/labels/mergeloop",
+      );
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that writes to the store's row of a name", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ repos: writesTheStoredRow }));
+      expect(found.some((b) => b.startsWith("repos.setRepo/reused as user: wrote "))).toBe(true);
+      expect(found.filter((b) => !b.startsWith("repos.setRepo/reused"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that shows GitHub's text", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ settings: showsGitHubsText }));
+      for (const key of [
+        "settings.updateRepo/settingsFails",
+        "settings.updateRepo/skillFails",
+        "settings.proposeRepoConfig/pushRefused",
+      ]) {
+        expect(found).toContain(`${key} as user: shows GitHub's body`);
+      }
+      expect(found.filter((b) => !b.startsWith("settings."))).toEqual([]);
+    }),
+  );
+
+  it.effect("the cut walk rejects a port that refuses its own branch left by a cut", () =>
+    Effect.gen(function* () {
+      const { found } = yield* cuts({ settings: refusesItsLeftovers });
+      expect(found.length).toBeGreaterThan(0);
+      expect(found.every((b) => b.startsWith("settings."))).toBe(true);
+      // The walk alone does not see it: no request it sends finds a branch left over.
+      expect(breaches(yield* walk({ settings: refusesItsLeftovers }))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port that tells a caller how many repos they cannot read", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ repos: countsUnreadable }));
+      expect(found).toContain("repos.repos/large as user: 409, the Rust's rule says 200");
+      expect(found.filter((b) => !b.startsWith("repos.repos/large"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a port whose admin check is the cached one", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ repos: adminFromCache }));
+      expect(found).toContain("repos.setRepo as user: 204, the Rust's rule says 403");
+      expect(found.filter((b) => !b.startsWith("repos.setRepo"))).toEqual([]);
+    }),
+  );
+});

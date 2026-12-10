@@ -1,0 +1,27 @@
+{
+  "name": "@mergeloop/store",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./probe": "./src/Probe.ts",
+    "./internal": "./src/internal.ts",
+    "./errors": "./src/StoreError.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@mergeloop/core": "workspace:*",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@types/node": "^24.19.4",
+    "vitest": "^5.1.2"
+  }
+}

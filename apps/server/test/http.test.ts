@@ -1,0 +1,539 @@
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { QueueStatus } from "@mergeloop/api/dev";
+import { ModelProviders } from "@mergeloop/handlers";
+import type { ProbeReport } from "@mergeloop/store/probe";
+import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
+import * as Http from "alchemy/Http";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { afterEach, describe, expect, it } from "vitest";
+import pkg from "../package.json" with { type: "json" };
+import { ApiLive } from "../src/Http.ts";
+import { webhookServices } from "../src/Mount.ts";
+import { publicUrlAtRuntime, publicUrlForStack } from "../src/PublicUrl.ts";
+import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
+import { RepoQueues } from "../src/RepoQueues.ts";
+import {
+  bindingsAtRuntime,
+  bindingsForStack,
+  DEV_SECRET_KEY,
+  instanceDefaultsForStack,
+  secretKeyAtRuntime,
+  secretKeyForStack,
+  setupTokenForStack,
+} from "../src/Secrets.ts";
+import { handlerServices } from "../src/Services.ts";
+import { Workspaces } from "../src/Workspaces.ts";
+
+// The router the Worker serves, over in-memory services: no Worker, no D1, no Durable Object.
+
+const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+const disposers: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  await Promise.all(disposers.splice(0).map((dispose) => dispose()));
+});
+
+/** The workspace stores on SQLite in memory, migrated, as D1 holds them. */
+const stores = primaryServices.pipe(
+  Layer.provideMerge(Layer.effectDiscard(migrate)),
+  Layer.provideMerge(Batch.sqlite),
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+const serve = (
+  options: {
+    readonly devRoutes?: boolean;
+    readonly workspaces?: Layer.Layer<Workspaces>;
+    readonly queues?: Layer.Layer<RepoQueues>;
+    /** The Worker's bindings, as `Config` reads them. */
+    readonly env?: Record<string, string>;
+  } = {},
+) => {
+  const services = webhookServices.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
+        options.workspaces ?? Workspaces.layerMemory(3),
+        options.queues ?? RepoQueues.layerMemory,
+      ),
+    ),
+    Layer.provideMerge(Layer.fresh(stores)),
+    Layer.provide(
+      options.env === undefined
+        ? Layer.empty
+        : ConfigProvider.layer(ConfigProvider.fromEnv({ env: options.env })),
+    ),
+  );
+  const { handler, dispose } = HttpRouter.toWebHandler(
+    ApiLive({ devRoutes: options.devRoutes ?? false }).pipe(
+      Layer.provide(services),
+      Layer.provide(Http.Platform),
+    ),
+  );
+  disposers.push(dispose);
+  return (path: string, method = "GET", init: RequestInit = {}) =>
+    handler(new Request(`http://test${path}`, { method, ...init }));
+};
+
+const json = async (response: Response) => ({
+  status: response.status,
+  body: response.status === 200 ? await response.json() : undefined,
+});
+
+const status = async (response: Response) => {
+  expect(response.status).toBe(200);
+  return Schema.decodeUnknownSync(QueueStatus)(await response.json());
+};
+
+const queue = "/api/dev/repos/42/queue";
+const wake = "/api/dev/repos/42/wake";
+const storeProbe = "/api/dev/store-probe";
+
+const measured = (max: number) => ({ max, capped: false, refusal: "why" });
+
+/** Queues whose probe answers `report`; the rest unavailable. */
+const probing = (report: ProbeReport) =>
+  Layer.succeed(
+    RepoQueues,
+    RepoQueues.of({
+      wake: () => Effect.die("unused"),
+      status: () => Effect.die("unused"),
+      probe: Effect.succeed(report),
+      deliver: () => Effect.die("unused"),
+      door: () => Effect.die("unused"),
+    }),
+  );
+
+describe("system", () => {
+  it("health reports the version and the workspace count", async () => {
+    const res = await json(await serve()("/api/health"));
+    expect(res).toEqual({ status: 200, body: { version: pkg.version, workspaces: 3 } });
+  });
+
+  it("health answers 503 when the store is unavailable", async () => {
+    const res = await serve({ workspaces: Workspaces.layerUnavailable })("/api/health");
+    expect(res.status).toBe(503);
+  });
+});
+
+describe("the public URL", () => {
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+
+  it("is MERGELOOP_PUBLIC_URL without its trailing slashes", () => {
+    const set = { MERGELOOP_PUBLIC_URL: "https://mergeloop.ai//" };
+    expect(run(publicUrlForStack(false), set)).toEqual(Result.succeed("https://mergeloop.ai"));
+    expect(run(publicUrlAtRuntime, set)).toEqual(Result.succeed("https://mergeloop.ai"));
+  });
+
+  it("is a URL MergeLoop can be reached at: http or https, https outside dev", () => {
+    for (const bad of ["///", "   ", "mergeloop.ai", "ftp://mergeloop.ai", "javascript:alert(1)"]) {
+      for (const effect of [publicUrlForStack(true), publicUrlForStack(false)]) {
+        const result = run(effect, { MERGELOOP_PUBLIC_URL: bad });
+        expect([bad, Result.isFailure(result)]).toEqual([bad, true]);
+      }
+    }
+    const http = { MERGELOOP_PUBLIC_URL: "http://mergeloop.example" };
+    expect(Result.isFailure(run(publicUrlForStack(false), http))).toBe(true);
+    expect(Result.isFailure(run(publicUrlAtRuntime, http))).toBe(true);
+    expect(run(publicUrlForStack(true), http)).toEqual(Result.succeed("http://mergeloop.example"));
+    // Running, a dev stack is one that bound its dev routes.
+    expect(run(publicUrlAtRuntime, { ...http, MERGELOOP_DEV_ROUTES: "true" })).toEqual(
+      Result.succeed("http://mergeloop.example"),
+    );
+  });
+
+  it("defaults to localhost on a dev stack alone", () => {
+    expect(run(publicUrlForStack(true), {})).toEqual(Result.succeed("http://localhost:8080"));
+  });
+
+  it("unset outside dev, stops the plan and the Worker, saying what to set", () => {
+    for (const effect of [publicUrlForStack(false), publicUrlAtRuntime]) {
+      const result = run(effect, {});
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure._tag).toBe("ConfigError");
+        expect(result.failure.message).toContain("MERGELOOP_PUBLIC_URL is not set");
+      }
+    }
+  });
+});
+
+describe("the secrets", () => {
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+  const value = <E>(r: Result.Result<Redacted.Redacted<string>, E>) =>
+    Result.map(r, Redacted.value);
+
+  it("bind the deployer's master key, and read it back running", () => {
+    const set = { MERGELOOP_SECRET_KEY: KEY };
+    expect(value(run(secretKeyForStack(false), set))).toEqual(Result.succeed(KEY));
+    expect(value(run(secretKeyAtRuntime, set))).toEqual(Result.succeed(KEY));
+  });
+
+  it("refuse the dev stack's own key to anything but a dev stack, even given outright", () => {
+    const given = { MERGELOOP_SECRET_KEY: DEV_SECRET_KEY };
+    expect(Result.isFailure(run(secretKeyForStack(false), given))).toBe(true);
+    expect(Result.isFailure(run(secretKeyAtRuntime, given))).toBe(true);
+    expect(value(run(secretKeyForStack(true), given))).toEqual(Result.succeed(DEV_SECRET_KEY));
+    expect(value(run(secretKeyAtRuntime, { ...given, MERGELOOP_DEV_ROUTES: "true" }))).toEqual(
+      Result.succeed(DEV_SECRET_KEY),
+    );
+  });
+
+  it("give a dev stack a key of its own, and nothing else one", () => {
+    expect(value(run(secretKeyForStack(true), {}))).toEqual(Result.succeed(DEV_SECRET_KEY));
+    for (const effect of [secretKeyForStack(false), secretKeyAtRuntime]) {
+      const result = run(effect, {});
+      expect(Result.isFailure(result)).toBe(true);
+      if (Result.isFailure(result)) {
+        expect(result.failure.message).toContain("MERGELOOP_SECRET_KEY is not set");
+      }
+    }
+  });
+
+  it("bind a setup token only when the deployer set one, and the repo defaults as given", () => {
+    const token = "a-setup-token-of-thirty-two-chars-or-more";
+    const bound = run(setupTokenForStack, { MERGELOOP_SETUP_TOKEN: token });
+    expect(Result.map(bound, Option.map(Redacted.value))).toEqual(
+      Result.succeed(Option.some(token)),
+    );
+    expect(run(setupTokenForStack, {})).toEqual(Result.succeed(Option.none()));
+    expect(run(instanceDefaultsForStack, { MERGELOOP_MODEL: "m", OTHER: "x" })).toEqual(
+      Result.succeed({ MERGELOOP_MODEL: "m" }),
+    );
+  });
+
+  it("stop the Worker on a master key that does not parse, naming the binding alone", async () => {
+    const services = handlerServices({
+      publicUrl: "https://mergeloop.test",
+      secretKey: Redacted.make("not-a-key"),
+    }).pipe(Layer.provideMerge(Layer.fresh(stores)));
+    const exit = await Effect.runPromiseExit(Layer.build(services).pipe(Effect.scoped));
+    expect(exit._tag).toBe("Failure");
+    expect(String(exit)).toContain("MERGELOOP_SECRET_KEY");
+    expect(String(exit)).not.toContain("not-a-key");
+  });
+});
+
+describe("the Worker's wiring", () => {
+  const run = <A, E>(effect: Effect.Effect<A, E>, env: Record<string, string>) =>
+    Effect.runSync(
+      Effect.result(
+        effect.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      ),
+    );
+
+  it("binds the dev routes' switch always, false on a deploy, and the secrets as secrets", () => {
+    const deploy = run(bindingsForStack(false), {
+      MERGELOOP_PUBLIC_URL: "https://mergeloop.ai",
+      MERGELOOP_SECRET_KEY: KEY,
+      MERGELOOP_SETUP_TOKEN: "a-setup-token-of-thirty-two-chars-or-more",
+      MERGELOOP_EFFORT: "high",
+    });
+    if (Result.isFailure(deploy)) throw new Error(String(deploy.failure));
+    const b = deploy.success;
+    expect(b.MERGELOOP_DEV_ROUTES).toBe("false");
+    expect(b.MERGELOOP_PUBLIC_URL).toBe("https://mergeloop.ai");
+    expect(Redacted.isRedacted(b.MERGELOOP_SECRET_KEY)).toBe(true);
+    expect(Redacted.isRedacted(b.MERGELOOP_SETUP_TOKEN)).toBe(true);
+    expect(b.MERGELOOP_EFFORT).toBe("high");
+    const dev = run(bindingsForStack(true), {});
+    if (Result.isFailure(dev)) throw new Error(String(dev.failure));
+    expect(dev.success.MERGELOOP_DEV_ROUTES).toBe("true");
+    expect("MERGELOOP_SETUP_TOKEN" in dev.success).toBe(false);
+  });
+
+  it("reads its bindings running with dev as the plan bound it: a dev stack's pass, a deploy's are held", () => {
+    const devStack = {
+      MERGELOOP_DEV_ROUTES: "true",
+      MERGELOOP_PUBLIC_URL: "http://localhost:8080",
+      MERGELOOP_SECRET_KEY: DEV_SECRET_KEY,
+    };
+    expect(Result.isSuccess(run(bindingsAtRuntime, devStack))).toBe(true);
+    expect(
+      Result.isFailure(run(bindingsAtRuntime, { ...devStack, MERGELOOP_DEV_ROUTES: "false" })),
+    ).toBe(true);
+  });
+
+  it("keeps the key a dev stack's deployer supplied, over its own", () => {
+    const given = run(secretKeyForStack(true), { MERGELOOP_SECRET_KEY: KEY });
+    expect(Result.map(given, Redacted.value)).toEqual(Result.succeed(KEY));
+  });
+
+  it("reads the setup token running: the right one unlocks setup", async () => {
+    const token = "a-setup-token-of-thirty-two-chars-or-more";
+    const post = serve({ env: { MERGELOOP_SETUP_TOKEN: token } });
+    const unlock = (t: string) =>
+      post("/api/setup/unlock", "POST", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: t }),
+      });
+    expect((await unlock("not it")).status).toBe(403);
+    const right = await unlock(token);
+    expect(right.status).toBe(204);
+    expect(right.headers.getSetCookie()[0]).toMatch(/^mp_session=/);
+    expect(
+      (
+        await serve()("/api/setup/unlock", "POST", {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token }),
+        })
+      ).status,
+    ).toBe(409);
+  });
+
+  const STRIPE = {
+    MERGELOOP_STRIPE_SECRET_KEY: "sk_test_PLANTED0stripe0key",
+    MERGELOOP_STRIPE_WEBHOOK_SECRET: "whsec_PLANTED0stripe0webhook",
+    MERGELOOP_STRIPE_PRICE: "price_1",
+  };
+
+  it("binds Stripe's three when all are set, as secrets but the price; none when none", () => {
+    const base = { MERGELOOP_PUBLIC_URL: "https://mergeloop.ai", MERGELOOP_SECRET_KEY: KEY };
+    const on = run(bindingsForStack(false), { ...base, ...STRIPE });
+    if (Result.isFailure(on)) throw new Error(String(on.failure));
+    expect(Redacted.isRedacted(on.success.MERGELOOP_STRIPE_SECRET_KEY)).toBe(true);
+    expect(Redacted.isRedacted(on.success.MERGELOOP_STRIPE_WEBHOOK_SECRET)).toBe(true);
+    expect(on.success.MERGELOOP_STRIPE_PRICE).toBe("price_1");
+    const off = run(bindingsForStack(false), base);
+    if (Result.isFailure(off)) throw new Error(String(off.failure));
+    expect(Object.keys(off.success).filter((k) => k.includes("STRIPE"))).toEqual([]);
+    // Some but not all: the deploy stops, as the Rust's start does.
+    const { MERGELOOP_STRIPE_PRICE: _, ...two } = STRIPE;
+    const partial = run(bindingsForStack(false), { ...base, ...two });
+    expect(Result.isFailure(partial)).toBe(true);
+    if (Result.isFailure(partial))
+      expect(String(partial.failure)).toContain("MERGELOOP_STRIPE_PRICE");
+  });
+
+  it("serves billing only when Stripe's bindings turn it on", async () => {
+    const hook = (env?: Record<string, string>) =>
+      (env === undefined ? serve() : serve({ env }))("/webhooks/stripe", "POST", {
+        headers: { "stripe-signature": "t=1,v1=00" },
+        body: "{}",
+      });
+    const off = await hook();
+    expect([off.status, await off.text()]).toEqual([404, "billing is off"]);
+    const on = await hook(STRIPE);
+    expect([on.status, await on.text()]).toEqual([501, "Not implemented yet: calling Stripe"]);
+  });
+
+  // The Rust's session: `pricing: state.billing.is_some().then(PricingView::new)`. Without it a
+  // client that reads the plan from the session, as the landing page does, shows none.
+  it("names the plan in the session exactly when billing is on", async () => {
+    const pricing = async (env?: Record<string, string>) => {
+      const res = await (env === undefined ? serve() : serve({ env }))("/api/session");
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { pricing: unknown }).pricing;
+    };
+    expect(await pricing()).toBeNull();
+    expect(await pricing(STRIPE)).toEqual({
+      price_usd: 15,
+      trial_days: 14,
+      fair_use_prs: 100,
+      fair_use_jobs: 50,
+    });
+  });
+
+  it("binds the model providers as not ported: each call is 501", async () => {
+    const providers = await Effect.runPromise(
+      Effect.scoped(
+        Effect.flatMap(
+          Layer.build(
+            handlerServices({
+              publicUrl: "https://mergeloop.test",
+              secretKey: Redacted.make(KEY),
+            }).pipe(Layer.provideMerge(Layer.fresh(stores))),
+          ),
+          (context) => Effect.succeed(Context.get(context, ModelProviders)),
+        ),
+      ),
+    );
+    const failed = await Effect.runPromise(Effect.flip(providers.startChatGpt));
+    expect(failed._tag).toBe("NotImplemented");
+  });
+});
+
+describe("the Worker mounts every route", () => {
+  it("answers each route behind a caller as the Rust does without one: sign in first", async () => {
+    const get = serve();
+    for (const [path, method] of [
+      ["/api/v1/repos/o/r/pulls/7", "GET"],
+      ["/api/v1/repos/o/r/pulls?numbers=1", "GET"],
+      ["/api/w/1/lanes", "GET"],
+      ["/api/w/1/repos/o/r/pulls/7/queue", "PUT"],
+      ["/api/w/1/billing/seats/ana", "DELETE"],
+    ] as const) {
+      const res = await get(path, method);
+      expect([res.status, await res.text()], path).toEqual([401, "sign in first"]);
+    }
+  });
+
+  it("answers the session from D1: a fresh deployment needs setup", async () => {
+    const res = await serve()("/api/session");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      status: "needs_setup",
+      setup_unlocked: false,
+      user: null,
+      app: null,
+      workspaces: [],
+      analytics: null,
+      pricing: null,
+    });
+  });
+
+  it("answers a workspace's settings to no one: sign in first", async () => {
+    const res = await serve()("/api/w/1/settings");
+    expect([res.status, await res.text()]).toEqual([401, "sign in first"]);
+  });
+
+  it("lets no cache keep what is private, whichever group's route answered", async () => {
+    for (const path of ["/api/w/1/lanes", "/api/session", "/auth/login", "/setup/installed"]) {
+      const res = await serve()(path);
+      expect([path, res.headers.get("cache-control")]).toEqual([path, "no-store"]);
+    }
+    const health = await serve()("/api/health");
+    expect(health.headers.get("cache-control")).toBeNull();
+  });
+
+  it("answers a route whose handler is not ported yet 501", async () => {
+    const res = await serve()("/api/changelog");
+    expect(res.status).toBe(501);
+    expect(await res.text()).toBe("Not implemented yet: GET /api/changelog");
+  });
+
+  it("points an MCP client at the sign-in", async () => {
+    // A bearer that is neither a session nor a GitHub token: refused before GitHub is asked.
+    const res = await serve()("/mcp", "POST", {
+      headers: { "content-type": "application/json", authorization: "Bearer nope" },
+      body: '{"jsonrpc":"2.0","id":1,"method":"ping"}',
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("www-authenticate")).toBe(
+      'Bearer resource_metadata="https://mergeloop.test/.well-known/oauth-protected-resource/mcp"',
+    );
+    expect((await serve()("/mcp")).status).toBe(405);
+  });
+});
+
+describe("dev routes", () => {
+  it("are not served by the production composition", async () => {
+    const get = serve();
+    expect((await get(queue)).status).toBe(404);
+    expect((await get(wake, "POST")).status).toBe(404);
+    expect((await get(storeProbe, "POST")).status).toBe(404);
+    expect((await get("/api/dev/repos/42/door")).status).toBe(404);
+    expect((await get("/api/dev/webhook-secret", "POST")).status).toBe(404);
+  });
+
+  it("set the dev App's webhook secret, and take it away", async () => {
+    const get = serve({ devRoutes: true });
+    const set = (secret: string | null) =>
+      get("/api/dev/webhook-secret", "POST", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ secret }),
+      });
+    const app = async () => ((await (await get("/api/session")).json()) as { app: unknown }).app;
+    expect(await app()).toBe(null);
+    expect((await set("hush")).status).toBe(204);
+    expect(await app()).not.toBe(null);
+    expect((await set(null)).status).toBe(204);
+    expect(await app()).toBe(null);
+  });
+
+  it("serve the door's read on a dev stack: an object out of reach is a 503", async () => {
+    const get = serve({ devRoutes: true });
+    expect((await get("/api/dev/repos/42/door")).status).toBe(503);
+    expect((await get("/api/dev/repos/x/door")).status).toBe(400);
+  });
+
+  it("wake records the time on the repo's own queue", async () => {
+    const get = serve({ devRoutes: true });
+    const before = await json(await get(queue));
+    expect(before).toEqual({
+      status: 200,
+      body: { key: "repo:42", woke_at: null, alarm_at: null, ticks: 0 },
+    });
+
+    const woken = await status(await get(wake, "POST"));
+    expect(woken.alarm_at).toBe((woken.woke_at ?? 0) + TICK_AFTER_MS);
+
+    const other = await json(await get("/api/dev/repos/43/queue"));
+    expect(other.body).toMatchObject({ key: "repo:43", woke_at: null });
+  });
+
+  it("a later wake keeps the earlier pending alarm", async () => {
+    const get = serve({ devRoutes: true });
+    const first = await status(await get(wake, "POST"));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await status(await get(wake, "POST"));
+    expect(second.woke_at).toBeGreaterThan(first.woke_at ?? 0);
+    expect(second.alarm_at).toBe(first.alarm_at);
+  });
+
+  it("refuses what is no repository id", async () => {
+    const get = serve({ devRoutes: true });
+    // Digits only, from 1: `+1` and `1` would name one object, and no repository has id 0.
+    for (const id of ["0", "+1", "-1", "1.5", "a%2Fb", "9007199254740992"]) {
+      expect([id, (await get(`/api/dev/repos/${id}/queue`)).status]).toEqual([id, 400]);
+      expect([id, (await get(`/api/dev/repos/${id}/door`)).status]).toEqual([id, 400]);
+    }
+    expect((await get("/api/dev/repos/1/queue")).status).toBe(200);
+  });
+
+  it("answer 503 when the queue actor is unavailable", async () => {
+    const get = serve({ devRoutes: true, queues: RepoQueues.layerUnavailable });
+    expect((await get(queue)).status).toBe(503);
+    expect((await get(wake, "POST")).status).toBe(503);
+    expect((await get(storeProbe, "POST")).status).toBe(503);
+  });
+
+  it("store probe answers the report in the API's names", async () => {
+    const get = serve({
+      devRoutes: true,
+      queues: probing({
+        checks: [{ name: "c", ok: true, detail: "d" }],
+        limits: {
+          value: measured(1),
+          row: measured(2),
+          boundParameters: measured(3),
+          statement: measured(4),
+          statement100KiB: true,
+          storeRowLimit: 5,
+        },
+      }),
+    });
+    expect(await json(await get(storeProbe, "POST"))).toEqual({
+      status: 200,
+      body: {
+        checks: [{ name: "c", ok: true, detail: "d" }],
+        limits: {
+          value: measured(1),
+          row: measured(2),
+          bound_parameters: measured(3),
+          statement: measured(4),
+          statement_100kib: true,
+          store_row_limit: 5,
+        },
+      },
+    });
+    expect((await get(storeProbe)).status).toBe(404);
+  });
+});

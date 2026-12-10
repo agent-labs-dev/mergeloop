@@ -1,0 +1,388 @@
+// The queue's history: `history` and `history_stats` of `crates/web/src/api.rs`, read from the
+// workspace database's projections (`History`). The group's other routes read a repo's queue
+// from its object and GitHub, and wait for their ticket: `lanes` and `open_pulls` answer 501 as
+// before; `events` runs the Rust's checks first, then 501, as a repo's events live in its object
+// (the workspace database holds only those that tell of an agent run).
+//
+// The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
+// repo and the repos the user can read are found by name among the installation's live repos
+// first (`History.reposNamed`), in one read, and a name that is no live repo's reads nothing.
+import { OutOfRange } from "@mergeloop/api";
+import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
+import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
+import type { ApiViews } from "@mergeloop/api/routes";
+import { CurrentCaller, type Readable } from "@mergeloop/auth";
+import { type Lane, RepoName, Steps } from "@mergeloop/core";
+import type { StoreError } from "@mergeloop/store/errors";
+import {
+  type DeveloperStats,
+  type ExitRecord,
+  type ExitStats,
+  type Grouped,
+  History,
+  type Slice,
+  type SpendStats,
+} from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
+import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { authError, internal } from "./common.ts";
+import { onOneClock } from "./OneClock.ts";
+
+type HistoryQuery = {
+  readonly days: number;
+  readonly repo?: string | undefined;
+  readonly author?: string | undefined;
+  readonly outcome?: ApiViews.OutcomeView | undefined;
+  readonly before?: number | OutOfRange | undefined;
+  readonly pr?: number | OutOfRange | undefined;
+};
+
+const storeFailed = internal("the store");
+
+const later = notImplementedPort("queue");
+
+/** `HISTORY_PAGE`: the exits a page of history holds. */
+export const HISTORY_PAGE = 50;
+
+/** `x as u32`: the low 32 bits. */
+export const asU32 = (n: number) => Number(BigInt.asUintN(32, BigInt(Math.trunc(n))));
+
+/** `HistoryQuery::repo`: none, or `owner/name`, else 400. */
+export const queryRepo = (q: {
+  readonly repo?: string | undefined;
+}): Effect.Effect<Option.Option<RepoName>, ApiError> =>
+  q.repo === undefined
+    ? Effect.succeed(Option.none())
+    : Option.match(RepoName.parse(q.repo), {
+        onNone: () => Effect.fail(new BadRequest({ message: "repo must be owner/name" })),
+        onSome: (r) => Effect.succeed(Option.some(r)),
+      });
+
+/** `HistoryQuery::days`: 1 to 365, else 400. */
+export const queryDays = (q: { readonly days: number }): Effect.Effect<number, ApiError> =>
+  q.days >= 1 && q.days <= 365
+    ? Effect.succeed(q.days)
+    : Effect.fail(new BadRequest({ message: "days must be from 1 to 365" }));
+
+/** `caller.workspace_repos(id)`: a signed-in user's workspace and the repos they can read. */
+export const workspaceRepos = (
+  id: number | OutOfRange,
+): Effect.Effect<readonly [number, Readable], ApiError, CurrentCaller> =>
+  Effect.flatMap(CurrentCaller, (caller) =>
+    // A `u64` past what a number holds is no installation's: an id no one has.
+    Effect.catch(caller.workspaceRepos(typeof id === "number" ? id : -1), authError),
+  );
+
+type Reads = Context.Service.Shape<typeof History>;
+
+/** The repos a request's slice names, by id: those of the readable ones, and `repo`'s. */
+export interface Named {
+  /** The readable repos a live repo has the name of. */
+  readonly within: ReadonlyArray<number>;
+  /** `repo`'s id: `None` without a `repo`, `Some(None)` when no live repo has its name. */
+  readonly repo: Option.Option<Option.Option<number>>;
+}
+
+/** `Named`, from one read of the installation's live repos by name. */
+export const named = (
+  history: Reads,
+  id: number,
+  readable: Readable,
+  repo: Option.Option<RepoName>,
+): Effect.Effect<Named, ApiError> =>
+  Effect.gen(function* () {
+    const asked = Option.map(repo, (r) => r.toString());
+    const found = yield* history
+      .reposNamed(id, [...readable.names, ...Option.toArray(asked)])
+      .pipe(Effect.mapError(storeFailed));
+    const ids = new Map(found.map((r) => [r.name, r.repoId]));
+    const idOf = (n: string) => Option.fromNullishOr(ids.get(n));
+    return {
+      within: readable.names.flatMap((n) => Option.toArray(idOf(n))),
+      repo: Option.map(asked, idOf),
+    };
+  });
+
+/**
+ * `HistoryQuery::slice`, by id: the readable repos, and `repo`'s alone when it asks for one. A
+ * name no live repo has matches no exit, as the Rust's name matches none.
+ */
+export const sliceOf = (n: Named, author: Option.Option<string>, withRepo = true): Slice =>
+  Option.match(withRepo ? n.repo : Option.none(), {
+    onNone: (): Slice => ({ repoId: Option.none(), within: Option.some(n.within), author }),
+    onSome: (repoId): Slice =>
+      Option.isSome(repoId)
+        ? { repoId, within: Option.some(n.within), author }
+        : { repoId: Option.none(), within: Option.some([]), author },
+  });
+
+const personView = (p: Lane.Person): ApiViews.ExitView["author"] & object => ({
+  login: p.login,
+  avatar_url: p.avatarUrl,
+});
+
+/** `From<ExitRecord> for ExitView`. */
+export const exitView = (e: ExitRecord): ApiViews.ExitView => ({
+  id: e.id,
+  repo: e.repo,
+  trunk: e.trunk,
+  number: asU32(e.pr),
+  outcome: e.outcome === "merged" ? "merged" : e.outcome === "ejected" ? "ejected" : "removed",
+  detail: e.detail,
+  title: e.summary.title,
+  url: e.summary.url,
+  author: Option.getOrNull(Option.map(e.summary.author, personView)),
+  fork: e.summary.fork,
+  enqueued_at: Option.getOrNull(e.enqueuedAt),
+  steps: Option.match(e.steps, {
+    onNone: () => [],
+    onSome: (times) =>
+      Steps.ALL.flatMap((step) => {
+        const secs = times[step];
+        return secs === undefined ? [] : [{ step, secs }];
+      }),
+  }),
+  at: e.at,
+});
+
+/** `From<ExitStats> for StatsView`. */
+const statsView = (s: ExitStats): ApiViews.StatsView => ({
+  repo: Option.getOrNull(Option.map(s.repo, (r) => r.name)),
+  merged: asU32(s.merged),
+  ejected: asU32(s.ejected),
+  removed: asU32(s.removed),
+  p50_secs: Option.getOrNull(s.p50Secs),
+  p95_secs: Option.getOrNull(s.p95Secs),
+});
+
+/** `From<DeveloperStats> for DeveloperStatsView`. */
+const developerView = (s: DeveloperStats): ApiViews.DeveloperStatsView => ({
+  author: personView(s.author),
+  bot: s.author.bot,
+  merged: asU32(s.merged),
+  ejected: asU32(s.ejected),
+  removed: asU32(s.removed),
+  p50_secs: Option.getOrNull(s.p50Secs),
+  p95_secs: Option.getOrNull(s.p95Secs),
+});
+
+const noRuns = (): ApiViews.LlmRunsView => ({
+  runs: 0,
+  failed: 0,
+  turns: 0,
+  cost_usd: 0,
+  unpriced: 0,
+});
+
+/**
+ * `llm_stats`: the runs by model and effort, in the order their first run came, then the
+ * costliest first, a stable sort. Here from the sums per model, effort and task, each with its
+ * first run's id.
+ */
+export const llmStats = (groups: ReadonlyArray<SpendStats>): Array<ApiViews.LlmStatsView> => {
+  const by = new Map<string, { first: number; view: ApiViews.LlmStatsView }>();
+  for (const g of groups) {
+    const model = Option.getOrNull(g.model);
+    const effort = Option.getOrNull(g.effort);
+    const key = JSON.stringify([model, effort]);
+    let at = by.get(key);
+    if (at === undefined) {
+      at = {
+        first: g.first,
+        view: { model, effort, rebase: noRuns(), fix: noRuns(), review: noRuns() },
+      };
+      by.set(key, at);
+    }
+    at.first = Math.min(at.first, g.first);
+    at.view = {
+      ...at.view,
+      [g.task]: {
+        runs: asU32(g.runs),
+        failed: asU32(g.failed),
+        turns: asU32(g.turns),
+        cost_usd: g.costUsd,
+        unpriced: asU32(g.unpriced),
+      },
+    };
+  }
+  const cost = (l: ApiViews.LlmStatsView) => l.rebase.cost_usd + l.fix.cost_usd + l.review.cost_usd;
+  return [...by.values()]
+    .sort((a, b) => a.first - b.first)
+    .map((g) => g.view)
+    .sort((a, b) => cost(b) - cost(a));
+};
+
+/** The outcomes an `outcome` keeps, as the store names them. */
+const OUTCOMES: Readonly<Record<ApiViews.OutcomeView, ReadonlyArray<string>>> = {
+  merged: ["merged"],
+  ejected: ["ejected"],
+  removed: ["dequeued", "cancelled", "merged-outside"],
+};
+
+/** A truncated statistic is still answered, with its largest groups; the log says so. */
+const truncated = (what: string, id: number) => (g: { readonly truncated: boolean }) =>
+  g.truncated
+    ? Effect.logWarning(`${what}: only the largest groups`).pipe(
+        Effect.annotateLogs({ installation: id }),
+      )
+    : Effect.void;
+
+const history = (h: Reads, params: { readonly id: number | OutOfRange }, q: HistoryQuery) =>
+  Effect.gen(function* () {
+    const [id, readable] = yield* workspaceRepos(params.id);
+    const repo = yield* queryRepo(q);
+    const pr = Option.isSome(repo) ? Option.fromNullishOr(q.pr) : Option.none();
+    // One PR of the repo is from any time; otherwise the window.
+    const days = Option.isSome(pr) ? Option.none() : Option.some(yield* queryDays(q));
+    const empty: ApiViews.ExitsPage = { exits: [], next: null };
+    // A number past what JavaScript holds: a PR no repo has; ids all below a positive one.
+    if (Option.isSome(pr) && pr.value instanceof OutOfRange) return empty;
+    const before = q.before instanceof OutOfRange ? undefined : q.before;
+    if (q.before instanceof OutOfRange && q.before.digits.startsWith("-")) return empty;
+    if (before !== undefined && before < 0) return empty;
+    const slice = sliceOf(yield* named(h, id, readable, repo), Option.fromNullishOr(q.author));
+    const exits = yield* h
+      .exits(
+        {
+          installationId: id,
+          slice,
+          outcomes: q.outcome === undefined ? [] : OUTCOMES[q.outcome],
+          days,
+          before: Option.fromNullishOr(before),
+          limit: HISTORY_PAGE,
+          pr: pr as Option.Option<number>,
+        },
+        yield* Clock.currentTimeMillis,
+      )
+      .pipe(Effect.mapError(storeFailed));
+    const last = exits.at(-1);
+    return {
+      exits: exits.map(exitView),
+      next: exits.length === HISTORY_PAGE && last !== undefined ? last.id : null,
+    } satisfies ApiViews.ExitsPage;
+  });
+
+/**
+ * How a person reads a list of names: ASCII case aside, then by bytes. The Rust's database orders
+ * by its `en_US` collation, which sets case aside too; it also sets punctuation aside at first,
+ * which this does not (`a-c` before `ab` here, after there).
+ */
+export const byName = (x: string, y: string): number => {
+  const lower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const [a, b] = [lower(x), lower(y)];
+  return a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0;
+};
+
+/** A period's repos by name, then id; every repo's together last. */
+const inOrder = (rows: ReadonlyArray<ExitStats>): Array<ExitStats> => {
+  const repos = rows.flatMap((r) => (Option.isSome(r.repo) ? [{ ...r, label: r.repo.value }] : []));
+  repos.sort((a, b) => byName(a.label.name, b.label.name) || a.label.repoId - b.label.repoId);
+  return [...repos, ...rows.filter((r) => Option.isNone(r.repo))];
+};
+
+/**
+ * A period's rows, with the asked repo's in its place. The Rust has no cap on repos; here a
+ * period keeps the `MAX_GROUPS` largest, which may cut the one the request names. Then, and only
+ * then, one read more: the repo's own row, from the same slice.
+ */
+const withAsked = (
+  asked: Slice,
+  period: Grouped<ExitStats>,
+  read: (slice: Slice) => Effect.Effect<Grouped<ExitStats>, StoreError>,
+) =>
+  Effect.gen(function* () {
+    if (Option.isNone(asked.repoId) || !period.truncated) return period.rows;
+    const repoId = asked.repoId.value;
+    if (period.rows.some((r) => Option.isSome(r.repo) && r.repo.value.repoId === repoId)) {
+      return period.rows;
+    }
+    const own = (yield* read(asked)).rows.find((r) => Option.isSome(r.repo));
+    return own === undefined ? period.rows : [...period.rows, own];
+  });
+
+const historyStats = (h: Reads, params: { readonly id: number | OutOfRange }, q: HistoryQuery) =>
+  Effect.gen(function* () {
+    const [id, readable] = yield* workspaceRepos(params.id);
+    const repo = yield* queryRepo(q);
+    const days = yield* queryDays(q);
+    const now = yield* Clock.currentTimeMillis;
+    const n = yield* named(h, id, readable, repo);
+    const author = Option.fromNullishOr(q.author);
+    const slice = sliceOf(n, author);
+    // Each repo's of the author's, and each author's of the repo's, so either can break down
+    // the other.
+    const byRepo = sliceOf(n, author, false);
+    const byAuthor = sliceOf(n, Option.none());
+    const s = yield* Effect.all(
+      {
+        current: h.exitStats(id, byRepo, days, 0, now).pipe(Effect.tap(truncated("repos", id))),
+        previous: h
+          .exitStats(id, byRepo, 2 * days, days, now)
+          .pipe(Effect.tap(truncated("repos", id))),
+        developers: h
+          .developerStats(id, byAuthor, days, now)
+          .pipe(Effect.tap(truncated("developers", id))),
+        mergedByDay: h.mergedByDay(id, slice, days, now),
+        steps: h.stepStats(id, slice, days, now),
+        spends: h.spendStats(id, slice, days, now).pipe(Effect.tap(truncated("agent runs", id))),
+      },
+      { concurrency: "unbounded" },
+    ).pipe(Effect.mapError(storeFailed));
+    const [current, previous] = yield* Effect.all([
+      withAsked(slice, s.current, (sl) => h.exitStats(id, sl, days, 0, now)),
+      withAsked(slice, s.previous, (sl) => h.exitStats(id, sl, 2 * days, days, now)),
+    ]).pipe(Effect.mapError(storeFailed));
+    return {
+      current: inOrder(current).map(statsView),
+      previous: inOrder(previous).map(statsView),
+      developers: [...s.developers.rows]
+        .sort((a, b) => byName(a.author.login, b.author.login))
+        .map(developerView),
+      merged_by_day: s.mergedByDay.map(asU32),
+      steps: s.steps.map((st) => ({
+        step: st.step,
+        mean_secs: st.meanSecs,
+        p50_secs: st.p50Secs,
+        p95_secs: st.p95Secs,
+      })),
+      llms: llmStats(s.spends.rows),
+    } satisfies ApiViews.HistoryStatsView;
+  });
+
+/**
+ * `events`: `repo_name`, then `caller.repo(id, repo)`, then 501. The Rust reads every queue event
+ * of the repo from its store; here they live in the repo's object, which this group does not
+ * read yet.
+ */
+const events = (params: { readonly id: number | OutOfRange }, q: { readonly repo: string }) =>
+  Effect.gen(function* () {
+    const repo = yield* Option.match(RepoName.parse(q.repo), {
+      onNone: () => Effect.fail(new BadRequest({ message: "repo must be owner/name" })),
+      onSome: Effect.succeed,
+    });
+    yield* Effect.flatMap(CurrentCaller, (caller) =>
+      Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, repo), authError),
+    );
+    return yield* new NotImplemented({
+      message: "Not implemented yet: a repo's events, which its queue's object holds",
+    });
+  });
+
+export const make = (h: Reads) =>
+  onOneClock(
+    QueueHandlers.of({
+      lanes: later.lanes,
+      openPulls: later.openPulls,
+      events: ({ params, query }) => events(params, query),
+      history: ({ params, query }) => history(h, params, query),
+      historyStats: ({ params, query }) => historyStats(h, params, query),
+    }),
+  );
+
+export const QueueLive: Layer.Layer<QueueHandlers, never, History> = Layer.effect(
+  QueueHandlers,
+  Effect.map(History, make),
+);

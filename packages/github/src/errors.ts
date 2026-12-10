@@ -1,0 +1,109 @@
+// How a call to GitHub fails. Every method of `GitHub` and `Reads` fails with `GitHubError`;
+// callers catch the tags they act on. The Rust returns `anyhow::Error`: the loop downcasts only
+// `RateLimited`, and the read cache treats any failed PR read as a PR gone. Everything else ends
+// the tick, which the next one retries.
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+/**
+ * GitHub's rate limit is used up until `until`. A service raises it as soon as a response tells
+ * it the limit and its reset, and never waits for it, as the Rust waits up to 10 minutes inside
+ * the call: the caller stops calling until then, as a Durable Object by an alarm at `until`.
+ * The Rust's loop finds it under the context its callers add (`downcast_ref`); here a caller
+ * that adds context keeps this error as it is, so its tag still tells it.
+ */
+export class GitHubRateLimited extends Schema.TaggedError<GitHubRateLimited>()(
+  "GitHubRateLimited",
+  { until: Schema.DateTimeUtc },
+) {}
+
+/** How long from `now` until the limit lifts: zero once it has. */
+export const remaining = (limited: GitHubRateLimited, now: DateTime.Utc): number =>
+  Math.max(0, DateTime.toEpochMillis(limited.until) - DateTime.toEpochMillis(now));
+
+/** Rust's `Display`, as of `now`: when the limit resets, as UTC time of day, and in how many minutes. */
+export const describeRateLimited = (limited: GitHubRateLimited, now: DateTime.Utc): string => {
+  const secs = Math.floor(remaining(limited, now) / 1000);
+  const mins = Math.max(1, Math.ceil(secs / 60));
+  const at = Math.floor(Math.max(0, DateTime.toEpochMillis(limited.until)) / 1000) % 86_400;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `GitHub's API rate limit is used up: it resets at ${pad(Math.floor(at / 3600))}:${pad(Math.floor(at / 60) % 60)}:${pad(at % 60)}Z, in ${mins} min`;
+};
+
+/**
+ * What the call names is not on GitHub: a repo, a PR, a branch, a commit or a workflow run
+ * deleted, expired or never there. A write that finds its target gone does what the Rust does
+ * with the 404 where its method says so; otherwise it raises this.
+ */
+/**
+ * `text` with what a URL in it may hold of a secret taken out: its userinfo, query and fragment,
+ * whatever its scheme or case. A redirect's URL may be signed, as a log's storage is, and an
+ * answer GitHub gives may quote one: every failure's text passes through here, as it is built.
+ */
+export const scrubUrls = (text: string): string =>
+  text.replace(/\b([a-z][a-z0-9+.-]*):\/\/([^\s"'<>\\]*)/gi, (_, scheme: string, rest: string) => {
+    const end = rest.search(/[?#]/);
+    const main = end >= 0 ? rest.slice(0, end) : rest;
+    const slash = main.indexOf("/");
+    const authority = slash >= 0 ? main.slice(0, slash) : main;
+    const at = authority.lastIndexOf("@");
+    const kept = at >= 0 ? `…@${main.slice(at + 1)}` : main;
+    return `${scheme}://${kept}${end >= 0 ? "?…" : ""}`;
+  });
+
+export class GitHubNotFound extends Schema.TaggedError<GitHubNotFound>()("GitHubNotFound", {
+  /** What was not found, as `pull 7` or `ref heads/main`, for the log. */
+  what: Schema.String,
+}) {
+  constructor(props: { readonly what: string }) {
+    super({ what: scrubUrls(props.what) });
+  }
+}
+
+/**
+ * Any other failure: a network error, a 5xx after its retries, an answer that does not parse, or
+ * one GitHub refuses. Transient as far as the loop knows: it ends the tick, and the next retries.
+ */
+export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFailed", {
+  /** What failed and why, for the log, as the Rust's `anyhow` chain reads. Scrubbed of secrets. */
+  reason: Schema.String,
+}) {
+  constructor(props: { readonly reason: string }) {
+    super({ reason: scrubUrls(props.reason) });
+  }
+}
+
+/** How any call of `GitHub` or `Reads` fails. */
+export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;
+
+/**
+ * A call reached the request ceiling its caller set (`countRequests`'s `limit`): it sent nothing
+ * more, and is not retried. A `GitHubFailed`, so the three tags callers switch on stay all there
+ * is; `isBudgetExceeded` tells it apart.
+ */
+export class GitHubBudgetExceeded extends GitHubFailed {
+  constructor(readonly limit: number) {
+    super({ reason: `the call's budget of ${limit} HTTP requests is spent` });
+  }
+}
+
+export const isBudgetExceeded = (e: unknown): e is GitHubBudgetExceeded =>
+  e instanceof GitHubBudgetExceeded;
+
+/**
+ * Handles a call's own failure, `GitHubFailed` or `GitHubNotFound`, with `f`, and passes on
+ * everything else as it is: a rate limit, and a spent budget, which has `GitHubFailed`'s tag but
+ * is the caller's limit, never an answer to fold into another. Every handler of a `GitHubFailed`
+ * in this package goes through it.
+ */
+export const catchFailure =
+  <B, E2, R2>(f: (e: GitHubFailed | GitHubNotFound) => Effect.Effect<B, E2, R2>) =>
+  <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A | B, E | E2, R | R2> =>
+    Effect.catch(
+      self,
+      (e: E): Effect.Effect<B, E | E2, R2> =>
+        (e instanceof GitHubFailed && !isBudgetExceeded(e)) || e instanceof GitHubNotFound
+          ? f(e)
+          : Effect.fail(e),
+    );

@@ -1,0 +1,135 @@
+import type * as Cloudflare from "@alchemy.run/cloudflare";
+import type { ProbeReport } from "@mergeloop/store/probe";
+import type { DoorMessageEncoded } from "@mergeloop/webhooks";
+import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import type { Applied, DoorView } from "./Delivery.ts";
+import type RepoQueue from "./RepoQueue.ts";
+import { nextAlarm, PROBE_OBJECT, type RepoQueueState, TICK_AFTER_MS } from "./RepoQueue.ts";
+
+/** A repo's queue actor could not be reached or failed to answer: worth a retry. */
+export class QueueUnavailable extends Data.TaggedError("QueueUnavailable")<{
+  readonly key: string;
+  readonly cause: unknown;
+}> {}
+
+// Alchemy (2.0.0-beta.88) types a stub method as the object's own method, so it carries the
+// object's `RuntimeContext` requirement and hides the `RpcCallError` the call can fail with.
+// The stub needs no `RuntimeContext` (`makeRpcStub` in @alchemy.run/cloudflare Workers/Rpc.ts);
+// this states what the call really does. Retire it when the stub type stops mirroring them.
+const rpc =
+  (key: string) =>
+  <A, E>(call: () => Effect.Effect<A, E, RuntimeContext>): Effect.Effect<A, QueueUnavailable> =>
+    // `getByName` runs inside the effect, so a stub that cannot be made fails the call too.
+    Effect.try({
+      try: () => call() as unknown as Effect.Effect<A, unknown>,
+      catch: (cause) => cause,
+    }).pipe(
+      Effect.flatten,
+      Effect.mapError((cause) => new QueueUnavailable({ key, cause })),
+    );
+
+/**
+ * The name of a repository's object: GitHub's id of the repository, and nothing else. Made here
+ * alone; every method takes the id.
+ */
+const nameOf = (repoId: number): string => `repo:${repoId}`;
+
+/** Whether `n` can be GitHub's id of a repository: an integer from 1 that a number holds whole. */
+const isRepoId = (n: number) => Number.isSafeInteger(n) && n > 0;
+
+/** `call` on the object of repository `repoId`; an id that is no repository's addresses nothing. */
+const onRepo =
+  (repoId: number) =>
+  <A, E>(
+    call: (name: string) => Effect.Effect<A, E, RuntimeContext>,
+  ): Effect.Effect<A, QueueUnavailable> =>
+    isRepoId(repoId)
+      ? rpc(nameOf(repoId))(() => call(nameOf(repoId)))
+      : Effect.fail(new QueueUnavailable({ key: String(repoId), cause: "not a repository id" }));
+
+/** Each repository's object, by GitHub's id of the repository. */
+export class RepoQueues extends Context.Service<
+  RepoQueues,
+  {
+    readonly wake: (repoId: number) => Effect.Effect<RepoQueueState, QueueUnavailable>;
+    readonly status: (repoId: number) => Effect.Effect<RepoQueueState, QueueUnavailable>;
+    /** Runs the store probe in an object of its own, no repository's. Dev only: it writes. */
+    readonly probe: Effect.Effect<ProbeReport, QueueUnavailable>;
+    /** Hands a door message to the repository's object: `Delivery.deliver` there. */
+    readonly deliver: (
+      repoId: number,
+      message: DoorMessageEncoded,
+    ) => Effect.Effect<Applied, QueueUnavailable>;
+    /** What the door's messages left in the repository's object. */
+    readonly door: (repoId: number) => Effect.Effect<DoorView, QueueUnavailable>;
+  }
+>()("@mergeloop/server/RepoQueues") {
+  /** One Durable Object per repository, named by `nameOf` its id. */
+  static readonly durable = (queues: Cloudflare.DurableObject<RepoQueue>) =>
+    Layer.succeed(
+      RepoQueues,
+      RepoQueues.of({
+        wake: (repoId) => onRepo(repoId)((name) => queues.getByName(name).wake(name)),
+        status: (repoId) => onRepo(repoId)((name) => queues.getByName(name).status(name)),
+        probe: Effect.suspend(() =>
+          rpc(PROBE_OBJECT)(() => queues.getByName(PROBE_OBJECT).probe()),
+        ),
+        deliver: (repoId, message) =>
+          onRepo(repoId)((name) => queues.getByName(name).deliver(message)),
+        door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
+      }),
+    );
+
+  /** Queues held in memory, whose alarms never fire, for tests that need no Worker. */
+  static readonly layerMemory = Layer.sync(RepoQueues, () => {
+    const queues = new Map<number, RepoQueueState>();
+    const status = (repoId: number) =>
+      Effect.sync(
+        () =>
+          queues.get(repoId) ?? {
+            key: nameOf(repoId),
+            wokeAt: null,
+            alarmAt: null,
+            ticks: 0,
+          },
+      );
+    return RepoQueues.of({
+      wake: (repoId) =>
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const before = yield* status(repoId);
+          const next = {
+            ...before,
+            wokeAt: now,
+            alarmAt: nextAlarm(before.alarmAt, now + TICK_AFTER_MS),
+          };
+          queues.set(repoId, next);
+          return next;
+        }),
+      status,
+      probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "no SQLite in memory" })),
+      deliver: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
+      door: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
+    });
+  });
+
+  /** Every call fails as an unreachable actor does, for tests of the 503 path. */
+  static readonly layerUnavailable = Layer.succeed(
+    RepoQueues,
+    RepoQueues.of({
+      wake: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      status: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      probe: Effect.fail(new QueueUnavailable({ key: PROBE_OBJECT, cause: "down" })),
+      deliver: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+    }),
+  );
+}

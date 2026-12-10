@@ -1,0 +1,300 @@
+// The per-repo database's schema. Each repo's `RepoQueue` Durable Object holds one, and is its
+// only writer. Derived from the Postgres tables after `crates/store/migrations/0035`, keyed by
+// repo no longer: the database is the repo's.
+//
+// Conventions: times are INTEGER unix milliseconds; JSON is TEXT; booleans are INTEGER 0 or 1.
+// Tables are STRICT, so a value of the wrong type fails as it did in Postgres instead of being
+// stored under SQLite's type affinity.
+import * as Effect from "effect/Effect";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
+
+const statements = (...ddl: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    for (const statement of ddl) yield* sql.unsafe(statement);
+  });
+
+/** Each statement of the first migration: the DDL, in order. */
+export const REPO_STORE_DDL: ReadonlyArray<string> = [
+  // What the object knows of its repo: its installation, its name.
+  `CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  ) STRICT`,
+
+  // One lane per trunk: the serialized `Lane`. `version` counts its saves.
+  `CREATE TABLE lanes (
+    trunk TEXT PRIMARY KEY,
+    lane TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+  ) STRICT`,
+
+  // The queue's log. `effect_key` makes a write idempotent: a step replayed after a crash
+  // records its event once. NULL never conflicts.
+  `CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    effect_key TEXT UNIQUE
+  ) STRICT`,
+  "CREATE INDEX events_by_pr ON events (pr, seq)",
+
+  // Each time a PR left the queue. `joined_seq` is the `enqueued` event it left from, NULL for
+  // a PR that left before it joined: what `hasLeft` compares, as times can tie.
+  `CREATE TABLE exits (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    enqueued_at INTEGER,
+    steps TEXT,
+    head TEXT,
+    at INTEGER NOT NULL,
+    joined_seq INTEGER
+  ) STRICT`,
+  "CREATE INDEX exits_by_pr ON exits (pr, seq)",
+
+  // A fork PR's head when a label went on it.
+  `CREATE TABLE label_heads (
+    pr INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    PRIMARY KEY (pr, label)
+  ) STRICT`,
+
+  // The repo's GitHub counters: one row, there for the life of the database, so they only
+  // grow. `changes` counts the changes webhooks marked to the repo itself. Every PR or value
+  // counter pruned was below `pruned_below`, and rows made since start there: a read that began
+  // before a prune can never match a counter made after it.
+  `CREATE TABLE gh_repo (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    changes INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER,
+    pruned_below INTEGER NOT NULL DEFAULT 0
+  ) STRICT`,
+  "INSERT INTO gh_repo (id) VALUES (1)",
+  `CREATE TRIGGER gh_repo_stays BEFORE DELETE ON gh_repo
+    BEGIN SELECT RAISE(ABORT, 'gh_repo keeps its row: prune clears its reads'); END`,
+  // What the queue last read of the repo itself, one row per part, so no part's size adds to
+  // another's: `config` (the file's text, NULL for none) with `config_path`, and `labels`,
+  // `repository` (JSON) with `codeowners:<i>`, each CODEOWNERS file's text in GitHub's order.
+  // A part keeps the repo's `changes` its read began at, as `read`.
+  `CREATE TABLE gh_repo_reads (
+    part TEXT PRIMARY KEY,
+    read INTEGER NOT NULL,
+    read_at INTEGER NOT NULL,
+    value TEXT
+  ) STRICT`,
+  `CREATE TABLE gh_prs (
+    number INTEGER PRIMARY KEY,
+    changes INTEGER NOT NULL DEFAULT 1,
+    read INTEGER NOT NULL DEFAULT 0,
+    node TEXT,
+    changed_at INTEGER
+  ) STRICT`,
+  `CREATE TABLE gh_values (
+    key TEXT PRIMARY KEY,
+    changes INTEGER NOT NULL DEFAULT 0,
+    changed_at INTEGER,
+    read INTEGER,
+    read_at INTEGER,
+    value TEXT
+  ) STRICT`,
+  `CREATE TABLE gh_value_prefixes (
+    prefix TEXT PRIMARY KEY,
+    changed_at INTEGER NOT NULL
+  ) STRICT`,
+
+  // The agent's reviews, one per PR head.
+  `CREATE TABLE reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    since_head TEXT,
+    diff_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'running', 'asks', 'failed', 'approved', 'changes', 'stale')),
+    claim INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    refused INTEGER NOT NULL DEFAULT 0 CHECK (refused IN (0, 1)),
+    ran_out TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    author_attempts INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    asked TEXT NOT NULL DEFAULT '[]',
+    answers TEXT NOT NULL DEFAULT '{}',
+    answered_by TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    retry_at INTEGER,
+    nudged_at INTEGER,
+    asked_at INTEGER,
+    answered_at INTEGER,
+    UNIQUE (number, head_sha)
+  ) STRICT`,
+  "CREATE INDEX reviews_by_pr ON reviews (number, id DESC)",
+  "CREATE INDEX reviews_todo ON reviews (id) WHERE status IN ('pending', 'running')",
+  "CREATE INDEX reviews_recent ON reviews (created_at)",
+
+  // A review's findings, one row each in the review's order: a serialized `Judged`, with its
+  // evidence capped. At most `FINDINGS_MAX` per review.
+  `CREATE TABLE review_findings (
+    review INTEGER NOT NULL REFERENCES reviews (id),
+    position INTEGER NOT NULL,
+    finding TEXT NOT NULL,
+    PRIMARY KEY (review, position)
+  ) STRICT`,
+
+  // A review's questions: `position` 1, 2, … and `id` `q1`, `q2`, … in the review's order;
+  // `seq` in the order asked, across reviews.
+  `CREATE TABLE review_questions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    review INTEGER NOT NULL REFERENCES reviews (id),
+    position INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    finding TEXT NOT NULL,
+    question TEXT NOT NULL,
+    asked_by TEXT NOT NULL,
+    answer TEXT,
+    error TEXT,
+    UNIQUE (review, position)
+  ) STRICT`,
+  "CREATE INDEX review_questions_open ON review_questions (review) WHERE answer IS NULL AND error IS NULL",
+];
+
+/**
+ * Each statement of the second migration: what the repo's webhook deliveries left for the queue
+ * to take (`Heard`), and the deliveries already applied, so a redelivery applies nothing twice.
+ * Not yet deployed anywhere, so edited in place rather than followed by a third.
+ */
+export const HEARD_DDL: ReadonlyArray<string> = [
+  // A fact a delivery stated of a PR: `pushed` (to `head`), `labeled` (`label` went on it). One
+  // row per PR, kind and label; a new delivery for it replaces the row, so `gen`, which
+  // AUTOINCREMENT never hands out twice, is the fact's generation. `label` and `head` are ''
+  // where the kind has none. A fork PR's head when labeled is `label_heads`', not a fact here.
+  `CREATE TABLE heard_facts (
+    gen INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pushed', 'labeled')),
+    label TEXT NOT NULL,
+    head TEXT NOT NULL,
+    delivery TEXT NOT NULL,
+    heard_at INTEGER NOT NULL,
+    UNIQUE (pr, kind, label)
+  ) STRICT`,
+  "CREATE INDEX heard_facts_by_kind ON heard_facts (kind, gen)",
+  "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
+  // GitHub's id of each delivery applied here, while GitHub may still send it again.
+  `CREATE TABLE heard_deliveries (
+    delivery TEXT PRIMARY KEY,
+    heard_at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX heard_deliveries_by_age ON heard_deliveries (heard_at)",
+];
+
+/** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
+export const migrations = {
+  "1_repo_store": statements(...REPO_STORE_DDL),
+  "2_heard": statements(...HEARD_DDL),
+};
+
+/**
+ * Turns on foreign keys for the connection, and fails if they stay off: `review_questions.review`
+ * must not be a constraint that does nothing. `node:sqlite` and D1 have them on already, and then
+ * nothing is set. Run outside a transaction, where the pragma is a no-op.
+ */
+export const enforceForeignKeys = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const on = Effect.map(
+    sql.unsafe<{ foreign_keys: number }>("PRAGMA foreign_keys"),
+    (rows) => rows[0]?.foreign_keys === 1,
+  );
+  if (yield* on) return;
+  yield* sql.unsafe("PRAGMA foreign_keys = ON");
+  if (!(yield* on)) {
+    return yield* new Migrator.MigrationError({
+      kind: "Failed",
+      message: "SQLite does not enforce foreign keys on this connection",
+    });
+  }
+});
+
+/** A migration, by `<id>_<name>`: the statements it runs. */
+export type MigrationRecords = Readonly<
+  Record<string, Effect.Effect<void, unknown, SqlClient.SqlClient>>
+>;
+
+/**
+ * Applies the migrations the database has not run, by `<id>_<name>`, and returns them. Each runs
+ * in a transaction of its own with its row of `migrations` inserted in it, so a failure keeps the
+ * ones before it. Not Effect's `Migrator`: it records every pending migration in one insert of two
+ * parameters each, which past 50 pending passes the 100 a Durable Object binds. The table is the
+ * one `Migrator` makes on SQLite, so a database it migrated carries on here.
+ */
+export const migrateWith = (records: MigrationRecords) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* enforceForeignKeys;
+    yield* sql`CREATE TABLE IF NOT EXISTS migrations (
+      migration_id integer PRIMARY KEY NOT NULL,
+      created_at datetime NOT NULL DEFAULT current_timestamp,
+      name VARCHAR(255) NOT NULL
+    )`;
+    const all = Object.entries(records)
+      .map(([key, effect]) => {
+        const m = /^(\d+)_(.+)$/.exec(key);
+        return m?.[1] === undefined || m[2] === undefined
+          ? undefined
+          : ([Number(m[1]), m[2], effect] as const);
+      })
+      .filter((m) => m !== undefined)
+      .sort(([a], [b]) => a - b);
+    if (all.length !== Object.keys(records).length) {
+      return yield* new Migrator.MigrationError({
+        kind: "BadState",
+        message: "a migration is not named <id>_<name>",
+      });
+    }
+    if (new Set(all.map(([id]) => id)).size !== all.length) {
+      return yield* new Migrator.MigrationError({
+        kind: "Duplicates",
+        message: "Found duplicate migration id's",
+      });
+    }
+    const [latest] = yield* sql<{ id: number | null }>`SELECT max(migration_id) AS id
+      FROM migrations`;
+    const pending = all.filter(([id]) => id > (latest?.id ?? 0));
+    for (const [id, name, effect] of pending) {
+      yield* sql
+        .withTransaction(
+          Effect.andThen(
+            effect,
+            sql`INSERT INTO migrations (migration_id, name) VALUES (${id}, ${name})`,
+          ),
+        )
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new Migrator.MigrationError({
+                cause,
+                kind: "Failed",
+                message: `Migration "${id}_${name}" failed`,
+              }),
+          ),
+        );
+    }
+    return pending.map(([id, name]) => [id, name] as const);
+  });
+
+/**
+ * Brings the database up to date: the migrations it has not run yet, by id and name. Run it at
+ * startup, before any store call.
+ */
+export const migrate = migrateWith(migrations);

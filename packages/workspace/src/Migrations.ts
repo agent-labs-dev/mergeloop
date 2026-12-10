@@ -364,12 +364,32 @@ export const REREADS_STATE_DDL: ReadonlyArray<string> = [
     WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))`,
 ];
 
+/**
+ * The one sweep of failed webhook deliveries that runs at a time, until `held_until`, and the
+ * guard each of its writes carries: two at once would each count a try of the same delivery.
+ * Not yet deployed anywhere, so edited in place rather than followed by another.
+ */
+export const REDELIVERY_RUNS_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE redelivery_runs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    holder TEXT NOT NULL,
+    held_until INTEGER NOT NULL
+  ) STRICT`,
+  // A row a sweep's batch writes first and deletes last: it can be written only while that
+  // sweep holds `redelivery_runs`, so a batch of a sweep another has taken over fails whole.
+  `CREATE TABLE redelivery_guard (
+    token TEXT PRIMARY KEY,
+    held INTEGER NOT NULL CHECK (held = 1)
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
   "2_redelivery_rotation": REDELIVERY_ROTATION_DDL,
   "3_rereads": REREADS_DDL,
   "4_reread_state": REREADS_STATE_DDL,
+  "5_redelivery_runs": REDELIVERY_RUNS_DDL,
 };
 
 /**

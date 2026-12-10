@@ -251,3 +251,49 @@ describe("Redeliveries", () => {
     }).pipe(Effect.provide(Services)),
   );
 });
+
+describe("the sweep's hold", () => {
+  it.effect("is one sweep's at a time, until it lets go or its time ends", () =>
+    Effect.gen(function* () {
+      const store = yield* Redeliveries;
+      expect(yield* store.hold("a", T0, T0 + 300_000)).toBe(true);
+      expect(yield* store.hold("b", T0 + 1, T0 + 300_001)).toBe(false);
+      // Its time ends at `held_until`: from then another may hold it.
+      expect(yield* store.hold("b", T0 + 299_999, T0 + 600_000)).toBe(false);
+      expect(yield* store.hold("b", T0 + 300_000, T0 + 600_000)).toBe(true);
+      // A release by one who no longer holds it changes nothing.
+      yield* store.release("a");
+      expect(yield* store.hold("c", T0 + 300_001, T0 + 600_001)).toBe(false);
+      yield* store.release("b");
+      expect(yield* store.hold("c", T0 + 300_001, T0 + 600_001)).toBe(true);
+    }).pipe(Effect.provide(Services)),
+  );
+});
+
+describe("the sweep's guard", () => {
+  it.effect("lets a holder write, and refuses one whose hold another took", () =>
+    Effect.gen(function* () {
+      const store = yield* Redeliveries;
+      const d = (id: number): Delivery => ({ id, guid: "g", delivered: false });
+      expect(yield* store.hold("a", T0, T0 + 1000)).toBe(true);
+      const a = store.heldBy("a");
+      yield* a.record([d(1)], T0);
+      yield* a.sent("g", 1, T0);
+      yield* a.refused("g", 1, T0);
+      yield* a.settle(Option.none(), T0, 10, { before: 0, limit: 10 });
+      expect(yield* store.hold("b", T0 + 1000, T0 + 2000)).toBe(true);
+      const lost = [
+        yield* Effect.flip(a.record([d(2)], T0 + 1001)),
+        yield* Effect.flip(a.sent("g", 1, T0 + 1001)),
+        yield* Effect.flip(a.refused("g", 1, T0 + 1001)),
+        yield* Effect.flip(a.settle(Option.some(2), T0 + 1001, 10, { before: 0, limit: 10 })),
+      ];
+      expect(lost.map((e) => e.message)).toEqual(Array(4).fill("a no longer holds the sweep"));
+      const row = (yield* exec("SELECT delivery_id, tries FROM redeliveries"))[0];
+      expect(row).toEqual({ delivery_id: 1, tries: 1 });
+      expect(yield* exec("SELECT count(*) AS n FROM redelivery_guard")).toEqual([{ n: 0 }]);
+      yield* store.heldBy("b").sent("g", 1, T0 + 1002);
+      expect((yield* exec("SELECT tries FROM redeliveries"))[0]).toEqual({ tries: 2 });
+    }).pipe(Effect.provide(Services)),
+  );
+});

@@ -15,6 +15,7 @@ import { CAPS } from "../src/payload.ts";
 
 const HEAP_MB = 40;
 const CHILD = fileURLToPath(new URL("./memory/child.ts", import.meta.url));
+const RETENTION = fileURLToPath(new URL("./memory/retention-child.ts", import.meta.url));
 
 interface Line {
   readonly name: string;
@@ -23,6 +24,7 @@ interface Line {
   readonly json: boolean;
   readonly kept: number;
   readonly retained: number;
+  readonly offHeap: number;
   readonly ref: number | string | null;
   readonly touches: ReadonlyArray<boolean | null> | null;
 }
@@ -57,8 +59,10 @@ describe("the largest deliveries", () => {
       expect(l.json, l.name).toBe(true);
       // What it keeps: the payload's few fields, under a kilobyte here.
       expect(l.kept, l.name).toBeLessThan(1024);
-      // What it holds once done, collected: nothing of the body (loose, as a heap is).
+      // What it holds once done, collected: nothing of the body (loose, as a heap is), in the
+      // heap or out of it: a scanner that kept a copy of the body in a buffer shows here.
       expect(l.retained, l.name).toBeLessThan(1024 * 1024);
+      expect(l.offHeap, l.name).toBeLessThan(1024 * 1024);
     }
     const by = new Map(lines.map((l) => [l.name, l]));
     // Folded, however many commits: the config file's last touch.
@@ -69,5 +73,27 @@ describe("the largest deliveries", () => {
     // A kept field past its cap is there, but read as no string.
     expect(by.get("a kept string of escapes")?.ref).toBe("Symbol(other)");
     expect(CAPS.ref).toBeLessThan(by.get("a kept string of escapes")?.bytes ?? 0);
+  }, 60_000);
+
+  // What outlives an answer holds nothing of the body: three 10 MB deliveries whose door never
+  // answers and ignores its interruption, each answered 503 at the deadline; their bodies all
+  // collected while the doors still hang. Counted with `WeakRef`s after forced collections in a
+  // process of its own: a body still reachable is never collected, whatever the load.
+  it("anAnswerOutlivedHoldsNothingOfTheBody", () => {
+    const out = execFileSync(
+      process.execPath,
+      ["--expose-gc", "--experimental-transform-types", "--no-warnings", RETENTION],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 },
+    );
+    const line = JSON.parse(out.trim().split("\n").at(-1) ?? "{}") as {
+      alive: number;
+      hung: number;
+      outcomes: ReadonlyArray<unknown>;
+    };
+    expect(line.hung).toBe(3);
+    expect(line.outcomes).toEqual(
+      Array(3).fill({ _tag: "Unavailable", status: 503, what: "budget" }),
+    );
+    expect(line.alive).toBe(0);
   }, 60_000);
 });

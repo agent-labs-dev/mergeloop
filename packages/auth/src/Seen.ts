@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { SEEN_FOR } from "./constants.ts";
+import { fullNameKey } from "./names.ts";
 
 /** Entries a map keeps at most: the oldest goes first. Not in the Rust, whose maps grow for 5 minutes. */
 export const SEEN_CAP = 10_000;
@@ -66,28 +67,21 @@ export const recent = <V>(cap: number = SEEN_CAP): Recent<V> => {
   };
 };
 
-/**
- * The key of a repository in a map of what GitHub said: `owner/name` in lower case, as GitHub's
- * names ignore case. Every key built from a repository's name goes through here.
- */
-export const repoKey = (repo: { readonly owner: string; readonly name: string }): string =>
-  `${repo.owner}/${repo.name}`.toLowerCase();
-
 /** The repos of a workspace that a signed-in user can read, as `owner/name`. */
 export interface Readable {
   /** Their names as GitHub writes them, as the store keeps them. */
   readonly names: ReadonlyArray<string>;
-  readonly lower: ReadonlySet<string>;
+  /** Their keys, by `fullNameKey`: a name GitHub could not have has none, and matches nothing. */
+  readonly keys: ReadonlySet<string>;
 }
 
 export const readable = (names: ReadonlyArray<string>): Readable => ({
   names,
-  lower: new Set(names.map((n) => n.toLowerCase())),
+  keys: new Set(names.flatMap((n) => Option.toArray(fullNameKey(n)))),
 });
 
-/** GitHub's repo names ignore case. */
-export const readableContains = (r: Readable, repo: string): boolean =>
-  r.lower.has(repo.toLowerCase());
+/** Whether the repo of `key`, a `repoKey`, is among them. */
+export const readableContains = (r: Readable, key: string): boolean => r.keys.has(key);
 
 export class Seen extends Context.Service<
   Seen,

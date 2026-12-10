@@ -17,7 +17,8 @@ import { hash } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, type AuthRefused, internal, refused } from "./errors.ts";
 import { type Headers, sessionToken } from "./http.ts";
-import { type Readable, readable, readableContains, repoKey } from "./Seen.ts";
+import { repoKey } from "./names.ts";
+import { type Readable, readable, readableContains } from "./Seen.ts";
 import {
   currentSession,
   openUserToken,
@@ -32,6 +33,16 @@ const SIGN_IN_AGAIN = "Sign in again first.";
 const signInAgain = () => refused(401, SIGN_IN_AGAIN);
 const noRepo = (repo: RepoName) => refused(404, `No repo ${repo}.`);
 const tokenRefused = () => refused(401, "GitHub does not take this token.");
+
+/**
+ * The key of `repo`, or its refusal as the unknown repository it is: a name GitHub cannot have
+ * reaches no cache, no comparison and no call.
+ */
+const known = (repo: RepoName): Effect.Effect<string, AuthRefused> =>
+  Option.match(repoKey(repo), {
+    onNone: () => Effect.fail(noRepo(repo)),
+    onSome: Effect.succeed,
+  });
 
 /** A user call's failure, with a 401 from GitHub as `onRevoked` says. */
 const userCall =
@@ -89,8 +100,9 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
       }),
     mayPush: (repo) =>
       Effect.gen(function* () {
+        const name = yield* known(repo);
         const token = yield* githubToken;
-        const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
+        const key = `${yield* hash(Redacted.value(token))} ${name}`;
         if (Option.isSome(yield* d.seen.writers.get(key))) return true;
         const may = yield* User.canWrite(d.http, token, repo).pipe(userCall(signInAgain));
         // Only a yes is kept: one just given push access need not wait.
@@ -135,9 +147,8 @@ export type Caller =
   | ({ readonly _tag: "Token"; readonly token: Redacted.Redacted<string> } & CallerOps);
 
 /** The installation of the App on the repo, if it has one: as the App reads it, kept `SEEN_FOR`. */
-const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
+const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, key: string) =>
   Effect.gen(function* () {
-    const key = repoKey(repo);
     const seen = yield* d.seen.installations.get(key);
     if (Option.isSome(seen)) return seen;
     const app = App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
@@ -172,17 +183,18 @@ const makeCaller = (
 
   const installationOn = (repo: RepoName) =>
     Effect.gen(function* () {
+      const name = yield* known(repo);
       // Without the App, before GitHub hears of the token.
       const creds = yield* appCredentials(d);
       if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
       const token = yield* githubToken;
-      const key = `${yield* hash(Redacted.value(token))} ${repoKey(repo)}`;
+      const key = `${yield* hash(Redacted.value(token))} ${name}`;
       if (Option.isNone(yield* d.seen.reads.get(key))) {
         const reads = yield* User.canRead(d.http, token, repo).pipe(userCall(tokenRefused));
         if (!reads) return yield* noRepo(repo);
         yield* d.seen.reads.put(key, true);
       }
-      return yield* installationOf(d, creds.value, repo);
+      return yield* installationOf(d, creds.value, repo, name);
     });
 
   const workspaceOf = (repo: RepoName) =>
@@ -194,10 +206,10 @@ const makeCaller = (
 
   const repoCall = (installationId: number, repo: RepoName): Effect.Effect<number, AuthError> =>
     who._tag === "User"
-      ? Effect.flatMap(who.signedIn.readable(installationId), (r) =>
-          readableContains(r, repo.toString())
-            ? Effect.succeed(installationId)
-            : Effect.fail(noRepo(repo)),
+      ? Effect.flatMap(
+          Effect.zip(known(repo), who.signedIn.readable(installationId)),
+          ([name, r]) =>
+            readableContains(r, name) ? Effect.succeed(installationId) : Effect.fail(noRepo(repo)),
         )
       : Effect.flatMap(workspaceOf(repo), (id) =>
           id === installationId ? Effect.succeed(installationId) : Effect.fail(noRepo(repo)),
@@ -217,7 +229,7 @@ const makeCaller = (
       Effect.gen(function* () {
         const id = yield* repoCall(installationId, repo);
         if (who._tag === "User") return id;
-        const key = `${yield* hash(Redacted.value(who.token))} ${repoKey(repo)}`;
+        const key = `${yield* hash(Redacted.value(who.token))} ${yield* known(repo)}`;
         // A hit writes nothing: what GitHub said holds 5 minutes from when it said it.
         if (Option.isSome(yield* d.seen.admins.get(key))) return id;
         const admin = yield* User.canAdmin(d.http, who.token, repo).pipe(userCall(tokenRefused));

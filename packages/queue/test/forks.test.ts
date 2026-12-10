@@ -424,6 +424,7 @@ describe("a fork PR queued before forks were pinned", () => {
         yield* run.drain();
         expect(run.merged()).toEqual([]);
         expect(yield* run.kinds(1)).toContain("unpinned");
+        expect(run.commentsOn(1).join("\n")).toContain("GitHub sent no webhook for its label");
       }),
     );
   });

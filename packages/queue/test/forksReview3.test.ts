@@ -48,8 +48,8 @@ function mergedFrom(run: Run, n: number): Array<string> {
     });
 }
 
-/** A lane entry for `number`, running, its merge's intent recorded at `pin`, or none. */
-const mergingAt = (number: number, pin: string, entry = true) =>
+/** A lane entry for `number` pinned at `pin`, or none, running, its merge's intent at `head`. */
+const mergingAt = (number: number, pin: string, entry = true, head = pin) =>
   Effect.gen(function* () {
     const store = yield* RepoStore;
     const [synced] = Lane.sync(Lane.emptyLane, [
@@ -69,7 +69,7 @@ const mergingAt = (number: number, pin: string, entry = true) =>
         store.saveLane("main", {
           ...active,
           entries: entry ? active.entries : [],
-          merging: Option.some({ number, prs: [number], top: number, head: pin }),
+          merging: Option.some({ number, prs: [number], top: number, head }),
         }),
       ),
     );
@@ -169,6 +169,24 @@ describe("point 1: a merge goes into the trunk it was queued for, past the Rust'
         const result = yield* run.tryTick();
         expect(Result.isFailure(result)).toBe(true);
         expect(run.gh.state.mergeAsks).toBe(0);
+      }),
+    );
+  });
+
+  // A fork's merge asked again of a head the entry never held, its pin standing and the PR at
+  // that head: refused.
+  it.effect("aForkMergeOfAHeadItsEntryNeverHeldIsRefused", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.state.push(1, "pr-1-v1");
+        yield* mergingAt(1, "pr-1-v0", true, "pr-1-v1");
+        yield* run.tryTick();
+        yield* run.quiet(500);
+        expect(run.gh.state.mergeAsks).toBe(0);
+        expect(run.merged()).toEqual([]);
       }),
     );
   });
@@ -459,6 +477,20 @@ describe("point 4: a healthy fork is not ejected by what nobody did", () => {
 });
 
 describe("point 5: a label renamed or deleted leaves no pin standing", () => {
+  // A `label` event naming a retry mark's key clears no retry mark: only pins go.
+  it.effect("aLabelEventNamingARetryMarkKeepsTheMark", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    const mark = `retry-checks:${FAILED}`;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* seed((yield* RepoStore).setLabelHead(1, mark, "pr-1-v0"));
+        yield* run.labelChanged([mark]);
+        expect(yield* (yield* RepoStore).labelHead(1, mark)).toEqual(Option.some("pr-1-v0"));
+      }),
+    );
+  });
+
   // F3: the trigger renamed away, another label put on at v1 and renamed to the trigger: the
   // `label` deliveries clear the pins, and v0 never merges.
   it.effect("F3_aRenameSwapWithItsDeliveriesMergesNothing", () => {
@@ -537,6 +569,29 @@ describe("point 5: a label renamed or deleted leaves no pin standing", () => {
 });
 
 describe("point 6: skew past the bounds fails closed", () => {
+  // The quiet before a labelling counts from the earlier of its delivery and its event: a delivery
+  // a second early, the label taken off 31s before the event, is ambiguous.
+  it.effect("theQuietCountsFromAnEarlyDelivery", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* TestClock.adjust(40 * SEC);
+        run.gh.state.pr(1).labelEvents = [
+          { kind: "labeled", label: TRIGGER, at: 5 * SEC },
+          { kind: "unlabeled", label: TRIGGER, at: 9 * SEC },
+          { kind: "labeled", label: TRIGGER, at: 40 * SEC },
+        ];
+        yield* run.labeled(1, "pr-1-v0", TRIGGER, 39 * SEC);
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+      }),
+    );
+  });
+
   // F2: the delivery 3s late, a second past `LABEL_TIME_LATE`, the later labelling 1s early:
   // every delivery arrives, and the old head never merges.
   it.effect("F2_aDeliveryThreeSecondsLateNeverMatchesALaterLabelling", () => {

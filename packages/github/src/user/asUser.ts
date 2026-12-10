@@ -3,7 +3,8 @@
 // `GitHubRateLimited`, which the transport raises; any other 403 `GitHubForbidden`.
 //
 // Differs on purpose from the Rust:
-// - A list is read to `MAX_REST_PAGES` pages at most; a longer one fails, never cut short.
+// - A list is read to `MAX_REST_PAGES` pages at most; a longer one fails, never cut short. It
+//   ends at its `total_count` too, so 5,000 items take 50 pages, not a 51st that fails.
 // - A repo whose owner or name GitHub could not have, as `..`, is no repo: false, unasked. The
 //   Rust pastes the name into the path, where `/repos/../x` reads `/x`.
 // - Sent once, as the Rust's: no retry of a 5xx. A person waits on these.
@@ -75,8 +76,12 @@ export interface UserInstallation {
   readonly avatarUrl: string;
 }
 
-/** Every item under `key` of a page-numbered list, until a page shorter than 100. */
-const pages = (
+/**
+ * Every item under `key` of a page-numbered list, until a page shorter than 100, or as many as
+ * the list's `total_count` says, where it says: a list of exactly a page's multiple ends without
+ * asking for the empty page after it, which would be one past `MAX_REST_PAGES` at the most.
+ */
+export const pages = (
   client: HttpClient.HttpClient,
   token: Redacted.Redacted<string>,
   path: string,
@@ -94,7 +99,14 @@ const pages = (
       const body = yield* ok(url, yield* get(client, token, url));
       const batch = J.arr(J.at(body, key)) ?? [];
       all.push(...batch);
-      if (batch.length < PER_PAGE) return all;
+      const total = J.u64(J.at(body, "total_count"));
+      // More than one read takes, said by the first page: no more pages are asked for.
+      if (total !== undefined && total > MAX_REST_PAGES * PER_PAGE) {
+        return yield* new GitHubFailed({
+          reason: `GET ${path}: more than ${MAX_REST_PAGES} pages of ${key}`,
+        });
+      }
+      if (batch.length < PER_PAGE || (total !== undefined && all.length >= total)) return all;
     }
   });
 

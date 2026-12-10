@@ -159,6 +159,32 @@ describe("the event table, against the Rust", () => {
     }
   });
 
+  // Not in the Rust: installation 0 is no installation GitHub has; the door's message needs one.
+  it("installationZeroReachesNoQueue", () => {
+    const p = plan(
+      "pull_request",
+      pick(
+        bytes(
+          '{"action":"edited","installation":{"id":0},"repository":{"id":42,"full_name":"o/r"}}',
+        ),
+        SHAPE,
+      ) ?? {},
+    );
+    expect(Option.isNone(p.door)).toBe(true);
+  });
+
+  // Only a removal retires: an `added` that carries a removed list writes nothing.
+  it("onlyARemovalRetires", () => {
+    const body = (action: string) =>
+      bytes(
+        `{"action":"${action}","installation":{"id":7},"repositories_removed":[{"id":42,"full_name":"o/r"}]}`,
+      );
+    expect(plan("installation_repositories", pick(body("added"), SHAPE) ?? {}).records).toEqual([]);
+    expect(plan("installation_repositories", pick(body("removed"), SHAPE) ?? {}).records).toEqual([
+      { kind: "forget", installationId: 7, repoId: 42 },
+    ]);
+  });
+
   // Not in the Rust: the queue it reaches is the payload's own repository, under the payload's
   // own installation, and its records are under that installation alone.
   it("actsOnlyUnderThePayloadsInstallation", () => {

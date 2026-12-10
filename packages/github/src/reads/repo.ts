@@ -33,7 +33,10 @@ const vars = (repo: RepoName, more: { readonly [k: string]: Json } = {}): Json =
   ...more,
 });
 
-/** The labeled PRs a snapshot reads at a time: a page of 25 costs 1 point, of 100 5, every tick. */
+/**
+ * The labeled PRs a snapshot reads at a time, every tick: a page of 25, each PR with its last 20
+ * label events, asks 203 connections, 2 points.
+ */
 const SNAPSHOT_PAGE = 25;
 
 /** The repo's config file on its default branch, at the first config path that has one. */

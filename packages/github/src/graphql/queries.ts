@@ -10,8 +10,18 @@ const SUMMARY_FIELDS = `number state title body isDraft isCrossRepository review
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login avatarUrl } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
 
-/** `PR_FIELDS` in `repo.rs`: a PR as the queue reads it. */
-export const PR_FIELDS = `${SUMMARY_FIELDS} mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } }`;
+/** How many of a PR's last label events a read returns: `LABEL_EVENTS_FIELDS`' `last`. */
+export const LABEL_EVENTS = 20;
+
+/**
+ * Differs from the Rust on purpose: the PR's last label events, oldest first, which say when a
+ * fork PR's label went on. What a deleted label leaves there is for a live check to record:
+ * an item the read cannot take for an event of a named label reads as one it cannot tell.
+ */
+export const LABEL_EVENTS_FIELDS = ` labelEvents: timelineItems(last: ${LABEL_EVENTS}, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { nodes { __typename ... on LabeledEvent { createdAt label { name } } ... on UnlabeledEvent { createdAt label { name } } } }`;
+
+/** `PR_FIELDS` in `repo.rs`: a PR as the queue reads it, with its label events. */
+export const PR_FIELDS = `${SUMMARY_FIELDS} mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } }${LABEL_EVENTS_FIELDS}`;
 
 /** `FIELDS` in `crates/github/src/codeowners.rs`: the trunk's name, rules and CODEOWNERS. */
 export const CODE_OWNERS_FIELDS = `defaultBranchRef { name rules(first: 50) { nodes { parameters { ... on PullRequestParameters { requireCodeOwnerReview } } } } }

@@ -9,6 +9,7 @@ import * as CodeOwners from "../codeOwners.ts";
 import {
   type Actor,
   checkCodeOwners,
+  type LabelEvent,
   type PullRequest,
   type RepoSnapshot,
   type ReviewNode,
@@ -74,7 +75,39 @@ const tryActor = (v: Json): Actor | undefined => {
   }
 };
 
-/** A PR node read, without its code owners checked: serde's `PullRequest`. */
+/** An item of the PR's timeline the read cannot take for an event of a named label. */
+const UNREADABLE: LabelEvent = { kind: "unreadable" };
+
+/** A `LabeledEvent` or `UnlabeledEvent` of a named label at a time; anything else is unreadable. */
+const labelEvent = (v: Json): LabelEvent => {
+  if (obj(v) === undefined) return UNREADABLE;
+  const typename = at(v, "__typename");
+  const kind =
+    typename === "LabeledEvent"
+      ? "labeled"
+      : typename === "UnlabeledEvent"
+        ? "unlabeled"
+        : undefined;
+  const created = str(at(v, "createdAt"));
+  const when = created === undefined ? Number.NaN : Date.parse(created);
+  const label = str(at(v, "label", "name"));
+  if (kind === undefined || !Number.isFinite(when) || label === undefined || label === "") {
+    return UNREADABLE;
+  }
+  return { kind, label, at: when };
+};
+
+/**
+ * The PR's label events, never failing the read of the PR: a connection or list it cannot read
+ * is one unreadable item, so the timeline says nothing it can be taken at.
+ */
+const labelEvents = (node: Json): ReadonlyArray<LabelEvent> => {
+  if (!Object.hasOwn(obj(node) ?? {}, "labelEvents")) return [];
+  const list = arr(at(node, "labelEvents", "nodes"));
+  return list === undefined ? [UNREADABLE] : list.map(labelEvent);
+};
+
+/** A PR node read, without its code owners checked: serde's `PullRequest`, and its label events. */
 export const readPullRequest = (node: Json): PullRequest => {
   need(obj(node), "a PR node is an object");
   const labelName = (l: Json) => (obj(l) === undefined ? undefined : field(l, "name", str));
@@ -108,6 +141,7 @@ export const readPullRequest = (node: Json): PullRequest => {
     headRefName: field(node, "headRefName", str),
     headRefOid: field(node, "headRefOid", str),
     labels: field(node, "labels", nodes(labelName)),
+    labelEvents: labelEvents(node),
     files: defaulted(node, "files", nodes(filePath), []),
     awaitsCodeOwner: false,
     fixCommits: Trailers.fixesUsed(fixMessages.reverse()),

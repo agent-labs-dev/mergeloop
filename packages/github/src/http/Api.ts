@@ -244,7 +244,13 @@ export const graphqlData = (
     if (missingOk && data === null) return yield* failed();
     // `res.get("errors")`: present, even as `null`.
     const hasErrors = Object.hasOwn(J.obj(res) ?? {}, "errors");
-    if (hasErrors && !(missingOk && allNotFound)) return yield* failed();
+    // GitHub nulls a timeline item whose non-null field it cannot fill and says so here; the
+    // PR's reader takes that item for one it cannot tell, and the rest of the answer stands.
+    const onlyInLabelEvents =
+      listed !== undefined &&
+      listed.length > 0 &&
+      listed.every((e) => (J.arr(J.at(e, "path")) ?? []).includes("labelEvents"));
+    if (hasErrors && !(missingOk && allNotFound) && !onlyInLabelEvents) return yield* failed();
     const fields = J.obj(data);
     if (fields !== undefined && Object.hasOwn(fields, "rateLimit")) {
       const { rateLimit, ...rest } = fields;

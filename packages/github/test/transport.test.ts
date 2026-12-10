@@ -316,9 +316,19 @@ describe("transport", () => {
     }),
   );
 
+  // Differs from the Rust on purpose: a 401 says the token no longer works, revoked before or
+  // expired, which is what revoking it is for, so it succeeds; the Rust fails it.
+  it.effect("aTokenGitHubNoLongerTakesIsRevoked", () =>
+    Effect.gen(function* () {
+      const { http, calls } = scripted([[401, "", '{"message":"Bad credentials"}']]);
+      yield* revokeToken(Redacted.make("t")).pipe(Effect.provide(http));
+      expect(calls.length).toBe(1);
+    }),
+  );
+
   it.effect("aRefusedRevokeFails", () =>
     Effect.gen(function* () {
-      const { http } = scripted([[401, "", '{"message":"Bad credentials"}']]);
+      const { http } = scripted([[403, "", '{"message":"Forbidden"}']]);
       const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
       expect(e._tag).toBe("GitHubFailed");
     }),

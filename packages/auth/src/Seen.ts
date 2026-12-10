@@ -15,11 +15,13 @@ export const SEEN_CAP = 10_000;
 /**
  * A map of what GitHub said, each entry live for `SEEN_FOR` from when it was put.
  *
- * It stamps its own entries from the clock, never below the last stamp it gave: the order
- * entries go in is the order of their stamps, so the expired are always a prefix and a put sweeps
- * exactly them off the front. A put of a key already there moves it to the back with a new stamp.
- * A get writes nothing, so no hit extends a life: an entry lives from when GitHub last said so.
- * Differs on purpose from the Rust, whose callers re-put on a hit, and whose maps have no cap.
+ * It stamps its own entries from the clock. Each get and put reads the clock; one that reads a
+ * time earlier than the last it read forgets everything, since nothing it knew can be dated any
+ * more: a cache may always forget. So stamps only grow, the order entries go in is the order of
+ * their stamps, the expired are always a prefix, and a put sweeps exactly them off the front. A
+ * put of a key already there moves it to the back. No hit extends a life: an entry lives from
+ * when GitHub last said so. Differs on purpose from the Rust, whose callers re-put on a hit, and
+ * whose maps have no cap.
  */
 export interface Recent<V> {
   readonly cap: number;
@@ -33,23 +35,33 @@ export interface Recent<V> {
   readonly entries: () => ReadonlyArray<{ readonly key: string; readonly at: number }>;
 }
 
-export const recent = <V>(cap: number = SEEN_CAP): Recent<V> => {
+export const recent = <V>(
+  cap: number = SEEN_CAP,
+  /** Counts the entries a put's sweep visits: for tests. */
+  probe?: { visited: number },
+): Recent<V> => {
   const map = new Map<string, { readonly at: number; readonly value: V }>();
   let last = Number.NEGATIVE_INFINITY;
-  // Live while younger than `SEEN_FOR`; an entry stamped after now, as after the clock went
-  // back, is not known to be young.
+  // Live while younger than `SEEN_FOR`, and never stamped after now.
   const live = (at: number, now: number) => now - at < SEEN_FOR && now >= at;
+  /** Now; if the clock went back since it was last read, nothing known is kept. */
+  const observe = Effect.map(Clock.currentTimeMillis, (now) => {
+    if (now < last) map.clear();
+    last = now;
+    return now;
+  });
   return {
     cap,
     get: (key) =>
-      Effect.map(Clock.currentTimeMillis, (now) => {
+      Effect.map(observe, (now) => {
         const e = map.get(key);
         return e !== undefined && live(e.at, now) ? Option.some(e.value) : Option.none();
       }),
     put: (key, value) =>
-      Effect.map(Clock.currentTimeMillis, (now) => {
+      Effect.map(observe, (now) => {
         // Expired is `now - at >= SEEN_FOR`, monotone in `at`: with stamps in order, a prefix.
         for (const [k, e] of map) {
+          if (probe !== undefined) probe.visited++;
           if (now - e.at < SEEN_FOR) break;
           map.delete(k);
         }
@@ -58,9 +70,7 @@ export const recent = <V>(cap: number = SEEN_CAP): Recent<V> => {
           const oldest = map.keys().next();
           if (oldest.done !== true) map.delete(oldest.value);
         }
-        const at = Math.max(now, last);
-        last = at;
-        map.set(key, { at, value });
+        map.set(key, { at: now, value });
       }),
     size: () => map.size,
     entries: () => Array.from(map, ([key, e]) => ({ key, at: e.at })),

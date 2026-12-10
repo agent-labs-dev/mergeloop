@@ -11,7 +11,9 @@ import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
 import { SEEN_FOR } from "../src/constants.ts";
-import { recent, Seen } from "../src/Seen.ts";
+import { recent, SEEN_CAP, Seen } from "../src/Seen.ts";
+import { BREAKS, unbroken } from "./fixtures/brokenRecent.ts";
+import { checkRecent } from "./fixtures/recentSpec.ts";
 import { bearer, type Call, gate, type Scripted, T0, world } from "./support.ts";
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
@@ -71,74 +73,33 @@ describe("the cache, as sequences", () => {
   });
 });
 
-/** A seeded generator: mulberry32. */
-const prng = (seed: number) => {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
-  };
-};
+const SEEDS = [1, 2, 3, 42, 1337, 2026, 31337, 65537];
 
 describe("the cache, as a property", () => {
-  for (const seed of [1, 2, 3, 42, 1337, 2026, 31337, 65537]) {
-    it.effect(`noExpiredHitNoWrongEvictionNoWritingGet seed ${seed}`, () =>
+  for (const seed of SEEDS) {
+    it.effect(`theCacheMeetsItsSpecification seed ${seed}`, () =>
+      Effect.map(
+        checkRecent((cap) => recent<number>(cap), seed),
+        (v) => expect(v).toBeUndefined(),
+      ),
+    );
+  }
+
+  it.effect("theModelPassesTheSameCacheWithNothingBroken", () =>
+    Effect.gen(function* () {
+      for (const seed of SEEDS) expect(yield* checkRecent(unbroken, seed)).toBeUndefined();
+    }),
+  );
+
+  for (const [what, make] of BREAKS) {
+    it.effect(`theModelCatches ${what}`, () =>
       Effect.gen(function* () {
-        yield* TestClock.setTime(T0);
-        const rand = prng(seed);
-        const CAP = 6;
-        const r = recent<number>(CAP);
-        // The model: each key's stamp, as the cache must give it.
-        const stamps = new Map<string, number>();
-        let last = Number.NEGATIVE_INFINITY;
-        let clock = T0;
-        // Returned only while young: within `SEEN_FOR` of its stamp, and not stamped after now.
-        const live = (at: number) => clock - at < SEEN_FOR && clock >= at;
-        // Expired: `SEEN_FOR` past its stamp. One stamped after a clock that went back is not.
-        const expired = (at: number) => clock - at >= SEEN_FOR;
-        for (let step = 0; step < 2000; step++) {
-          const roll = rand();
-          const key = `k${Math.floor(rand() * 10)}`;
-          if (roll < 0.45) {
-            const before = r.entries();
-            const presentLive = before.filter((e) => !expired(e.at)).map((e) => e.key);
-            const anyExpired = before.some((e) => expired(e.at));
-            yield* r.put(key, step);
-            const stamp = Math.max(clock, last);
-            last = stamp;
-            stamps.set(key, stamp);
-            const after = r.entries();
-            const kept = new Set(after.map((e) => e.key));
-            expect(after.find((e) => e.key === key)?.at).toBe(stamp);
-            expect(after.length).toBeLessThanOrEqual(CAP);
-            for (const k of presentLive) {
-              if (kept.has(k) || k === key) continue;
-              // A live entry went: only at the cap, and with no expired one left to go first.
-              expect(before.length).toBe(CAP);
-              expect(anyExpired).toBe(false);
-            }
-            // Order is the order of stamps.
-            for (let i = 1; i < after.length; i++) {
-              expect((after[i]?.at ?? 0) >= (after[i - 1]?.at ?? 0)).toBe(true);
-            }
-          } else if (roll < 0.8) {
-            const before = JSON.stringify(r.entries());
-            const got = yield* r.get(key);
-            expect(JSON.stringify(r.entries())).toBe(before);
-            if (Option.isSome(got)) {
-              const at = stamps.get(key);
-              expect(at !== undefined && live(at)).toBe(true);
-            }
-          } else {
-            // The clock steps, mostly forward, sometimes back.
-            const by = rand() < 0.8 ? Math.floor(rand() * 200_000) : -Math.floor(rand() * 90_000);
-            clock += by;
-            yield* TestClock.setTime(clock);
-          }
+        const found: Array<string> = [];
+        for (const seed of SEEDS) {
+          const v = yield* checkRecent(make, seed);
+          if (v !== undefined) found.push(v);
         }
+        expect(found.length, what).toBeGreaterThan(0);
       }),
     );
   }
@@ -155,8 +116,84 @@ describe("the cache, as a property", () => {
         seen.writers,
       ]) {
         expect(typeof m.entries).toBe("function");
-        expect(m.cap).toBeGreaterThan(0);
+        expect(m.cap).toBe(SEEN_CAP);
       }
     }).pipe(Effect.provide(Seen.layerMemory)),
+  );
+});
+
+describe("the cache, when the clock goes back", () => {
+  it.effect("forgetsWhatItKnewAndStampsFromTheNewTime", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
+      const r = recent<number>();
+      yield* r.put("a", 1);
+      yield* TestClock.setTime(T0 - 10 * 60_000);
+      // A step back: nothing known before it is a hit, and what is put now lives from now.
+      expect(yield* r.get("a")).toEqual(Option.none());
+      yield* r.put("b", 2);
+      expect(yield* r.get("b")).toEqual(Option.some(2));
+      expect(r.entries()).toEqual([{ key: "b", at: T0 - 10 * 60_000 }]);
+    }),
+  );
+
+  it.effect("aDemotedAdminNeverRegainsAdminAfterTheClockStepsBack", () => {
+    // The review's sequence: a yes learned at T0, the clock steps back ten minutes, a yes learned
+    // then, GitHub says no a second later. When the clock reaches T0 again, ten minutes after the
+    // demotion, the yes must not come alive: GitHub is asked, and says no.
+    let admin = true;
+    const w = world({
+      github: (call: Call) => {
+        if (call.path === "/rate_limit") return ok({});
+        if (call.path === "/repos/o/r") return ok({ permissions: { push: true, admin } });
+        if (call.path === "/repos/o/other") return ok({ permissions: { push: true, admin: true } });
+        if (call.path.endsWith("/installation")) return ok({ id: 1 });
+        return [404, "", "{}"];
+      },
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const c = yield* Effect.flatMap(Auth, (a) => a.caller(bearer("ghp_alice")));
+        expect(yield* c.repoAdmin(1, repo("o/other"))).toBe(1);
+        const STEP_BACK = 10 * 60_000;
+        yield* TestClock.setTime(T0 - STEP_BACK);
+        expect(yield* c.repoAdmin(1, repo("o/r"))).toBe(1);
+        admin = false;
+        yield* TestClock.adjust(1_000);
+        yield* TestClock.adjust(STEP_BACK - 1_000);
+        for (const after of [0, SEEN_FOR - 1]) {
+          yield* TestClock.adjust(after);
+          const e = yield* Effect.flip(c.repoAdmin(1, repo("o/r")));
+          expect(e._tag === "AuthRefused" && e.status).toBe(403);
+        }
+      }),
+    );
+  });
+});
+
+describe("a put", () => {
+  it.effect("visitsOnlyTheExpiredAtTheFrontAndTheFirstLiveOne", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(T0);
+      const probe = { visited: 0 };
+      const r = recent<number>(SEEN_CAP, probe);
+      for (let i = 0; i < 1000; i++) yield* r.put(`k${i}`, i);
+      probe.visited = 0;
+      yield* r.put("one more", 0);
+      expect(probe.visited).toBe(1);
+      // Two expired at the front, then a live one: three visited, two gone.
+      yield* TestClock.setTime(T0 + SEEN_FOR);
+      const s = recent<number>(SEEN_CAP, probe);
+      yield* TestClock.setTime(T0);
+      yield* s.put("a", 0);
+      yield* s.put("b", 0);
+      yield* TestClock.setTime(T0 + 1000);
+      yield* s.put("c", 0);
+      yield* TestClock.setTime(T0 + SEEN_FOR + 500);
+      probe.visited = 0;
+      yield* s.put("d", 0);
+      expect(probe.visited).toBe(3);
+      expect(s.entries().map((e) => e.key)).toEqual(["c", "d"]);
+    }),
   );
 });

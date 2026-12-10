@@ -63,6 +63,8 @@ export interface Repo {
   /** GraphQL will not show it: an error on its node, or (`silent`) a null node and none. */
   forbidden?: boolean;
   silent?: boolean;
+  /** GraphQL answers `NOT_FOUND` for its node though the installation lists it. */
+  unresolved?: boolean;
 }
 
 /** A delivery's ask, and for a repository's, the name its payload carried. */

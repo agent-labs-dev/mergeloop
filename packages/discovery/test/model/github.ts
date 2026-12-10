@@ -100,6 +100,9 @@ export type Fact =
       readonly repoId?: number;
       /** `undefined`: 404. */
       readonly installationId?: number;
+      /** The installation's account and suspension, as shown with it. */
+      readonly account?: string;
+      readonly suspended?: boolean;
     }
   | {
       readonly kind: "node";
@@ -238,8 +241,11 @@ export const githubHttp = (
         asked: m !== null ? `#${m[1]}` : asked,
         repoId: repo?.id,
         installationId: i?.id,
+        account: i === undefined ? undefined : world.login(i.account),
+        suspended: i?.suspended,
       });
-      return i === undefined ? [404, { message: "Not Found" }] : [200, { id: i.id }];
+      // The installation as the App reads it, account and all: a sighting of it.
+      return i === undefined ? [404, { message: "Not Found" }] : [200, info(i)];
     }
     // As an installation, by its token.
     const id = req.installationId;
@@ -296,7 +302,7 @@ export const githubHttp = (
       for (const [n, nodeId] of variables.ids.entries()) {
         const repoId = Number(nodeId.slice(2));
         const repo = world.repo(repoId);
-        if (!readable(inst, repo)) {
+        if (!readable(inst, repo) || repo.unresolved === true) {
           nodes.push(null);
           errors.push({ type: "NOT_FOUND", path: ["nodes", n], message: "Could not resolve" });
           facts.push({ kind: "node", at: req.index, installationId: id, repoId, has: "missing" });

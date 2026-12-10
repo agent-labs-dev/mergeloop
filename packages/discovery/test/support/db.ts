@@ -31,10 +31,14 @@ export interface Probe {
   /** The statement, counted from 1, at which the Worker dies. */
   crashAt: number;
   dead: boolean;
-  /** The next batch that writes a listing or a repository is refused, as D1 refuses one. */
+  /** The next batch that writes a listing or a repository is refused for its data, as D1 refuses one. */
   refuseWrite: boolean;
   /** Batches refused so. */
   refused: number;
+  /** The next batch that writes a listing, a repository or a sighting fails as D1 fails, for a moment. */
+  failWrite: boolean;
+  /** Batches failed so. */
+  failed: number;
 }
 
 export const probe: Probe = {
@@ -45,6 +49,8 @@ export const probe: Probe = {
   dead: false,
   refuseWrite: false,
   refused: 0,
+  failWrite: false,
+  failed: 0,
 };
 
 export const resetProbe = () => {
@@ -55,6 +61,8 @@ export const resetProbe = () => {
   probe.dead = false;
   probe.refuseWrite = false;
   probe.refused = 0;
+  probe.failWrite = false;
+  probe.failed = 0;
 };
 
 const bytes = (v: unknown) =>
@@ -92,20 +100,28 @@ const countedBatch = Layer.effect(
         Effect.suspend(() => {
           if (probe.dead) return Effect.die(new Crash());
           probe.calls++;
-          const writes = statements.some((s) =>
-            /INSERT INTO (reread_listing|repos)/.test(s.compile()[0]),
-          );
+          const texts = statements.map((s) => s.compile()[0]);
+          const writes = texts.some((t) => /INSERT INTO (reread_listing|repos)/.test(t));
+          const d1Failed = (message: string) =>
+            Effect.fail(
+              new SqlError.SqlError({
+                reason: new SqlError.UnknownError({ cause: new Error(message), message }),
+              }),
+            ) as never;
           if (probe.refuseWrite && writes) {
             probe.refuseWrite = false;
             probe.refused++;
-            return Effect.fail(
-              new SqlError.SqlError({
-                reason: new SqlError.UnknownError({
-                  cause: new Error("D1_ERROR: refused"),
-                  message: "D1_ERROR: refused",
-                }),
-              }),
-            ) as never;
+            return d1Failed(
+              "D1_ERROR: UNIQUE constraint failed: repos.installation_id, repos.name",
+            );
+          }
+          if (
+            probe.failWrite &&
+            (writes || texts.some((t) => /INSERT INTO installation_states/.test(t)))
+          ) {
+            probe.failWrite = false;
+            probe.failed++;
+            return d1Failed("D1_ERROR: Network connection lost.");
           }
           probe.inBatch = true;
           return sql

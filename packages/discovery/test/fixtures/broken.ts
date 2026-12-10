@@ -1,18 +1,19 @@
-// The drain broken twenty-two ways, for the model to catch: the first review's four (retire on a
+// The drain broken twenty-four ways, for the model to catch: the first review's four (retire on a
 // 5xx, swallow an ask that arrives mid-read, skip the budget, write a payload's name), four more
-// of the author's, the second review's five, the third review's five, and one for each blocker
-// of the third round (an installation seen alive recorded only with its listing, a streak that
-// ignores its gaps, a read again with no progress counted no try, a refusal that ends the run).
-// Each is the real drain with one thing wrong: what one of its reads answers it, or one
-// statement of the store, changed in one place.
+// of the author's, the second review's five, the third review's four still standing (its streak
+// went with deleting), three of the third round's blockers, and the fourth round's four
+// (liveness written by a second writer, revival by timestamp, `known` counting the gone, a
+// transient store failure counted as a try). Each is the real drain with one thing wrong: what
+// one of its reads answers it, or one statement of the store, changed in one place.
 import { RepoName } from "@mergeloop/core";
 import { GitHubFailed, isBudgetExceeded } from "@mergeloop/github";
-import { Discovered, GONE_GRACE_MS } from "@mergeloop/workspace";
+import { StoreError } from "@mergeloop/store/errors";
+import { Discovered, storeFault } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
-import { type Run, SERVE, type Serve, serveInstallation } from "../../src/drain.ts";
+import { type Run, SERVE, type Serve } from "../../src/drain.ts";
 import type { Variant } from "../model/explore.ts";
 import { probe } from "../support/db.ts";
 
@@ -63,10 +64,8 @@ const swallowInFlight = storeWith((d, sql) => {
     settle: (h, served, now) => Effect.flatMap(current(served), (s) => d.settle(h, s, now)),
     escalate: (h, served, now) =>
       Effect.flatMap(current([served]), ([s]) => d.escalate(h, s ?? served, now)),
-    markGone: (h, app, i, served, now) =>
-      Effect.flatMap(current(served), (s) => d.markGone(h, app, i, s, now)),
-    forget: (h, app, served, limit) =>
-      Effect.flatMap(current([served]), ([s]) => d.forget(h, app, s ?? served, limit)),
+    sighted: (h, sighting, served, now) =>
+      Effect.flatMap(current(served), (s) => d.sighted(h, sighting, s, now)),
   };
 });
 
@@ -131,22 +130,22 @@ const retireOnOwnerMismatch = storeWith((d, sql) => ({
     ),
 }));
 
-/** The installation's streak ended by a sighting is put back as it was: gone never clears. */
+/** An installation seen alive is put back as gone: gone never clears. */
 const clearGoneAtNever = storeWith((d, sql) => ({
-  sawAlive: (h, w, suspended, now) =>
+  sighted: (h, sighting, served, now) =>
     Effect.gen(function* () {
+      if (sighting._tag === "Gone") return yield* d.sighted(h, sighting, served, now);
+      const i = sighting.workspace.installationId;
       const prev = yield* uncounted(
-        sql<{ gone_at: number | null; gone_seen_at: number | null; gone_app: number | null }>`
-          SELECT gone_at, gone_seen_at, gone_app FROM installation_states
-          WHERE installation_id = ${w.installationId}`.pipe(Effect.orDie),
+        sql<{ gone_at: number | null }>`SELECT gone_at FROM installation_states
+          WHERE installation_id = ${i}`.pipe(Effect.orDie),
       );
-      const live = yield* d.sawAlive(h, w, suspended, now);
-      const was = prev[0];
-      if (was?.gone_at !== null && was?.gone_at !== undefined) {
+      const live = yield* d.sighted(h, sighting, served, now);
+      const was = prev[0]?.gone_at;
+      if (was !== null && was !== undefined) {
         yield* uncounted(
-          sql`UPDATE installation_states SET gone_at = ${was.gone_at},
-            gone_seen_at = ${was.gone_seen_at}, gone_app = ${was.gone_app}
-            WHERE installation_id = ${w.installationId}`.pipe(Effect.orDie),
+          sql`UPDATE installation_states SET gone_at = ${was}, suspended_at = NULL
+            WHERE installation_id = ${i}`.pipe(Effect.orDie),
         );
       }
       return live;
@@ -154,20 +153,24 @@ const clearGoneAtNever = storeWith((d, sql) => ({
 }));
 
 /**
- * Blocker 1: an installation seen alive is recorded alive only once its listing is written: its
- * answer kept back with the listing, as round two wrote it.
+ * Blocker 1 of round three: an installation seen alive is recorded alive only once its listing
+ * is written: its answer kept back with the listing, as round two wrote it.
  */
 const aliveOnlyWithItsListing = storeWith((d, sql) => {
-  const seen = new Map<number, { w: Parameters<typeof d.sawAlive>[1]; suspended: boolean }>();
+  type Alive = Extract<Parameters<typeof d.sighted>[1], { _tag: "Alive" }>;
+  const seen = new Map<number, Alive>();
   return {
-    sawAlive: (_h, w, suspended) =>
+    sighted: (h, sighting, served, now) =>
       Effect.gen(function* () {
-        seen.set(w.installationId, { w, suspended });
+        // Gone, or suspended (which settles its asks): as the drain writes it.
+        if (sighting._tag === "Gone" || served.length > 0) {
+          return yield* d.sighted(h, sighting, served, now);
+        }
+        const i = sighting.workspace.installationId;
+        seen.set(i, sighting);
         const rows = yield* uncounted(
           sql<{ repo_id: number; name: string }>`SELECT repo_id, name FROM repos
-            WHERE installation_id = ${w.installationId} AND gone_at IS NULL ORDER BY repo_id`.pipe(
-            Effect.orDie,
-          ),
+            WHERE installation_id = ${i} AND gone_at IS NULL ORDER BY repo_id`.pipe(Effect.orDie),
         );
         probe.calls++;
         return rows.map((r) => ({ repoId: r.repo_id, name: r.name }));
@@ -175,47 +178,94 @@ const aliveOnlyWithItsListing = storeWith((d, sql) => {
     writeInstallation: (h, i, l, settled, now, kept) =>
       Effect.gen(function* () {
         const s = seen.get(i);
-        if (s !== undefined) yield* uncounted(d.sawAlive(h, s.w, s.suspended, now));
+        if (s !== undefined) yield* uncounted(d.sighted(h, s, [], now));
         yield* d.writeInstallation(h, i, l, settled, now, kept);
-      }),
-    settle: (h, served, now) =>
-      Effect.gen(function* () {
-        const i = served.find((a) => a.repoId === 0)?.installationId;
-        const s = i === undefined ? undefined : seen.get(i);
-        if (s !== undefined) yield* uncounted(d.sawAlive(h, s.w, s.suspended, now));
-        yield* d.settle(h, served, now);
       }),
   };
 });
 
-/** Blocker 1: a streak whose gaps are ignored: its start kept from its first 404, however long ago. */
-const streakIgnoresGaps = storeWith((d, sql) => ({
-  markGone: (h, app, i, served, now) =>
+/** Round four: a repository's read clears its installation's gone itself, a second writer. */
+const livenessBySecondWriter = (): Variant => {
+  let reading = false;
+  return {
+    serve: {
+      installation: SERVE.installation,
+      repository: (run, unit) =>
+        Effect.suspend(() => {
+          reading = true;
+          return SERVE.repository(run, unit);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              reading = false;
+            }),
+          ),
+        ),
+    },
+    store: storeWith((d, sql) => ({
+      sighted: (h, sighting, served, now) =>
+        reading && sighting._tag === "Alive"
+          ? sql`UPDATE installation_states SET gone_at = NULL
+              WHERE installation_id = ${sighting.workspace.installationId}`.pipe(
+              Effect.orDie,
+              Effect.as([]),
+            )
+          : d.sighted(h, sighting, served, now),
+    })),
+  };
+};
+
+/** Round four, blocker 1: a sighting brings back every row retired when it went gone. */
+const revivalByTimestamp = storeWith((d, sql) => ({
+  sighted: (h, sighting, served, now) =>
     Effect.gen(function* () {
+      if (sighting._tag === "Gone") return yield* d.sighted(h, sighting, served, now);
+      const i = sighting.workspace.installationId;
       const prev = yield* uncounted(
         sql<{ gone_at: number | null }>`SELECT gone_at FROM installation_states
           WHERE installation_id = ${i}`.pipe(Effect.orDie),
       );
-      const start = prev[0]?.gone_at ?? null;
-      if (start !== null) {
-        // The streak's start is put back before the 404, so the gap rule never fires.
+      const at = prev[0]?.gone_at ?? null;
+      if (at !== null) {
         yield* uncounted(
-          sql`UPDATE installation_states SET gone_seen_at = ${now}
-            WHERE installation_id = ${i}`.pipe(Effect.orDie),
-        );
-      }
-      const may = yield* d.markGone(h, app, i, served, now);
-      if (start !== null && !may) {
-        yield* uncounted(
-          sql`UPDATE installation_states SET gone_at = ${start} WHERE installation_id = ${i}`.pipe(
+          sql`UPDATE repos SET gone_at = NULL WHERE installation_id = ${i} AND gone_at = ${at}
+            AND NOT EXISTS (SELECT 1 FROM repos o WHERE o.gone_at IS NULL
+              AND (o.repo_id = repos.repo_id OR (o.installation_id = ${i} AND o.name = repos.name)))`.pipe(
             Effect.orDie,
           ),
         );
-        return now - start >= GONE_GRACE_MS ? yield* d.markGone(h, app, i, [], now) : false;
       }
-      return may;
+      return yield* d.sighted(h, sighting, served, now);
     }),
 }));
+
+/** Round four, blocker 2: `known` counts installations seen gone, oldest first. */
+const knownIncludesGone = storeWith((_, sql) => ({
+  known: sql<{ i: number }>`SELECT installation_id AS i FROM
+      (SELECT installation_id FROM workspaces
+        UNION SELECT installation_id FROM repos WHERE gone_at IS NULL
+        UNION SELECT installation_id FROM workspace_settings
+        UNION SELECT installation_id FROM installation_states
+        UNION SELECT CAST(substr(scope, 14) AS INTEGER) FROM secrets
+          WHERE scope >= 'installation:' AND scope < 'installation;')
+    WHERE installation_id > 0 ORDER BY 1 LIMIT 1000`.pipe(
+    Effect.map((rows) => rows.map((r) => r.i)),
+    Effect.orDie,
+  ),
+}));
+
+/** Round four, blocker 3: a store that failed for a moment, taken for the unit's own refusal. */
+const transientAsTry = storeWith((d) => {
+  const own = <A>(self: Effect.Effect<A, StoreError>) =>
+    Effect.mapError(self, (e) =>
+      storeFault(e) === "Store" ? new StoreError({ message: e.message }) : e,
+    );
+  return {
+    sighted: (...a) => own(d.sighted(...a)),
+    writeInstallation: (...a) => own(d.writeInstallation(...a)),
+    writeRepository: (...a) => own(d.writeRepository(...a)),
+  };
+});
 
 /** Blocker 2: a read again that made no progress counts no try, and is due at once. */
 const againWithoutTry = storeWith((d) => ({
@@ -226,7 +276,7 @@ const againWithoutTry = storeWith((d) => ({
       l,
       settled,
       now,
-      kept === undefined ? undefined : { ...kept, until: now + 1, tried: false },
+      kept?.map((k) => ({ ...k, until: now + 1, tried: false })),
     ),
 }));
 
@@ -244,7 +294,7 @@ function failing(run: Run): Run {
       ...run.store,
       writeInstallation: (...a) => die(run.store.writeInstallation(...a)),
       writeRepository: (...a) => die(run.store.writeRepository(...a)),
-      sawAlive: (...a) => die(run.store.sawAlive(...a)),
+      sighted: (...a) => die(run.store.sighted(...a)),
     },
   };
 }
@@ -285,49 +335,6 @@ const confirmSkippedOnMultiPage = storeWith((d, sql) => ({
       yield* d.writeInstallation(h, i, { ...l, retire }, settled, now, kept);
     }),
 }));
-
-/** Forgets once its first 404 is a week old, without asking GitHub again. */
-const forgetAfterOne404PlusWeek = (): Variant => {
-  const goneAt = new Map<number, number>();
-  return {
-    store: storeWith((d) => ({
-      markGone: (h, app, i, served, now) => {
-        if (!goneAt.has(i)) goneAt.set(i, now);
-        return d.markGone(h, app, i, served, now);
-      },
-      sawAlive: (h, w, s, now) => {
-        goneAt.delete(w.installationId);
-        return d.sawAlive(h, w, s, now);
-      },
-    })),
-    serve: {
-      installation: (run, unit) =>
-        Effect.gen(function* () {
-          const id = unit.ask.installationId;
-          const since = goneAt.get(id);
-          if (since !== undefined && run.now - since >= GONE_GRACE_MS) {
-            while (true) {
-              if (run.d1.left < 2) return { _tag: "Stop" as const, until: Option.none() };
-              const swept = yield* run.d1.call(
-                run.store.forget(
-                  run.options.holder,
-                  run.gh.appId,
-                  unit.ask,
-                  run.options.forgetLimit,
-                ),
-              );
-              if (swept.remaining > 0) continue;
-              // The deleting needs a streak: done without one, it is done by hand.
-              yield* uncounted(run.store.settle(run.options.holder, [unit.ask], run.now));
-              return { _tag: "Forgotten" as const };
-            }
-          }
-          return yield* serveInstallation(run, unit);
-        }),
-      repository: SERVE.repository,
-    },
-  };
-};
 
 /** Each broken drain, by name. */
 export const BREAKS: Readonly<Record<string, () => Variant>> = {
@@ -375,7 +382,18 @@ export const BREAKS: Readonly<Record<string, () => Variant>> = {
     serve: (() => {
       let asked = 0;
       const serve = reading((run) => ({
-        installationOf: (name) => Effect.map(run.gh.installationOf(name), () => Option.some(asked)),
+        installationOf: (name) =>
+          Effect.map(run.gh.installationOf(name), (found) =>
+            Option.some({
+              ...Option.getOrElse(found, () => ({
+                account: "someone",
+                accountType: "Organization",
+                avatarUrl: "",
+                suspended: false,
+              })),
+              id: asked,
+            }),
+          ),
       }));
       return {
         installation: serve.installation,
@@ -423,7 +441,6 @@ export const BREAKS: Readonly<Record<string, () => Variant>> = {
   noBackoff: () => ({ store: noBackoff }),
   retireOnOwnerMismatch: () => ({ store: retireOnOwnerMismatch }),
   // The third review's.
-  forgetAfterOne404PlusWeek,
   clearGoneAtNever: () => ({ store: clearGoneAtNever }),
   guardMissingFromOneBatch: () => ({ store: guardMissingFromOneBatch }),
   confirmSkippedOnMultiPage: () => ({ store: confirmSkippedOnMultiPage }),
@@ -436,9 +453,13 @@ export const BREAKS: Readonly<Record<string, () => Variant>> = {
         ),
     })),
   }),
-  // One for each blocker of the third round.
+  // The third round's blockers, but its streak, which went with deleting.
   aliveOnlyWithItsListing: () => ({ store: aliveOnlyWithItsListing }),
-  streakIgnoresGaps: () => ({ store: streakIgnoresGaps }),
   againWithoutTry: () => ({ store: againWithoutTry }),
   refusalEndsRun: () => ({ serve: refusalEndsRun }),
+  // One for each of the fourth round's.
+  livenessBySecondWriter,
+  revivalByTimestamp: () => ({ store: revivalByTimestamp }),
+  knownIncludesGone: () => ({ store: knownIncludesGone }),
+  transientAsTry: () => ({ store: transientAsTry }),
 };

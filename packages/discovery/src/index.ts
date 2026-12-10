@@ -17,36 +17,38 @@
 // 1. Asks are a durable set. `ask` returns once the upsert is committed (`Discovered.ask`, one
 //    statement); asking again bumps the ask's generation and nothing else. A run takes asks with
 //    their generations (`due`) and settles them in the same batch as the write of the read that
-//    served them (`writeInstallation`, `writeRepository`, `markGone`, `settle`, `escalate`): a
+//    served them (`writeInstallation`, `writeRepository`, `sighted`, `escalate`): a
 //    crash before that batch leaves every ask; the batch deletes an ask only at the generation
 //    the run took, so one asked again while its read was in flight stays, due just after the
 //    run's time, for the next run's read. `retry`, a stopped run, and a write of a run that lost
 //    its lease delete nothing.
 //
-// 2. Truth at the time of writing, each fact kept when it is learned, and nothing irreversible
-//    on GitHub's word. Every record a run writes is what `Installations` answered in that run, as
-//    the App or as the installation; nothing of a delivery's payload is written (an ask carries
-//    ids). GitHub's answer for an installation is written on its own, before anything else of the
-//    read: a listing that fails after a 200 leaves it seen alive. An installation's states:
-//    - seen (no state, or `installation_states` all clear): `sawAlive`, on a 200 without
-//      `suspended_at`. It ends any streak and brings back what a 404 retired.
-//    - suspended: `sawAlive`, on a 200 with `suspended_at`, kept from the first such; its queues
-//      are off (`isOn`, `reposOn`); its repositories stay as they are; the next 200 without it
-//      clears it.
-//    - gone: `markGone`, on a 404 of `GET /app/installations/{id}` as the App. Its live
-//      repositories are retired, nothing is deleted, and it is read again at `goneRecheck` of
-//      its streak's age: hourly at first (a moment's 404 heals within the hour), a quarter of
-//      the age after that, at most every six hours (about 25 reads over the grace).
-//    - forgotten: once its streak is `GONE_GRACE_MS` long, `forget` deletes its secrets,
-//      settings, fair-use records and account, in chunks, each statement checking the streak.
-//    The streak, in one sentence: 404s from one App, each within `GONE_GAP_MS` (a day) of the
-//    one before, with no 200 among them; a 404 past the gap, or of another App, starts it again.
+// 2. Truth at the time of writing, each fact kept when it is learned, and nothing deleted. Every
+//    record a run writes is what `Installations` answered in that run, as the App or as the
+//    installation; nothing of a delivery's payload is written (an ask carries ids). An
+//    installation's liveness has one writer, `Discovered.sighted`, called by every read that
+//    learns it, at once and in its own batch: the installation's read (`GET
+//    /app/installations/{id}`) and a repository's read that finds, as the App, the installation
+//    it was asked under (`GET /repos/{o}/{r}/installation`). A listing that fails after either
+//    leaves the installation seen alive. Its states:
+//    - alive (no state, or neither column set): a sighting without `suspended_at`. It brings
+//      back what its 404 retired (marked `gone_with_installation`, by that sighting alone, and
+//      cleared by any other write of the row), but a row whose id or name is now another live
+//      row's, which stays retired; no revival fails the batch.
+//    - suspended: a sighting with `suspended_at`, kept from the first such; its queues are off
+//      (`isOn`, `reposOn`); its repositories stay as they are.
+//    - gone: a 404 as the App. Its live repositories are retired and marked, and it is read
+//      again at `goneRecheck` of how long it has been gone: hourly at first (a moment's 404
+//      heals within the hour), a quarter of that after, at most daily.
+//    Its secrets, settings, fair-use records and account are never touched here, gone or not:
+//    deleting an uninstalled tenant's is a separate, later decision, with its own review.
 //    Nothing else retires an installation: not a 403, a 401, a 410, a 5xx, a rate limit, a spent
 //    budget, a network failure, a suspension, a token GitHub will not mint, nor a delivery's
 //    `deleted`. A run as another App than the one kept does nothing and fails loudly. The first
-//    run after the migration, no App kept, keeps its App only once that App lists an installation
-//    the workspace knows (or the workspace knows none); wrong credentials then read one page of
-//    installations, write nothing, and fail loudly (`confirmApp`).
+//    run after the migration, no App kept, keeps its App only once that App lists, in its first
+//    `CONFIRM_PAGES` pages, an installation the workspace knows and has not seen gone (newest
+//    first), or the workspace knows none; else it writes nothing and fails loudly, saying the
+//    statement that keeps the App by hand (`confirmApp`, `claimByHand`).
 //    A repository is gone from an installation when, in a run that read the installation as the
 //    App and its listing as the installation: the listing, of one page, lacks it; or, of several,
 //    lacks it and GitHub confirms it by its row's name (no such repository to the installation,
@@ -63,7 +65,7 @@
 //    late one by the scan, which asks for every installation GitHub lists and every one the
 //    workspace keeps anything of. A read that began before a change is followed by the change's
 //    own ask, whose generation outlives that read. So once GitHub stops changing and the asks are
-//    drained (and, for one gone, the grace is over), the records equal GitHub, but for an
+//    drained, the records equal GitHub, but for an
 //    installation too large to read (below) and a config file GraphQL will not show (kept).
 //
 // 4. Tenancy. A read made with installation A's token writes A's rows: `writeInstallation` and
@@ -78,9 +80,12 @@
 //    `D1Calls`); the rest stay asks. Every list a run hands the store is bounded by what it
 //    takes. A failing read backs off its own ask alone, `backoff(tries)`; the asks it carried
 //    stay due, served by their own reads. A read that had the whole budget and still could not
-//    finish counts a try too, and so does a read again that confirmed nothing; the rows it could
-//    not confirm take turns, `CONFIRM_CAP` a read. The store refusing a unit's write is that
-//    unit's try; the run goes on. A rate limit ends the run with the ask it was serving untouched.
+//    finish counts a try too, and so does a read again that confirmed nothing (its own ask alone:
+//    the asks it carried are due just after); the rows it could not confirm take turns,
+//    `CONFIRM_CAP` a read, and stay live meanwhile, as the dashboard shows them. The store
+//    refusing a unit's write for the unit's own data is that unit's try, and the run goes on; any
+//    other failure of the store ends the run, the ask untouched (`storeFault`). A rate limit ends
+//    the run with the ask it was serving untouched.
 //    Known limit: an installation of more than `MAX_LISTING_PAGES × 100` (5,000) repositories is
 //    `TooLarge`: logged with its size, its account written, its repositories left as they are, a
 //    try each time; nothing is retired from a partial listing. With every call answered at once,
@@ -100,7 +105,6 @@ export {
   type Drained,
   DrainFailed,
   drain,
-  FORGET_LIMIT,
   HOLD_MS,
   RUN_BUDGET,
   UNIT_D1,

@@ -21,19 +21,31 @@
 //   another installation or none, the name going to another; or it written live in another
 //   installation from that one's read); an account; a suspension; gone, and no longer gone;
 // - tenancy: a row of installation I is written only from I's reads;
-// - nothing of an installation (secrets, settings, account) deleted unless GitHub, as this App,
-//   said it does not exist twice, a grace apart, with no sighting between;
+// - nothing of an installation (secrets, settings, account) is ever deleted;
+// - seen alive (its read, or a repository's read naming it, as the App) is not gone; a row is
+//   marked as its installation's 404's only while that installation is gone, and only a marked
+//   row comes back with a sighting;
+// - a store failure that is not the unit's own data ends the run; a refusal for the unit's data is
+//   that unit's try alone;
 // - what discovery never writes is as it was: `enabled`, `config_error`, `agent`, billing, seats;
 // - an ask is removed only by a run that read what it asks after it was asked;
 // - a run spends at most its budgets; one that could serve something serves something; a try is
 //   counted only for a failure; a second run while one holds does nothing; a run as another App
 //   does nothing at all.
-// At quiescence: every ask served within a bound of runs; a repository's ask for a readable
-// repository costs a repository read, not its installation's; a failing installation's ask waits
-// longer each time while another's is served at once; and the records are GitHub: with every
-// delivery delivered, by the asks alone; and after a scan.
+// At quiescence: every ask served within a bound of runs (but a gone installation's, read again
+// on its schedule); a repository's ask for a readable repository costs a repository read, not its
+// installation's; a failing installation's ask waits longer each time while another's is served
+// at once; and the records are GitHub: with every delivery delivered, by the asks alone; and after
+// a scan.
+//
+// Probes, at the start of every seed and at each quiescence, so each property fires early: a
+// moment's 404 then a repository's read; a row retired otherwise in the 404's millisecond; the
+// App reset on a database that knows installations, as the wrong App and the right one, and
+// with every installation gone; rows a listing lacks that GitHub will not answer for, beside one
+// it will; a crash at each statement of a read; a run taken over between its listing and its
+// write; a failing installation beside a healthy one.
 import { Installations } from "@mergeloop/github";
-import { Discovered, GONE_GAP_MS, GONE_GRACE_MS } from "@mergeloop/workspace";
+import { Discovered, GONE_RECHECK_MAX_MS, Workspaces } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -42,6 +54,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as SqlClient from "effect/sql/SqlClient";
 import {
+  CONFIRM_PAGES,
+  claimByHand,
   type Drained,
   type DrainOptions,
   drainWith,
@@ -72,7 +86,6 @@ export const OPTIONS: Omit<DrainOptions, "holder" | "budget" | "d1Budget"> = {
   unitsPerCall: 2,
   covered: 1,
   confirmCap: 1,
-  forgetLimit: 1,
 };
 
 /** What a broken drain changes, for the fixture. */
@@ -94,7 +107,6 @@ export interface Stats {
   crashes: number;
   written: number;
   retired: number;
-  forgotten: number;
   escalated: number;
   retried: number;
   tooLarge: number;
@@ -104,7 +116,14 @@ export interface Stats {
   heldOff: number;
   outlived: number;
   refused: number;
+  storeFailed: number;
   unconfirmable: number;
+  sightedByRepository: number;
+  retiredOtherwise: number;
+  appReset: number;
+  allGone: number;
+  crashSwept: number;
+  takenOver: number;
   otherApp: number;
   quiescentByAsks: number;
   quiescentByScan: number;
@@ -121,7 +140,6 @@ export const newStats = (): Stats => ({
   crashes: 0,
   written: 0,
   retired: 0,
-  forgotten: 0,
   escalated: 0,
   retried: 0,
   tooLarge: 0,
@@ -131,7 +149,14 @@ export const newStats = (): Stats => ({
   heldOff: 0,
   outlived: 0,
   refused: 0,
+  storeFailed: 0,
   unconfirmable: 0,
+  sightedByRepository: 0,
+  retiredOtherwise: 0,
+  appReset: 0,
+  allGone: 0,
+  crashSwept: 0,
+  takenOver: 0,
   otherApp: 0,
   quiescentByAsks: 0,
   quiescentByScan: 0,
@@ -155,6 +180,8 @@ interface Row {
   readonly gone: boolean;
   readonly private: number | null;
   readonly config: number;
+  /** Marked as its installation's 404's. */
+  readonly marked: boolean;
   /** What discovery never writes. */
   readonly kept: string;
 }
@@ -181,13 +208,14 @@ const snapshot = Effect.gen(function* () {
   const repos = new Map<string, Row>();
   for (const r of yield* exec(
     `SELECT installation_id AS i, repo_id AS r, name, gone_at IS NOT NULL AS gone, private,
-      has_config, enabled, config_error, agent FROM repos`,
+      has_config, gone_with_installation AS marked, enabled, config_error, agent FROM repos`,
   )) {
     repos.set(`${r.i}/${r.r}`, {
       name: String(r.name),
       gone: r.gone === 1,
       private: r.private as number | null,
       config: Number(r.has_config),
+      marked: r.marked === 1,
       kept: JSON.stringify([r.enabled, r.config_error, r.agent]),
     });
   }
@@ -236,6 +264,27 @@ const member = (facts: ReadonlyArray<Fact>, i: number, r: number) =>
       (f.kind === "owner" && f.repoId === r && f.installationId === i),
   );
 
+/** The owner fact `o` follows a read of its repository as installation `i`. */
+const askedAs = (facts: ReadonlyArray<Fact>, o: Fact, i: number) =>
+  o.kind === "owner" &&
+  facts.some(
+    (f) => f.kind === "repo" && f.installationId === i && f.repoId === o.repoId && f.at < o.at,
+  );
+
+/**
+ * Whether GitHub, as the App, showed this run installation `i` alive: its own read, or a
+ * repository's read, as `i`, whose installation it named.
+ */
+const sightedAlive = (facts: ReadonlyArray<Fact>, i: number) =>
+  facts.some(
+    (f) =>
+      (f.kind === "installation" &&
+        f.installationId === i &&
+        f.app === APP_ID &&
+        f.account !== undefined) ||
+      (f.kind === "owner" && f.installationId === i && f.app === APP_ID && askedAs(facts, f, i)),
+  );
+
 /** What a run wrote that GitHub did not show it. */
 const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) => {
   const out: Array<Found> = [];
@@ -255,19 +304,14 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
         b.private !== a.private ||
         b.config !== a.config;
       if (!changed) continue;
-      // Brought back as it was by a sighting of its installation: what a 404 retired.
+      // Brought back as it was by a sighting of its installation: what its 404 marked.
       const revived =
         b?.gone === true &&
+        b.marked &&
         b.name === a.name &&
         b.private === a.private &&
         b.config === a.config &&
-        facts.some(
-          (f) =>
-            f.kind === "installation" &&
-            f.installationId === i &&
-            f.app === APP_ID &&
-            f.account !== undefined,
-        );
+        sightedAlive(facts, i);
       if (revived) continue;
       if (!member(facts, i, r)) {
         out.push({
@@ -301,7 +345,7 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
           (f.has === "unreadable"
             ? a.config === was
             : f.has === "missing"
-              ? a.config === 0
+              ? a.config === was
               : Number(f.has) === a.config),
       );
       if (!config) out.push({ invariant: "truth", detail: `${key} config ${a.config}: not shown` });
@@ -359,7 +403,7 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
     if (before.accounts.get(i) === account) continue;
     const shown = facts.some(
       (f) =>
-        f.kind === "installation" &&
+        (f.kind === "installation" || (f.kind === "owner" && askedAs(facts, f, i))) &&
         f.installationId === i &&
         f.account === account &&
         f.app === APP_ID,
@@ -373,7 +417,7 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
     const said = (gone: boolean, suspended?: boolean) =>
       facts.some(
         (f) =>
-          f.kind === "installation" &&
+          (f.kind === "installation" || (!gone && f.kind === "owner" && askedAs(facts, f, i))) &&
           f.installationId === i &&
           f.app === APP_ID &&
           (gone
@@ -386,44 +430,34 @@ const unshown = (before: Snapshot, after: Snapshot, facts: ReadonlyArray<Fact>) 
     if (!s.gone && (was?.gone ?? false) && !said(false)) {
       out.push({ invariant: "truth", detail: `${i} no longer gone: not shown` });
     }
-    if (s.suspended !== (was?.suspended ?? false) && !said(false, s.suspended)) {
+    // Gone, it is suspended no longer: the 404 said so.
+    const goneNow = s.gone && !s.suspended && said(true);
+    if (s.suspended !== (was?.suspended ?? false) && !goneNow && !said(false, s.suspended)) {
       out.push({ invariant: "truth", detail: `${i} suspended ${s.suspended}: not shown` });
     }
   }
   return out;
 };
 
-/** What of an installation was deleted, which GitHub did not say twice, a grace apart, it lacks. */
-const forgotten = (
-  before: Snapshot,
-  after: Snapshot,
-  history: ReadonlyMap<number, ReadonlyArray<{ t: number; gone: boolean }>>,
-) => {
+/** What of an installation was deleted: nothing may be. */
+const deleted = (before: Snapshot, after: Snapshot) => {
   const out: Array<Found> = [];
-  const lost = new Set<number>();
-  for (const [i, k] of before.keeping) if (after.keeping.get(i) !== k) lost.add(i);
-  for (const i of before.accounts.keys()) if (!after.accounts.has(i)) lost.add(i);
-  for (const i of lost) {
-    // This App's answers, in time: a 200 ends a streak, and so does a gap past `GONE_GAP_MS`;
-    // the last streak must span the grace.
-    let start: number | undefined;
-    let last = 0;
-    let ok = false;
-    for (const s of [...(history.get(i) ?? [])].sort((a, b) => a.t - b.t)) {
-      if (!s.gone) {
-        start = undefined;
-        ok = false;
-      } else {
-        if (start === undefined || s.t - last > GONE_GAP_MS) start = s.t;
-        last = Math.max(last, s.t);
-        ok = s.t - start >= GONE_GRACE_MS;
-      }
-    }
-    if (!ok) {
-      out.push({
-        invariant: "deleted only after a streak of 404s through the grace",
-        detail: `${i}`,
-      });
+  for (const [i, k] of before.keeping) {
+    if (after.keeping.get(i) !== k) out.push({ invariant: "nothing deleted", detail: `${i} ${k}` });
+  }
+  for (const i of before.accounts.keys()) {
+    if (!after.accounts.has(i)) out.push({ invariant: "nothing deleted", detail: `account ${i}` });
+  }
+  return out;
+};
+
+/** A row marked as its installation's 404's while that installation is not gone. */
+const strayMarks = (s: Snapshot) => {
+  const out: Array<Found> = [];
+  for (const [key, row] of s.repos) {
+    const i = Number(key.split("/")[0]);
+    if (row.marked && !(s.states.get(i)?.gone ?? false)) {
+      out.push({ invariant: "a 404's mark only while gone", detail: key });
     }
   }
   return out;
@@ -468,9 +502,11 @@ const converged = (world: World, s: Snapshot) => {
   for (const i of world.insts) {
     const live = [...s.repos].filter(([k, row]) => k.startsWith(`${i.id}/`) && !row.gone);
     if (i.deleted) {
-      if (s.accounts.has(i.id)) out.push(`${i.id} deleted, its account kept`);
-      if (s.keeping.has(i.id)) out.push(`${i.id} deleted, its secrets or settings kept`);
+      // Its account, secrets and settings stay: nothing is deleted. It is gone, if known.
       if (live.length > 0) out.push(`${i.id} deleted, repositories live`);
+      if ((s.accounts.has(i.id) || s.keeping.has(i.id)) && !(s.states.get(i.id)?.gone ?? false)) {
+        out.push(`${i.id} deleted, not seen gone`);
+      }
       continue;
     }
     if (s.accounts.get(i.id) !== world.login(i.account)) {
@@ -523,8 +559,9 @@ export const explore = (
     /** The store's records, from within a run's hook: none of the run's calls. */
     const snapNow = Effect.suspend(() => {
       const calls = probe.calls;
+      // Counted out whether it finishes or the Worker dies during it.
       return Effect.orDie(Effect.provide(snapshot, sqlContext)).pipe(
-        Effect.tap(() =>
+        Effect.ensuring(
           Effect.sync(() => {
             outside += probe.calls - calls;
           }),
@@ -534,6 +571,7 @@ export const explore = (
     const rng = new Rng(seed);
     const world = new World(rng);
     const real = yield* Discovered;
+    const workspaces = yield* Workspaces;
     const store = variant.store === undefined ? real : yield* variant.store(real);
     const trace: Array<string> = [];
     let now = T0;
@@ -560,8 +598,6 @@ export const explore = (
         appId === APP_ID && !own ? gh : ghFor(appId),
         Layer.succeed(Discovered, store),
       );
-    /** Installation sightings, as this App, over every run: for the deleting rule. */
-    const history = new Map<number, Array<{ t: number; gone: boolean }>>();
     /** D1 calls made outside the run being checked: deliveries, and runs within it. */
     let outside = 0;
     let injected: Array<{ at: number; key: string }> = [];
@@ -627,15 +663,6 @@ export const explore = (
         }
       }
     });
-
-    const remember = (facts: ReadonlyArray<Fact>) => {
-      for (const f of facts) {
-        if (f.kind !== "installation" || f.app !== APP_ID) continue;
-        const list = history.get(f.installationId) ?? [];
-        list.push({ t: f.t, gone: f.account === undefined });
-        history.set(f.installationId, list);
-      }
-    };
 
     /**
      * A run's plan: each request faulted on its own, at a rate the run draws (none, now and then,
@@ -751,6 +778,8 @@ export const explore = (
         readonly faulted?: boolean;
         readonly changed?: boolean;
         readonly quiescent?: boolean;
+        /** Crash at the run's `crashAt`-th statement. */
+        readonly crashAt?: number;
         readonly served?: (a: A) => boolean;
         readonly seen?: (a: A) => void;
       } = {},
@@ -765,25 +794,36 @@ export const explore = (
         injected = [];
         split.within = undefined;
         const calls = probe.calls;
-        if (!opts.quiescent && rng.chance(0.12)) {
+        if (opts.crashAt !== undefined) probe.crashAt = probe.statements + opts.crashAt;
+        else if (!opts.quiescent && rng.chance(0.12)) {
           probe.crashAt = probe.statements + 1 + rng.int(12);
         }
-        // A write the store refuses, as D1 refuses one, now and then.
+        // A write the store refuses for its data, as D1 refuses one, now and then; or a store
+        // that fails for a moment.
         const refusing = !opts.quiescent && rng.chance(0.08);
+        const failing = !opts.quiescent && !refusing && rng.chance(0.08);
         probe.refuseWrite = refusing;
         probe.refused = 0;
+        probe.failWrite = failing;
+        probe.failed = 0;
         const exit = yield* Effect.exit(effect);
         const crashed = probe.dead;
         const refused = probe.refused > 0;
+        const storeFailed = probe.failed > 0;
         if (crashed) stats.crashes++;
         if (refused) stats.refused++;
+        if (storeFailed) stats.storeFailed++;
         const d1 = probe.calls - calls - outside;
         probe.dead = false;
         probe.crashAt = Number.POSITIVE_INFINITY;
         probe.refuseWrite = false;
+        probe.failWrite = false;
         stats.midRunAsks += injected.length;
-        remember(state.ledger.facts);
         const out: Array<Found> = [];
+        // A store that failed for a moment ends the run: it is no unit's try.
+        if (storeFailed && !crashed && Exit.isSuccess(exit) && innerRun() === undefined) {
+          out.push({ invariant: "a store failure ends the run", detail: what });
+        }
         if (Exit.isSuccess(exit)) opts.seen?.(exit.value);
         // A refusal is its unit's failure: the run goes on, unless it lost its hold.
         if (refused && !crashed && Exit.isFailure(exit)) {
@@ -828,19 +868,25 @@ export const explore = (
             out.push(...unshown(w.to, after, outer.facts));
           }
         }
-        out.push(...forgotten(before, after, history));
-        // Seen alive, and nothing gone after it in the run: not gone, whatever failed.
+        out.push(...deleted(before, after), ...strayMarks(after));
+        // Seen alive (its read, or a repository's read naming it), and no 404 after it in the
+        // run: not gone, whatever failed after.
         for (const [i, st] of after.states) {
-          const last = [...outer.facts, ...(within?.ledger.facts ?? [])]
-            .filter((f) => f.kind === "installation" && f.installationId === i && f.app === APP_ID)
+          const facts = outer.facts;
+          const last = facts
+            .filter(
+              (f) =>
+                (f.kind === "installation" && f.installationId === i && f.app === APP_ID) ||
+                (f.kind === "owner" &&
+                  f.installationId === i &&
+                  f.app === APP_ID &&
+                  askedAs(facts, f, i)),
+            )
             .at(-1);
-          if (
-            within === undefined &&
+          const alive =
             last !== undefined &&
-            last.kind === "installation" &&
-            last.account !== undefined &&
-            st.gone
-          ) {
+            (last.kind === "owner" || (last.kind === "installation" && last.account !== undefined));
+          if (within === undefined && !crashed && !refused && !storeFailed && alive && st.gone) {
             out.push({ invariant: "seen alive is not gone", detail: `${i}` });
           }
         }
@@ -893,7 +939,6 @@ export const explore = (
     const tallied = (d: Drained) => {
       stats.written += d.written;
       stats.retired += d.retired;
-      stats.forgotten += d.forgotten;
       stats.escalated += d.escalated;
       stats.retried += d.retried;
       stats.tooLarge += d.tooLarge.length;
@@ -901,25 +946,39 @@ export const explore = (
       if (d.budgetSpent) stats.budgetSpent++;
     };
     const servedSome = (d: Drained) =>
-      d.held || d.written + d.retired + d.forgotten + d.escalated + d.retried > 0;
+      d.held || d.written + d.retired + d.escalated + d.retried > 0;
 
     let runs = 0;
     const holder = (kind: string) => `${kind}-${seed}-${runs++}`;
 
-    const drainStep = (github: number, d1: number) =>
+    /** A second run forced at the first request `when` says, after GitHub `change`s. */
+    interface Forced {
+      readonly when: (r: { readonly kind: string; readonly installationId?: number }) => boolean;
+      readonly mode: "drain" | "scan" | "outlive";
+      readonly change: () => void;
+    }
+
+    const drainStep = (github: number, d1: number, force?: Forced) =>
       Effect.gen(function* () {
-        const { plan, faulted, changed } = pickPlan();
+        const { plan, faulted, changed } =
+          force === undefined ? pickPlan() : { plan: {} as Plan, faulted: false, changed: true };
         // A second run during this one: at the same moment (it must find this one holding), or
         // past this one's hold (it takes over; this one's writes must then not happen).
-        const k = rng.chance(0.25) ? rng.int(8) : undefined;
-        const mode = rng.pick(["drain", "scan", "outlive"] as const) ?? "drain";
+        const k = force === undefined && rng.chance(0.25) ? rng.int(8) : undefined;
+        const mode = force?.mode ?? rng.pick(["drain", "scan", "outlive"] as const) ?? "drain";
+        let forced = false;
         const others: Array<Exit.Exit<{ readonly held: boolean }, unknown>> = [];
         state.plan = {
           at: plan.at,
           after: (r) =>
             Effect.gen(function* () {
               yield* plan.after?.(r) ?? Effect.void;
-              if (r.index !== k || inner || probe.dead) return;
+              const now_ = force !== undefined && !forced && force.when(r);
+              if ((r.index !== k && !now_) || inner || probe.dead) return;
+              if (force !== undefined) {
+                forced = true;
+                force.change();
+              }
               const at = mode === "outlive" ? now + OPTIONS.holdMs + 1 : now;
               const from = yield* snapNow;
               const outerLedger = state.ledger;
@@ -933,7 +992,6 @@ export const explore = (
                   : runDrain(at, 60, 40, holder("inner"), APP_ID, true),
               );
               const ledger = state.ledger;
-              remember(ledger.facts);
               state.ledger = outerLedger;
               state.now = outerNow;
               split.within = {
@@ -1032,23 +1090,27 @@ export const explore = (
         world.insts.filter((i) => !i.deleted && world.reposOf(i).length > LARGEST).map((i) => i.id),
       );
 
+    /** The asks quiescence leaves: a gone installation's, read again on its schedule. */
+    const GONE_ASK = `repository = 0 AND installation IN
+      (SELECT installation_id FROM installation_states WHERE gone_at IS NOT NULL)`;
+
     /**
      * Drains until nothing is due, within a bound of runs: but an installation too large to read,
-     * which is tried each hour, and one gone, which is read again each hour through its grace.
+     * which is tried each hour, and one gone, which is read again on its schedule for ever.
      */
-    const drainQuiet = (step: number, graceOver = false) =>
+    const drainQuiet = (step: number) =>
       Effect.gen(function* () {
+        let last: ReadonlyArray<unknown> = [];
         for (let n = 0; n < 40; n++) {
           now += 2 * 3600_000;
           const too = large();
           const due = (yield* exec(
-            `SELECT installation AS i FROM reread_asks WHERE due_at <= ? AND (? OR NOT (repository = 0
-              AND installation IN (SELECT installation_id FROM installation_states
-                WHERE gone_at IS NOT NULL)))`,
+            `SELECT installation AS i, repository AS r, tries FROM reread_asks
+              WHERE due_at <= ? AND NOT (${GONE_ASK})`,
             now,
-            graceOver ? 1 : 0,
           )).filter((a) => !too.has(Number(a.i)));
           if (due.length === 0) return undefined;
+          last = due;
           state.plan = {};
           const v = violation(
             step,
@@ -1066,9 +1128,303 @@ export const explore = (
         return violation(step, [
           {
             invariant: "liveness",
-            detail: `asks still due after 40 runs: ${JSON.stringify(stuck)} states ${JSON.stringify(states)}`,
+            detail: `asks still due after 40 runs: ${JSON.stringify(last)} ${JSON.stringify(stuck)} states ${JSON.stringify(states)} last run: ${state.ledger.seen.map((r) => `${r.kind}:${r.path}`).join(" ")} ${JSON.stringify(state.ledger.facts).slice(0, 1500)}`,
           },
         ]);
+      });
+
+    /** Live installations the model reads whole, with at least `n` live rows recorded. */
+    const readable = (n: number) =>
+      Effect.map(snapshot, (s) =>
+        world.insts.filter(
+          (i) =>
+            !i.deleted &&
+            !i.suspended &&
+            world.reposOf(i).length <= LARGEST &&
+            world.reposOf(i).filter((r) => s.repos.get(keyOf(i.id, r.id))?.gone === false).length >=
+              n,
+        ),
+      );
+
+    /** A plan whose one fault is a 404 to installation `id`'s read. */
+    const a404 = (id: number): Plan => {
+      let done = false;
+      return {
+        at: (r) => {
+          if (done || r.kind !== "installation" || r.installationId !== id) return undefined;
+          done = true;
+          return { status: 404 };
+        },
+      };
+    };
+
+    /** A quiet run, checked. */
+    const quietRun = (step: number, what: string, plan: Plan, appId = APP_ID, crashAt?: number) =>
+      Effect.gen(function* () {
+        state.plan = plan;
+        return violation(
+          step,
+          yield* checkedRun(
+            what,
+            { github: 60, d1: 40 },
+            runDrain(now, 60, 40, holder("probe"), appId),
+            { quiescent: true, crashAt },
+          ),
+        );
+      });
+
+    /** The installations the records know, not seen gone, as the store must count them. */
+    const knownNotGone = Effect.map(
+      exec(`SELECT installation_id AS i FROM
+          (SELECT installation_id FROM workspaces
+            UNION SELECT installation_id FROM repos WHERE gone_at IS NULL
+            UNION SELECT installation_id FROM workspace_settings
+            UNION SELECT installation_id FROM installation_states
+            UNION SELECT CAST(substr(scope, 14) AS INTEGER) FROM secrets
+              WHERE scope >= 'installation:' AND scope < 'installation;')
+        WHERE installation_id > 0 AND installation_id NOT IN
+          (SELECT installation_id FROM installation_states WHERE gone_at IS NOT NULL)`),
+      (rows) => new Set(rows.map((r) => Number(r.i))),
+    );
+
+    /**
+     * The App reset (`DELETE FROM reread_app`): a run as the wrong App does nothing; then the
+     * right App is kept when it lists, in the pages a first run reads, an installation known and
+     * not gone, or none is known; else refused, and kept by hand.
+     */
+    const resetApp = (step: number) =>
+      Effect.gen(function* () {
+        stats.appReset++;
+        yield* exec("DELETE FROM reread_app");
+        trace.push("app reset");
+        const known = yield* knownNotGone;
+        if (known.size > 0) {
+          const before = yield* snapshot;
+          const wrong = yield* Effect.exit(runDrain(now, 60, 40, holder("wrong"), APP_ID + 1));
+          const kept = yield* exec("SELECT app_id FROM reread_app");
+          const after = yield* snapshot;
+          if (Exit.isSuccess(wrong) || kept.length > 0 || records(before) !== records(after)) {
+            return violation(step, [
+              { invariant: "the App must be the App", detail: "the wrong App's first run wrote" },
+            ]);
+          }
+        }
+        const listed = world.insts
+          .filter((i) => !i.deleted)
+          .sort((a, b) => a.id - b.id)
+          .slice(0, SIZES.appPerPage * CONFIRM_PAGES)
+          .map((i) => i.id);
+        const claims = known.size === 0 || listed.some((i) => known.has(i));
+        const v = yield* quietRun(step, "first run as the right App", {});
+        if (v !== undefined) return v;
+        const kept = (yield* exec("SELECT app_id FROM reread_app")).map((r) => Number(r.app_id));
+        if (JSON.stringify(kept) !== JSON.stringify(claims ? [APP_ID] : [])) {
+          return violation(step, [
+            {
+              invariant: "the right App is kept",
+              detail: `kept ${JSON.stringify(kept)}, known ${[...known].join(",")}, listed ${listed.join(",")}`,
+            },
+          ]);
+        }
+        // Refused for what it cannot decide: the operator keeps it by hand.
+        if (!claims) yield* exec(claimByHand(APP_ID));
+        return undefined;
+      });
+
+    /**
+     * What a sighting writes, probed: a moment's 404 then a repository's read; a row retired
+     * otherwise in the 404's millisecond; the App reset; every installation gone, then back; a
+     * crash at each statement of a read; a run taken over between its listing and its write.
+     */
+    const sightingProbes = (step: number) =>
+      Effect.gen(function* () {
+        // A moment's 404, then a repository's read that finds its installation, as the App: a
+        // sighting, which brings back everything the 404 retired.
+        const a = rng.pick(yield* readable(2));
+        if (a !== undefined) {
+          const before = (yield* snapshot).repos;
+          const was = [...before]
+            .filter(([k, r]) => k.startsWith(`${a.id}/`) && !r.gone)
+            .map(([k]) => k);
+          yield* deliver([{ installationId: a.id, repoId: 0 }]);
+          const v0 = yield* quietRun(step, "a moment's 404", a404(a.id));
+          if (v0 !== undefined) return v0;
+          const r = rng.pick(world.reposOf(a).filter((x) => was.includes(keyOf(a.id, x.id))));
+          if (r !== undefined) {
+            now += 60_000;
+            yield* deliver([{ installationId: a.id, repoId: r.id }]);
+            const v1 = yield* quietRun(step, "a repository's sighting", {});
+            if (v1 !== undefined) return v1;
+            stats.sightedByRepository++;
+            const s = yield* snapshot;
+            const back = was.filter((k) => s.repos.get(k)?.gone === false);
+            if (s.states.get(a.id)?.gone === true || back.length !== was.length) {
+              return violation(step, [
+                {
+                  invariant: "a repository's sighting brings back what the 404 retired",
+                  detail: `${a.id}: ${back.join(",")} of ${was.join(",")}`,
+                },
+              ]);
+            }
+          }
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        // A row retired otherwise (its repository deleted, as its delivery's own write records
+        // it) in the millisecond the installation answers 404: no sighting brings it back.
+        const b = rng.pick(yield* readable(2));
+        const x = b === undefined ? undefined : rng.pick(world.reposOf(b));
+        if (b !== undefined && x !== undefined) {
+          x.deleted = true;
+          yield* workspaces.forget(b.id, x.id, now).pipe(Effect.orDie);
+          yield* deliver([{ installationId: b.id, repoId: 0 }]);
+          const v0 = yield* quietRun(step, "a 404 as a row is deleted", a404(b.id));
+          if (v0 !== undefined) return v0;
+          now += 3600_000;
+          b.brokenListing = true;
+          const v1 = yield* quietRun(step, "seen alive, its listing failing", {});
+          b.brokenListing = false;
+          if (v1 !== undefined) return v1;
+          stats.retiredOtherwise++;
+          yield* deliver([{ installationId: b.id, repoId: 0 }]);
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        const r0 = yield* resetApp(step);
+        if (r0 !== undefined) return r0;
+        // Every installation gone, then the App reset: none is known, and the App is kept. Then
+        // each is back, as a moment's 404 for all.
+        const up = world.insts.filter((i) => !i.deleted);
+        for (const i of up) i.deleted = true;
+        yield* deliver([...(yield* knownNotGone)].map((i) => ({ installationId: i, repoId: 0 })));
+        const q0 = yield* drainQuiet(step);
+        if (q0 !== undefined) return q0;
+        stats.allGone++;
+        const r1 = yield* resetApp(step);
+        for (const i of up) i.deleted = false;
+        if (r1 !== undefined) return r1;
+        // Their re-reads come due: an ask while one is kept keeps when it is due.
+        yield* deliver(up.map((i) => ({ installationId: i.id, repoId: 0 })));
+        for (const i of up) {
+          yield* exec(
+            "UPDATE reread_asks SET due_at = ? WHERE installation = ? AND repository = 0",
+            now,
+            i.id,
+          );
+        }
+        const back = yield* quietRun(step, "every installation back", {});
+        if (back !== undefined) return back;
+        const q1 = yield* drainQuiet(step);
+        if (q1 !== undefined) return q1;
+        // A crash at each statement of a read, until one runs whole: the next runs finish it.
+        const c = rng.pick(yield* readable(1));
+        if (c !== undefined) {
+          for (let k = 1; k <= 60; k++) {
+            const repo = rng.pick(world.reposOf(c));
+            if (repo !== undefined) repo.private = !repo.private;
+            yield* deliver([{ installationId: c.id, repoId: 0 }]);
+            const v = yield* quietRun(step, `crash at statement ${k}`, {}, APP_ID, k);
+            if (v !== undefined) return v;
+            const crashed = trace.at(-1)?.endsWith("(crashed)") ?? false;
+            stats.crashSwept++;
+            const q = yield* drainQuiet(step);
+            if (q !== undefined) return q;
+            const wrong = converged(world, yield* snapshot).filter((l) => l.startsWith(`${c.id} `));
+            if (wrong.length > 0) {
+              return violation(step, [
+                { invariant: "a crash loses no ask", detail: `at ${k}: ${wrong.join("; ")}` },
+              ]);
+            }
+            if (!crashed) break;
+          }
+        }
+        // GitHub changes during a read, and its delivery's ask comes then: it outlives the read.
+        const f = rng.pick(yield* readable(1));
+        if (f !== undefined) {
+          yield* deliver([{ installationId: f.id, repoId: 0 }]);
+          let changed = false;
+          const v = yield* quietRun(step, "an ask during its read", {
+            after: (r) =>
+              changed || r.kind !== "listing" || r.installationId !== f.id
+                ? Effect.void
+                : Effect.gen(function* () {
+                    changed = true;
+                    const repo = rng.pick(world.reposOf(f));
+                    if (repo !== undefined) repo.private = !repo.private;
+                    yield* deliver([{ installationId: f.id, repoId: 0 }]);
+                    injected.push({ at: r.index, key: keyOf(f.id, 0) });
+                  }),
+          });
+          if (v !== undefined) return v;
+          if (changed && !(yield* snapshot).asks.has(keyOf(f.id, 0))) {
+            return violation(step, [
+              { invariant: "ask kept", detail: `${f.id}/0, asked during its read, settled by it` },
+            ]);
+          }
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        // A repository renamed, its delivery carrying another name: the read writes GitHub's.
+        const n = rng.pick(yield* readable(1));
+        const renamed = n === undefined ? undefined : rng.pick(world.reposOf(n));
+        if (n !== undefined && renamed !== undefined) {
+          // A name no other repository has: GitHub's are unique.
+          renamed.name = `renamed-${renamed.id}-${step + 1}`;
+          yield* deliver([
+            {
+              installationId: n.id,
+              repoId: renamed.id,
+              payloadName: `${world.login(n.account)}/payload-${renamed.id}`,
+            },
+          ]);
+          const v = yield* quietRun(step, "a rename's delivery", {});
+          if (v !== undefined) return v;
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        // A public repository of another installation, asked for under this one by a former row
+        // here: nothing is written under this one.
+        const m = rng.pick(yield* readable(1));
+        const pub = rng.pick(
+          world.insts
+            .filter((i) => i !== m && !i.deleted && !i.suspended)
+            .flatMap((i) => world.reposOf(i)),
+        );
+        if (m !== undefined && pub !== undefined) {
+          pub.private = false;
+          yield* exec(
+            "INSERT OR IGNORE INTO repos (installation_id, repo_id, name, gone_at) VALUES (?, ?, ?, 1)",
+            m.id,
+            pub.id,
+            world.fullName(pub),
+          );
+          yield* deliver([{ installationId: m.id, repoId: pub.id }]);
+          const v = yield* quietRun(step, "another installation's public repository", {});
+          if (v !== undefined) return v;
+          yield* deliver([{ installationId: m.id, repoId: 0 }]);
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        // Taken over between its listing and its write, GitHub changing between: its write is
+        // not made.
+        const t = rng.pick(yield* readable(1));
+        if (t !== undefined) {
+          yield* deliver([{ installationId: t.id, repoId: 0 }]);
+          const found = yield* drainStep(60, 40, {
+            when: (r) => r.kind === "listing" && r.installationId === t.id,
+            mode: "outlive",
+            change: () => {
+              const repo = rng.pick(world.reposOf(t));
+              if (repo !== undefined) repo.private = !repo.private;
+            },
+          });
+          stats.takenOver++;
+          const v = violation(step, found);
+          if (v !== undefined) return v;
+          const q = yield* drainQuiet(step);
+          if (q !== undefined) return q;
+        }
+        return undefined;
       });
 
     /** At quiescence: a repository's ask's cost, and a failing installation beside a healthy one. */
@@ -1107,21 +1463,31 @@ export const explore = (
           const v = violation(step, found);
           if (v !== undefined) return v;
         }
-        // A live row a listing of several pages lacks, which GitHub will not answer for (451):
-        // each read that cannot confirm it is a try, waiting longer each time; it stays live.
+        const other = yield* sightingProbes(step);
+        if (other !== undefined) return other;
+        // Live rows a listing of several pages lacks, two GitHub will not answer for (451) and one
+        // it shows gone: each read that cannot confirm one is a try, waiting longer each time, and
+        // they take turns, so the one GitHub shows gone is retired; the two stay live.
         const paged = rng.pick(live.filter((i) => world.reposOf(i).length > SIZES.perPage));
         if (paged !== undefined) {
-          const id = 900_000 + paged.id;
-          yield* exec(
-            "INSERT OR REPLACE INTO repos (installation_id, repo_id, name) VALUES (?, ?, ?)",
-            paged.id,
-            id,
-            `${world.login(paged.account)}/dmca-${paged.id}`,
-          );
+          const login = world.login(paged.account);
+          const rows = [
+            [900_000 + paged.id, `${login}/dmca-a${paged.id}`],
+            [900_100 + paged.id, `${login}/dmca-b${paged.id}`],
+            [900_200 + paged.id, `${login}/vanished-${paged.id}`],
+          ] as const;
+          for (const [id, name] of rows) {
+            yield* exec(
+              "INSERT OR REPLACE INTO repos (installation_id, repo_id, name) VALUES (?, ?, ?)",
+              paged.id,
+              id,
+              name,
+            );
+          }
           yield* deliver([{ installationId: paged.id, repoId: 0 }]);
           const tries: Array<number> = [];
           const waits: Array<number> = [];
-          for (let n = 0; n < 3; n++) {
+          for (let n = 0; n < 4; n++) {
             const ask = (yield* snapshot).asks.get(keyOf(paged.id, 0));
             if (ask === undefined) break;
             now = Math.max(now, ask.due);
@@ -1141,8 +1507,10 @@ export const explore = (
             waits.push((after?.due ?? now) - now);
           }
           stats.unconfirmable++;
-          const [w0 = 0, w1 = 0, w2 = 0] = waits;
-          if (JSON.stringify(tries) !== "[1,2,3]" || !(w0 < w1 && w1 < w2)) {
+          // Two reads confirm nothing, the third retires the row GitHub shows gone (read again
+          // at once, no try), the fourth confirms nothing again, and waits longer than any.
+          const [w0 = 0, w1 = 0, w2 = 0, w3 = 0] = waits;
+          if (JSON.stringify(tries) !== "[1,2,2,3]" || !(w0 < w1 && w2 === 1 && w1 < w3)) {
             return violation(step, [
               {
                 invariant: "no progress is a try",
@@ -1150,18 +1518,22 @@ export const explore = (
               },
             ]);
           }
-          const row = yield* exec(
-            "SELECT gone_at FROM repos WHERE installation_id = ? AND repo_id = ?",
-            paged.id,
-            id,
+          const gone = yield* exec(
+            "SELECT repo_id AS r, gone_at IS NOT NULL AS gone FROM repos WHERE repo_id IN (?, ?, ?) ORDER BY 1",
+            rows[0][0],
+            rows[1][0],
+            rows[2][0],
           );
-          if (row[0]?.gone_at !== null) {
+          if (JSON.stringify(gone.map((g) => g.gone)) !== "[0,0,1]") {
             return violation(step, [
-              { invariant: "truth", detail: "a row GitHub would not answer for was retired" },
+              {
+                invariant: "rows that cannot be confirmed take turns",
+                detail: JSON.stringify(gone),
+              },
             ]);
           }
-          // GitHub answers again: the row goes, and the installation's read settles.
-          yield* exec("DELETE FROM repos WHERE repo_id = ?", id);
+          // GitHub answers again: the rows go, and the installation's read settles.
+          for (const [id] of rows) yield* exec("DELETE FROM repos WHERE repo_id = ?", id);
           yield* exec("UPDATE reread_asks SET due_at = ? WHERE installation = ?", now, paged.id);
           const settled = yield* drainQuiet(step);
           if (settled !== undefined) return settled;
@@ -1247,39 +1619,42 @@ export const explore = (
         }
         const first = yield* drainQuiet(step);
         if (first !== undefined) return first;
-        // The grace, walked as discovery's cron walks it: a run at each time an ask comes due,
-        // so a gone installation's streak goes on without a gap.
-        const graceEnd = now + GONE_GRACE_MS + GONE_GAP_MS;
-        let walked = false;
-        for (let n = 0; n < 2000; n++) {
+        // A day of re-reads, walked as discovery's cron walks them: a run at each time an ask
+        // comes due, so an installation seen gone that GitHub has is found within its schedule.
+        const dayEnd = now + GONE_RECHECK_MAX_MS + 2 * 3600_000;
+        for (let n = 0; n < 200; n++) {
           const next = yield* exec("SELECT min(due_at) AS at FROM reread_asks");
           const at = next[0]?.at;
-          if (typeof at !== "number" || at > graceEnd) {
-            walked = true;
-            break;
-          }
+          if (typeof at !== "number" || at > dayEnd) break;
           // At least an hour on each run: an installation too large to read is tried hourly.
           now = Math.max(now + 3600_000, at);
           state.plan = {};
           const v = violation(
             step,
             yield* checkedRun(
-              "grace drain",
+              "re-read drain",
               { github: 60, d1: 40 },
-              runDrain(now, 60, 40, holder("grace")),
+              runDrain(now, 60, 40, holder("reread")),
               { quiescent: true, seen: tallied },
             ),
           );
           if (v !== undefined) return v;
         }
-        if (!walked)
-          return violation(step, [{ invariant: "liveness", detail: "the grace never ended" }]);
-        now = Math.max(now, graceEnd);
-        const second = yield* drainQuiet(step, true);
+        now = Math.max(now, dayEnd);
+        const second = yield* drainQuiet(step);
         if (second !== undefined) return second;
+        const gone = new Set(
+          (yield* exec(`SELECT installation AS i FROM reread_asks WHERE ${GONE_ASK}`)).map((r) =>
+            Number(r.i),
+          ),
+        );
         const s = yield* snapshot;
         const too = large();
-        const left = [...s.asks.keys()].filter((k) => !too.has(Number(k.split("/")[0])));
+        const left = [...s.asks.keys()].filter(
+          (k) =>
+            !too.has(Number(k.split("/")[0])) &&
+            !(k.endsWith("/0") && gone.has(Number(k.split("/")[0]))),
+        );
         if (left.length > 0) {
           const states = yield* exec("SELECT * FROM installation_states");
           const rows = yield* exec("SELECT * FROM reread_asks");
@@ -1321,6 +1696,13 @@ export const explore = (
       ),
     );
     if (opening !== undefined) return opening;
+    // Every probe at once, so each property fires early.
+    const settledFirst = yield* drainQuiet(-1);
+    if (settledFirst !== undefined) return settledFirst;
+    const early = yield* probes(-1);
+    if (early !== undefined) return early;
+    const quiet = yield* drainQuiet(-1);
+    if (quiet !== undefined) return quiet;
     for (let step = 0; step < steps; step++) {
       if (process.env.MODEL_TRACE === "steps") {
         process.stderr.write(`  step ${step}: ${trace.at(-1) ?? ""}\n`);

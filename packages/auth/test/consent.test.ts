@@ -2,13 +2,17 @@
 // (faked) and the consent page. No code reaches the client until the user says yes on the page,
 // in the browser that signed in. And the MCP tests of `crates/web/src/lib.rs` that are auth's.
 import { describe, expect, it } from "@effect/vitest";
+import { Vault } from "@mergeloop/vault";
+import { Sessions } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { CONSENT } from "../src/constants.ts";
-import { pkce } from "../src/crypto.ts";
+import { CONSENT, LOGIN_CODE } from "../src/constants.ts";
+import { hash, pkce } from "../src/crypto.ts";
 import { percentEncode, type Reply, toResponse } from "../src/http.ts";
+import { encodeClient } from "../src/mcpClient.ts";
 import {
   bearer,
   bodyOf,
@@ -314,6 +318,47 @@ describe("the consent page", () => {
           "code=",
         );
         expect(redirectOf(yield* answer(first, "allow")).location).toContain("code=");
+      }),
+    ),
+  );
+
+  it.effect("theCodeAYesGivesLastsTwoMinutes", () =>
+    world({ github }).run(
+      Effect.gen(function* () {
+        const s = yield* start("Claude Code");
+        const back = redirectOf(yield* answer(s, "allow"));
+        yield* TestClock.adjust(LOGIN_CODE);
+        const late = yield* trade(s, queryParam(back.location, "code"));
+        expect(late.error).toBe("invalid_grant");
+      }),
+    ),
+  );
+
+  it.effect("aConsentNamingARedirectNoClientMayHaveIsNotAnswered", () =>
+    // Not in the Rust: the server wrote the row, and checked its redirect then; a row that says
+    // otherwise, tampered or from an older rule, is no request to answer.
+    world({ github }).run(
+      Effect.gen(function* () {
+        const sessions = yield* Sessions;
+        const vault = yield* Vault;
+        const browser = "b".repeat(32);
+        const request = "r".repeat(43);
+        const requestHash = yield* hash(request);
+        yield* sessions.createConsent(requestHash, {
+          browserHash: yield* hash(browser),
+          tokenHash: yield* hash("tok"),
+          token: yield* vault.seal(`consent/${requestHash}`, "tok"),
+          client: encodeClient({
+            redirectUri: "http://evil.example/cb",
+            state: Option.none(),
+            challenge: "c",
+            name: Option.none(),
+            userCode: Option.none(),
+          }),
+          login: "ana",
+          expiresAt: Date.UTC(2026, 11, 8, 13),
+        });
+        refused(yield* answerAs(`mp_consent=${browser}`, request, "allow"));
       }),
     ),
   );

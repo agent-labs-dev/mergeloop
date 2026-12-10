@@ -73,7 +73,7 @@ describe("Billing", () => {
       yield* b.recordFairUse(2, "pr", 30);
       expect(yield* b.fairUseSince(1, "pr", 20)).toBe(2);
       expect(yield* b.fairUseSince(1, "job", 0)).toBe(1);
-      expect(yield* b.pruneFairUse(20)).toBe(1);
+      expect(yield* b.pruneFairUse(20, 100)).toEqual({ deleted: 1, remaining: 0 });
       expect(yield* b.fairUseSince(1, "pr", 0)).toBe(2);
     }).pipe(Effect.provide(Services)),
   );
@@ -93,6 +93,17 @@ describe("Billing", () => {
       yield* b.unrecordFairUse(1, "job", 30);
       yield* b.recordFairUse(1, "job", 31);
       expect(yield* b.fairUseSince(1, "job", 0)).toBe(1);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("pruningFairUseIsBoundedAndKeepsTheEdge", () =>
+    Effect.gen(function* () {
+      const b = yield* Billing;
+      for (const at of [1, 2, 3, 10]) yield* b.recordFairUse(1, "pr", at);
+      expect(yield* b.pruneFairUse(10, 2)).toEqual({ deleted: 2, remaining: 1 });
+      expect(yield* b.pruneFairUse(10, 2)).toEqual({ deleted: 1, remaining: 0 });
+      // `at < before`: one recorded at `before` stays.
+      expect(yield* b.fairUseSince(1, "pr", 0)).toBe(1);
     }).pipe(Effect.provide(Services)),
   );
 });

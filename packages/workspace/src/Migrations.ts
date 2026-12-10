@@ -22,19 +22,26 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
     updated_at INTEGER NOT NULL
   ) STRICT`,
 
-  // The repositories MergeLoop knows of. `name` is `owner/name` as GitHub last called it.
+  // The repositories MergeLoop knows of, each under the installation it was in: a repo that moves
+  // to another installation gets a row there, and its old one stays as a former repository, so
+  // history keeps a name and no installation reads another's. `gone_at` NULL: live. One live row
+  // per repo id, and per installation and name; a gone row keeps the name it last had.
   // `enabled` NULL follows `has_config`. `private` NULL: never read. `agent` is `[AgentTask]`.
   `CREATE TABLE repos (
-    repo_id INTEGER PRIMARY KEY,
     installation_id INTEGER NOT NULL,
+    repo_id INTEGER NOT NULL,
     name TEXT NOT NULL,
+    gone_at INTEGER,
     enabled INTEGER CHECK (enabled IN (0, 1)),
     has_config INTEGER NOT NULL DEFAULT 0 CHECK (has_config IN (0, 1)),
     config_error TEXT,
     private INTEGER CHECK (private IN (0, 1)),
     agent TEXT NOT NULL DEFAULT '[]',
-    UNIQUE (installation_id, name)
+    PRIMARY KEY (installation_id, repo_id)
   ) STRICT`,
+  "CREATE UNIQUE INDEX repos_live_id ON repos (repo_id) WHERE gone_at IS NULL",
+  "CREATE UNIQUE INDEX repos_live_name ON repos (installation_id, name) WHERE gone_at IS NULL",
+  "CREATE INDEX repos_gone ON repos (gone_at) WHERE gone_at IS NOT NULL",
 
   // A workspace's settings of each kind: `repo_defaults` (`WorkspaceDefaults`), `review`
   // (`ReviewSettings`), `build` (`BuildSettings`). No row: the defaults.
@@ -58,7 +65,8 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
     checked_at INTEGER NOT NULL DEFAULT 0,
     checking_until INTEGER NOT NULL DEFAULT 0,
     github_nonce BLOB,
-    github_ciphertext BLOB
+    github_ciphertext BLOB,
+    CHECK (kind = 'setup' OR (login IS NOT NULL AND avatar_url IS NOT NULL))
   ) STRICT`,
   "CREATE INDEX sessions_expiry ON sessions (expires_at)",
 
@@ -133,27 +141,43 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
     given_up INTEGER NOT NULL DEFAULT 0 CHECK (given_up IN (0, 1)),
     updated_at INTEGER NOT NULL
   ) STRICT`,
+  "CREATE INDEX redeliveries_age ON redeliveries (updated_at)",
   // The newest delivery seen: where the next listing starts.
   `CREATE TABLE redelivery_cursor (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last INTEGER NOT NULL
   ) STRICT`,
 
-  // Projections, written only by repository objects, each idempotent on its key.
-  // A repository's events that tell of agent runs, by the object's own `seq`.
+  // Projections, written only by repository objects, each row under the installation the repo
+  // was in when it was written: the tenant boundary, never a join. Each is idempotent on its
+  // key. `id` is assigned at insert, the order lists page in, as Postgres's identity was.
+  // A repository's events that tell of agent runs, by the object's own `seq`, with the run
+  // as `Spend.parse` reads it from the event, so the statistics sum in SQL: `task` NULL for an
+  // event that tells of none.
   `CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     pr INTEGER NOT NULL,
     at INTEGER NOT NULL,
     kind TEXT NOT NULL,
     message TEXT NOT NULL,
-    PRIMARY KEY (repo_id, seq)
-  ) STRICT, WITHOUT ROWID`,
-  "CREATE INDEX events_by_at ON events (repo_id, at)",
+    task TEXT CHECK (task IN ('rebase', 'fix', 'review')),
+    done INTEGER CHECK (done IN (0, 1)),
+    turns INTEGER,
+    cost_usd REAL,
+    model TEXT,
+    effort TEXT,
+    UNIQUE (installation_id, repo_id, seq)
+  ) STRICT`,
+  "CREATE INDEX events_by_at ON events (installation_id, at)",
+  "CREATE INDEX events_age ON events (at)",
   // Each time a PR left a queue. `author_login` is `summary.author.login`; `duration_secs` is
   // `at - enqueued_at` in seconds, NULL with `enqueued_at`.
   `CREATE TABLE exits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     trunk TEXT NOT NULL,
@@ -167,43 +191,69 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
     steps TEXT,
     head TEXT,
     at INTEGER NOT NULL,
-    PRIMARY KEY (repo_id, seq)
+    UNIQUE (installation_id, repo_id, seq)
   ) STRICT`,
-  "CREATE INDEX exits_by_at ON exits (repo_id, at)",
-  "CREATE INDEX exits_by_pr ON exits (repo_id, pr, seq)",
-  // An exit's seconds in each step: what `jsonb_each_text(steps)` gave.
+  "CREATE INDEX exits_by_id ON exits (installation_id, id)",
+  "CREATE INDEX exits_by_at ON exits (installation_id, at)",
+  "CREATE INDEX exits_by_pr ON exits (installation_id, repo_id, pr)",
+  "CREATE INDEX exits_by_author ON exits (installation_id, author_login, at)",
+  // Each group's durations in order, for the percentiles: every exit, every repo's, every author's.
+  "CREATE INDEX exits_merged ON exits (installation_id, outcome, duration_secs, at)",
+  "CREATE INDEX exits_merged_by_repo ON exits (installation_id, outcome, repo_id, duration_secs, at)",
+  "CREATE INDEX exits_merged_by_author ON exits (installation_id, outcome, author_login, duration_secs, at)",
+  "CREATE INDEX exits_age ON exits (at)",
+  // A merged exit's seconds in each step: what `jsonb_each_text(steps)` gave the step statistics,
+  // with the exit's time and author, so they read no exit.
   `CREATE TABLE exit_steps (
+    installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     step TEXT NOT NULL,
     secs REAL NOT NULL,
-    PRIMARY KEY (repo_id, seq, step)
+    at INTEGER NOT NULL,
+    author_login TEXT,
+    PRIMARY KEY (installation_id, repo_id, seq, step)
   ) STRICT, WITHOUT ROWID`,
-  // Each lane as its object last saved it. `lane` NULL: deleted. A write lands only with a
-  // higher `version`.
+  // Each step's times in order, as the statistics number them: no sort.
+  "CREATE INDEX exit_steps_by_step ON exit_steps (installation_id, step, secs, at)",
+  // Each lane as its object last saved it: the lane without its entries, NULL once deleted, and
+  // its entries, one row each, all of `version`. A write lands only with a higher `version`.
   `CREATE TABLE lane_views (
+    installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     trunk TEXT NOT NULL,
-    lane TEXT,
+    header TEXT,
     version INTEGER NOT NULL,
-    PRIMARY KEY (repo_id, trunk)
+    PRIMARY KEY (installation_id, repo_id, trunk)
+  ) STRICT`,
+  `CREATE TABLE lane_entries (
+    installation_id INTEGER NOT NULL,
+    repo_id INTEGER NOT NULL,
+    trunk TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    entry TEXT NOT NULL,
+    PRIMARY KEY (installation_id, repo_id, trunk, position)
   ) STRICT`,
   // What the review statistics read of each review. A write lands only with a higher `version`.
   `CREATE TABLE review_facts (
+    installation_id INTEGER NOT NULL,
     repo_id INTEGER NOT NULL,
     review_id INTEGER NOT NULL,
     number INTEGER NOT NULL,
-    status TEXT NOT NULL,
+    status TEXT NOT NULL
+      CHECK (status IN ('pending', 'running', 'asks', 'failed', 'approved', 'changes', 'stale')),
     answered INTEGER NOT NULL CHECK (answered IN (0, 1)),
     waited_secs INTEGER,
     findings TEXT NOT NULL,
     answers TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     version INTEGER NOT NULL,
-    PRIMARY KEY (repo_id, review_id)
+    PRIMARY KEY (installation_id, repo_id, review_id)
   ) STRICT`,
-  "CREATE INDEX review_facts_by_pr ON review_facts (repo_id, number)",
-  "CREATE INDEX review_facts_by_created ON review_facts (repo_id, created_at)",
+  "CREATE INDEX review_facts_by_created ON review_facts (installation_id, created_at)",
+  "CREATE INDEX review_facts_by_pr ON review_facts (installation_id, repo_id, number, created_at)",
+  "CREATE INDEX review_facts_age ON review_facts (created_at)",
 ];
 
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
@@ -249,25 +299,42 @@ export const migrateWith = (records: Readonly<Record<string, ReadonlyArray<strin
     const [latest] = yield* sql<{ id: number | null }>`SELECT max(migration_id) AS id
       FROM migrations`;
     const pending = all.filter(([id]) => id > (latest?.id ?? 0));
+    const applied: Array<readonly [number, string]> = [];
     for (const [id, name, ddl] of pending) {
-      yield* batch
+      const ran = yield* batch
         .run([
           ...ddl.map((statement) => sql.unsafe(statement)),
           sql`INSERT INTO migrations (migration_id, name) VALUES (${id}, ${name})`,
         ])
         .pipe(
-          Effect.mapError(
-            (cause) =>
-              new Migrator.MigrationError({
-                cause,
-                kind: "Failed",
-                message: `Migration "${id}_${name}" failed`,
-              }),
+          Effect.as(true),
+          // Another migrator that read the same state applied it first: its batch committed,
+          // ours rolled back whole. Applied is applied.
+          Effect.catch((cause) =>
+            Effect.flatMap(
+              sql<{ n: number }>`SELECT count(*) AS n FROM migrations WHERE migration_id = ${id}`,
+              (rows) =>
+                rows[0]?.n === 1
+                  ? Effect.succeed(false)
+                  : Effect.fail(
+                      new Migrator.MigrationError({
+                        cause,
+                        kind: "Failed",
+                        message: `Migration "${id}_${name}" failed`,
+                      }),
+                    ),
+            ),
           ),
         );
+      if (ran) applied.push([id, name] as const);
     }
-    return pending.map(([id, name]) => [id, name] as const);
+    return applied;
   });
 
-/** Brings the database up to date. Run it before any service call. */
+/**
+ * Brings the database up to date: the one entry point that migrates. Run it once per deploy, or at
+ * a Worker's first request before any service call; no service layer runs it. Safe to run from
+ * several Workers at once: each migration is one batch, and one that another applied first counts
+ * as applied.
+ */
 export const migrate = migrateWith(migrations);

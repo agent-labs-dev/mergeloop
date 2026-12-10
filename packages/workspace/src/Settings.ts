@@ -11,6 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { rowFits } from "./internal.ts";
 
 /** A workspace's build lane settings, as Rust's `BuildSettings`. Never saved: the lane is off. */
 export const BuildSettings = Schema.Struct({ enabled: Schema.Boolean });
@@ -76,6 +77,9 @@ export class Settings extends Context.Service<
               SETTINGS[kind] as Schema.Codec<SettingsOf<typeof kind>, unknown>,
               `${kind} settings`,
             )(settings);
+            yield* rowFits("workspace_settings", 4, [kind, json]);
+            // `build` off: the build lane's ticket clears its builds here, as Rust's
+            // `set_build_settings` did; there are no build tables yet.
             yield* sql`INSERT INTO workspace_settings (installation_id, kind, settings, updated_at)
               VALUES (${installationId}, ${kind}, ${json}, ${now})
               ON CONFLICT (installation_id, kind) DO UPDATE SET settings = excluded.settings,

@@ -5,8 +5,9 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { Batch } from "../src/Batch.ts";
-import { layer } from "../src/index.ts";
+import { primaryServices } from "../src/index.ts";
 import { MAX_VALUE_BYTES } from "../src/internal.ts";
+import { migrate } from "../src/Migrations.ts";
 
 /**
  * What D1 refuses and `node:sqlite` takes (developers.cloudflare.com/d1/platform/limits): more
@@ -29,9 +30,12 @@ const withinD1Limits = (statement: Statement.Statement<unknown>) =>
     const [text, params] = statement.compile();
     const bytes = new TextEncoder().encode(text).length;
     const largest = Math.max(0, ...params.map(valueBytes));
+    // A statement's values all go into one row at most, or one bound list: together, the limit.
+    const together = params.reduce((n: number, p) => n + valueBytes(p), 0);
     return params.length > D1_MAX_PARAMETERS ||
       bytes > D1_MAX_STATEMENT_BYTES ||
-      largest > MAX_VALUE_BYTES
+      largest > MAX_VALUE_BYTES ||
+      together > MAX_VALUE_BYTES
       ? Effect.die(
           new Error(
             `D1 refuses ${params.length} parameters, ${bytes} bytes, a ${largest}-byte value: ${text.slice(0, 300)}`,
@@ -48,8 +52,11 @@ export const Sqlite = Batch.sqlite.pipe(
   Layer.provideMerge(D1Limits),
 );
 
-/** The services over a fresh, migrated `Sqlite`. */
-export const Services = layer.pipe(Layer.provideMerge(Sqlite));
+/** A fresh `Sqlite`, migrated. */
+export const Db = Layer.effectDiscard(migrate).pipe(Layer.provideMerge(Sqlite));
+
+/** Every service over a fresh, migrated `Sqlite`. */
+export const Services = primaryServices.pipe(Layer.provideMerge(Db));
 
 export const exec = (statement: string, ...params: ReadonlyArray<unknown>) =>
   Effect.gen(function* () {

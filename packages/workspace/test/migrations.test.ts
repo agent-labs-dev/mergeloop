@@ -1,6 +1,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { Batch } from "../src/Batch.ts";
+import { primaryServices } from "../src/index.ts";
 import { migrate, migrateWith, WORKSPACE_DDL } from "../src/Migrations.ts";
 import { D1_MAX_STATEMENT_BYTES, exec, Sqlite, seen } from "./support.ts";
 
@@ -18,7 +21,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([[1, "workspace"]]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
-        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> 'sqlite_schema' ORDER BY name",
       );
       expect(tables.map((t) => t.name)).toEqual([
         "billing",
@@ -27,6 +30,7 @@ describe("Migrations", () => {
         "exit_steps",
         "exits",
         "fair_use",
+        "lane_entries",
         "lane_views",
         "login_codes",
         "migrations",
@@ -37,6 +41,7 @@ describe("Migrations", () => {
         "seats",
         "secrets",
         "sessions",
+        "sqlite_sequence",
         "workspace_settings",
         "workspaces",
       ]);
@@ -100,4 +105,46 @@ it("noServiceOpensATransaction", () => {
       /withTransaction|BEGIN|COMMIT/.test(readFileSync(new URL(f, dir), "utf8")),
   );
   expect(offenders).toEqual([]);
+});
+
+describe("migrate, concurrently", () => {
+  it.effect("aMigrationAnotherMigratorAppliedFirstCountsAsApplied", () =>
+    Effect.gen(function* () {
+      // Another Worker read the same state and committed the same migration first: here, its
+      // batch runs just before ours, which then finds every table there and rolls back whole.
+      const real = yield* Batch;
+      let raced = false;
+      const racing = Layer.succeed(
+        Batch,
+        Batch.of({
+          run: (statements) =>
+            raced
+              ? real.run(statements)
+              : Effect.andThen(
+                  Effect.sync(() => {
+                    raced = true;
+                  }),
+                  Effect.andThen(real.run(statements), real.run(statements)),
+                ),
+        }),
+      );
+      expect(yield* Effect.provide(migrate, racing)).toEqual([]);
+      const ids = yield* exec("SELECT migration_id FROM migrations");
+      expect(ids.map((r) => r.migration_id)).toEqual([1]);
+      // A migration that fails for its own reason still fails.
+      const failed = yield* Effect.flip(
+        Effect.provide(migrateWith({ "2_bad": ["CREATE TABLE repos (x INTEGER)"] }), racing),
+      );
+      expect(failed.message).toContain('"2_bad"');
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("noServiceLayerRunsAStatementOrMigrates", () =>
+    Effect.gen(function* () {
+      const before = seen.statements;
+      yield* Effect.provide(Effect.void, primaryServices.pipe(Layer.provide(Sqlite)));
+      // Building every service ran nothing; Sqlite itself set up only its connection.
+      expect(seen.statements - before).toBe(0);
+    }),
+  );
 });

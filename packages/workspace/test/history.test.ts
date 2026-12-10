@@ -6,8 +6,7 @@ import { Steps } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { type ExitQuery, everything, History, type Slice } from "../src/History.ts";
-import { percentileCont } from "../src/internal.ts";
+import { type ExitQuery, everything, History, interpolate, type Slice } from "../src/History.ts";
 import { Projection } from "../src/Projection.ts";
 import { anHourWaiting, by, event, exit, repo, summary } from "./fixtures.ts";
 import { DAY, HOUR, Services, T0 } from "./support.ts";
@@ -27,6 +26,9 @@ const query: ExitQuery = {
   pr: Option.none(),
 };
 
+const runs = (stats: ReadonlyArray<{ readonly runs: number }>) =>
+  stats.reduce((n, s) => n + s.runs, 0);
+
 const run = ", $0.50, by claude-opus-5-5 at high effort";
 
 describe("History", () => {
@@ -43,15 +45,23 @@ describe("History", () => {
         event(B, 1, 2, "fix", "4 turns"),
         event(A, 5, 3, "fix", "9 turns", T0 - 40 * DAY),
       ]);
-      expect((yield* history.spends(1, everything, 30, T0)).length).toBe(4);
-      const onlyA = yield* history.spends(1, inRepo(A), 30, T0);
-      expect(onlyA.map((s) => [s.task, s.done])).toEqual([
-        ["rebase", true],
-        ["fix", true],
-        ["fix", false],
+      // Rust listed the runs and the dashboard summed them; here they come summed.
+      expect(runs(yield* history.spendStats(1, everything, 30, T0))).toBe(4);
+      const onlyA = yield* history.spendStats(1, inRepo(A), 30, T0);
+      expect(onlyA.map((s) => [s.model, s.effort, s.task, s.runs, s.failed])).toEqual([
+        [Option.some("claude-opus-5-5"), Option.some("high"), "fix", 2, 1],
+        [Option.some("claude-opus-5-5"), Option.some("high"), "rebase", 1, 0],
       ]);
-      expect(onlyA[0]?.model).toEqual(Option.some("claude-opus-5-5"));
-      expect(yield* history.spends(2, everything, 30, T0)).toEqual([]);
+      expect(onlyA.map((s) => [s.turns, s.costUsd, s.unpriced])).toEqual([
+        [7, 1, 0],
+        [3, 0.5, 0],
+      ]);
+      // A run from before the job named its model: a group of its own, unpriced.
+      const b = yield* history.spendStats(1, inRepo(B), 30, T0);
+      expect(b.map((s) => [s.model, s.task, s.runs, s.turns, s.costUsd, s.unpriced])).toEqual([
+        [Option.none(), "fix", 1, 4, 0, 1],
+      ]);
+      expect(yield* history.spendStats(2, everything, 30, T0)).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -112,7 +122,7 @@ describe("History", () => {
       expect(yield* history.stepStats(1, inRepo(B), 30, T0 + 10)).toEqual([]);
       expect(yield* prs({ ...query, slice: inRepo(A) })).toEqual([1]);
       expect(yield* prs({ ...query, outcomes: ["ejected"] })).toEqual([3, 2]);
-      expect(yield* prs({ ...query, before: Option.some(three.cursor), limit: 1 })).toEqual([2]);
+      expect(yield* prs({ ...query, before: Option.some(three.id), limit: 1 })).toEqual([2]);
       expect(yield* prs({ ...query, installationId: 2 })).toEqual([]);
       expect(yield* prs({ ...query, slice: inRepo(B), pr: Option.some(3) })).toEqual([3]);
 
@@ -155,7 +165,7 @@ describe("History", () => {
       yield* projection.apply([
         exit(B, 4, 2, "merged", { detail: "def", summary: fixIt, enqueuedAt: T0, at: T0 + 5 }),
       ]);
-      const last = yield* history.lastExits(B, [2, 3, 9]);
+      const last = yield* history.lastExits(1, B, [2, 3, 9]);
       expect(last.map((e) => [e.pr, e.outcome, e.detail])).toEqual([
         [2, "merged", "def"],
         [3, "ejected", "fork"],
@@ -220,23 +230,28 @@ describe("History", () => {
       expect(yield* history.mergedByDay(1, byLogin("bob"), 2, now)).toEqual([0, 1]);
       expect(yield* history.stepStats(1, byLogin("nobody"), 30, now)).toEqual([]);
       expect((yield* history.stepStats(1, byLogin("ann"), 30, now)).length).toBe(5);
-      expect((yield* history.spends(1, everything, 30, now)).length).toBe(3);
+      expect(runs(yield* history.spendStats(1, everything, 30, now))).toBe(3);
       const turns = (slice: Slice) =>
-        Effect.map(history.spends(1, slice, 30, now), (s) => s.map((x) => x.turns));
-      expect(yield* turns(byLogin("ann"))).toEqual([2]);
-      expect(yield* turns(byLogin("bob"))).toEqual([4]);
+        Effect.map(history.spendStats(1, slice, 30, now), (s) => s.map((x) => [x.runs, x.turns]));
+      expect(yield* turns(byLogin("ann"))).toEqual([[1, 2]]);
+      expect(yield* turns(byLogin("bob"))).toEqual([[1, 4]]);
     }).pipe(Effect.provide(Services)),
   );
 
   // New, and where SQLite differs from Postgres.
 
   it("percentileContInterpolatesAsPostgres", () => {
-    expect(percentileCont([], 0.5)).toBeNull();
-    expect(percentileCont([7], 0.95)).toBe(7);
-    expect(percentileCont([1, 2, 3, 4], 0.5)).toBe(2.5);
-    // `0.95 * 3` is 2.8499999999999996 in a double, in Postgres's `float8` as here.
-    expect(percentileCont([1, 2, 3, 4], 0.95)).toBe(3.8499999999999996);
-    expect(percentileCont([10, 20], 0.95)).toBe(10 + 0.95 * 10);
+    const of = (values: ReadonlyArray<number>, p: number) =>
+      interpolate(values.length, new Map(values.map((v, i) => [i + 1, v])), p);
+    expect(of([], 0.5)).toBeNull();
+    expect(of([7], 0.95)).toBe(7);
+    expect(of([1, 2, 3, 4], 0.5)).toBe(2.5);
+    // Postgres 17's `float8_lerp`, `lo + pct * (hi - lo)` for p95 too: `0.95 * 3` is
+    // 2.8499999999999996 in a double, and `3 + 0.8499999999999996 * 1` is what Postgres returns.
+    expect(of([1, 2, 3, 4], 0.95)).toBe(3.8499999999999996);
+    // Where `hi - (1 - pct) * (hi - lo)` would differ in the last digit: the form is pinned.
+    expect(of([0.1, 2.2], 0.95)).toBe(2.0949999999999998);
+    expect(of([0.3, 0.9], 0.95)).toBe(0.8700000000000001);
   });
 
   it.effect("statisticsOfAnEmptyWindowAndOfOneRow", () =>
@@ -257,7 +272,7 @@ describe("History", () => {
       expect(yield* history.developerStats(1, everything, 30, T0)).toEqual([]);
       expect(yield* history.stepStats(1, everything, 30, T0)).toEqual([]);
       expect(yield* history.mergedByDay(1, everything, 0, T0)).toEqual([]);
-      expect(yield* history.spends(1, everything, 30, T0)).toEqual([]);
+      expect(yield* history.spendStats(1, everything, 30, T0)).toEqual([]);
 
       yield* (yield* Projection).apply([
         exit(A, 1, 1, "merged", {
@@ -305,13 +320,13 @@ describe("History", () => {
         exit(B, 2, 4, "merged"),
       ]);
       const seen: Array<number> = [];
-      let before = Option.none<{ at: number; repoId: number; seq: number }>();
+      let before = Option.none<number>();
       for (let i = 0; i < 5; i++) {
         const page = yield* history.exits({ ...query, before, limit: 1 }, T0 + 1);
         const [first] = page;
         if (first === undefined) break;
         seen.push(first.pr);
-        before = Option.some(first.cursor);
+        before = Option.some(first.id);
       }
       expect(seen).toEqual([4, 3, 2, 1]);
     }).pipe(Effect.provide(Services)),
@@ -390,8 +405,8 @@ describe("History", () => {
         [1, 120, 250].map((pr, i) => exit(A, i + 1, pr, "dequeued")),
       );
       const prs = Array.from({ length: 250 }, (_, i) => i + 1);
-      expect((yield* history.lastExits(A, prs)).map((e) => e.pr)).toEqual([1, 120, 250]);
-      expect(yield* history.lastExits(A, [])).toEqual([]);
+      expect((yield* history.lastExits(1, A, prs)).map((e) => e.pr)).toEqual([1, 120, 250]);
+      expect(yield* history.lastExits(1, A, [])).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 

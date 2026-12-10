@@ -2,21 +2,43 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "../src/Batch.ts";
 import { History, type ReviewFact, reviewStats } from "../src/History.ts";
-import { MAX_VALUE_BYTES } from "../src/internal.ts";
-import { type FindingFact, Projection, type ReviewRow } from "../src/Projection.ts";
-import { event, exit, repo, summary } from "./fixtures.ts";
+import { CUT_MARKER, MAX_VALUE_BYTES } from "../src/internal.ts";
+import {
+  type FindingFact,
+  type LaneRow,
+  Projection,
+  type ReviewRow,
+  TEXT_CAP,
+} from "../src/Projection.ts";
+import { event, exit, INSTALLATION, repo, summary } from "./fixtures.ts";
 import { DAY, exec, Services, seen, T0 } from "./support.ts";
 
-const lane = (version: number, trunk = "main"): ReviewRow | ReturnType<typeof laneRow> =>
-  laneRow(version, trunk);
-const laneRow = (version: number, trunk: string, held = Option.none<number>()) => ({
-  _tag: "Lane" as const,
+const candidate = (number: number, title = ""): Lane.Candidate => ({
+  number,
+  priority: false,
+  hold: Option.none(),
+  summary: summary({ title }),
+  layers: [],
+  pin: Option.none(),
+  labeled: [],
+});
+
+const laneOf = (n: number, title = "") =>
+  Lane.sync(
+    Lane.emptyLane,
+    Array.from({ length: n }, (_, i) => candidate(i + 1, title)),
+  )[0];
+
+const laneRow = (version: number, lane = Option.some(Lane.emptyLane), trunk = "main"): LaneRow => ({
+  _tag: "Lane",
+  installationId: INSTALLATION,
   repoId: 1,
   trunk,
-  lane: Option.some({ ...Lane.emptyLane, batchPr: held }),
+  lane,
   version,
 });
 
@@ -38,6 +60,7 @@ const review = (
   o: Partial<ReviewRow> = {},
 ): ReviewRow => ({
   _tag: "Review",
+  installationId: INSTALLATION,
   repoId: 1,
   reviewId,
   number,
@@ -51,6 +74,13 @@ const review = (
   ...o,
 });
 
+/** An entry of `lane` as the projection binds it. */
+const entryJson = (lane: Lane.Lane) =>
+  JSON.stringify([
+    0,
+    (Schema.encodeSync(Lane.Lane)(lane) as { entries: Array<unknown> }).entries[0],
+  ]);
+
 const count = (table: string) =>
   Effect.map(exec(`SELECT count(*) AS n FROM ${table}`), (rows) => rows[0]?.n);
 
@@ -59,21 +89,26 @@ describe("Projection", () => {
     Effect.gen(function* () {
       const p = yield* Projection;
       yield* repo(1, 1, "o/a");
-      const rows = [
+      yield* p.apply([
         event(1, 1, 7, "fix", "2 turns"),
         exit(1, 2, 7, "merged", { enqueuedAt: T0 - 1000, steps: { waiting: 1 }, at: T0 }),
-      ];
-      yield* p.apply(rows);
+      ]);
       // Replayed after a crash, with what changed since: the first write stands.
-      yield* p.apply([event(1, 1, 7, "fix", "changed"), exit(1, 2, 7, "ejected", { at: T0 + 5 })]);
-      yield* p.apply(rows);
+      const again = yield* p.apply([
+        event(1, 1, 7, "fixing", "changed"),
+        exit(1, 2, 7, "merged", { enqueuedAt: T0 - 5000, steps: { waiting: 9 }, at: T0 + 5 }),
+      ]);
+      expect(again).toEqual({ applied: 2, refused: [] });
       expect([yield* count("events"), yield* count("exits"), yield* count("exit_steps")]).toEqual([
         1, 1, 1,
       ]);
-      const [x] = yield* exec("SELECT outcome, duration_secs, author_login FROM exits");
-      expect({ ...x }).toEqual({ outcome: "merged", duration_secs: 1, author_login: null });
-      const [e] = yield* exec("SELECT message FROM events");
-      expect(e?.message).toBe("2 turns");
+      const [x] = yield* exec("SELECT outcome, duration_secs, author_login, at FROM exits");
+      expect({ ...x }).toEqual({ outcome: "merged", duration_secs: 1, author_login: null, at: T0 });
+      // Its steps too: a merged exit replayed with other times keeps the first.
+      const [e] = yield* exec("SELECT kind, message FROM events");
+      expect({ ...e }).toEqual({ kind: "fix", message: "2 turns" });
+      const [st] = yield* exec("SELECT secs, at FROM exit_steps");
+      expect({ ...st }).toEqual({ secs: 1, at: T0 });
     }).pipe(Effect.provide(Services)),
   );
 
@@ -82,29 +117,129 @@ describe("Projection", () => {
       const p = yield* Projection;
       const history = yield* History;
       yield* repo(1, 1, "o/a");
-      yield* p.apply([laneRow(2, "main", Option.some(5))]);
-      // Older, or the same again: ignored. Within one batch, in order.
-      yield* p.apply([laneRow(1, "main"), laneRow(2, "main")]);
-      const held = (yield* history.lanes(1)).map((l) => [l.trunk, l.version, l.lane.batchPr]);
-      expect(held).toEqual([["main", 2, Option.some(5)]]);
-      yield* p.apply([laneRow(3, "main"), laneRow(4, "main", Option.some(9)), laneRow(3, "main")]);
-      expect((yield* history.lanes(1)).map((l) => [l.version, l.lane.batchPr])).toEqual([
-        [4, Option.some(9)],
-      ]);
-      // Deleted: a version too, so a late save cannot bring it back.
-      yield* p.apply([{ _tag: "Lane", repoId: 1, trunk: "main", lane: Option.none(), version: 5 }]);
-      yield* p.apply([lane(4)]);
+      const held = (n: number) => Option.some({ ...Lane.emptyLane, batchPr: Option.some(n) });
+      yield* p.apply([laneRow(2, held(5))]);
+      // Older, or the same version again: ignored. Within one batch, in order.
+      yield* p.apply([laneRow(1, held(1)), laneRow(2, held(2))]);
+      const pr = Effect.map(history.lanes(1), (ls) => ls.map((l) => [l.version, l.lane.batchPr]));
+      expect(yield* pr).toEqual([[2, Option.some(5)]]);
+      yield* p.apply([laneRow(3, held(3)), laneRow(4, held(9)), laneRow(3, held(3))]);
+      expect(yield* pr).toEqual([[4, Option.some(9)]]);
+      // Deleted: a tombstone with its own version, so a late save cannot bring it back.
+      yield* p.apply([laneRow(5, Option.none())]);
+      yield* p.apply([laneRow(4, held(4))]);
       expect(yield* history.lanes(1)).toEqual([]);
+      // A save after the delete, with a higher version, is the lane again.
+      yield* p.apply([laneRow(6, held(6))]);
+      expect(yield* pr).toEqual([[6, Option.some(6)]]);
 
+      const status = Effect.map(history.reviewsSince(1, 30, T0 + 1), (rs) =>
+        rs.map((r) => r.status),
+      );
       yield* p.apply([review(1, 7, "running", { version: 2 })]);
       yield* p.apply([review(1, 7, "pending", { version: 1 })]);
-      expect((yield* history.reviewsSince(1, 30, T0 + 1)).map((r) => r.status)).toEqual([
-        "running",
-      ]);
+      expect(yield* status).toEqual(["running"]);
+      // The same version again does not land either.
+      yield* p.apply([review(1, 7, "stale", { version: 2 })]);
+      expect(yield* status).toEqual(["running"]);
       yield* p.apply([review(1, 7, "approved", { version: 3 })]);
-      expect((yield* history.reviewsSince(1, 30, T0 + 1)).map((r) => r.status)).toEqual([
-        "approved",
+      expect(yield* status).toEqual(["approved"]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aLaneOfFiveThousandEntriesRoundTrips", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      const history = yield* History;
+      yield* repo(1, 1, "o/a");
+      // Each entry's summary about 1 KB: some 5 MB, past one D1 row, within a Durable Object's.
+      const big = laneOf(5_000, "t".repeat(1_000));
+      yield* p.apply([laneRow(1, Option.some(big))]);
+      const [read] = yield* history.lanes(1);
+      expect(read?.lane.entries.length).toBe(5_000);
+      expect(read?.lane).toEqual(big);
+      // Replaced whole under a higher version, and shorter.
+      const small = laneOf(3);
+      yield* p.apply([laneRow(2, Option.some(small))]);
+      expect((yield* history.lanes(1))[0]?.lane).toEqual(small);
+      expect(yield* count("lane_entries")).toBe(3);
+      // A lower version leaves it as it is, entries and all.
+      yield* p.apply([laneRow(1, Option.some(big))]);
+      expect(yield* count("lane_entries")).toBe(3);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aRowAtTheLimitIsRefusedCleanlyAndOneJustUnderIsBoundWithinIt", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      yield* repo(1, 1, "o/a");
+      // The entry as `[position, entry]`: its JSON, with the brackets of the list it is bound in,
+      // exactly at the value limit. Refused as a row, never bound past the limit.
+      const base = entryJson(laneOf(1)).length;
+      const room = MAX_VALUE_BYTES - 2 - base;
+      const at = yield* p.apply([laneRow(1, Option.some(laneOf(1, "x".repeat(room))))]);
+      expect(at.refused.map((x) => x.index)).toEqual([0]);
+      expect(at.refused[0]?.reason).toContain("limit");
+      // Its record's overhead under: written, and bound within the limit (support's check).
+      const under = laneOf(1, "x".repeat(room - 200));
+      expect(yield* p.apply([laneRow(2, Option.some(under))])).toEqual({ applied: 1, refused: [] });
+      expect((yield* (yield* History).lanes(1))[0]?.lane).toEqual(under);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aLargeEntryIsStoredAsItsBytesNotEncodedTwice", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      yield* repo(1, 1, "o/a");
+      // Control characters: JSON writes each as 6 bytes; encoded twice, 36. 1.81 MB once.
+      const lane = laneOf(1, "\u0001".repeat(300_000));
+      expect((yield* p.apply([laneRow(1, Option.some(lane))])).refused).toEqual([]);
+      const [row] = yield* exec("SELECT length(CAST(entry AS BLOB)) AS n FROM lane_entries");
+      expect(row?.n).toBeLessThan(1_900_000);
+      expect((yield* (yield* History).lanes(1))[0]?.lane).toEqual(lane);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("oneBadRowIsRefusedAndTheOthersWritten", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      yield* repo(1, 1, "o/a");
+      const huge = summary({ title: "x".repeat(MAX_VALUE_BYTES) });
+      const r = yield* p.apply([
+        event(1, 1, 7, "fix", "ok"),
+        exit(1, 2, 7, "merged", { summary: huge }),
+        exit(1, 3, 7, "merged", { steps: { waiting: Number.NaN } }),
+        review(1, 7, "bogus" as ReviewRow["status"]),
+        exit(1, 4, 7, "merged", { steps: { dancing: 1 } as never }),
+        { ...event(1, 5, 7, "fix", "x"), seq: -1 },
+        exit(1, 6, 8, "merged"),
       ]);
+      expect(r.applied).toBe(2);
+      expect(r.refused.map((x) => x.index)).toEqual([1, 2, 3, 4, 5]);
+      expect(r.refused[0]?.reason).toContain("limit");
+      expect(r.refused[1]?.reason).toContain("NaN");
+      expect(r.refused[2]?.reason).toContain("bogus");
+      expect(r.refused[3]?.reason).toContain("dancing");
+      expect(r.refused[4]?.reason).toContain("integer");
+      expect([yield* count("events"), yield* count("exits")]).toEqual([1, 1]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("freeTextIsCutToItsCapWithAMarker", () =>
+    Effect.gen(function* () {
+      const p = yield* Projection;
+      yield* repo(1, 1, "o/a");
+      const long = "é".repeat(TEXT_CAP);
+      yield* p.apply([event(1, 1, 7, "fix", long), exit(1, 2, 7, "ejected", { detail: long })]);
+      const [e] = yield* exec("SELECT message, length(CAST(message AS BLOB)) AS n FROM events");
+      const [x] = yield* exec("SELECT detail, length(CAST(detail AS BLOB)) AS n FROM exits");
+      for (const r of [e, x]) {
+        expect(r?.n as number).toBeLessThanOrEqual(TEXT_CAP);
+        expect(String(Object.values(r ?? {})[0]).endsWith(CUT_MARKER)).toBe(true);
+      }
+      // Short text is as it was.
+      yield* p.apply([event(1, 3, 7, "fix", "2 turns")]);
+      expect((yield* exec("SELECT message FROM events WHERE seq = 3"))[0]?.message).toBe("2 turns");
     }).pipe(Effect.provide(Services)),
   );
 
@@ -125,44 +260,24 @@ describe("Projection", () => {
       yield* p.apply(rows);
       expect(yield* count("exits")).toBe(3_000);
       expect(yield* count("exit_steps")).toBe(6_000);
-      // A few statements of one parameter each, every one within D1's limits (support's check).
       expect(seen.statements - before).toBeLessThan(20);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("aFailedBatchWritesNothing", () =>
+  it.effect("aBatchTheDatabaseRefusesWritesNothing", () =>
     Effect.gen(function* () {
-      const p = yield* Projection;
       yield* repo(1, 1, "o/a");
-      // The lane is fine; the exit's summary passes the value limit.
-      const huge = summary({ title: "x".repeat(MAX_VALUE_BYTES) });
-      const e = yield* Effect.flip(
-        p.apply([laneRow(1, "main"), exit(1, 1, 1, "merged", { summary: huge })]),
-      );
-      expect([e._tag, e.table]).toEqual(["StoreError", "exits"]);
-      expect([yield* count("lane_views"), yield* count("exits")]).toEqual([0, 0]);
-      // And a statement the database refuses rolls back the batch's others.
       const sql = yield* SqlClient.SqlClient;
       const refused = yield* Effect.flip(
         (yield* Batch).run([
-          sql`INSERT INTO lane_views (repo_id, trunk, lane, version) VALUES (1, 'main', NULL, 1)`,
-          sql`INSERT INTO events (repo_id, seq, pr, at, kind, message) VALUES (1, 1, 'x', 0, 'k', 'm')`,
+          sql`INSERT INTO lane_views (installation_id, repo_id, trunk, header, version)
+            VALUES (1, 1, 'main', NULL, 1)`,
+          sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message)
+            VALUES (1, 1, 1, 'x', 0, 'k', 'm')`,
         ]),
       );
       expect(refused._tag).toBe("SqlError");
       expect(yield* count("lane_views")).toBe(0);
-    }).pipe(Effect.provide(Services)),
-  );
-
-  it.effect("projectionsWithoutARepoRowAreKeptButNotRead", () =>
-    Effect.gen(function* () {
-      const p = yield* Projection;
-      const history = yield* History;
-      yield* p.apply([exit(5, 1, 1, "merged")]);
-      expect(yield* history.lastExits(5, [1])).toEqual([]);
-      // Once the repo is known, they are.
-      yield* repo(1, 5, "o/late");
-      expect((yield* history.lastExits(5, [1])).map((e) => e.repo)).toEqual(["o/late"]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -172,10 +287,8 @@ describe("Projection", () => {
       const history = yield* History;
       yield* repo(1, 1, "o/a");
       yield* p.apply([
-        // PR 7 first reviewed 40 days ago: out, with its recent review.
         review(1, 7, "changes", { createdAt: T0 - 40 * DAY }),
         review(2, 7, "approved", { createdAt: T0 - DAY }),
-        // PR 8 first reviewed in the window.
         review(3, 8, "changes", {
           createdAt: T0 - 2 * DAY,
           findings: [change("f1", true, "fixed")],

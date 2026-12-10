@@ -214,7 +214,9 @@ describe("the event table, against the Rust", () => {
   });
 
   // Mutation pass: a label and a ref just under their caps, every character escaped, are read.
+  // The caps' numbers are part of the contract, so stated here as numbers.
   it("aLabelAndARefJustUnderTheirCapsAreRead", () => {
+    expect([CAPS.label, CAPS.ref, MAX_SUITE_PRS]).toEqual([1024, 4096, 100]);
     // `\u0041` is 6 bytes as written: as many as fit, then plain letters to the cap.
     const escaped = (cap: number) =>
       `${"\\u0041".repeat(Math.floor(cap / 6))}${"B".repeat(cap % 6)}`;
@@ -308,7 +310,7 @@ describe("the table's rereads, not in the Rust", () => {
     const cases = {
       forced: plain("refs/heads/main", other, '"forced":true,"created":false,"deleted":false'),
       created: plain("refs/heads/main", other, '"forced":false,"created":true,"deleted":false'),
-      deleted: plain("refs/heads/main", "", '"forced":false,"created":false,"deleted":true'),
+      deleted: plain("refs/heads/main", other, '"forced":false,"created":false,"deleted":true'),
       "no flags": plain("refs/heads/main", other, '"x":1'),
       "a flag no boolean": plain(
         "refs/heads/main",

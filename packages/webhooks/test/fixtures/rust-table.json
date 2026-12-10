@@ -1937,6 +1937,541 @@
     "name": "lists 128 deep inside a kept field"
   },
   {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1e308",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1.7976931348623157e308",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 1.7976931348623158e308"
+  },
+  {
+    "json": false,
+    "name": "the number 1.7976931348623159e308"
+  },
+  {
+    "json": false,
+    "name": "the number 1.8e308"
+  },
+  {
+    "json": false,
+    "name": "the number 1e309"
+  },
+  {
+    "json": false,
+    "name": "the number -1e309"
+  },
+  {
+    "json": false,
+    "name": "the number 0.1e310"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 10e307",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 100e307"
+  },
+  {
+    "json": false,
+    "name": "the number 17976931348623157000…00000000(309)"
+  },
+  {
+    "json": false,
+    "name": "the number 17976931348623159000…00000000(309)"
+  },
+  {
+    "json": false,
+    "name": "the number 99999999999999999999…99999999(309)"
+  },
+  {
+    "json": false,
+    "name": "the number 99999999999999999999…99999999(500)"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 10000000000000000000…00000000(309)",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 10000000000000000000…00000000(310)"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1e-400",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1e-330",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 4.9e-324",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1e-2147483648",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 1e-99999999999",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 0e99999999999",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 1e2147483647"
+  },
+  {
+    "json": false,
+    "name": "the number 1e2147483648"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 0.0e2147483648",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number -0e2147483648",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 1e+2147483647"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 18446744073709551615",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 18446744073709551616",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 18446744073709551616e290"
+  },
+  {
+    "json": false,
+    "name": "the number 18446744073709551615.9e293"
+  },
+  {
+    "json": false,
+    "name": "the number 1844674407370955161.6e290"
+  },
+  {
+    "json": false,
+    "name": "the number 1844674407370955161.5e290"
+  },
+  {
+    "json": false,
+    "name": "the number 123456789012345678901234567890e280"
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 0.000000000000000000…0001e400(407)",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "changes": [],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": null,
+    "json": true,
+    "labeled": null,
+    "name": "the number 0.000000000000000000…0001e700(407)",
+    "pushed": null,
+    "queue": false,
+    "repo": null
+  },
+  {
+    "json": false,
+    "name": "the number 1.999999999999999999…9999e308(406)"
+  },
+  {
+    "json": false,
+    "name": "the number -9999999999999999999…99999999(401)"
+  },
+  {
+    "json": false,
+    "name": "the number 0.000000000000000000…0001e350(47)"
+  },
+  {
+    "changes": [
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "a kept number at the edge",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "json": false,
+    "name": "a kept number past the edge"
+  },
+  {
+    "changes": [
+      {
+        "kind": "pr",
+        "number": 3
+      },
+      {
+        "key": "pull:3",
+        "kind": "value"
+      },
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": {
+      "head": "s3",
+      "label": "mp",
+      "number": 3
+    },
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": {
+      "label": "mp",
+      "number": 3
+    },
+    "name": "an escaped action",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "kind": "pr",
+        "number": 3
+      },
+      {
+        "key": "pull:3",
+        "kind": "value"
+      },
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": {
+      "head": "s3",
+      "label": "mp",
+      "number": 3
+    },
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": {
+      "label": "mp",
+      "number": 3
+    },
+    "name": "an escaped key",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "kind": "pr",
+        "number": 3
+      },
+      {
+        "key": "pull:3",
+        "kind": "value"
+      },
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "an escaped key, surrogate pair",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "kind": "pr",
+        "number": 3
+      },
+      {
+        "key": "pull:3",
+        "kind": "value"
+      },
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": {
+      "head": "s3",
+      "label": "ship 😀 it",
+      "number": 3
+    },
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": {
+      "label": "ship 😀 it",
+      "number": 3
+    },
+    "name": "a label with a surrogate pair",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "kind": "pr",
+        "number": 3
+      },
+      {
+        "key": "pull:3",
+        "kind": "value"
+      },
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": {
+      "head": "s3",
+      "label": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "number": 3
+    },
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": {
+      "label": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "number": 3
+    },
+    "name": "a label past its cap",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "kind": "values_under",
+        "prefix": "stack:"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "a duplicated pull_request, last a string",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "key": "ref:main",
+        "kind": "value"
+      },
+      {
+        "kind": "repo"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "a duplicated commits, last no list",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "key": "ref:main",
+        "kind": "value"
+      },
+      {
+        "kind": "repo"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "a duplicated added in a commit",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
+    "changes": [
+      {
+        "key": "ref:main",
+        "kind": "value"
+      },
+      {
+        "kind": "repo"
+      }
+    ],
+    "forkLabeled": null,
+    "hasConfig": null,
+    "installation": 7,
+    "json": true,
+    "labeled": null,
+    "name": "a commit that is no object",
+    "pushed": null,
+    "queue": true,
+    "repo": "o/r"
+  },
+  {
     "json": false,
     "name": "a lone continuation byte"
   },

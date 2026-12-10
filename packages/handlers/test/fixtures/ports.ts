@@ -54,6 +54,7 @@ export const doNothing = (group: Group, endpoints: ReadonlyArray<string>) =>
 const everyone = {
   _tag: "User",
   workspace: (id: number) => Effect.succeed(id),
+  repo: (id: number) => Effect.succeed(id),
   user: Effect.succeed({ login: "ada", installations: [] }),
 } as never;
 

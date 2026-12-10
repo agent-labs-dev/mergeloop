@@ -1079,6 +1079,31 @@ describe("Discovered writes", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  // Asks a write leaves: due at their time, a try more only when tried.
+  it.effect("anAskAWriteLeavesCountsATryOnlyWhenTried", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* d.ask(
+        [
+          { installationId: 1, repoId: 0 },
+          { installationId: 1, repoId: 5 },
+        ],
+        T0,
+      );
+      const [unit] = yield* d.due(T0, 10, 10);
+      if (unit === undefined) throw new Error("no unit");
+      yield* d.writeInstallation(H, 1, { repos: [], retire: [] }, [], T0, [
+        { asks: [unit.ask], until: T0 + 60_000, tried: true },
+        { asks: [...unit.covered], until: T0 + 1, tried: false },
+      ]);
+      expect((yield* asks()).map((a) => [a.r, a.due, a.tries])).toEqual([
+        [0, T0 + 60_000, 1],
+        [5, T0 + 1, 0],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
   // Nothing is forgotten, so the scan asks for a gone installation too: it is read as it says.
   it.effect("theScanAsksForAGoneInstallationToo", () =>
     Effect.gen(function* () {

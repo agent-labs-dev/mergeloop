@@ -108,6 +108,8 @@ export class Run {
   billing: Billing["Service"] | undefined;
   /** Getting ready off the lane, off unless a test turns it on. */
   prep: Prep["Service"] | undefined;
+  /** The review gate, if a test sets one: off otherwise. */
+  review: ReviewGate["Service"] | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -286,7 +288,7 @@ export class Run {
       QueueConfig.layer(this.config),
       this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
-      ReviewGate.off,
+      this.review === undefined ? ReviewGate.off : Layer.succeed(ReviewGate, this.review),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       Flakes.off,
       Builders.off,
@@ -317,6 +319,7 @@ export class Run {
   tick() {
     const self = this;
     return Effect.gen(function* () {
+      yield* self.forksLabeled();
       const queue = yield* Queue;
       const q = yield* QueueStore;
       const store = yield* RepoStore;
@@ -481,6 +484,7 @@ export class Run {
     const self = this;
     const finished = Effect.isEffect(done) ? done : Effect.sync(done);
     return Effect.gen(function* () {
+      yield* self.forksLabeled();
       const queue = yield* Queue;
       for (let i = 0; i < limit; i++) {
         if (yield* finished) return;
@@ -569,7 +573,33 @@ export class Run {
 
   /** A webhook: something changed on GitHub. */
   webhook() {
-    return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
+    return Effect.andThen(
+      this.forksLabeled(),
+      Effect.flatMap(Queue, (queue) => this.entry(queue.wake)),
+    );
+  }
+
+  /**
+   * A run whose fork PRs are queued as GitHub queues them with webhooks: on, and at its start,
+   * the `labeled` delivery of each fork PR carrying the trigger, at its head and labelling's time.
+   * For tests of what a queued fork does; a fork is never queued without webhooks.
+   */
+  withForksLabeled(): Run {
+    this.config = { ...this.config, webhooks: true };
+    this.forksToDeliver = true;
+    return this;
+  }
+  private forksToDeliver = false;
+  private forksLabeled() {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.forksToDeliver) return;
+      self.forksToDeliver = false;
+      for (const pr of self.gh.state.sortedPrs()) {
+        if (!pr.isCrossRepository || !pr.labels.includes(TRIGGER)) continue;
+        yield* self.labeled(pr.number, self.gh.state.head(pr.number));
+      }
+    });
   }
 
   /**

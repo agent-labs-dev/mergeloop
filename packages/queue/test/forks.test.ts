@@ -186,7 +186,7 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
         fork(s);
         s.awaitingApproval.push("pr-1-v0");
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {
@@ -400,9 +400,9 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
 });
 
 describe("a fork PR queued before forks were pinned", () => {
-  // Rust's `fork_pin`: an entry with no heads takes the head it has, whatever was pushed since it
-  // was queued. Exploitable as the Rust's, for the lanes carried over from it.
-  it.effect("takesTheHeadItHasAtItsNextRead", () => {
+  // The Rust's `fork_pin` took the head such an entry had, whatever was pushed since it was
+  // queued. Here an entry with no head of its own was queued for none: it leaves, unpinned.
+  it.effect("anEntryWithNoHeadLeavesAndMergesNothing", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -422,40 +422,54 @@ describe("a fork PR queued before forks were pinned", () => {
         yield* store.transaction(store.saveLane("main", lane));
         push(run, "pr-1-pushed-since");
         yield* run.drain();
-        expect(mergedFrom(run, 1)).toEqual(["pr-1-pushed-since"]);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toContain("unpinned");
       }),
     );
   });
 });
 
 describe("without webhooks", () => {
-  // Rust: the pin is the head at first sight; a push between the label and the first poll is
-  // queued. Nothing tells the label's head without the webhook.
-  it.effect("aForkPrIsPinnedAtTheHeadTheFirstPollSees", () => {
+  // The Rust pinned the head at first sight: a push between the label and the first poll was
+  // queued, nothing lost and nothing lagging. Here no fork is queued without webhooks, and the PR
+  // is told why.
+  it.effect("aForkPrIsNeverQueuedWithoutWebhooks", () => {
     const run = Run.new(new Fake(fork));
     return against(
       run,
       Effect.gen(function* () {
         push(run, "pr-1-pushed-before-the-poll");
         yield* run.drain();
-        expect(mergedFrom(run, 1)).toEqual(["pr-1-pushed-before-the-poll"]);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.lastComment()).toContain("only when GitHub sends it webhooks");
       }),
     );
   });
 
-  // Rust: a recorded pin counts with webhooks off too.
-  it.effect("aRecordedPinStillCounts", () => {
+  // Not even with a pin recorded, as one a deployment kept from when it had webhooks.
+  it.effect("aRecordedPinQueuesNoForkWithoutWebhooks", () => {
     const run = Run.new(new Fake(fork));
     return against(
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        push(run, "pr-1-v1");
-        yield* run.tick();
-        yield* TestClock.adjust(PIN_WAIT);
-        yield* run.tick();
-        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        yield* run.drain();
         expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+      }),
+    );
+  });
+
+  // A same-repo PR is queued without webhooks as ever.
+  it.effect("aSameRepoPrIsQueuedWithoutWebhooksAsEver", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
       }),
     );
   });
@@ -540,7 +554,7 @@ describe("a fork PR's rules", () => {
         behindAndFailing(s);
         s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {
@@ -571,7 +585,7 @@ describe("a fork PR's rules", () => {
             behindAndFailing(s);
             s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
           }),
-        );
+        ).withForksLabeled();
         run.settings = { ...run.settings, fix_ci: { ...run.settings.fix_ci, enabled: false } };
         return yield* against(
           run,
@@ -604,7 +618,7 @@ describe("a fork PR's rules", () => {
         fork(s);
         behindAndFailing(s);
       }),
-    );
+    ).withForksLabeled();
     run.rebase.conflictsOn = [1];
     return against(
       run,
@@ -632,7 +646,7 @@ describe("a fork PR's rules", () => {
         s.addPr(2);
         s.failNext = ["addLabel"];
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {
@@ -681,7 +695,7 @@ describe("a fork PR's rules", () => {
         s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
         s.addForkPr(3);
       }),
-    );
+    ).withForksLabeled();
     run.at(MIN, (s) => s.push(3, "pr-3-evil"));
     run.at(10 * MIN, (s) => {
       s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
@@ -746,7 +760,7 @@ describe("a fork PR's rules", () => {
         s.checksOn.set("pr-1-r1", new Map([["ci", "Pending"]]));
         s.addForkPr(3);
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {
@@ -779,7 +793,7 @@ describe("a fork PR's rules", () => {
         s.behind.push("pr-1-v0");
         s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {

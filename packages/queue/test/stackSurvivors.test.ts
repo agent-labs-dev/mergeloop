@@ -182,7 +182,7 @@ describe("the stacks review's survivors", () => {
         s.addPr(1);
         s.pr(1).isCrossRepository = true;
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {

@@ -764,26 +764,6 @@ describe("the review's surviving mutants", () => {
     );
   });
 
-  // M31: without webhooks, a timeline whose last event of the trigger is its removal is no
-  // labelling, though a lagging read still shows the label.
-  it.effect("M31_anUnlabellingIsNoLabellingWithoutWebhooks", () => {
-    const run = Run.new(new Fake(fork));
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* TestClock.adjust(MIN);
-        run.gh.state.freeze(1, 3, "labeled");
-        run.gh.state.pr(1).labels = [];
-        yield* run.labelTime(1, "unlabeled");
-        const pr = run.gh.state.frozen.get(1);
-        if (pr !== undefined) pr[0].labelEvents = run.gh.state.pr(1).labelEvents;
-        yield* run.tick();
-        expect(yield* run.kinds(1)).toEqual([]);
-        expect(run.merged()).toEqual([]);
-      }),
-    );
-  });
-
   // M43: a waiting fork whose sync ejection GitHub refuses is set aside: the PR behind it runs.
   it.effect("M43_aWaitingForkWhoseEjectionIsRefusedIsSetAside", () => {
     const run = webhooks(
@@ -852,7 +832,7 @@ describe("the review's surviving mutants", () => {
     }),
   );
 
-  // M25: an entry from before forks were pinned, its labelling not told apart, leaves.
+  // M25: an entry from before forks were pinned leaves: no head of it is known queued.
   it.effect("M25_aLegacyEntryWithNoClearLabellingLeaves", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
@@ -878,7 +858,6 @@ describe("the review's surviving mutants", () => {
         yield* store.transaction(store.saveLane("main", lane));
         yield* run.tick();
         expect(yield* run.kinds(1)).toContain("unpinned");
-        expect(run.lastComment()).toContain(AMBIGUOUS);
         expect(run.merged()).toEqual([]);
       }),
     );

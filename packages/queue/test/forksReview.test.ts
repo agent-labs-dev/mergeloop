@@ -171,35 +171,6 @@ describe("point 1: a pin stands only while its labelling is the last on the time
     );
   });
 
-  // W1: without webhooks, taken out at v0 and queued again at v1: v1 is pinned at first sight of
-  // its labelling, not dropped as pushed for the old pin.
-  it.effect("W1_withoutWebhooksALabellingAfterTheOldPinsIsPinnedAndMerges", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        fork(s);
-        s.pr(1).isDraft = true;
-      }),
-    );
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* run.tick();
-        expect(yield* run.lane()).toEqual([[1, "Held(Draft)"]]);
-        yield* TestClock.adjust(MIN);
-        run.gh.state.pr(1).labels = [];
-        yield* run.tick();
-        expect(yield* run.lane()).toEqual([]);
-        yield* TestClock.adjust(MIN);
-        run.gh.state.pr(1).isDraft = false;
-        run.gh.state.push(1, "pr-1-v1");
-        run.gh.state.pr(1).labels = [TRIGGER];
-        yield* run.drain();
-        expect(mergedFrom(run, 1)).toEqual(["pr-1-v1"]);
-        expect(yield* run.kinds(1)).not.toContain("pushed");
-      }),
-    );
-  });
-
   // V6, listed: reads that still show the label after it came off, its delivery lost, at the
   // merge: the snapshot and the PR's own read both lag. The timeline is read with the PR, so it
   // lags as the read does.
@@ -559,57 +530,6 @@ describe("the review's surviving mutants", () => {
     expect(Duration.toMillis(Loop.FORK_JOB_ERRORS_FOR)).toBe(5 * MIN);
   });
 
-  // M11: an entry from before forks were pinned takes the head it has, pinned at the labelling
-  // the timeline shows, not at 0.
-  it.effect("M11_aLegacyEntryIsPinnedAtItsLabellingsTime", () => {
-    const run = webhooks(Run.new(new Fake(fork)));
-    return against(
-      run,
-      Effect.gen(function* () {
-        run.gh.state.pr(1).labels = [];
-        yield* TestClock.adjust(MIN);
-        yield* run.labelTime(1, "unlabeled");
-        yield* TestClock.adjust(MIN);
-        run.gh.state.pr(1).labels = [TRIGGER];
-        yield* run.labelTime(1, "labeled");
-        const store = yield* RepoStore;
-        const [lane] = Lane.sync(Lane.emptyLane, [
-          {
-            number: 1,
-            priority: false,
-            hold: Option.none(),
-            summary: Lane.emptyPrSummary,
-            layers: [],
-            pin: Option.none(),
-            labeled: [],
-          },
-        ]);
-        yield* store.transaction(store.saveLane("main", lane));
-        yield* run.drain();
-        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
-      }),
-    );
-  });
-
-  // M16: without webhooks, the pin at first sight is of the labelling the timeline shows.
-  it.effect("M16_withoutWebhooksAFirstSightPinIsOfItsLabellingsTime", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        fork(s);
-        s.pr(1).labels = [];
-      }),
-    );
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* TestClock.adjust(2 * MIN);
-        run.gh.state.pr(1).labels = [TRIGGER];
-        yield* run.drain();
-        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
-      }),
-    );
-  });
-
   // M19: queued at v0 and published as r1, then labelled again while running: the labelling the
   // entry joined by no longer stands, whichever of its heads the new one is at.
   it.effect("M19_aLabellingAgainAtAPublishedHeadStopsTheRun", () => {
@@ -655,7 +575,7 @@ describe("the review's surviving mutants", () => {
         s.behind.push("pr-1-v0");
         s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
       }),
-    );
+    ).withForksLabeled();
     return against(
       run,
       Effect.gen(function* () {
@@ -678,7 +598,7 @@ describe("the review's surviving mutants", () => {
           owner: { kind: "Organization" },
         });
       }),
-    );
+    ).withForksLabeled();
 
   // M32: the read a job makes while it waits ejects no fork: its labels are the tick's.
   it.effect("M32_theReadAJobMakesWhileItWaitsEjectsNoFork", () => {
@@ -687,7 +607,7 @@ describe("the review's surviving mutants", () => {
       run,
       Effect.gen(function* () {
         const queue = yield* Queue;
-        yield* queue.wake;
+        yield* run.webhook();
         for (let i = 0; i < 5; i++) {
           yield* TestClock.adjust(10 * SEC);
           yield* queue.step();

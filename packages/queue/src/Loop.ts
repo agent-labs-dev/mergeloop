@@ -29,8 +29,9 @@
 //
 // A fork PR is the Rust's too: it merges only at a head its lane entry holds (`heads`), the one
 // its label went on at and each the queue published itself. The pin is the head the `labeled`
-// webhook recorded (`Queue.labeled`), or without webhooks the head the first read sees; a fork's
-// head is its pull ref. A read that finds the PR at no pin waits for it `PIN_WAIT` from the first
+// webhook recorded (`Queue.labeled`); a fork's head is its pull ref. Without webhooks no fork is
+// queued: nothing then says which head a maintainer labeled, and the Rust's first-sight pin let
+// the author's push before the first read merge. The PR is told webhooks are needed. A read that finds the PR at no pin waits for it `PIN_WAIT` from the first
 // read that waited; the wait's start is stored (`fork_waits`), the one thing forks store, and goes
 // when the PR joins or is dropped, or a read finds it unlabeled. A fork pushed to is dropped, its
 // labels off as an ejection's: in the tick's sync, or by the job's step. It is never batched,
@@ -57,8 +58,7 @@
 // Clearing rows is housekeeping: the `unlabeled` delivery, the queue's own removals, and a read
 // that finds a row of another label, or a day old for a PR not labeled; a row nobody cleared
 // merges nothing. Deliveries are ordered by their labelling's time: an older one never replaces a
-// newer pin, nor clears one. Without webhooks, the pin is the head at first sight of the labelling
-// the timeline shows, recorded with its time.
+// newer pin, nor clears one.
 //
 // Assumed of GitHub, never yet checked against it (the live checks under "at cutover" set them):
 // a `labeled` delivery's `pull_request.updated_at` is within `LABEL_TIME_LATE` after, and
@@ -144,15 +144,12 @@
 //   and the fork is dropped as unpinned (`forksReview2.test.ts`, N8). It must be labeled again.
 // - A fork labeled over a day ago, closed while a read ran and reopened: its pin was swept with
 //   the PRs not labeled, and it is dropped as unpinned (`forksReview2.test.ts`, N10).
-// - V7: without webhooks, a push between the label and the first read is queued, as the Rust's:
-//   nothing says which head was labeled. An operator who runs without webhooks trades that for
-//   not having to receive them: a fork's author can race a maintainer's label for up to a poll.
 //
 // At cutover:
-// - V8: a lane entry from the Rust's with no heads takes the head it has at its next read, as the
-//   Rust's `fork_pin` did, pinned at the labelling its timeline shows. The migration must carry
-//   each queued fork's entry with its heads and its pin, or take the fork's trigger label off so a
-//   maintainer queues it again.
+// - A lane entry from the Rust's with no heads, a fork queued before forks were pinned, leaves as
+//   unpinned at its next read: no head of it is known queued (the Rust's took the head it had).
+//   The migration carries each queued fork's entry with its heads and its pin row, or leaves it to
+//   leave, and a maintainer to queue it again.
 // - The assumptions above, of a delivery's time and the timeline, must be checked against a live
 //   repo before forks are trusted, by these six, which set `LABEL_TIME_LATE`, `LABEL_TIME_EARLY`
 //   and `TIMELINE_EVENTS`:
@@ -979,8 +976,6 @@ const eject = (
 type Pin =
   /** In the lane, at a head it may merge. */
   | { readonly kind: "keep" }
-  /** In the lane from before the queue pinned forks: it takes the head it has. */
-  | { readonly kind: "accept" }
   /** Joins the lane at `head`, the one its label went on at. */
   | { readonly kind: "join"; readonly head: string }
   /** Not yet in the lane: its pin has not come, or the pull ref does not show it yet. */
@@ -991,7 +986,7 @@ type Pin =
 /**
  * Rust's `fork_pin`: what a fork PR's author pushed after a maintainer queued it, nobody queued.
  * The queue merges only the head the label went on at, and the heads it published itself. The pin
- * comes from the `labeled` webhook; only without webhooks is it the head at first sight. Rust's
+ * comes from the `labeled` webhook; without webhooks no fork is queued. Rust's
  * `Unpinned` is the stored wait: it starts at the first read that waits, and ends when the PR joins
  * or is dropped, or a read finds the PR no longer labeled (`readRepo`).
  */
@@ -1004,16 +999,13 @@ const forkPin = (
   Effect.gen(function* () {
     const head = pr.headRefOid;
     const entry = lane.entries.find((e) => e.number === pr.number);
+    // Only a delivery says which head a maintainer labeled: without webhooks no fork is queued.
+    if (!(yield* QueueConfig).webhooks) return unpinned("no-webhooks");
     const row = yield* p.labelling(pr.number, trigger);
     const standing = pinStanding(row, pr, trigger);
     if (entry !== undefined) {
-      if (entry.heads.length === 0) {
-        // From before forks were pinned: the head it has, of the labelling the timeline shows.
-        const at = labelledAt(pr, trigger);
-        if (Option.isNone(at)) return unpinned("ambiguous");
-        p.setLabelHead(pr.number, trigger, head, at.value);
-        return { kind: "accept" } as const;
-      }
+      // An entry with no head was queued before forks were pinned: no head of it is known queued.
+      if (entry.heads.length === 0) return unpinned("none");
       // A read that has yet to show the labelling keeps the entry; the job asks again.
       if (!pinnedAt(row, entry)) return unpinned("gone");
       if (standing === "gone" || standing === "ambiguous") return unpinned(standing);
@@ -1024,17 +1016,8 @@ const forkPin = (
         why: "new commits were pushed to it after it was queued",
       } as const;
     }
-    const webhooks = (yield* QueueConfig).webhooks;
-    let pin = Option.none<string>();
-    if (standing === "stands" && Option.isSome(row)) pin = Option.some(row.value.head);
-    else if (!webhooks) {
-      // Without webhooks the pin is the head at first sight, of the labelling the timeline shows.
-      const at = labelledAt(pr, trigger);
-      if (Option.isSome(at)) {
-        pin = Option.some(head);
-        p.setLabelHead(pr.number, trigger, head, at.value);
-      }
-    }
+    const pin =
+      standing === "stands" && Option.isSome(row) ? Option.some(row.value.head) : Option.none();
     if (Option.contains(pin, head)) {
       p.endForkWait(pr.number);
       return { kind: "join", head } as const;
@@ -1077,21 +1060,6 @@ export const TIMELINE_EVENTS = 20;
 const cutOff = (pr: PullRequest.PullRequest, since: number): boolean => {
   const [oldest] = pr.labelEvents;
   return pr.labelEvents.length >= TIMELINE_EVENTS && oldest !== undefined && oldest.at >= since;
-};
-
-/**
- * When `label` went on `pr`, if its timeline shows one labelling it can tell apart: the label's
- * last event is its labelling, no other event of it shares that time, and the read has not cut
- * off what came just before. Used where no delivery says when: without webhooks, and for an entry
- * from before forks were pinned.
- */
-const labelledAt = (pr: PullRequest.PullRequest, label: string): Option.Option<number> => {
-  const events = pr.labelEvents.filter((e) => e.label === label);
-  const last = events.at(-1);
-  if (last === undefined || last.kind !== "labeled") return Option.none();
-  if (events.filter((e) => e.at === last.at).length > 1) return Option.none();
-  if (cutOff(pr, last.at)) return Option.none();
-  return Option.some(last.at);
 };
 
 /**
@@ -1158,8 +1126,10 @@ const pinRefusal = (
   });
 
 /** Why a fork without a pin that stands leaves, as what MergeLoop found. */
-const unpinnedWhy = (why: Standing | "none"): string => {
+const unpinnedWhy = (why: Standing | "none" | "no-webhooks"): string => {
   switch (why) {
+    case "no-webhooks":
+      return "MergeLoop queues a PR from a fork only when GitHub sends it webhooks, which say which commits its label went on at; this MergeLoop receives none";
     case "none":
       return "GitHub sent no webhook for its label, so MergeLoop cannot tell which commits were queued";
     case "ambiguous":
@@ -1172,7 +1142,7 @@ const unpinnedWhy = (why: Standing | "none"): string => {
   }
 };
 
-const unpinned = (why: Standing | "none") =>
+const unpinned = (why: Standing | "none" | "no-webhooks") =>
   ({ kind: "drop", drop: "unpinned", why: unpinnedWhy(why) }) as const;
 
 /**
@@ -1525,7 +1495,7 @@ const syncLane = (
 ): Effect.Effect<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     // A fork's entry from before the queue pinned forks takes the head it has: `forkPin`.
-    let lane0 = laneIn;
+    const lane0 = laneIn;
     const settings = read.settings;
     const labels = RepoConfig.labels(settings);
     const gate = read.gate;
@@ -1596,7 +1566,6 @@ const syncLane = (
         t = { ...t, headRefOid: yield* (yield* GitHub).pullHead(repo, t.number) };
         const pinned = yield* forkPin(lane0, t, labels.trigger, p);
         if (pinned.kind === "wait") continue;
-        if (pinned.kind === "accept") lane0 = Lane.accept(lane0, t.number, t.headRefOid);
         if (pinned.kind === "join") pin = Option.some(pinned.head);
         if (pinned.kind === "drop") {
           // A tick's to write; a refusal leaves it for the next.
@@ -1886,7 +1855,7 @@ const mergeAnswered = (
         const now = yield* gh.snapshot(repo, RepoConfig.labels(settings));
         const again = yield* mergeMethod(repo, trunk, now.mergeMethod, now.mergeMethods);
         if (again === method) return outcome;
-        const second = yield* askMerge(repo, settings, lane, merge, again, p);
+        const second = yield* askMerge(repo, trunk, settings, lane, merge, again, p);
         return yield* mergeAnswered(repo, trunk, settings, lane, merge, second, again, true, p);
       }
     }
@@ -1901,6 +1870,7 @@ const mergeAnswered = (
  */
 const mayMerge = (
   repo: RepoName,
+  trunk: string,
   settings: RepoConfig.RepoSettings,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
@@ -1927,12 +1897,28 @@ const mayMerge = (
       const now = yield* gh.stackLayers(repo, merge.number);
       if (now.join() !== merge.prs.join()) return Option.some("its stack changed");
     }
+    // Into the trunk it was queued, rebased and checked for.
+    const [bottom] = layers;
+    const into = bottom === undefined ? "" : PullRequest.mergesInto(bottom);
+    if (into !== trunk) return Option.some(`it merges into \`${into}\` now, not \`${trunk}\``);
     const pr = layers.find((l) => l.number === merge.top);
     if (pr === undefined) return Option.some("its top is not among its PRs");
-    if ((yield* prHead(repo, pr)) !== merge.head) return Option.some("its head moved");
+    const head = yield* prHead(repo, pr);
+    if (head !== merge.head) return Option.some("its head moved");
+    // The review gate, as the Rust's asks it before the merge.
+    const reviewed = layers.map(
+      (l) => [l.number, l.number === pr.number ? head : l.headRefOid, l.unresolvedThreads] as const,
+    );
+    const review = yield* (yield* ReviewGate).hold(stacked, reviewed);
+    if (Option.isSome(review))
+      return Option.some(`a review holds it: ${Hold.display(review.value)}`);
     if (!layers.some((l) => l.isCrossRepository)) return Option.none();
     if (stacked) return yield* forkStackReached("a merge's screening");
-    if (entry === undefined) return Option.some(unpinnedWhy("none"));
+    // A fork merging is running, so its entry is in its lane: one that is not is a defect.
+    if (entry === undefined) {
+      return yield* new QueueFailed({ reason: `fork #${pr.number} reached a merge with no entry` });
+    }
+    if (!entry.heads.includes(merge.head)) return Option.some("its head is none it was queued at");
     const refused = yield* pinRefusal(entry, pr, settings.label, p);
     return Option.map(refused, unpinnedWhy);
   });
@@ -1940,6 +1926,7 @@ const mayMerge = (
 /** Every ask of a merge: `mayMerge`, then GitHub. */
 const askMerge = (
   repo: RepoName,
+  trunk: string,
   settings: RepoConfig.RepoSettings,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
@@ -1951,7 +1938,7 @@ const askMerge = (
   LoopEnv
 > =>
   Effect.gen(function* () {
-    const refused = yield* mayMerge(repo, settings, lane, merge, p);
+    const refused = yield* mayMerge(repo, trunk, settings, lane, merge, p);
     if (Option.isSome(refused)) return { kind: "screened", why: refused.value } as const;
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   });
@@ -1996,7 +1983,7 @@ const resumeMerge = (
       ? yield* mergeMethod(repo, trunk, read.snap.mergeMethod, read.snap.mergeMethods)
       : "";
     const first = open
-      ? yield* askMerge(repo, read.settings, lane0, merge, method, p)
+      ? yield* askMerge(repo, trunk, read.settings, lane0, merge, method, p)
       : ({ kind: "screened", why: "the read shows it otherwise" } as const);
     if (first.kind !== "screened") {
       const outcome = yield* mergeAnswered(
@@ -2884,7 +2871,7 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       c.run.snap.mergeMethods,
     );
     const asked = { ...merge, head: phase.head };
-    const first = yield* askMerge(c.repo, c.settings, c.lane, asked, method, c.p);
+    const first = yield* askMerge(c.repo, c.trunk, c.settings, c.lane, asked, method, c.p);
     const answered = yield* mergeAnswered(
       c.repo,
       c.trunk,

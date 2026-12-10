@@ -1877,7 +1877,7 @@ describe("loop_tests", () => {
           s.pr(1).maintainerCanModify = false;
           s.behind.push("pr-1-v0");
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -1894,7 +1894,7 @@ describe("loop_tests", () => {
           forkPr(s);
           s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.tick();
@@ -1916,7 +1916,7 @@ describe("loop_tests", () => {
           // The PR API lags behind the queue's own publish to the fork.
           s.lagReads = 2;
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -1933,7 +1933,7 @@ describe("loop_tests", () => {
           forkPr(s);
           s.checks.set("ci", "Pending");
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         run.gh.andThen((s) => s.push(1, "untrusted"));
@@ -1948,7 +1948,7 @@ describe("loop_tests", () => {
 
   test(
     "aForkPrPushedToSinceItsLabelWentOnIsNotQueued",
-    () => Run.new(new Fake(forkPr)),
+    () => withWebhooks(Run.new(new Fake(forkPr))),
     (run) =>
       Effect.gen(function* () {
         yield* pinned("what-the-maintainer-saw");
@@ -1966,12 +1966,14 @@ describe("loop_tests", () => {
   test(
     "aForkPrGoesByItsPullRefWhichThePrLagsBehind",
     () =>
-      Run.new(
-        new Fake((s) => {
-          forkPr(s);
-          // Pushed just before the label went on: GraphQL still shows the head before.
-          s.branches.set("pr-1", "pr-1-v1");
-        }),
+      withWebhooks(
+        Run.new(
+          new Fake((s) => {
+            forkPr(s);
+            // Pushed just before the label went on: GraphQL still shows the head before.
+            s.branches.set("pr-1", "pr-1-v1");
+          }),
+        ),
       ),
     (run) =>
       Effect.gen(function* () {
@@ -2030,7 +2032,7 @@ describe("loop_tests", () => {
 
   test(
     "aForkPrQueuesAtTheHeadItsLabelWentOnAt",
-    () => Run.new(new Fake(forkPr)),
+    () => withWebhooks(Run.new(new Fake(forkPr))),
     (run) =>
       Effect.gen(function* () {
         yield* pinned("pr-1-v0");
@@ -2047,7 +2049,7 @@ describe("loop_tests", () => {
           forkPr(s);
           s.checks.set("ci", "Failed");
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -2067,7 +2069,7 @@ describe("loop_tests", () => {
           s.pr(1).maintainerCanModify = false;
           behindAndFailing(s);
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         expect(yield* run.tick()).toBe("idle");
@@ -2092,7 +2094,7 @@ describe("loop_tests", () => {
           forkPr(s);
           s.pr(1).maintainerCanModify = false;
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -2114,7 +2116,7 @@ describe("loop_tests", () => {
           });
           behindAndFailing(s);
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -2132,7 +2134,7 @@ describe("loop_tests", () => {
           behindAndFailing(s);
           s.changeWorkflows.push(1);
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         yield* run.drain();
@@ -2152,7 +2154,7 @@ describe("loop_tests", () => {
           s.awaitingApproval.push("pr-1-r1");
           s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
         }),
-      ),
+      ).withForksLabeled(),
     (run) =>
       Effect.gen(function* () {
         expect(yield* run.tick()).toBe("job");

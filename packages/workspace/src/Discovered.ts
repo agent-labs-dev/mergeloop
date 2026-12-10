@@ -130,8 +130,10 @@ export class Discovered extends Context.Service<
       now: number,
     ) => Effect.Effect<void, StoreError>;
     /**
-     * The scan read the last page: asks for every installation the workspace knows (an account,
-     * or a live repository), so one GitHub no longer lists is read too, and starts the scan over.
+     * The scan read the last page: asks for every installation the workspace keeps anything of
+     * (an account, a live repository, settings, fair-use records, secrets: what
+     * `Retention.forgetInstallation` deletes), so one GitHub no longer lists is read, and found
+     * gone, too; and starts the scan over.
      * One batch.
      */
     readonly askKnown: (now: number) => Effect.Effect<void, StoreError>;
@@ -427,7 +429,11 @@ export class Discovered extends Context.Service<
               sql`INSERT INTO reread_asks (installation, repository, due_at)
                 SELECT installation_id, 0, ${now} FROM
                   (SELECT installation_id FROM workspaces
-                    UNION SELECT installation_id FROM repos WHERE gone_at IS NULL)
+                    UNION SELECT installation_id FROM repos WHERE gone_at IS NULL
+                    UNION SELECT installation_id FROM workspace_settings
+                    UNION SELECT installation_id FROM fair_use
+                    UNION SELECT CAST(substr(scope, 14) AS INTEGER) FROM secrets
+                      WHERE scope LIKE 'installation:%')
                 WHERE installation_id > 0
                 ON CONFLICT (installation, repository) DO UPDATE SET gen = gen + 1`,
               sql`INSERT INTO reread_scan (id, next_page) VALUES (1, 1)

@@ -1,5 +1,81 @@
 # Mutation passes
 
+## Round four
+
+55 mutants on round four's code: the review's survivors that still have code (`S-`), 35 of the
+author's on what changed (the one writer, the 404's mark and its trigger, `known`, `storeFault`,
+the kept asks, the first run's refusal), and the ten of round three's whose code stands. The
+covering suites ran per mutant, stopping at the first that failed: the workspace's, the
+discovery unit suites, then the model at its default 12 seeds. The first run left 4 alive and 3
+not applied (their text moved under the formatter); each alive one was a missing test, now
+added, and each not applied one was rewritten to the code's text. Final: **55 killed, 0
+equivalent**.
+
+Gone with deleting, and not run: every mutant of `forget`, the streak and the grace (round
+three's M11, M16, M19, W-gap-ignored, W-app-ignored, W-forgettable-any-app,
+W-retired-unremembered, W-own-settled-when-may, W-forget-any-gen), whose code no longer exists.
+
+Corrected: round three's table had `aListingThatShowsANameTwiceIsItsUnitsFailure` killing
+`D-refusal-ends-run`. It does not: the listing refuses the duplicate before any write.
+
+| Mutant                       | Where                    | Killed by                                                            |
+| ---------------------------- | ------------------------ | -------------------------------------------------------------------- |
+| S-kept-tried-false-unchanged | Discovered keeping       | anAskAWriteLeavesCountsATryOnlyWhenTried                             |
+| S-kept-always-tried          | Discovered keeping       | anAskAWriteLeavesCountsATryOnlyWhenTried                             |
+| S-known-no-settings          | Discovered `known`       | theWorkspacesKnownInstallationsAreWhatItKeepsAnythingOf              |
+| S-alive-name-held-live       | Discovered `sighted`     | aRowWhoseNameIsTakenStaysRetiredAndTheSightingIsWritten              |
+| S-second-404-clears-mark     | Discovered `sighted`     | aSightingBringsBackExactlyWhatThe404Retired                          |
+| S-drain-confirm-rate-limit   | drain `confirmApp`       | aRateLimitOrASpentBudgetDuringTheFirstRunsCheckStopsItKeepingNothing |
+| S-drain-confirm-budget       | drain `confirmApp`       | the same                                                             |
+| S-drain-stopped-ignored      | drain                    | the same                                                             |
+| S-scan-stopped-ignored       | scan                     | the same                                                             |
+| S-default-cap                | drain `DEFAULTS`         | aReadConfirmsAtMostTheDefaultCapOfRowsItsListingLacks                |
+| W4-known-counts-gone         | Discovered `known`       | theWorkspacesKnownInstallations…, aFirstRunAfterAnAppReset…          |
+| W4-known-oldest-first        | Discovered `known`       | theWorkspacesKnownInstallations…                                     |
+| W4-revive-by-time            | Discovered `sighted`     | aSightingBringsBackExactlyWhatThe404Retired                          |
+| W4-revive-any-id             | Discovered `sighted`     | aSightingBringsBackExactlyWhatThe404Retired                          |
+| W4-revive-any-name           | Discovered `sighted`     | aRowWhoseNameIsTakenStaysRetired…                                    |
+| W4-marks-kept                | Discovered `sighted`     | aRowASightingLeftRetiredIsNotBroughtBackByTheNext (added)            |
+| W4-gone-no-mark              | Discovered `sighted`     | aSightingBringsBackExactlyWhatThe404Retired                          |
+| W4-gone-restarts             | Discovered `sighted`     | goneRetiresAtOnce…, aClockThatGoesBackKeepsWhenItWentGone            |
+| W4-gone-keeps-suspended      | Discovered `sighted`     | aSuspendedInstallationFoundGoneIsGone                                |
+| W4-alive-keeps-gone          | Discovered `sighted`     | aSightingBringsBackExactlyWhatThe404Retired                          |
+| W4-recheck-hourly            | Discovered `sighted`     | goneRetiresAtOnce…, aGoneInstallationIsReadAgainLessOften…           |
+| W4-recheck-no-cap            | Discovered `sighted`     | aGoneInstallationIsReadAgainLessOften…                               |
+| W4-goneRecheck-no-cap        | Discovered `goneRecheck` | aGoneInstallationIsReadAgainLessOften…                               |
+| W4-own-unsettled             | Discovered `sighted`     | anAskAskedAgainWhileItsInstallationWasFoundGone…                     |
+| W4-carried-unsettled         | Discovered `sighted`     | aGoneInstallationSettlesTheAsksItCarried (added)                     |
+| W4-alive-settles-nothing     | Discovered `sighted`     | aSuspendedInstallationsRepositoriesStayButAreOff                     |
+| W4-fault-nocause-store       | Discovered `storeFault`  | aFailedWriteIsTheUnitsOnlyWhenItsOwnDataBrokeAConstraintOrASize      |
+| W4-fault-all-unit            | Discovered `storeFault`  | the same                                                             |
+| W4-fault-size-not-unit       | Discovered `storeFault`  | the same                                                             |
+| W4-fault-hold-not-first      | Discovered `storeFault`  | the same                                                             |
+| MG4-trigger-never            | Migrations trigger       | anyOtherWriteOfARowClearsThe404sMark                                 |
+| D4-store-failure-is-try      | drain `own`              | aStoreThatFailsForAMomentEndsTheRunAndCostsNoTry                     |
+| D4-refusal-ends-run          | drain `own`              | aConstraintTheUnitsDataBreaksIsItsTry…                               |
+| D4-repo-no-sighting          | drain                    | aRepositoryReadThatFindsItsInstallationAlive…                        |
+| D4-gone-carried-unsettled    | drain                    | aGoneInstallationsReadSettlesTheAsksItCarried (added)                |
+| D4-suspended-unsettled       | drain                    | drain suspended tests                                                |
+| D4-missing-is-no-config      | drain `shown`            | aNodeGitHubCannotResolveInAnInstallationsReadKeepsItsConfig          |
+| D4-carried-backed-off        | drain                    | aListingWithoutProgressBacksOffOnlyItsOwnAsk                         |
+| D4-own-never-tried           | drain                    | aListingThatCannotConfirmBacksOff…                                   |
+| D4-progress-ignored          | drain                    | aListingThatCannotConfirmBacksOff…                                   |
+| D4-claim-by-hand-wrong       | drain `claimByHand`      | aFirstRunsRefusalSaysWhatClaimsTheAppByHand                          |
+| D4-confirm-any-page          | drain `confirmApp`       | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing                 |
+| D4-confirm-skipped           | drain `confirmApp`       | the same                                                             |
+| D4-confirm-owner-wrong       | drain `confirmGone`      | aRowWhoseRepositoryIsAnotherInstallationsIsConfirmedGone (added)     |
+| D4-repo-other-installation   | drain                    | aPublicRepositoryOfAnotherInstallationIsNotWritten…                  |
+| D-no-rotation                | drain                    | as in round three                                                    |
+| D-answered-unsettled         | drain                    | as in round three                                                    |
+| M24-confirm-bad-name-kept    | drain `confirmGone`      | as in round three                                                    |
+| M31-confirm-ignores-stopping | drain                    | as in round three                                                    |
+| M34-repo-stopping-escalates  | drain                    | as in round three                                                    |
+| M45-null-node-missing        | Installations            | as in round three                                                    |
+| R-keys-zero                  | Discovered `keys`        | as in round three                                                    |
+| W-release-keeps-holder       | Discovered `release`     | as in round three                                                    |
+| W-unclaimed-as-held          | Discovered `hold`        | as in round three                                                    |
+| G-dup-name-ok                | Installations            | as in round three                                                    |
+
 ## Round three
 
 34 mutants: the third review's nine survivors and `R-keys-zero-installation` (withdrawn as
@@ -15,42 +91,42 @@ an ask of installation 0 handed to `writeInstallation`'s kept asks, or to `settl
 Both now refuse it in TypeScript (`keys`, `settling`), killed by
 `anAskOfInstallationZeroIsRefusedWhereverItIsGiven` (`R-keys-zero`, `R-settling-zero`).
 
-| Mutant                       | Where                 | Killed by                                                                                     |
-| ---------------------------- | --------------------- | --------------------------------------------------------------------------------------------- |
-| M11-markGone-no-max          | Discovered `markGone` | aClockThatGoesBackDoesNotShortenTheStreak                                                     |
-| M16-forget-ask-no-may        | Discovered `forget`   | forgettingWhatMayNotBeForgottenKeepsItsAsk (fixed test)                                       |
-| M19-askLast-le-grace         | Discovered `askLast`  | theScanDoesNotAskForAnInstallationWhoseStreakHasRunItsGrace                                   |
-| M24-confirm-bad-name-kept    | drain `confirmGone`   | aLackingRowWithANameNoRepositoryCouldHaveIsRetired                                            |
-| M31-confirm-ignores-stopping | drain                 | aRateLimitWhileConfirmingStopsTheRun                                                          |
-| M34-repo-stopping-escalates  | drain                 | aRateLimitOnARepositorysSecondTryStops                                                        |
-| M36-covered-at-least-one     | drain                 | aRunCarryingNoRepositoryAsksIsAllowed                                                         |
-| M44-node-index-gt            | Installations         | aNullNodeWithNoErrorIsUnknownAndAnErrorPastTheChunkFailsIt                                    |
-| M45-null-node-missing        | Installations         | aNullNodeWithNoErrorIsUnknown…, aNodeGitHubWillNotResolveKeepsItsConfig                       |
-| R-keys-zero                  | Discovered `keys`     | anAskOfInstallationZeroIsRefusedWhereverItIsGiven                                             |
-| R-settling-zero              | Discovered `settling` | anAskOfInstallationZeroIsRefusedWhereverItIsGiven                                             |
-| W-gap-ignored                | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain, model                                               |
-| W-app-ignored                | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain                                                      |
-| W-forgettable-any-app        | Discovered            | aStreakOfOneAppForgetsNothingForAnother (added)                                               |
-| W-no-revive                  | Discovered `sawAlive` | aTooLargeInstallationsRowsComeBackWhenItIsSeenAlive, model                                    |
-| W-revive-twice               | Discovered `sawAlive` | aSightingEndsTheStreakAndBringsBackWhatThe404Retired                                          |
-| W-alive-keeps-gone           | Discovered `sawAlive` | anInstallationSeenAliveIsNotGoneThoughItsListingFails, model                                  |
-| W-retired-unremembered       | Discovered `markGone` | aSightingEndsTheStreak…, aTooLarge…                                                           |
-| W-own-settled-when-may       | Discovered `markGone` | goneIsRetiredAtOnceAndForgottenOnlyAfterAStreakThroughTheGrace                                |
-| W-recheck-hourly             | Discovered `markGone` | aGoneInstallationIsReadAgainLessOftenAsItsStreakAges                                          |
-| W-forget-any-gen             | Discovered `forget`   | forgettingKeepsAnAskAskedAgainWhileItRead                                                     |
-| W-unclaimed-as-held          | Discovered `hold`     | oneRunHoldsUntilItLetsGoOrItsTimeEnds, first-run tests                                        |
-| W-release-keeps-holder       | Discovered `release`  | releaseClearsTheHolder                                                                        |
-| W-kept-no-try                | Discovered keeping    | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote, model                          |
-| W-known-no-states            | Discovered `known`    | theWorkspacesKnownInstallationsAreWhatItKeepsAnythingOf                                       |
-| D-confirm-skipped            | drain `confirmApp`    | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing                                          |
-| D-confirm-any-page           | drain `confirmApp`    | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing                                          |
-| D-no-rotation                | drain                 | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote                                 |
-| D-progress-ignored           | drain                 | the same, model (unconfirmable probe)                                                         |
-| D-never-tried                | drain                 | the same, model                                                                               |
-| D-answered-unsettled         | drain                 | the same                                                                                      |
-| D-refusal-ends-run           | drain `own`           | aListingThatShowsANameTwice… (store refusal test), aWriteTheStoreRefusesIsItsUnitsTry…, model |
-| D-suspension-unwritten       | drain                 | aSuspendedInstallationsRepositoriesStayButAreOff path, model (convergence)                    |
-| G-dup-name-ok                | Installations         | aListingThatShowsANameTwiceFails                                                              |
+| Mutant                       | Where                 | Killed by                                                                  |
+| ---------------------------- | --------------------- | -------------------------------------------------------------------------- |
+| M11-markGone-no-max          | Discovered `markGone` | aClockThatGoesBackDoesNotShortenTheStreak                                  |
+| M16-forget-ask-no-may        | Discovered `forget`   | forgettingWhatMayNotBeForgottenKeepsItsAsk (fixed test)                    |
+| M19-askLast-le-grace         | Discovered `askLast`  | theScanDoesNotAskForAnInstallationWhoseStreakHasRunItsGrace                |
+| M24-confirm-bad-name-kept    | drain `confirmGone`   | aLackingRowWithANameNoRepositoryCouldHaveIsRetired                         |
+| M31-confirm-ignores-stopping | drain                 | aRateLimitWhileConfirmingStopsTheRun                                       |
+| M34-repo-stopping-escalates  | drain                 | aRateLimitOnARepositorysSecondTryStops                                     |
+| M36-covered-at-least-one     | drain                 | aRunCarryingNoRepositoryAsksIsAllowed                                      |
+| M44-node-index-gt            | Installations         | aNullNodeWithNoErrorIsUnknownAndAnErrorPastTheChunkFailsIt                 |
+| M45-null-node-missing        | Installations         | aNullNodeWithNoErrorIsUnknown…, aNodeGitHubWillNotResolveKeepsItsConfig    |
+| R-keys-zero                  | Discovered `keys`     | anAskOfInstallationZeroIsRefusedWhereverItIsGiven                          |
+| R-settling-zero              | Discovered `settling` | anAskOfInstallationZeroIsRefusedWhereverItIsGiven                          |
+| W-gap-ignored                | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain, model                            |
+| W-app-ignored                | Discovered `markGone` | aStreakWithAGapOrOfAnotherAppStartsAgain                                   |
+| W-forgettable-any-app        | Discovered            | aStreakOfOneAppForgetsNothingForAnother (added)                            |
+| W-no-revive                  | Discovered `sawAlive` | aTooLargeInstallationsRowsComeBackWhenItIsSeenAlive, model                 |
+| W-revive-twice               | Discovered `sawAlive` | aSightingEndsTheStreakAndBringsBackWhatThe404Retired                       |
+| W-alive-keeps-gone           | Discovered `sawAlive` | anInstallationSeenAliveIsNotGoneThoughItsListingFails, model               |
+| W-retired-unremembered       | Discovered `markGone` | aSightingEndsTheStreak…, aTooLarge…                                        |
+| W-own-settled-when-may       | Discovered `markGone` | goneIsRetiredAtOnceAndForgottenOnlyAfterAStreakThroughTheGrace             |
+| W-recheck-hourly             | Discovered `markGone` | aGoneInstallationIsReadAgainLessOftenAsItsStreakAges                       |
+| W-forget-any-gen             | Discovered `forget`   | forgettingKeepsAnAskAskedAgainWhileItRead                                  |
+| W-unclaimed-as-held          | Discovered `hold`     | oneRunHoldsUntilItLetsGoOrItsTimeEnds, first-run tests                     |
+| W-release-keeps-holder       | Discovered `release`  | releaseClearsTheHolder                                                     |
+| W-kept-no-try                | Discovered keeping    | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote, model       |
+| W-known-no-states            | Discovered `known`    | theWorkspacesKnownInstallationsAreWhatItKeepsAnythingOf                    |
+| D-confirm-skipped            | drain `confirmApp`    | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing                       |
+| D-confirm-any-page           | drain `confirmApp`    | aFirstRunWhoseAppListsNoKnownInstallationDoesNothing                       |
+| D-no-rotation                | drain                 | aListingThatCannotConfirmBacksOffRotatesAndSettlesWhatItWrote              |
+| D-progress-ignored           | drain                 | the same, model (unconfirmable probe)                                      |
+| D-never-tried                | drain                 | the same, model                                                            |
+| D-answered-unsettled         | drain                 | the same                                                                   |
+| D-refusal-ends-run           | drain `own`           | aWriteTheStoreRefusesIsItsUnitsTry…, model (corrected in round four)       |
+| D-suspension-unwritten       | drain                 | aSuspendedInstallationsRepositoriesStayButAreOff path, model (convergence) |
+| G-dup-name-ok                | Installations         | aListingThatShowsANameTwiceFails                                           |
 
 ## Round two
 

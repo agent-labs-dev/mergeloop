@@ -307,4 +307,36 @@ describe("round four", () => {
       expect(yield* h.gone()).toHaveLength(CONFIRM_CAP);
     }).pipe(Effect.provide(Db)),
   );
+
+  // A row a listing of several pages lacks, whose repository GitHub, as the App, puts in another
+  // installation now: confirmed gone.
+  it.effect("aRowWhoseRepositoryIsAnotherInstallationsIsConfirmedGone", () =>
+    Effect.gen(function* () {
+      const h = harness({ sizes: SMALL });
+      const w = yield* Workspaces;
+      const o = h.account("o");
+      h.install(o.id, 1);
+      for (const n of ["b", "c", "d"]) h.repo(o.id, n);
+      const p = h.account("p");
+      h.install(p.id, 2);
+      h.repo(p.id, "x", { id: 77, private: false });
+      yield* w.setEnabled(1, { repoId: 77, name: name("p/x") }, Option.some(true), T0);
+      yield* h.ask(1, 0, T0);
+      yield* h.drain({}, {}, T0);
+      expect(yield* h.gone()).toContain("1/77");
+    }).pipe(Effect.provide(Db)),
+  );
+
+  // A 404 settles the repository asks the installation's ask carried, in the run.
+  it.effect("aGoneInstallationsReadSettlesTheAsksItCarried", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.ask(9, 0, T0);
+      yield* h.ask(9, 5, T0);
+      const d = yield* h.drain({}, {}, T0);
+      // Settled with the 404: not served again on its own, as a repository's read.
+      expect([d.retired, d.escalated]).toEqual([1, 0]);
+      expect(yield* h.asks()).toEqual(["9/0"]);
+    }).pipe(Effect.provide(Db)),
+  );
 });

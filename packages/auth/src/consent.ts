@@ -169,7 +169,7 @@ export const page = (status: number, body: string): Reply => ({
 });
 
 const STYLE =
-  "body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#111}main{max-width:32rem;margin:10vh auto}.code strong{font:600 1.5rem ui-monospace,monospace;letter-spacing:.1em}.host{font-family:ui-monospace,monospace}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}";
+  "body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#111;overflow-wrap:anywhere}main{max-width:32rem;margin:10vh auto}.code strong{font:600 1.5rem ui-monospace,monospace;letter-spacing:.1em}.host{font-family:ui-monospace,monospace}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}";
 
 const unanswerable: Reply = page(
   403,
@@ -179,6 +179,21 @@ const unanswerable: Reply = page(
 /** A 500 that says `internal error`, its reason in the log alone. */
 const internalError = (reason: string, now: number): Effect.Effect<Reply> =>
   refusalReply(new AuthInternal({ reason }), now);
+
+/**
+ * The characters a name on the page may hold: ASCII letters, digits, space, and
+ * `. , - _ ' ( ) + : / ! ? # @ &`.
+ */
+const SHOWN = /^[A-Za-z0-9 .,\-_'()+:/!?#@&]{1,64}$/;
+
+/**
+ * A client's name as the page shows it: only if every character is on the allowlist, 1 to 64 of
+ * them, at least one a letter or a digit. Any other name is as no name. Differs on purpose: the
+ * Rust shows any name without a control character, and a name can draw nothing, stack marks
+ * over the lines around it, or turn the page's warning around itself.
+ */
+export const shownName = (name: string): Option.Option<string> =>
+  SHOWN.test(name) && /[A-Za-z0-9]/.test(name) ? Option.some(name) : Option.none();
 
 /** HTML text: `escape` of `crates/web/src/blog.rs`. */
 export const escapeHtml = (s: string): string =>
@@ -209,7 +224,7 @@ export const askPage = (client: McpClient, login: string, request: string): stri
               "<p><strong>No code was given.</strong> <code>mergeloop login</code> always shows one, so this is not it. Allow only if you just started this sign-in yourself, from the program named above.</p>",
           }),
         ];
-  const name = Option.match(client.name, {
+  const name = Option.match(Option.flatMap(client.name, shownName), {
     onSome: (n) => `It calls itself <strong>${escapeHtml(n)}</strong>, a name anyone can give it.`,
     onNone: () => "It gave no name.",
   });

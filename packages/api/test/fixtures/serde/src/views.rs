@@ -3,1364 +3,1364 @@
 use mergepatrol_core::{Bar, Depth, Outcome, Provider, Verdict};
 use serde::{Deserialize, Serialize};
 
-// api.rs:27
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct LaneView {
-    pub repo: String,
-    pub trunk: String,
-    pub entries: Vec<EntryView>,
-    pub batch: Option<u32>,
+pub repo: String,
+pub trunk: String,
+pub entries: Vec<EntryView>,
+pub batch: Option<u32>,
 }
 
-// api.rs:37
+// api.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StageView {
-    Rebase,
-    Checks,
-    Review,
-    Lane,
+Rebase,
+Checks,
+Review,
+Lane,
 }
 
-// api.rs:48
+// api.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ActiveStepView {
-    Rebasing,
-    Checks,
-    Fixing,
-    Merging,
+Rebasing,
+Checks,
+Fixing,
+Merging,
 }
 
-// api.rs:70
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct EntryView {
-    pub number: u32,
-    pub stack_id: Option<u32>,
-    pub priority: bool,
-    pub state: EntryStateView,
-    pub stage: Option<StageView>,
-    pub step: Option<ActiveStepView>,
-    pub fixes: u32,
-    pub fix_budget: u32,
-    pub detail: Option<String>,
-    pub hold: Option<HoldView>,
-    #[serde(flatten)]
-    pub pull: PullView,
-    pub layers: Vec<u32>,
-    pub stack: Vec<LayerView>,
-    pub review: Option<ReviewBriefView>,
+pub number: u32,
+pub stack_id: Option<u32>,
+pub priority: bool,
+pub state: EntryStateView,
+pub stage: Option<StageView>,
+pub step: Option<ActiveStepView>,
+pub fixes: u32,
+pub fix_budget: u32,
+pub detail: Option<String>,
+pub hold: Option<HoldView>,
+#[serde(flatten)]
+pub pull: PullView,
+pub layers: Vec<u32>,
+pub stack: Vec<LayerView>,
+pub review: Option<ReviewBriefView>,
 }
 
-// api.rs:105
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct PullView {
-    pub title: String,
-    pub url: String,
-    pub author: Option<PersonView>,
-    pub created_at: String,
-    pub head_ref: String,
-    pub fork: bool,
-    pub additions: u32,
-    pub deletions: u32,
-    pub changed_files: u32,
-    pub review_decision: Option<ReviewDecisionView>,
-    pub reviews: Vec<ReviewView>,
-    pub requested: Vec<PersonView>,
-    pub checks: Option<ChecksView>,
+pub title: String,
+pub url: String,
+pub author: Option<PersonView>,
+pub created_at: String,
+pub head_ref: String,
+pub fork: bool,
+pub additions: u32,
+pub deletions: u32,
+pub changed_files: u32,
+pub review_decision: Option<ReviewDecisionView>,
+pub reviews: Vec<ReviewView>,
+pub requested: Vec<PersonView>,
+pub checks: Option<ChecksView>,
 }
 
-// api.rs:129
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct LayerView {
-    pub number: u32,
-    pub title: String,
-    pub url: String,
-    pub head_ref: String,
-    pub author: Option<PersonView>,
-    pub additions: u32,
-    pub deletions: u32,
-    pub checks: Option<ChecksView>,
+pub number: u32,
+pub title: String,
+pub url: String,
+pub head_ref: String,
+pub author: Option<PersonView>,
+pub additions: u32,
+pub deletions: u32,
+pub checks: Option<ChecksView>,
 }
 
-// api.rs:169
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct PersonView {
-    pub login: String,
-    pub avatar_url: String,
+pub login: String,
+pub avatar_url: String,
 }
 
-// api.rs:176
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ReviewView {
-    pub reviewer: PersonView,
-    pub approved: bool,
+pub reviewer: PersonView,
+pub approved: bool,
 }
 
-// api.rs:183
+// api.rs
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewDecisionView {
-    Approved,
-    ReviewRequired,
-    ChangesRequested,
+Approved,
+ReviewRequired,
+ChangesRequested,
 }
 
-// api.rs:192
+// api.rs
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChecksView {
-    Passed,
-    Failed,
-    Pending,
+Passed,
+Failed,
+Pending,
 }
 
-// api.rs:289
+// api.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryStateView {
-    Waiting,
-    Held,
-    Active,
+Waiting,
+Held,
+Active,
 }
 
-// api.rs:298
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct EventView {
-    pub repo: String,
-    pub pr: u32,
-    pub at: String,
-    pub kind: String,
-    pub message: String,
-    pub spend: Option<SpendView>,
+pub repo: String,
+pub pr: u32,
+pub at: String,
+pub kind: String,
+pub message: String,
+pub spend: Option<SpendView>,
 }
 
-// api.rs:312
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct SpendView {
-    pub task: SpendTaskView,
-    pub done: bool,
-    pub files: String,
-    pub turns: u32,
-    pub cost_usd: Option<f64>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
+pub task: SpendTaskView,
+pub done: bool,
+pub files: String,
+pub turns: u32,
+pub cost_usd: Option<f64>,
+pub model: Option<String>,
+pub effort: Option<String>,
 }
 
-// api.rs:327
+// api.rs
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SpendTaskView {
-    Rebase,
-    Fix,
-    Review,
+Rebase,
+Fix,
+Review,
 }
 
-// api.rs:361
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ExitsPage {
-    pub exits: Vec<ExitView>,
-    pub next: Option<i64>,
+pub exits: Vec<ExitView>,
+pub next: Option<i64>,
 }
 
-// api.rs:371
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct HistoryStatsView {
-    pub current: Vec<StatsView>,
-    pub previous: Vec<StatsView>,
-    pub developers: Vec<DeveloperStatsView>,
-    pub merged_by_day: Vec<u32>,
-    pub steps: Vec<StepStatsView>,
-    pub llms: Vec<LlmStatsView>,
+pub current: Vec<StatsView>,
+pub previous: Vec<StatsView>,
+pub developers: Vec<DeveloperStatsView>,
+pub merged_by_day: Vec<u32>,
+pub steps: Vec<StepStatsView>,
+pub llms: Vec<LlmStatsView>,
 }
 
-// api.rs:391
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct LlmStatsView {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub rebase: LlmRunsView,
-    pub fix: LlmRunsView,
-    pub review: LlmRunsView,
+pub model: Option<String>,
+pub effort: Option<String>,
+pub rebase: LlmRunsView,
+pub fix: LlmRunsView,
+pub review: LlmRunsView,
 }
 
-// api.rs:405
+// api.rs
 #[derive(Default, Serialize, Deserialize)]
 pub struct LlmRunsView {
-    pub runs: u32,
-    pub failed: u32,
-    pub turns: u32,
-    pub cost_usd: f64,
-    pub unpriced: u32,
+pub runs: u32,
+pub failed: u32,
+pub turns: u32,
+pub cost_usd: f64,
+pub unpriced: u32,
 }
 
-// api.rs:465
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct StepStatsView {
-    pub step: StepView,
-    pub mean_secs: f64,
-    pub p50_secs: f64,
-    pub p95_secs: f64,
+pub step: StepView,
+pub mean_secs: f64,
+pub p50_secs: f64,
+pub p95_secs: f64,
 }
 
-// api.rs:474
+// api.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepView {
-    Waiting,
-    Held,
-    Rebasing,
-    Checks,
-    Fixing,
+Waiting,
+Held,
+Rebasing,
+Checks,
+Fixing,
 }
 
-// api.rs:498
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct StepTimeView {
-    pub step: StepView,
-    pub secs: f64,
+pub step: StepView,
+pub secs: f64,
 }
 
-// api.rs:505
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct StatsView {
-    pub repo: Option<String>,
-    pub merged: u32,
-    pub ejected: u32,
-    pub removed: u32,
-    pub p50_secs: Option<f64>,
-    pub p95_secs: Option<f64>,
+pub repo: Option<String>,
+pub merged: u32,
+pub ejected: u32,
+pub removed: u32,
+pub p50_secs: Option<f64>,
+pub p95_secs: Option<f64>,
 }
 
-// api.rs:518
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct DeveloperStatsView {
-    pub author: PersonView,
-    pub bot: bool,
-    pub merged: u32,
-    pub ejected: u32,
-    pub removed: u32,
-    pub p50_secs: Option<f64>,
-    pub p95_secs: Option<f64>,
+pub author: PersonView,
+pub bot: bool,
+pub merged: u32,
+pub ejected: u32,
+pub removed: u32,
+pub p50_secs: Option<f64>,
+pub p95_secs: Option<f64>,
 }
 
-// api.rs:547
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ExitView {
-    pub id: i64,
-    pub repo: String,
-    pub trunk: String,
-    pub number: u32,
-    pub outcome: OutcomeView,
-    pub detail: String,
-    pub title: String,
-    pub url: String,
-    pub author: Option<PersonView>,
-    pub fork: bool,
-    pub enqueued_at: Option<String>,
-    pub steps: Vec<StepTimeView>,
-    pub at: String,
+pub id: i64,
+pub repo: String,
+pub trunk: String,
+pub number: u32,
+pub outcome: OutcomeView,
+pub detail: String,
+pub title: String,
+pub url: String,
+pub author: Option<PersonView>,
+pub fork: bool,
+pub enqueued_at: Option<String>,
+pub steps: Vec<StepTimeView>,
+pub at: String,
 }
 
-// api.rs:570
+// api.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutcomeView {
-    Merged,
-    Ejected,
-    Removed,
+Merged,
+Ejected,
+Removed,
 }
 
-// api.rs:580
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct RepoView {
-    pub repo: String,
-    pub private: bool,
-    pub on: bool,
-    pub enabled: Option<bool>,
-    pub has_config: bool,
-    pub config_error: Option<String>,
+pub repo: String,
+pub private: bool,
+pub on: bool,
+pub enabled: Option<bool>,
+pub has_config: bool,
+pub config_error: Option<String>,
 }
 
-// api.rs:595
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct SetRepo {
-    pub enabled: Option<bool>,
+pub enabled: Option<bool>,
 }
 
-// api.rs:603
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct RepoSettingsView {
-    pub label: String,
-    pub batch_size: u32,
-    pub provider: Provider,
-    pub model: String,
-    pub effort: String,
-    #[serde(default)]
-    pub overrides: ModelOverridesView,
-    pub verify: Vec<String>,
-    pub fix_ci: bool,
-    pub fix_ci_attempts: u32,
-    pub branches: Vec<String>,
-    #[serde(default)]
-    pub review: RepoReviewView,
+pub label: String,
+pub batch_size: u32,
+pub provider: Provider,
+pub model: String,
+pub effort: String,
+#[serde(default)]
+pub overrides: ModelOverridesView,
+pub verify: Vec<String>,
+pub fix_ci: bool,
+pub fix_ci_attempts: u32,
+pub branches: Vec<String>,
+#[serde(default)]
+pub review: RepoReviewView,
 }
 
-// api.rs:628
+// api.rs
 #[derive(Default, Serialize, Deserialize)]
 pub struct ModelOverridesView {
-    pub rebase: Option<TaskModelView>,
-    pub fix: Option<TaskModelView>,
-    pub review: Option<TaskModelView>,
+pub rebase: Option<TaskModelView>,
+pub fix: Option<TaskModelView>,
+pub review: Option<TaskModelView>,
 }
 
-// api.rs:639
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct TaskModelView {
-    pub provider: Provider,
-    pub model: String,
+pub provider: Provider,
+pub model: String,
 }
 
-// api.rs:729
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct RepoConfigView {
-    pub settings: RepoSettingsView,
-    pub defaults: RepoSettingsView,
-    pub follows: bool,
-    pub efforts: Vec<String>,
-    pub providers: Vec<ProviderView>,
-    pub path: String,
-    pub default_branch: String,
-    pub has_file: bool,
-    pub error: Option<String>,
-    pub pull_request: Option<PullRequestRef>,
+pub settings: RepoSettingsView,
+pub defaults: RepoSettingsView,
+pub follows: bool,
+pub efforts: Vec<String>,
+pub providers: Vec<ProviderView>,
+pub path: String,
+pub default_branch: String,
+pub has_file: bool,
+pub error: Option<String>,
+pub pull_request: Option<PullRequestRef>,
 }
 
-// api.rs:752
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct PullRequestRef {
-    pub number: u32,
-    pub url: String,
+pub number: u32,
+pub url: String,
 }
 
-// api.rs:768
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ProviderView {
-    pub id: String,
-    pub name: String,
-    pub models: Vec<ModelView>,
+pub id: String,
+pub name: String,
+pub models: Vec<ModelView>,
 }
 
-// api.rs:778
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ModelView {
-    pub id: String,
-    pub name: String,
+pub id: String,
+pub name: String,
 }
 
-// api.rs:803
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct SettingsView {
-    pub api_keys: Vec<ApiKeyView>,
-    pub chatgpt: ChatGptView,
+pub api_keys: Vec<ApiKeyView>,
+pub chatgpt: ChatGptView,
 }
 
-// api.rs:812
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ChatGptView {
-    pub login: Option<SecretView>,
-    pub sign_in: Option<ChatGptSignInView>,
+pub login: Option<SecretView>,
+pub sign_in: Option<ChatGptSignInView>,
 }
 
-// api.rs:821
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ChatGptSignInView {
-    pub user_code: String,
-    pub verification_url: String,
-    pub interval_secs: u32,
+pub user_code: String,
+pub verification_url: String,
+pub interval_secs: u32,
 }
 
-// api.rs:831
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct ApiKeyView {
-    pub provider: ProviderView,
-    pub key: Option<SecretView>,
+pub provider: ProviderView,
+pub key: Option<SecretView>,
 }
 
-// api.rs:839
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct SecretView {
-    pub hint: String,
-    pub updated_at: String,
+pub hint: String,
+pub updated_at: String,
 }
 
-// api.rs:847
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct SetSecret {
-    pub value: String,
+pub value: String,
 }
 
-// api.rs:854
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct EventsQuery {
-    repo: String,
-    pr: Option<u64>,
+repo: String,
+pr: Option<u64>,
 }
 
-// api.rs:860
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct LanesQuery {
-    repo: Option<String>,
+repo: Option<String>,
 }
 
-// api.rs:1017
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct HistoryQuery {
-    repo: Option<String>,
-    author: Option<String>,
-    days: u32,
-    outcome: Option<OutcomeView>,
-    before: Option<i64>,
-    pr: Option<u64>,
+repo: Option<String>,
+author: Option<String>,
+days: u32,
+outcome: Option<OutcomeView>,
+before: Option<i64>,
+pr: Option<u64>,
 }
 
-// api.rs:1249
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct QueuePull {
-    #[serde(default)]
-    pub priority: Option<bool>,
+#[serde(default)]
+pub priority: Option<bool>,
 }
 
-// api.rs:1310
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct QueuedView {
-    pub message: String,
-    pub mergeloop: RepoStatusView,
+pub message: String,
+pub mergeloop: RepoStatusView,
 }
 
-// api.rs:1410
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct PullStatusView {
-    #[serde(flatten)]
-    pub state: PullStateView,
-    pub events: Vec<EventView>,
+#[serde(flatten)]
+pub state: PullStateView,
+pub events: Vec<EventView>,
 }
 
-// api.rs:1447
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct OpenPullView {
-    pub repo: String,
-    pub number: u32,
-    pub draft: bool,
-    pub base_ref: String,
-    pub labels: Vec<String>,
-    #[serde(flatten)]
-    pub pull: PullView,
-    pub dashboard_url: String,
-    pub queue: Option<QueueView>,
-    pub ejected: Option<EjectedView>,
+pub repo: String,
+pub number: u32,
+pub draft: bool,
+pub base_ref: String,
+pub labels: Vec<String>,
+#[serde(flatten)]
+pub pull: PullView,
+pub dashboard_url: String,
+pub queue: Option<QueueView>,
+pub ejected: Option<EjectedView>,
 }
 
-// api.rs:1467
+// api.rs
 #[derive(Deserialize, Serialize)]
 pub struct OpenPullsQuery {
-    repo: Option<String>,
-    author: Option<String>,
+repo: Option<String>,
+author: Option<String>,
 }
 
-// api.rs:1808
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct WorkspaceDefaultsView {
-    pub label: String,
-    pub batch_size: u32,
-    pub provider: Provider,
-    pub model: String,
-    pub effort: String,
-    #[serde(default)]
-    pub overrides: ModelOverridesView,
-    pub fix_ci: bool,
-    pub fix_ci_attempts: u32,
+pub label: String,
+pub batch_size: u32,
+pub provider: Provider,
+pub model: String,
+pub effort: String,
+#[serde(default)]
+pub overrides: ModelOverridesView,
+pub fix_ci: bool,
+pub fix_ci_attempts: u32,
 }
 
-// api.rs:1861
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct RepoDefaultsView {
-    pub defaults: WorkspaceDefaultsView,
-    pub efforts: Vec<String>,
-    pub providers: Vec<ProviderView>,
+pub defaults: WorkspaceDefaultsView,
+pub efforts: Vec<String>,
+pub providers: Vec<ProviderView>,
 }
 
-// api.rs:1910
+// api.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillStateView {
-    Current,
-    Outdated,
-    Missing,
+Current,
+Outdated,
+Missing,
 }
 
-// api.rs:1923
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct SkillView {
-    pub state: SkillStateView,
-    pub paths: Vec<String>,
-    pub legacy: Vec<String>,
-    pub default_branch: String,
-    pub pull_request: Option<PullRequestRef>,
-    pub pull_request_current: bool,
+pub state: SkillStateView,
+pub paths: Vec<String>,
+pub legacy: Vec<String>,
+pub default_branch: String,
+pub pull_request: Option<PullRequestRef>,
+pub pull_request_current: bool,
 }
 
-// api.rs:2148
+// api.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdatedFileView {
-    Settings,
-    Skill,
+Settings,
+Skill,
 }
 
-// api.rs:2157
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct UpdatePullView {
-    pub file: UpdatedFileView,
-    pub pull_request: PullRequestRef,
-    pub queued: bool,
-    pub note: Option<String>,
+pub file: UpdatedFileView,
+pub pull_request: PullRequestRef,
+pub queued: bool,
+pub note: Option<String>,
 }
 
-// api.rs:2182
+// api.rs
 #[derive(Serialize, Deserialize)]
 pub struct RepoUpdateView {
-    pub skipped: Option<String>,
-    pub pulls: Vec<UpdatePullView>,
-    pub failed: Option<String>,
+pub skipped: Option<String>,
+pub pulls: Vec<UpdatePullView>,
+pub failed: Option<String>,
 }
 
-// auth.rs:69
+// auth.rs
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
-    NeedsSetup,
-    SignedOut,
-    SignedIn,
+NeedsSetup,
+SignedOut,
+SignedIn,
 }
 
-// auth.rs:79
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct SessionView {
-    pub status: SessionStatus,
-    pub setup_unlocked: bool,
-    pub user: Option<UserView>,
-    pub app: Option<AppView>,
-    pub workspaces: Vec<WorkspaceView>,
-    pub analytics: Option<AnalyticsView>,
-    pub pricing: Option<PricingView>,
+pub status: SessionStatus,
+pub setup_unlocked: bool,
+pub user: Option<UserView>,
+pub app: Option<AppView>,
+pub workspaces: Vec<WorkspaceView>,
+pub analytics: Option<AnalyticsView>,
+pub pricing: Option<PricingView>,
 }
 
-// auth.rs:95
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct AnalyticsView {
-    pub key: String,
-    pub host: String,
+pub key: String,
+pub host: String,
 }
 
-// auth.rs:103
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct WorkspaceView {
-    pub installation_id: u32,
-    pub account: String,
-    pub account_type: String,
-    pub avatar_url: String,
+pub installation_id: u32,
+pub account: String,
+pub account_type: String,
+pub avatar_url: String,
 }
 
-// auth.rs:112
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct UserView {
-    pub login: String,
-    pub avatar_url: String,
+pub login: String,
+pub avatar_url: String,
 }
 
-// auth.rs:119
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct AppView {
-    pub slug: String,
-    pub html_url: String,
-    pub install_url: String,
+pub slug: String,
+pub html_url: String,
+pub install_url: String,
 }
 
-// auth.rs:128
+// auth.rs
 #[derive(Deserialize, Serialize)]
 pub struct Unlock {
-    pub token: String,
+pub token: String,
 }
 
-// auth.rs:134
+// auth.rs
 #[derive(Deserialize, Serialize)]
 pub struct ManifestRequest {
-    pub owner: String,
-    pub organization: bool,
+pub owner: String,
+pub organization: bool,
 }
 
-// auth.rs:144
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct ManifestForm {
-    pub action: String,
-    pub manifest: String,
+pub action: String,
+pub manifest: String,
 }
 
-// auth.rs:761
+// auth.rs
 #[derive(Deserialize, Serialize)]
 pub struct CodeQuery {
-    code: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
+code: Option<String>,
+state: Option<String>,
+error: Option<String>,
 }
 
-// auth.rs:825
+// auth.rs
 #[derive(Deserialize, Serialize)]
 pub struct InstallQuery {
-    installation_id: Option<u64>,
+installation_id: Option<u64>,
 }
 
-// auth.rs:837
+// auth.rs
 #[derive(Deserialize, Serialize)]
 pub struct LoginQuery {
-    installation_id: Option<u64>,
+installation_id: Option<u64>,
 }
 
-// auth.rs:848
+// auth.rs
 #[derive(Serialize, Deserialize)]
 pub struct McpClient {
-    pub redirect_uri: String,
-    pub state: Option<String>,
-    pub challenge: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub user_code: Option<String>,
+pub redirect_uri: String,
+pub state: Option<String>,
+pub challenge: String,
+#[serde(default)]
+pub name: Option<String>,
+#[serde(default)]
+pub user_code: Option<String>,
 }
 
-// billing.rs:17
+// billing.rs
 #[derive(Serialize, Deserialize)]
 pub struct BillingView {
-    pub access: AccessView,
-    pub trial_days_left: Option<u32>,
-    pub seats: Vec<String>,
-    pub pricing: PricingView,
-    pub manageable: bool,
+pub access: AccessView,
+pub trial_days_left: Option<u32>,
+pub seats: Vec<String>,
+pub pricing: PricingView,
+pub manageable: bool,
 }
 
-// billing.rs:31
+// billing.rs
 #[derive(Serialize, Deserialize)]
 pub struct PricingView {
-    pub price_usd: u32,
-    pub trial_days: u32,
-    pub fair_use_prs: u32,
-    pub fair_use_jobs: u32,
+pub price_usd: u32,
+pub trial_days: u32,
+pub fair_use_prs: u32,
+pub fair_use_jobs: u32,
 }
 
-// billing.rs:53
+// billing.rs
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessView {
-    New,
-    Trial,
-    Subscribed,
-    Ended,
+New,
+Trial,
+Subscribed,
+Ended,
 }
 
-// billing.rs:66
+// billing.rs
 #[derive(Serialize, Deserialize)]
 pub struct RedirectView {
-    pub url: String,
+pub url: String,
 }
 
-// builds.rs:34
+// builds.rs
 #[derive(Serialize, Deserialize)]
 pub struct BuildSettingsView {
-    pub enabled: bool,
+pub enabled: bool,
 }
 
-// builds.rs:91
+// builds.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildStatusView {
-    Ready,
-    Claimed,
-    Landing,
-    Waiting,
-    Stuck,
-    Merged,
+Ready,
+Claimed,
+Landing,
+Waiting,
+Stuck,
+Merged,
 }
 
-// builds.rs:123
+// builds.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildStageView {
-    Building,
-    Reviewing,
+Building,
+Reviewing,
 }
 
-// builds.rs:149
+// builds.rs
 #[derive(Serialize, Deserialize)]
 pub struct BuildView {
-    pub id: u64,
-    pub repo: String,
-    pub issue: u64,
-    pub title: String,
-    pub status: BuildStatusView,
-    pub holder: Option<String>,
-    pub claim: u64,
-    pub stage: Option<BuildStageView>,
-    pub heard_secs: Option<u64>,
-    pub pr: Option<u64>,
-    pub reason: Option<String>,
+pub id: u64,
+pub repo: String,
+pub issue: u64,
+pub title: String,
+pub status: BuildStatusView,
+pub holder: Option<String>,
+pub claim: u64,
+pub stage: Option<BuildStageView>,
+pub heard_secs: Option<u64>,
+pub pr: Option<u64>,
+pub reason: Option<String>,
 }
 
-// builds.rs:192
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct ListBuilds {
-    #[serde(default)]
-    pub mine: Option<bool>,
-    #[serde(default)]
-    pub daemon: Option<String>,
+#[serde(default)]
+pub mine: Option<bool>,
+#[serde(default)]
+pub daemon: Option<String>,
 }
 
-// builds.rs:231
+// builds.rs
 #[derive(Serialize, Deserialize)]
 pub struct GitIdentity {
-    pub name: String,
-    pub email: String,
+pub name: String,
+pub email: String,
 }
 
-// builds.rs:239
+// builds.rs
 #[derive(Serialize, Deserialize)]
 pub struct ClaimedBuildView {
-    pub build: u64,
-    pub claim: u64,
-    pub repo: String,
-    pub clone_url: String,
-    pub issue: u64,
-    pub title: String,
-    pub body: String,
-    pub default_branch: String,
-    pub branch: String,
-    pub verify: Vec<String>,
-    pub author: GitIdentity,
-    pub co_author: GitIdentity,
-    pub pr: Option<u64>,
+pub build: u64,
+pub claim: u64,
+pub repo: String,
+pub clone_url: String,
+pub issue: u64,
+pub title: String,
+pub body: String,
+pub default_branch: String,
+pub branch: String,
+pub verify: Vec<String>,
+pub author: GitIdentity,
+pub co_author: GitIdentity,
+pub pr: Option<u64>,
 }
 
-// builds.rs:263
+// builds.rs
 #[derive(Deserialize, Default, Serialize)]
 pub struct ClaimBuild {
-    #[serde(default)]
-    pub daemon: Option<String>,
+#[serde(default)]
+pub daemon: Option<String>,
 }
 
-// builds.rs:571
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct HeartbeatBuild {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
-    #[serde(default)]
-    pub stage: Option<BuildStageView>,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
+#[serde(default)]
+pub stage: Option<BuildStageView>,
 }
 
-// builds.rs:605
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct GetBuildTask {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
 }
 
-// builds.rs:631
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct ReleaseBuild {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
-    #[serde(default)]
-    pub stuck: Option<String>,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
+#[serde(default)]
+pub stuck: Option<String>,
 }
 
-// builds.rs:766
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct MintBuildToken {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
-    pub scope: TokenScope,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
+pub scope: TokenScope,
 }
 
-// builds.rs:778
+// builds.rs
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenScope {
-    Push,
-    Read,
+Push,
+Read,
 }
 
-// builds.rs:791
+// builds.rs
 #[derive(Serialize, Deserialize)]
 pub struct BuildTokenView {
-    pub token: String,
-    pub expires_at: String,
+pub token: String,
+pub expires_at: String,
 }
 
-// builds.rs:884
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct OpenBuildPr {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
-    pub title: String,
-    pub body: String,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
+pub title: String,
+pub body: String,
 }
 
-// builds.rs:1094
+// builds.rs
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StandingView {
-    Landing,
-    Waiting,
-    Merged,
+Landing,
+Waiting,
+Merged,
 }
 
-// builds.rs:1116
+// builds.rs
 #[derive(Deserialize, Serialize)]
 pub struct ReportBuild {
-    pub claim: u64,
-    #[serde(default)]
-    pub daemon: Option<String>,
-    pub standing: StandingView,
+pub claim: u64,
+#[serde(default)]
+pub daemon: Option<String>,
+pub standing: StandingView,
 }
 
-// changelog.rs:23
+// changelog.rs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    New,
-    Improved,
-    Fixed,
+New,
+Improved,
+Fixed,
 }
 
-// changelog.rs:81
+// changelog.rs
 #[derive(Serialize, Deserialize)]
 pub struct ChangelogEntryView {
-    pub slug: String,
-    pub title: String,
-    pub kind: Kind,
+pub slug: String,
+pub title: String,
+pub kind: Kind,
 }
 
-// need.rs:31
+// need.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {
-    Queue,
-    Wait,
-    Threads,
-    Changes,
-    Draft,
-    ReviewFailed,
-    Human,
-    Ejected,
-    Removed,
-    Merged,
-    Off,
+Queue,
+Wait,
+Threads,
+Changes,
+Draft,
+ReviewFailed,
+Human,
+Ejected,
+Removed,
+Merged,
+Off,
 }
 
-// need.rs:78
+// need.rs
 #[derive(Serialize, Deserialize)]
 pub struct NeedView {
-    pub needs: NeedKind,
-    pub id: String,
-    pub repo: String,
-    pub number: u32,
-    pub layer: Option<u32>,
-    pub brief: String,
-    pub then: String,
-    pub exit_code: u8,
-    pub status: PullStateView,
+pub needs: NeedKind,
+pub id: String,
+pub repo: String,
+pub number: u32,
+pub layer: Option<u32>,
+pub brief: String,
+pub then: String,
+pub exit_code: u8,
+pub status: PullStateView,
 }
 
-// need.rs:99
+// need.rs
 #[derive(Deserialize, Serialize)]
 pub struct NextQuery {
-    after: Option<String>,
-    wait: Option<u64>,
-    for_daemon: Option<bool>,
+after: Option<String>,
+wait: Option<u64>,
+for_daemon: Option<bool>,
 }
 
-// oauth.rs:60
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 pub struct Registration {
-    #[serde(default)]
-    redirect_uris: Vec<String>,
-    client_name: Option<String>,
+#[serde(default)]
+redirect_uris: Vec<String>,
+client_name: Option<String>,
 }
 
-// oauth.rs:97
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 pub struct AuthorizeQuery {
-    response_type: Option<String>,
-    client_id: Option<String>,
-    user_code: Option<String>,
-    redirect_uri: Option<String>,
-    state: Option<String>,
-    code_challenge: Option<String>,
-    code_challenge_method: Option<String>,
+response_type: Option<String>,
+client_id: Option<String>,
+user_code: Option<String>,
+redirect_uri: Option<String>,
+state: Option<String>,
+code_challenge: Option<String>,
+code_challenge_method: Option<String>,
 }
 
-// oauth.rs:155
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 pub struct TokenForm {
-    grant_type: String,
-    code: Option<String>,
-    code_verifier: Option<String>,
+grant_type: String,
+code: Option<String>,
+code_verifier: Option<String>,
 }
 
-// oauth.rs:217
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 pub struct ConsentQuery {
-    request: Option<String>,
+request: Option<String>,
 }
 
-// oauth.rs:254
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
-    Allow,
-    Deny,
+Allow,
+Deny,
 }
 
-// oauth.rs:261
+// oauth.rs
 #[derive(Deserialize, Serialize)]
 pub struct Answer {
-    request: String,
-    decision: Decision,
+request: String,
+decision: Decision,
 }
 
-// review.rs:32
+// review.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KindView {
-    Security,
-    Migrations,
-    Dependencies,
-    PublicApi,
-    Other,
+Security,
+Migrations,
+Dependencies,
+PublicApi,
+Other,
 }
 
-// review.rs:69
+// review.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BarView {
-    pub kind: KindView,
-    pub bar: Bar,
+pub kind: KindView,
+pub bar: Bar,
 }
 
-// review.rs:91
+// review.rs
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RepoReviewView {
-    pub enabled: Option<bool>,
-    pub bars: Vec<BarView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_resolved: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depth: Option<Depth>,
+pub enabled: Option<bool>,
+pub bars: Vec<BarView>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub require_resolved: Option<bool>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub depth: Option<Depth>,
 }
 
-// review.rs:132
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct ReviewSettingsView {
-    pub enabled: bool,
-    pub bars: Vec<BarView>,
-    pub require_resolved: bool,
-    pub depth: Depth,
-    pub defaults: Vec<BarView>,
-    pub history: Vec<KindHistoryView>,
-    pub days: u32,
+pub enabled: bool,
+pub bars: Vec<BarView>,
+pub require_resolved: bool,
+pub depth: Depth,
+pub defaults: Vec<BarView>,
+pub history: Vec<KindHistoryView>,
+pub days: u32,
 }
 
-// review.rs:151
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct KindHistoryView {
-    pub kind: KindView,
-    pub bands: Vec<BandView>,
+pub kind: KindView,
+pub bands: Vec<BandView>,
 }
 
-// review.rs:158
+// review.rs
 #[derive(Default, Serialize, Deserialize)]
 pub struct BandView {
-    pub from: u32,
-    pub findings: u32,
-    pub changes: u32,
-    pub answered: u32,
-    pub overruled: u32,
+pub from: u32,
+pub findings: u32,
+pub changes: u32,
+pub answered: u32,
+pub overruled: u32,
 }
 
-// review.rs:173
+// review.rs
 #[derive(Deserialize, Serialize)]
 pub struct SetReviewSettings {
-    pub enabled: bool,
-    pub bars: Vec<BarView>,
-    #[serde(default)]
-    pub require_resolved: Option<bool>,
-    #[serde(default)]
-    pub depth: Option<Depth>,
+pub enabled: bool,
+pub bars: Vec<BarView>,
+#[serde(default)]
+pub require_resolved: Option<bool>,
+#[serde(default)]
+pub depth: Option<Depth>,
 }
 
-// review.rs:286
+// review.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentReviewStatusView {
-    Pending,
-    Running,
-    Asks,
-    Failed,
-    Approved,
-    Changes,
-    Stale,
+Pending,
+Running,
+Asks,
+Failed,
+Approved,
+Changes,
+Stale,
 }
 
-// review.rs:315
+// review.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LimitView {
-    Time,
-    Turns,
+Time,
+Turns,
 }
 
-// review.rs:333
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct AgentReviewView {
-    pub status: AgentReviewStatusView,
-    pub head_sha: String,
-    pub error: Option<String>,
-    pub refused: bool,
-    pub ran_out: Option<LimitView>,
-    pub summary: String,
-    pub findings: Vec<FindingView>,
-    pub asked: Vec<String>,
-    pub answers: Vec<AnswerView>,
-    pub answered_by: Option<String>,
-    pub note: String,
-    pub questions: Vec<QuestionView>,
-    pub created_at: String,
-    pub updated_at: String,
+pub status: AgentReviewStatusView,
+pub head_sha: String,
+pub error: Option<String>,
+pub refused: bool,
+pub ran_out: Option<LimitView>,
+pub summary: String,
+pub findings: Vec<FindingView>,
+pub asked: Vec<String>,
+pub answers: Vec<AnswerView>,
+pub answered_by: Option<String>,
+pub note: String,
+pub questions: Vec<QuestionView>,
+pub created_at: String,
+pub updated_at: String,
 }
 
-// review.rs:360
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct FindingView {
-    pub id: String,
-    pub kind: KindView,
-    pub title: String,
-    pub file: Option<String>,
-    pub line: Option<u32>,
-    pub confidence: u32,
-    pub lean: LeanView,
-    pub finding: String,
-    pub unsure: String,
-    pub checked: Vec<String>,
-    pub would_clear: String,
-    pub suggestion: String,
-    pub evidence: Option<EvidenceView>,
-    pub verified: Option<VerificationView>,
-    pub code: Vec<CodeLineView>,
-    pub related: Vec<RelatedView>,
-    pub also_at: Vec<PlaceView>,
-    pub asked: bool,
-    pub sent_back: bool,
-    pub withdrawn: bool,
-    pub issue: Option<String>,
-    pub needs_human: bool,
-    pub threaded: bool,
-    pub bar: Bar,
-    pub outcome: Option<Outcome>,
+pub id: String,
+pub kind: KindView,
+pub title: String,
+pub file: Option<String>,
+pub line: Option<u32>,
+pub confidence: u32,
+pub lean: LeanView,
+pub finding: String,
+pub unsure: String,
+pub checked: Vec<String>,
+pub would_clear: String,
+pub suggestion: String,
+pub evidence: Option<EvidenceView>,
+pub verified: Option<VerificationView>,
+pub code: Vec<CodeLineView>,
+pub related: Vec<RelatedView>,
+pub also_at: Vec<PlaceView>,
+pub asked: bool,
+pub sent_back: bool,
+pub withdrawn: bool,
+pub issue: Option<String>,
+pub needs_human: bool,
+pub threaded: bool,
+pub bar: Bar,
+pub outcome: Option<Outcome>,
 }
 
-// review.rs:404
+// review.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeanView {
-    Fine,
-    Change,
-    PreExisting,
+Fine,
+Change,
+PreExisting,
 }
 
-// review.rs:415
+// review.rs
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallView {
-    Fine,
-    Change,
+Fine,
+Change,
 }
 
-// review.rs:423
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct EvidenceView {
-    pub command: String,
-    pub files: Vec<String>,
-    pub patch: String,
-    pub output: String,
-    pub failed: bool,
+pub command: String,
+pub files: Vec<String>,
+pub patch: String,
+pub output: String,
+pub failed: bool,
 }
 
-// review.rs:438
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct VerificationView {
-    pub needed: u32,
-    pub upheld: bool,
-    pub votes: Vec<VoteView>,
+pub needed: u32,
+pub upheld: bool,
+pub votes: Vec<VoteView>,
 }
 
-// review.rs:448
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct VoteView {
-    pub verdict: Verdict,
-    pub why: String,
+pub verdict: Verdict,
+pub why: String,
 }
 
-// review.rs:473
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct CodeLineView {
-    pub number: Option<u32>,
-    pub kind: String,
-    pub text: String,
-    pub hot: bool,
+pub number: Option<u32>,
+pub kind: String,
+pub text: String,
+pub hot: bool,
 }
 
-// review.rs:483
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct PlaceView {
-    pub file: String,
-    pub line: Option<u32>,
-    pub code: Vec<CodeLineView>,
+pub file: String,
+pub line: Option<u32>,
+pub code: Vec<CodeLineView>,
 }
 
-// review.rs:491
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct RelatedView {
-    pub file: String,
-    pub line: Option<u32>,
-    pub why: String,
-    pub code: Vec<CodeLineView>,
+pub file: String,
+pub line: Option<u32>,
+pub why: String,
+pub code: Vec<CodeLineView>,
 }
 
-// review.rs:500
+// review.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AnswerView {
-    pub finding: String,
-    pub call: CallView,
-    #[serde(default)]
-    pub note: String,
+pub finding: String,
+pub call: CallView,
+#[serde(default)]
+pub note: String,
 }
 
-// review.rs:511
+// review.rs
 #[derive(Serialize, Deserialize)]
 pub struct QuestionView {
-    pub id: String,
-    pub finding: String,
-    pub question: String,
-    pub by: String,
-    pub answer: Option<String>,
-    pub error: Option<String>,
+pub id: String,
+pub finding: String,
+pub question: String,
+pub by: String,
+pub answer: Option<String>,
+pub error: Option<String>,
 }
 
-// review.rs:744
+// review.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ReviewBriefView {
-    pub status: AgentReviewStatusView,
-    pub asks: u32,
-    pub sent_back: u32,
-    pub cleared: u32,
-    pub asked: Vec<String>,
-    pub answered_by: Option<String>,
-    pub failed: bool,
+pub status: AgentReviewStatusView,
+pub asks: u32,
+pub sent_back: u32,
+pub cleared: u32,
+pub asked: Vec<String>,
+pub answered_by: Option<String>,
+pub failed: bool,
 }
 
-// review_stats.rs:19
+// review_stats.rs
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChangeOutcomesView {
-    pub fixed: u32,
-    pub wrong: u32,
-    pub intended: u32,
-    pub dismissed: u32,
-    pub open: u32,
+pub fixed: u32,
+pub wrong: u32,
+pub intended: u32,
+pub dismissed: u32,
+pub open: u32,
 }
 
-// review_stats.rs:30
+// review_stats.rs
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoundsView {
-    pub passed: u32,
-    pub first_review: u32,
-    pub one_round: u32,
-    pub five_plus: u32,
-    pub mean_reviews: Option<f64>,
-    pub not_passed: u32,
+pub passed: u32,
+pub first_review: u32,
+pub one_round: u32,
+pub five_plus: u32,
+pub mean_reviews: Option<f64>,
+pub not_passed: u32,
 }
 
-// review_stats.rs:48
+// review_stats.rs
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HumanTimeView {
-    pub asked_prs: u32,
-    pub answered: u32,
-    pub wait_p50_secs: Option<u32>,
+pub asked_prs: u32,
+pub answered: u32,
+pub wait_p50_secs: Option<u32>,
 }
 
-// review_stats.rs:59
+// review_stats.rs
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReviewStatsView {
-    pub days: u32,
-    pub prs: u32,
-    pub changes: ChangeOutcomesView,
-    pub rounds: RoundsView,
-    pub humans: HumanTimeView,
+pub days: u32,
+pub prs: u32,
+pub changes: ChangeOutcomesView,
+pub rounds: RoundsView,
+pub humans: HumanTimeView,
 }
 
-// v1.rs:29
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PullStateView {
-    pub repo: String,
-    pub number: u32,
-    pub url: String,
-    pub mergeloop: RepoStatusView,
-    pub queue: Option<QueueView>,
-    pub merged: Option<MergedView>,
-    pub ejected: Option<EjectedView>,
+pub repo: String,
+pub number: u32,
+pub url: String,
+pub mergeloop: RepoStatusView,
+pub queue: Option<QueueView>,
+pub merged: Option<MergedView>,
+pub ejected: Option<EjectedView>,
 }
 
-// v1.rs:49
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RepoStatusView {
-    pub state: RepoStateView,
-    pub installed: bool,
-    pub has_config: bool,
-    #[serde(rename = "override")]
-    pub forced: Option<SwitchView>,
-    pub config_error: Option<String>,
-    pub hold: Option<HoldView>,
-    pub missing_key: Option<MissingKeyView>,
+pub state: RepoStateView,
+pub installed: bool,
+pub has_config: bool,
+#[serde(rename = "override")]
+pub forced: Option<SwitchView>,
+pub config_error: Option<String>,
+pub hold: Option<HoldView>,
+pub missing_key: Option<MissingKeyView>,
 }
 
-// v1.rs:72
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MissingKeyView {
-    pub tasks: Vec<AgentTaskView>,
-    pub message: String,
-    pub settings_url: String,
+pub tasks: Vec<AgentTaskView>,
+pub message: String,
+pub settings_url: String,
 }
 
-// v1.rs:83
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AgentTaskView {
-    pub task: SpendTaskView,
-    pub provider: String,
+pub task: SpendTaskView,
+pub provider: String,
 }
 
-// v1.rs:91
+// v1.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepoStateView {
-    On,
-    Off,
-    Paused,
+On,
+Off,
+Paused,
 }
 
-// v1.rs:103
+// v1.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SwitchView {
-    On,
-    Off,
+On,
+Off,
 }
 
-// v1.rs:112
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct QueueView {
-    pub trunk: String,
-    pub state: QueueStateView,
-    pub stage: Option<StageView>,
-    pub hold: Option<HoldView>,
-    pub priority: bool,
-    pub position: u32,
-    pub stack: Option<StackView>,
-    pub batch_pr: Option<u32>,
+pub trunk: String,
+pub state: QueueStateView,
+pub stage: Option<StageView>,
+pub hold: Option<HoldView>,
+pub priority: bool,
+pub position: u32,
+pub stack: Option<StackView>,
+pub batch_pr: Option<u32>,
 }
 
-// v1.rs:131
+// v1.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QueueStateView {
-    Waiting,
-    Running,
-    Held,
+Waiting,
+Running,
+Held,
 }
 
-// v1.rs:142
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HoldView {
-    pub reason: HoldReasonView,
-    pub layer: Option<u32>,
-    pub message: String,
+pub reason: HoldReasonView,
+pub layer: Option<u32>,
+pub message: String,
 }
 
-// v1.rs:152
+// v1.rs
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HoldReasonView {
-    Draft,
-    ReviewRequired,
-    ChangesRequested,
-    WorkflowApproval,
-    ForkEditsOff,
-    NoQueue,
-    NoSubscription,
-    FairUseLimit,
-    PrepRebasing,
-    PrepChecks,
-    PrepFixing,
-    AgentUnavailable,
-    Reviewing,
-    ReviewAsks,
-    ReviewFailed,
-    ReviewChanges,
-    UnresolvedThreads,
+Draft,
+ReviewRequired,
+ChangesRequested,
+WorkflowApproval,
+ForkEditsOff,
+NoQueue,
+NoSubscription,
+FairUseLimit,
+PrepRebasing,
+PrepChecks,
+PrepFixing,
+AgentUnavailable,
+Reviewing,
+ReviewAsks,
+ReviewFailed,
+ReviewChanges,
+UnresolvedThreads,
 }
 
-// v1.rs:192
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StackView {
-    pub id: u32,
-    pub layers: Vec<u32>,
+pub id: u32,
+pub layers: Vec<u32>,
 }
 
-// v1.rs:201
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MergedView {
-    pub at: String,
-    pub sha: String,
+pub at: String,
+pub sha: String,
 }
 
-// v1.rs:209
+// v1.rs
 #[derive(Clone, Serialize, Deserialize)]
 pub struct EjectedView {
-    pub at: String,
-    pub reason: String,
+pub at: String,
+pub reason: String,
 }
 
-// v1.rs:217
+// v1.rs
 #[derive(Serialize, Deserialize)]
 pub struct PullsView {
-    pub pulls: Vec<PullStateView>,
+pub pulls: Vec<PullStateView>,
 }
 
-// v1.rs:476
+// v1.rs
 #[derive(Deserialize, Serialize)]
 pub struct PullsQuery {
-    numbers: String,
+numbers: String,
 }
 
 /// Each type by name, as `Vec<T>` and `Option<T>`, and as a query or a form: its fixture's way

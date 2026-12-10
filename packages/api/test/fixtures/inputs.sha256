@@ -1,8 +1,6 @@
-cc8bb80f579caf8ba1888c5fe819f2b07f56db40e408d9ba8622ff80a1f6b050  crates/core/src/lib.rs
-0441c06da1ea63fb4db25ab2cca0ec70fa37875ed724fef8350ea70b1f5db72a  crates/core/src/review.rs
-3a7aa4e7beff364660c8aa0bf5c31b6ab822bce6dac2195d7a2c4c99fa7655a8  crates/core/Cargo.toml
 28e8cead0f89eba4ab8c4e48c2a33c2a4a86122a10a58d9df5b7ca67542b89f9  packages/api/test/fixtures/bodies.jsonl
-3530b742a3d007eb28cb6efe173afc53235b7cb89d6faab9d6884c3beedf521f  packages/api/test/fixtures/serde/Cargo.lock
-f883f56052a964f87a62d15dc16d081295458c36ed68cd72f28e12d3ccbb58f9  packages/api/test/fixtures/serde/Cargo.toml
+6a64b1a7ea4cfa37b580cb8c4d925b2f8b773bc0f49efa3a4fff6a1cc7997f24  packages/api/test/fixtures/serde/Cargo.lock
+385f6129b09a6274bdb30828fca7093f472855b9f8f0cee6b6edd78df0bfd27d  packages/api/test/fixtures/serde/Cargo.toml
 731c6f9324a18b8ca306e975b282ed5c8c6770d1ea408709d14473383da86c36  packages/api/test/fixtures/serde/src/main.rs
-3280ba6c30b4afb538fc228146a56843d7f3deab194fd7a7d25fabf5edfc2317  packages/api/test/fixtures/serde/src/views.rs
+ca44596f1ab1b4a09912a6dc7b9a14ab85c7c46045a04d8ee95ec29e5fc83d12  packages/api/test/fixtures/serde/src/views.rs
+0ec9f6cdfe90357c48e87e0dd544d70fd7502905664c35de059bb5678c5ab61f  crates/core/src: Provider, Bar, BarText, Depth, Outcome, Verdict

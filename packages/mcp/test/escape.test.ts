@@ -12,8 +12,10 @@ import { describe, expect, it } from "@effect/vitest";
 import { toolsOf } from "@mergeloop/api";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { RepoName } from "@mergeloop/core";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import { HttpRouter, HttpServerResponse } from "effect/http";
+import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -390,6 +392,44 @@ describe("the review's escapes", () => {
 });
 
 describe("a route that is not there", () => {
+  it.effect("aGroupBuiltForAnotherApiRunsNone", () =>
+    Effect.gen(function* () {
+      // The group's key is the table's, but its route was built for another endpoint of the same
+      // name: `Dispatch` runs only the route built from this very endpoint, so it answers 404.
+      const { endpoint } = TOOLS.find(
+        (t) => t.tool.name === "list_queue",
+      ) as (typeof TOOLS)[number];
+      const group = GROUPS.find((g) =>
+        Object.values(g.endpoints).includes(endpoint),
+      ) as HttpApiGroup.Top;
+      const other = HttpApiEndpoint.get(endpoint.identifier, endpoint.path as HttpRouter.PathInput);
+      const ran: Array<string> = [];
+      const route = HttpRouter.route(
+        "GET",
+        endpoint.path as HttpRouter.PathInput,
+        Effect.sync(() => {
+          ran.push("other");
+          return HttpServerResponse.text("other");
+        }),
+      );
+      const service = {
+        routes: [route],
+        handlers: new Map([[endpoint.identifier, { endpoint: other }]]),
+      };
+      const groups = Layer.succeedContext(Context.makeUnsafe(new Map([[group.key, service]])));
+      const dispatch = yield* Effect.provide(Dispatch, Dispatch.fromHandlers(groups));
+      const answer = yield* dispatch.call({
+        endpoint,
+        params: { id: "1" },
+        query: {},
+        body: undefined,
+        authorization: "Bearer tok",
+      });
+      expect(answer.status).toBe(404);
+      expect(ran).toEqual([]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("isA404ToolErrorNotADefect", () =>
     Effect.gen(function* () {
       // No group's routes: the tool's own endpoint is nowhere to be found.

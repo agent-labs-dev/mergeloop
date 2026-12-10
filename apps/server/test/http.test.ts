@@ -1,13 +1,14 @@
 import { QueueStatus } from "@mergeloop/api/dev";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import * as Http from "alchemy/Http";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { afterEach, describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
-import { ApiLive } from "../src/Http.ts";
+import { ApiLive, publicUrlAtRuntime } from "../src/Http.ts";
 import { TICK_AFTER_MS } from "../src/RepoQueue.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
 import { Workspaces } from "../src/Workspaces.ts";
@@ -75,6 +76,19 @@ describe("system", () => {
   it("health answers 503 when the store is unavailable", async () => {
     const res = await serve({ workspaces: Workspaces.layerUnavailable })("/api/health");
     expect(res.status).toBe(503);
+  });
+});
+
+describe("the public URL", () => {
+  it("is MERGELOOP_PUBLIC_URL without its trailing slashes, else the Rust's default", () => {
+    const read = (env: Record<string, string>) =>
+      Effect.runSync(
+        Effect.gen(function* () {
+          return yield* publicUrlAtRuntime;
+        }).pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })))),
+      );
+    expect(read({ MERGELOOP_PUBLIC_URL: "https://mergeloop.ai//" })).toBe("https://mergeloop.ai");
+    expect(read({})).toBe("http://localhost:8080");
   });
 });
 

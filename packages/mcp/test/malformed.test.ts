@@ -76,6 +76,14 @@ const ROWS: ReadonlyArray<Row> = [
     rust: { reaches: "setRepo", payload: {} },
   },
   {
+    name: "jsonWordInTheSubtypeIsNoSuffix",
+    method: "PUT",
+    path: R,
+    contentType: "application/x-json",
+    body: "{}",
+    rust: { status: 415, starts: "Expected request with `Content-Type: application/json`" },
+  },
+  {
     name: "jsonUpperCase",
     method: "PUT",
     path: R,
@@ -182,6 +190,12 @@ const ROWS: ReadonlyArray<Row> = [
     name: "pathPastU64",
     method: "GET",
     path: "/api/w/18446744073709551616/lanes",
+    rust: { status: 400, starts: "Invalid URL: " },
+  },
+  {
+    name: "pathNegativeZero",
+    method: "GET",
+    path: "/api/w/-0/lanes",
     rust: { status: 400, starts: "Invalid URL: " },
   },
   {

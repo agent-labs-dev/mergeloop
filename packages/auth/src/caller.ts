@@ -129,6 +129,16 @@ export interface CallerOps {
   readonly repo: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
   /** As `repo`, for a call that changes how the repo is run: a token's user must administer it. */
   readonly repoAdmin: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
+  /**
+   * As `repo`, then GitHub asked now, with the caller's own token and never from a cache,
+   * whether they administer the repo: a signed-in user as much as a token. For a write that
+   * depends on it. Differs on purpose from the Rust's `repo_admin`, which asks nothing of a user
+   * and keeps a token's yes for 5 minutes.
+   */
+  readonly repoAdminNow: (
+    installationId: number,
+    repo: RepoName,
+  ) => Effect.Effect<number, AuthError>;
   /** The workspace of a repo the caller can read: 404 when MergeLoop is not installed there. */
   readonly workspaceOf: (repo: RepoName) => Effect.Effect<number, AuthError>;
   /**
@@ -236,6 +246,18 @@ const makeCaller = (
         if (!admin) return yield* refused(403, `You need admin access to ${repo} for this.`);
         // Only a yes is kept: one just made admin need not wait.
         yield* d.seen.admins.put(key, true);
+        return id;
+      }),
+    repoAdminNow: (installationId, repo) =>
+      Effect.gen(function* () {
+        const id = yield* repoCall(installationId, repo);
+        const token = yield* githubToken;
+        const admin = yield* User.canAdmin(d.http, token, repo).pipe(
+          // GitHub forbidding the question, as SSO or a token's scope does, is no admin: 403.
+          Effect.catchTag("GitHubForbidden", () => Effect.succeed(false)),
+          userCall(who._tag === "User" ? signInAgain : tokenRefused),
+        );
+        if (!admin) return yield* refused(403, `You need admin access to ${repo} for this.`);
         return id;
       }),
     workspaceOf,

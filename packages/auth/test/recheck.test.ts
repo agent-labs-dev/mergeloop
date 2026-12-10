@@ -335,6 +335,69 @@ describe("the budget's bounds", () => {
     );
   });
 
+  it.effect("aCheckPastItsHoldNeverOverwritesATokenAnotherSaved", () => {
+    // This check reads six pages of installations, 29 s each, past the hold; meanwhile another
+    // check refreshed and saved its token. This one's last write would put back the token GitHub
+    // just retired: it defers to the store's instead.
+    const PAGES = 6;
+    const begun = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
+    const release = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
+    const pageOf = (url: string) => Number(new URL(url).searchParams.get("page"));
+    const w = world({
+      before: (_, url) => {
+        if (!url.includes("/user/installations?")) return Effect.void;
+        const p = pageOf(url);
+        return Effect.andThen(
+          Deferred.succeed(begun[p] as Deferred.Deferred<void>, undefined),
+          Deferred.await(release[p] as Deferred.Deferred<void>),
+        );
+      },
+      github: (call: Call) => {
+        const p = pageOf(call.url);
+        return ok({
+          installations: Array.from({ length: p < PAGES ? 100 : 1 }, (_, i) => ({
+            id: p * 1000 + i,
+            account: { login: `a${p}-${i}` },
+          })),
+        });
+      },
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("tok", {
+          checkedAt: T0 - RECHECK,
+          github: userToken("ghu_x", T0_SECS + 8 * 3600),
+        });
+        const first = yield* Effect.forkChild(caller);
+        for (let p = 1; p <= PAGES; p++) {
+          yield* Deferred.await(begun[p] as Deferred.Deferred<void>);
+          yield* TestClock.adjust(29_000);
+          if (p === PAGES) {
+            const vault = yield* Vault;
+            const sessions = yield* Sessions;
+            const h = yield* hash("tok");
+            const s = Option.getOrThrow(yield* sessions.session(h, T0));
+            yield* sessions.update(h, {
+              ...s,
+              github: Option.some(
+                yield* vault.seal(
+                  `session/${h}`,
+                  Schema.encodeSync(Schema.fromJsonString(User.UserToken))(
+                    userToken("ghu_other", T0_SECS + 8 * 3600, "ghr_other"),
+                  ),
+                ),
+              ),
+            });
+          }
+          yield* Deferred.succeed(release[p] as Deferred.Deferred<void>, undefined);
+        }
+        expect((yield* Fiber.join(first))._tag).toBe("User");
+        expect(PAGES * 29_000).toBeGreaterThan(CHECK_HOLD);
+        expect(yield* storedAccess).toBe("ghu_other");
+      }),
+    );
+  });
+
   it.effect("aRefusalDeletesBySealOfTheReadAfterTheClaim", () => {
     // The session read first was stale; the read after the claim found another seal, the one
     // GitHub then refuses. That seal, the store's, is the one the delete is conditioned on.

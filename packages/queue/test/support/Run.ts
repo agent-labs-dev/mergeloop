@@ -104,6 +104,10 @@ export class Run {
   readonly scheduled: Array<
     readonly [number, (s: Fake["state"]) => void | Effect.Effect<void, unknown, Queue>]
   > = [];
+  /** The billing gate, off unless a test turns it on. */
+  billing: Billing["Service"] | undefined;
+  /** Getting ready off the lane, off unless a test turns it on. */
+  prep: Prep["Service"] | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -271,10 +275,10 @@ export class Run {
       status,
       workspace,
       QueueConfig.layer(this.config),
-      Billing.off,
+      this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
       ReviewGate.off,
-      Prep.off,
+      this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       Flakes.off,
       Builders.off,
     );

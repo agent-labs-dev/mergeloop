@@ -927,8 +927,12 @@ export const tickStep = (
       const ran = yield* Effect.result(
         running ? syncRunning(repo, read, trunk, p) : tickLane(repo, read, trunk, p),
       );
-      if (Result.isSuccess(ran)) yield* p.commit(Option.none());
-      else {
+      if (Result.isSuccess(ran)) {
+        yield* p.commit(Option.none());
+        // PRs left to let go: the tick goes on with them at once. Armed by the tick's end, after
+        // it takes the wakeup it ran for, which one armed now would be taken with.
+        if (ran.success) next = now;
+      } else {
         failures.push([trunk, ran.failure]);
         // GitHub's limit holds every trunk: the ones not yet visited go on once it lifts, and
         // the limit commits with the tick's end, so no restart forgets it.
@@ -966,7 +970,7 @@ const syncRunning = (
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<void, LoopError, LoopEnv> =>
+): Effect.Effect<boolean, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const lane = laneFor(read, trunk);
     const [, more] = yield* syncLane(
@@ -979,15 +983,16 @@ const syncRunning = (
       p,
       true,
     );
-    if (more) p.arm(TICK, p.now);
+    return more;
   });
 
+/** Rust's `tick_lane`, up to the start of a job. Whether PRs are left to let go. */
 const tickLane = (
   repo: RepoName,
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<void, LoopError, LoopEnv> =>
+): Effect.Effect<boolean, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     let us = unitsInto(read, trunk);
     const trunkSha = yield* laneTrunkSha(repo, read, trunk, us);
@@ -995,14 +1000,12 @@ const tickLane = (
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
-      if (resumed === "pending") return;
+      if (resumed === "pending") return false;
       lane = yield* p.loadLane(trunk);
       if (resumed) us = us.filter((u) => u.number !== merge.number);
     }
     const [synced, more] = yield* syncLane(repo, read, trunk, lane, us, [], p, true);
     lane = synced;
-    // PRs left to let go: the tick goes on with them at once.
-    if (more) p.arm(TICK, p.now);
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
@@ -1013,7 +1016,7 @@ const tickLane = (
     if (number === undefined) {
       // The default branch's lane stays, empty, on the dashboard. Another goes once drained.
       if (trunk !== read.snap.defaultBranch && sameLane(lane, Lane.emptyLane)) p.deleteLane(trunk);
-      return;
+      return more;
     }
     const unit = us.find((u) => u.number === number);
     if (unit === undefined) {
@@ -1064,6 +1067,7 @@ const tickLane = (
     };
     p.saveRun(trunk, run);
     p.arm(laneKey(trunk), p.now);
+    return more;
   });
 
 /**

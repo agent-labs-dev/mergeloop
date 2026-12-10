@@ -7,7 +7,17 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { DAY_MS, decodeJson, encodeJson, iso, nullable, option } from "./internal.ts";
+import {
+  DAY_MS,
+  decodeJson,
+  encodeJson,
+  fits,
+  integers,
+  iso,
+  naturals,
+  nullable,
+  option,
+} from "./internal.ts";
 import { type StoreError, transaction, wrap } from "./StoreError.ts";
 
 export interface EventRecord {
@@ -72,10 +82,12 @@ type ExitRow = {
   at: number;
 };
 
+type EventRow = { pr: number; at: number; kind: string; message: string };
+
 const decodeLane = decodeJson(Lane.Lane, "lane");
-const encodeLane = encodeJson(Lane.Lane);
+const encodeLane = encodeJson(Lane.Lane, "lane");
 const decodeSummary = decodeJson(Lane.PrSummary, "PR summary");
-const encodeSummary = encodeJson(Lane.PrSummary);
+const encodeSummary = encodeJson(Lane.PrSummary, "PR summary");
 const decodeSteps = decodeJson(Steps.StepTimes, "step times");
 
 const exitRecord = (row: ExitRow): Effect.Effect<ExitRecord, StoreError> =>
@@ -98,7 +110,10 @@ const exitRecord = (row: ExitRow): Effect.Effect<ExitRecord, StoreError> =>
 export class RepoStore extends Context.Service<
   RepoStore,
   {
-    /** Runs `self` in one transaction: all its writes, or none. Nests as a savepoint. */
+    /**
+     * Runs `self` in one transaction: all its writes, or none. Nests as a savepoint. On a Durable
+     * Object it closes the object's input gate: never await network I/O inside one.
+     */
     readonly transaction: <A, E, R>(
       self: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | StoreError, R>;
@@ -191,11 +206,11 @@ export class RepoStore extends Context.Service<
             wrap("read meta"),
           ),
         setMeta: (key, value) =>
-          sql`INSERT INTO meta (key, value) VALUES (${key}, ${value})
-              ON CONFLICT (key) DO UPDATE SET value = excluded.value`.pipe(
-            Effect.asVoid,
-            wrap("save meta"),
-          ),
+          Effect.gen(function* () {
+            yield* fits("meta", [key, value]);
+            yield* sql`INSERT INTO meta (key, value) VALUES (${key}, ${value})
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value`;
+          }).pipe(wrap("save meta")),
 
         loadLane: (trunk) =>
           sql<{ lane: string }>`SELECT lane FROM lanes WHERE trunk = ${trunk}`.pipe(
@@ -205,17 +220,16 @@ export class RepoStore extends Context.Service<
             wrap("load lane"),
           ),
         saveLane: (trunk, lane) =>
-          Effect.suspend(
-            () =>
-              sql<{
-                version: number;
-              }>`INSERT INTO lanes (trunk, lane) VALUES (${trunk}, ${encodeLane(lane)})
+          Effect.gen(function* () {
+            const json = yield* encodeLane(lane);
+            yield* fits("lanes", [trunk, json]);
+            const rows = yield* sql<{ version: number }>`INSERT INTO lanes (trunk, lane)
+              VALUES (${trunk}, ${json})
               ON CONFLICT (trunk) DO UPDATE SET lane = excluded.lane, version = lanes.version + 1
-              RETURNING version`,
-          ).pipe(
-            Effect.map((rows) => rows[0]?.version ?? 0),
-            wrap("save lane"),
-          ),
+              RETURNING version`;
+            return rows[0]?.version ?? 0;
+          }).pipe(wrap("save lane")),
+        // By code point, BINARY collation: a choice, not parity with Postgres's locale collation.
         lanes: sql<{
           trunk: string;
           lane: string;
@@ -236,23 +250,31 @@ export class RepoStore extends Context.Service<
           sql`DELETE FROM lanes WHERE trunk = ${trunk}`.pipe(Effect.asVoid, wrap("delete lane")),
 
         record: (pr, kind, message, now, effectKey) =>
-          sql<{ seq: number }>`INSERT INTO events (pr, at, kind, message, effect_key)
+          Effect.gen(function* () {
+            yield* naturals({ pr, now });
+            yield* fits("events", [kind, message, effectKey ?? null]);
+            const rows = yield* sql<{ seq: number }>`INSERT INTO events
+                (pr, at, kind, message, effect_key)
               VALUES (${pr}, ${now}, ${kind}, ${message}, ${effectKey ?? null})
               ON CONFLICT (effect_key) DO NOTHING
-              RETURNING seq`.pipe(
-            Effect.map((rows) => rows.length === 1),
-            wrap("record event"),
-          ),
+              RETURNING seq`;
+            return rows.length === 1;
+          }).pipe(wrap("record event")),
         events: (pr, limit) =>
-          sql<{ pr: number; at: number; kind: string; message: string }>`
-            SELECT pr, at, kind, message FROM events
-            WHERE ${nullable(pr)} IS NULL OR pr = ${nullable(pr)}
-            ORDER BY seq DESC LIMIT ${limit}`.pipe(
-            Effect.map((rows) =>
-              rows.map((r) => ({ pr: r.pr, at: iso(r.at), kind: r.kind, message: r.message })),
-            ),
-            wrap("read events"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ limit });
+            // Two statements: `? IS NULL OR pr = ?` would keep SQLite off `events_by_pr`.
+            const rows = yield* Option.match(pr, {
+              onNone: () =>
+                sql<EventRow>`SELECT pr, at, kind, message FROM events
+                  ORDER BY seq DESC LIMIT ${limit}`,
+              onSome: (pr) =>
+                sql<EventRow>`SELECT pr, at, kind, message FROM events WHERE pr = ${pr}
+                  ORDER BY seq DESC LIMIT ${limit}`,
+            });
+            return rows.map((r) => ({ pr: r.pr, at: iso(r.at), kind: r.kind, message: r.message }));
+          }).pipe(wrap("read events")),
+        // Of equal times, any: the time is all it returns.
         lastEnqueued: (pr) =>
           sql<{ at: number | null }>`SELECT max(at) AS at FROM events
             WHERE pr = ${pr} AND kind = 'enqueued'`.pipe(
@@ -260,8 +282,11 @@ export class RepoStore extends Context.Service<
             wrap("read last enqueued"),
           ),
         recordExit: (trunk, pr, outcome, detail, head, summary, now) =>
-          sql
-            .withTransaction(
+          Effect.gen(function* () {
+            yield* naturals({ pr, now });
+            const summaryJson = yield* encodeSummary(summary);
+            yield* fits("exits", [trunk, outcome, detail, summaryJson, nullable(head)]);
+            return yield* sql.withTransaction(
               Effect.gen(function* () {
                 // From the time it last joined: none for a PR ejected before it joined.
                 const joined = yield* sql<{ seq: number | null }>`SELECT max(seq) AS seq
@@ -281,13 +306,13 @@ export class RepoStore extends Context.Service<
                       );
                 yield* sql`INSERT INTO exits
                     (trunk, pr, outcome, detail, summary, enqueued_at, steps, head, at, joined_seq)
-                  VALUES (${trunk}, ${pr}, ${outcome}, ${detail}, ${encodeSummary(summary)},
+                  VALUES (${trunk}, ${pr}, ${outcome}, ${detail}, ${summaryJson},
                     ${enqueuedAt}, ${Option.match(steps, { onNone: () => null, onSome: Steps.toJson })},
                     ${nullable(head)}, ${now}, ${joinedSeq})`;
                 return steps;
               }),
-            )
-            .pipe(wrap("record exit")),
+            );
+          }).pipe(wrap("record exit")),
         hasLeft: (pr) =>
           sql<{ left: number }>`SELECT EXISTS (
               SELECT 1 FROM exits WHERE pr = ${pr} AND joined_seq = joined.seq
@@ -298,28 +323,29 @@ export class RepoStore extends Context.Service<
             wrap("read whether a PR left"),
           ),
         exits: (q, now) =>
-          Effect.suspend(() => {
-            const since = Option.match(q.days, {
-              onNone: () => null,
-              onSome: (days) => now - days * DAY_MS,
-            });
-            const author = nullable(q.author);
-            const before = nullable(q.before);
-            const pr = nullable(q.pr);
-            return sql<ExitRow>`SELECT seq, trunk, pr, outcome, detail, summary, enqueued_at,
-                steps, head, at
-              FROM exits
-              WHERE (${author} IS NULL OR json_extract(summary, '$.author.login') = ${author})
-                AND (${q.outcomes.length} = 0
-                  OR outcome IN (SELECT value FROM json_each(${JSON.stringify(q.outcomes)})))
-                AND (${since} IS NULL OR at > ${since})
-                AND (${before} IS NULL OR seq < ${before})
-                AND (${pr} IS NULL OR pr = ${pr})
+          Effect.gen(function* () {
+            yield* naturals({ now, limit: q.limit });
+            if (Option.isSome(q.days)) yield* naturals({ days: q.days.value });
+            if (Option.isSome(q.before)) yield* integers({ before: q.before.value });
+            // Only the filters given, so `pr = ?` can use `exits_by_pr`.
+            const where = [sql`1 = 1`];
+            if (Option.isSome(q.author)) {
+              where.push(sql`json_extract(summary, '$.author.login') = ${q.author.value}`);
+            }
+            if (q.outcomes.length > 0) {
+              where.push(
+                sql`outcome IN (SELECT value FROM json_each(${JSON.stringify(q.outcomes)}))`,
+              );
+            }
+            if (Option.isSome(q.days)) where.push(sql`at > ${now - q.days.value * DAY_MS}`);
+            if (Option.isSome(q.before)) where.push(sql`seq < ${q.before.value}`);
+            if (Option.isSome(q.pr)) where.push(sql`pr = ${q.pr.value}`);
+            const rows = yield* sql<ExitRow>`SELECT seq, trunk, pr, outcome, detail, summary,
+                enqueued_at, steps, head, at
+              FROM exits WHERE ${sql.and(where)}
               ORDER BY seq DESC LIMIT ${q.limit}`;
-          }).pipe(
-            Effect.flatMap((rows) => Effect.forEach(rows, exitRecord)),
-            wrap("read exits"),
-          ),
+            return yield* Effect.forEach(rows, exitRecord);
+          }).pipe(wrap("read exits")),
         lastExits: (prs) =>
           sql<ExitRow>`SELECT seq, trunk, pr, outcome, detail, summary, enqueued_at, steps, head, at
             FROM exits
@@ -334,11 +360,12 @@ export class RepoStore extends Context.Service<
           ),
 
         setLabelHead: (pr, label, headSha) =>
-          sql`INSERT INTO label_heads (pr, label, head_sha) VALUES (${pr}, ${label}, ${headSha})
-            ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha`.pipe(
-            Effect.asVoid,
-            wrap("save label head"),
-          ),
+          Effect.gen(function* () {
+            yield* naturals({ pr });
+            yield* sql`INSERT INTO label_heads (pr, label, head_sha)
+              VALUES (${pr}, ${label}, ${headSha})
+              ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha`;
+          }).pipe(wrap("save label head")),
         labelHead: (pr, label) =>
           sql<{ head_sha: string }>`SELECT head_sha FROM label_heads
             WHERE pr = ${pr} AND label = ${label}`.pipe(

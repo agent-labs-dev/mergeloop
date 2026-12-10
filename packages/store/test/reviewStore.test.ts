@@ -11,7 +11,7 @@ import {
   type ReviewRecord,
   ReviewStore,
 } from "../src/ReviewStore.ts";
-import { DAY, exec, HOUR, Stores, T0 } from "./support.ts";
+import { DAY, exec, HOUR, Stores, T0, yieldingBetweenStatements } from "./support.ts";
 
 const STALE = 600_000;
 
@@ -691,6 +691,192 @@ describe("ReviewStore", () => {
         [3, "c"],
       ]);
       expect(yield* store.latestReviews([])).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // A claim is one statement: whatever runs between a caller's statements, it returns the row
+  // it wrote. The reviewer's interleaving: a release and a second worker's claim between a
+  // claim's `UPDATE` and its read-back gave both workers the same fence.
+  it.effect("aClaimReturnsTheRowItWroteWhateverRunsBetweenStatements", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const [first, second] = yield* yieldingBetweenStatements(
+        Effect.all(
+          [
+            store.claimReview(STALE, T0),
+            Effect.andThen(store.releaseReviews(T0), store.claimReview(STALE, T0)),
+          ],
+          { concurrency: "unbounded" },
+        ),
+      );
+      const [a, b] = [get(first), get(second)];
+      expect([a.status, b.status]).toEqual(["running", "running"]);
+      expect(a.claim).not.toBe(b.claim);
+      // Only the latest fence writes.
+      const [stale, fresh] = a.claim < b.claim ? [a, b] : [b, a];
+      expect(yield* store.finishReview(r.id, stale.claim, done("approved"), T0)).toBe(false);
+      expect(yield* store.finishReview(r.id, fresh.claim, done("approved"), T0)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aQuestionClaimReturnsTheRowItWroteWhateverRunsBetweenStatements", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(8, "bbb", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, claim, asksDone(), T0);
+      yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      const [first, second] = yield* yieldingBetweenStatements(
+        Effect.all(
+          [
+            store.claimQuestion(STALE, T0),
+            Effect.andThen(store.releaseReviews(T0), store.claimQuestion(STALE, T0)),
+          ],
+          { concurrency: "unbounded" },
+        ),
+      );
+      const [[a], [b]] = [get(first), get(second)];
+      expect(a.claim).not.toBe(b.claim);
+      const [stale, fresh] = a.claim < b.claim ? [a, b] : [b, a];
+      expect(yield* store.answerQuestion(r.id, stale.claim, "q1", { answer: "x" }, T0)).toBe(false);
+      expect(yield* store.answerQuestion(r.id, fresh.claim, "q1", { answer: "y" }, T0)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aReadIsNeverTornBetweenAReviewAndItsQuestions", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(8, "bbb", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, claim, asksDone(), T0);
+      const [read] = yield* yieldingBetweenStatements(
+        Effect.all([store.review(r.id), store.addQuestion(r.id, "f1", "why?", "mona", T0 + 5)], {
+          concurrency: "unbounded",
+        }),
+      );
+      // Its questions are those of the row as read: none and the old `updated_at`, or both new.
+      const seen = get(read);
+      expect(seen.questions.length === 0).toBe(seen.updatedAt === "2026-12-08T12:00:00.000Z");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // A Worker's clock stands still within a step: "as old as" the cutoff is old enough.
+
+  it.effect("aStaleOfZeroReclaimsAtTheSameInstant", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const first = get(yield* store.claimReview(STALE, T0));
+      expect(yield* store.claimReview(STALE, T0)).toEqual(Option.none());
+      const again = get(yield* store.claimReview(0, T0));
+      expect([again.id, again.attempts, again.claim]).toEqual([r.id, 1, first.claim + 1]);
+
+      yield* store.finishReview(r.id, again.claim, asksDone(), T0);
+      yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      get(yield* store.claimQuestion(STALE, T0));
+      expect(yield* store.claimQuestion(STALE, T0)).toEqual(Option.none());
+      expect(Option.isSome(yield* store.claimQuestion(0, T0))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("questionsAskedInTheSameMillisecondAreTakenInTheOrderAsked", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const ids: Array<number> = [];
+      for (const [pr, head] of [
+        [7, "aaa"],
+        [8, "bbb"],
+      ] as const) {
+        const r = yield* store.startReview(pr, head, Option.none(), Option.none(), T0);
+        const { claim } = get(yield* store.claimReview(STALE, T0));
+        yield* store.finishReview(r.id, claim, asksDone(), T0);
+        ids.push(r.id);
+      }
+      const [older, newer] = ids as [number, number];
+      // The newer review is asked first: `updated_at` ties, and the review id would win.
+      yield* store.addQuestion(newer, "f1", "first", "mona", T0);
+      yield* store.addQuestion(older, "f1", "second", "mona", T0);
+      const [taken, q] = get(yield* store.claimQuestion(STALE, T0));
+      expect([taken.id, q.question]).toEqual([newer, "first"]);
+      const [next] = get(yield* store.claimQuestion(STALE, T0));
+      expect(next.id).toBe(older);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aRetryAfterZeroIsDueAtOnce", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      let { claim } = get(yield* store.claimReview(STALE, T0));
+      yield* store.retryReview(r.id, claim, "broke", 0, T0);
+      ({ claim } = get(yield* store.claimReview(STALE, T0)));
+      yield* store.retryReview(r.id, claim, "broke", 1, T0);
+      expect(yield* store.claimReview(STALE, T0)).toEqual(Option.none());
+      expect(Option.isSome(yield* store.claimReview(STALE, T0 + 1))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aNudgeAtTheSameInstantIsStillOnce", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, claim, asksDone(), T0);
+      expect(yield* store.nudgeReview(r.id, T0)).toBe(true);
+      expect(yield* store.nudgeReview(r.id, T0)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aQuestionForAMissingReviewIsRefused", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      expect((yield* Effect.flip(store.addQuestion(999, "f1", "why?", "mona", T0))).message).toBe(
+        "no review 999",
+      );
+      // The foreign key holds as well, for a write that goes round the store.
+      const refused = yield* Effect.flip(
+        exec(
+          "INSERT INTO review_questions (review, position, id, finding, question, asked_by) VALUES (999, 1, 'q1', 'f', 'q', 'b')",
+        ),
+      );
+      expect(refused.reason._tag).toBe("ConstraintError");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("findingsPastTheSizeLimitAreRefusedBeforeTheyAreWritten", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "aaa", Option.none(), Option.none(), T0);
+      const { claim } = get(yield* store.claimReview(STALE, T0));
+      // Uncapped evidence, across a review's findings.
+      const big = (id: string) =>
+        judged(id, false, {
+          evidence: { command: "t", output: "o".repeat(2_000_000), patch: "p".repeat(1_000_000) },
+        });
+      const findings = [big("f1"), big("f2"), big("f3")];
+      const e = yield* Effect.flip(store.finishReview(r.id, claim, done("changes", findings), T0));
+      expect([e._tag, e.table]).toEqual(["StoreError", "reviews"]);
+      expect(e.bytes).toBeGreaterThan(8_000_000);
+      // Nothing was written: the claim still holds.
+      expect(get(yield* store.review(r.id)).status).toBe("running");
+      expect(yield* store.finishReview(r.id, claim, done("changes", [big("f1")]), T0)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aNegativeOrFractionalArgumentIsRefused", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      for (const refused of [
+        store.reviewsOf(7, -1),
+        store.claimReview(1.5, T0),
+        store.claimQuestion(STALE, -T0),
+        store.retryReview(1, 0, "e", -5, T0),
+        store.reviewsSince(0.5, T0),
+      ]) {
+        const e = yield* Effect.flip(refused);
+        expect([e._tag, e.message]).toEqual(["StoreError", expect.stringContaining("integer")]);
+      }
     }).pipe(Effect.provide(Stores)),
   );
 });

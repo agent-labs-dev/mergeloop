@@ -42,4 +42,24 @@ describe("Migrations", () => {
       expect(REPO_STORE_DDL.length).toBeGreaterThan(0);
     }).pipe(Effect.provide(Sqlite)),
   );
+
+  it.effect("turnForeignKeysOnWhereTheyWereOff", () =>
+    Effect.gen(function* () {
+      yield* exec("PRAGMA foreign_keys = OFF");
+      yield* migrate;
+      const [row] = (yield* exec("PRAGMA foreign_keys")) as ReadonlyArray<{ foreign_keys: number }>;
+      expect(row?.foreign_keys).toBe(1);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("leaveTheRepoRowInPlace", () =>
+    Effect.gen(function* () {
+      yield* migrate;
+      yield* migrate;
+      const rows = (yield* exec("SELECT id, changes, pruned_below FROM gh_repo")) as ReadonlyArray<
+        Record<string, number>
+      >;
+      expect(rows.map((r) => ({ ...r }))).toEqual([{ id: 1, changes: 0, pruned_below: 0 }]);
+    }).pipe(Effect.provide(Sqlite)),
+  );
 });

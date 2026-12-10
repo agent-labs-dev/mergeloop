@@ -4,15 +4,15 @@
 //
 // Each reads the first line that, trimmed as Rust trims, starts with its marker, and takes the
 // rest of that line, trimmed. Differs from the Rust on purpose: the value is made keepable (a NUL
-// becomes U+FFFD) and cut to `MAX_MARKER_VALUE` characters, where the Rust keeps it whole.
-import { keepable, Str } from "@mergeloop/core";
+// becomes U+FFFD) and cut to `MAX_MARKER_VALUE` bytes, where the Rust keeps it whole.
+import { Str } from "@mergeloop/core";
 import * as Option from "effect/Option";
 
 export const GIVE_UP = "MERGEPATROL_GIVE_UP:";
 export const RETITLE = "MERGEPATROL_RETITLE:";
 export const COMMIT = "MERGELOOP_COMMIT:";
 
-/** The most of a marker's value kept, in characters. */
+/** The most of a marker's value kept: 16 KiB, in bytes of UTF-8. */
 export const MAX_MARKER_VALUE = 16_384;
 
 /** The value after `marker` on the first line that starts with it, trimmed. */
@@ -24,7 +24,25 @@ const after = (marker: string, text: string): Option.Option<string> => {
   return Option.none();
 };
 
-const bounded = (value: string): string => [...keepable(value)].slice(0, MAX_MARKER_VALUE).join("");
+/** A character's size in UTF-8; a lone surrogate is written as U+FFFD, three bytes. */
+const width = (c: number): number => (c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4);
+
+/**
+ * What an agent's answer keeps of any one value: a NUL as U+FFFD, and at most `MAX_MARKER_VALUE`
+ * bytes of UTF-8, cut between characters. It reads only as far as it keeps.
+ */
+export const bounded = (value: string): string => {
+  const kept: Array<string> = [];
+  let bytes = 0;
+  for (const ch of value) {
+    const c = ch === "\u0000" ? "\uFFFD" : ch;
+    const w = width(c.codePointAt(0) as number);
+    if (bytes + w > MAX_MARKER_VALUE) break;
+    bytes += w;
+    kept.push(c);
+  }
+  return kept.join("");
+};
 
 /** The reason the agent gave up, if its answer says it did: empty when it gave none. */
 export const gaveUp = (text: string): Option.Option<string> =>

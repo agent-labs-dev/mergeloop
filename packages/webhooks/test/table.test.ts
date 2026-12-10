@@ -5,7 +5,7 @@
 
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
-import { MAX_SUITE_PRS, readPayload } from "../src/payload.ts";
+import { CAPS, MAX_SUITE_PRS, readPayload } from "../src/payload.ts";
 import { configAfterPush, PUSH_COMMITS_CAP, plan, TABLE } from "../src/table.ts";
 import rust from "./fixtures/rust-table.json" with { type: "json" };
 import cases from "./fixtures/table-cases.json" with { type: "json" };
@@ -199,6 +199,48 @@ describe("the event table, against the Rust", () => {
     const C = '".mergeloop/mergeloop.yml"';
     expect(push(`"commits":[{"added":[${C}]}],"commits":[]`).configTouches).toEqual([null, null]);
     expect(configAfterPush(push(`"commits":[{"added":[${C}],"removed":[${C}]}]`))).toBe(true);
+  });
+
+  // Mutation pass: a suite of exactly `MAX_SUITE_PRS` PRs has each marked.
+  it("aSuiteOfExactlyItsCapHasEachMarked", () => {
+    const prs = Array.from({ length: MAX_SUITE_PRS }, (_, i) => `{"number":${i + 1}}`).join(",");
+    const p = plan(
+      "check_suite",
+      of(`{"action":"completed",${BASE7},"check_suite":{"head_sha":"s","pull_requests":[${prs}]}}`),
+    );
+    expect(Option.getOrThrow(p.door).changes.filter((c) => c.kind === "pr").length).toBe(
+      MAX_SUITE_PRS,
+    );
+  });
+
+  // Mutation pass: a label and a ref just under their caps, every character escaped, are read.
+  it("aLabelAndARefJustUnderTheirCapsAreRead", () => {
+    // `\u0041` is 6 bytes as written: as many as fit, then plain letters to the cap.
+    const escaped = (cap: number) =>
+      `${"\\u0041".repeat(Math.floor(cap / 6))}${"B".repeat(cap % 6)}`;
+    const text = (cap: number) => `${"A".repeat(Math.floor(cap / 6))}${"B".repeat(cap % 6)}`;
+    const label = escaped(CAPS.label);
+    const labeled = plan(
+      "pull_request",
+      of(
+        `{"action":"labeled",${BASE7},"pull_request":{"number":3,"state":"open"},"label":{"name":"${label}"}}`,
+      ),
+    );
+    expect(Option.getOrThrow(Option.getOrThrow(labeled.door).labeled).label).toBe(text(CAPS.label));
+    const refPrefix = "refs/heads/";
+    const branch = escaped(CAPS.ref - refPrefix.length);
+    const pushed = plan("push", of(`{"ref":"${refPrefix}${branch}",${BASE7},"commits":[]}`));
+    expect(Option.getOrThrow(pushed.door).changes).toEqual([
+      { kind: "value", key: `ref:${text(CAPS.ref - refPrefix.length)}` },
+    ]);
+    // One byte more is past the cap: no label, no ref.
+    const over = plan(
+      "pull_request",
+      of(
+        `{"action":"labeled",${BASE7},"pull_request":{"number":3,"state":"open"},"label":{"name":"${label}B"}}`,
+      ),
+    );
+    expect(Option.getOrThrow(over.door).labeled).toEqual(Option.none());
   });
 
   // Mutation pass: a suite's first `MAX_SUITE_PRS` PRs are marked, no more.

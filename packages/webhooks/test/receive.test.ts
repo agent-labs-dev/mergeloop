@@ -481,6 +481,74 @@ describe("receive, not in the Rust", () => {
     }),
   );
 
+  // One deadline for all of it: a secret taking three seconds and a door taking three more pass
+  // it together, though each alone is within it.
+  it.effect("theDeadlineIsOneForEveryStep", () =>
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const knocked = yield* Deferred.make<void>();
+      const layer = Layer.mergeAll(
+        Layer.succeed(
+          WebhookSecret,
+          WebhookSecret.of({
+            get: Effect.andThen(
+              Effect.andThen(Deferred.succeed(read, undefined), Effect.sleep("3 seconds")),
+              Effect.succeed(Option.some(Redacted.make(SECRET))),
+            ),
+          }),
+        ),
+        Layer.succeed(
+          QueueDoor,
+          QueueDoor.of({
+            deliver: () =>
+              Effect.andThen(Deferred.succeed(knocked, undefined), Effect.sleep("3 seconds")),
+          }),
+        ),
+        recordingRereads().layer,
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("pull_request", DELIVERY).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(read);
+      yield* TestClock.adjust("3 seconds");
+      yield* Deferred.await(knocked);
+      yield* TestClock.adjust("2 seconds");
+      expect(yield* Fiber.join(fiber)).toEqual({
+        _tag: "Unavailable",
+        status: 503,
+        what: "budget",
+      });
+    }),
+  );
+
+  // At the deadline the work still running is interrupted, not left to run on.
+  it.effect("theWorkIsInterruptedAtTheDeadline", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const layer = Layer.mergeAll(
+        Layer.succeed(
+          QueueDoor,
+          QueueDoor.of({
+            deliver: () =>
+              Effect.andThen(Deferred.succeed(entered, undefined), Effect.never).pipe(
+                Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+              ),
+          }),
+        ),
+        recordingRereads().layer,
+        WebhookSecret.layerOf(Option.some(SECRET)),
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("pull_request", DELIVERY).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(BUDGET);
+      expect((yield* Fiber.join(fiber)).status).toBe(503);
+      yield* Deferred.await(interrupted);
+    }),
+  );
+
   // A repository nothing knows of is heard as any other.
   it.effect("anUnknownRepositoryIsHeard", () => {
     const { door, layer } = world();

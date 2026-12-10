@@ -9,13 +9,19 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
-import { REMAINING_CAP, type Swept } from "./Sessions.ts";
+import { TABLES, type Table } from "./internal.ts";
+import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
 
 /** How long history is kept: 13 months, past the dashboard's longest window of 90 days. */
 export const RETENTION_MS = 396 * DAY_MS;
 
-/** The projection tables, each keyed by installation and repository. */
-const PROJECTIONS = ["exits", "events", "review_facts", "lane_views", "lane_entries"] as const;
+/**
+ * The projection tables: every table keyed by installation and repository but `repos` itself,
+ * read from the table spec, so a new one cannot be left out of what keeps a `repos` row.
+ */
+export const PROJECTIONS: ReadonlyArray<Table> = (Object.keys(TABLES) as Array<Table>).filter(
+  (t) => t !== "repos" && "installation_id" in TABLES[t] && "repo_id" in TABLES[t],
+);
 
 export class Retention extends Context.Service<
   Retention,
@@ -30,13 +36,18 @@ export class Retention extends Context.Service<
     readonly prune: (now: number, limit: number) => Effect.Effect<Swept, StoreError>;
     /**
      * The App was uninstalled from the installation: deletes, up to `limit` rows of each table
-     * a call, its secrets, settings, seats, fair-use records and its account, and retires its
-     * live repositories at `now`. Call again while `remaining` is not 0.
+     * a call, its secrets, settings, fair-use records and its account, and retires its live
+     * repositories at `now`. Call again while `remaining` is not 0.
      *
-     * Kept on purpose: its billing row, which Stripe's subscription owns and a refund or the last
-     * invoice still reads, until the subscription ends; and its history and former repositories,
-     * which `prune` deletes `RETENTION_MS` after `now`, as for any repository gone. A sign-in to
-     * the installation again within that time finds its history.
+     * Trusts its caller entirely, as `Workspaces.setEnabled` does: the caller has verified
+     * GitHub's signature on the `installation` webhook that said so. Nothing here can tell.
+     *
+     * Kept on purpose: its billing row and its seats, which its Stripe subscription owns. The
+     * Rust deletes nothing on an uninstall (`crates/web/src/webhook.rs` only logs it), so the
+     * billing sync goes on seeing seats and quantity agree until Stripe ends the subscription.
+     * And its history and former repositories, which `prune` deletes `RETENTION_MS` after `now`,
+     * as for any repository gone. Nothing reads them in that time: installing the App again
+     * makes a new installation, with a new id, that does not find them.
      */
     readonly forgetInstallation: (
       installationId: number,
@@ -58,7 +69,8 @@ export class Retention extends Context.Service<
       return Retention.of({
         prune: (now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ now, limit });
+            yield* naturals({ now });
+            yield* sweepSize(limit);
             const cut = now - RETENTION_MS;
             const gone = sql`SELECT installation_id, repo_id FROM repos WHERE gone_at < ${cut}`;
             const ofGone = (table: string, key: string) =>
@@ -118,7 +130,8 @@ export class Retention extends Context.Service<
           }).pipe(wrap("prune history")),
         forgetInstallation: (installationId, now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ installationId, now, limit });
+            yield* naturals({ installationId, now });
+            yield* sweepSize(limit);
             const scope = `installation:${installationId}`;
             const chunk = (table: string, where: Statement.Fragment) =>
               sql<{ n: number }>`DELETE FROM ${sql.literal(table)} WHERE rowid IN
@@ -128,7 +141,6 @@ export class Retention extends Context.Service<
             const results = yield* batch.run([
               chunk("secrets", sql`scope = ${scope}`),
               chunk("workspace_settings", mine),
-              chunk("seats", mine),
               chunk("fair_use", mine),
               chunk("workspaces", mine),
               sql<{ n: number }>`UPDATE repos SET gone_at = ${now} WHERE rowid IN
@@ -137,13 +149,13 @@ export class Retention extends Context.Service<
               sql<{ n: number }>`SELECT min(
                 ${due(sql`FROM secrets WHERE scope = ${scope}`)}
                 + ${due(sql`FROM workspace_settings WHERE ${mine}`)}
-                + ${due(sql`FROM seats WHERE ${mine}`)} + ${due(sql`FROM fair_use WHERE ${mine}`)}
+                + ${due(sql`FROM fair_use WHERE ${mine}`)}
                 + ${due(sql`FROM workspaces WHERE ${mine}`)}
                 + ${due(sql`FROM repos WHERE ${mine} AND gone_at IS NULL`)}, ${REMAINING_CAP}) AS n`,
             ]);
-            const left = results[6];
+            const left = results[5];
             let deleted = 0;
-            for (const r of results.slice(0, 6)) deleted += r.length;
+            for (const r of results.slice(0, 5)) deleted += r.length;
             return { deleted, remaining: left[0]?.n ?? 0 };
           }).pipe(wrap("forget installation")),
       });

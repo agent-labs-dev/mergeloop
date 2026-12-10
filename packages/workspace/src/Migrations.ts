@@ -206,6 +206,9 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX exits_by_at ON exits (installation_id, at)",
   "CREATE INDEX exits_by_pr ON exits (installation_id, repo_id, pr)",
   "CREATE INDEX exits_by_author ON exits (installation_id, author_login, at)",
+  // `History` names the next four by `INDEXED BY`, as do `exit_steps_by_step` and
+  // `review_facts_by_created` below: a migration that renames or drops one ships before the code
+  // that names it stops naming it, or every statement naming it fails.
   // Each group's durations in order, for the percentiles: every exit, every repo's, every author's.
   "CREATE INDEX exits_merged ON exits (installation_id, outcome, duration_secs, at)",
   "CREATE INDEX exits_merged_by_repo ON exits (installation_id, outcome, repo_id, duration_secs, at)",

@@ -10,8 +10,8 @@
 //   stored one; an equal one changes nothing; a deleted lane is a tombstone with its own version.
 // - A row is accepted only for an installation that has a `repos` row of its repository, live
 //   or former, so a write still draining after a transfer lands with the installation that made
-//   it. Any other row is refused with `retry: true`: not yet, as the repository's row is written
-//   first, never "never".
+//   it. Any other row is refused with `retry: true`: perhaps not yet, perhaps never (a pruned or
+//   unknown repository), so the writer bounds its retries.
 import { Lane, Review, ReviewStatus, Spend, Steps } from "@mergeloop/core";
 import { type StoreError, wrap } from "@mergeloop/store/errors";
 import { bit, naturals, utf8Bytes } from "@mergeloop/store/internal";
@@ -104,8 +104,10 @@ export interface ReviewRow extends Keyed {
 export type ProjectionRow = EventRow | ExitRow | LaneRow | ReviewRow;
 
 /**
- * A row `apply` would not write, by its index in the rows given, and why. `retry`: it may land
- * later (its repository is not known in its installation yet); otherwise it never will.
+ * A row `apply` would not write, by its index in the rows given, and why. `retry`: its
+ * repository is not known in its installation, which may change (the repository's row is
+ * written later), or may never (the row was pruned, or never existed): the writer bounds its
+ * retries. Otherwise it never will land.
  */
 export interface Refused {
   readonly index: number;
@@ -136,11 +138,15 @@ interface Encoded {
   readonly json: string;
 }
 
-/** A lane's encoding: its header, and its entries as `[position, entry]` JSON. */
+/**
+ * A lane's encoding: its header, its entries as `[position, entry]` JSON, and the token that names
+ * this write in `lane_views.writer`.
+ */
 interface EncodedLane {
   readonly row: LaneRow;
   readonly header: string | null;
   readonly entries: ReadonlyArray<string>;
+  readonly writer: string;
 }
 
 /** Fails with the reason unless `json`, as one bound value with its brackets, fits. */
@@ -242,22 +248,23 @@ const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string
       }
       case "Lane": {
         yield* ids({ version: row.version, at: row.at });
+        const writer = crypto.randomUUID();
         if (Option.isNone(row.lane)) {
-          yield* reason(fits("lane_views", { trunk: row.trunk, header: null, writer: "" }));
-          return { row, header: null, entries: [] };
+          yield* reason(fits("lane_views", { trunk: row.trunk, header: null, writer }));
+          return { row, header: null, entries: [], writer };
         }
         const { entries, ...header } = (yield* laneObject(row.lane.value)) as {
           entries: ReadonlyArray<unknown>;
         };
         const headerJson = JSON.stringify(header);
-        yield* reason(fits("lane_views", { trunk: row.trunk, header: headerJson, writer: "" }));
+        yield* reason(fits("lane_views", { trunk: row.trunk, header: headerJson, writer }));
         const encoded: Array<string> = [];
         for (const [position, entry] of entries.entries()) {
           const json = JSON.stringify([position, entry]);
           yield* reason(fits("lane_entries", { trunk: row.trunk, entry: json }));
           encoded.push(yield* bindable(json, "lane entry"));
         }
-        return { row, header: headerJson, entries: encoded };
+        return { row, header: headerJson, entries: encoded, writer };
       }
       case "Review": {
         yield* ids({ reviewId: row.reviewId, number: row.number, version: row.version });
@@ -312,26 +319,37 @@ export const BATCH_BYTES = 8 * 1024 * 1024;
 interface Unit {
   readonly statements: ReadonlyArray<Statement.Statement<object>>;
   readonly bytes: number;
+  /** The rows it writes, by index, each with its `installation/repo`. */
+  readonly rows: ReadonlyArray<{ readonly index: number; readonly pair: string }>;
+}
+
+/** One batch: its statements, and the rows they write. */
+interface Run {
+  readonly statements: Array<Statement.Statement<object>>;
+  readonly rows: Array<{ readonly index: number; readonly pair: string }>;
 }
 
 /** Units packed into batches of at most `BATCH_STATEMENTS` and `BATCH_BYTES`; a larger unit alone. */
-const batches = (units: ReadonlyArray<Unit>): Array<Array<Statement.Statement<object>>> => {
-  const out: Array<Array<Statement.Statement<object>>> = [];
-  let run: Array<Statement.Statement<object>> = [];
+const batches = (units: ReadonlyArray<Unit>): Array<Run> => {
+  const out: Array<Run> = [];
+  let run: Run = { statements: [], rows: [] };
   let bytes = 0;
   for (const u of units) {
     if (
-      run.length > 0 &&
-      (run.length + u.statements.length > BATCH_STATEMENTS || bytes + u.bytes > BATCH_BYTES)
+      run.statements.length > 0 &&
+      // One statement more: the check of the batch's repositories.
+      (run.statements.length + u.statements.length + 1 > BATCH_STATEMENTS ||
+        bytes + u.bytes > BATCH_BYTES)
     ) {
       out.push(run);
-      run = [];
+      run = { statements: [], rows: [] };
       bytes = 0;
     }
-    run.push(...u.statements);
+    run.statements.push(...u.statements);
+    run.rows.push(...u.rows);
     bytes += u.bytes;
   }
-  if (run.length > 0) out.push(run);
+  if (run.statements.length > 0) out.push(run);
   return out;
 };
 
@@ -365,18 +383,22 @@ export class Projection extends Context.Service<
         WHERE r.installation_id = json_extract(value, '$[0]')
           AND r.repo_id = json_extract(value, '$[1]'))`);
 
-      const laneUnit = (l: EncodedLane): Unit => {
+      const laneUnit = (index: number, l: EncodedLane): Unit => {
         const { installationId, repoId, trunk, version, at } = l.row;
-        const token = crypto.randomUUID();
+        const token = l.writer;
         const key = sql`installation_id = ${installationId} AND repo_id = ${repoId}
           AND trunk = ${trunk}`;
         const entryChunks = chunks(l.entries);
         return {
           bytes: utf8Bytes(l.header ?? "") + entryChunks.reduce((n, c) => n + utf8Bytes(c), 0),
+          rows: [{ index, pair: `${installationId}/${repoId}` }],
           statements: [
-            // Lands, under this write's token, only with a higher version.
+            // Lands, under this write's token, only with a higher version, and only while its
+            // installation knows its repository, as every other projection's insert.
             sql`INSERT INTO lane_views (installation_id, repo_id, trunk, header, version, writer, at)
-              VALUES (${installationId}, ${repoId}, ${trunk}, ${l.header}, ${version}, ${token}, ${at})
+              SELECT ${installationId}, ${repoId}, ${trunk}, ${l.header}, ${version}, ${token}, ${at}
+              WHERE EXISTS (SELECT 1 FROM repos r
+                WHERE r.installation_id = ${installationId} AND r.repo_id = ${repoId})
               ON CONFLICT (installation_id, repo_id, trunk) DO UPDATE SET header = excluded.header,
                 version = excluded.version, writer = excluded.writer, at = excluded.at
               WHERE excluded.version > lane_views.version`,
@@ -421,27 +443,36 @@ export class Projection extends Context.Service<
                   json_extract(value, '$[1]') FROM json_each(${JSON.stringify(run)}))`;
               for (const f of found) knownPairs.add(`${f.installation_id}/${f.repo_id}`);
             }
-            const byKind: Record<Encoded["kind"], Array<string>> = {
+            type Row = { readonly index: number; readonly pair: string; readonly json: string };
+            const byKind: Record<Encoded["kind"], Array<Row>> = {
               events: [],
               exits: [],
               reviews: [],
             };
-            const lanes: Array<EncodedLane> = [];
+            const lanes: Array<{ index: number; lane: EncodedLane }> = [];
             for (const { index, e } of encoded) {
               const row = rows[index];
               if (row === undefined) continue;
-              if (!knownPairs.has(`${row.installationId}/${row.repoId}`)) {
+              const pair = `${row.installationId}/${row.repoId}`;
+              if (!knownPairs.has(pair)) {
                 refused.push({
                   index,
                   reason: `repository ${row.repoId} is not known in installation ${row.installationId}`,
                   retry: true,
                 });
-              } else if ("kind" in e) byKind[e.kind].push(e.json);
-              else lanes.push(e);
+              } else if ("kind" in e) byKind[e.kind].push({ index, pair, json: e.json });
+              else lanes.push({ index, lane: e });
             }
+            /** Runs of rows within `LIST_BYTES`, each as its JSON array and its rows. */
+            const runs = (list: ReadonlyArray<Row>) =>
+              chunksOf(list, (r) => utf8Bytes(r.json), LIST_BYTES).map((run) => ({
+                json: `[${run.map((r) => r.json).join(",")}]`,
+                rows: run.map(({ index, pair }) => ({ index, pair })),
+              }));
             const units: Array<Unit> = [
-              ...chunks(byKind.events).map((c) => ({
+              ...runs(byKind.events).map(({ json: c, rows }) => ({
                 bytes: utf8Bytes(c),
+                rows,
                 statements: [
                   sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message,
                       task, done, turns, cost_usd, model, effort)
@@ -450,8 +481,9 @@ export class Projection extends Context.Service<
                 ],
               })),
               // An exit, then the steps of the exit as it is stored: a replay's steps never.
-              ...chunks(byKind.exits).map((c) => ({
+              ...runs(byKind.exits).map(({ json: c, rows }) => ({
                 bytes: 2 * utf8Bytes(c),
+                rows,
                 statements: [
                   sql`INSERT INTO exits (installation_id, repo_id, seq, trunk, pr, outcome,
                       detail, summary, author_login, enqueued_at, duration_secs, steps, head, at)
@@ -469,9 +501,10 @@ export class Projection extends Context.Service<
                     ON CONFLICT DO NOTHING`,
                 ],
               })),
-              ...lanes.map(laneUnit),
-              ...chunks(byKind.reviews).map((c) => ({
+              ...lanes.map(({ index, lane }) => laneUnit(index, lane)),
+              ...runs(byKind.reviews).map(({ json: c, rows }) => ({
                 bytes: utf8Bytes(c),
+                rows,
                 statements: [
                   sql`INSERT INTO review_facts (installation_id, repo_id, review_id, number,
                       status, answered, waited_secs, findings, answers, created_at, version)
@@ -485,7 +518,30 @@ export class Projection extends Context.Service<
                 ],
               })),
             ];
-            for (const statements of batches(units)) yield* batch.run(statements);
+            // Each batch first reads which of its repositories are still known: in the batch's
+            // one transaction, what its inserts' own checks saw. A row whose repository went
+            // between the read above and the batch landed nothing, and is said so.
+            for (const run of batches(units)) {
+              const pairsOf = JSON.stringify(
+                [...new Set(run.rows.map((r) => r.pair))].map((p) => p.split("/").map(Number)),
+              );
+              const [stillKnown] = (yield* batch.run([
+                sql<{ pair: string }>`SELECT installation_id || '/' || repo_id AS pair FROM repos
+                  WHERE (installation_id, repo_id) IN (SELECT json_extract(value, '$[0]'),
+                    json_extract(value, '$[1]') FROM json_each(${pairsOf}))`,
+                ...run.statements,
+              ])) as unknown as [ReadonlyArray<{ pair: string }>];
+              const held = new Set(stillKnown.map((k) => k.pair));
+              for (const r of run.rows) {
+                if (!held.has(r.pair)) {
+                  refused.push({
+                    index: r.index,
+                    reason: `repository ${r.pair.split("/")[1]} was no longer known in installation ${r.pair.split("/")[0]} when written`,
+                    retry: true,
+                  });
+                }
+              }
+            }
             refused.sort((a, b) => a.index - b.index);
             return { applied: rows.length - refused.length, refused };
           }).pipe(wrap("apply projection")),

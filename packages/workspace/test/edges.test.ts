@@ -54,7 +54,9 @@ describe("windows", () => {
         ),
       ).toEqual([1]);
       expect((yield* h.stepStats(1, everything, 30, T0)).length).toBe(1);
-      expect((yield* h.spendStats(1, everything, 30, T0)).map((s) => s.turns)).toEqual([2]);
+      expect(
+        (yield* Effect.map(h.spendStats(1, everything, 30, T0), (g) => g.rows)).map((s) => s.turns),
+      ).toEqual([2]);
       // `at <= now - toDays`: that edge is in, a millisecond past it out.
       expect(
         (yield* Effect.map(h.exitStats(1, everything, 31, 30, T0), (g) => g.rows)).at(-1)?.merged,

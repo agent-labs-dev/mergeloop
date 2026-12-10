@@ -46,8 +46,10 @@ describe("History", () => {
         event(A, 5, 3, "fix", "9 turns", T0 - 40 * DAY),
       ]);
       // Rust listed the runs and the dashboard summed them; here they come summed.
-      expect(runs(yield* history.spendStats(1, everything, 30, T0))).toBe(4);
-      const onlyA = yield* history.spendStats(1, inRepo(A), 30, T0);
+      expect(
+        runs(yield* Effect.map(history.spendStats(1, everything, 30, T0), (g) => g.rows)),
+      ).toBe(4);
+      const onlyA = yield* Effect.map(history.spendStats(1, inRepo(A), 30, T0), (g) => g.rows);
       expect(onlyA.map((s) => [s.model, s.effort, s.task, s.runs, s.failed])).toEqual([
         [Option.some("claude-opus-5-5"), Option.some("high"), "fix", 2, 1],
         [Option.some("claude-opus-5-5"), Option.some("high"), "rebase", 1, 0],
@@ -57,11 +59,13 @@ describe("History", () => {
         [3, 0.5, 0],
       ]);
       // A run from before the job named its model: a group of its own, unpriced.
-      const b = yield* history.spendStats(1, inRepo(B), 30, T0);
+      const b = yield* Effect.map(history.spendStats(1, inRepo(B), 30, T0), (g) => g.rows);
       expect(b.map((s) => [s.model, s.task, s.runs, s.turns, s.costUsd, s.unpriced])).toEqual([
         [Option.none(), "fix", 1, 4, 0, 1],
       ]);
-      expect(yield* history.spendStats(2, everything, 30, T0)).toEqual([]);
+      expect(yield* Effect.map(history.spendStats(2, everything, 30, T0), (g) => g.rows)).toEqual(
+        [],
+      );
     }).pipe(Effect.provide(Services)),
   );
 
@@ -239,9 +243,14 @@ describe("History", () => {
       expect(yield* history.mergedByDay(1, byLogin("bob"), 2, now)).toEqual([0, 1]);
       expect(yield* history.stepStats(1, byLogin("nobody"), 30, now)).toEqual([]);
       expect((yield* history.stepStats(1, byLogin("ann"), 30, now)).length).toBe(5);
-      expect(runs(yield* history.spendStats(1, everything, 30, now))).toBe(3);
+      expect(
+        runs(yield* Effect.map(history.spendStats(1, everything, 30, now), (g) => g.rows)),
+      ).toBe(3);
       const turns = (slice: Slice) =>
-        Effect.map(history.spendStats(1, slice, 30, now), (s) => s.map((x) => [x.runs, x.turns]));
+        Effect.map(
+          Effect.map(history.spendStats(1, slice, 30, now), (g) => g.rows),
+          (s) => s.map((x) => [x.runs, x.turns]),
+        );
       expect(yield* turns(byLogin("ann"))).toEqual([[1, 2]]);
       expect(yield* turns(byLogin("bob"))).toEqual([[1, 4]]);
     }).pipe(Effect.provide(Services)),
@@ -284,7 +293,9 @@ describe("History", () => {
       ).toEqual([]);
       expect(yield* history.stepStats(1, everything, 30, T0)).toEqual([]);
       expect(yield* history.mergedByDay(1, everything, 0, T0)).toEqual([]);
-      expect(yield* history.spendStats(1, everything, 30, T0)).toEqual([]);
+      expect(yield* Effect.map(history.spendStats(1, everything, 30, T0), (g) => g.rows)).toEqual(
+        [],
+      );
 
       yield* (yield* Projection).apply([
         exit(A, 1, 1, "merged", {

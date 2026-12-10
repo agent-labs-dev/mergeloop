@@ -82,6 +82,17 @@ export interface Swept {
 /** How far a sweep counts what is still due. */
 export const REMAINING_CAP = 10_000;
 
+/**
+ * Refuses a sweep's `limit` below 1: a sweep that may delete nothing never ends a caller's
+ * `while (remaining > 0)`.
+ */
+export const sweepSize = (limit: number): Effect.Effect<void, StoreError> =>
+  Effect.flatMap(naturals({ limit }), () =>
+    limit < 1
+      ? Effect.fail(new StoreError({ message: `a sweep of ${limit}: at least 1` }))
+      : Effect.void,
+  );
+
 /** What `deleteExpired` deleted, of each kind. `deleted` is their sum. */
 export interface SweptSessions extends Swept {
   readonly sessions: number;
@@ -270,6 +281,21 @@ export class Sessions extends Context.Service<
           }
           yield* recordFits("sessions", sessionRecord(tokenHash, s));
         });
+      /** As `checked`, for an update: it writes no kind, login or avatar, so those count at their caps. */
+      const checkedUpdate = (tokenHash: string, s: Session) =>
+        Effect.gen(function* () {
+          yield* naturals({ expiresAt: s.expiresAt, checkedAt: s.checkedAt });
+          if (s.kind._tag === "User") {
+            for (const i of s.kind.installations) yield* naturals({ installation: i });
+          }
+          const {
+            kind: _kind,
+            login: _login,
+            avatar_url: _avatar,
+            ...written
+          } = sessionRecord(tokenHash, s);
+          yield* recordFits("sessions", written);
+        });
       const taken = <R, A>(
         rows: ReadonlyArray<R>,
         now: number,
@@ -307,7 +333,8 @@ export class Sessions extends Context.Service<
           ),
         deleteExpired: (now, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ now, limit });
+            yield* naturals({ now });
+            yield* sweepSize(limit);
             const codes = sql`SELECT rowid FROM login_codes WHERE expires_at <= ${now} LIMIT ${limit}`;
             const asks = sql`SELECT rowid FROM consents WHERE expires_at <= ${now} LIMIT ${limit}`;
             // The sessions of the codes and requests first, while those still name them.
@@ -354,7 +381,7 @@ export class Sessions extends Context.Service<
           }).pipe(wrap("claim session check")),
         update: (tokenHash, s) =>
           Effect.gen(function* () {
-            yield* checked(tokenHash, s);
+            yield* checkedUpdate(tokenHash, s);
             const installations =
               s.kind._tag === "User" ? JSON.stringify(s.kind.installations) : "[]";
             const [nonce, ciphertext] = github(s);

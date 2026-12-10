@@ -11,7 +11,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
 import { recordFits } from "./internal.ts";
-import { REMAINING_CAP, type Swept } from "./Sessions.ts";
+import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
 import { type Page, pageSize } from "./Workspaces.ts";
 
 /** A workspace's Stripe subscription, as Stripe last told. */
@@ -229,7 +229,8 @@ export class Billing extends Context.Service<
           ),
         pruneFairUse: (before, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ before, limit });
+            yield* naturals({ before });
+            yield* sweepSize(limit);
             const [gone, left] = yield* batch.run([
               sql<{ at: number }>`DELETE FROM fair_use WHERE rowid IN
                 (SELECT rowid FROM fair_use WHERE at < ${before} LIMIT ${limit}) RETURNING at`,

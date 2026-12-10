@@ -332,6 +332,9 @@ export const reviewStats = (reviews: ReadonlyArray<ReviewFact>, days: number): R
  */
 export const MAX_GROUPS = 200;
 
+/** The most days `mergedByDay` counts: what `Retention` keeps, and a little more. */
+export const MAX_DAYS = 400;
+
 /** Groups, the largest `MAX_GROUPS` of them; `truncated` when there were more. */
 export interface Grouped<A> {
   readonly rows: ReadonlyArray<A>;
@@ -387,7 +390,10 @@ export class History extends Context.Service<
       query: ExitQuery,
       now: number,
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
-    /** Each PR's last exit from the repo's queue in the installation, of those that left, by PR. */
+    /**
+     * Each PR's last exit from the repo's queue in the installation, of those that left, by PR.
+     * Bounded by its input: one row a PR at most, and `prs` within `LIST_BYTES`.
+     */
     readonly lastExits: (
       installationId: number,
       repoId: number,
@@ -443,13 +449,15 @@ export class History extends Context.Service<
      * The agent runs of the last `days`, summed per model, effort and task: what Rust's
      * `spends` gave the dashboard's `llm_stats` to sum, summed here. With an author, only the
      * runs on PRs that left the queue: a PR's author is known from its exit. One statement.
+     * Models and efforts are the jobs' own words: the `MAX_GROUPS` groups with the most runs,
+     * `truncated` when there were more.
      */
     readonly spendStats: (
       installationId: number,
       slice: Slice,
       days: number,
       now: number,
-    ) => Effect.Effect<ReadonlyArray<SpendStats>, StoreError>;
+    ) => Effect.Effect<Grouped<SpendStats>, StoreError>;
     /**
      * The installation's lanes of live repos, by repo name and trunk, up to `limit` (at most
      * `MAX_LANES`) after `after`: each header and its entries from one batch.
@@ -493,20 +501,35 @@ export class History extends Context.Service<
       const sql = yield* SqlClient.SqlClient;
       const batch = yield* Batch;
 
-      /** The slice, on alias `e`, within the installation; and its author, if `authored`. */
-      const sliced = (installationId: number, slice: Slice, authored = true) =>
+      /**
+       * The slice, on alias `e`, within the installation; and its author, if `authored`. `within`
+       * is a list bound once per statement, as the CTE `within_ids` that `with` starts it with:
+       * a statement that reads the slice several times binds the list once.
+       */
+      const sliced = (
+        installationId: number,
+        slice: Slice,
+        o: { readonly authored?: boolean; readonly within?: boolean } = {},
+      ) =>
         Effect.gen(function* () {
           yield* naturals({ installationId });
           const where: Array<Statement.Fragment> = [sql`e.installation_id = ${installationId}`];
           if (Option.isSome(slice.repoId)) where.push(sql`e.repo_id = ${slice.repoId.value}`);
-          if (Option.isSome(slice.within)) {
-            const json = yield* boundedList("repos", slice.within.value);
-            where.push(sql`e.repo_id IN (SELECT value FROM json_each(${json}))`);
-          }
-          if (authored && Option.isSome(slice.author)) {
+          const within = o.within !== false && Option.isSome(slice.within);
+          const json = Option.isSome(slice.within)
+            ? yield* boundedList("repos", slice.within.value)
+            : "[]";
+          if (within) where.push(sql`e.repo_id IN (SELECT id FROM within_ids)`);
+          if (o.authored !== false && Option.isSome(slice.author)) {
             where.push(sql`e.author_login = ${slice.author.value}`);
           }
-          return sql.and(where);
+          const cte = sql`within_ids AS (SELECT value AS id FROM json_each(${within ? json : "[]"}))`;
+          return {
+            where: sql.and(where),
+            /** `WITH within_ids …`, then `more` CTEs: what starts every statement of the slice. */
+            with: (...more: ReadonlyArray<Statement.Fragment>) =>
+              sql`WITH ${sql.join(", ", false)([cte, ...more])}`,
+          };
         });
 
       /**
@@ -515,7 +538,7 @@ export class History extends Context.Service<
        * `FROM … WHERE …` over the values, `value` their column; it names the index that holds the
        * group's values in order (`INDEXED BY`), or SQLite reads the window by time for each rank.
        */
-      const ranks = (from: Statement.Fragment, value: string) => {
+      const ranks = (head: Statement.Fragment, from: Statement.Fragment, value: string) => {
         const v = sql.literal(value);
         const pos = (p: number) => sql.literal(`${p} * (count(*) - 1)`);
         const floor = (p: number) => sql`(SELECT CAST(${pos(p)} AS INTEGER) ${from})`;
@@ -523,7 +546,7 @@ export class History extends Context.Service<
           sql`(SELECT CAST(${pos(p)} AS INTEGER) + (${pos(p)} > CAST(${pos(p)} AS INTEGER)) ${from})`;
         const at = (offset: Statement.Fragment) =>
           sql`(SELECT ${v} ${from} ORDER BY ${v} LIMIT 1 OFFSET ${offset})`;
-        return sql<Ranks>`SELECT (SELECT count(*) ${from}) AS n,
+        return sql<Ranks>`${head} SELECT (SELECT count(*) ${from}) AS n,
           ${at(floor(0.5))} AS lo50, ${at(ceil(0.5))} AS hi50,
           ${at(floor(0.95))} AS lo95, ${at(ceil(0.95))} AS hi95`;
       };
@@ -538,9 +561,10 @@ export class History extends Context.Service<
 
       /**
        * Reads `groups` (its first `MAX_GROUPS + 1` rows, the largest first), then, in one batch,
-       * `groups` again, each group's `rank` statement and `extra`: one snapshot, as long as the
-       * groups read first are the batch's. Three tries, then a failure, rather than numbers
-       * from different moments.
+       * `groups` again, each group's `rank` statement and `extra`: one snapshot, as long as every
+       * one of the first `MAX_GROUPS` groups the batch returns had its ranks read in it, by key;
+       * their order may change. Otherwise it reads again with the batch's groups: three tries,
+       * then a failure, rather than numbers from different moments.
        */
       const snapshot = <G extends { readonly g: string | number }>(
         groups: Statement.Statement<G>,
@@ -548,23 +572,27 @@ export class History extends Context.Service<
         extra: ReadonlyArray<Statement.Statement<object>>,
       ) =>
         Effect.gen(function* () {
+          let wanted: ReadonlyArray<G> = (yield* groups).slice(0, MAX_GROUPS);
           for (let attempt = 0; attempt < 3; attempt++) {
-            const first = yield* groups;
-            const kept = first.slice(0, MAX_GROUPS);
             const results = (yield* batch.run([
               groups,
-              ...kept.map((row) => rank(row.g)),
+              ...wanted.map((row) => rank(row.g)),
               ...extra,
             ])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>;
             const again = results[0] as ReadonlyArray<G>;
-            if (JSON.stringify(again.map((r) => r.g)) !== JSON.stringify(first.map((r) => r.g))) {
+            const ranked = new Map(
+              wanted.map((row, i) => [row.g, results[1 + i]?.[0] as Ranks | undefined]),
+            );
+            const shown = again.slice(0, MAX_GROUPS);
+            if (!shown.every((row) => ranked.has(row.g))) {
+              wanted = shown;
               continue;
             }
             return {
-              groups: again.slice(0, MAX_GROUPS),
+              groups: shown,
               truncated: again.length > MAX_GROUPS,
-              ranks: results.slice(1, 1 + kept.length).map((r) => r[0] as Ranks | undefined),
-              extra: results.slice(1 + kept.length),
+              ranks: shown.map((row) => ranked.get(row.g)),
+              extra: results.slice(1 + wanted.length),
             };
           }
           return yield* new StoreError({
@@ -627,10 +655,12 @@ export class History extends Context.Service<
       return History.of({
         exits: (q, now) =>
           Effect.gen(function* () {
-            yield* naturals({ now, limit: q.limit });
+            yield* naturals({ now });
+            yield* pageSize(q.limit);
             if (Option.isSome(q.days)) yield* naturals({ days: q.days.value });
             if (Option.isSome(q.before)) yield* naturals({ before: q.before.value });
-            const where = [yield* sliced(q.installationId, q.slice)];
+            const s = yield* sliced(q.installationId, q.slice);
+            const where = [s.where];
             if (q.outcomes.length > 0) {
               const json = yield* boundedList("outcomes", q.outcomes);
               where.push(sql`e.outcome IN (SELECT value FROM json_each(${json}))`);
@@ -638,7 +668,7 @@ export class History extends Context.Service<
             if (Option.isSome(q.days)) where.push(sql`e.at > ${now - q.days.value * DAY_MS}`);
             if (Option.isSome(q.before)) where.push(sql`e.id < ${q.before.value}`);
             if (Option.isSome(q.pr)) where.push(sql`e.pr = ${q.pr.value}`);
-            const rows = yield* sql<ExitRowDb>`SELECT ${sql.literal(EXIT_COLUMNS)}
+            const rows = yield* sql<ExitRowDb>`${s.with()} SELECT ${sql.literal(EXIT_COLUMNS)}
               FROM exits e ${sql.literal(NAMED)} WHERE ${sql.and(where)}
               ORDER BY e.id DESC LIMIT ${q.limit}`;
             return yield* Effect.forEach(rows, exitRecord);
@@ -660,8 +690,11 @@ export class History extends Context.Service<
         exitStats: (installationId, slice, fromDays, toDays, now) =>
           Effect.gen(function* () {
             yield* days({ fromDays, toDays, now });
-            const where = sql`${yield* sliced(installationId, slice)}
-              AND e.at > ${now - fromDays * DAY_MS} AND e.at <= ${now - toDays * DAY_MS}`;
+            const sl = yield* sliced(installationId, slice);
+            const window = sql`e.at > ${now - fromDays * DAY_MS} AND e.at <= ${now - toDays * DAY_MS}`;
+            const where = sql`${sl.where} AND ${window}`;
+            // A repo's own ranks need no `within`: the repo came from the filtered groups.
+            const mine = yield* sliced(installationId, slice, { within: false });
             const counts = sql.literal(`sum(e.outcome = 'merged') AS merged,
               sum(e.outcome = 'ejected') AS ejected,
               sum(e.outcome IN ${REMOVED}) AS removed`);
@@ -673,19 +706,21 @@ export class History extends Context.Service<
                 merged: number;
                 ejected: number;
                 removed: number;
-              }>`SELECT e.repo_id AS g, r.name, ${counts}
+              }>`${sl.with()} SELECT e.repo_id AS g, r.name, ${counts}
                 FROM exits e ${sql.literal(NAMED)} WHERE ${where}
                 GROUP BY e.repo_id ORDER BY count(*) DESC, e.repo_id LIMIT ${MAX_GROUPS + 1}`,
               (g) =>
                 ranks(
+                  mine.with(),
                   sql`FROM exits e INDEXED BY exits_merged_by_repo
-                  WHERE ${where} AND ${merged} AND e.repo_id = ${g}`,
+                  WHERE ${mine.where} AND ${window} AND ${merged} AND e.repo_id = ${g}`,
                   "e.duration_secs",
                 ),
               [
                 sql<{ merged: number | null; ejected: number | null; removed: number | null }>`
-                  SELECT ${counts} FROM exits e WHERE ${where}`,
+                  ${sl.with()} SELECT ${counts} FROM exits e WHERE ${where}`,
                 ranks(
+                  sl.with(),
                   sql`FROM exits e INDEXED BY exits_merged WHERE ${where} AND ${merged}`,
                   "e.duration_secs",
                 ),
@@ -730,7 +765,8 @@ export class History extends Context.Service<
         developerStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
-            const where = sql`${yield* sliced(installationId, slice)}
+            const sl = yield* sliced(installationId, slice);
+            const where = sql`${sl.where}
               AND e.author_login IS NOT NULL AND e.at > ${now - n * DAY_MS}`;
             const s = yield* snapshot(
               sql<{
@@ -739,16 +775,17 @@ export class History extends Context.Service<
                 merged: number;
                 ejected: number;
                 removed: number;
-              }>`WITH g AS (SELECT e.author_login AS g, max(e.id) AS last, count(*) AS total,
+              }>`${sl.with(sql`g AS (SELECT e.author_login AS g, max(e.id) AS last, count(*) AS total,
                   sum(e.outcome = 'merged') AS merged, sum(e.outcome = 'ejected') AS ejected,
                   sum(e.outcome IN ${sql.literal(REMOVED)}) AS removed
                 FROM exits e WHERE ${where} GROUP BY e.author_login
-                ORDER BY total DESC, e.author_login LIMIT ${MAX_GROUPS + 1})
+                ORDER BY total DESC, e.author_login LIMIT ${MAX_GROUPS + 1})`)}
               SELECT g.g, json_extract(x.summary, '$.author') AS author, g.merged, g.ejected,
                 g.removed
               FROM g JOIN exits x ON x.id = g.last ORDER BY g.total DESC, g.g`,
               (g) =>
                 ranks(
+                  sl.with(),
                   sql`FROM exits e INDEXED BY exits_merged_by_author WHERE ${where}
                     AND e.outcome = 'merged' AND e.duration_secs IS NOT NULL
                     AND e.author_login = ${g}`,
@@ -775,26 +812,34 @@ export class History extends Context.Service<
           Effect.gen(function* () {
             yield* days({ days: n, now });
             // `exit_steps` holds merged exits' only, with their time and author: as `e`.
-            const where = sql`${yield* sliced(installationId, slice)} AND e.at > ${now - n * DAY_MS}`;
-            const s = yield* snapshot(
-              sql<{ g: string; mean: number }>`SELECT e.step AS g, avg(e.secs) AS mean
-                FROM exit_steps e WHERE ${where} GROUP BY e.step ORDER BY e.step`,
-              (g) =>
+            const sl = yield* sliced(installationId, slice);
+            const where = sql`${sl.where} AND e.at > ${now - n * DAY_MS}`;
+            // The steps are fixed: one batch, the means and every step's ranks, one snapshot.
+            const [means, ...byStep] = (yield* batch.run([
+              sql<{ g: string; mean: number }>`${sl.with()} SELECT e.step AS g,
+                avg(e.secs) AS mean FROM exit_steps e WHERE ${where} GROUP BY e.step`,
+              ...Steps.ALL.map((step) =>
                 ranks(
-                  sql`FROM exit_steps e INDEXED BY exit_steps_by_step WHERE ${where} AND e.step = ${g}`,
+                  sl.with(),
+                  sql`FROM exit_steps e INDEXED BY exit_steps_by_step
+                    WHERE ${where} AND e.step = ${step}`,
                   "e.secs",
                 ),
-              [],
-            );
-            const by = new Map(s.groups.map((g, i) => [g.g, { mean: g.mean, r: s.ranks[i] }]));
-            return Steps.ALL.flatMap((step) => {
-              const got = by.get(step);
-              if (got === undefined || got.r === undefined) return [];
-              const q = quantiles(got.r);
+              ),
+            ])) as unknown as [
+              ReadonlyArray<{ g: string; mean: number }>,
+              ...Array<ReadonlyArray<Ranks>>,
+            ];
+            const mean = new Map(means.map((m) => [m.g, m.mean]));
+            return Steps.ALL.flatMap((step, i) => {
+              const m = mean.get(step);
+              const r = byStep[i]?.[0];
+              if (m === undefined || r === undefined || r.n === 0) return [];
+              const q = quantiles(r);
               return [
                 {
                   step,
-                  meanSecs: got.mean,
+                  meanSecs: m,
                   p50Secs: Option.getOrElse(q.p50Secs, () => 0),
                   p95Secs: Option.getOrElse(q.p95Secs, () => 0),
                 },
@@ -804,13 +849,17 @@ export class History extends Context.Service<
         mergedByDay: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
+            if (n > MAX_DAYS) {
+              return yield* new StoreError({ message: `${n} days pass the ${MAX_DAYS} kept` });
+            }
             if (n === 0) return [];
+            const sl = yield* sliced(installationId, slice);
             const today = Math.floor(now / DAY_MS) * DAY_MS;
             const from = today - (n - 1) * DAY_MS;
-            const rows = yield* sql<{ day: number; merged: number }>`SELECT
+            const rows = yield* sql<{ day: number; merged: number }>`${sl.with()} SELECT
                 CAST((e.at - ${from}) / ${sql.literal(String(DAY_MS))} AS INTEGER) AS day,
                 count(*) AS merged
-              FROM exits e WHERE ${yield* sliced(installationId, slice)}
+              FROM exits e WHERE ${sl.where}
                 AND e.outcome = 'merged' AND e.at >= ${from} AND e.at < ${today + DAY_MS}
               GROUP BY day`;
             const counts = Array.from({ length: n }, () => 0);
@@ -820,12 +869,14 @@ export class History extends Context.Service<
         spendStats: (installationId, slice, n, now) =>
           Effect.gen(function* () {
             yield* days({ days: n, now });
-            const where = [yield* sliced(installationId, slice, false)];
+            const sl = yield* sliced(installationId, slice, { authored: false });
+            const where = [sl.where];
             if (Option.isSome(slice.author)) {
               where.push(sql`EXISTS (SELECT 1 FROM exits x
                 WHERE x.installation_id = e.installation_id AND x.repo_id = e.repo_id
                   AND x.pr = e.pr AND x.author_login = ${slice.author.value})`);
             }
+            // The groups with the most runs, `MAX_GROUPS` of them, by model, effort and task.
             const rows = yield* sql<{
               model: string | null;
               effort: string | null;
@@ -835,22 +886,30 @@ export class History extends Context.Service<
               turns: number;
               cost: number;
               unpriced: number;
-            }>`SELECT e.model, e.effort, e.task, count(*) AS runs, sum(1 - e.done) AS failed,
-                sum(e.turns) AS turns, total(e.cost_usd) AS cost,
-                sum(e.cost_usd IS NULL) AS unpriced
-              FROM events e WHERE ${sql.and(where)} AND e.task IS NOT NULL
-                AND e.at > ${now - n * DAY_MS}
-              GROUP BY e.model, e.effort, e.task ORDER BY e.model, e.effort, e.task`;
-            return rows.map((r) => ({
-              model: option(r.model),
-              effort: option(r.effort),
-              task: r.task,
-              runs: r.runs,
-              failed: r.failed,
-              turns: r.turns,
-              costUsd: r.cost,
-              unpriced: r.unpriced,
-            }));
+              rk: number;
+            }>`${sl.with()} SELECT * FROM (
+                SELECT e.model, e.effort, e.task, count(*) AS runs, sum(1 - e.done) AS failed,
+                  sum(e.turns) AS turns, total(e.cost_usd) AS cost,
+                  sum(e.cost_usd IS NULL) AS unpriced,
+                  row_number() OVER (ORDER BY count(*) DESC, e.model, e.effort, e.task) AS rk
+                FROM events e WHERE ${sql.and(where)} AND e.task IS NOT NULL
+                  AND e.at > ${now - n * DAY_MS}
+                GROUP BY e.model, e.effort, e.task)
+              WHERE rk <= ${MAX_GROUPS + 1} ORDER BY model, effort, task`;
+            const kept = rows.filter((r) => r.rk <= MAX_GROUPS);
+            return {
+              rows: kept.map((r) => ({
+                model: option(r.model),
+                effort: option(r.effort),
+                task: r.task,
+                runs: r.runs,
+                failed: r.failed,
+                turns: r.turns,
+                costUsd: r.cost,
+                unpriced: r.unpriced,
+              })),
+              truncated: rows.length > MAX_GROUPS,
+            };
           }).pipe(wrap("read spend stats")),
         lanes: (installationId, limit, after) =>
           Effect.gen(function* () {
@@ -864,12 +923,13 @@ export class History extends Context.Service<
               onNone: () => sql`1 = 1`,
               onSome: (c) => sql`(r.name, l.trunk) > (${c.repo}, ${c.trunk})`,
             });
-            // The page's lanes: live repos', not deleted.
-            const page = sql`SELECT l.repo_id, r.name, l.trunk, l.header, l.version
+            // The page's lanes: live repos', not deleted. The headers read one more, to know of
+            // a next page; the entries only the page's.
+            const page = (n: number) => sql`SELECT l.repo_id, r.name, l.trunk, l.header, l.version
               FROM lane_views l JOIN repos r ON r.installation_id = l.installation_id
                 AND r.repo_id = l.repo_id AND r.gone_at IS NULL
               WHERE l.installation_id = ${installationId} AND l.header IS NOT NULL AND ${past}
-              ORDER BY r.name, l.trunk LIMIT ${limit + 1}`;
+              ORDER BY r.name, l.trunk LIMIT ${n}`;
             const [headers, entries] = yield* batch.run([
               sql<{
                 repo_id: number;
@@ -877,10 +937,10 @@ export class History extends Context.Service<
                 trunk: string;
                 header: string;
                 version: number;
-              }>`${page}`,
+              }>`${page(limit + 1)}`,
               sql<{ repo_id: number; trunk: string; entry: string }>`SELECT x.repo_id, x.trunk,
                   x.entry
-                FROM (${page}) p JOIN lane_entries x ON x.installation_id = ${installationId}
+                FROM (${page(limit)}) p JOIN lane_entries x ON x.installation_id = ${installationId}
                   AND x.repo_id = p.repo_id AND x.trunk = p.trunk AND x.version = p.version
                 ORDER BY x.repo_id, x.trunk, x.position`,
             ]);

@@ -71,7 +71,8 @@ const everythingOf = (installationId: number) =>
       )).map((d) => d.author.login),
       steps: (yield* h.stepStats(installationId, everything, 30, NOW)).length,
       byDay: yield* h.mergedByDay(installationId, everything, 1, NOW),
-      spends: (yield* h.spendStats(installationId, everything, 30, NOW)).length,
+      spends: (yield* Effect.map(h.spendStats(installationId, everything, 30, NOW), (g) => g.rows))
+        .length,
       lanes: (yield* Effect.map(h.lanes(installationId, 5, Option.none()), (p) => p.rows)).map(
         (l) => [l.repo, l.version],
       ),
@@ -244,10 +245,10 @@ const seenBy = (installationId: number) =>
       devs: devs.rows.map((d) => [d.author.avatarUrl, Option.getOrNull(d.p50Secs)]),
       steps: (yield* h.stepStats(installationId, everything, 30, NOW)).map((s) => s.p50Secs),
       byDay: yield* h.mergedByDay(installationId, everything, 1, NOW),
-      spends: (yield* h.spendStats(installationId, everything, 30, NOW)).map((s) => [
-        Option.getOrNull(s.model),
-        s.turns,
-      ]),
+      spends: (yield* Effect.map(
+        h.spendStats(installationId, everything, 30, NOW),
+        (g) => g.rows,
+      )).map((s) => [Option.getOrNull(s.model), s.turns]),
       lanes: (yield* h.lanes(installationId, 5, Option.none())).rows.map((l) => [
         Option.getOrNull(l.lane.batchPr),
         l.lane.entries.map((e) => e.number),
@@ -365,8 +366,12 @@ describe("two installations on the same keys", () => {
       yield* p.apply([exit(R, 1, 1, "merged", { installationId: B, summary: by("bob") })]);
       const h = yield* History;
       const runs = (login: string) =>
-        Effect.map(h.spendStats(A, { ...everything, author: Option.some(login) }, 30, NOW), (s) =>
-          s.map((x) => x.runs),
+        Effect.map(
+          Effect.map(
+            h.spendStats(A, { ...everything, author: Option.some(login) }, 30, NOW),
+            (g) => g.rows,
+          ),
+          (s) => s.map((x) => x.runs),
         );
       expect([yield* runs("ann"), yield* runs("bob")]).toEqual([[1], []]);
     }).pipe(Effect.provide(Services)),

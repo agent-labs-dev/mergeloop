@@ -5,8 +5,8 @@
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
-import { RepoConfig } from "@mergeloop/core";
-import { Settings } from "@mergeloop/workspace";
+import { RepoConfig, RepoName } from "@mergeloop/core";
+import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -24,6 +24,7 @@ import {
   BillingLive,
   type ChatGptLogin,
   type DeviceLogin,
+  GitHubAccess,
   GROUPS,
   Guards,
   InstanceDefaults,
@@ -33,12 +34,15 @@ import {
   OAuthLive,
   ProviderFailed,
   QueueLive,
+  QueueWake,
+  ReposLive,
   ReviewSettingsLive,
   ReviewStatsLive,
   SettingsLive,
   Stripe,
   WebhooksLive,
 } from "../src/index.ts";
+import { FakeGitHub, type RepoSeed } from "./fakeGitHub.ts";
 import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
 export {
@@ -172,7 +176,9 @@ export const github = (call: Call): Scripted => {
   const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
   // The installation's repos the user can read, and the repo a token reads: `o/r`, in 1.
   if (call.path.startsWith("/user/installations/1/repositories")) {
-    return live ? ok({ total_count: 1, repositories: [{ full_name: "o/r" }] }) : [401, "", "{}"];
+    return live
+      ? ok({ total_count: 1, repositories: [{ id: 501, full_name: "o/r", private: false }] })
+      : [401, "", "{}"];
   }
   if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
   if (call.path === "/repos/o/r") {
@@ -199,6 +205,7 @@ const LIVE = {
   auth: AuthLive,
   oauth: OAuthLive,
   settings: SettingsLive,
+  repos: ReposLive,
   reviewSettings: ReviewSettingsLive,
   queue: QueueLive,
   reviewStats: ReviewStatsLive,
@@ -218,7 +225,33 @@ export interface AppOptions extends Options {
   readonly modelProviders?: Layer.Layer<ModelProviders>;
   /** Stripe: by default the Worker's, `Stripe.notPorted`; `Stripe.off`, or a fake. */
   readonly stripe?: Layer.Layer<Stripe>;
+  /** The repo `o/r` on GitHub, as it starts: by default, no config file, no skill, no PR. */
+  readonly seed?: RepoSeed;
+  /** GitHub's repo, made by the test, to read back or cut. */
+  readonly repo?: FakeGitHub;
+  /** How the handlers reach GitHub: by default `GitHubAccess.layer` over the fake. */
+  readonly access?: Layer.Layer<GitHubAccess, never, never>;
 }
+
+/** The store calls a request's handlers made, by service and method. */
+export interface StoreCalls {
+  readonly calls: Array<string>;
+}
+
+/** `service`, each method's call recorded in `into` before it runs. */
+const counted = <S extends object>(service: S, name: string, into: Array<string>): S =>
+  Object.fromEntries(
+    Object.entries(service).map(([k, v]) => [
+      k,
+      typeof v === "function"
+        ? (...args: Array<unknown>) =>
+            Effect.suspend(() => {
+              into.push(`${name}.${k}`);
+              return (v as (...a: Array<unknown>) => Effect.Effect<unknown>)(...args);
+            })
+        : v,
+    ]),
+  ) as S;
 
 /** What a request got back: status, every header (each `Set-Cookie` apart), and the body. */
 export interface Answer {
@@ -230,8 +263,14 @@ export interface Answer {
 
 /** The app, and the world it runs in. */
 export const app = (options: AppOptions = {}) => {
-  const w = world({ github, ...options });
+  const repo = options.repo ?? new FakeGitHub(options.seed);
+  const otherwise = options.github ?? github;
+  const w = world({ ...options, github: (call) => repo.serve(call, otherwise) });
   const asked: Array<string> = [];
+  /** The PRs the handlers told the queue were relabeled, as `installation repo #n`. */
+  const woken: Array<string> = [];
+  /** The handlers' calls to the stores, in order. */
+  const store: Array<string> = [];
   const own = GROUPS.map(
     (g) => options.ports?.[g] ?? (LIVE[g] as unknown as Layer.Layer<never, never, never>),
   ).reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
@@ -239,14 +278,29 @@ export const app = (options: AppOptions = {}) => {
     .filter((n) => n !== "mcp" && !(GROUPS as ReadonlyArray<string>).includes(n))
     .map((n) => notImplemented(n) as Layer.Layer<never>)
     .reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
-  const wrapSettings = options.settings;
+  const wrapSettings = options.settings ?? ((s) => s);
   const services = Layer.mergeAll(
     InstanceDefaults.layer(INSTANCE),
     options.modelProviders ?? fakeProviders(options.providers ?? {}, asked),
     options.stripe ?? Stripe.notPorted,
-    wrapSettings === undefined
-      ? Layer.empty
-      : Layer.effect(Settings, Effect.map(Settings, wrapSettings)),
+    Layer.effect(
+      Settings,
+      Effect.map(Settings, (s) => counted(wrapSettings(s), "settings", store)),
+    ),
+    Layer.effect(
+      Workspaces,
+      Effect.map(Workspaces, (s) => counted(s, "workspaces", store)),
+    ),
+    options.access ?? GitHubAccess.layer,
+    Layer.succeed(
+      QueueWake,
+      QueueWake.of({
+        relabeled: (id, r, prs) =>
+          Effect.sync(() => {
+            for (const n of prs) woken.push(`${id} ${r.toString()} #${n}`);
+          }),
+      }),
+    ),
   );
   const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(
     Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others))),
@@ -275,7 +329,19 @@ export const app = (options: AppOptions = {}) => {
       };
       return answer;
     }).pipe(Effect.scoped);
-  return { ...w, asked, fetch };
+  /** As the world's `run`, the seeded branches MergeLoop made recorded in its ledger first. */
+  const run: typeof w.run = (self) =>
+    w.run(
+      Effect.andThen(
+        Effect.flatMap(Pushes, (pushes) =>
+          Effect.forEach(repo.made, ([branch, sha]) =>
+            pushes.record(1, Option.getOrThrow(RepoName.parse("o/r")), branch, sha, 0),
+          ),
+        ).pipe(Effect.orDie),
+        self,
+      ),
+    );
+  return { ...w, run, asked, fetch, repo, woken, store };
 };
 
 /** A request to the app at `path`. */

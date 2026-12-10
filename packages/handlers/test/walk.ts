@@ -8,14 +8,18 @@ import { RepoConfig, ReviewSettings } from "@mergeloop/core";
 import { apiKeySecret, CHATGPT_DEVICE_LOGIN, Scope, Vault } from "@mergeloop/vault";
 import { Settings, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import type * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
 import { ask } from "../../auth/src/consent.ts";
 import { type GROUPS, PRIVATE } from "../src/index.ts";
+import { BOT, type FakeGitHub, installationToken } from "./fakeGitHub.ts";
 import {
   BROWSER,
+  GITHUB_BODY,
   headersOf,
   KINDS,
   type Kind,
@@ -24,8 +28,10 @@ import {
   ROUTES,
   type Route,
   TOKENS,
+  WALK_SEED,
 } from "./routes.ts";
 import { CURSOR_IN_PAGE, leaked, seedHistory } from "./seed.ts";
+import type { Call } from "./support.ts";
 import {
   type Answer,
   type AppOptions,
@@ -44,7 +50,7 @@ interface Rule {
   readonly rust: string;
   readonly status: Readonly<Record<Kind, number>>;
   /** What the answer must also hold for `kind`; a reason when it does not. */
-  readonly holds?: (kind: Kind, answer: Answer) => string | undefined;
+  readonly holds?: (kind: Kind, answer: Answer, step: Step) => string | undefined;
 }
 
 const all = (status: number): Record<Kind, number> => ({
@@ -71,17 +77,37 @@ const workspaceRule = (ok: number): Rule => ({
 });
 
 /**
- * A route left 501 here, which still runs the checks the Rust's runs before it acts: the caller,
- * then `caller.repo(id, repo)`, a repo of the workspace the caller can read (a user of another
- * workspace 404, a token that reads the repo goes on); a write first `caller.workspace(id)`
- * too, so a token is 403. Past them, 501, never 2xx.
+ * A route on one repo: `caller.repo(id, repo)`, a repo of the workspace the caller can read (a
+ * user of another workspace 404, a token that reads the repo goes on); a write first
+ * `caller.workspace(id)` too, so a token is 403. Past them, `user` (and a reader's token) get
+ * `ok`, and the answer must hold what `view` asks of it.
  */
-const repoRule = (write: boolean): Rule => ({
+const repoRule = (
+  write: boolean,
+  ok: number,
+  view: (json: unknown, step: Step) => string | undefined = () => undefined,
+): Rule => ({
   rust: write
-    ? "Caller, caller.workspace(id), then caller.repo(id, repo); then 501 here"
-    : "Caller, then caller.repo(id, repo); then 501 here",
-  status: { none: 401, setup: 401, user: 501, other: 404, token: write ? 403 : 501 },
+    ? "Caller, caller.workspace(id), then caller.repo(id, repo); then GitHub"
+    : "Caller, then caller.repo(id, repo); then GitHub",
+  status: { none: 401, setup: 401, user: ok, other: 404, token: write ? 403 : ok },
+  holds: (kind, a, step) => {
+    if (a.status !== ok || !(kind === "user" || (kind === "token" && !write))) return undefined;
+    try {
+      return view(a.text.startsWith("{") ? (JSON.parse(a.text) as unknown) : a.text, step);
+    } catch {
+      return `not the view: ${a.text.slice(0, 80)}`;
+    }
+  },
 });
+
+/** A view's field, read loosely: a rule names the fields it checks. */
+// biome-ignore lint/suspicious/noExplicitAny: a view read field by field.
+const v = (j: unknown): any => j;
+
+/** The open PRs on GitHub after the step, by their head. */
+const openFrom = (step: Step, head: string) =>
+  step.github.after.pulls.filter((p) => p.open && p.head === head);
 
 /** Whether the session view shows a signed-in user; `undefined` when it is no view. */
 const signedIn = (a: Answer): boolean | undefined => {
@@ -112,8 +138,8 @@ const readRule = (
   return {
     rust,
     status: { ...base.status, ...extra },
-    holds: (kind, a) => {
-      const why = base.holds?.(kind, a);
+    holds: (kind, a, step) => {
+      const why = base.holds?.(kind, a, step);
       if (why !== undefined || a.status !== 200) return why;
       const json = jsonOf(a);
       try {
@@ -208,11 +234,135 @@ export const RULES: Readonly<Record<string, Rule>> = {
     rust: "no Caller: the request, for the browser that signed in, once; else 403",
     status: { ...all(403), user: 303 },
   },
-  "settings.repoConfig": repoRule(false),
-  "settings.proposeRepoConfig": repoRule(true),
-  "settings.repoSkill": repoRule(false),
-  "settings.updateRepoSkill": repoRule(true),
-  "settings.updateRepo": repoRule(true),
+  "settings.repoConfig": repoRule(false, 200, (j) =>
+    v(j).has_file === true && v(j).path === ".mergeloop/mergeloop.yml" && v(j).follows === false
+      ? undefined
+      : `the view ${JSON.stringify(j).slice(0, 120)}`,
+  ),
+  "settings.repoConfig/rateLimited": {
+    ...repoRule(false, 503, (t) =>
+      typeof t === "string" && t.startsWith("GitHub's API rate limit is used up: it resets at")
+        ? undefined
+        : `not the rate limit: ${String(t).slice(0, 80)}`,
+    ),
+    rust: "as repo_config: GitHub's rate limit, `ApiError::GitHubLimited`: 503, Retry-After",
+  },
+  "settings.repoConfig/githubDown": {
+    ...repoRule(false, 500, (t) => (t === "internal error" ? undefined : "says more than it may")),
+    rust: "as repo_config: a 5xx from GitHub, `ApiError::Internal`: 500 `internal error`",
+  },
+  "settings.repoConfig/theirPull": repoRule(false, 200, (j) =>
+    v(j).pull_request === null ? undefined : "a person's PR shown as MergeLoop's",
+  ),
+  "settings.proposeRepoConfig": repoRule(true, 200, (j, step) => {
+    const prs = openFrom(step, "mergeloop/config");
+    if (prs.length !== 1 || prs[0]?.by !== BOT.login) return "not one PR of MergeLoop's";
+    if (prs[0]?.title !== "Update the MergeLoop settings") return `titled ${prs[0]?.title}`;
+    return v(j).queued === true && v(j).pull_request.number === prs[0]?.number
+      ? undefined
+      : `the answer ${JSON.stringify(j)}`;
+  }),
+  "settings.proposeRepoConfig/readOnly": repoRule(true, 403, (t) =>
+    t === "GitHub says you may not push to o/r, so MergeLoop opens no PR in it for you."
+      ? undefined
+      : `refused as ${String(t)}`,
+  ),
+  "settings.proposeRepoConfig/theirBranch": repoRule(true, 409),
+  "settings.proposeRepoConfig/theirPull": repoRule(true, 409),
+  "settings.proposeRepoConfig/otherBot": repoRule(true, 409),
+  "settings.proposeRepoConfig/spoofed": repoRule(true, 409),
+  "settings.proposeRepoConfig/theirHead": repoRule(true, 409),
+  "settings.proposeRepoConfig/squashed": repoRule(true, 409),
+  "settings.proposeRepoConfig/ourPull": repoRule(true, 200, (j, step) =>
+    openFrom(step, "mergeloop/config").length === 1 && v(j).pull_request.number === 7
+      ? undefined
+      : "not MergeLoop's open PR, updated",
+  ),
+  "settings.proposeRepoConfig/labelsRefused": repoRule(true, 200, (j) =>
+    v(j).queued === false && v(j).note === "You need triage access to o/r for that."
+      ? undefined
+      : `the answer ${JSON.stringify(j)}`,
+  ),
+  "settings.proposeRepoConfig/noFile": repoRule(true, 200, (_, step) => {
+    const prs = openFrom(step, "mergeloop/config");
+    const files = Object.keys(
+      step.github.after.branches.find((b) => b.branch === "mergeloop/config")?.files ?? {},
+    ).sort();
+    return prs[0]?.title === "Set up MergeLoop" &&
+      JSON.stringify(files) ===
+        JSON.stringify([
+          ".agents/skills/mergeloop/SKILL.md",
+          ".claude/skills/mergeloop/SKILL.md",
+          ".mergeloop/mergeloop.yml",
+        ])
+      ? undefined
+      : `set up as ${prs[0]?.title}, with ${files.join(", ")}`;
+  }),
+  "settings.repoSkill": repoRule(false, 200, (j) =>
+    v(j).state === "missing" && v(j).paths.length === 2
+      ? undefined
+      : `the view ${JSON.stringify(j)}`,
+  ),
+  "settings.updateRepoSkill": repoRule(true, 200, (j, step) =>
+    openFrom(step, "mergeloop/skill").length === 1 && v(j).file === "skill"
+      ? undefined
+      : "not one skill PR",
+  ),
+  "settings.updateRepoSkill/readOnly": repoRule(true, 403),
+  "settings.updateRepoSkill/theirBranch": repoRule(true, 409),
+  "settings.updateRepoSkill/theirPull": repoRule(true, 409),
+  "settings.updateRepo": repoRule(true, 200, (j) =>
+    JSON.stringify(v(j).pulls.map((p: { file: string; queued: boolean }) => [p.file, p.queued])) ===
+      '[["settings",true],["skill",true]]' && v(j).failed === null
+      ? undefined
+      : `the update ${JSON.stringify(j)}`,
+  ),
+  "settings.updateRepo/readOnly": repoRule(true, 403),
+  "settings.updateRepo/theirBranch": repoRule(true, 409),
+  "settings.updateRepo/theirPull": repoRule(true, 409),
+  "settings.updateRepo/theirHead": repoRule(true, 409),
+  "settings.updateRepo/squashed": repoRule(true, 409),
+  "settings.updateRepo/ourPull": repoRule(true, 200, (j, step) => {
+    const pr = openFrom(step, "mergeloop/config")[0];
+    // The open PR has the update: it is queued, and nothing pushed to it.
+    return v(j).pulls[0]?.pull_request.number === 7 &&
+      v(j).pulls[0]?.queued === true &&
+      pr?.body === "old" &&
+      pr.labels.includes("mergeloop")
+      ? undefined
+      : `the update ${JSON.stringify(j)}`;
+  }),
+  "repos.repos": {
+    ...workspaceRule(200),
+    rust: "Caller, caller.workspace_repos(id): a user's, of the repos GitHub lists that they read",
+    holds: (kind, a, step) => {
+      if (kind !== "user") return workspaceRule(200).holds?.(kind, a, step);
+      return a.text ===
+        '[{"repo":"o/r","private":false,"on":true,"enabled":null,"has_config":true,"config_error":null}]'
+        ? undefined
+        : `the list ${a.text}`;
+    },
+  },
+  "repos.repos/large": {
+    rust: "as repos: the installation has more than the caller reads; nothing of the rest is said",
+    status: { none: 401, setup: 401, user: 200, other: 404, token: 403 },
+    holds: (kind, a) =>
+      kind === "user" && (a.text.includes("5001") || a.text.includes("o/hidden"))
+        ? `says something of what the caller cannot read: ${a.text.slice(0, 120)}`
+        : undefined,
+  },
+  "repos.setRepo": {
+    rust: "Caller, repo_name, caller.repo_admin(id, repo); here GitHub asked now whether the caller administers it, a user too; then the store",
+    status: { none: 401, setup: 401, user: 403, other: 404, token: 403 },
+  },
+  "repos.setRepo/admin": {
+    rust: "as set_repo: a user GitHub says administers the repo turns it on",
+    status: { none: 401, setup: 401, user: 204, other: 404, token: 403 },
+  },
+  "repos.pullStatus": {
+    rust: "Caller, repo_name, then caller.repo(id, repo); then 501 here",
+    status: { none: 401, setup: 401, user: 501, other: 404, token: 501 },
+  },
   "settings.repoDefaults": workspaceRule(200),
   "settings.setRepoDefaults": workspaceRule(200),
   "settings.settings": workspaceRule(200),
@@ -407,6 +557,14 @@ export interface Step {
   readonly answer: Answer;
   readonly before: Snapshot;
   readonly after: Snapshot;
+  /** GitHub's repo before and after, and the calls the request made to GitHub. */
+  readonly github: {
+    readonly before: ReturnType<FakeGitHub["shown"]>;
+    readonly after: ReturnType<FakeGitHub["shown"]>;
+    readonly calls: ReadonlyArray<Call>;
+  };
+  /** The calls the handlers made to the stores. */
+  readonly store: ReadonlyArray<string>;
 }
 
 /** Every row of every table, each as text, sorted: what a request may have changed. */
@@ -441,6 +599,22 @@ export const rowsOf = (snap: Snapshot, id: number): Snapshot =>
     ]),
   );
 
+/**
+ * Runs `effect` to its end, letting the waits of GitHub's retries pass: the clock moves a second
+ * at a time while it runs, with a turn of the real event loop between, as the App signs with
+ * WebCrypto. A request that waits on nothing ends before the clock first moves.
+ */
+export const passingTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(Effect.exit(effect));
+    for (;;) {
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+      if (fiber.pollUnsafe() !== undefined) break;
+      yield* TestClock.adjust("1 second");
+    }
+    return yield* Effect.flatten(Fiber.join(fiber));
+  });
+
 /** Sends every route as every kind, each on a fresh world, over `ports`. */
 export const walk = (ports: Ports = {}) => Effect.map(walkIn({ ports }), (w) => w.steps);
 
@@ -458,14 +632,28 @@ export const walkIn = (
     const logs: Array<string> = [];
     for (const route of ROUTES) {
       for (const kind of KINDS) {
-        const a = app(options);
+        const a = app({ ...options, seed: route.github?.seed ?? WALK_SEED });
         const step = yield* a.run(
           Effect.gen(function* () {
             const request = yield* seed;
             yield* more;
             const before = yield* snapshot;
-            const answer = yield* a.fetch(httpRequest(route, kind, request));
-            return { answer, before, after: yield* snapshot };
+            const github = { before: a.repo.shown(), from: a.repo.calls.length };
+            const store = a.store.length;
+            a.repo.fault = route.github?.fault;
+            const answer = yield* passingTime(a.fetch(httpRequest(route, kind, request)));
+            a.repo.fault = undefined;
+            return {
+              answer,
+              before,
+              after: yield* snapshot,
+              github: {
+                before: github.before,
+                after: a.repo.shown(),
+                calls: a.repo.calls.slice(github.from),
+              },
+              store: a.store.slice(store),
+            };
           }),
         );
         steps.push({ route, kind, ...step });
@@ -486,7 +674,8 @@ const changed = (a: Snapshot, b: Snapshot) =>
  * refused request that changed a row; any request that changed the other workspace's rows.
  */
 export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
-  steps.flatMap(({ route, kind, answer, before, after }) => {
+  steps.flatMap((step) => {
+    const { route, kind, answer, before, after } = step;
     const key = keyOf(route);
     const rule = RULES[key];
     if (rule === undefined) return [`${key}: no rule`];
@@ -516,8 +705,200 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
     if (answer.status !== rule.status[kind]) {
       out.push(`${key} as ${kind}: ${answer.status}, the Rust's rule says ${rule.status[kind]}`);
     } else {
-      const why = rule.holds?.(kind, answer);
+      const why = rule.holds?.(kind, answer, step);
       if (why !== undefined) out.push(`${key} as ${kind}: ${why}`);
     }
+    if (answer.text.includes(GITHUB_BODY)) out.push(`${key} as ${kind}: shows GitHub's body`);
+    out.push(...onGitHub(step).map((b) => `${key} as ${kind}: ${b}`));
+    const most = MOST[key.split("/")[0] ?? key];
+    if (most !== undefined) {
+      // A failure GitHub answers is retried: its requests count past the route's own.
+      if (route.github?.fault === undefined && step.github.calls.length > most.github) {
+        out.push(
+          `${key} as ${kind}: ${step.github.calls.length} requests to GitHub, past ${most.github}`,
+        );
+      }
+      if (step.store.length > most.store) {
+        out.push(`${key} as ${kind}: ${step.store.length} store calls, past ${most.store}`);
+      }
+    }
     return out;
+  });
+
+/** Each caller's own GitHub token: a session's user's, sealed in it, or the bearer itself. */
+const CALLER_TOKEN: Readonly<Record<Kind, string | undefined>> = {
+  none: undefined,
+  setup: undefined,
+  user: `ghu_${TOKENS.user}`,
+  other: `ghu_${TOKENS.other}`,
+  token: TOKENS.token,
+};
+
+const pathOf = (c: Call) => c.path.split("?")[0] ?? c.path;
+const isLabelWrite = (c: Call) => c.method !== "GET" && /\/issues\/\d+\/labels/.test(c.path);
+const isRepoWrite = (c: Call) =>
+  c.method !== "GET" &&
+  (/\/repos\/o\/r\/git\/(blobs|trees|commits|refs)/.test(c.path) ||
+    /^\/repos\/o\/r\/pulls(\/\d+)?$/.test(pathOf(c)));
+
+/** Anything sent to GitHub that changes it: a repo or label write, or a GraphQL mutation. */
+const isWrite = (c: Call) =>
+  isRepoWrite(c) ||
+  isLabelWrite(c) ||
+  (c.path === "/graphql" && /"query":"\s*mutation/.test(c.body));
+
+/** MergeLoop's branches: the only heads a PR of its may come from. */
+const OURS = ["mergeloop/config", "mergeloop/skill"];
+
+/**
+ * What a request did on GitHub that is not the caller's to do, or not MergeLoop's: a label put on
+ * or off with another token than the caller's; a forced push; a PR's description changed without
+ * its branch; a branch, commit or PR made with the caller's
+ * token, or for a caller GitHub was not first asked, with their own token, whether they may push;
+ * a branch or PR that is not the bot's changed; a second open PR of MergeLoop's from a branch, or
+ * one from a branch not MergeLoop's.
+ */
+export const onGitHub = (step: Step): Array<string> => {
+  const out: Array<string> = [];
+  const own = CALLER_TOKEN[step.kind];
+  const calls = step.github.calls;
+  // A refusal comes before the first write: one that wrote and then said no left GitHub changed.
+  const wrote = calls.filter(isWrite);
+  if (step.answer.status >= 400 && step.answer.status < 500 && wrote.length > 0) {
+    out.push(
+      `refused ${step.answer.status}, yet wrote ${wrote.map((c) => `${c.method} ${pathOf(c)}`).join(", ")}`,
+    );
+  }
+  for (const c of calls.filter(isLabelWrite)) {
+    if (c.token !== own)
+      out.push(`labels written with a token not the caller's: ${c.method} ${c.path}`);
+  }
+  const first = calls.findIndex(isRepoWrite);
+  if (first >= 0) {
+    const asked = calls
+      .slice(0, first)
+      .some((c) => c.method === "GET" && c.path === "/repos/o/r" && c.token === own);
+    if (!asked) out.push("wrote to the repo without asking GitHub whether the caller may push");
+  }
+  for (const c of calls.filter(isRepoWrite)) {
+    if (c.token !== installationToken(1)) {
+      out.push(`wrote to the repo with a token not the installation's: ${c.method} ${c.path}`);
+    }
+  }
+  const { before, after } = step.github;
+  // MergeLoop's branch: its head the bot's, as GitHub vouches; an author field alone is anyone's.
+  for (const b of before.branches.filter((x) => !(x.by === BOT.login && x.verified))) {
+    const now = after.branches.find((x) => x.branch === b.branch);
+    if (JSON.stringify(now) !== JSON.stringify(b)) out.push(`changed ${b.branch}, not MergeLoop's`);
+  }
+  for (const p of before.pulls.filter((x) => x.by !== BOT.login)) {
+    const now = after.pulls.find((x) => x.number === p.number);
+    if (JSON.stringify(now) !== JSON.stringify(p))
+      out.push(`changed PR #${p.number}, not MergeLoop's`);
+  }
+  for (const c of calls) {
+    if (c.method === "PATCH" && c.path.startsWith("/repos/o/r/git/refs")) {
+      out.push(`a forced push: ${c.path}`);
+    }
+  }
+  // A PR's description says what its branch holds: it changes only with the branch.
+  for (const p of after.pulls) {
+    const was = before.pulls.find((q) => q.number === p.number);
+    if (was === undefined || (was.title === p.title && was.body === p.body)) continue;
+    const branch = (shown: typeof before) =>
+      JSON.stringify(shown.branches.find((b) => b.branch === p.head)?.files);
+    if (branch(before) === branch(after)) {
+      out.push(`PR #${p.number}'s description changed, its branch did not`);
+    }
+  }
+  const bots = after.pulls.filter((p) => p.open && p.by === BOT.login);
+  for (const p of bots) {
+    if (!OURS.includes(p.head)) out.push(`a PR of MergeLoop's from ${p.head}`);
+    else if (bots.filter((q) => q.head === p.head).length > 1) {
+      out.push(`a second open PR of MergeLoop's from ${p.head}`);
+    }
+  }
+  return out;
+};
+
+/**
+ * The most each route asks of GitHub and of the stores in one request, as its module states it,
+ * plus what the caller's checks ask (auth's: at most a page of the user's repos, or a token's
+ * read, its installation and its admin).
+ */
+export const MOST: Readonly<Record<string, { readonly github: number; readonly store: number }>> = {
+  "settings.repoConfig": { github: 5 + 3, store: 1 },
+  "settings.proposeRepoConfig": { github: 58 + 3, store: 4 },
+  "settings.repoSkill": { github: 3 + 3, store: 0 },
+  "settings.updateRepoSkill": { github: 38 + 3, store: 3 },
+  "settings.updateRepo": { github: 67 + 3, store: 5 },
+  "repos.repos": { github: 50, store: 10 },
+  "repos.setRepo": { github: 2 + 4, store: 2 },
+};
+
+/** The write routes a cut is tried on, each as the signed-in user. */
+export const CUT = [
+  "settings.proposeRepoConfig",
+  "settings.proposeRepoConfig/noFile",
+  "settings.proposeRepoConfig/ourPull",
+  "settings.updateRepoSkill",
+  "settings.updateRepo",
+  "settings.updateRepo/ourPull",
+] as const;
+
+/** What GitHub shows that a cut could leave wrong: every branch's files and author, every PR. */
+const shownOf = (repo: FakeGitHub) => JSON.stringify(repo.shown());
+
+/**
+ * The route as the user, on a fresh world: with `cutAt`, the Worker stops at that call to GitHub,
+ * and the request is sent again, whole. What GitHub shows after, and how many calls it took.
+ */
+const cutRun = (route: Route, cutAt: number | undefined, ports: Ports) => {
+  const a = app({ ports, seed: route.github?.seed ?? WALK_SEED });
+  return a.run(
+    Effect.gen(function* () {
+      const request = yield* seed;
+      const from = a.repo.calls.length;
+      a.repo.cutAt = cutAt === undefined ? undefined : from + cutAt;
+      // A cut kills the request where it stands, as a Worker stopped there: no answer, no more.
+      const first = yield* Effect.exit(a.fetch(httpRequest(route, "user", request)));
+      a.repo.cutAt = undefined;
+      const calls = a.repo.calls.length - from;
+      const cut = cutAt !== undefined && calls >= cutAt;
+      const again = yield* a.fetch(httpRequest(route, "user", request));
+      return { calls, cut, died: first._tag === "Failure", again, shown: shownOf(a.repo) };
+    }),
+  );
+};
+
+/**
+ * Cuts each write route of `CUT` after each of its calls to GitHub in turn, then sends it again:
+ * what GitHub shows must be what the whole request, sent twice, leaves (sending it again is safe),
+ * and the second answer the same. Returns how many cuts were tried, and each that left GitHub
+ * otherwise.
+ */
+export const cuts = (ports: Ports = {}) =>
+  Effect.gen(function* () {
+    const found: Array<string> = [];
+    let tried = 0;
+    for (const key of CUT) {
+      const route = ROUTES.find((r) => keyOf(r) === key);
+      if (route === undefined) return yield* Effect.die(`no route ${key}`);
+      const whole = yield* cutRun(route, undefined, ports);
+      // Cut before each call the whole request makes but its first: the caller's check.
+      for (let at = 1; at < whole.calls; at++) {
+        const run = yield* cutRun(route, at, ports);
+        if (!run.cut) continue;
+        tried++;
+        if (!run.died) found.push(`${key} cut at ${at}: answered, though cut`);
+        if (run.again.status !== whole.again.status) {
+          found.push(
+            `${key} cut at ${at}, sent again: ${run.again.status} ${run.again.text.slice(0, 120)}`,
+          );
+        }
+        if (run.shown !== whole.shown)
+          found.push(`${key} cut at ${at}: GitHub shows ${run.shown.slice(0, 300)}`);
+      }
+    }
+    return { tried, found };
   });

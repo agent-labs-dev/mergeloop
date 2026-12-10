@@ -31,13 +31,13 @@ const barView = (kind: Kind, bar: ReviewSettings.Bar): BarView => ({
 });
 
 /** `bar_views`: every kind the settings name, in `Kind`'s order, as the Rust's `BTreeMap`. */
-const barViews = (bars: ReviewSettings.Bars): Array<BarView> =>
+export const barViews = (bars: ReviewSettings.Bars): Array<BarView> =>
   ReviewSettings.KIND_ALL.flatMap((k) => {
     const b = bars[k];
     return b === undefined ? [] : [barView(k, b)];
   });
 
-const barOf = (b: BarView["bar"]): ReviewSettings.Bar =>
+export const barOf = (b: BarView["bar"]): ReviewSettings.Bar =>
   b === "always_ask" ? ReviewSettings.BAR_ALWAYS : ReviewSettings.barFrom(b);
 
 /** `history`: each kind's findings in bands of 5% from 50%, and how often a human overruled. */

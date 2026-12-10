@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const CRATES = fileURLToPath(new URL("../../../../../crates/", import.meta.url));
 
 /** Where the item that `header` starts ends: past its matching brace, strings and comments aside. */
-const endOf = (text: string, from: number): number => {
+export const endOf = (text: string, from: number): number => {
   let depth = 0;
   let opened = false;
   for (let i = from; i < text.length; i++) {
@@ -43,7 +43,7 @@ const endOf = (text: string, from: number): number => {
  * The item whose first line starts with `header` (its `nth` with a body), with the attributes
  * and doc comments above it.
  */
-const item = (text: string, header: string, nth = 0): string => {
+export const item = (text: string, header: string, nth = 0): string => {
   const lines = text.split("\n");
   let seen = 0;
   for (let k = 0; k < lines.length; k++) {
@@ -61,7 +61,7 @@ const item = (text: string, header: string, nth = 0): string => {
 };
 
 /** Without ts-rs: its attributes, and `TS` in a derive. A free function is the crate's. */
-const withoutTs = (s: string) =>
+export const withoutTs = (s: string) =>
   s
     .split("\n")
     .filter((l) => !/^\s*#\[ts\(/.test(l))
@@ -70,7 +70,7 @@ const withoutTs = (s: string) =>
     .replace(/, TS\)\]/g, ")]")
     .replace(/\(TS, /g, "(");
 
-const read = (file: string) => readFileSync(`${CRATES}${file}`, "utf8");
+export const read = (file: string) => readFileSync(`${CRATES}${file}`, "utf8");
 
 /** The views and the code that fills them, as the web crate has them. */
 export const web = (): string => {

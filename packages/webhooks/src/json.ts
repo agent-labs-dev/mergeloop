@@ -22,8 +22,9 @@
 // its last value, as `Value`'s map does.
 //
 // Read as `Value`'s accessors read: a field missing, or `null`, is `null`; of another type than
-// its slot keeps, `OTHER`. A number is kept only as `as_u64` reads it, a non-negative integer,
-// and only up to 2^53 - 1: past it reads as `OTHER`, where the Rust reads it.
+// its slot keeps, `OTHER`. A scalar slot keeps a string, a boolean (`as_bool`), or a number as
+// `as_u64` reads it, a non-negative integer, and only up to 2^53 - 1: past it reads as `OTHER`,
+// where the Rust reads it.
 
 /** A value that is there, but is none of what its slot keeps. */
 export const OTHER: unique symbol = Symbol("other");
@@ -323,9 +324,9 @@ class Reader {
         return true;
       }
       case 0x74:
-        return this.literal("true", node, OTHER);
+        return this.literal("true", node, true);
       case 0x66:
-        return this.literal("false", node, OTHER);
+        return this.literal("false", node, false);
       case 0x6e:
         return this.literal("null", node, null);
       default: {
@@ -343,7 +344,8 @@ class Reader {
       if (this.b[this.pos + k] !== text.charCodeAt(k)) return false;
     }
     this.pos += text.length;
-    if (node?.kind === "scalar" || node?.kind === "among") this.values[node.slot] = kept;
+    if (node?.kind === "scalar") this.values[node.slot] = kept;
+    else if (node?.kind === "among") this.values[node.slot] = kept === null ? null : OTHER;
     return true;
   }
 

@@ -242,6 +242,14 @@ add(
 add("a top-level list", "push", "[]");
 add("a top-level string", "push", '"x"');
 
+add(
+  "installation target renamed",
+  "installation_target",
+  `{"action":"renamed","installation":{"id":7},"account":{"login":"o2"},"changes":{"login":{"from":"o"}},"target_type":"Organization"}`,
+);
+for (const n of ["0e400", "0e309", "1e-2147483647", "0e-2147483648", "0.0e999"])
+  add(`the zero ${n}`, "push", `{"z":${n}}`);
+
 // JSON's grammar: what serde_json takes and refuses.
 const grammar = [
   ["an empty body", ""],

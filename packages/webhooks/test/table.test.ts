@@ -6,7 +6,7 @@
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
 import { MAX_SUITE_PRS, readPayload } from "../src/payload.ts";
-import { configAfterPush, plan, TABLE } from "../src/table.ts";
+import { configAfterPush, PUSH_COMMITS_CAP, plan, TABLE } from "../src/table.ts";
 import rust from "./fixtures/rust-table.json" with { type: "json" };
 import cases from "./fixtures/table-cases.json" with { type: "json" };
 import { bytes } from "./support.ts";
@@ -231,45 +231,101 @@ describe("the table's rereads, not in the Rust", () => {
   const rereads = (event: string, body: string) => plan(event, of(body)).rereads;
   const repo = [{ kind: "repository", installationId: 7, repoId: 42 }];
   const installation = [{ kind: "installation", installationId: 7 }];
-  const push = (ref: string, commits: string) =>
-    `{"ref":"${ref}","installation":{"id":7},"repository":{"id":42,"full_name":"o/r","default_branch":"main"},"commits":[${commits}]}`;
+  // Differs from the Rust on purpose: the Rust wrote `has_config` from the push; here a push
+  // asks for the repository to be read again unless the payload itself shows the config file
+  // untouched (`pushLeavesConfig`).
+  const plain = (
+    ref: string,
+    commits: string,
+    flags = '"forced":false,"created":false,"deleted":false',
+  ) =>
+    `{"ref":"${ref}",${flags},"installation":{"id":7},"repository":{"id":42,"full_name":"o/r","default_branch":"main"},"commits":[${commits}]}`;
+  const C = '".mergeloop/mergeloop.yml"';
+  const L = '".mergepatrol/mergepatrol.yml"';
 
-  // Differs from the Rust on purpose: the Rust wrote `has_config` from the push; here the push
-  // asks for the repository to be read again, and the read writes it.
-  it("aPushToTheDefaultBranchTouchingAConfigPathAsks", () => {
+  it("aPushAsksUnlessItShowsTheConfigFileUntouched", () => {
+    // Touching a config path, either one, either way: asks.
     for (const commit of [
-      '{"added":[".mergeloop/mergeloop.yml"]}',
-      '{"modified":[".mergepatrol/mergepatrol.yml"]}',
-      '{"removed":[".mergepatrol/mergepatrol.yml"]}',
-      '{"added":[".mergeloop/mergeloop.yml"]},{"removed":[".mergeloop/mergeloop.yml"]}',
+      `{"added":[${C}]}`,
+      `{"modified":[${L}]}`,
+      `{"removed":[${L}]}`,
+      `{"added":[${C}]},{"removed":[${C}]}`,
     ]) {
-      expect(rereads("push", push("refs/heads/main", commit)), commit).toEqual(repo);
+      expect(rereads("push", plain("refs/heads/main", commit)), commit).toEqual(repo);
     }
-    // Another branch, another file, no commits: nothing asked.
-    expect(
-      rereads("push", push("refs/heads/topic", '{"added":[".mergeloop/mergeloop.yml"]}')),
-    ).toEqual([]);
-    expect(rereads("push", push("refs/heads/main", '{"added":["a.txt"]}'))).toEqual([]);
-    expect(rereads("push", push("refs/heads/main", ""))).toEqual([]);
+    // Shown untouched: another file on the default branch; anything on another branch or a tag.
+    expect(rereads("push", plain("refs/heads/main", '{"added":["a.txt"]}'))).toEqual([]);
+    expect(rereads("push", plain("refs/heads/topic", `{"added":[${C}]}`))).toEqual([]);
+    expect(rereads("push", plain("refs/heads/topic", "", '"forced":true'))).toEqual([]);
+    expect(rereads("push", plain("refs/tags/v1", ""))).toEqual([]);
+  });
+
+  // Each push whose payload cannot show the file untouched asks.
+  it("aPushThatCannotTellAsks", () => {
+    const other = '{"added":["a.txt"]}';
+    const cases = {
+      forced: plain("refs/heads/main", other, '"forced":true,"created":false,"deleted":false'),
+      created: plain("refs/heads/main", other, '"forced":false,"created":true,"deleted":false'),
+      deleted: plain("refs/heads/main", "", '"forced":false,"created":false,"deleted":true'),
+      "no flags": plain("refs/heads/main", other, '"x":1'),
+      "a flag no boolean": plain(
+        "refs/heads/main",
+        other,
+        '"forced":"no","created":false,"deleted":false',
+      ),
+      "no commits": plain("refs/heads/main", ""),
+      "commits no list": `{"ref":"refs/heads/main","forced":false,"created":false,"deleted":false,"installation":{"id":7},"repository":{"id":42,"full_name":"o/r","default_branch":"main"},"commits":{}}`,
+      "at GitHub's cap": plain("refs/heads/main", Array(PUSH_COMMITS_CAP).fill(other).join(",")),
+      "no default branch": `{"ref":"refs/heads/main","forced":false,"created":false,"deleted":false,"installation":{"id":7},"repository":{"id":42,"full_name":"o/r"},"commits":[${other}]}`,
+      "a ref past its cap": plain(`refs/heads/${"x".repeat(5000)}`, other),
+    };
+    for (const [name, body] of Object.entries(cases)) {
+      expect(rereads("push", body), name).toEqual(repo);
+    }
+    // One under the cap is a whole list.
     expect(
       rereads(
         "push",
-        '{"ref":"refs/heads/main","installation":{"id":7},"repository":{"id":42,"full_name":"o/r"},"commits":[{"added":[".mergeloop/mergeloop.yml"]}]}',
+        plain(
+          "refs/heads/main",
+          Array(PUSH_COMMITS_CAP - 1)
+            .fill(other)
+            .join(","),
+        ),
       ),
     ).toEqual([]);
   });
 
-  it("aRenameATransferOrADeletionAsksForTheRepository", () => {
-    for (const action of ["renamed", "transferred", "deleted"]) {
+  it("aRepositoryEventAsksForTheRepository", () => {
+    for (const action of [
+      "renamed",
+      "transferred",
+      "deleted",
+      "edited",
+      "privatized",
+      "publicized",
+    ]) {
       expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual(repo);
     }
-    for (const action of ["edited", "privatized", "archived", "created"]) {
+    for (const action of ["archived", "unarchived", "created"]) {
       expect(rereads("repository", `{"action":"${action}",${BASE7}}`), action).toEqual([]);
     }
     // By its id alone: a name that does not parse still asks.
     expect(
       rereads("repository", '{"action":"deleted","installation":{"id":7},"repository":{"id":42}}'),
     ).toEqual(repo);
+  });
+
+  it("anAccountRenamedAsksForTheInstallation", () => {
+    expect(
+      rereads(
+        "installation_target",
+        '{"action":"renamed","installation":{"id":7},"account":{"login":"o2"},"changes":{"login":{"from":"o"}}}',
+      ),
+    ).toEqual(installation);
+    expect(rereads("installation_target", '{"action":"other","installation":{"id":7}}')).toEqual(
+      [],
+    );
   });
 
   it("anInstallationEventAsksForTheInstallation", () => {
@@ -307,7 +363,15 @@ describe("the table's rereads, not in the Rust", () => {
 
   it("noOtherEventAsks", () => {
     for (const event of Object.keys(TABLE)) {
-      if (["push", "repository", "installation", "installation_repositories"].includes(event))
+      if (
+        [
+          "push",
+          "repository",
+          "installation",
+          "installation_repositories",
+          "installation_target",
+        ].includes(event)
+      )
         continue;
       expect(rereads(event, `{"action":"deleted",${BASE7}}`), event).toEqual([]);
     }

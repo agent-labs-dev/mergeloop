@@ -46,7 +46,10 @@ describe("scan", () => {
 
   it("readsAsValueReads", () => {
     // Another type than the slot keeps is there, but `OTHER`; missing and `null` are `null`.
-    expect(slot('{"a":true}', A)).toBe(OTHER);
+    expect(slot('{"a":true}', A)).toBe(true);
+    expect(slot('{"a":false}', A)).toBe(false);
+    expect(slot('{"f":true}', F)).toBe(OTHER);
+    expect(slot('{"f":null}', F)).toBeNull();
     expect(slot('{"a":{}}', A)).toBe(OTHER);
     expect(slot('{"a":[]}', A)).toBe(OTHER);
     expect(slot('{"a":null}', A)).toBeNull();

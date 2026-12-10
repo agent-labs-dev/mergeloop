@@ -1,0 +1,762 @@
+[
+  {
+    "name": "push to a topic branch",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/topic\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[]}"
+  },
+  {
+    "name": "push to the default branch",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[]}"
+  },
+  {
+    "name": "push adds the config file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push adds the config file on a topic",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/topic\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push of another file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\"a.txt\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push adds the file and another",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"},{\"id\":\"c\",\"added\":[\"a.txt\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push moves the legacy file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[\".mergepatrol/mergepatrol.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push removes the file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[\".mergeloop/mergeloop.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push adds then removes the legacy",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"},{\"id\":\"c\",\"added\":[],\"removed\":[\".mergepatrol/mergepatrol.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push removes the legacy only",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[\".mergepatrol/mergepatrol.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push adds then removes the file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"},{\"id\":\"c\",\"added\":[],\"removed\":[\".mergeloop/mergeloop.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push removes both",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[\".mergeloop/mergeloop.yml\"],\"modified\":[],\"message\":\"m\"},{\"id\":\"c\",\"added\":[],\"removed\":[\".mergepatrol/mergepatrol.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push removes both in one",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[\".mergeloop/mergeloop.yml\",\".mergepatrol/mergepatrol.yml\"],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push modifies the legacy file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[],\"modified\":[\".mergepatrol/mergepatrol.yml\"],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push removes then adds the file",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[],\"removed\":[\".mergeloop/mergeloop.yml\"],\"modified\":[],\"message\":\"m\"},{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push of a tag",
+    "event": "push",
+    "body": "{\"ref\":\"refs/tags/v1\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push without a default branch",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push whose commits are no list",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":{}}"
+  },
+  {
+    "name": "push without commits",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "push whose added is no list",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"added\":\".mergeloop/mergeloop.yml\",\"removed\":[],\"modified\":[]}]}"
+  },
+  {
+    "name": "push whose files are not strings",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"added\":[1,null,{\"p\":\".mergeloop/mergeloop.yml\"}],\"removed\":[],\"modified\":[]}]}"
+  },
+  {
+    "name": "push names the file with escapes",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"added\":[\"\\u002emergeloop\\/mergeloop.yml\"]}]}"
+  },
+  {
+    "name": "push whose ref is no string",
+    "event": "push",
+    "body": "{\"ref\":7,\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[{\"id\":\"c\",\"added\":[\".mergeloop/mergeloop.yml\"],\"removed\":[],\"modified\":[],\"message\":\"m\"}]}"
+  },
+  {
+    "name": "push of a branch named like a path",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/a/b\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[]}"
+  },
+  {
+    "name": "push whose ref is refs/heads/",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"commits\":[]}"
+  },
+  {
+    "name": "labeled, own PR, open",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, fork PR, open",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, fork PR, closed",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"closed\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, head repo gone",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":null}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, head repo missing",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\"}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, head repo name no string",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":5}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, no label",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}}}"
+  },
+  {
+    "name": "labeled, label name no string",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":1}}"
+  },
+  {
+    "name": "labeled, fork, no head sha",
+    "event": "pull_request",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "unlabeled",
+    "event": "pull_request",
+    "body": "{\"action\":\"unlabeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "synchronize",
+    "event": "pull_request",
+    "body": "{\"action\":\"synchronize\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"head\":{\"sha\":\"new\"}}}"
+  },
+  {
+    "name": "synchronize without a head",
+    "event": "pull_request",
+    "body": "{\"action\":\"synchronize\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3}}"
+  },
+  {
+    "name": "edited",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "opened",
+    "event": "pull_request",
+    "body": "{\"action\":\"opened\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "closed",
+    "event": "pull_request",
+    "body": "{\"action\":\"closed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "a PR without a number",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{}}"
+  },
+  {
+    "name": "a PR numbered as a float",
+    "event": "pull_request",
+    "body": "{\"action\":\"synchronize\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3.0,\"head\":{\"sha\":\"new\"}}}"
+  },
+  {
+    "name": "a PR numbered negative",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":-3}}"
+  },
+  {
+    "name": "a PR numbered with an exponent",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3e0}}"
+  },
+  {
+    "name": "a PR numbered as a string",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":\"3\"}}"
+  },
+  {
+    "name": "a PR numbered past 2^53",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":9007199254740993}}"
+  },
+  {
+    "name": "action no string",
+    "event": "pull_request",
+    "body": "{\"action\":1,\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "labeled, duplicate action key",
+    "event": "pull_request",
+    "body": "{\"action\":\"opened\",\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"fork/r\"}}},\"label\":{\"name\":\"mp\"}}"
+  },
+  {
+    "name": "review submitted",
+    "event": "pull_request_review",
+    "body": "{\"action\":\"submitted\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "review thread resolved",
+    "event": "pull_request_review_thread",
+    "body": "{\"action\":\"resolved\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "review without a PR",
+    "event": "pull_request_review",
+    "body": "{\"action\":\"submitted\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "review comment",
+    "event": "pull_request_review_comment",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "issue comment",
+    "event": "issue_comment",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"issue\":{\"number\":3}}"
+  },
+  {
+    "name": "check run",
+    "event": "check_run",
+    "body": "{\"action\":\"completed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_run\":{\"head_sha\":\"abc\"}}"
+  },
+  {
+    "name": "check run without a sha",
+    "event": "check_run",
+    "body": "{\"action\":\"completed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_run\":{}}"
+  },
+  {
+    "name": "status",
+    "event": "status",
+    "body": "{\"sha\":\"def\",\"state\":\"success\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "status without a sha",
+    "event": "status",
+    "body": "{\"state\":\"success\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "check suite requested",
+    "event": "check_suite",
+    "body": "{\"action\":\"requested\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_suite\":{\"head_sha\":\"abc\",\"pull_requests\":[{\"number\":1}]}}"
+  },
+  {
+    "name": "check suite completed",
+    "event": "check_suite",
+    "body": "{\"action\":\"completed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_suite\":{\"head_sha\":\"abc\",\"pull_requests\":[{\"number\":1},{\"number\":2},{\"id\":9}]}}"
+  },
+  {
+    "name": "check suite completed, no PR list",
+    "event": "check_suite",
+    "body": "{\"action\":\"completed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_suite\":{\"head_sha\":\"abc\",\"pull_requests\":{}}}"
+  },
+  {
+    "name": "check suite completed, no sha",
+    "event": "check_suite",
+    "body": "{\"action\":\"completed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"check_suite\":{\"pull_requests\":[{\"number\":4}]}}"
+  },
+  {
+    "name": "workflow run",
+    "event": "workflow_run",
+    "body": "{\"action\":\"requested\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"workflow_run\":{\"head_sha\":\"w\"}}"
+  },
+  {
+    "name": "workflow run without a sha",
+    "event": "workflow_run",
+    "body": "{\"action\":\"requested\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"workflow_run\":{}}"
+  },
+  {
+    "name": "repository edited",
+    "event": "repository",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository privatized",
+    "event": "repository",
+    "body": "{\"action\":\"privatized\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository publicized",
+    "event": "repository",
+    "body": "{\"action\":\"publicized\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository renamed",
+    "event": "repository",
+    "body": "{\"action\":\"renamed\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository transferred",
+    "event": "repository",
+    "body": "{\"action\":\"transferred\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository deleted",
+    "event": "repository",
+    "body": "{\"action\":\"deleted\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository archived",
+    "event": "repository",
+    "body": "{\"action\":\"archived\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository unarchived",
+    "event": "repository",
+    "body": "{\"action\":\"unarchived\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository created",
+    "event": "repository",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository without an action",
+    "event": "repository",
+    "body": "{\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "branch_protection_rule created",
+    "event": "branch_protection_rule",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "branch_protection_rule bare",
+    "event": "branch_protection_rule",
+    "body": "{}"
+  },
+  {
+    "name": "repository_ruleset created",
+    "event": "repository_ruleset",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "repository_ruleset bare",
+    "event": "repository_ruleset",
+    "body": "{}"
+  },
+  {
+    "name": "issues",
+    "event": "issues",
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"issue\":{\"number\":1},\"label\":{\"name\":\"mergeloop\"}}"
+  },
+  {
+    "name": "installation created",
+    "event": "installation",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7,\"account\":{\"login\":\"o\",\"type\":\"Organization\"}},\"repositories\":[{\"id\":42,\"full_name\":\"o/r\"}],\"sender\":{\"login\":\"u\"}}"
+  },
+  {
+    "name": "installation deleted",
+    "event": "installation",
+    "body": "{\"action\":\"deleted\",\"installation\":{\"id\":7},\"sender\":{\"login\":\"u\"}}"
+  },
+  {
+    "name": "installation repositories removed",
+    "event": "installation_repositories",
+    "body": "{\"action\":\"removed\",\"installation\":{\"id\":7},\"repositories_removed\":[{\"id\":42,\"full_name\":\"o/r\"}]}"
+  },
+  {
+    "name": "an event no row names",
+    "event": "star",
+    "body": "{\"action\":\"created\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "no event",
+    "event": null,
+    "body": "{\"action\":\"labeled\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"}}"
+  },
+  {
+    "name": "no installation",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "installation id as a string",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":\"7\"},\"repository\":{\"id\":42,\"full_name\":\"o/r\",\"default_branch\":\"main\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "a repo name without a slash",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "a repo name with two slashes",
+    "event": "pull_request",
+    "body": "{\"action\":\"edited\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"o/r/x\"},\"pull_request\":{\"number\":3,\"state\":\"open\",\"head\":{\"sha\":\"s3\",\"repo\":{\"full_name\":\"o/r\"}}}}"
+  },
+  {
+    "name": "a repo name with an empty owner",
+    "event": "push",
+    "body": "{\"ref\":\"refs/heads/main\",\"installation\":{\"id\":7},\"repository\":{\"id\":42,\"full_name\":\"/r\"}}"
+  },
+  {
+    "name": "a top-level list",
+    "event": "push",
+    "body": "[]"
+  },
+  {
+    "name": "a top-level string",
+    "event": "push",
+    "body": "\"x\""
+  },
+  {
+    "name": "an empty body",
+    "event": "push",
+    "body": ""
+  },
+  {
+    "name": "whitespace only",
+    "event": "push",
+    "body": "  \n"
+  },
+  {
+    "name": "an open object",
+    "event": "push",
+    "body": "{"
+  },
+  {
+    "name": "a trailing comma in an object",
+    "event": "push",
+    "body": "{\"a\":1,}"
+  },
+  {
+    "name": "a trailing comma in a list",
+    "event": "push",
+    "body": "{\"a\":[1,]}"
+  },
+  {
+    "name": "a leading zero",
+    "event": "push",
+    "body": "{\"a\":01}"
+  },
+  {
+    "name": "a bare point",
+    "event": "push",
+    "body": "{\"a\":1.}"
+  },
+  {
+    "name": "a leading point",
+    "event": "push",
+    "body": "{\"a\":.5}"
+  },
+  {
+    "name": "a plus sign",
+    "event": "push",
+    "body": "{\"a\":+1}"
+  },
+  {
+    "name": "an exponent without digits",
+    "event": "push",
+    "body": "{\"a\":1e}"
+  },
+  {
+    "name": "minus alone",
+    "event": "push",
+    "body": "{\"a\":-}"
+  },
+  {
+    "name": "every number form",
+    "event": "push",
+    "body": "{\"a\":[0,-0,1.5,-2.25e+10,3E-2,10e5,123456789012345678901234567890]}"
+  },
+  {
+    "name": "a control character in a string",
+    "event": "push",
+    "body": "{\"a\":\"x\u0001y\"}"
+  },
+  {
+    "name": "a tab in a string",
+    "event": "push",
+    "body": "{\"a\":\"x\ty\"}"
+  },
+  {
+    "name": "a lone high surrogate",
+    "event": "push",
+    "body": "{\"a\":\"\\ud800\"}"
+  },
+  {
+    "name": "a lone low surrogate",
+    "event": "push",
+    "body": "{\"a\":\"\\udc00\"}"
+  },
+  {
+    "name": "a high surrogate then a letter",
+    "event": "push",
+    "body": "{\"a\":\"\\ud800\\u0041\"}"
+  },
+  {
+    "name": "a surrogate pair",
+    "event": "push",
+    "body": "{\"a\":\"\\ud83d\\ude00\"}"
+  },
+  {
+    "name": "a bad escape",
+    "event": "push",
+    "body": "{\"a\":\"\\x\"}"
+  },
+  {
+    "name": "a short unicode escape",
+    "event": "push",
+    "body": "{\"a\":\"\\u12\"}"
+  },
+  {
+    "name": "every simple escape",
+    "event": "push",
+    "body": "{\"a\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}"
+  },
+  {
+    "name": "single quotes",
+    "event": "push",
+    "body": "{'a':1}"
+  },
+  {
+    "name": "a bad literal",
+    "event": "push",
+    "body": "{\"a\":tru}"
+  },
+  {
+    "name": "NaN",
+    "event": "push",
+    "body": "{\"a\":NaN}"
+  },
+  {
+    "name": "trailing text",
+    "event": "push",
+    "body": "{\"a\":1} x"
+  },
+  {
+    "name": "two values",
+    "event": "push",
+    "body": "{} {}"
+  },
+  {
+    "name": "a key no string",
+    "event": "push",
+    "body": "{a:1}"
+  },
+  {
+    "name": "a missing colon",
+    "event": "push",
+    "body": "{\"a\" 1}"
+  },
+  {
+    "name": "a missing comma",
+    "event": "push",
+    "body": "{\"a\":1 \"b\":2}"
+  },
+  {
+    "name": "unclosed string",
+    "event": "push",
+    "body": "{\"a\":\"x"
+  },
+  {
+    "name": "whitespace everywhere",
+    "event": "push",
+    "body": " \t\r\n{ \"a\" : [ 1 , { } , [ ] , null , true , false ] } \n"
+  },
+  {
+    "name": "a top-level number",
+    "event": "push",
+    "body": "1"
+  },
+  {
+    "name": "a top-level null",
+    "event": "push",
+    "body": "null"
+  },
+  {
+    "name": "non-ASCII text",
+    "event": "push",
+    "body": "{\"a\":\"héllo ☃ 😀\"}"
+  },
+  {
+    "name": "a key __proto__",
+    "event": "push",
+    "body": "{\"__proto__\":{\"id\":7},\"installation\":{\"id\":7}}"
+  },
+  {
+    "name": "a vertical tab as whitespace",
+    "event": "push",
+    "body": "\u000b{}"
+  },
+  {
+    "name": "a form feed as whitespace",
+    "event": "push",
+    "body": "\f{}"
+  },
+  {
+    "name": "a non-breaking space as whitespace",
+    "event": "push",
+    "body": " {}"
+  },
+  {
+    "name": "lists 126 deep",
+    "event": "push",
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+  },
+  {
+    "name": "objects 126 deep",
+    "event": "push",
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+  },
+  {
+    "name": "lists 127 deep",
+    "event": "push",
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+  },
+  {
+    "name": "objects 127 deep",
+    "event": "push",
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+  },
+  {
+    "name": "lists 128 deep",
+    "event": "push",
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+  },
+  {
+    "name": "objects 128 deep",
+    "event": "push",
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+  },
+  {
+    "name": "lists 200 deep",
+    "event": "push",
+    "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+  },
+  {
+    "name": "objects 200 deep",
+    "event": "push",
+    "body": "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+  },
+  {
+    "name": "lists 127 deep inside a kept field",
+    "event": "push",
+    "body": "{\"commits\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+  },
+  {
+    "name": "lists 128 deep inside a kept field",
+    "event": "push",
+    "body": "{\"commits\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+  },
+  {
+    "name": "a lone continuation byte",
+    "event": "push",
+    "bodyHex": "7b2261223a22788079227d"
+  },
+  {
+    "name": "an overlong slash",
+    "event": "push",
+    "bodyHex": "7b2261223a22c0af227d"
+  },
+  {
+    "name": "an encoded surrogate",
+    "event": "push",
+    "bodyHex": "7b2261223a22eda080227d"
+  },
+  {
+    "name": "past U+10FFFF",
+    "event": "push",
+    "bodyHex": "7b2261223a22f4908080227d"
+  },
+  {
+    "name": "a truncated sequence",
+    "event": "push",
+    "bodyHex": "7b2261223a22e282227d"
+  },
+  {
+    "name": "a valid euro sign",
+    "event": "push",
+    "bodyHex": "7b2261223a22e282ac227d"
+  },
+  {
+    "name": "a byte F5",
+    "event": "push",
+    "bodyHex": "7b2261223a22f5808080227d"
+  },
+  {
+    "name": "a byte FF",
+    "event": "push",
+    "bodyHex": "7b2261223a22ff227d"
+  },
+  {
+    "name": "a valid four-byte sequence",
+    "event": "push",
+    "bodyHex": "7b2261223a22f09f9880227d"
+  },
+  {
+    "name": "the smallest three-byte E0",
+    "event": "push",
+    "bodyHex": "7b2261223a22e0a080227d"
+  },
+  {
+    "name": "an overlong E0",
+    "event": "push",
+    "bodyHex": "7b2261223a22e09f80227d"
+  },
+  {
+    "name": "no UTF-8 outside a string",
+    "event": "push",
+    "bodyHex": "7b2261223a31807d"
+  },
+  {
+    "name": "a BOM",
+    "event": "push",
+    "bodyHex": "efbbbf7b7d"
+  },
+  {
+    "name": "bad UTF-8 in a kept field",
+    "event": "push",
+    "bodyHex": "7b22726566223a22726566732f68656164732fff222c22696e7374616c6c6174696f6e223a7b226964223a377d2c227265706f7369746f7279223a7b226964223a34322c2266756c6c5f6e616d65223a226f2f72227d7d"
+  }
+]

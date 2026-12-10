@@ -3,7 +3,7 @@
 // tests derive from it. Its own entry, `@mergeloop/api/routes`, as it reaches `@mergeloop/auth`.
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import { ApiGroup } from "./Api/Api.ts";
+import { PullsGroup, QueueGroup, ReposGroup, SettingsGroup } from "./Api/Api.ts";
 import { AuthGroup } from "./Api/Auth.ts";
 import { BillingGroup } from "./Api/Billing.ts";
 import { BuildsGroup } from "./Api/Builds.ts";
@@ -11,10 +11,10 @@ import { ChangelogGroup } from "./Api/Changelog.ts";
 import { McpGroup } from "./Api/Mcp.ts";
 import { NeedGroup } from "./Api/Need.ts";
 import { OAuthGroup } from "./Api/OAuth.ts";
-import { ReviewGroup } from "./Api/Review.ts";
+import { AgentReviewGroup, ReviewSettingsGroup } from "./Api/Review.ts";
 import { ReviewStatsGroup } from "./Api/ReviewStats.ts";
 import { V1Group } from "./Api/V1.ts";
-import { WebhookGroup } from "./Api/Webhook.ts";
+import { WebhooksGroup } from "./Api/Webhook.ts";
 import { ApiErrors } from "./Errors.ts";
 import { SystemGroup } from "./System.ts";
 
@@ -29,7 +29,7 @@ export * as ReviewViews from "./Api/Review.ts";
 export * as ReviewStatsViews from "./Api/ReviewStats.ts";
 export * as Views from "./Api/Views.ts";
 export {
-  ApiGroup,
+  AgentReviewGroup,
   AuthGroup,
   BillingGroup,
   BuildsGroup,
@@ -37,26 +37,37 @@ export {
   McpGroup,
   NeedGroup,
   OAuthGroup,
-  ReviewGroup,
+  PullsGroup,
+  QueueGroup,
+  ReposGroup,
+  ReviewSettingsGroup,
   ReviewStatsGroup,
+  SettingsGroup,
   SystemGroup,
   V1Group,
-  WebhookGroup,
+  WebhooksGroup,
 };
 
-/** Every route, in the order of `ROUTES` as far as grouping by module keeps it. */
+/**
+ * Every route, in the order of `ROUTES`: each group is one module's routes, split where `ROUTES`
+ * puts another module's between them.
+ */
 export class RoutesApi extends HttpApi.make("MergeLoopApi")
   .add(SystemGroup)
   .add(ChangelogGroup)
   .add(AuthGroup)
-  .add(WebhookGroup)
+  .add(WebhooksGroup)
   .add(McpGroup)
   .add(OAuthGroup)
   .add(V1Group)
-  .add(ApiGroup)
+  .add(QueueGroup)
   .add(ReviewStatsGroup)
+  .add(ReposGroup)
   .add(NeedGroup)
-  .add(ReviewGroup)
+  .add(PullsGroup)
+  .add(AgentReviewGroup)
+  .add(SettingsGroup)
+  .add(ReviewSettingsGroup)
   .add(BuildsGroup)
   .add(BillingGroup)
   .middleware(ApiErrors) {}

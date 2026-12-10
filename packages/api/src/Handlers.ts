@@ -12,7 +12,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
-import type { ApiGroup } from "./Api/Api.ts";
+import type { PullsGroup, QueueGroup, ReposGroup, SettingsGroup } from "./Api/Api.ts";
 import type { AuthGroup } from "./Api/Auth.ts";
 import type { BillingGroup } from "./Api/Billing.ts";
 import type { BuildsGroup } from "./Api/Builds.ts";
@@ -20,10 +20,10 @@ import type { ChangelogGroup } from "./Api/Changelog.ts";
 import type { McpGroup } from "./Api/Mcp.ts";
 import type { NeedGroup } from "./Api/Need.ts";
 import type { OAuthGroup } from "./Api/OAuth.ts";
-import type { ReviewGroup } from "./Api/Review.ts";
+import type { AgentReviewGroup, ReviewSettingsGroup } from "./Api/Review.ts";
 import type { ReviewStatsGroup } from "./Api/ReviewStats.ts";
 import type { V1Group } from "./Api/V1.ts";
-import type { WebhookGroup } from "./Api/Webhook.ts";
+import type { WebhooksGroup } from "./Api/Webhook.ts";
 import { type ApiError, NotImplemented } from "./Errors.ts";
 import { RoutesApi } from "./Routes.ts";
 import type { SystemGroup } from "./System.ts";
@@ -54,9 +54,10 @@ export class ChangelogHandlers extends Context.Service<
 export class AuthHandlers extends Context.Service<AuthHandlers, Port<typeof AuthGroup>>()(
   "@mergeloop/api/AuthHandlers",
 ) {}
-export class WebhookHandlers extends Context.Service<WebhookHandlers, Port<typeof WebhookGroup>>()(
-  "@mergeloop/api/WebhookHandlers",
-) {}
+export class WebhooksHandlers extends Context.Service<
+  WebhooksHandlers,
+  Port<typeof WebhooksGroup>
+>()("@mergeloop/api/WebhooksHandlers") {}
 export class McpHandlers extends Context.Service<McpHandlers, Port<typeof McpGroup>>()(
   "@mergeloop/api/McpHandlers",
 ) {}
@@ -66,19 +67,34 @@ export class OAuthHandlers extends Context.Service<OAuthHandlers, Port<typeof OA
 export class V1Handlers extends Context.Service<V1Handlers, Port<typeof V1Group>>()(
   "@mergeloop/api/V1Handlers",
 ) {}
-export class ApiHandlers extends Context.Service<ApiHandlers, Port<typeof ApiGroup>>()(
-  "@mergeloop/api/ApiHandlers",
+export class QueueHandlers extends Context.Service<QueueHandlers, Port<typeof QueueGroup>>()(
+  "@mergeloop/api/QueueHandlers",
 ) {}
 export class ReviewStatsHandlers extends Context.Service<
   ReviewStatsHandlers,
   Port<typeof ReviewStatsGroup>
 >()("@mergeloop/api/ReviewStatsHandlers") {}
+export class ReposHandlers extends Context.Service<ReposHandlers, Port<typeof ReposGroup>>()(
+  "@mergeloop/api/ReposHandlers",
+) {}
 export class NeedHandlers extends Context.Service<NeedHandlers, Port<typeof NeedGroup>>()(
   "@mergeloop/api/NeedHandlers",
 ) {}
-export class ReviewHandlers extends Context.Service<ReviewHandlers, Port<typeof ReviewGroup>>()(
-  "@mergeloop/api/ReviewHandlers",
+export class PullsHandlers extends Context.Service<PullsHandlers, Port<typeof PullsGroup>>()(
+  "@mergeloop/api/PullsHandlers",
 ) {}
+export class AgentReviewHandlers extends Context.Service<
+  AgentReviewHandlers,
+  Port<typeof AgentReviewGroup>
+>()("@mergeloop/api/AgentReviewHandlers") {}
+export class SettingsHandlers extends Context.Service<
+  SettingsHandlers,
+  Port<typeof SettingsGroup>
+>()("@mergeloop/api/SettingsHandlers") {}
+export class ReviewSettingsHandlers extends Context.Service<
+  ReviewSettingsHandlers,
+  Port<typeof ReviewSettingsGroup>
+>()("@mergeloop/api/ReviewSettingsHandlers") {}
 export class BuildsHandlers extends Context.Service<BuildsHandlers, Port<typeof BuildsGroup>>()(
   "@mergeloop/api/BuildsHandlers",
 ) {}
@@ -91,14 +107,18 @@ export const PORTS = {
   system: SystemHandlers,
   changelog: ChangelogHandlers,
   auth: AuthHandlers,
-  webhook: WebhookHandlers,
+  webhooks: WebhooksHandlers,
   mcp: McpHandlers,
   oauth: OAuthHandlers,
   v1: V1Handlers,
-  api: ApiHandlers,
+  queue: QueueHandlers,
   reviewStats: ReviewStatsHandlers,
+  repos: ReposHandlers,
   need: NeedHandlers,
-  review: ReviewHandlers,
+  pulls: PullsHandlers,
+  agentReview: AgentReviewHandlers,
+  settings: SettingsHandlers,
+  reviewSettings: ReviewSettingsHandlers,
   builds: BuildsHandlers,
   billing: BillingHandlers,
 } as const;
@@ -163,14 +183,18 @@ export const HandlersLive = Layer.mergeAll(
   serve("system"),
   serve("changelog"),
   serve("auth"),
-  serve("webhook"),
+  serve("webhooks"),
   serve("mcp"),
   serve("oauth"),
   serve("v1"),
-  serve("api"),
+  serve("queue"),
   serve("reviewStats"),
+  serve("repos"),
   serve("need"),
-  serve("review"),
+  serve("pulls"),
+  serve("agentReview"),
+  serve("settings"),
+  serve("reviewSettings"),
   serve("builds"),
   serve("billing"),
 );

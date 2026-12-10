@@ -37,7 +37,7 @@ import { SettingsLive } from "./settings.ts";
 
 export { AuthLive } from "./auth.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
-export { callerOnOneClock, fixedAt, oneClock, onOneClock } from "./OneClock.ts";
+export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export { OAuthLive } from "./oauth.ts";
 export {
   type ChatGptLogin,

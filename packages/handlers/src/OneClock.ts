@@ -8,6 +8,7 @@
 // would stand over one a router middleware set. Inside, the innermost `Clock` wins.
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -26,12 +27,29 @@ export const fixedAt = (nowMs: number, under: Clock.Clock): Clock.Clock => {
 };
 
 /**
- * `self`, with the wall clock read once, when it starts, and fixed there. Inside another, it
- * reads the outer's instant: nesting changes nothing.
+ * The instant the request is at, once its first `oneClock` read it. A context reference of its
+ * own, not only the fixed `Clock`: `HttpApiBuilder` runs a route under its group's build
+ * context, which may hold a `Clock` of its own (a test's) and stand it over the request's, but
+ * holds no instant, so a nested `oneClock` still finds the request's.
+ */
+export const RequestInstant = Context.Reference<number | undefined>(
+  "@mergeloop/handlers/RequestInstant",
+  { defaultValue: () => undefined },
+);
+
+/**
+ * `self`, with the wall clock read once, when the request's first `oneClock` starts, and fixed
+ * there. Inside another, it keeps the outer's instant: nesting changes nothing.
  */
 export const oneClock = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-  Clock.clockWith((under) =>
-    Effect.provideService(self, Clock.Clock, fixedAt(under.currentTimeMillisUnsafe(), under)),
+  Effect.flatMap(Effect.service(RequestInstant), (held) =>
+    Clock.clockWith((under) => {
+      const now = held ?? under.currentTimeMillisUnsafe();
+      return self.pipe(
+        Effect.provideService(Clock.Clock, fixedAt(now, under)),
+        Effect.provideService(RequestInstant, now),
+      );
+    }),
   );
 
 /** Each of a port's handlers, run on one clock. */

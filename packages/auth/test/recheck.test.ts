@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { User } from "@mergeloop/github";
 import { Vault } from "@mergeloop/vault";
 import { type Session, Sessions } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -27,7 +28,7 @@ import {
   SAVE_BOUND,
 } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
-import { within } from "../src/sessions.ts";
+import { deadline } from "../src/sessions.ts";
 import {
   type Call,
   gate,
@@ -204,9 +205,42 @@ describe("the budget's bounds", () => {
 
   it.effect("aStepBegunAtItsInstantIsRefusedAndOneBeforeItRuns", () =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(T0);
-      expect((yield* Effect.flip(within(T0)(Effect.succeed(1))))._tag).toBe("AuthInternal");
-      expect(yield* within(T0 + 1)(Effect.succeed(1))).toBe(1);
+      const spent = yield* deadline(0);
+      expect((yield* Effect.flip(spent.within(Effect.succeed(1))))._tag).toBe("AuthInternal");
+      const open = yield* deadline(1);
+      expect(yield* open.within(Effect.succeed(1))).toBe(1);
+    }),
+  );
+
+  it.effect("aDeadlineFiresWhenTheWallClockStandsStill", () =>
+    // A request fixes its wall clock (the Worker's `oneClock`): a bound measured on it would
+    // give every step its whole bound again. Two four-second steps under five seconds: the
+    // second is cut at five.
+    Effect.gen(function* () {
+      const test = yield* Effect.withFiber((f) =>
+        Effect.succeed(f.getRef(Clock.Clock) as TestClock.TestClock),
+      );
+      const frozen: Clock.Clock = {
+        currentTimeMillisUnsafe: () => T0,
+        currentTimeMillis: Effect.succeed(T0),
+        currentTimeNanosUnsafe: () => BigInt(T0) * 1_000_000n,
+        currentTimeNanos: Effect.succeed(BigInt(T0) * 1_000_000n),
+        monotonicTimeNanosUnsafe: () => test.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: test.monotonicTimeNanos,
+        sleep: (d) => test.sleep(d),
+      };
+      const steps = Effect.gen(function* () {
+        const prep = yield* deadline(PREP_BOUND);
+        yield* prep.within(Effect.sleep("4 seconds"));
+        return yield* Effect.result(prep.within(Effect.sleep("4 seconds")));
+      }).pipe(Effect.provideService(Clock.Clock, frozen));
+      const fiber = yield* Effect.forkChild(steps);
+      // Past both steps' ends: a bound that restarts would let the second finish at eight.
+      yield* TestClock.adjust("4 seconds");
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("4 seconds");
+      const second = yield* Fiber.join(fiber);
+      expect(second._tag).toBe("Failure");
     }),
   );
 

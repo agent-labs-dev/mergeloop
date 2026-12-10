@@ -48,6 +48,6 @@ export { CallerMiddleware, CurrentCaller } from "./middleware.ts";
 export { nameOf, validChallenge, validName } from "./oauth.ts";
 export { hosted, loopback, redirectAllowed } from "./redirects.ts";
 export { type Readable, readableContains, Seen } from "./Seen.ts";
-export { checkDue, stillValid } from "./sessions.ts";
+export { checkDue, type Deadline, deadline, stillValid } from "./sessions.ts";
 export { installDestination } from "./signIn.ts";
 export { SessionView } from "./views.ts";

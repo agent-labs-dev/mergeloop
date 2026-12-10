@@ -11,7 +11,7 @@ import { ApiErrors, Body, BodyLimit } from "@mergeloop/api/errors";
 import { notImplementedExcept, SystemHandlers } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { RepoKey, RepoName } from "@mergeloop/core";
-import { callerOnOneClock, GROUPS, HandlersLive } from "@mergeloop/handlers";
+import { callerOnOneClock, GROUPS, HandlersLive, oneClock } from "@mergeloop/handlers";
 import { callersFromAuth, serving } from "@mergeloop/mcp";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -99,7 +99,7 @@ export interface ApiOptions {
  * Every production group's routes, with the ports and middlewares they need but the services:
  * the stores, `Auth`, the vault and the rest of `handlerServices`.
  */
-export const Handlers = serving({ version: pkg.version }).pipe(
+export const Handlers = serving({ version: pkg.version, around: oneClock }).pipe(
   Layer.provide(
     Layer.mergeAll(SystemLive, HandlersLive, notImplementedExcept("system", "mcp", ...GROUPS)),
   ),

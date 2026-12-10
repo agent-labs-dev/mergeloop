@@ -259,6 +259,11 @@ export const callersFromAuth: Layer.Layer<Callers, never, Auth | AuthConfig> = L
 export interface McpOptions {
   /** `serverInfo.version`: the Rust says its crate's, `0.1.0`. */
   readonly version: string;
+  /**
+   * Runs around each request to `/mcp`, the bearer's check and the tool's route both: the
+   * Worker's `oneClock`, so the request reads the time once.
+   */
+  readonly around?: <A, E, R>(self: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 }
 
 /** The MCP routes' handlers, as `McpHandlers` is the port of. */
@@ -364,8 +369,9 @@ export const make = (options: McpOptions) =>
         });
       });
 
+    const around = options.around ?? ((self) => self);
     return McpHandlers.of({
-      post: ({ request }) => post(request),
+      post: ({ request }) => around(post(request)),
       /** No server-sent events: everything is answered in the POST. */
       get: () => Effect.succeed(HttpServerResponse.empty({ status: 405 })),
     });

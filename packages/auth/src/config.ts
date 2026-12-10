@@ -68,7 +68,8 @@ export class AuthConfig extends Context.Service<
 }
 
 /** Cookies carry `Secure` when the dashboard is served over https. */
-export const secureCookies = (publicUrl: string): boolean => publicUrl.startsWith("https://");
+export const secureCookies = (publicUrl: string): boolean =>
+  publicUrl.toLowerCase().startsWith("https://");
 
 /** Where the deploy puts the setup token: a secret it generates and shows the owner once. */
 export const SETUP_TOKEN_ENV = "MERGELOOP_SETUP_TOKEN";

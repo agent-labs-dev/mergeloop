@@ -238,6 +238,13 @@ describe("Redeliveries", () => {
       });
       yield* r.refused("a", 3, T0 + 1);
       expect((yield* exec("SELECT attempted_at FROM redeliveries"))[0]?.attempted_at).toBe(T0 + 5);
+      // Nor a try's own attempt time, from a run slower than the last refusal.
+      yield* r.refused("a", 3, T0 + 9);
+      yield* r.sent("a", 3, T0 + 6);
+      expect((yield* exec("SELECT tries, attempted_at FROM redeliveries"))[0]).toEqual({
+        tries: 2,
+        attempted_at: T0 + 9,
+      });
       // A repeat of the same delivery keeps the newer time.
       yield* r.take([delivery(3, "a", 500)], T0 + 2, 10);
       expect((yield* exec("SELECT updated_at FROM redeliveries"))[0]?.updated_at).toBe(T0 + 10);

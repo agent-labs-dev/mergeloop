@@ -1,11 +1,11 @@
 # Mutation pass
 
-53 mutants over `packages/discovery/src`, `packages/workspace/src/Discovered.ts` and
+51 mutants over `packages/discovery/src`, `packages/workspace/src/Discovered.ts` and
 `packages/github/src/installations/Installations.ts`, each applied by hand-written find and
 replace, the covering suites run (the discovery model at 60 seeds × 400 steps while mutating),
 then reverted. The first pass left 9 alive and 2 that did not apply (the source had been
-reformatted); a test was added for each survivor but one, below. Final: 50 killed, 1 equivalent
-(the 2 that did not apply were fixed and killed).
+reformatted, fixed and then killed); a test was added for each survivor but one, below. Final:
+50 killed, 1 equivalent.
 
 | Mutant                    | File          | Killed by                                                                 |
 | ------------------------- | ------------- | ------------------------------------------------------------------------- |

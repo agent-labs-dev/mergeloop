@@ -140,7 +140,6 @@
 {"id":"vote/does-not-hold","fn":"vote","text":"A middleware rejects it first.\n`verdict: does not hold`"}
 {"id":"vote/holds","fn":"vote","text":"The header reaches it unchecked.\n\nVERDICT: holds\n"}
 {"id":"vote/holds-alone","fn":"vote","text":"VERDICT: holds"}
-{"id":"vote/dressing-only-last","fn":"vote","text":"Reached.\nVERDICT: holds\n**\n` . `"}
 {"id":"vote/crlf","fn":"vote","text":"Reached.\r\nVERDICT: HOLDS\r\n"}
 {"id":"vote/nel-around","fn":"vote","text":"Reached.\nVERDICT: holds"}
 {"id":"vote/bom-around","fn":"vote","text":"Reached.\n﻿VERDICT: holds﻿"}

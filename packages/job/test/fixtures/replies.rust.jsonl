@@ -5,7 +5,6 @@
 {"id":"outcome/gave_up","out":{"err":"the agent gave up: gave_up: why ü"}}
 {"id":"found/alone","out":{"ok":"{\"summary\":\"s\",\"findings\":[{\"id\":\"f1\",\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\",\"unsure\":\"\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]}]}"}}
 {"id":"found/code-block","out":{"ok":"{\"summary\":\"s\",\"findings\":[{\"id\":\"f1\",\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\",\"unsure\":\"\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]}]}"}}
-{"id":"no-parse/brace-in-prose-before","out":{"err":"the agent's review does not parse"}}
 {"id":"not-json/none","out":{"err":"the agent's review is not JSON"}}
 {"id":"not-json/close-before-open","out":{"err":"the agent's review is not JSON"}}
 {"id":"not-json/open-only","out":{"err":"the agent's review is not JSON"}}

@@ -80,7 +80,57 @@ const parse = (json: string): Result.Result<unknown, string> => {
   return broken ? Result.fail(NO_PARSE) : Result.succeed(value);
 };
 
-/** `reply_json`: the JSON an agent replied with, alone or in a code block, once it ran to the end. */
+/**
+ * Where the brackets that open at `start` close, read past strings: `end` just past the close,
+ * or -1 when they never do. `reached` is how far it read.
+ */
+const closing = (s: string, start: number): { end: number; reached: number } => {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (inString) {
+      if (c === "\\") i++;
+      else if (c === '"') inString = false;
+    } else if (c === '"') inString = true;
+    else if (c === "{" || c === "[") depth++;
+    else if ((c === "}" || c === "]") && --depth === 0) return { end: i + 1, reached: i + 1 };
+  }
+  return { end: -1, reached: s.length };
+};
+
+/**
+ * The one review among the outermost JSON objects in `text`, wherever prose puts braces around
+ * it: none when there is none, or more than one. A well-formed object ends where its brackets
+ * close, so each `{` is tried there; one that does not parse is tried again from the next `{`.
+ * Past `4 × length` characters read, it gives up: a hostile answer cannot make it quadratic.
+ */
+const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> => {
+  let budget = 4 * text.length + 4_096;
+  const found: Array<A> = [];
+  for (let i = text.indexOf("{"); i >= 0 && found.length < 2; ) {
+    if (budget <= 0) return Option.none();
+    const { end, reached } = closing(text, i);
+    budget -= reached - i;
+    const value = end < 0 ? Result.fail(NO_PARSE) : parse(text.slice(i, end));
+    if (Result.isFailure(value)) {
+      i = text.indexOf("{", i + 1);
+      continue;
+    }
+    budget -= end - i;
+    const decoded = Schema.decodeUnknownResult(schema)(value.success);
+    if (Result.isSuccess(decoded)) found.push(decoded.success);
+    i = text.indexOf("{", end);
+  }
+  return found.length === 1 ? Option.some(found[0] as A) : Option.none();
+};
+
+/**
+ * `reply_json`: the JSON an agent replied with, alone or in a code block, once it ran to the end.
+ * Differs from the Rust on purpose: the reply is the one object in the answer that decodes, where
+ * the Rust reads from the first `{` to the last `}`, so a brace in prose loses it. With none, or
+ * two, the Rust's error stands. Where the Rust's read succeeds, this finds the same object.
+ */
 export const replyJson = <A>(
   schema: Schema.Decoder<A>,
   outcome: Outcome,
@@ -88,12 +138,17 @@ export const replyJson = <A>(
 ): Result.Result<A, string> => {
   if (outcome._tag === "GaveUp") return Result.fail(`the agent gave up: ${outcome.why}`);
   if (outcome._tag !== "Resolved") return Result.fail(`the agent failed: ${outcome.why}`);
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || start >= end) return Result.fail(NOT_JSON);
-  return Result.flatMap(parse(text.slice(start, end + 1)), (value) =>
-    Result.mapError(Schema.decodeUnknownResult(schema)(value), () => NO_PARSE),
-  );
+  return Option.match(theOne(schema, text), {
+    onSome: (a) => Result.succeed(a),
+    onNone: () => {
+      const start = text.indexOf("{");
+      const end = text.lastIndexOf("}");
+      if (start < 0 || start >= end) return Result.fail(NOT_JSON);
+      return Result.flatMap(parse(text.slice(start, end + 1)), (value) =>
+        Result.mapError(Schema.decodeUnknownResult(schema)(value), () => NO_PARSE),
+      );
+    },
+  });
 };
 
 /** A finding within the bounds a review keeps. */

@@ -24,15 +24,25 @@ const undressed = (line: string): string => {
   return s.slice(start, end);
 };
 
-/** An answer's last line that says anything, as a verdict ends one. */
-export const lastLine = (answer: string): Option.Option<string> => {
-  const lines = Str.lines(answer);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = undressed(lines[i] as string);
-    if (line !== "") return Option.some(line);
+/**
+ * An answer's last line that says anything, and where it starts: lines split on `\n`, as Rust's
+ * `lines` splits them (a `\r` before it is whitespace, which `undressed` trims).
+ */
+const lastSaying = (answer: string): Option.Option<{ line: string; at: number }> => {
+  let end = answer.length;
+  while (end >= 0) {
+    const at = end === 0 ? 0 : answer.lastIndexOf("\n", end - 1) + 1;
+    const line = undressed(answer.slice(at, end));
+    if (line !== "") return Option.some({ line, at });
+    if (at === 0) break;
+    end = at - 1;
   }
   return Option.none();
 };
+
+/** An answer's last line that says anything, as a verdict ends one. */
+export const lastLine = (answer: string): Option.Option<string> =>
+  Option.map(lastSaying(answer), (l) => l.line);
 
 /** Whether an answer to the author's reply withdraws the finding, and why: its last line says. */
 export const withdraws = (answer: string): Option.Option<"wrong" | "intended"> =>
@@ -54,20 +64,21 @@ export const claim = (f: Review.Finding): string =>
 
 /**
  * The vote in a verifier's answer: its last line, with the rest as why. An answer with no verdict
- * abstains. Differs from the Rust on purpose: `why` is made keepable and cut to
- * `MAX_MARKER_VALUE`, where the Rust keeps it whole.
+ * abstains. Differs from the Rust on purpose: `why` is what comes before the verdict's line, where
+ * the Rust's repeats the verdict when only punctuation lines follow it; and it is made keepable
+ * and cut to `MAX_MARKER_VALUE`, where the Rust keeps it whole.
  */
 export const vote = (answer: string): Review.Vote => {
-  const last = lastLine(answer);
+  const last = lastSaying(answer);
   const verdict = Option.isNone(last)
     ? undefined
-    : Str.eqIgnoreAsciiCase(last.value, HOLDS)
+    : Str.eqIgnoreAsciiCase(last.value.line, HOLDS)
       ? ("holds" as const)
-      : Str.eqIgnoreAsciiCase(last.value, DOES_NOT_HOLD)
+      : Str.eqIgnoreAsciiCase(last.value.line, DOES_NOT_HOLD)
         ? ("does_not_hold" as const)
         : undefined;
-  if (verdict === undefined) return { verdict: "abstained", why: bounded(Str.trim(answer)) };
-  const body = Str.trimEnd(answer);
-  const cut = body.lastIndexOf("\n");
-  return { verdict, why: bounded(Str.trim(cut < 0 ? "" : body.slice(0, cut))) };
+  if (verdict === undefined || Option.isNone(last)) {
+    return { verdict: "abstained", why: bounded(Str.trim(answer)) };
+  }
+  return { verdict, why: bounded(Str.trim(answer.slice(0, last.value.at))) };
 };

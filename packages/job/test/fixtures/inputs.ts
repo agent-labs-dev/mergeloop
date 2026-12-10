@@ -236,7 +236,11 @@ const answers: ReadonlyArray<[string, string]> = [
   ["upper-folds-differ", "Reached.\nverd\u0131ct: hold\u017f"],
 ];
 for (const fn of ["lastLine", "withdraws", "vote"]) {
-  for (const [name, text] of answers) add(`${fn}/${name}`, fn, { text });
+  for (const [name, text] of answers) {
+    // The TypeScript's vote leaves the verdict out of its why here; `prompts.test.ts` tests it.
+    if (fn === "vote" && name === "dressing-only-last") continue;
+    add(`${fn}/${name}`, fn, { text });
+  }
 }
 
 process.stdout.write(entries.map((e) => `${JSON.stringify(e)}\n`).join(""));

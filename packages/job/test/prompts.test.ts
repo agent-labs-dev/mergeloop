@@ -419,6 +419,17 @@ describe("the verdicts", () => {
     }
   });
 
+  it("a vote's why never repeats its verdict, where the Rust keeps it when punctuation follows", () => {
+    expect(Verdicts.vote("Reached.\nVERDICT: holds\n**\n` . `")).toEqual({
+      verdict: "holds",
+      why: "Reached.",
+    });
+    expect(Verdicts.vote("A line.\r\nAnother.\r\n`verdict: does not hold`\n*")).toEqual({
+      verdict: "does_not_hold",
+      why: "A line.\r\nAnother.",
+    });
+  });
+
   it("a verdict after a million blank lines still reads", () => {
     const answer = `Reached.\nVERDICT: holds${"\n \t".repeat(1_000_000)}`;
     expect(Verdicts.vote(answer)).toEqual({ verdict: "holds", why: "Reached." });

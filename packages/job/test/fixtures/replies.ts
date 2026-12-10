@@ -31,7 +31,6 @@ for (const tag of ["unavailable", "timed_out", "over_turns", "failed", "gave_up"
 // Where the JSON is, and when there is none.
 add("found/alone", one);
 add("found/code-block", `Here it is:\n\`\`\`json\n${one}\n\`\`\`\nDone.`);
-add("no-parse/brace-in-prose-before", `I read {a} and wrote:\n${one}`);
 add("not-json/none", "I could not review it.");
 add("not-json/close-before-open", "} then {");
 add("not-json/open-only", "{");

@@ -101,7 +101,6 @@ describe("parseReview, against the Rust", () => {
         "no-parse/no-findings",
         "no-parse/lone-surrogate",
         "no-parse/lone-surrogate-key",
-        "no-parse/brace-in-prose-before",
       ],
       "numbers: a float by its fraction, exponent or -0; out of range; at the bounds": [
         "no-parse/line-fraction",
@@ -223,6 +222,57 @@ describe("parseReview bounds what it keeps, where the Rust keeps it whole", () =
     expect(Option.map(e ?? Option.none(), (v) => v.output.length)).toEqual(
       Option.some(Reply.STRING_MAX),
     );
+  });
+});
+
+describe("parseReview finds the one review in an answer, where the Rust takes the first brace", () => {
+  const one = review([finding("t")]);
+  const fails = (text: string) => Result.isFailure(Reply.parseReview({ _tag: "Resolved" }, text));
+
+  it("reads the review past braces in prose before it, after it, or both", () => {
+    for (const text of [
+      `I read {a} and wrote:\n${one}`,
+      `${one}\nThat covers {b}.`,
+      `Set {x: 1} {"not": "a review"} then ${one} and {y}`,
+      `A quote "{ opens nothing, then ${one}`,
+    ]) {
+      expect(
+        ok(text).findings.map((f) => f.title),
+        text,
+      ).toEqual(["t"]);
+    }
+    // A bracket in a string, after an escaped quote, does not close the review early.
+    const quoted = review([finding('}] \\"}]', { finding: '\\\\"' })]);
+    expect(ok(`See {a}: ${quoted}`).findings.map((f) => f.title)).toEqual(['}] \\"}]']);
+  });
+
+  it("only the outermost object counts: a review-shaped value inside a review is part of it", () => {
+    const inner = review([finding("t")], { example: { summary: "x", findings: [] } });
+    expect(ok(`See {a}: ${inner}`).summary).toBe("s");
+  });
+
+  it("never guesses between two reviews", () => {
+    expect(fails(`First:\n${one}\nOr:\n${review([finding("u")])}`)).toBe(true);
+    expect(fails(`${one} ${one}`)).toBe(true);
+  });
+
+  it("an answer with no object of the review's shape fails as the Rust's does", () => {
+    expect(read({ _tag: "Resolved" }, 'I read {a} and {"summary": 1}')).toEqual({
+      err: "the agent's review does not parse",
+    });
+    expect(read({ _tag: "Resolved" }, "No braces at all.")).toEqual({
+      err: "the agent's review is not JSON",
+    });
+  });
+
+  it("a hostile answer cannot make the search quadratic", () => {
+    // No `{` here ever closes: without a bound, the search reads to the end from each of 200,000.
+    const hostile = `${'{"k":'.repeat(200_000)}${one}`;
+    const start = performance.now();
+    expect(fails(hostile)).toBe(true);
+    expect(performance.now() - start).toBeLessThan(2_000);
+    // A few opens that never close cost a pass each, and the review after them reads.
+    expect(ok(`${'{"a":"'.repeat(3)}${one}`).findings.length).toBe(1);
   });
 });
 

@@ -5,7 +5,6 @@
 {"id":"outcome/gave_up","outcome":{"gave_up":"gave_up: why ü"},"text":"{\"summary\":\"s\",\"findings\":[{\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\"}]}"}
 {"id":"found/alone","outcome":"resolved","text":"{\"summary\":\"s\",\"findings\":[{\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\"}]}"}
 {"id":"found/code-block","outcome":"resolved","text":"Here it is:\n```json\n{\"summary\":\"s\",\"findings\":[{\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\"}]}\n```\nDone."}
-{"id":"no-parse/brace-in-prose-before","outcome":"resolved","text":"I read {a} and wrote:\n{\"summary\":\"s\",\"findings\":[{\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\"}]}"}
 {"id":"not-json/none","outcome":"resolved","text":"I could not review it."}
 {"id":"not-json/close-before-open","outcome":"resolved","text":"} then {"}
 {"id":"not-json/open-only","outcome":"resolved","text":"{"}

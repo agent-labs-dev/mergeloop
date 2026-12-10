@@ -1,0 +1,215 @@
+// The consent page: no code goes to an MCP client before the user says yes, in the browser that
+// signed in, and a yes is never remembered. `ask`, `consent`, `answer` and the page of
+// `crates/web/src/oauth.rs`.
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import { loginCode } from "./codes.ts";
+import { secureCookies } from "./config.ts";
+import { CONSENT, CONSENT_COOKIE } from "./constants.ts";
+import { hash, randomToken } from "./crypto.ts";
+import type { Deps } from "./deps.ts";
+import { type AuthInternal, type AuthLimited, internal } from "./errors.ts";
+import {
+  badForm,
+  badQuery,
+  cookie,
+  fields,
+  type Headers,
+  type Reply,
+  readCookie,
+  redirect,
+  refusalReply,
+} from "./http.ts";
+import { decodeClient, encodeClient, type McpClient, mcpRedirect } from "./mcpClient.ts";
+import { hosted, redirectAllowed } from "./redirects.ts";
+import { consentSecret } from "./sessions.ts";
+
+/**
+ * Asks the user, in the browser that signed in, whether `client` may have the session `token`
+ * of `login`: the cookie that binds the request to the browser, and the consent page's path.
+ */
+export const ask = (
+  d: Deps,
+  headers: Headers,
+  client: McpClient,
+  token: Redacted.Redacted<string>,
+  login: string,
+  now: number,
+): Effect.Effect<{ readonly cookie: string; readonly page: string }, AuthInternal | AuthLimited> =>
+  Effect.gen(function* () {
+    // A browser keeps its secret, so two sign-ins in one browser can both be answered.
+    const browser = Option.getOrElse(
+      Option.filter(readCookie(headers, CONSENT_COOKIE), (b) => b.length === 32),
+      () => randomToken(24),
+    );
+    const request = randomToken(32);
+    const requestHash = yield* hash(request);
+    const sealed = yield* d.vault
+      .seal(consentSecret(requestHash), token)
+      .pipe(Effect.mapError(internal));
+    yield* d.sessions
+      .createConsent(requestHash, {
+        browserHash: yield* hash(browser),
+        tokenHash: yield* hash(Redacted.value(token)),
+        token: sealed,
+        client: encodeClient(client),
+        login,
+        expiresAt: now + CONSENT,
+      })
+      .pipe(Effect.mapError(internal));
+    return {
+      cookie: cookie(CONSENT_COOKIE, browser, CONSENT, secureCookies(d.config.publicUrl)),
+      page: `/oauth/consent?request=${request}`,
+    };
+  });
+
+/** The hash of the browser's consent secret, if it has one. */
+const browserHash = (headers: Headers): Effect.Effect<Option.Option<string>> =>
+  Option.match(readCookie(headers, CONSENT_COOKIE), {
+    onNone: () => Effect.succeed(Option.none()),
+    onSome: (b) => Effect.map(hash(b), Option.some),
+  });
+
+/** `GET /oauth/consent`: who asks, what a yes gives it, and the code to compare. */
+export const consentPage = (
+  d: Deps,
+  headers: Headers,
+  query: URLSearchParams,
+  now: number,
+): Effect.Effect<Reply> =>
+  Effect.gen(function* () {
+    const q = fields(query, ["request"]);
+    if ("duplicate" in q) {
+      return refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now);
+    }
+    const request = q.request ?? "";
+    const browser = yield* browserHash(headers);
+    if (Option.isNone(browser)) return unanswerable;
+    const found = yield* Effect.result(
+      d.sessions.consent(yield* hash(request), browser.value, now),
+    );
+    if (found._tag === "Failure") return yield* internalError(found.failure.message);
+    if (Option.isNone(found.success)) return unanswerable;
+    const client = decodeClient(found.success.value.client);
+    if (Option.isNone(client)) return yield* internalError("a consent's client does not parse");
+    return page(200, askPage(client.value, found.success.value.login, request));
+  });
+
+/**
+ * `POST /oauth/consent`: the user's answer, from the consent page in the browser that signed in,
+ * once. The client gets its one-time code, or OAuth's `access_denied`.
+ */
+export const answer = (
+  d: Deps,
+  headers: Headers,
+  form: URLSearchParams,
+  now: number,
+): Effect.Effect<Reply> =>
+  Effect.gen(function* () {
+    const f = fields(form, ["request", "decision"]);
+    if ("duplicate" in f) return refusalReply(badForm(`duplicate field \`${f.duplicate}\``), now);
+    if (f.request === undefined) return refusalReply(badForm("missing field `request`"), now);
+    if (f.decision === undefined) return refusalReply(badForm("missing field `decision`"), now);
+    const decision = f.decision;
+    if (decision !== "allow" && decision !== "deny") {
+      return refusalReply(
+        badForm(`unknown variant \`${decision}\`, expected \`allow\` or \`deny\``),
+        now,
+      );
+    }
+    const browser = yield* browserHash(headers);
+    if (Option.isNone(browser)) return unanswerable;
+    const requestHash = yield* hash(f.request);
+    const outcome = yield* Effect.result(
+      Effect.gen(function* () {
+        const taken = yield* d.sessions
+          .takeConsent(requestHash, browser.value, now)
+          .pipe(Effect.mapError(internal));
+        if (taken._tag !== "Taken") return Option.none<string>();
+        const client = decodeClient(taken.value.client);
+        // The server wrote both, and checked the redirect before: a row that says otherwise is
+        // no request to answer.
+        if (Option.isNone(client) || !redirectAllowed(client.value.redirectUri)) {
+          return Option.none<string>();
+        }
+        if (decision === "deny") {
+          yield* d.sessions.delete(taken.value.tokenHash).pipe(Effect.mapError(internal));
+          return Option.some(mcpRedirect(client.value, { error: "You denied the sign-in." }));
+        }
+        const token = yield* d.vault
+          .open(consentSecret(requestHash), taken.value.token)
+          .pipe(Effect.mapError(internal));
+        const code = yield* loginCode(d, token.value, client.value.challenge, now);
+        return Option.some(mcpRedirect(client.value, { code: Redacted.value(code) }));
+      }),
+    );
+    if (outcome._tag === "Failure") {
+      const e = outcome.failure;
+      return yield* internalError(e._tag === "AuthInternal" ? e.reason : e._tag);
+    }
+    return Option.match(outcome.success, {
+      onNone: () => unanswerable,
+      onSome: (to) => redirect(to),
+    });
+  });
+
+/** A page of the sign-in. Never framed, so no other page can trick a click onto it. */
+export const page = (status: number, body: string): Reply => ({
+  _tag: "Page",
+  status,
+  body: `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · MergeLoop</title><style>${STYLE}</style></head><body><main>${body}</main></body></html>`,
+});
+
+const STYLE =
+  "body{font:16px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#fff;color:#111}main{max-width:32rem;margin:10vh auto}.code strong{font:600 1.5rem ui-monospace,monospace;letter-spacing:.1em}.host{font-family:ui-monospace,monospace}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem}@media (prefers-color-scheme:dark){body{background:#111;color:#eee}}";
+
+const unanswerable: Reply = page(
+  403,
+  "<h1>This sign-in cannot be answered here</h1><p>It expired, was answered already, or started in another browser. Start the sign-in again from the program that asked.</p>",
+);
+
+/** A 500 that says `internal error`, its reason in the log alone. */
+const internalError = (reason: string): Effect.Effect<Reply> =>
+  Effect.as(Effect.logError("consent error").pipe(Effect.annotateLogs({ error: reason })), {
+    _tag: "Text",
+    status: 500,
+    body: "internal error",
+    headers: {},
+  } as const);
+
+/** HTML text: `escape` of `crates/web/src/blog.rs`. */
+export const escapeHtml = (s: string): string =>
+  s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+
+/**
+ * The question, in plain words: a program on this computer, or the site the code goes to, and how
+ * the user tells it is the one they started.
+ */
+export const askPage = (client: McpClient, login: string, request: string): string => {
+  const host = hosted(client.redirectUri);
+  const [who, guard] =
+    host !== undefined
+      ? [
+          `The site <strong class="host">${escapeHtml(host)}</strong>`,
+          `<p>Allow only if you just started this sign-in yourself, on ${escapeHtml(host)}.</p>`,
+        ]
+      : [
+          "A program on this computer",
+          Option.match(client.userCode, {
+            onSome: (code) =>
+              `<p class="code">Code: <strong>${escapeHtml(code)}</strong></p><p>This code must match the one your terminal shows. If it does not, or you did not just start this sign-in, deny it.</p>`,
+            onNone: () =>
+              "<p><strong>No code was given.</strong> <code>mergeloop login</code> always shows one, so this is not it. Allow only if you just started this sign-in yourself, from the program named above.</p>",
+          }),
+        ];
+  const name = Option.match(client.name, {
+    onSome: (n) => `It calls itself <strong>${escapeHtml(n)}</strong>, a name anyone can give it.`,
+    onNone: () => "It gave no name.",
+  });
+  return `<h1>Allow this sign-in?</h1><p>${who} asks to sign in to MergeLoop as you, <strong>${escapeHtml(login)}</strong>. ${name}</p><p>If you allow it, it acts as you in MergeLoop: it can do anything you can do there, in every workspace you can reach, until it goes 30 days without using the sign-in.</p>${guard}<form method="post" action="/oauth/consent"><input type="hidden" name="request" value="${escapeHtml(request)}"><button name="decision" value="deny">Deny</button> <button name="decision" value="allow">Allow</button></form>`;
+};

@@ -831,6 +831,30 @@ describe("Vault.open multi-key metadata and rotateSweep termination", () => {
     }).pipe(Effect.provide(vaultWith(KEY).layer)),
   );
 
+  it.effect("setIfAbsentWritesOnlyTheFirstAndTwoRacersOneWins", () =>
+    Effect.gen(function* () {
+      const { rows, layer } = vaultWith(KEY);
+      yield* Effect.gen(function* () {
+        const vault = yield* Vault;
+        expect(yield* vault.setIfAbsent(Scope.instance, GITHUB_APP, '{"id":1}')).toBe(true);
+        expect(yield* vault.setIfAbsent(Scope.instance, GITHUB_APP, '{"id":2}')).toBe(false);
+        expect(readValue(yield* vault.get(Scope.instance, GITHUB_APP))).toBe('{"id":1}');
+        // Two at once: one writes, the other is told it did not, and the first stays.
+        const [a, b] = yield* Effect.all(
+          [
+            vault.setIfAbsent(W, ANTHROPIC_API_KEY, "sk-a"),
+            vault.setIfAbsent(W, ANTHROPIC_API_KEY, "sk-b"),
+          ],
+          { concurrency: 2 },
+        );
+        expect([a, b].filter(Boolean).length).toBe(1);
+        expect(readValue(yield* vault.get(W, ANTHROPIC_API_KEY))).toBe(a ? "sk-a" : "sk-b");
+        expect(rows.inspect(W, ANTHROPIC_API_KEY)?.keyId).toBe(vault.currentKeyId);
+        expect(rows.inspect(W, ANTHROPIC_API_KEY)?.hint).toBe(a ? "sk-a" : "sk-b");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("Vault.layer loads MERGELOOP_SECRET_KEY from Effect Config", () =>
     Effect.gen(function* () {
       const rows = makeInMemorySecretRows();

@@ -110,6 +110,16 @@ export interface VaultShape {
   ) => Effect.Effect<void, VaultCryptoError | SecretRowsError>;
 
   /**
+   * As `set`, only if no secret of that name is stored, in one atomic write: `true` iff this call
+   * stored it. Of two at once, one stores and the other is told it did not.
+   */
+  readonly setIfAbsent: (
+    scope: Scope,
+    name: string,
+    value: string | Redacted.Redacted<string>,
+  ) => Effect.Effect<boolean, VaultCryptoError | SecretRowsError>;
+
+  /**
    * Reads and decrypts a secret without performing any inline write.
    * Returns `reseal: Some(effect)` ONLY if the row had `keyId === null` or an unconfigured /
    * mismatched `keyId`; rows sealed by any configured key return `reseal: None`.
@@ -188,7 +198,13 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
   const isConfiguredKeyId = (id: string): boolean =>
     keys.some((k) => constantTimeEqualStrings(k.id, id));
 
-  const setWithHint: VaultShape["setWithHint"] = (scope, name, value, hint) =>
+  /** The row a secret is stored as: sealed under the current key, labelled with it. */
+  const sealedRow = (
+    scope: Scope,
+    name: string,
+    value: string | Redacted.Redacted<string>,
+    hint: string,
+  ) =>
     Effect.gen(function* () {
       if (!hint.isWellFormed()) {
         return yield* new VaultCryptoError({
@@ -197,15 +213,34 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
         });
       }
       const sealed = yield* seal(currentKey, scope, name, value);
-      yield* rows.put({
+      return {
         scope,
         name,
         nonce: sealed.nonce,
         ciphertext: sealed.ciphertext,
         hint,
         keyId: currentKey.id,
-      });
+      };
     });
+
+  const setWithHint: VaultShape["setWithHint"] = (scope, name, value, hint) =>
+    Effect.flatMap(sealedRow(scope, name, value, hint), rows.put);
+
+  /** The plaintext and its hint, refused unless well-formed. */
+  const plainHint = (
+    name: string,
+    value: string | Redacted.Redacted<string>,
+  ): Effect.Effect<string, VaultCryptoError> => {
+    const plain = Redacted.isRedacted(value) ? Redacted.value(value) : value;
+    return plain.isWellFormed()
+      ? Effect.succeed(hintOf(plain))
+      : Effect.fail(
+          new VaultCryptoError({
+            message: `plaintext for ${name} is not well-formed UTF-16`,
+            name,
+          }),
+        );
+  };
 
   const status: VaultShape["status"] = (scope, name) =>
     Effect.map(rows.get(scope, name), (maybeRow) =>
@@ -218,18 +253,14 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
   return Vault.of({
     currentKeyId: currentKey.id,
 
-    set: (scope, name, value) => {
-      const plain = Redacted.isRedacted(value) ? Redacted.value(value) : value;
-      if (!plain.isWellFormed()) {
-        return Effect.fail(
-          new VaultCryptoError({
-            message: `plaintext for ${name} is not well-formed UTF-16`,
-            name,
-          }),
-        );
-      }
-      return setWithHint(scope, name, value, hintOf(plain));
-    },
+    set: (scope, name, value) =>
+      Effect.flatMap(plainHint(name, value), (hint) => setWithHint(scope, name, value, hint)),
+
+    setIfAbsent: (scope, name, value) =>
+      plainHint(name, value).pipe(
+        Effect.flatMap((hint) => sealedRow(scope, name, value, hint)),
+        Effect.flatMap(rows.putIfAbsent),
+      ),
 
     setWithHint,
 

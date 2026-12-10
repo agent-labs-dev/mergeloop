@@ -5,7 +5,7 @@
 //
 // - Primary only (`layerPrimary`): everything that authorises a request or holds a secret:
 //   `Sessions`, `SecretRows`; and every writer: `Workspaces`, `Settings`, `Billing`,
-//   `Redeliveries`, `Projection`, `Retention`. A revoked session or a deleted key read from a
+//   `Redeliveries`, `Projection`, `Retention`, `Discovered`. A revoked session or a deleted key read from a
 //   lagging replica would still let its holder in, and an attacker replaying a stolen cookie
 //   presents no bookmark.
 // - A session may serve (`layerDashboard`): `History` alone, read-only, where a page a moment
@@ -17,6 +17,7 @@ import * as D1Client from "@effect/sql-d1/D1Client";
 import * as Layer from "effect/Layer";
 import { Batch } from "./Batch.ts";
 import { Billing } from "./Billing.ts";
+import { Discovered } from "./Discovered.ts";
 import { History } from "./History.ts";
 import { Projection } from "./Projection.ts";
 import { Redeliveries } from "./Redeliveries.ts";
@@ -28,6 +29,7 @@ import { Workspaces } from "./Workspaces.ts";
 
 export * from "./Batch.ts";
 export * from "./Billing.ts";
+export * from "./Discovered.ts";
 export * from "./History.ts";
 export * as Migrations from "./Migrations.ts";
 export { migrate } from "./Migrations.ts";
@@ -52,6 +54,7 @@ export const primaryServices = Layer.mergeAll(
   Projection.layer,
   Retention.layer,
   History.layer,
+  Discovered.layer,
 );
 
 /** What a dashboard read may run on a replica. */

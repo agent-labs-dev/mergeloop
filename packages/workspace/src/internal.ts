@@ -101,6 +101,10 @@ export const TABLES = {
     attempted_at: 0,
   },
   redelivery_cursor: { id: 0, last: 0 },
+  reread_asks: { installation: 0, repository: 0, gen: 0, due_at: 0, tries: 0 },
+  reread_runs: { id: 0, holder: 64, held_until: 0 },
+  reread_scan: { id: 0, next_page: 0 },
+  reread_listing: { token: 64, repo_id: 0, name: 1024, private: 0, has_config: 0 },
   events: {
     id: 0,
     installation_id: 0,

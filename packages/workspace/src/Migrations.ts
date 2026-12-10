@@ -273,9 +273,24 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
   "CREATE INDEX review_facts_age ON review_facts (created_at)",
 ];
 
+/**
+ * The redelivery sweep keeps its place. A pending delivery's last attempt (`attempted_at`, 0 for
+ * none), so the pending rotate: one GitHub refuses goes to the back, not first again. And a
+ * catch-up in progress: when more arrived since `last` than one run lists, the newest of that
+ * listing (`catch_up_top`) and the page it goes on from (`catch_up_next`), so nothing older than
+ * a run's last page is skipped.
+ */
+export const REDELIVERY_PLACE_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE redeliveries ADD COLUMN attempted_at INTEGER NOT NULL DEFAULT 0",
+  "CREATE INDEX redeliveries_pending ON redeliveries (given_up, attempted_at, delivery_id)",
+  "ALTER TABLE redelivery_cursor ADD COLUMN catch_up_top INTEGER",
+  "ALTER TABLE redelivery_cursor ADD COLUMN catch_up_next TEXT",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
+  "2_redelivery_place": REDELIVERY_PLACE_DDL,
 };
 
 /**

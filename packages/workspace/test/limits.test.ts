@@ -232,7 +232,9 @@ describe("pages", () => {
       yield* recording(h.developerStats(1, everything, 30, T0));
       expect(
         texts.some((t) =>
-          /FROM redeliveries WHERE given_up = 0 ORDER BY delivery_id LIMIT \?/.test(t),
+          /FROM redeliveries WHERE given_up = 0 ORDER BY attempted_at, delivery_id LIMIT \?/.test(
+            t,
+          ),
         ),
       ).toBe(true);
       expect(

@@ -185,12 +185,13 @@ describe("parseReview", () => {
 });
 
 describe("parseReview bounds what it keeps, where the Rust keeps it whole", () => {
-  it("cuts every string to STRING_MAX code points, a surrogate pair whole", () => {
-    const long = "😀".repeat(Reply.STRING_MAX + 5);
+  it("cuts every string to STRING_MAX bytes of UTF-8, a surrogate pair whole", () => {
+    const utf8 = (s: string) => new TextEncoder().encode(s).length;
+    const long = "😀".repeat(Reply.STRING_MAX);
     const r = ok(review([finding(long, { checked: [long] })], { summary: long }));
-    expect([...r.summary].length).toBe(Reply.STRING_MAX);
-    expect([...(r.findings[0]?.title ?? "")].length).toBe(Reply.STRING_MAX);
-    expect([...(r.findings[0]?.checked[0] ?? "")].length).toBe(Reply.STRING_MAX);
+    expect(utf8(r.summary)).toBe(Reply.STRING_MAX);
+    expect(utf8(r.findings[0]?.title ?? "")).toBe(Reply.STRING_MAX);
+    expect(utf8(r.findings[0]?.checked[0] ?? "")).toBe(Reply.STRING_MAX);
     expect(r.summary.isWellFormed()).toBe(true);
   });
 

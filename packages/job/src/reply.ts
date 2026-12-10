@@ -24,7 +24,7 @@ export type ReviewError =
 export const FINDINGS_MAX = 25;
 /** serde_json's: a reply nested deeper does not parse. */
 export const DEPTH_MAX = 127;
-/** The most code points of any one string a review keeps. */
+/** The most of any one string a review keeps: 16 KiB, in bytes of UTF-8. */
 export const STRING_MAX = MAX_MARKER_VALUE;
 export const CODE_MAX = 200;
 export const PLACES_MAX = 20;

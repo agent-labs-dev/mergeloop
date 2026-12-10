@@ -9,6 +9,7 @@ import {
   type Asked,
   Discovered,
   GONE_GRACE_MS,
+  GONE_RECHECK_MS,
   MAX_ASKS,
   MAX_COVERED,
   MAX_LISTED,
@@ -445,16 +446,27 @@ describe("Discovered gone and suspended", () => {
       yield* seedTenant(1);
       expect(yield* d.markGone(H, 1, [], T0)).toBe(false);
       expect((yield* rows()).map((r) => r.gone)).toEqual([1]);
-      // Asked again when it may be forgotten.
-      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + GONE_GRACE_MS, tries: 0 }]);
+      // Asked again soon, for a moment's 404 to heal.
+      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + GONE_RECHECK_MS, tries: 0 }]);
       // Forgetting before then deletes nothing.
       expect(yield* d.forget(H, 1, 100)).toEqual({ deleted: 0, remaining: 0 });
       expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
       // A second answer too soon is not enough.
       expect(yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS - 1)).toBe(false);
       expect(yield* d.forget(H, 1, 100)).toEqual({ deleted: 0, remaining: 0 });
+      yield* exec("DELETE FROM reread_asks");
       expect(yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS)).toBe(true);
-      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 3, remaining: 0 });
+      // Asked for at once, until forgetting is done.
+      expect(yield* asks()).toEqual([
+        { i: 1, r: 0, gen: 0, due: T0 + GONE_GRACE_MS + 1, tries: 0 },
+      ]);
+      yield* exec(
+        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (1, 'build', '{}', 0)",
+      );
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 3, remaining: 1 });
+      expect(yield* asks()).toHaveLength(1);
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 1, remaining: 0 });
+      expect(yield* asks()).toEqual([]);
       expect(yield* kept(1)).toEqual({ secrets: 0, settings: 0, account: 0, billing: 1 });
     }).pipe(Effect.provide(Services)),
   );

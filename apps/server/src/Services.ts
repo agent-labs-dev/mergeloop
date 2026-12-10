@@ -1,10 +1,18 @@
 // What the Worker's handlers run over, binding by binding: the workspace stores on D1, the vault
 // over them with the deploy's master keys, `Auth` with the setup token and GitHub through `fetch`,
-// the deployment's repo defaults, and the model providers (not ported yet: 501).
+// the deployment's repo defaults, the model providers (not ported yet: 501), GitHub as the App's
+// installations for the repo routes, and the queue's wake (not ported: the PRs a route labels wait
+// for their webhooks).
 import type { D1Client } from "@effect/sql-d1/D1Client";
 import * as D1 from "@effect/sql-d1/D1Client";
 import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
-import { InstanceDefaults, ModelProviders, Stripe } from "@mergeloop/handlers";
+import {
+  GitHubAccess,
+  InstanceDefaults,
+  ModelProviders,
+  QueueWake,
+  Stripe,
+} from "@mergeloop/handlers";
 import { SECRET_KEY_ENV, Vault } from "@mergeloop/vault";
 import { Batch, primaryServices } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
@@ -50,6 +58,8 @@ export const handlerServices = (options: HandlerOptions) =>
     Auth.layer,
     InstanceDefaults.layerConfig,
     ModelProviders.notPorted,
+    GitHubAccess.layer,
+    QueueWake.notPorted,
     // Billing is on where Stripe's bindings are set: the plan reads, Stripe's calls are 501.
     Stripe.layerConfig,
   ).pipe(

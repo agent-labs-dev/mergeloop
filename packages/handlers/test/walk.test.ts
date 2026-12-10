@@ -5,7 +5,7 @@ import { expect } from "vitest";
 import { bearerOf, endpointsOfGroups, headersOf, KINDS, keyOf, ROUTES } from "./routes.ts";
 import { REPOS, WS2, WS2_CURSOR } from "./seed.ts";
 import { app, github, req, toolCall } from "./support.ts";
-import { breaches, httpRequest, RULES, seed, walk } from "./walk.ts";
+import { breaches, CUT, cuts, httpRequest, RULES, seed, walk } from "./walk.ts";
 
 describe("the walk's seed", () => {
   it.effect("mints the cursor the walk uses as workspace 2's user's own", () => {
@@ -43,6 +43,17 @@ describe("the walk", () => {
   it.effect("every route answers each kind of caller as the Rust's rule says", () =>
     Effect.gen(function* () {
       expect(breaches(yield* walk())).toEqual([]);
+    }),
+  );
+});
+
+describe("a write cut between any two calls", () => {
+  it.effect("leaves GitHub, once sent again, as one whole request does", () =>
+    Effect.gen(function* () {
+      const { tried, found } = yield* cuts();
+      expect(found).toEqual([]);
+      // Every write route, cut at each of its calls: some dozens each.
+      expect(tried).toBeGreaterThan(CUT.length * 10);
     }),
   );
 });

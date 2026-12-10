@@ -7,8 +7,7 @@
 // a key and the ChatGPT sign-in call out to the provider (`ModelProviders`).
 //
 // A repo's config and skill (`repo_config`, `propose_repo_config`, `repo_skill`,
-// `update_repo_skill`, `update_repo`) read and write the repo on GitHub, and wait for the repo
-// ticket: they run the checks the Rust's run first, then answer 501.
+// `update_repo_skill`, `update_repo`) read and write the repo on GitHub: `repoSettings.ts`.
 import type { OutOfRange } from "@mergeloop/api";
 import {
   type ApiError,
@@ -18,7 +17,7 @@ import {
   NotFound,
   Unprocessable,
 } from "@mergeloop/api/errors";
-import { notImplementedPort, SettingsHandlers } from "@mergeloop/api/handlers";
+import { SettingsHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews } from "@mergeloop/api/routes";
 import type { CurrentCaller } from "@mergeloop/auth";
 import { Provider, RepoConfig, Str } from "@mergeloop/core";
@@ -30,7 +29,7 @@ import {
   Vault,
   type VaultShape,
 } from "@mergeloop/vault";
-import { Settings } from "@mergeloop/workspace";
+import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -38,10 +37,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { internal, repo, workspace } from "./common.ts";
+import { internal, workspace } from "./common.ts";
 import { InstanceDefaults } from "./InstanceDefaults.ts";
 import { onOneClock } from "./OneClock.ts";
 import { DeviceLogin, ModelProviders } from "./Providers.ts";
+import { GitHubAccess, QueueWake } from "./repoGitHub.ts";
+import { providerView } from "./repoPlan.ts";
+import { type RepoDeps, repoRoutes } from "./repoSettings.ts";
 
 type SettingsView = ApiViews.SettingsView;
 type RepoDefaultsView = ApiViews.RepoDefaultsView;
@@ -51,12 +53,7 @@ type TaskModelView = ApiViews.TaskModelView;
 const vaultFailed = internal("the vault");
 const storeFailed = internal("the store");
 
-/** `From<Provider> for ProviderView`. */
-export const providerView = (p: Provider.Provider): ApiViews.ProviderView => ({
-  id: Provider.asStr(p),
-  name: Provider.name(p),
-  models: Provider.models(p).map((m) => ({ id: m.id, name: m.name })),
-});
+export { providerView };
 
 const secretView = (s: { readonly hint: string; readonly updatedAt: string }) => ({
   hint: s.hint,
@@ -172,7 +169,7 @@ type Deps = {
   readonly settings: Context.Service.Shape<typeof Settings>;
   readonly instance: RepoConfig.RepoSettings;
   readonly providers: Context.Service.Shape<typeof ModelProviders>;
-};
+} & RepoDeps;
 
 /** `defaults_view`: what the workspace's repos inherit, as its defaults. */
 const defaultsView = (d: Deps, id: number): Effect.Effect<RepoDefaultsView, ApiError> =>
@@ -196,16 +193,6 @@ const providerError = <A, R>(
     e._tag === "ProviderFailed" ? new BadGateway({ message: e.message }) : e,
   );
 
-/** The routes not ported yet, each answering 501. */
-const later = notImplementedPort("settings");
-
-/** A write on a repo: `caller.workspace(id)`, then `caller.repo(id, repo)`. */
-const repoWrite = (p: {
-  readonly id: number | OutOfRange;
-  readonly owner: string;
-  readonly name: string;
-}) => Effect.andThen(workspace(p.id), repo(p.id, p.owner, p.name));
-
 const make = (d: Deps) => {
   const { vault } = d;
   const view = (id: number) => settingsView(vault, id);
@@ -213,14 +200,7 @@ const make = (d: Deps) => {
     workspace(id);
   return onOneClock(
     SettingsHandlers.of({
-      // Not ported: each runs the checks its Rust handler runs before it acts, then 501.
-      repoConfig: (r) =>
-        Effect.andThen(repo(r.params.id, r.params.owner, r.params.name), later.repoConfig(r)),
-      repoSkill: (r) =>
-        Effect.andThen(repo(r.params.id, r.params.owner, r.params.name), later.repoSkill(r)),
-      proposeRepoConfig: (r) => Effect.andThen(repoWrite(r.params), later.proposeRepoConfig(r)),
-      updateRepoSkill: (r) => Effect.andThen(repoWrite(r.params), later.updateRepoSkill(r)),
-      updateRepo: (r) => Effect.andThen(repoWrite(r.params), later.updateRepo(r)),
+      ...repoRoutes(d),
       settings: ({ params }) => Effect.flatMap(w(params.id), view),
       setApiKey: ({ params, payload }) =>
         Effect.gen(function* () {
@@ -332,7 +312,14 @@ const make = (d: Deps) => {
 export const SettingsLive: Layer.Layer<
   SettingsHandlers,
   never,
-  Vault | Settings | InstanceDefaults | ModelProviders
+  | Vault
+  | Settings
+  | InstanceDefaults
+  | ModelProviders
+  | GitHubAccess
+  | Workspaces
+  | QueueWake
+  | Pushes
 > = Layer.effect(
   SettingsHandlers,
   Effect.gen(function* () {
@@ -341,6 +328,10 @@ export const SettingsLive: Layer.Layer<
       settings: yield* Settings,
       instance: yield* InstanceDefaults,
       providers: yield* ModelProviders,
+      access: yield* GitHubAccess,
+      workspaces: yield* Workspaces,
+      wake: yield* QueueWake,
+      pushes: yield* Pushes,
     });
   }),
 );

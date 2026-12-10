@@ -4,6 +4,7 @@ import { RoutesApi } from "@mergeloop/api/routes";
 import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
+import { ADMIN, BOT, type Fault, READ, type RepoSeed } from "./fakeGitHub.ts";
 import { CURSOR_IN_PAGE, REPOS, WS2_CURSOR } from "./seed.ts";
 
 /** The key the walk's provider refuses. */
@@ -67,7 +68,121 @@ export interface Route {
   readonly body?: { readonly type: string; readonly text: string };
   /** The tool's arguments for the same request, when the route is a tool's. */
   readonly tool?: { readonly name: string; readonly args: Record<string, unknown> };
+  /** The repo `o/r` on GitHub as the request finds it, and what GitHub fails it with. */
+  readonly github?: { readonly seed?: RepoSeed; readonly fault?: Fault };
 }
+
+/** A person's: theirs to keep. */
+const ADA = { login: "ada", type: "User" } as const;
+
+/** A config file in MergeLoop's older shape: an update rewrites it. */
+export const OLD_CONFIG = "version: 1\nlabel: mergeloop\nbatch_size: 8\n";
+
+/** What GitHub says of a failure, marked so a leak into an answer shows. */
+export const GITHUB_BODY = "PLANTED0github0body0z9";
+
+/** The repo as each walked request finds it, unless its route says otherwise. */
+export const WALK_SEED: RepoSeed = { files: { ".mergeloop/mergeloop.yml": { text: OLD_CONFIG } } };
+
+/** As `WALK_SEED`, with `more`. */
+const seeded = (more: RepoSeed): RepoSeed => ({ ...WALK_SEED, ...more });
+
+/** The caller who signed in reads the repo but may not push or label: `READ`. */
+const READ_ONLY: RepoSeed = seeded({ rights: { ghu_PLANTED0user0session0token0a1: READ } });
+/** A person's branch of MergeLoop's name, no PR from it. */
+const theirBranch = (branch: string): RepoSeed =>
+  seeded({ branches: { [branch]: { files: { "x.txt": { text: "theirs\n" } }, by: ADA } } });
+/** A person's PR from a branch of MergeLoop's name. */
+const theirPull = (branch: string): RepoSeed => ({
+  ...theirBranch(branch),
+  pulls: [{ number: 7, head: branch, base: "main", title: "Mine", body: "mine", user: ADA }],
+});
+/** Another App's PR from MergeLoop's branch, its head MergeLoop's own commit. */
+const otherBot = (branch: string): RepoSeed => {
+  const renovate = { login: "renovate[bot]", type: "Bot" } as const;
+  return seeded({
+    branches: { [branch]: { files: { "r.txt": { text: "renovate\n" } }, by: BOT } },
+    pulls: [
+      { number: 7, head: branch, base: "main", title: "Renovate", body: "r", user: renovate },
+    ],
+  });
+};
+/** A branch whose head names the bot as its author, but which GitHub does not vouch for: pushed. */
+const spoofed = (branch: string): RepoSeed =>
+  seeded({
+    branches: {
+      [branch]: { files: { "mine.txt": { text: "a person's\n" } }, by: BOT, verified: false },
+    },
+  });
+/** The installation holds 5,001 repos; the caller reads one of them. */
+const LARGE: RepoSeed = seeded({
+  listing: [
+    { id: 501, full_name: "o/r", private: false },
+    ...Array.from({ length: 5000 }, (_, i) => ({
+      id: 20_000 + i,
+      full_name: `o/hidden${i}`,
+      private: true,
+      unread: true,
+    })),
+  ],
+  total: 5001,
+});
+/** MergeLoop's own open PR, from its branch, which a proposal updates. */
+const ourPull = (branch: string): RepoSeed =>
+  seeded({
+    branches: {
+      [branch]: { files: { ".mergeloop/mergeloop.yml": { text: "version: 1\n" } }, by: BOT },
+    },
+    pulls: [
+      { number: 7, head: branch, base: "main", title: "Set up MergeLoop", body: "old", user: BOT },
+    ],
+  });
+
+/** MergeLoop's open PR, queued, its branch's head a person's commit: not MergeLoop's now. */
+const theirHead = (branch: string): RepoSeed =>
+  seeded({
+    branches: {
+      [branch]: { files: { ".mergeloop/mergeloop.yml": { text: "version: 1\n" } }, by: ADA },
+    },
+    pulls: [
+      {
+        number: 7,
+        head: branch,
+        base: "main",
+        title: "Set up MergeLoop",
+        body: "old",
+        user: BOT,
+        labels: ["mergeloop"],
+      },
+    ],
+  });
+/**
+ * MergeLoop's open PR, its branch's head a commit GitHub vouches is the bot's that MergeLoop never
+ * recorded pushing there: a squash-merge of another of its PRs, or its commit of another branch.
+ */
+const squashed = (branch: string): RepoSeed => {
+  const seed = ourPull(branch);
+  const head = seed.branches?.[branch];
+  return head === undefined ? seed : { ...seed, branches: { [branch]: { ...head, made: false } } };
+};
+
+/** GitHub's rate limit, used up on the first GraphQL query, for an hour. */
+const rateLimited: Fault = (call) =>
+  call.path === "/graphql"
+    ? [
+        403,
+        "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1796817600\r\n",
+        `{"message":"API rate limit exceeded ${GITHUB_BODY}"}`,
+      ]
+    : undefined;
+/** GitHub down: every GraphQL query 502, its body marked. */
+const githubDown: Fault = (call) =>
+  call.path === "/graphql" ? [502, "", `{"message":"${GITHUB_BODY}"}`] : undefined;
+/** GitHub refuses the caller's labels: 403, its body marked. */
+const labelsRefused: Fault = (call) =>
+  call.path.includes("/labels") && call.method === "POST"
+    ? [403, "", `{"message":"${GITHUB_BODY}"}`]
+    : undefined;
 
 const json = (v: unknown) => ({ type: "application/json", text: JSON.stringify(v) });
 const form = (s: string) => ({ type: "application/x-www-form-urlencoded", text: s });
@@ -86,6 +201,19 @@ const REPO_SETTINGS = {
   ...DEFAULTS,
   verify: [],
   branches: [],
+};
+
+/** `propose_repo_config`'s request, which its variants share. */
+const PROPOSE: Route = {
+  group: "settings",
+  endpoint: "proposeRepoConfig",
+  method: "PUT",
+  path: "/api/w/1/repos/o/r/config",
+  body: json(REPO_SETTINGS),
+  tool: {
+    name: "propose_repo_config",
+    args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+  },
 };
 
 /** The request each route is walked with. */
@@ -185,6 +313,39 @@ export const ROUTES: ReadonlyArray<Route> = [
     tool: { name: "get_repo_config", args: { workspace: 1, repo: "o/r" } },
   },
   {
+    ...({
+      group: "settings",
+      endpoint: "repoConfig",
+      method: "GET",
+      path: "/api/w/1/repos/o/r/config",
+      tool: { name: "get_repo_config", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "rateLimited",
+    github: { seed: WALK_SEED, fault: rateLimited },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "repoConfig",
+      method: "GET",
+      path: "/api/w/1/repos/o/r/config",
+      tool: { name: "get_repo_config", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "githubDown",
+    github: { seed: WALK_SEED, fault: githubDown },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "repoConfig",
+      method: "GET",
+      path: "/api/w/1/repos/o/r/config",
+      tool: { name: "get_repo_config", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirPull",
+    github: { seed: theirPull("mergeloop/config") },
+  },
+  {
     group: "settings",
     endpoint: "proposeRepoConfig",
     method: "PUT",
@@ -194,6 +355,100 @@ export const ROUTES: ReadonlyArray<Route> = [
       name: "propose_repo_config",
       args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
     },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "readOnly",
+    github: { seed: READ_ONLY },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "theirBranch",
+    github: { seed: theirBranch("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "theirPull",
+    github: { seed: theirPull("mergeloop/config") },
+  },
+  { ...(PROPOSE as Route), variant: "otherBot", github: { seed: otherBot("mergeloop/config") } },
+  { ...(PROPOSE as Route), variant: "spoofed", github: { seed: spoofed("mergeloop/config") } },
+  { ...(PROPOSE as Route), variant: "theirHead", github: { seed: theirHead("mergeloop/config") } },
+  { ...(PROPOSE as Route), variant: "squashed", github: { seed: squashed("mergeloop/config") } },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "ourPull",
+    github: { seed: ourPull("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "labelsRefused",
+    github: { seed: WALK_SEED, fault: labelsRefused },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "proposeRepoConfig",
+      method: "PUT",
+      path: "/api/w/1/repos/o/r/config",
+      body: json(REPO_SETTINGS),
+      tool: {
+        name: "propose_repo_config",
+        args: { workspace: 1, repo: "o/r", settings: REPO_SETTINGS },
+      },
+    } as Route),
+    variant: "noFile",
+    github: { seed: {} },
   },
   {
     group: "settings",
@@ -210,11 +465,151 @@ export const ROUTES: ReadonlyArray<Route> = [
     tool: { name: "update_repo_skill", args: { workspace: 1, repo: "o/r" } },
   },
   {
+    ...({
+      group: "settings",
+      endpoint: "updateRepoSkill",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/skill",
+      tool: { name: "update_repo_skill", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "readOnly",
+    github: { seed: READ_ONLY },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepoSkill",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/skill",
+      tool: { name: "update_repo_skill", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirBranch",
+    github: { seed: theirBranch("mergeloop/skill") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepoSkill",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/skill",
+      tool: { name: "update_repo_skill", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirPull",
+    github: { seed: theirPull("mergeloop/skill") },
+  },
+  {
     group: "settings",
     endpoint: "updateRepo",
     method: "POST",
     path: "/api/w/1/repos/o/r/update",
     tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "readOnly",
+    github: { seed: READ_ONLY },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirBranch",
+    github: { seed: theirBranch("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirPull",
+    github: { seed: theirPull("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "ourPull",
+    github: { seed: ourPull("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "theirHead",
+    github: { seed: theirHead("mergeloop/config") },
+  },
+  {
+    ...({
+      group: "settings",
+      endpoint: "updateRepo",
+      method: "POST",
+      path: "/api/w/1/repos/o/r/update",
+      tool: { name: "update_repo", args: { workspace: 1, repo: "o/r" } },
+    } as Route),
+    variant: "squashed",
+    github: { seed: squashed("mergeloop/config") },
+  },
+  {
+    group: "repos",
+    endpoint: "repos",
+    method: "GET",
+    path: "/api/w/1/repos",
+    tool: { name: "list_repos", args: { workspace: 1 } },
+  },
+  {
+    group: "repos",
+    endpoint: "repos",
+    variant: "large",
+    method: "GET",
+    path: "/api/w/1/repos",
+    tool: { name: "list_repos", args: { workspace: 1 } },
+    github: { seed: LARGE },
+  },
+  {
+    group: "repos",
+    endpoint: "setRepo",
+    method: "PUT",
+    path: "/api/w/1/repos/o/r",
+    body: json({ enabled: true }),
+    tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
+  },
+  {
+    group: "repos",
+    endpoint: "setRepo",
+    variant: "admin",
+    method: "PUT",
+    path: "/api/w/1/repos/o/r",
+    body: json({ enabled: true }),
+    tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
+    github: { seed: seeded({ rights: { ghu_PLANTED0user0session0token0a1: ADMIN } }) },
+  },
+  {
+    group: "repos",
+    endpoint: "pullStatus",
+    method: "GET",
+    path: "/api/w/1/repos/o/r/pulls/7/status",
+    tool: { name: "pull_status", args: { workspace: 1, repo: "o/r", number: 7 } },
   },
   {
     group: "settings",

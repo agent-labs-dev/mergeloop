@@ -115,6 +115,7 @@ describe("setup across isolates", () => {
         `${"x".repeat(31)}\u00e9`,
         `${"x".repeat(16)} ${"x".repeat(16)}`,
         `${"x".repeat(32)}\u0007`,
+        `${"x".repeat(32)}\u007f`,
       ]) {
         const w = world({ hostedApp: false, setupToken });
         const replies = yield* w.run(
@@ -268,6 +269,64 @@ describe("setup across isolates", () => {
         expect(decodeURIComponent(back.location)).toContain("the GitHub App already exists");
         // The code was never traded: no second App was made on GitHub.
         expect(w.calls.length).toBe(0);
+      }),
+    );
+  });
+
+  it("aTokenGivenInMemoryMeetsTheSameRule", () => {
+    const expected = (token: string) =>
+      Effect.runSync(
+        Effect.map(SetupToken, (t) => Option.isSome(t.expected)).pipe(
+          Effect.provide(SetupToken.layerMemory(Option.some(Redacted.make(token)))),
+        ),
+      );
+    expect(expected("admin")).toBe(false);
+    expect(expected(`${"x".repeat(32)}\u007f`)).toBe(false);
+    expect(expected(TOKEN)).toBe(true);
+  });
+
+  it.effect("anOwnerOfTheManifestIsAnAccountsName", () =>
+    world({ hostedApp: false, setupToken: TOKEN }).run(
+      Effect.gen(function* () {
+        yield* setupSession("setup");
+        const auth = yield* Auth;
+        const make = (owner: string) =>
+          auth.startManifest(withCookies("mp_session=setup"), { owner, organization: true });
+        expect(statusOf(yield* make("octo_acme"))).toBe(200);
+        expect(yield* make("a.b")).toMatchObject({ status: 400 });
+      }),
+    ),
+  );
+
+  it.effect("anEmptyStateIsRefusedInItsWordsWithoutAStoreRead", () => {
+    let reads = 0;
+    const w = world({
+      hostedApp: false,
+      setupToken: TOKEN,
+      sessions: (s) => ({
+        ...s,
+        session: (h, now) =>
+          Effect.suspend(() => {
+            reads++;
+            return s.session(h, now);
+          }),
+      }),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const back = redirectOf(
+          yield* Effect.flatMap(Auth, (a) =>
+            a.manifestCallback(
+              withCookies("mp_session=setup", "mp_manifest=s"),
+              params("code=c&state="),
+            ),
+          ),
+        );
+        expect(back).toEqual({
+          location: "/?error=GitHub%20did%20not%20create%20the%20App",
+          cookies: [],
+        });
+        expect(reads).toBe(0);
       }),
     );
   });

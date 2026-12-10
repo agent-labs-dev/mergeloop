@@ -108,8 +108,17 @@ export class SetupToken extends Context.Service<
     }),
   );
 
-  /** A token given as it is. For tests only: a Worker's isolates each read `layerConfig`. */
+  /**
+   * A token given as it is, held to the same rule as `layerConfig`. For tests only: a Worker's
+   * isolates each read `layerConfig`.
+   */
   static readonly layerMemory = (
     token: Option.Option<Redacted.Redacted<string>>,
-  ): Layer.Layer<SetupToken> => Layer.succeed(SetupToken, SetupToken.of({ expected: token }));
+  ): Layer.Layer<SetupToken> =>
+    Layer.succeed(
+      SetupToken,
+      SetupToken.of({
+        expected: Option.filter(token, (t) => strongSetupToken(Str.trim(Redacted.value(t)))),
+      }),
+    );
 }

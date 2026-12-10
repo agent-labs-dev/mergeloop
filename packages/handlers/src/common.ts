@@ -15,7 +15,9 @@ export const authError = (e: AuthError): Effect.Effect<never, ApiError> =>
  * `caller.workspace(id)`: the workspace, for a call across it, of a signed-in user who can access
  * it. A GitHub token is 403; a user of other workspaces 404 `no such workspace`.
  */
-export const workspace = (id: number | OutOfRange): Effect.Effect<number, ApiError, CurrentCaller> =>
+export const workspace = (
+  id: number | OutOfRange,
+): Effect.Effect<number, ApiError, CurrentCaller> =>
   Effect.flatMap(CurrentCaller, (caller) =>
     typeof id === "number"
       ? Effect.catch(caller.workspace(id), authError)

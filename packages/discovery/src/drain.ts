@@ -79,6 +79,7 @@ import {
 } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import type * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -113,6 +114,9 @@ export const CONFIRM_CAP = 50;
 
 /** The most pages of the App's installations a first run reads to confirm its App. */
 export const CONFIRM_PAGES = 10;
+
+/** The longest a run waits for its release: past it, the lease ends at its own time. */
+export const RELEASE_MS = 5_000;
 
 /** How long a run holds the one run: past a Worker's longest, a cron's 15 minutes. */
 export const HOLD_MS = 20 * 60 * 1000;
@@ -650,7 +654,16 @@ export const drainWith = (
         }
       });
       return yield* body.pipe(
-        Effect.ensuring(Effect.ignore(d1.call(store.release(options.holder)))),
+        // Bounded: a release that never answers would hold whatever waits on the run's end. A
+        // lease not let go ends at its own time.
+        Effect.ensuring(
+          Effect.ignore(
+            Effect.timeoutOption(
+              Effect.interruptible(d1.call(store.release(options.holder))),
+              Duration.millis(RELEASE_MS),
+            ),
+          ),
+        ),
         // The release counted too.
         Effect.map((d) => ({ ...d, d1Calls: d1.used })),
         Effect.mapError((e) =>
@@ -664,4 +677,17 @@ export const drainWith = (
 export const drain: Effect.Effect<Drained, DrainFailed, Installations | Discovered> =
   Effect.flatMap(Clock.currentTimeMillis, (now) =>
     drainWith(now, { ...DEFAULTS, holder: crypto.randomUUID() }),
+  );
+
+/**
+ * `drain`, holding the one run for `holdMs` rather than `HOLD_MS`: for a run its caller cuts
+ * short, as one after a delivery is, so a run the platform kills keeps the next out only that
+ * long. The caller must stop the run within `holdMs`: a run still going after it may meet
+ * another holding the run, whose batches its own guard then keeps out.
+ */
+export const drainHolding = (
+  holdMs: number,
+): Effect.Effect<Drained, DrainFailed, Installations | Discovered> =>
+  Effect.flatMap(Clock.currentTimeMillis, (now) =>
+    drainWith(now, { ...DEFAULTS, holdMs, holder: crypto.randomUUID() }),
   );

@@ -1,27 +1,31 @@
 // `Discovered`: what discovery keeps and writes. Not in the Rust suite, which kept no asks and
 // wrote only `replace_has_config`; `aRepoIsOnWithTheConfigFileUnlessOverridden` ports
 // `a_repo_is_on_with_the_config_file_unless_overridden` from `crates/store/src/lib.rs` to a
-// listing.
+// listing. The round-two review's reproductions are named for what they hold now.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
   type Asked,
   Discovered,
+  GONE_GRACE_MS,
   MAX_ASKS,
   MAX_COVERED,
   MAX_LISTED,
+  MAX_SERVED,
   type Shown,
 } from "../src/Discovered.ts";
 import { isOn, Workspaces } from "../src/Workspaces.ts";
 import { name } from "./fixtures.ts";
 import { exec, Services, T0 } from "./support.ts";
 
+const H = "run";
+
 const shown = (repoId: number, s: string, hasConfig = true, isPrivate = false): Shown => ({
   repoId,
   name: name(s),
   private: isPrivate,
-  hasConfig,
+  hasConfig: Option.some(hasConfig),
 });
 
 const account = (installationId: number, login = `o${installationId}`) => ({
@@ -41,14 +45,34 @@ const asks = () =>
     "SELECT installation AS i, repository AS r, gen, due_at AS due, tries FROM reread_asks ORDER BY 1, 2",
   );
 
+const hold = (holder = H, now = T0) => Discovered.use((d) => d.hold(holder, 42, now, now + 60_000));
+
+/** The installation's listing, retiring every live row it lacks. */
 const listing = (
   installationId: number,
   repos: ReadonlyArray<Shown>,
   served: ReadonlyArray<Asked> = [],
+  now = T0,
 ) =>
-  Discovered.use((d) =>
-    d.writeInstallation(account(installationId), Option.some(repos), served, T0),
-  );
+  Effect.gen(function* () {
+    const d = yield* Discovered;
+    const live = yield* d.liveOf(installationId);
+    const listed = new Set(repos.map((r) => r.repoId));
+    yield* d.writeInstallation(
+      H,
+      account(installationId),
+      false,
+      Option.some({ repos, retire: live.map((l) => l.repoId).filter((id) => !listed.has(id)) }),
+      served,
+      now,
+    );
+  });
+
+const first = (units: ReadonlyArray<{ ask: Asked }>) => {
+  const u = units[0];
+  if (u === undefined) throw new Error("no unit");
+  return u.ask;
+};
 
 describe("Discovered asks", () => {
   it.effect("askingTwiceIsAskingOnceWithANewGeneration", () =>
@@ -90,129 +114,276 @@ describe("Discovered asks", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("dueAsksComeByWhenTheyWereDueAndAnInstallationCarriesItsRepositories", () =>
+  it.effect("dueAsksComeByWhenTheyWereDueAndAnInstallationCarriesItsOwnRepositories", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      yield* hold();
+      yield* listing(1, [shown(3, "o1/c")]);
       yield* d.ask([{ installationId: 2, repoId: 7 }], T0);
       yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + 1);
       yield* d.ask([{ installationId: 1, repoId: 3 }], T0 + 2);
-      yield* d.ask([{ installationId: 3, repoId: 4 }], T0 + 50);
-      const units = yield* d.due(T0 + 10, 10, []);
+      yield* d.ask([{ installationId: 3, repoId: 3 }], T0 + 3);
+      yield* d.ask([{ installationId: 4, repoId: 4 }], T0 + 50);
+      const units = yield* d.due(T0 + 10, 10, 10);
+      expect(
+        units.map((u) => [
+          u.ask.installationId,
+          u.ask.repoId,
+          u.covered.map((c) => `${c.installationId}/${c.repoId}`),
+          Option.getOrNull(u.name),
+        ]),
+      ).toEqual([
+        [2, 7, [], null],
+        [1, 0, ["1/3"], null],
+        // Another installation's ask of the same repository id is its own.
+        [3, 3, [], null],
+      ]);
+      expect((yield* d.due(T0 + 10, 1, 10)).map((u) => u.ask.repoId)).toEqual([7]);
+      // A repository's ask past the limit is carried by its installation's all the same.
+      expect((yield* d.due(T0 + 10, 2, 10))[1]?.covered.map((c) => c.repoId)).toEqual([3]);
+      // Carrying none, its repository's ask is served alone, with its row's name.
+      const alone = yield* d.due(T0 + 10, 10, 0);
+      expect(
+        alone.map((u) => [u.ask.installationId, u.ask.repoId, Option.getOrNull(u.name)]),
+      ).toEqual([
+        [2, 7, null],
+        [1, 0, null],
+        [1, 3, "o1/c"],
+        [3, 3, null],
+      ]);
+      expect(yield* Effect.flip(d.due(T0, 0, 0))).toMatchObject({ _tag: "StoreError" });
+      expect(yield* Effect.flip(d.due(T0, 101, 0))).toMatchObject({ _tag: "StoreError" });
+      expect(yield* Effect.flip(d.due(T0, 1, MAX_COVERED + 1))).toMatchObject({
+        _tag: "StoreError",
+      });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Review, repro 7: one busy installation does not take the others' carrying.
+  it.effect("eachInstallationCarriesUpToItsOwnCap", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* d.ask([{ installationId: 100, repoId: 0 }], T0);
+      yield* d.ask(
+        Array.from({ length: 5 }, (_, i) => ({ installationId: 100, repoId: i + 1 })),
+        T0 + 100,
+      );
+      yield* d.ask(
+        [
+          { installationId: 200, repoId: 0 },
+          { installationId: 200, repoId: 5 },
+        ],
+        T0,
+      );
+      const units = yield* d.due(T0 + 200, 20, 3);
       expect(
         units.map((u) => [u.ask.installationId, u.ask.repoId, u.covered.map((c) => c.repoId)]),
       ).toEqual([
-        [2, 7, []],
-        [1, 0, [3]],
+        [100, 0, [1, 2, 3]],
+        [200, 0, [5]],
+        // Past the cap, served alone.
+        [100, 4, []],
+        [100, 5, []],
       ]);
-      expect((yield* d.due(T0 + 10, 1, [])).map((u) => u.ask.repoId)).toEqual([7]);
-      expect(
-        (yield* d.due(T0 + 10, 10, [{ installationId: 2, repoId: 7 }])).map((u) => u.ask.repoId),
-      ).toEqual([0]);
-      // A repository's ask past the limit is carried by its installation's all the same.
-      expect((yield* d.due(T0 + 10, 2, []))[1]?.covered.map((c) => c.repoId)).toEqual([3]);
-      expect(yield* Effect.flip(d.due(T0, 0, []))).toMatchObject({ _tag: "StoreError" });
-      expect(yield* Effect.flip(d.due(T0, 101, []))).toMatchObject({ _tag: "StoreError" });
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("anInstallationCarriesAtMostMaxCoveredOfItsRepositories", () =>
+  // Review, repro 9: a repository's ask made after the run's time is not carried.
+  it.effect("aRepositorysAskNotYetDueIsNotCarried", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
-      yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
-      yield* d.ask(
-        Array.from({ length: MAX_ASKS }, (_, i) => ({ installationId: 1, repoId: i + 1 })),
-        T0,
-      );
-      yield* d.ask([{ installationId: 1, repoId: MAX_ASKS + 1 }], T0);
-      const [unit] = yield* d.due(T0, 1, []);
-      expect(unit?.covered).toHaveLength(MAX_COVERED);
+      yield* d.ask([{ installationId: 100, repoId: 0 }], T0);
+      yield* d.ask([{ installationId: 100, repoId: 7 }], T0 + 5000);
+      expect((yield* d.due(T0, 20, 10))[0]?.covered).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("anAskInFlightOutlivesTheReadThatTookIt", () =>
+  it.effect("anAskInFlightOutlivesTheReadThatTookItAndWaitsForTheNextRun", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      yield* hold();
       yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
-      const [unit] = yield* d.due(T0, 10, []);
-      if (unit === undefined) throw new Error("no unit");
-      yield* d.retry([unit.ask], T0 - 1);
-      const [again] = yield* d.due(T0, 10, []);
-      if (again === undefined) throw new Error("no unit");
-      expect(again.ask.tries).toBe(1);
+      const asked = first(yield* d.due(T0, 10, 0));
       // Asked again while its read is in flight.
       yield* d.ask([{ installationId: 1, repoId: 0 }], T0 + 5);
-      yield* d.writeInstallation(account(1), Option.some([]), [again.ask], T0 + 7);
-      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 1, due: T0 + 7, tries: 0 }]);
-      // The next read settles it.
-      const [next] = yield* d.due(T0 + 7, 10, []);
-      if (next === undefined) throw new Error("no unit");
-      yield* d.settle([next.ask], T0 + 8);
+      yield* d.writeInstallation(
+        H,
+        account(1),
+        false,
+        Option.some({ repos: [], retire: [] }),
+        [asked],
+        T0 + 7,
+      );
+      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 1, due: T0 + 8, tries: 0 }]);
+      // Not due again in the run that served it; the next settles it.
+      expect(yield* d.due(T0 + 7, 10, 0)).toEqual([]);
+      const next = first(yield* d.due(T0 + 8, 10, 0));
+      yield* d.settle(H, [next], T0 + 8);
       expect(yield* asks()).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("aFailedReadWaitsUntilItsTimeAndCountsATry", () =>
+  it.effect("aFailedReadWaitsUntilItsTimeAndCountsATryOfItsOwnAskAlone", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
-      yield* d.ask([{ installationId: 1, repoId: 0 }], T0);
-      const units = yield* d.due(T0, 10, []);
-      yield* d.retry(
-        units.map((u) => u.ask),
-        T0 + 60_000,
+      yield* hold();
+      yield* d.ask(
+        [
+          { installationId: 1, repoId: 0 },
+          { installationId: 1, repoId: 4 },
+          { installationId: 2, repoId: 0 },
+        ],
+        T0,
       );
-      expect(yield* d.due(T0 + 59_999, 10, [])).toEqual([]);
-      expect((yield* d.due(T0 + 60_000, 10, []))[0]?.ask.tries).toBe(1);
-      yield* d.retry([], T0);
+      const unit = (yield* d.due(T0, 1, 10))[0];
+      if (unit === undefined) throw new Error("no unit");
+      expect(unit.covered.map((c) => c.repoId)).toEqual([4]);
+      yield* d.retry(H, unit.ask, T0 + 60_000);
+      // Its repository's ask, and the other installation's, are due as they were.
+      expect(yield* asks()).toEqual([
+        { i: 1, r: 0, gen: 0, due: T0 + 60_000, tries: 1 },
+        { i: 1, r: 4, gen: 0, due: T0, tries: 0 },
+        { i: 2, r: 0, gen: 0, due: T0, tries: 0 },
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Review, repro 1a: what one unit settles is bounded by construction.
+  it.effect("aWriteSettlesAtMostMaxServedAsks", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      const many: Array<Asked> = Array.from({ length: MAX_SERVED + 1 }, (_, i) => ({
+        installationId: 1,
+        repoId: i,
+        gen: 0,
+        tries: 0,
+      }));
+      expect(yield* Effect.flip(d.settle(H, many, T0))).toMatchObject({ _tag: "StoreError" });
+      yield* d.settle(H, many.slice(0, MAX_SERVED), T0);
     }).pipe(Effect.provide(Services)),
   );
 
   it.effect("aRepositorysAskBecomesItsInstallations", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      yield* hold();
       yield* d.ask([{ installationId: 1, repoId: 5 }], T0);
-      const [unit] = yield* d.due(T0, 10, []);
-      if (unit === undefined) throw new Error("no unit");
-      yield* d.escalate(unit.ask, T0 + 1);
+      yield* d.escalate(H, first(yield* d.due(T0, 10, 0)), T0 + 1);
       expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + 1, tries: 0 }]);
     }).pipe(Effect.provide(Services)),
   );
+});
 
+describe("Discovered's one run", () => {
   it.effect("oneRunHoldsUntilItLetsGoOrItsTimeEnds", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
-      expect(yield* d.hold("a", T0, T0 + 100)).toBe(true);
-      expect(yield* d.hold("b", T0 + 99, T0 + 200)).toBe(false);
+      expect(yield* d.hold("a", 42, T0, T0 + 100)).toEqual({ _tag: "Held" });
+      expect(yield* d.hold("b", 42, T0 + 99, T0 + 200)).toEqual({ _tag: "Busy" });
       yield* d.release("b");
-      expect(yield* d.hold("b", T0 + 99, T0 + 200)).toBe(false);
-      expect(yield* d.hold("b", T0 + 100, T0 + 200)).toBe(true);
+      expect(yield* d.hold("b", 42, T0 + 99, T0 + 200)).toEqual({ _tag: "Busy" });
+      expect(yield* d.hold("b", 42, T0 + 100, T0 + 200)).toEqual({ _tag: "Held" });
       yield* d.release("a");
-      expect(yield* d.hold("c", T0 + 150, T0 + 300)).toBe(false);
+      expect(yield* d.hold("c", 42, T0 + 150, T0 + 300)).toEqual({ _tag: "Busy" });
       yield* d.release("b");
-      expect(yield* d.hold("c", T0 + 150, T0 + 300)).toBe(true);
+      expect(yield* d.hold("c", 42, T0 + 150, T0 + 300)).toEqual({ _tag: "Held" });
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("theScanAsksAPageAtATimeThenEveryKnownInstallation", () =>
+  // Item 1: the App must be the App.
+  it.effect("anotherAppHoldsNothing", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      expect(yield* d.hold("a", 42, T0, T0 + 100)).toEqual({ _tag: "Held" });
+      yield* d.release("a");
+      expect(yield* d.hold("b", 43, T0 + 1, T0 + 100)).toEqual({ _tag: "OtherApp", appId: 42 });
+      expect(yield* exec("SELECT holder FROM reread_runs")).toEqual([{ holder: "a" }]);
+      // The operator's act: the App's row deleted.
+      yield* exec("DELETE FROM reread_app");
+      expect(yield* d.hold("b", 43, T0 + 2, T0 + 100)).toEqual({ _tag: "Held" });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Item 4, review repro 6: a run that outlived its hold writes nothing, and leaves its asks.
+  it.effect("aRunThatLostItsHoldWritesNothing", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* d.ask([{ installationId: 100, repoId: 0 }], T0);
+      yield* d.hold("run1", 42, T0, T0 + 1000);
+      const ask1 = first(yield* d.due(T0, 20, 0));
+      yield* d.ask([{ installationId: 100, repoId: 0 }], T0 + 10);
+      // Its time runs out; another holds the run and writes what it read.
+      yield* d.hold("run2", 42, T0 + 1000, T0 + 2000);
+      const ask2 = first(yield* d.due(T0 + 1000, 20, 0));
+      yield* d.writeInstallation(
+        "run2",
+        account(100),
+        false,
+        Option.some({ repos: [shown(1, "o100/r1")], retire: [] }),
+        [ask2],
+        T0 + 1000,
+      );
+      yield* d.release("run2");
+      // The first wakes, and every write of it fails whole.
+      for (const write of [
+        d.writeInstallation(
+          "run1",
+          account(100),
+          false,
+          Option.some({ repos: [], retire: [1] }),
+          [ask1],
+          T0,
+        ),
+        d.writeRepository("run1", 100, shown(1, "o100/zzz"), ask1, T0),
+        d.settle("run1", [ask1], T0),
+        d.escalate("run1", ask1, T0),
+        d.retry("run1", ask1, T0 + 9),
+        Effect.asVoid(d.markGone("run1", 100, [ask1], T0)),
+        Effect.asVoid(d.forget("run1", 100, 10)),
+        d.askPage("run1", [7], 2, T0),
+        d.askLast("run1", [7], T0),
+      ]) {
+        expect(yield* Effect.flip(write)).toMatchObject({
+          _tag: "StoreError",
+          message: expect.stringContaining("no longer holds"),
+        });
+      }
+      expect((yield* rows()).map((r) => [r.r, r.name, r.gone])).toEqual([[1, "o100/r1", 0]]);
+      expect(yield* exec("SELECT count(*) AS n FROM reread_guard")).toEqual([{ n: 0 }]);
+      expect(yield* exec("SELECT * FROM installation_states WHERE gone_at IS NOT NULL")).toEqual(
+        [],
+      );
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Item 5: the scan's last page and its asking for every known installation are one batch.
+  it.effect("theScanAsksAPageAtATimeThenItsLastPageAndEveryKnownInstallationAtOnce", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
       const w = yield* Workspaces;
+      yield* hold();
       expect(yield* d.scanPage).toBe(1);
-      yield* d.askPage([1, 2], 2, T0);
+      yield* d.askPage(H, [1, 2], 2, T0);
       expect(yield* d.scanPage).toBe(2);
-      expect(yield* Effect.flip(d.askPage([3], 0, T0))).toMatchObject({ _tag: "StoreError" });
+      expect(yield* Effect.flip(d.askPage(H, [3], 0, T0))).toMatchObject({ _tag: "StoreError" });
       yield* w.saveWorkspaces([account(9)], T0);
       yield* w.setHasConfig(8, { repoId: 80, name: name("o8/a") }, true, T0);
       yield* w.setHasConfig(7, { repoId: 70, name: name("o7/a") }, true, T0);
       yield* w.forget(7, 70, T0);
-      // What `forgetInstallation` deletes, kept without an account: asked for too.
+      // What `forget` deletes, kept without an account: asked for too. A scope that only looks
+      // like an installation's is not.
       yield* exec(
-        "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES ('installation:5', 'k', x'00', x'00', '', 'k', 0), ('instance', 'k', x'00', x'00', '', 'k', 0)",
+        `INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES
+          ('installation:5', 'k', x'00', x'00', '', 'k', 0), ('instance', 'k', x'00', x'00', '', 'k', 0),
+          ('Installation:6', 'k', x'00', x'00', '', 'k', 0), ('installation;7', 'k', x'00', x'00', '', 'k', 0)`,
       );
       yield* exec(
         "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (4, 'review', '{}', 0)",
       );
       yield* exec("INSERT INTO fair_use (installation_id, kind, at) VALUES (3, 'pr', 0)");
-      yield* d.askKnown(T0 + 1);
+      yield* exec("INSERT INTO installation_states (installation_id, suspended_at) VALUES (11, 1)");
+      yield* d.askLast(H, [10], T0 + 1);
       expect(yield* d.scanPage).toBe(1);
       expect((yield* asks()).map((a) => [a.i, a.r, a.gen])).toEqual([
         [1, 0, 0],
@@ -222,31 +393,253 @@ describe("Discovered asks", () => {
         [5, 0, 0],
         [8, 0, 0],
         [9, 0, 0],
+        [10, 0, 0],
+        [11, 0, 0],
       ]);
     }).pipe(Effect.provide(Services)),
   );
 });
 
-describe("Discovered writes", () => {
-  it.effect("aListingIsWhatTheInstallationHasExactly", () =>
+describe("Discovered gone and suspended", () => {
+  const seedTenant = (id: number) =>
     Effect.gen(function* () {
+      yield* listing(id, [shown(id * 10, `o${id}/a`)]);
+      yield* exec(
+        "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES (?, 'k', x'00', x'00', '', 'k', 0)",
+        `installation:${id}`,
+      );
+      yield* exec(
+        "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (?, 'review', '{}', 0)",
+        id,
+      );
+      yield* exec(
+        "INSERT INTO billing (installation_id, stripe_customer, stripe_subscription, stripe_item, status, quantity, trial_end) VALUES (?, 'c', 's', 'i', 'active', 1, 0)",
+        id,
+      );
+    });
+  const kept = (id: number) =>
+    Effect.gen(function* () {
+      return {
+        secrets: (yield* exec(
+          "SELECT count(*) AS n FROM secrets WHERE scope = ?",
+          `installation:${id}`,
+        ))[0]?.n,
+        settings: (yield* exec(
+          "SELECT count(*) AS n FROM workspace_settings WHERE installation_id = ?",
+          id,
+        ))[0]?.n,
+        account: (yield* exec(
+          "SELECT count(*) AS n FROM workspaces WHERE installation_id = ?",
+          id,
+        ))[0]?.n,
+        billing: (yield* exec("SELECT count(*) AS n FROM billing WHERE installation_id = ?", id))[0]
+          ?.n,
+      };
+    });
+
+  // Item 1: one 404 retires and deletes nothing; the deleting waits for a second a grace apart.
+  it.effect("goneIsRetiredAtOnceAndForgottenOnlyAfterTwoAnswersAGraceApart", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold("run", T0);
+      yield* seedTenant(1);
+      expect(yield* d.markGone(H, 1, [], T0)).toBe(false);
+      expect((yield* rows()).map((r) => r.gone)).toEqual([1]);
+      // Asked again when it may be forgotten.
+      expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + GONE_GRACE_MS, tries: 0 }]);
+      // Forgetting before then deletes nothing.
+      expect(yield* d.forget(H, 1, 100)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
+      // A second answer too soon is not enough.
+      expect(yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS - 1)).toBe(false);
+      expect(yield* d.forget(H, 1, 100)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS)).toBe(true);
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 3, remaining: 0 });
+      expect(yield* kept(1)).toEqual({ secrets: 0, settings: 0, account: 0, billing: 1 });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aSightingBetweenStartsTheGraceOver", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* seedTenant(1);
+      yield* d.markGone(H, 1, [], T0);
+      // Seen alive: its listing brings its repository back, settings and all.
+      yield* listing(1, [shown(10, "o1/a")], [], T0 + 1);
+      expect((yield* rows()).map((r) => r.gone)).toEqual([0]);
+      expect(yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS)).toBe(false);
+      expect(yield* d.forget(H, 1, 100)).toEqual({ deleted: 0, remaining: 0 });
+      expect(yield* kept(1)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("forgettingGoesInChunksAndTouchesNoOtherTenant", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* seedTenant(1);
+      yield* seedTenant(2);
+      yield* d.markGone(H, 1, [], T0);
+      yield* d.markGone(H, 1, [], T0 + GONE_GRACE_MS);
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 3, remaining: 0 });
+      expect(yield* kept(2)).toEqual({ secrets: 1, settings: 1, account: 1, billing: 1 });
+      yield* exec(
+        "INSERT INTO fair_use (installation_id, kind, at) VALUES (1, 'pr', 0), (1, 'pr', 1)",
+      );
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 1, remaining: 1 });
+      expect(yield* d.forget(H, 1, 1)).toEqual({ deleted: 1, remaining: 0 });
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Item 7: suspended is recorded, makes the queue off, and lifts when GitHub shows it lifted.
+  it.effect("aSuspendedInstallationsRepositoriesStayButAreOff", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      const w = yield* Workspaces;
+      yield* hold();
+      yield* listing(1, [shown(10, "o1/a")]);
+      const on = () =>
+        Effect.map(w.reposOn(100, Option.none()), (p) => p.rows.map((s) => s.repoId));
+      expect(yield* on()).toEqual([10]);
+      yield* d.writeInstallation(H, account(1, "renamed"), true, Option.none(), [], T0 + 5);
+      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([[10, 0]]);
+      expect(yield* exec("SELECT account FROM workspaces")).toEqual([{ account: "renamed" }]);
+      expect(yield* exec("SELECT suspended_at FROM installation_states")).toEqual([
+        { suspended_at: T0 + 5 },
+      ]);
+      const state = yield* w.repoState(1, 10);
+      expect(Option.map(state, (s) => [s.suspended, isOn(s)])).toEqual(Option.some([true, false]));
+      expect(yield* on()).toEqual([]);
+      // Still suspended later: since the first time.
+      yield* d.writeInstallation(H, account(1), true, Option.none(), [], T0 + 9);
+      expect(yield* exec("SELECT suspended_at FROM installation_states")).toEqual([
+        { suspended_at: T0 + 5 },
+      ]);
+      yield* listing(1, [shown(10, "o1/a")], [], T0 + 10);
+      expect(yield* on()).toEqual([10]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Item 7: a reader that means "on" gets those alone.
+  it.effect("reposOnReturnsTheRepositoriesWhoseQueuesRunAlone", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      yield* hold();
+      yield* listing(1, [shown(1, "o/a", true), shown(2, "o/b", false), shown(3, "o/c", true)]);
+      yield* w.setEnabled(1, { repoId: 3, name: name("o/c") }, Option.some(false), T0);
+      yield* w.setEnabled(1, { repoId: 2, name: name("o/b") }, Option.some(true), T0);
+      const all = yield* w.repos(100, Option.none());
+      expect(all.rows).toHaveLength(3);
+      const first = yield* w.reposOn(1, Option.none());
+      expect(first.rows.map((s) => s.repoId)).toEqual([1]);
+      const rest = yield* w.reposOn(100, first.next);
+      expect(rest.rows.map((s) => s.repoId)).toEqual([2]);
+      const plan = yield* exec(
+        "EXPLAIN QUERY PLAN SELECT * FROM repos WHERE gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1)) ORDER BY installation_id, name",
+      );
+      expect(JSON.stringify(plan)).toContain("repos_on");
+    }).pipe(Effect.provide(Services)),
+  );
+});
+
+describe("Discovered writes", () => {
+  it.effect("aListingIsWhatTheInstallationHasRetiringOnlyWhatIsConfirmed", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
       yield* listing(1, [shown(10, "o1/a"), shown(11, "o1/b", false, true)]);
       expect(yield* rows()).toEqual([
         { i: 1, r: 10, name: "o1/a", gone: 0, p: 0, c: 1, e: null },
         { i: 1, r: 11, name: "o1/b", gone: 0, p: 1, c: 0, e: null },
       ]);
-      const [ws] = yield* exec("SELECT account FROM workspaces WHERE installation_id = 1");
-      expect(ws).toEqual({ account: "o1" });
-      // `b` left the installation; `c` came; `a` lost its file and went public... private.
-      yield* listing(1, [shown(10, "o1/a", false, true), shown(12, "o1/c")]);
-      expect(yield* rows()).toEqual([
-        { i: 1, r: 10, name: "o1/a", gone: 0, p: 1, c: 0, e: null },
-        { i: 1, r: 11, name: "o1/b", gone: 1, p: 1, c: 0, e: null },
-        { i: 1, r: 12, name: "o1/c", gone: 0, p: 0, c: 1, e: null },
+      expect(yield* exec("SELECT account FROM workspaces WHERE installation_id = 1")).toEqual([
+        { account: "o1" },
       ]);
-      // An empty listing: the installation has none.
-      yield* listing(1, []);
-      expect((yield* rows()).every((r) => r.gone === 1)).toBe(true);
+      // Review, repro 4: a listing that lacks `b`, but `b` is not confirmed gone: it stays.
+      yield* d.writeInstallation(
+        H,
+        account(1),
+        false,
+        Option.some({ repos: [shown(10, "o1/a", false, true), shown(12, "o1/c")], retire: [] }),
+        [],
+        T0,
+      );
+      expect((yield* rows()).map((r) => [r.r, r.gone, r.p, r.c])).toEqual([
+        [10, 0, 1, 0],
+        [11, 0, 1, 0],
+        [12, 0, 0, 1],
+      ]);
+      // Confirmed: retired. Asking to retire a listed one retires nothing.
+      yield* d.writeInstallation(
+        H,
+        account(1),
+        false,
+        Option.some({ repos: [shown(10, "o1/a"), shown(12, "o1/c")], retire: [11, 12] }),
+        [],
+        T0,
+      );
+      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([
+        [10, 0],
+        [11, 1],
+        [12, 0],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aConfigFileGitHubWouldNotShowKeepsWhatItHad", () =>
+    Effect.gen(function* () {
+      const d = yield* Discovered;
+      yield* hold();
+      yield* listing(1, [shown(10, "o1/a", true)]);
+      const unknown = (repoId: number, s: string): Shown => ({
+        repoId,
+        name: name(s),
+        private: false,
+        hasConfig: Option.none(),
+      });
+      yield* d.writeInstallation(
+        H,
+        account(1),
+        false,
+        Option.some({ repos: [unknown(10, "o1/a"), unknown(11, "o1/b")], retire: [] }),
+        [],
+        T0,
+      );
+      expect((yield* rows()).map((r) => [r.r, r.c])).toEqual([
+        [10, 1],
+        [11, 0],
+      ]);
+      yield* d.ask([{ installationId: 1, repoId: 10 }], T0);
+      yield* d.writeRepository(H, 1, unknown(10, "o1/a"), first(yield* d.due(T0, 10, 0)), T0);
+      expect((yield* rows()).map((r) => [r.r, r.c])).toEqual([
+        [10, 1],
+        [11, 0],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  // Item 7: a row the dashboard made has no visibility; a read writes it.
+  it.effect("aRowWithoutVisibilityGetsIt", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      const d = yield* Discovered;
+      yield* hold();
+      yield* w.setEnabled(1, { repoId: 10, name: name("o1/a") }, Option.some(true), T0);
+      yield* w.setEnabled(1, { repoId: 11, name: name("o1/b") }, Option.some(true), T0);
+      expect((yield* rows()).map((r) => r.p)).toEqual([null, null]);
+      yield* listing(1, [shown(10, "o1/a", true, false), shown(11, "o1/b", true, true)]);
+      expect((yield* rows()).map((r) => r.p)).toEqual([0, 1]);
+      yield* w.setEnabled(1, { repoId: 12, name: name("o1/c") }, Option.some(true), T0);
+      yield* d.ask([{ installationId: 1, repoId: 12 }], T0);
+      yield* d.writeRepository(
+        H,
+        1,
+        shown(12, "o1/c", true, false),
+        first(yield* d.due(T0, 10, 0)),
+        T0,
+      );
+      expect((yield* rows()).map((r) => r.p)).toEqual([0, 1, 0]);
     }).pipe(Effect.provide(Services)),
   );
 
@@ -254,6 +647,7 @@ describe("Discovered writes", () => {
   it.effect("aRepoIsOnWithTheConfigFileUnlessOverridden", () =>
     Effect.gen(function* () {
       const w = yield* Workspaces;
+      yield* hold();
       yield* listing(9, [shown(1, "o/a"), shown(2, "o/b")]);
       yield* w.setEnabled(9, { repoId: 2, name: name("o/b") }, Option.some(false), T0);
       // The same name under another installation is its own row.
@@ -286,18 +680,21 @@ describe("Discovered writes", () => {
   it.effect("renamesAmongTheListedSwapsAndChainsToo", () =>
     Effect.gen(function* () {
       const w = yield* Workspaces;
+      yield* hold();
       yield* listing(1, [shown(1, "o/a"), shown(2, "o/b"), shown(3, "o/c")]);
+      // The same names in another installation, which its listing must not touch.
+      yield* listing(2, [shown(21, "o/a"), shown(22, "o/b")]);
       yield* w.setEnabled(1, { repoId: 1, name: name("o/a") }, Option.some(true), T0);
-      // A swap of `a` and `b`, and `c` renamed to what nobody had.
       yield* listing(1, [shown(1, "o/b"), shown(2, "o/a"), shown(3, "o/d")]);
-      expect((yield* rows()).map((r) => [r.r, r.name, r.gone, r.e])).toEqual([
-        [1, "o/b", 0, 1],
-        [2, "o/a", 0, null],
-        [3, "o/d", 0, null],
+      expect((yield* rows()).map((r) => [r.i, r.r, r.name, r.gone, r.e])).toEqual([
+        [1, 1, "o/b", 0, 1],
+        [1, 2, "o/a", 0, null],
+        [1, 3, "o/d", 0, null],
+        [2, 21, "o/a", 0, null],
+        [2, 22, "o/b", 0, null],
       ]);
-      // A chain: each takes the next one's name.
       yield* listing(1, [shown(1, "o/a"), shown(2, "o/d"), shown(3, "o/e")]);
-      expect((yield* rows()).map((r) => [r.r, r.name])).toEqual([
+      expect((yield* rows()).slice(0, 3).map((r) => [r.r, r.name])).toEqual([
         [1, "o/a"],
         [2, "o/d"],
         [3, "o/e"],
@@ -308,6 +705,7 @@ describe("Discovered writes", () => {
   it.effect("aRepositoryDeletedAndMadeAgainUnderItsNameIsANewRow", () =>
     Effect.gen(function* () {
       const w = yield* Workspaces;
+      yield* hold();
       yield* listing(1, [shown(1, "o/a")]);
       yield* w.setEnabled(1, { repoId: 1, name: name("o/a") }, Option.some(true), T0);
       yield* listing(1, [shown(2, "o/a")]);
@@ -321,6 +719,7 @@ describe("Discovered writes", () => {
   it.effect("aTransferRetiresTheOtherInstallationsRowAndATransferBackRevivesIt", () =>
     Effect.gen(function* () {
       const w = yield* Workspaces;
+      yield* hold();
       yield* listing(1, [shown(5, "o1/x")]);
       yield* w.setEnabled(1, { repoId: 5, name: name("o1/x") }, Option.some(true), T0);
       yield* listing(2, [shown(5, "o2/x"), shown(6, "o2/y")]);
@@ -329,7 +728,6 @@ describe("Discovered writes", () => {
         [2, 5, "o2/x", 0, null],
         [2, 6, "o2/y", 0, null],
       ]);
-      // Back: its row in the first installation is live again, its setting kept.
       yield* listing(1, [shown(5, "o1/x")]);
       expect((yield* rows()).map((r) => [r.i, r.r, r.gone, r.e])).toEqual([
         [1, 5, 0, 1],
@@ -339,36 +737,22 @@ describe("Discovered writes", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  // Tenancy: an installation's listing writes its own rows, and retires another's only of the ids
-  // it lists.
   it.effect("aListingTouchesNoOtherInstallationsRowItDoesNotList", () =>
     Effect.gen(function* () {
+      yield* hold();
       yield* listing(2, [shown(20, "o2/a"), shown(21, "o1/a")]);
-      yield* exec(
-        "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, key_id, updated_at) VALUES ('installation:2', 'k', x'00', x'00', '', 'k', 0)",
-      );
       const before = yield* exec("SELECT * FROM repos WHERE installation_id = 2 ORDER BY repo_id");
       yield* listing(1, [shown(10, "o1/a"), shown(11, "o1/b")]);
       yield* listing(1, []);
       expect(yield* exec("SELECT * FROM repos WHERE installation_id = 2 ORDER BY repo_id")).toEqual(
         before,
       );
-      expect(yield* exec("SELECT count(*) AS n FROM workspaces")).toEqual([{ n: 2 }]);
-    }).pipe(Effect.provide(Services)),
-  );
-
-  it.effect("aSuspendedInstallationsRepositoriesStayAsTheyAre", () =>
-    Effect.gen(function* () {
-      const d = yield* Discovered;
-      yield* listing(1, [shown(10, "o1/a")]);
-      yield* d.writeInstallation(account(1, "renamed"), Option.none(), [], T0);
-      expect((yield* rows()).map((r) => [r.r, r.gone])).toEqual([[10, 0]]);
-      expect(yield* exec("SELECT account FROM workspaces")).toEqual([{ account: "renamed" }]);
     }).pipe(Effect.provide(Services)),
   );
 
   it.effect("aListingIsRefusedTypedWhenItCannotBeGitHubs", () =>
     Effect.gen(function* () {
+      yield* hold();
       const typed = (repos: ReadonlyArray<Shown>) =>
         Effect.map(Effect.flip(listing(1, repos)), (e) => e._tag);
       expect(yield* typed([shown(1, "o/a"), shown(1, "o/b")])).toBe("StoreError");
@@ -381,9 +765,9 @@ describe("Discovered writes", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  // Held to D1's limits by the harness: the largest listing is one batch D1 takes.
   it.effect("theLargestListingIsOneBatchD1Takes", () =>
     Effect.gen(function* () {
+      yield* hold();
       const long = "n".repeat(90);
       const repos = Array.from({ length: MAX_LISTED }, (_, i) =>
         shown(i + 1, `owner-${"x".repeat(30)}/${long}${i}`),
@@ -399,11 +783,18 @@ describe("Discovered writes", () => {
   it.effect("aRepositorysReadWritesItAndRetiresItsRowInAnotherInstallation", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      yield* hold();
       yield* listing(2, [shown(5, "o2/x")]);
       yield* d.ask([{ installationId: 1, repoId: 5 }], T0);
-      const [unit] = yield* d.due(T0, 10, []);
-      if (unit === undefined) throw new Error("no unit");
-      expect(yield* d.writeRepository(1, shown(5, "o1/x", true, true), unit.ask, T0)).toBe(true);
+      expect(
+        yield* d.writeRepository(
+          H,
+          1,
+          shown(5, "o1/x", true, true),
+          first(yield* d.due(T0, 10, 0)),
+          T0,
+        ),
+      ).toBe(true);
       expect((yield* rows()).map((r) => [r.i, r.r, r.name, r.gone, r.p, r.c])).toEqual([
         [1, 5, "o1/x", 0, 1, 1],
         [2, 5, "o2/x", 1, 0, 1],
@@ -412,26 +803,26 @@ describe("Discovered writes", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  // One repository's read cannot say what became of another that holds its new name.
   it.effect("aRepositorysReadOfANameAnotherHoldsWritesNothingAndAsksTheInstallation", () =>
     Effect.gen(function* () {
       const d = yield* Discovered;
+      yield* hold();
       yield* listing(1, [shown(1, "o/a"), shown(2, "o/b")]);
       yield* listing(3, [shown(9, "o3/z")]);
+      // Another installation's live row of the same name blocks nothing here.
+      yield* listing(4, [shown(41, "o/z")]);
       const before = yield* rows();
       yield* d.ask([{ installationId: 1, repoId: 2 }], T0);
-      const [unit] = yield* d.due(T0, 10, []);
-      if (unit === undefined) throw new Error("no unit");
-      // 2 is called `o/a` now: 1 was renamed, or deleted.
-      expect(yield* d.writeRepository(1, shown(2, "o/a"), unit.ask, T0 + 1)).toBe(false);
+      expect(
+        yield* d.writeRepository(H, 1, shown(2, "o/a"), first(yield* d.due(T0, 10, 0)), T0 + 1),
+      ).toBe(false);
       expect(yield* rows()).toEqual(before);
       expect(yield* asks()).toEqual([{ i: 1, r: 0, gen: 0, due: T0 + 1, tries: 0 }]);
-      // A read of 9 under installation 1 with a name nobody there holds is the transfer's.
+      yield* exec("DELETE FROM reread_asks");
       yield* d.ask([{ installationId: 1, repoId: 9 }], T0);
-      const units = yield* d.due(T0 + 1, 10, [{ installationId: 1, repoId: 0 }]);
-      const nine = units.find((u) => u.ask.repoId === 9);
-      if (nine === undefined) throw new Error("no unit");
-      expect(yield* d.writeRepository(1, shown(9, "o/z"), nine.ask, T0 + 2)).toBe(true);
+      expect(
+        yield* d.writeRepository(H, 1, shown(9, "o/z"), first(yield* d.due(T0 + 1, 10, 0)), T0 + 2),
+      ).toBe(true);
     }).pipe(Effect.provide(Services)),
   );
 });

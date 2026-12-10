@@ -105,6 +105,9 @@ export const TABLES = {
   reread_runs: { id: 0, holder: 64, held_until: 0 },
   reread_scan: { id: 0, next_page: 0 },
   reread_listing: { token: 64, repo_id: 0, name: 1024, private: 0, has_config: 0 },
+  reread_app: { id: 0, app_id: 0 },
+  installation_states: { installation_id: 0, suspended_at: 0, gone_at: 0, gone_seen_at: 0 },
+  reread_guard: { token: 64, held: 0 },
   events: {
     id: 0,
     installation_id: 0,

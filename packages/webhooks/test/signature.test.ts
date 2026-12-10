@@ -69,6 +69,17 @@ describe("signature", () => {
     }),
   );
 
+  // An empty secret is refused where the HMAC is made, whatever gave it.
+  it.effect("anEmptySecretSignsNothing", () =>
+    Effect.gen(function* () {
+      const empty = Redacted.make("");
+      expect((yield* Effect.flip(sign(empty, body)))._tag).toBe("NoSecret");
+      expect((yield* Effect.flip(signed(empty, body, `sha256=${"0".repeat(64)}`)))._tag).toBe(
+        "NoSecret",
+      );
+    }),
+  );
+
   it("comparesEveryByte", () => {
     const a = Uint8Array.from([1, 2, 3]);
     expect(constantTimeEqual(a, Uint8Array.from([1, 2, 3]))).toBe(true);

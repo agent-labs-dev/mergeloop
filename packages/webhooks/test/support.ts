@@ -1,12 +1,11 @@
-// What the tests share: deliveries as GitHub sends them, signed; the workspace's stores on the
-// in-memory SQLite their own tests use; the recording door.
+// What the tests share: deliveries as GitHub sends them, signed; the recording door and rereads.
 import { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { Services } from "../../workspace/test/support.ts";
 import { recordingDoor } from "../src/QueueDoor.ts";
+import { recordingRereads } from "../src/Rereads.ts";
 import { receive } from "../src/receive.ts";
 import { sign } from "../src/signature.ts";
 import { WebhookSecret } from "../src/WebhookSecret.ts";
@@ -29,11 +28,12 @@ export const headers = (
   return h;
 };
 
-/** The world a delivery lands in: the workspace's stores, a secret, the recording door. */
+/** The world a delivery lands in: a secret, the recording door and rereads. */
 export const world = (secret: Option.Option<string> = Option.some(SECRET)) => {
   const door = recordingDoor();
-  const layer = Layer.mergeAll(Services, door.layer, WebhookSecret.layerOf(secret));
-  return { door, layer };
+  const rereads = recordingRereads();
+  const layer = Layer.mergeAll(door.layer, rereads.layer, WebhookSecret.layerOf(secret));
+  return { door, rereads, layer };
 };
 
 /** Delivers `body` as `event`, signed with `secret`. */

@@ -1,10 +1,9 @@
-// `receive`, end to end up to the queue's door: the Rust's router tests of the webhook in
-// `crates/web/src/lib.rs` (each names its Rust test), then what the Rust does not have, which
-// says so: failures downstream, the workspace's records of installation and repository events,
-// tenancy, and replays.
+// `receive`, end to end up to the queue's door and the rereads: the Rust's router tests of the
+// webhook in `crates/web/src/lib.rs` (each names its Rust test), then what the Rust does not
+// have, which says so: the rereads and their replays, failures downstream, the one deadline.
 import { describe, expect, it } from "@effect/vitest";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { isOn, Workspaces } from "@mergeloop/workspace";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -13,19 +12,13 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import { TestClock } from "effect/testing";
-import { exec, Services, T0 } from "../../workspace/test/support.ts";
+import { Services } from "../../workspace/test/support.ts";
 import { QueueDoor, recordingDoor } from "../src/QueueDoor.ts";
-import {
-  DOOR_TIMEOUT,
-  FORGET_CHUNK,
-  MAX_BODY_BYTES,
-  MAX_FORGET_CALLS,
-  receive,
-} from "../src/receive.ts";
+import { Rereads, recordingRereads } from "../src/Rereads.ts";
+import { BUDGET, MAX_BODY_BYTES, receive } from "../src/receive.ts";
 import { sign } from "../src/signature.ts";
-import { MAX_REMOVED } from "../src/table.ts";
 import { WebhookSecret } from "../src/WebhookSecret.ts";
-import { BASE, bytes, deliver, headers, repo, SECRET, world } from "./support.ts";
+import { BASE, bytes, deliver, headers, SECRET, world } from "./support.ts";
 
 /** The Rust's `DELIVERY`, with the repository's id, which every delivery GitHub sends has. */
 const DELIVERY = `{"action":"labeled",${BASE}}`;
@@ -38,66 +31,14 @@ const MOVED =
   '{"added":[".mergeloop/mergeloop.yml"],"removed":[".mergepatrol/mergepatrol.yml"],"modified":[]}';
 const OTHER = '{"added":["a.txt"],"removed":[],"modified":[]}';
 
-/** Every repos row, live or not, as `installation/repo_id name live has_config`. */
-const repoRows = exec(
-  "SELECT installation_id, repo_id, name, gone_at IS NULL AS live, has_config FROM repos ORDER BY 1, 2",
-).pipe(
-  Effect.map((rows) =>
-    rows.map(
-      (r) =>
-        `${r.installation_id}/${r.repo_id} ${r.name} ${r.live ? "live" : "gone"} ${r.has_config}`,
-    ),
-  ),
-);
-
-/** The live repos, as `installation/repo_id name`. */
-const liveRepos = Effect.map(repoRows, (rows) =>
-  rows.filter((r) => r.includes(" live ")).map((r) => r.split(" ").slice(0, 2).join(" ")),
-);
-
-const count = (table: string, where: string, ...params: ReadonlyArray<unknown>) =>
-  Effect.map(exec(`SELECT count(*) AS n FROM ${table} WHERE ${where}`, ...params), (r) => r[0]?.n);
-
-/** What an installation holds of its own: account, settings, fair use, secrets, live repos. */
-const holdings = (installationId: number) =>
-  Effect.all([
-    count("workspaces", "installation_id = ?", installationId),
-    count("workspace_settings", "installation_id = ?", installationId),
-    count("fair_use", "installation_id = ?", installationId),
-    count("secrets", "scope = ?", `installation:${installationId}`),
-    count("repos", "installation_id = ? AND gone_at IS NULL", installationId),
-  ]);
-
-/** Installations 7 and 8, each with an account, a setting, fair use, a secret, and repos. */
-const seed = Effect.gen(function* () {
-  for (const i of [7, 8]) {
-    yield* exec(
-      "INSERT INTO workspaces (installation_id, account, account_type, avatar_url, updated_at) VALUES (?, ?, 'Organization', '', 0)",
-      i,
-      `acct${i}`,
-    );
-    yield* exec(
-      "INSERT INTO workspace_settings (installation_id, kind, settings, updated_at) VALUES (?, 'build', '{}', 0)",
-      i,
-    );
-    yield* exec("INSERT INTO fair_use (installation_id, kind, at) VALUES (?, 'pr', 0)", i);
-    yield* exec(
-      "INSERT INTO secrets (scope, name, nonce, ciphertext, hint, updated_at) VALUES (?, 'k', x'00', x'00', 'h', 0)",
-      `installation:${i}`,
-    );
-  }
-  const w = yield* Workspaces;
-  yield* w.setHasConfig(7, { repoId: 42, name: repo("o/r") }, true, T0);
-  yield* w.setHasConfig(7, { repoId: 43, name: repo("o/s") }, true, T0);
-  yield* w.setHasConfig(8, { repoId: 50, name: repo("p/r") }, true, T0);
-});
+const HEARD = { _tag: "Heard", status: 204 } as const;
 
 describe("receive, the Rust's tests", () => {
   // Rust: `a_signed_webhook_wakes_its_repo`.
   it.effect("aSignedWebhookWakesItsRepo", () => {
     const { door, layer } = world();
     return Effect.gen(function* () {
-      expect(yield* deliver("pull_request", DELIVERY)).toEqual({ _tag: "Heard", status: 204 });
+      expect(yield* deliver("pull_request", DELIVERY)).toEqual(HEARD);
       expect(door.sent.map((m) => [m.installationId, m.repoId, m.repo.toString()])).toEqual([
         [7, 42, "o/r"],
       ]);
@@ -122,14 +63,15 @@ describe("receive, the Rust's tests", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  // Rust: `a_delivery_whose_write_fails_still_wakes_its_repo`. The Rust's write was the fork's
-  // label head, which is the queue's now; here it is the config file's, in the workspace.
+  // Rust: `a_delivery_whose_write_fails_still_wakes_its_repo`. Differs on purpose: a delivery
+  // writes nothing now; what failing here is the request for a reread, and the answer is 503, so
+  // GitHub shows it failed and it comes again.
   it.effect("aDeliveryWhoseWriteFailsStillWakesItsRepo", () => {
-    const { door, layer } = world();
+    const { door, rereads, layer } = world();
     return Effect.gen(function* () {
-      yield* exec("DROP TABLE repo_moves");
+      rereads.set("fail");
       const outcome = yield* deliver("push", push("refs/heads/main", ADDED));
-      expect(outcome).toMatchObject({ _tag: "Failed", status: 500 });
+      expect(outcome).toEqual({ _tag: "Unavailable", status: 503, what: "rereads" });
       expect(door.sent.length).toBe(1);
     }).pipe(Effect.provide(layer));
   });
@@ -211,33 +153,34 @@ describe("receive, the Rust's tests", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  // Rust: `a_push_of_the_config_file_turns_its_repo_on`.
+  // Rust: `a_push_of_the_config_file_turns_its_repo_on`. Differs on purpose: the Rust wrote
+  // `has_config` from the push, as if it were the present; here each push that touches a config
+  // path on the default branch asks for the repository to be read again, and the read decides.
   it.effect("aPushOfTheConfigFileTurnsItsRepoOn", () => {
-    const { layer } = world();
+    const { rereads, layer } = world();
     return Effect.gen(function* () {
-      const w = yield* Workspaces;
-      const on = Effect.map(w.repos(100, Option.none()), (p) => p.rows.map(isOn));
+      const asked = () => rereads.calls.length;
       const main = (commits: string) => deliver("push", push("refs/heads/main", commits));
-      // Another branch, or another file, changes nothing.
+      // Another branch, or another file, asks nothing.
       yield* deliver("push", push("refs/heads/topic", ADDED));
       yield* main(OTHER);
-      expect(yield* on).toEqual([]);
-      yield* main(`${ADDED},${OTHER}`);
-      expect(yield* on).toEqual([true]);
-      // The file moved from the old path to the new, in one commit or two.
-      yield* main(MOVED);
-      expect(yield* on).toEqual([true]);
-      yield* main(REMOVED);
-      yield* main(`${ADDED},${LEGACY_REMOVED}`);
-      expect(yield* on).toEqual([true]);
-      // Removing one path says nothing of the other.
-      yield* main(LEGACY_REMOVED);
-      expect(yield* on).toEqual([true]);
-      yield* main(`${ADDED},${REMOVED}`);
-      expect(yield* on).toEqual([true]);
-      // Removing both does.
-      yield* main(`${REMOVED},${LEGACY_REMOVED}`);
-      expect(yield* on).toEqual([false]);
+      expect(asked()).toBe(0);
+      for (const commits of [
+        `${ADDED},${OTHER}`,
+        MOVED,
+        REMOVED,
+        `${ADDED},${LEGACY_REMOVED}`,
+        LEGACY_REMOVED,
+        `${ADDED},${REMOVED}`,
+        `${REMOVED},${LEGACY_REMOVED}`,
+      ]) {
+        const before = asked();
+        expect(yield* main(commits)).toEqual(HEARD);
+        expect(rereads.calls.slice(before), commits).toEqual([
+          [{ kind: "repository", installationId: 7, repoId: 42 }],
+        ]);
+      }
+      expect([...rereads.asked]).toEqual(["7/42"]);
     }).pipe(Effect.provide(layer));
   });
 
@@ -273,7 +216,7 @@ describe("receive, the Rust's tests", () => {
 describe("receive, not in the Rust", () => {
   // Refused the same way, whatever is wrong with the signature, before anything is read or done.
   it.effect("everyBadSignatureIsRefusedAlikeAndDoesNothing", () => {
-    const { door, layer } = world();
+    const { door, rereads, layer } = world();
     return Effect.gen(function* () {
       const body = bytes(push("refs/heads/main", ADDED));
       const good = yield* sign(Redacted.make(SECRET), body);
@@ -294,14 +237,14 @@ describe("receive, not in the Rust", () => {
         });
       }
       expect(door.sent).toEqual([]);
-      expect(yield* repoRows).toEqual([]);
+      expect(rereads.calls).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
 
   it.effect("aSignedBodyThatIsNoJsonIsABadRequest", () => {
     const { door, layer } = world();
     return Effect.gen(function* () {
-      for (const body of ["", "{", '{"a":1,}', `${DELIVERY} x`]) {
+      for (const body of ["", "{", '{"a":1,}', `${DELIVERY} x`, '{"a":1e309}']) {
         expect(yield* deliver("pull_request", body), body).toEqual({
           _tag: "NotJson",
           status: 400,
@@ -311,15 +254,26 @@ describe("receive, not in the Rust", () => {
     }).pipe(Effect.provide(layer));
   });
 
-  // Differs from the Rust on purpose: an empty secret is none. GitHub signs nothing without one,
-  // and anybody can make an HMAC under the empty key.
-  it.effect("anEmptySecretIsNone", () => {
+  // Differs from the Rust on purpose: an empty secret is none, refused where the HMAC is made, so
+  // whatever layer gives it: GitHub signs nothing without one, and anybody can make an HMAC
+  // under the empty key.
+  it.effect("anEmptySecretIsNoneWhateverGivesIt", () => {
     const { door, layer } = world(Option.some(""));
+    const raw = Layer.succeed(
+      WebhookSecret,
+      WebhookSecret.of({ get: Effect.succeed(Option.some(Redacted.make(""))) }),
+    );
     return Effect.gen(function* () {
       expect(yield* deliver("pull_request", DELIVERY, "any")).toEqual({
         _tag: "NotSetUp",
         status: 404,
       });
+      const signature = `sha256=${"0".repeat(64)}`;
+      expect(
+        yield* receive(headers("pull_request", signature), bytes(DELIVERY)).pipe(
+          Effect.provide(raw),
+        ),
+      ).toEqual({ _tag: "NotSetUp", status: 404 });
       expect(door.sent).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
@@ -330,10 +284,11 @@ describe("receive, not in the Rust", () => {
     const vault = Vault.layerFromKeys(
       Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
     );
-    const layer = Layer.mergeAll(WebhookSecret.layerVault, door.layer).pipe(
-      Layer.provideMerge(vault),
-      Layer.provideMerge(Services),
-    );
+    const layer = Layer.mergeAll(
+      WebhookSecret.layerVault,
+      door.layer,
+      recordingRereads().layer,
+    ).pipe(Layer.provideMerge(vault), Layer.provideMerge(Services));
     return Effect.gen(function* () {
       const v = yield* Vault;
       expect((yield* deliver("pull_request", DELIVERY)).status).toBe(404);
@@ -354,7 +309,7 @@ describe("receive, not in the Rust", () => {
   // Nothing of the secret reaches an outcome or a log, whatever the delivery.
   it.effect("theSecretReachesNoOutcomeAndNoLog", () => {
     const secret = "s3cr3t-0f-the-hook-q9";
-    const { door, layer } = world(Option.some(secret));
+    const { door, rereads, layer } = world(Option.some(secret));
     const logged: Array<string> = [];
     const capture = Logger.make((o) => {
       logged.push(JSON.stringify([o.message, o.fiber.getRef(References.CurrentLogAnnotations)]));
@@ -367,8 +322,8 @@ describe("receive, not in the Rust", () => {
       ];
       door.set("fail");
       outcomes.push(yield* deliver("pull_request", DELIVERY, secret));
-      yield* exec("DROP TABLE repo_moves");
       door.set("take");
+      rereads.set("fail");
       outcomes.push(yield* deliver("push", push("refs/heads/main", ADDED), secret));
       expect(logged.length).toBeGreaterThan(0);
       for (const shown of [...outcomes.map((o) => JSON.stringify(o)), ...logged]) {
@@ -378,76 +333,84 @@ describe("receive, not in the Rust", () => {
   });
 
   // The queue's door fails: 503, so GitHub shows it failed and the sweep sends it again. The
-  // records are written all the same.
+  // rereads are asked for all the same.
   it.effect("aFailedDoorIsAFailedDelivery", () => {
-    const { door, layer } = world();
+    const { door, rereads, layer } = world();
     return Effect.gen(function* () {
       door.set("fail");
       expect(yield* deliver("push", push("refs/heads/main", ADDED))).toEqual({
-        _tag: "QueueUnavailable",
+        _tag: "Unavailable",
         status: 503,
+        what: "queue",
       });
-      expect(yield* liveRepos).toEqual(["7/42 o/r"]);
+      expect([...rereads.asked]).toEqual(["7/42"]);
     }).pipe(Effect.provide(layer));
   });
 
-  // A slow queue is no failed delivery: 202 once `DOOR_TIMEOUT` passes, and not before.
-  it.effect("aSlowDoorIsAnsweredInTime", () => {
-    const { door, layer } = world();
-    return Effect.gen(function* () {
-      door.set("hang");
-      const fiber = yield* Effect.forkChild(deliver("pull_request", DELIVERY));
-      // The signature is WebCrypto's, a promise: wait until the door is reached.
-      while (door.calls() === 0) {
-        yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 1)));
-      }
-      yield* TestClock.adjust("2999 millis");
-      expect(fiber.pollUnsafe()).toBeUndefined();
-      yield* TestClock.adjust("1 millis");
-      expect(yield* Fiber.join(fiber)).toEqual({ _tag: "QueueSlow", status: 202 });
-      expect(DOOR_TIMEOUT).toBe("3 seconds");
-    }).pipe(Effect.provide(layer));
-  });
-
-  // A record failed and the door failed: the record's 500 wins, as both send it again.
-  it.effect("aFailedRecordWinsOverAFailedDoor", () => {
-    const { door, layer } = world();
-    return Effect.gen(function* () {
-      yield* exec("DROP TABLE repo_moves");
-      door.set("fail");
-      expect(yield* deliver("push", push("refs/heads/main", ADDED))).toMatchObject({
-        _tag: "Failed",
-        status: 500,
-      });
-    }).pipe(Effect.provide(layer));
-  });
-
-  // The records are written before the door is knocked, as the Rust stores before it wakes: the
-  // queue, woken by a config push, finds its repo on.
-  it.effect("theRecordsAreWrittenBeforeTheDoor", () => {
-    const seen: Array<ReadonlyArray<string>> = [];
-    const door = Layer.effect(
-      QueueDoor,
-      Effect.gen(function* () {
-        const w = yield* Workspaces;
-        return QueueDoor.of({
-          deliver: () =>
-            Effect.orDie(
-              Effect.map(w.repos(10, Option.none()), (p) => {
-                seen.push(p.rows.map((r) => `${r.repo}:${isOn(r)}`));
-              }),
-            ),
+  // One deadline for the whole of `receive`: a door that does not answer, or rereads that do
+  // not, or a secret that does not come, answer 503 once `BUDGET` passes, and not before.
+  // Differs from the first port, which answered 202 for a slow door: GitHub counts any 2xx as
+  // delivered, and `labeled` cannot be read back from GitHub.
+  it.effect("aDependencyThatDoesNotAnswerIsAFailedDeliveryAtTheDeadline", () =>
+    Effect.gen(function* () {
+      for (const which of ["door", "rereads", "secret"] as const) {
+        const entered = yield* Deferred.make<void>();
+        const hang = Effect.andThen(Deferred.succeed(entered, undefined), Effect.never);
+        const layer = Layer.mergeAll(
+          which === "door"
+            ? Layer.succeed(QueueDoor, QueueDoor.of({ deliver: () => hang }))
+            : recordingDoor().layer,
+          which === "rereads"
+            ? Layer.succeed(Rereads, Rereads.of({ ask: () => hang }))
+            : recordingRereads().layer,
+          which === "secret"
+            ? Layer.succeed(WebhookSecret, WebhookSecret.of({ get: hang }))
+            : WebhookSecret.layerOf(Option.some(SECRET)),
+        );
+        const fiber = yield* Effect.forkChild(
+          deliver("push", push("refs/heads/main", ADDED)).pipe(Effect.provide(layer)),
+        );
+        yield* Deferred.await(entered);
+        yield* TestClock.adjust("4999 millis");
+        expect(fiber.pollUnsafe(), which).toBeUndefined();
+        yield* TestClock.adjust("1 millis");
+        expect(yield* Fiber.join(fiber), which).toEqual({
+          _tag: "Unavailable",
+          status: 503,
+          what: "budget",
         });
-      }),
-    );
-    const layer = Layer.mergeAll(door, WebhookSecret.layerOf(Option.some(SECRET))).pipe(
-      Layer.provideMerge(Services),
-    );
-    return Effect.gen(function* () {
-      expect((yield* deliver("push", push("refs/heads/main", ADDED))).status).toBe(204);
-      expect(seen).toEqual([["o/r:true"]]);
-    }).pipe(Effect.provide(layer));
-  });
+      }
+      expect(BUDGET).toBe("5 seconds");
+    }),
+  );
+
+  // A dependency that ignores its interruption (a promise without an abort) cannot hold the
+  // answer past the deadline either.
+  it.effect("aDependencyThatIgnoresInterruptionCannotHoldTheAnswer", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const stubborn = Effect.andThen(
+        Deferred.succeed(entered, undefined),
+        Effect.uninterruptible(Effect.never),
+      );
+      const { rereads } = world();
+      const layer = Layer.mergeAll(
+        Layer.succeed(QueueDoor, QueueDoor.of({ deliver: () => stubborn })),
+        rereads.layer,
+        WebhookSecret.layerOf(Option.some(SECRET)),
+      );
+      const fiber = yield* Effect.forkChild(
+        deliver("pull_request", DELIVERY).pipe(Effect.provide(layer)),
+      );
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust(BUDGET);
+      expect(yield* Fiber.join(fiber)).toEqual({
+        _tag: "Unavailable",
+        status: 503,
+        what: "budget",
+      });
+    }),
+  );
 
   // A repository nothing knows of is heard as any other.
   it.effect("anUnknownRepositoryIsHeard", () => {
@@ -456,7 +419,6 @@ describe("receive, not in the Rust", () => {
       const unknown = `{"action":"completed","installation":{"id":99},"repository":{"id":9999,"full_name":"x/y"},"check_run":{"head_sha":"h"}}`;
       expect((yield* deliver("check_run", unknown)).status).toBe(204);
       expect(door.sent.map((m) => [m.installationId, m.repoId])).toEqual([[99, 9999]]);
-      expect(yield* repoRows).toEqual([]);
     }).pipe(Effect.provide(layer));
   });
 
@@ -471,205 +433,85 @@ describe("receive, not in the Rust", () => {
   });
 });
 
-describe("receive, the workspace's records", () => {
-  it.effect("anUninstallForgetsTheInstallationAndNoOther", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
-      const deleted = '{"action":"deleted","installation":{"id":7},"sender":{"login":"u"}}';
-      expect((yield* deliver("installation", deleted)).status).toBe(204);
-      expect(yield* holdings(7)).toEqual([0, 0, 0, 0, 0]);
-      expect(yield* holdings(8)).toEqual([1, 1, 1, 1, 1]);
-      const after = yield* repoRows;
-      // Replayed: the same end state.
-      expect((yield* deliver("installation", deleted)).status).toBe(204);
-      expect(yield* repoRows).toEqual(after);
-      expect(yield* holdings(7)).toEqual([0, 0, 0, 0, 0]);
-    }).pipe(Effect.provide(layer));
-  });
+describe("receive's rereads, replayed and out of order", () => {
+  /** Each asking delivery, and the request it makes. */
+  const ASKING: ReadonlyArray<readonly [string, string, string]> = [
+    ["push", push("refs/heads/main", ADDED), "7/42"],
+    ["repository", `{"action":"renamed",${BASE}}`, "7/42"],
+    ["repository", `{"action":"transferred",${BASE}}`, "7/42"],
+    ["repository", `{"action":"deleted",${BASE}}`, "7/42"],
+    [
+      "installation_repositories",
+      '{"action":"added","installation":{"id":7},"repositories_added":[{"id":42}]}',
+      "7",
+    ],
+    [
+      "installation_repositories",
+      '{"action":"removed","installation":{"id":7},"repositories_removed":[{"id":42}]}',
+      "7",
+    ],
+    ["installation", '{"action":"created","installation":{"id":7}}', "7"],
+    ["installation", '{"action":"deleted","installation":{"id":7}}', "7"],
+    ["installation", '{"action":"suspend","installation":{"id":7}}', "7"],
+    ["installation", '{"action":"unsuspend","installation":{"id":7}}', "7"],
+    ["installation", '{"action":"new_permissions_accepted","installation":{"id":7}}', "7"],
+  ];
 
-  // Past its calls, the uninstall answers 500, and the sweep's redelivery goes on.
-  it.effect("aLargeUninstallGoesOnInTheRedelivery", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      const rows = FORGET_CHUNK * MAX_FORGET_CALLS + 1;
-      yield* exec(
-        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows})
-         INSERT INTO fair_use (installation_id, kind, at) SELECT 7, 'pr', i FROM n`,
-      );
-      const deleted = '{"action":"deleted","installation":{"id":7}}';
-      expect(yield* deliver("installation", deleted)).toMatchObject({
-        _tag: "Failed",
-        status: 500,
-      });
-      expect(yield* count("fair_use", "installation_id = 7")).toBe(1);
-      expect((yield* deliver("installation", deleted)).status).toBe(204);
-      expect(yield* count("fair_use", "installation_id = 7")).toBe(0);
-    }).pipe(Effect.provide(layer));
-  });
-
-  // Created, suspended, unsuspended: nothing written; and a created replayed after the uninstall
-  // brings nothing back.
-  it.effect("otherInstallationActionsWriteNothing", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
-      const before = [yield* repoRows, yield* holdings(7)];
-      for (const action of ["created", "suspend", "unsuspend", "new_permissions_accepted"]) {
-        const body = `{"action":"${action}","installation":{"id":7,"account":{"login":"o"}},"repositories":[{"id":42,"full_name":"o/r"}]}`;
-        expect((yield* deliver("installation", body)).status).toBe(204);
+  // Each asks for what it names, and asking again, or in any order, is asking once: the same set.
+  // `receive` needs no workspace store: it cannot write a record.
+  it.effect("eachAskingDeliveryAsksTheSameReplayedOrReordered", () =>
+    Effect.gen(function* () {
+      const run = (order: ReadonlyArray<number>) => {
+        const { rereads, layer } = world();
+        return Effect.gen(function* () {
+          for (const i of order) {
+            const [event, body] = ASKING[i] as readonly [string, string, string];
+            expect(yield* deliver(event, body), `${event} ${body}`).toEqual(HEARD);
+          }
+          return [...rereads.asked].sort();
+        }).pipe(Effect.provide(layer));
+      };
+      for (let i = 0; i < ASKING.length; i++) {
+        const [, , key] = ASKING[i] as readonly [string, string, string];
+        expect(yield* run([i]), String(i)).toEqual([key]);
+        expect(yield* run([i, i, i]), String(i)).toEqual([key]);
       }
-      expect([yield* repoRows, yield* holdings(7)]).toEqual(before);
-      yield* deliver("installation", '{"action":"deleted","installation":{"id":7}}');
-      const gone = [yield* repoRows, yield* holdings(7)];
-      yield* deliver("installation", '{"action":"created","installation":{"id":7}}');
-      expect([yield* repoRows, yield* holdings(7)]).toEqual(gone);
-    }).pipe(Effect.provide(layer));
-  });
+      const all = ASKING.map((_, i) => i);
+      const forward = yield* run(all);
+      expect(forward).toEqual(["7", "7/42"]);
+      expect(yield* run([...all].reverse())).toEqual(forward);
+      expect(yield* run([...all, ...all.slice(0, 5)].reverse())).toEqual(forward);
+    }),
+  );
 
-  it.effect("repositoriesTakenOutOfTheInstallationAreFormer", () => {
-    const { door, layer } = world();
+  // The review's cases, which a write as the present got wrong, now ask the same whatever came
+  // before: a stale push of installation 7 after the repository moved to 8, a push after a
+  // deletion or an uninstall, an older rename after a newer one.
+  it.effect("aStaleDeliveryOnlyAsks", () => {
+    const { rereads, door, layer } = world();
     return Effect.gen(function* () {
-      yield* seed;
-      // 50 is installation 8's: a delivery of installation 7 cannot touch it.
-      const removed = `{"action":"removed","installation":{"id":7},"repositories_removed":[{"id":42,"full_name":"o/r"},{"id":50,"full_name":"p/r"}],"repositories_added":[]}`;
-      const added = `{"action":"added","installation":{"id":7},"repositories_added":[{"id":42,"full_name":"o/r"}],"repositories_removed":[]}`;
-      expect((yield* deliver("installation_repositories", removed)).status).toBe(204);
-      expect(yield* liveRepos).toEqual(["7/43 o/s", "8/50 p/r"]);
-      const end = yield* repoRows;
-      // Replayed, or out of order with an `added`, which writes nothing: the same end state.
-      yield* deliver("installation_repositories", removed);
-      yield* deliver("installation_repositories", added);
-      yield* deliver("installation_repositories", removed);
-      expect(yield* repoRows).toEqual(end);
-      expect(door.sent).toEqual([]);
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("aRemovalOfManyRepositoriesIsBounded", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      const w = yield* Workspaces;
-      const ids = Array.from({ length: MAX_REMOVED + 1 }, (_, i) => 1000 + i);
-      yield* w.replaceHasConfig(
-        7,
-        ids.map((id) => ({ repoId: id, name: repo(`o/r${id}`) })),
-        T0,
-      );
-      const list = ids.map((id) => `{"id":${id},"full_name":"o/r${id}"}`).join(",");
-      const removed = `{"action":"removed","installation":{"id":7},"repositories_removed":[${list}]}`;
-      expect((yield* deliver("installation_repositories", removed)).status).toBe(204);
-      expect(yield* liveRepos).toEqual([`7/${1000 + MAX_REMOVED} o/r${1000 + MAX_REMOVED}`]);
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("aRenameRenamesTheRepositoryOfItsInstallationOnly", () => {
-    const { door, layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
-      const renamed = (installation: number, id: number, name: string) =>
-        `{"action":"renamed","changes":{"repository":{"name":{"from":"r"}}},"installation":{"id":${installation}},"repository":{"id":${id},"full_name":"${name}"}}`;
-      expect((yield* deliver("repository", renamed(7, 42, "o/r2"))).status).toBe(204);
-      // Installation 8 has no repo 42 live: its delivery renames nothing of 7's.
-      yield* deliver("repository", renamed(8, 42, "evil/r"));
-      expect(yield* liveRepos).toEqual(["7/42 o/r2", "7/43 o/s", "8/50 p/r"]);
-      const end = yield* repoRows;
-      yield* deliver("repository", renamed(7, 42, "o/r2"));
-      expect(yield* repoRows).toEqual(end);
-      // The queue hears the new name.
-      expect(door.sent[0]?.repo.toString()).toBe("o/r2");
-    }).pipe(Effect.provide(layer));
-  });
-
-  // A rename to a name another live repo of the installation held: that one is a former repo.
-  it.effect("aRenameOntoAHeldNameRetiresItsHolder", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
       yield* deliver(
         "repository",
-        '{"action":"renamed","installation":{"id":7},"repository":{"id":42,"full_name":"o/s"}}',
+        `{"action":"transferred","installation":{"id":8},"repository":{"id":42,"full_name":"p/r"}}`,
       );
-      expect(yield* liveRepos).toEqual(["7/42 o/s", "8/50 p/r"]);
-    }).pipe(Effect.provide(layer));
-  });
-
-  // A transfer is heard under the installation it went to: its name there, and nothing of the
-  // installation it left, which the delivery does not tie it to.
-  it.effect("aTransferIsRecordedUnderTheInstallationItWentTo", () => {
-    const { door, layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
-      const transferred = `{"action":"transferred","changes":{"owner":{"from":{"user":{"login":"o"}}}},"installation":{"id":8},"repository":{"id":42,"full_name":"p/moved"}}`;
-      expect((yield* deliver("repository", transferred)).status).toBe(204);
-      expect(yield* liveRepos).toEqual(["7/42 o/r", "7/43 o/s", "8/50 p/r"]);
-      expect(door.sent.map((m) => [m.installationId, m.repoId, m.repo.toString()])).toEqual([
-        [8, 42, "p/moved"],
-      ]);
-      // Once 8 records the repo, as its first config push does, 7's row is a former one, and a
-      // transfer replayed then names it.
+      yield* deliver("push", push("refs/heads/main", ADDED));
+      yield* deliver("repository", `{"action":"deleted",${BASE}}`);
+      yield* deliver("installation", '{"action":"deleted","installation":{"id":7}}');
+      yield* deliver("push", push("refs/heads/main", ADDED));
       yield* deliver(
-        "push",
-        `{"ref":"refs/heads/main","installation":{"id":8},"repository":{"id":42,"full_name":"p/moved","default_branch":"main"},"commits":[${ADDED}]}`,
+        "repository",
+        `{"action":"renamed","installation":{"id":7},"repository":{"id":42,"full_name":"o/r3"}}`,
       );
-      yield* deliver("repository", transferred.replace("p/moved", "p/moved2"));
-      expect(yield* liveRepos).toEqual(["7/43 o/s", "8/42 p/moved2", "8/50 p/r"]);
-      const end = yield* repoRows;
-      yield* deliver("repository", transferred.replace("p/moved", "p/moved2"));
-      expect(yield* repoRows).toEqual(end);
-    }).pipe(Effect.provide(layer));
-  });
-
-  it.effect("aDeletedRepositoryIsFormer", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      yield* seed;
-      const deleted = (installation: number) =>
-        `{"action":"deleted","installation":{"id":${installation}},"repository":{"id":42,"full_name":"o/r"}}`;
-      // Installation 8's delivery cannot retire 7's repo.
-      yield* deliver("repository", deleted(8));
-      expect(yield* liveRepos).toEqual(["7/42 o/r", "7/43 o/s", "8/50 p/r"]);
-      expect((yield* deliver("repository", deleted(7))).status).toBe(204);
-      expect(yield* liveRepos).toEqual(["7/43 o/s", "8/50 p/r"]);
-      const end = yield* repoRows;
-      yield* deliver("repository", deleted(7));
-      expect(yield* repoRows).toEqual(end);
-    }).pipe(Effect.provide(layer));
-  });
-
-  // A rename and a deletion, in either order: the same live repos. The former row's name is
-  // whichever came first: a rename of a former repo changes nothing.
-  it.effect("aRenameAndADeletionInEitherOrderLeaveTheSameLiveRepos", () => {
-    const run = (first: string, second: string) => {
-      const { layer } = world();
-      return Effect.gen(function* () {
-        yield* seed;
-        yield* deliver("repository", first);
-        yield* deliver("repository", second);
-        return yield* liveRepos;
-      }).pipe(Effect.provide(layer));
-    };
-    const renamed =
-      '{"action":"renamed","installation":{"id":7},"repository":{"id":42,"full_name":"o/r2"}}';
-    const deleted =
-      '{"action":"deleted","installation":{"id":7},"repository":{"id":42,"full_name":"o/r2"}}';
-    return Effect.gen(function* () {
-      const a = yield* run(renamed, deleted);
-      const b = yield* run(deleted, renamed);
-      expect(a).toEqual(b);
-      expect(a).toEqual(["7/43 o/s", "8/50 p/r"]);
-    });
-  });
-
-  // A config push replayed: the same end state.
-  it.effect("aConfigPushReplayedLeavesTheSameState", () => {
-    const { layer } = world();
-    return Effect.gen(function* () {
-      yield* deliver("push", push("refs/heads/main", ADDED));
-      const end = yield* repoRows;
-      yield* deliver("push", push("refs/heads/main", ADDED));
-      expect(yield* repoRows).toEqual(end);
-      expect(end).toEqual(["7/42 o/r live 1"]);
+      yield* deliver(
+        "repository",
+        `{"action":"renamed","installation":{"id":7},"repository":{"id":42,"full_name":"o/r2"}}`,
+      );
+      expect([...rereads.asked].sort()).toEqual(["7", "7/42", "8/42"]);
+      // Each under the installation its delivery names, never another's.
+      expect(
+        rereads.calls.flat().every((r) => r.installationId === 7 || r.installationId === 8),
+      ).toBe(true);
+      expect(door.sent.find((m) => m.installationId === 8)?.repo.toString()).toBe("p/r");
     }).pipe(Effect.provide(layer));
   });
 });

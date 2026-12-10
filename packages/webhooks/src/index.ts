@@ -1,4 +1,9 @@
-export { SignatureUnavailable, WebhookSecretUnavailable } from "./errors.ts";
+export {
+  NoSecret,
+  SignatureUnavailable,
+  WebhookSecretUnavailable,
+} from "./errors.ts";
+export { CAPS, MAX_SUITE_PRS, type Payload, readPayload } from "./payload.ts";
 export {
   ChangeSchema,
   type DoorBehaviour,
@@ -12,14 +17,15 @@ export {
   recordingDoor,
 } from "./QueueDoor.ts";
 export {
-  DOOR_TIMEOUT,
-  FORGET_CHUNK,
-  type HeaderReader,
-  MAX_BODY_BYTES,
-  MAX_FORGET_CALLS,
-  type Outcome,
-  receive,
-} from "./receive.ts";
+  type Reread,
+  RereadSchema,
+  Rereads,
+  type RereadsBehaviour,
+  RereadUnavailable,
+  recordingRereads,
+  rereadKey,
+} from "./Rereads.ts";
+export { BUDGET, type HeaderReader, MAX_BODY_BYTES, type Outcome, receive } from "./receive.ts";
 export {
   KEEP_MS,
   PRUNE_LIMIT,
@@ -28,7 +34,8 @@ export {
   SweepFailed,
   type Swept,
   sweep,
+  sweepWith,
 } from "./redeliver.ts";
 export { sign } from "./signature.ts";
-export { MAX_REMOVED, type Plan, plan, type Record, TABLE, type Target } from "./table.ts";
+export { type Plan, plan, TABLE, type Target } from "./table.ts";
 export { WebhookSecret } from "./WebhookSecret.ts";

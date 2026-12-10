@@ -12,7 +12,12 @@ import { ApiLive } from "./Http.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
-import { bindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
+import {
+  bindingsAtRuntime,
+  bindingsForStack,
+  secretKeyAtRuntime,
+  secretKeyForStack,
+} from "./Secrets.ts";
 import { handlerServices, storesOn } from "./Services.ts";
 
 export { DEV_ROUTES } from "./DevRoutes.ts";
@@ -55,7 +60,13 @@ const secretKey = Effect.gen(function* () {
 export default class Api extends Cloudflare.Worker<Api>()(
   "Api",
   Effect.gen(function* () {
-    return { main: import.meta.url, env: yield* bindingsForStack(yield* stackIsDev) };
+    // This runs running too, where no `AlchemyContext` says the stack is dev: there the
+    // bindings' checks read dev from the dev routes the plan bound, as every other read does.
+    const env =
+      (yield* Alchemy.ALCHEMY_PHASE) === "plan"
+        ? yield* bindingsForStack(yield* stackIsDev)
+        : yield* bindingsAtRuntime;
+    return { main: import.meta.url, env };
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);

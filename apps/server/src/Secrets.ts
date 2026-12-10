@@ -106,3 +106,15 @@ export const bindingsForStack = (dev: boolean) =>
       ...(yield* instanceDefaultsForStack),
     } as Record<string, string | Redacted.Redacted<string>>;
   });
+
+/**
+ * The bindings as the running Worker reads its own: dev is the dev routes the plan bound, so a dev
+ * stack's http URL and own key pass as they did at plan, and a deploy's are held to https and a
+ * key of its own.
+ */
+export const bindingsAtRuntime = Effect.flatMap(
+  Effect.gen(function* () {
+    return yield* devRoutesAtRuntime;
+  }),
+  bindingsForStack,
+);

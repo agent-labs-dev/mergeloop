@@ -1,0 +1,26 @@
+{
+  "name": "mergeloop",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.19.0",
+  "engines": {
+    "node": ">=24.11.1"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json && pnpm -r --no-bail typecheck",
+    "test": "pnpm -r test",
+    "check": "biome check ."
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-node": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
+  }
+}

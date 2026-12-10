@@ -56,6 +56,26 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+  # The TypeScript workspace (`packages/`, `apps/`): the rewrite that grows beside the Rust. Not a
+  # required check. Its last step deploys the Alchemy stack to local emulators: no cloud account and
+  # no secrets, so it runs on a fork PR too.
+  ts:
+    if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm check
+          pnpm test
+          pnpm --filter @mergeloop/server test:dev
+
   # A verdict belongs to one head, and a required check to one head's sha, so a push that changes
   # nothing the suite reads would run it again for the same answer. A queued PR's head moves without
   # the author's code changing when MergeLoop rebases it. This job decides whether the previous head's

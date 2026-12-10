@@ -1,32 +1,38 @@
 // Sending one request to GitHub: `send` in `crates/github/src/app.rs`, on Effect's `HttpClient`,
-// so the same code runs on Workers (fetch) and in tests (a fake client). It retries a 5xx or a
-// network failure, building the request anew each attempt so its token is fresh.
+// so the same code runs on Workers (fetch) and in tests (a fake client). It retries a 5xx, a
+// network failure or a timeout, building the request anew each attempt so its token is fresh.
 //
-// Differs on purpose: a rate limit is never waited for, where the Rust sleeps up to 10 minutes
-// inside the call. The first response that shows one fails with `GitHubRateLimited`, carrying when
-// it lifts, and no further request goes out: the caller sets an alarm for then.
+// Differs on purpose from the Rust:
+// - A rate limit is never waited for. The first response that shows one fails with
+//   `GitHubRateLimited`, carrying when it lifts, and no further request goes out.
+// - Redirects are followed here, not by `fetch`: each hop is a subrequest a Worker is charged
+//   for, so each is counted, and the token goes only to GitHub's own API host.
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
-import { HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
 import type * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
-import type * as Stream from "effect/Stream";
+import * as Stream from "effect/Stream";
 import { type GitHubError, GitHubFailed, GitHubRateLimited } from "../errors.ts";
-import { type Json, parseBody } from "../wire/json.ts";
-import { countOne } from "./RequestCount.ts";
+import { type Json, parseBody, WireError } from "../wire/json.ts";
+import { countOne, ensureBudget } from "./RequestCount.ts";
 import { type HeaderValues, retryAfter } from "./rateLimit.ts";
 
 export const API = "https://api.github.com";
 /** The Rust's: `mergeloop/` and the crate's version. */
 export const USER_AGENT = "mergeloop/0.1.0";
-/** How many times a request goes out before its transient failure counts. */
+/** How many times a retried request goes out before its transient failure counts. */
 export const ATTEMPTS = 5;
-/** The wait before the second attempt, doubling after each. */
+/** The wait before the second attempt, doubling after each: 1, 2, 4, 8 seconds. */
 const FIRST_BACKOFF_MS = 1000;
-/** reqwest's timeout in the Rust: for the whole request, its body read too. */
+/** reqwest's timeout in the Rust: for each attempt, its body read too. */
 const TIMEOUT = "60 seconds";
+/** The longest a rate limit is said to last, whatever a header says: a day. */
+export const MAX_RATE_LIMIT_SECS = 86_400;
+/** The most redirect hops one attempt follows, as a job log's one to its storage. */
+const MAX_HOPS = 5;
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -64,9 +70,37 @@ interface Read<B> {
   readonly value: B;
 }
 
-const describe = (
-  e: HttpClientError.HttpClientError | { readonly _tag: "TimeoutError" },
-): string => (e._tag === "TimeoutError" ? "timed out after 60s" : e.message);
+type Failure = HttpClientError.HttpClientError | { readonly _tag: "TimeoutError" } | GitHubFailed;
+
+const describe = (e: Failure): string =>
+  e._tag === "TimeoutError"
+    ? "timed out after 60s"
+    : e._tag === "GitHubFailed"
+      ? e.reason
+      : e.message;
+
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * The next hop of a redirect, as `fetch` would make it, but with GitHub's headers, the token
+ * among them, only while it stays on GitHub's API host.
+ */
+const hop = (
+  from: HttpClientRequest.HttpClientRequest,
+  status: number,
+  location: string,
+): HttpClientRequest.HttpClientRequest => {
+  const to = new URL(location, from.url);
+  const toGet = status === 303 || ((status === 301 || status === 302) && from.method === "POST");
+  if (to.origin === new URL(API).origin) {
+    const next = HttpClientRequest.setUrl(from, to.href);
+    return toGet
+      ? HttpClientRequest.setBody(HttpClientRequest.setMethod(next, "GET"), HttpBody.empty)
+      : next;
+  }
+  // Another host, as a log's storage: its URL is signed, and it gets nothing of GitHub's.
+  return HttpClientRequest.get(to.href, { headers: { "user-agent": USER_AGENT } });
+};
 
 const sendWith = <B>(
   client: HttpClient.HttpClient,
@@ -74,20 +108,38 @@ const sendWith = <B>(
   build: Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubError>,
   read: (
     res: HttpClientResponse.HttpClientResponse,
-  ) => Effect.Effect<Read<B>, HttpClientError.HttpClientError>,
+  ) => Effect.Effect<Read<B>, HttpClientError.HttpClientError | GitHubFailed>,
+  retries: boolean,
 ): Effect.Effect<Sent<B>, GitHubError> =>
   Effect.gen(function* () {
     let backoffMs = FIRST_BACKOFF_MS;
     for (let attempt = 1; ; attempt++) {
-      const request = yield* build;
-      yield* countOne;
-      const sent = yield* client.execute(request).pipe(
+      let request = yield* build;
+      const exchange = Effect.gen(function* () {
+        for (let hops = 0; ; hops++) {
+          yield* countOne;
+          const res = yield* client
+            .execute(request)
+            .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
+          const location = res.headers.location;
+          if (!REDIRECTS.has(res.status) || location === undefined) return res;
+          if (hops + 1 >= MAX_HOPS) {
+            return yield* new GitHubFailed({ reason: `${what}: more than ${MAX_HOPS} redirects` });
+          }
+          request = hop(request, res.status, location);
+        }
+      });
+      const sent = yield* exchange.pipe(
         Effect.flatMap((res) =>
           Effect.map(read(res), (r) => ({ status: res.status, headers: res.headers, ...r })),
         ),
         Effect.timeout(TIMEOUT),
         Effect.result,
       );
+      // A budget spent, or too many redirects, is the call's answer: never retried.
+      if (Result.isFailure(sent) && sent.failure instanceof GitHubFailed) {
+        return yield* sent.failure;
+      }
       const nowMs = yield* Clock.currentTimeMillis;
       const retry = Result.isSuccess(sent)
         ? retryAfter(
@@ -99,14 +151,16 @@ const sendWith = <B>(
           )
         : ({ kind: "backoff", waitMs: backoffMs } as const);
       if (retry?.kind === "rateLimit") {
-        return yield* new GitHubRateLimited({
-          until: DateTime.makeUnsafe(nowMs + retry.waitSecs * 1000),
-        });
+        // Clamped: a header past what a date holds still gives a time, and a wait of zero one
+        // strictly later than now, so an alarm set for it does not fire at once, again and again.
+        const secs = Math.min(Math.max(retry.waitSecs, 1), MAX_RATE_LIMIT_SECS);
+        return yield* new GitHubRateLimited({ until: DateTime.makeUnsafe(nowMs + secs * 1000) });
       }
-      if (retry !== undefined && attempt < ATTEMPTS) {
+      if (retry !== undefined && retries && attempt < ATTEMPTS) {
         const failure = Result.isSuccess(sent)
           ? String(sent.success.status)
-          : describe(sent.failure as never);
+          : describe(sent.failure as Failure);
+        yield* ensureBudget;
         yield* Effect.logWarning("GitHub request failed, retrying").pipe(
           Effect.annotateLogs({ what, attempt, failure, waitMs: retry.waitMs }),
         );
@@ -115,25 +169,41 @@ const sendWith = <B>(
         continue;
       }
       if (Result.isFailure(sent)) {
-        return yield* new GitHubFailed({ reason: `${what}: ${describe(sent.failure as never)}` });
+        return yield* new GitHubFailed({ reason: `${what}: ${describe(sent.failure as Failure)}` });
       }
       const { status, headers, value } = sent.success;
       return { status, headers, body: value };
     }
   });
 
+/** Whether a failed attempt is sent again: set by what repeating the request does. */
+export interface SendOptions {
+  /**
+   * Retry a 5xx, a network failure or a timeout. True only for a request that is harmless to
+   * repeat: a read, or a write that sets a state. A request that creates something goes once.
+   */
+  readonly retries: boolean;
+}
+
 /** The status and the whole body, as text. */
 export const sendText = (
   client: HttpClient.HttpClient,
   what: string,
   build: Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubError>,
+  options: SendOptions = { retries: true },
 ): Effect.Effect<Sent<string>, GitHubError> =>
-  sendWith(client, what, build, (res) => Effect.map(res.text, (text) => ({ text, value: text })));
+  sendWith(
+    client,
+    what,
+    build,
+    (res) => Effect.map(res.text, (text) => ({ text, value: text })),
+    options.retries,
+  );
 
 /**
  * The status, and for a 2xx, what `consume` makes of the body as it streams in, so a large body
- * is never held whole. Another status reads its body as text. A failure mid-stream retries the
- * whole request, with `consume` started anew.
+ * is never held whole; no body streams as an empty one. Another status reads its body as text.
+ * A failure mid-stream retries the whole request, with `consume` started anew.
  */
 export const sendStream = <A>(
   client: HttpClient.HttpClient,
@@ -143,13 +213,35 @@ export const sendStream = <A>(
     body: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>,
   ) => Effect.Effect<A, HttpClientError.HttpClientError>,
 ): Effect.Effect<Sent<{ readonly ok: A } | { readonly text: string }>, GitHubError> =>
-  sendWith<{ readonly ok: A } | { readonly text: string }>(client, what, build, (res) =>
-    res.status >= 200 && res.status < 300
-      ? Effect.map(consume(res.stream), (ok) => ({ text: "", value: { ok } }))
-      : Effect.map(res.text, (text) => ({ text, value: { text } })),
+  sendWith<{ readonly ok: A } | { readonly text: string }>(
+    client,
+    what,
+    build,
+    (res) =>
+      res.status >= 200 && res.status < 300
+        ? Effect.map(
+            consume(
+              Stream.catchIf(
+                res.stream,
+                (e) => e.reason._tag === "EmptyBodyError",
+                () => Stream.empty,
+              ),
+            ),
+            (ok) => ({ text: "", value: { ok } }),
+          )
+        : Effect.map(res.text, (text) => ({ text, value: { text } })),
+    true,
   );
 
-/** A buffered response's body as JSON, as the Rust's `request` reads it. */
-export const jsonOf = (sent: Sent<string>): Sent<Json> => ({ ...sent, body: parseBody(sent.body) });
+/**
+ * A buffered response's body as JSON, as the Rust's `request` reads it. An integer past what
+ * JavaScript holds exactly fails the call, naming its field.
+ */
+export const jsonOf = (what: string, sent: Sent<string>): Effect.Effect<Sent<Json>, GitHubFailed> =>
+  Effect.try({
+    try: () => ({ ...sent, body: parseBody(sent.body) }),
+    catch: (e) =>
+      new GitHubFailed({ reason: `${what}: ${e instanceof WireError ? e.message : String(e)}` }),
+  });
 
 export const isSuccess = (status: number): boolean => status >= 200 && status < 300;

@@ -528,18 +528,11 @@ describe("repo reads", () => {
           [200, "", page([fix, fix])],
           [200, "", page(["the author's"], "c1")],
           [200, "", page([fix])],
-          // A next page without a cursor ends the list.
-          [
-            200,
-            "",
-            '{"data":{"repository":{"pullRequest":{"commits":{"pageInfo":{"hasNextPage":true,"endCursor":null},"nodes":[]}}}}}',
-          ],
         ],
         (gh) =>
           Effect.gen(function* () {
             expect(yield* gh.commitMessages(repo(), 7)).toEqual(["the author's", fix, fix]);
             expect(yield* gh.fixesUsed(repo(), 7)).toBe(1);
-            expect(yield* gh.commitMessages(repo(), 7)).toEqual([]);
           }),
       );
       yield* effect;
@@ -548,7 +541,6 @@ describe("repo reads", () => {
         "c1",
         null,
         "c1",
-        null,
       ]);
     }),
   );

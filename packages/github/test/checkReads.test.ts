@@ -2,7 +2,9 @@
 // Rust's fixtures verbatim; `crates/github/tests/in_progress_rerun.rs`; and the log tail.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
 import * as Checks from "../src/checks.ts";
 import { GitHub } from "../src/GitHub.ts";
 import { LOG_TAIL_BYTES, LogTail, logTail } from "../src/wire/logTail.ts";
@@ -382,9 +384,14 @@ describe("check reads", () => {
               mergeMethods: ["squash", "rebase", "merge"],
             });
             expect(yield* gh.branchRules(repo(), "main")).toEqual(Checks.defaultBranchRules);
+            // A 500 on the rulesets, after its retries, fails the call: no rules read as none.
+            const failing = yield* Effect.forkChild(Effect.flip(gh.branchRules(repo(), "main")));
+            yield* TestClock.adjust("15 seconds");
+            expect(yield* Fiber.join(failing)).toMatchObject({ _tag: "GitHubFailed" });
           }),
       );
       yield* effect;
+      expect(lines().length).toBe(9);
       expect(lines().slice(0, 2)).toEqual([
         "GET /repos/o/r/rules/branches/main",
         "GET /repos/o/r/branches/main/protection/required_status_checks",
@@ -396,13 +403,14 @@ describe("check reads", () => {
     Effect.gen(function* () {
       const { effect } = withGitHub(
         [
-          ok(`{"check_runs":[{
+          // GitHub's lists carry `total_count`, which the Rust's fixture left out.
+          ok(`{"total_count":1,"check_runs":[{
                 "id":100,"name":"ci","status":"completed","conclusion":"success",
                 "check_suite":{"id":10},
                 "started_at":"2026-12-03T09:00:00Z",
                 "completed_at":"2026-12-03T09:01:00Z"
             }]}`),
-          ok(`{"workflow_runs":[{
+          ok(`{"total_count":1,"workflow_runs":[{
                 "id":1,"workflow_id":7,"event":"pull_request",
                 "status":"in_progress","conclusion":null,"check_suite_id":10,
                 "run_attempt":2,"created_at":"2026-12-03T09:00:00Z",
@@ -418,7 +426,7 @@ describe("check reads", () => {
   );
 
   // Not in the Rust suite: the listing's timestamps in the one form `rerunning` orders as text.
-  it.effect("aListingsTimestampsAreWholeSecondsInUtc", () =>
+  it.effect("aListingsTimestampsAreUtcToTheMillisecond", () =>
     Effect.gen(function* () {
       const { effect, lines } = withGitHub(
         [
@@ -432,8 +440,10 @@ describe("check reads", () => {
         (gh) => gh.checkListing(repo(), "abc"),
       );
       const listing = yield* effect;
-      expect(listing.checkRuns[0]?.completedAt).toEqual(Option.some("2026-12-03T09:00:00Z"));
-      expect(listing.workflowRuns[0]?.runStartedAt).toEqual(Option.some("2026-12-03T09:30:00Z"));
+      expect(listing.checkRuns[0]?.completedAt).toEqual(Option.some("2026-12-03T09:00:00.900Z"));
+      expect(listing.workflowRuns[0]?.runStartedAt).toEqual(
+        Option.some("2026-12-03T09:30:00.000Z"),
+      );
       expect(listing.workflowRuns[0]?.suite).toEqual(Option.none());
       expect(lines()).toEqual([
         "GET /repos/o/r/commits/abc/check-runs?filter=all&per_page=100&page=1",

@@ -109,7 +109,7 @@ export class LogTail {
   }
 }
 
-const decoder = () => new TextDecoder("utf-8", { fatal: false });
+const decoder = () => new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
 
 /** The tail as text: from a char and a line start when the log went on before it. */
 const tailText = (bytes: Uint8Array, cut: boolean): string => {

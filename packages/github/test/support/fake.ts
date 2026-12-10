@@ -1,6 +1,7 @@
 // A GitHub that answers each request with the next scripted response, or as a function says: a
 // port of `fake` in `crates/github/src/app.rs`, as an Effect `HttpClient` instead of a socket. It
 // records every request, so a test asserts what was sent.
+import { inspect } from "node:util";
 import { RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -9,12 +10,14 @@ import * as Option from "effect/Option";
 import { Tokens } from "../../src/auth/Tokens.ts";
 import * as Client from "../../src/Client.ts";
 
-/** A response: status, extra header lines (`name: value\r\n` each), body. */
-export type Scripted = readonly [status: number, headers: string, body: string];
+/** A response: status, extra header lines (`name: value\r\n` each), body; `null` for none. */
+export type Scripted = readonly [status: number, headers: string, body: string | null];
 
 /** A request the fake got. */
 export interface Call {
   readonly method: string;
+  /** The whole URL. */
+  readonly url: string;
   /** Path and query, as `/repos/o/r/pulls/7?per_page=100`. */
   readonly path: string;
   readonly headers: { readonly [name: string]: string };
@@ -23,8 +26,29 @@ export interface Call {
   readonly token: string;
 }
 
-/** The token of the installation the fake acts as, as the Rust fake's. */
-export const INSTALLATION_TOKEN = "t";
+/**
+ * The token of the installation the fake acts as: the Rust fake's is `t`; this one is long
+ * enough that finding it in a message means it leaked.
+ */
+export const INSTALLATION_TOKEN = "ghs_FAKE0installation0token0x7q";
+
+/** Fails unless nothing of `e`, as printed, logged or serialised, holds a secret. */
+export const expectNoSecret = (
+  e: unknown,
+  secrets: ReadonlyArray<string> = [INSTALLATION_TOKEN],
+) => {
+  const shown = [
+    String(e),
+    JSON.stringify(e),
+    inspect(e, { depth: 10 }),
+    (e as { reason?: string }).reason ?? "",
+    (e as { what?: string }).what ?? "",
+    (e as { stack?: string }).stack ?? "",
+  ].join("\n");
+  for (const secret of secrets) {
+    if (shown.includes(secret)) throw new Error(`a secret leaked into: ${shown.slice(0, 300)}`);
+  }
+};
 
 const headerLines = (lines: string): Array<[string, string]> =>
   lines
@@ -45,6 +69,7 @@ export const answeredBy = (answer: (call: Call) => Scripted) => {
       const auth = request.headers.authorization ?? "";
       const call: Call = {
         method: request.method,
+        url: url.href,
         path: `${url.pathname}${url.search}`,
         headers: request.headers,
         body,
@@ -62,9 +87,20 @@ export const answeredBy = (answer: (call: Call) => Scripted) => {
   return { http: Layer.succeed(HttpClient.HttpClient, client), calls };
 };
 
+/**
+ * Checks run after each test: a scripted fake whose responses were not all asked for fails it,
+ * so a test cannot script a path it never reaches. `test/support/setup.ts` runs them.
+ */
+export const unconsumed: Array<() => string | undefined> = [];
+
 /** An `HttpClient` that answers each request with the next of `responses`. */
 export const scripted = (responses: ReadonlyArray<Scripted>) => {
   let next = 0;
+  unconsumed.push(() =>
+    next < responses.length
+      ? `${responses.length - next} scripted response(s) never asked for, from ${JSON.stringify(responses[next])}`
+      : undefined,
+  );
   return answeredBy((call) => {
     const r = responses[next++];
     // The Rust fake hangs here; failing loudly says which request was not expected.

@@ -51,3 +51,17 @@ export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFail
 
 /** How any call of `GitHub` or `Reads` fails. */
 export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;
+
+/**
+ * A call reached the request ceiling its caller set (`countRequests`'s `limit`): it sent nothing
+ * more, and is not retried. A `GitHubFailed`, so the three tags callers switch on stay all there
+ * is; `isBudgetExceeded` tells it apart.
+ */
+export class GitHubBudgetExceeded extends GitHubFailed {
+  constructor(readonly limit: number) {
+    super({ reason: `the call's budget of ${limit} HTTP requests is spent` });
+  }
+}
+
+export const isBudgetExceeded = (e: unknown): e is GitHubBudgetExceeded =>
+  e instanceof GitHubBudgetExceeded;

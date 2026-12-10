@@ -359,9 +359,10 @@ export interface ListedWorkflowRun {
 /**
  * Every check run and workflow run on one commit, as GitHub lists them: what a check-related
  * ejection is kept with, to tell a race with a run GitHub had not listed yet from a real failure.
- * `rerunning` compares `completedAt` with `runStartedAt` as text, which orders them only as
- * whole-second UTC timestamps ending in `Z`, `2026-12-08T10:00:00Z`, as these endpoints return
- * them: a client normalises any other form to that one.
+ * `rerunning` compares `completedAt` with `runStartedAt` as text, which orders them only when
+ * both have one fixed-width form: UTC, `Z`, and always three fractional digits,
+ * `2026-12-08T10:00:00.000Z`. A client turns GitHub's ISO 8601 timestamps, whole seconds or not,
+ * any offset, to that form, truncating past the millisecond, and refuses anything else.
  */
 export interface CheckListing {
   readonly checkRuns: ReadonlyArray<ListedCheckRun>;

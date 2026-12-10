@@ -16,8 +16,9 @@ import { type GitHubError, GitHubFailed } from "../errors.ts";
 import type { Api } from "../http/Api.ts";
 import { isSuccess } from "../http/transport.ts";
 import { failed, failedJobOf, latestByName, unfinished, workflowRunOf } from "../wire/checkRuns.ts";
-import { arr, at, eq, isNull, type Json, show, str, u64 } from "../wire/json.ts";
+import { arr, at, eq, isNull, type Json, show, str, u64, WireError } from "../wire/json.ts";
 import { LogTail } from "../wire/logTail.ts";
+import { parsing } from "./repo.ts";
 
 type Api_ = Api["Service"];
 
@@ -174,17 +175,30 @@ export const checks = (
 export const workflowsRunning = (api: Api_, repo: RepoName, sha: string) =>
   Effect.map(workflowRunsOf(api, repo, sha), (runs) => runs.some((w) => unfinished(w)));
 
+const ISO = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
+
 /**
- * GitHub's UTC timestamp in whole seconds, `2026-12-08T10:00:00Z`, as `rerunning` compares
- * them as text. GitHub's REST answers in that form already; another parsable form is turned to
- * it, and an unparsable one kept.
+ * An ISO 8601 timestamp as `CheckListing` keeps it: UTC, three fractional digits, `Z`, so two
+ * order as text as they do in time. `undefined` for anything else: `Date.parse` would guess.
  */
-export const utcSeconds = (s: string): string => {
-  if (/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(s)) return s;
-  const ms = Date.parse(s);
-  return Number.isNaN(ms)
-    ? s
-    : new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
+export const utcMillis = (s: string): string | undefined => {
+  const m = ISO.exec(s);
+  if (m === null) return undefined;
+  const [, y, mo, d, h, mi, se, frac = "", zone = "Z"] = m;
+  const n = (v: string | undefined) => Number(v);
+  if (n(mo) < 1 || n(mo) > 12 || n(d) < 1 || n(h) > 23 || n(mi) > 59 || n(se) > 59) {
+    return undefined;
+  }
+  const offset =
+    zone === "Z" ? 0 : (zone[0] === "-" ? -1 : 1) * (n(zone.slice(1, 3)) * 60 + n(zone.slice(4)));
+  const ms =
+    Date.UTC(n(y), n(mo) - 1, n(d), n(h), n(mi), n(se), n(frac.padEnd(3, "0").slice(0, 3))) -
+    offset * 60_000;
+  const date = new Date(Date.UTC(n(y), n(mo) - 1, n(d)));
+  // `Date.UTC` rolls February 30 over to March: refuse it.
+  if (date.getUTCDate() !== n(d)) return undefined;
+  const out = new Date(ms).toISOString();
+  return /^\d{4}-/.test(out) ? out : undefined;
 };
 
 /** Every check run and workflow run on `sha`, older attempts included. */
@@ -200,15 +214,22 @@ export const checkListing = (
     );
     const workflowRuns = yield* workflowRunsOf(api, repo, sha);
     const text = (v: Json) => str(v) ?? "";
-    const time = (v: Json) => Option.map(Option.fromUndefinedOr(str(v)), utcSeconds);
-    return {
+    const time = (field: string) => (v: Json) => {
+      const s = str(v);
+      if (s === undefined) return Option.none<string>();
+      const t = utcMillis(s);
+      if (t === undefined)
+        throw new WireError(`\`${field}\` is no ISO timestamp: ${JSON.stringify(s)}`);
+      return Option.some(t);
+    };
+    return yield* parsing("check listing", () => ({
       checkRuns: checkRunList.map((r) => ({
         id: u64(at(r, "id")) ?? 0,
         name: text(at(r, "name")),
         status: text(at(r, "status")),
         conclusion: Option.fromUndefinedOr(str(at(r, "conclusion"))),
         suite: Option.fromUndefinedOr(u64(at(r, "check_suite", "id"))),
-        completedAt: time(at(r, "completed_at")),
+        completedAt: time("completed_at")(at(r, "completed_at")),
       })),
       workflowRuns: workflowRuns.map((w) => ({
         id: u64(at(w, "id")) ?? 0,
@@ -218,9 +239,9 @@ export const checkListing = (
         conclusion: Option.fromUndefinedOr(str(at(w, "conclusion"))),
         createdAt: text(at(w, "created_at")),
         suite: Option.fromUndefinedOr(u64(at(w, "check_suite_id"))),
-        runStartedAt: time(at(w, "run_started_at")),
+        runStartedAt: time("run_started_at")(at(w, "run_started_at")),
       })),
-    };
+    }));
   });
 
 /**

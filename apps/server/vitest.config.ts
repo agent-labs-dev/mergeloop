@@ -5,7 +5,22 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        test: { name: "unit", include: ["test/**/*.test.ts"], exclude: ["test/integ.test.ts"] },
+        test: {
+          name: "unit",
+          include: ["test/**/*.test.ts"],
+          exclude: ["test/integ.test.ts", "test/memory.test.ts"],
+        },
+      },
+      // What a delivery holds, measured after forced collections: in a process of its own.
+      {
+        extends: true,
+        test: {
+          name: "memory",
+          include: ["test/memory.test.ts"],
+          pool: "forks",
+          execArgv: ["--expose-gc"],
+          testTimeout: 60_000,
+        },
       },
       // Boots workerd and emulators: slow, so `pnpm test` leaves it out.
       {

@@ -563,6 +563,11 @@ export class Run {
     return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
   }
 
+  /** GitHub's `unlabeled` webhook: `label` came off PR `pr`. */
+  unlabeled(pr: PrNumber, label: string = TRIGGER) {
+    return Effect.flatMap(Queue, (queue) => this.entry(queue.unlabeled(pr, label)));
+  }
+
   /** GitHub's `labeled` webhook: `label` went on PR `pr` at `head`. */
   labeled(pr: PrNumber, head: string, label: string = TRIGGER) {
     return Effect.flatMap(Queue, (queue) => this.entry(queue.labeled(pr, label, head)));

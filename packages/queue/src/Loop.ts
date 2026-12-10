@@ -36,6 +36,14 @@
 // labels off as an ejection's: in the tick's sync, or by the job's step. It is never batched,
 // fixed, run with an agent, or queued again by a push.
 //
+// A pin counts only while the labelling that made it stands, where the Rust's outlived its label.
+// It is cleared by the `unlabeled` delivery (`Queue.unlabeled`); by the queue's own removal of the
+// trigger, in the step that makes it (a drop, an ejection, a cancel, a merge); and, for a delivery
+// lost, by a read begun `LABEL_LAG` after the pin was recorded that shows the PR unlabeled, so a
+// read lagging a fresh label leaves it. A queued fork leaves, and its job stops at its next step,
+// the merge's included, once its pin is no longer the head it joined at; a merge resumed after a
+// restart is not asked for then.
+//
 // Known gaps, as the Rust's, each shown by a test:
 // - An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again each
 //   poll for as long as it refuses (`labels.test.ts`, gap 1). The Rust ran the job again each tick.
@@ -88,14 +96,20 @@
 //   drop's labels and its job step's commit reads as a person's removal, as an ejection's
 //   (`crashSafety.test.ts`, `forkDropUnsaid`, `pushedReadAsCancelled`).
 //
-// Where the Rust is exploitable, kept as the Rust's until decided (`forks.test.ts`):
-// - A pin outlives its label: taken out at v0, labeled again at v1 with its webhook late or lost,
-//   the PR is queued at v0 if its author puts v0 back before the poll; so is one dropped for a
-//   push. Both `fails` tests.
-// - Without webhooks, a push between the label and the first read is queued.
-// - A late delivery of an earlier labeling's webhook overwrites the newer pin: the PR waits, then
-//   is dropped as pushed. Nothing unqueued merges.
-// - A lane entry from before forks were pinned takes the head it has at its next read.
+// - A fork taken out and labeled again within `LABEL_LAG` of its pin, between two reads, with both
+//   deliveries lost, is queued at its old pin if its author puts that head back: nothing told the
+//   queue the label was ever off (`forks.test.ts`, a `fails` test). A late delivery of either stops
+//   it before its merge.
+// - Without webhooks, a push between the label and the first read is queued, as the Rust's:
+//   nothing says which head was labeled. An operator who runs without webhooks trades that for
+//   not having to receive them: a fork's author can race a maintainer's label for up to a poll.
+// - A late delivery of an earlier labelling overwrites the newer pin: the PR waits, then is
+//   dropped as pushed. Nothing unqueued merges.
+//
+// At cutover: a lane entry from the Rust's with no heads takes the head it has at its next read,
+// as the Rust's `fork_pin` did, and records it as its pin. The migration must carry each queued
+// fork's entry with its heads and its pin, or take the fork's trigger label off so a maintainer
+// queues it again.
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
@@ -107,7 +121,10 @@
 // pin is stored, where the Rust's restarted with the process; a drop GitHub refuses records
 // nothing and its wait goes on, where the Rust's recorded the drop and waited afresh; a fork's
 // drop or ejection is a tick's to write, never the read while a job runs; a label named as a retry
-// mark is no pin, where the Rust's overwrote the mark with it.
+// mark is no pin, where the Rust's overwrote the mark with it. On purpose, for the Rust's known
+// bug: a pin ends with its label, by the `unlabeled` delivery, the queue's own removal, or a read
+// without the label `LABEL_LAG` after it; a queued fork whose pin is gone leaves, and its job
+// stops; a pin a read makes without webhooks is recorded as a delivered one.
 import {
   Closing,
   Hold,
@@ -124,7 +141,7 @@ import {
   type GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
-import { QueueStore, type RepoStore, type StoreError } from "@mergeloop/store";
+import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -198,6 +215,13 @@ export const MERGED_FOR = Duration.days(1);
  * it: Rust's `PIN_WAIT`. The wait's start is stored, so an eviction does not restart it.
  */
 export const PIN_WAIT = Duration.minutes(5);
+/**
+ * How long a read of the labeled PRs may lag a label: a pin recorded this long before a read
+ * began, of a PR the read shows unlabeled, no longer counts. Shorter would let a lagging read wipe
+ * the pin its delivery just recorded; it is the window in which a lost `unlabeled` delivery
+ * leaves a stale pin standing.
+ */
+export const LABEL_LAG = PIN_WAIT;
 /** How many PRs a sync lets leave the queue, at most: each costs reads of GitHub. */
 export const DEQUEUE_CHUNK = 10;
 
@@ -565,6 +589,14 @@ export const readRepo = (
     const lanes = yield* p.allLanes;
     // A fork PR labeled again waits afresh for its pin.
     p.keepForkWaits(labeled.map((pr) => pr.number));
+    // A pin counts while its label stands: a read begun `LABEL_LAG` after it, without the label,
+    // ends it, whatever delivery was lost.
+    const shown = snap.labeled.map((pr) => pr.number);
+    for (const pin of yield* (yield* RepoStore).labelHeads(labels.trigger)) {
+      if (!shown.includes(pin.pr) && p.now - pin.recordedAt >= ms(LABEL_LAG)) {
+        p.clearLabelHead(pin.pr, labels.trigger);
+      }
+    }
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
     const all = yield* units(repo, labeled);
@@ -847,6 +879,7 @@ const eject = (
     // leave the PRs carrying `failed` with nothing said.
     for (const [n, , carrying] of prs) {
       if (carrying) yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
+      p.clearLabelHead(n, labels.trigger);
     }
     for (const [n, head] of prs) {
       comment(p, n, `${why}\n\nAdd \`${labels.trigger}\` again to retry.`);
@@ -886,8 +919,12 @@ const forkPin = (
     const head = pr.headRefOid;
     const entry = lane.entries.find((e) => e.number === pr.number);
     if (entry !== undefined) {
+      if (entry.heads.length === 0) {
+        p.setLabelHead(pr.number, trigger, head, p.now);
+        return { kind: "accept" } as const;
+      }
+      if (!(yield* pinStands(entry, trigger, p))) return unpinnedSince;
       if (entry.heads.includes(head)) return { kind: "keep" } as const;
-      if (entry.heads.length === 0) return { kind: "accept" } as const;
       return {
         kind: "drop",
         drop: "pushed",
@@ -899,6 +936,8 @@ const forkPin = (
     const pin = Option.isSome(labeled) ? labeled : webhooks ? Option.none() : Option.some(head);
     if (Option.contains(pin, head)) {
       p.endForkWait(pr.number);
+      // The pin a read made, without webhooks, stands as a delivered one does.
+      if (Option.isNone(labeled)) p.setLabelHead(pr.number, trigger, head, p.now);
       return { kind: "join", head } as const;
     }
     // The webhook may come after the poll, and the pull ref may lag behind the label.
@@ -919,6 +958,27 @@ const forkPin = (
           why: "GitHub sent no webhook for its label, so MergeLoop cannot tell which commits were queued",
         } as const);
   });
+
+/**
+ * Whether the labelling a queued fork's entry joined by still stands: its pin is the head it
+ * joined at. A label off, whoever took it off, clears the pin; a later labelling records another.
+ */
+const pinStands = (
+  entry: Lane.Entry,
+  trigger: string,
+  p: Pending,
+): Effect.Effect<boolean, LoopError, LoopEnv> =>
+  Effect.map(p.labelHead(entry.number, trigger), (pin) => {
+    const [joined] = entry.heads;
+    return joined !== undefined && Option.contains(pin, joined);
+  });
+
+/** Why a queued fork whose labelling no longer stands leaves. */
+const unpinnedSince = {
+  kind: "drop",
+  drop: "unpinned",
+  why: "its label came off, or went on again, since it was queued, so MergeLoop cannot tell which commits were queued",
+} as const;
 
 /**
  * Rust's `drop_fork`: takes a fork PR out of the queue, for a maintainer to queue it as it is now.
@@ -942,6 +1002,7 @@ const dropFork = (
     yield* labelWrites(gh.removeLabel(repo, n, labels.priority));
     p.record(n, kind, why);
     p.endForkWait(n);
+    p.clearLabelHead(n, labels.trigger);
     comment(
       p,
       n,
@@ -1038,6 +1099,7 @@ const merged = (
       for (const label of [labels.trigger, labels.priority, labels.failed]) {
         yield* labelWrites(gh.removeLabel(repo, n, label));
       }
+      p.clearLabelHead(n, labels.trigger);
     }
   });
 
@@ -1632,14 +1694,23 @@ const resumeMerge = (
   Effect.gen(function* () {
     const gh = yield* GitHub;
     let lane = lane0;
-    const open = us.some(
-      (u) =>
-        u.number === merge.number &&
-        top(u).number === merge.top &&
-        top(u).headRefOid === merge.head &&
-        unitPrs(u).join() === merge.prs.join() &&
-        Option.isNone(unitHold(u)),
-    );
+    // A fork's merge is asked again only while its pin stands.
+    const entry = lane0.entries.find((e) => e.number === merge.number);
+    const forked = us.some((u) => u.number === merge.number && isFork(u));
+    const stands =
+      !forked ||
+      (entry !== undefined &&
+        (yield* pinStands(entry, RepoConfig.labels(read.settings).trigger, p)));
+    const open =
+      stands &&
+      us.some(
+        (u) =>
+          u.number === merge.number &&
+          top(u).number === merge.top &&
+          top(u).headRefOid === merge.head &&
+          unitPrs(u).join() === merge.prs.join() &&
+          Option.isNone(unitHold(u)),
+      );
     let sha: Option.Option<string> = Option.none();
     if (open) {
       const method = yield* mergeMethod(repo, trunk, read.snap.mergeMethod, read.snap.mergeMethods);
@@ -1712,8 +1783,8 @@ type Outcome =
   | { readonly kind: "cancelled" }
   | { readonly kind: "left" }
   | { readonly kind: "restarted"; readonly why: string }
-  /** A fork PR's author pushed to it after it was queued. */
-  | { readonly kind: "pushed"; readonly why: string };
+  /** A fork PR's author pushed to it after it was queued, or its labelling no longer stands. */
+  | { readonly kind: "pushed"; readonly drop: string; readonly why: string };
 
 /** What a step of a job works with: the run, decoded, and where it writes. */
 interface Ctx {
@@ -1953,9 +2024,13 @@ const judge = (
     if (isFork(now)) {
       const head = yield* prHead(c.repo, top(now));
       const queued = c.lane.entries.find((e) => e.number === now.number);
-      if (queued === undefined || !queued.heads.includes(head)) {
+      // At each step, the merge's too: the pin must stand when the merge is asked.
+      if (queued === undefined || !(yield* pinStands(queued, c.settings.label, c.p))) {
+        return yield* ended({ kind: "pushed", drop: "unpinned", why: unpinnedSince.why });
+      }
+      if (!queued.heads.includes(head)) {
         const why = "new commits were pushed to it after it was queued";
-        return yield* ended({ kind: "pushed", why });
+        return yield* ended({ kind: "pushed", drop: "pushed", why });
       }
       // The head the job may work on: the sandbox's rebase refuses any other.
       return Result.succeed({ ...now, layers: [{ ...top(now), headRefOid: head }] });
@@ -2716,6 +2791,7 @@ const finish = (
             discard: true,
           }),
         );
+        for (const n of prs) p.clearLabelHead(n, settings.label);
         lane = Lane.remove(lane, number);
         for (const n of prs) {
           exit(
@@ -2744,7 +2820,7 @@ const finish = (
         break;
       case "pushed":
         lane = Lane.remove(lane, number);
-        yield* dropFork(repo, p, settings, number, "pushed", outcome.why);
+        yield* dropFork(repo, p, settings, number, outcome.drop, outcome.why);
         exit(p, summaries, trunk, number, "dequeued", outcome.why, Option.none(), Option.none());
         break;
     }

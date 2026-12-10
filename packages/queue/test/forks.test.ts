@@ -17,8 +17,15 @@ import { type Env, Run } from "./support/Run.ts";
 const MIN = 60_000;
 const PRIORITY = "mergeloop:priority";
 const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
+const LABEL_LAG = Duration.toMillis(Loop.LABEL_LAG);
 const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
 const wake = Effect.flatMap(Queue, (q) => q.wake);
+const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
+const until = (run: Run, at: number) =>
+  run.alarms(
+    Effect.map(now, (t) => t >= at),
+    10_000,
+  );
 
 function fork(s: State) {
   s.required = ["ci"];
@@ -335,19 +342,19 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
     );
   });
 
-  // Rust's, exploitable: the pin outlives the label. A maintainer takes the PR out at v0; the
-  // author pushes v1, the maintainer queues v1, its webhook late; the author force-pushes v0 back:
-  // the poll finds the head at the stale pin and queues v0, which the maintainer took out.
-  it.effect.fails("aStalePinKeptAfterTheLabelCameOffQueuesTheHeadTakenOut", () => {
+  // The Rust's pin outlived its label. A maintainer takes the PR out at v0, the `unlabeled`
+  // delivery lost; the author pushes v1, the maintainer queues v1, its webhook late; the author
+  // force-pushes v0 back. The Rust's poll found the head at the stale pin and queued v0. Here a
+  // read without the label, `LABEL_LAG` after the pin, cleared it.
+  it.effect("aStalePinKeptAfterTheLabelCameOffQueuesTheHeadTakenOut", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
       Effect.gen(function* () {
         yield* run.labeled(1, "pr-1-v0");
-        yield* run.tick();
-        // The maintainer takes it out at v0.
+        // The maintainer takes it out at v0, before any read.
         run.gh.state.pr(1).labels = [];
-        yield* TestClock.adjust(MIN);
+        yield* TestClock.adjust(LABEL_LAG);
         yield* run.drain();
         expect(yield* run.lane()).toEqual([]);
         // The author pushes v1, which the maintainer queues; its webhook is late.
@@ -364,9 +371,9 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
     );
   });
 
-  // Rust's, exploitable: the same after the queue dropped the PR for a push. The head queued
-  // before the drop is still accepted after it, by a re-label whose webhook never comes.
-  it.effect.fails("aHeadQueuedBeforeADropIsStillAcceptedAfterIt", () => {
+  // The Rust's, the same after the queue dropped the PR for a push: the head queued before the
+  // drop was still accepted after it, by a re-label whose webhook never came. The drop cleared it.
+  it.effect("aHeadQueuedBeforeADropIsStillAcceptedAfterIt", () => {
     const run = webhooks(Run.new(new Fake(fork)));
     return against(
       run,
@@ -790,6 +797,209 @@ describe("a fork PR's rules", () => {
         yield* TestClock.adjust(MIN);
         yield* run.drain();
         expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+      }),
+    );
+  });
+});
+
+describe("a pin counts only while the labelling that made it stands", () => {
+  // Point 2: the `unlabeled` delivery clears the pin at once, inside the lag.
+  it.effect("theUnlabeledDeliveryClearsThePin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.state.pr(1).labels = [];
+        yield* run.unlabeled(1);
+        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.none());
+        // Labeled again at v1 within the lag, its webhook lost; the author puts v0 back.
+        push(run, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        push(run, "pr-1-v0");
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Point 2, late: queued at v0, then taken out, labeled again at v1 and v0 put back, all between
+  // two reads and within the lag, both deliveries late. No read saw the label off, so the job
+  // goes on at v0; the deliveries reach it before its merge, and it stops: the head it joined at
+  // is no longer the pin.
+  it.effect("lateDeliveriesStopTheJobBeforeItMergesAStalePin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    run.gh.state.checks.set("ci", "Pending");
+    run.at(10_000, (s) => {
+      s.pr(1).labels = [];
+    });
+    run.at(40_000, (s) => {
+      s.push(1, "pr-1-v1");
+      s.pr(1).labels = [TRIGGER];
+      s.push(1, "pr-1-v0");
+    });
+    run.at(100_000, () => run.unlabeled(1));
+    run.at(101_000, () => run.labeled(1, "pr-1-v1"));
+    run.at(160_000, (s) => {
+      s.checks.set("ci", "Passed");
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 10 * MIN);
+        expect(yield* run.kinds(1)).toContain("unpinned");
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // The one case left: both deliveries lost, all within `LABEL_LAG`. Nothing tells the queue the
+  // label was ever off, and no read without it came after the lag.
+  it.effect.fails("bothDeliveriesLostWithinTheLagStillQueueAStalePin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    run.gh.state.checks.set("ci", "Pending");
+    run.at(10_000, (s) => {
+      s.pr(1).labels = [];
+    });
+    run.at(40_000, (s) => {
+      s.push(1, "pr-1-v1");
+      s.pr(1).labels = [TRIGGER];
+      s.push(1, "pr-1-v0");
+    });
+    run.at(160_000, (s) => {
+      s.checks.set("ci", "Passed");
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 10 * MIN);
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Point 3: a read that lags the label does not wipe the pin its delivery just recorded.
+  it.effect("aFreshPinSurvivesAReadThatLagsTheLabel", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.pr(1).labels = [];
+          // The next reads show the PR as it is now: unlabeled.
+          s.freeze(1, 3, "labeled");
+        }),
+      ),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        run.gh.state.pr(1).labels = [TRIGGER];
+        yield* run.labeled(1, "pr-1-v0");
+        for (let i = 0; i < 3; i++) {
+          yield* run.tick();
+          expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.some("pr-1-v0"));
+          yield* TestClock.adjust(MIN / 4);
+        }
+        yield* run.drain();
+        expect(mergedFrom(run, 1)).toEqual(["pr-1-v0"]);
+        expect(yield* run.kinds(1)).not.toContain("unpinned");
+      }),
+    );
+  });
+
+  // Point 3: a stale pin does not survive the label's absence, once a read started `LABEL_LAG`
+  // after it.
+  it.effect("aStalePinDoesNotSurviveTheLabelsAbsence", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        yield* run.labeled(1, "pr-1-v0");
+        run.gh.state.pr(1).labels = [];
+        yield* TestClock.adjust(LABEL_LAG - 1);
+        yield* run.tick();
+        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.some("pr-1-v0"));
+        yield* TestClock.adjust(1);
+        yield* run.tick();
+        expect(yield* store.labelHead(1, TRIGGER)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // Point 4: an old `labeled` delivery after the label came off cannot make its head mergeable.
+  it.effect("anOldLabeledDeliveryAfterTheLabelCameOffResurrectsNoPin", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        run.gh.state.pr(1).labels = [];
+        yield* run.unlabeled(1);
+        // The labeling before it, delivered late.
+        yield* run.labeled(1, "pr-1-v0");
+        yield* TestClock.adjust(LABEL_LAG);
+        yield* run.tick();
+        // Labeled again at v1, its webhook lost; the author puts v0 back.
+        push(run, "pr-1-v1");
+        run.gh.state.pr(1).labels = [TRIGGER];
+        push(run, "pr-1-v0");
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // Point 5: the pin must still stand when the merge is asked. An `unlabeled` delivery while the
+  // job waits on checks, GitHub's reads still showing the label, stops it.
+  it.effect("aPinClearedWhileTheJobRunsStopsItsMerge", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    run.gh.state.checks.set("ci", "Pending");
+    run.at(30_000, () => run.unlabeled(1));
+    run.at(60_000, (s) => {
+      s.checks.set("ci", "Passed");
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 10 * MIN);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toContain("unpinned");
+      }),
+    );
+  });
+
+  // Point 5: a merge resumed after a restart is not asked for once the pin is gone.
+  it.effect("aResumedMergeOfAForkWhosePinIsGoneIsNotAsked", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    return against(
+      run,
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        const [synced] = Lane.sync(Lane.emptyLane, [
+          {
+            number: 1,
+            priority: false,
+            hold: Option.none(),
+            summary: Lane.emptyPrSummary,
+            layers: [],
+            pin: Option.some("pr-1-v0"),
+            labeled: [],
+          },
+        ]);
+        yield* store.transaction(
+          store.saveLane("main", {
+            ...Lane.activate(synced, 1),
+            merging: Option.some({ number: 1, prs: [1], top: 1, head: "pr-1-v0" }),
+          }),
+        );
+        yield* run.tick();
+        expect(run.gh.writes("merge")).toEqual([]);
+        expect(run.merged()).toEqual([]);
       }),
     );
   });

@@ -49,7 +49,10 @@ export class Pending {
   private readonly lanes = new Map<string, Lane.Lane | null>();
   private readonly runs = new Map<string, unknown>();
   private readonly log: Array<Logged> = [];
-  private readonly labelHeads: Array<readonly [PrNumber, string, string]> = [];
+  /** Each head written under a label, with when, or `None` where one is cleared, in order. */
+  private readonly labelHeads: Array<
+    readonly [PrNumber, string, Option.Option<readonly [string, number]>]
+  > = [];
   private readonly ops: Array<Op> = [];
   private readonly merges: Array<readonly [PrNumber, number]> = [];
   private readonly waits: Array<
@@ -152,7 +155,7 @@ export class Pending {
     label: string,
   ): Effect.Effect<Option.Option<string>, StoreError, RepoStore> => {
     const own = this.labelHeads.findLast(([n, l]) => n === pr && l === label);
-    if (own !== undefined) return Effect.succeedSome(own[2]);
+    if (own !== undefined) return Effect.succeed(Option.map(own[2], ([head]) => head));
     return Effect.flatMap(RepoStore, (s) => s.labelHead(pr, label));
   };
 
@@ -177,8 +180,12 @@ export class Pending {
   exit(exit: Omit<Extract<Logged, { kind: "exit" }>, "kind">): void {
     this.log.push({ kind: "exit", ...exit });
   }
-  setLabelHead(pr: PrNumber, label: string, head: string): void {
-    this.labelHeads.push([pr, label, head]);
+  /** `head` under `label`, recorded at `recordedAt`: 0 for a retry mark, which no read clears. */
+  setLabelHead(pr: PrNumber, label: string, head: string, recordedAt = 0): void {
+    this.labelHeads.push([pr, label, Option.some([head, recordedAt])]);
+  }
+  clearLabelHead(pr: PrNumber, label: string): void {
+    this.labelHeads.push([pr, label, Option.none()]);
   }
   /** A GitHub write no step reads back, to make once this commits, after its PR's earlier ones. */
   write(op: Op): void {
@@ -321,7 +328,10 @@ export class Pending {
             }
           }
           for (const [pr, label, head] of self.labelHeads) {
-            yield* store.setLabelHead(pr, label, head);
+            yield* Option.match(head, {
+              onNone: () => store.clearLabelHead(pr, label),
+              onSome: ([sha, at]) => store.setLabelHead(pr, label, sha, at),
+            });
           }
           // A status comment shows its last write only: one GitHub refused gives way to the next.
           for (const op of self.ops) {

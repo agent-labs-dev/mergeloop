@@ -64,6 +64,7 @@ export const REPO_STORE_DDL: ReadonlyArray<string> = [
     pr INTEGER NOT NULL,
     label TEXT NOT NULL,
     head_sha TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
     PRIMARY KEY (pr, label)
   ) STRICT`,
 

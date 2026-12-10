@@ -63,6 +63,26 @@ describe("RepoStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aLabelHeadKeepsWhenItWasRecordedAndGoesUnderItsOwnLabelOnly", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      yield* store.setLabelHead(7, "mp", "a", 10);
+      yield* store.setLabelHead(7, "mp", "b", 20);
+      yield* store.setLabelHead(7, "retry-checks:failed", "x");
+      yield* store.setLabelHead(8, "mp", "c", 30);
+      expect(yield* store.labelHeads("mp")).toEqual([
+        { pr: 7, head: "b", recordedAt: 20 },
+        { pr: 8, head: "c", recordedAt: 30 },
+      ]);
+      yield* store.clearLabelHead(7, "mp");
+      expect(yield* store.labelHead(7, "mp")).toEqual(Option.none());
+      expect(yield* store.labelHead(7, "retry-checks:failed")).toEqual(Option.some("x"));
+      expect(yield* store.labelHeads("retry-checks:failed")).toEqual([
+        { pr: 7, head: "x", recordedAt: 0 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("lanesAndEventsRoundTrip", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;

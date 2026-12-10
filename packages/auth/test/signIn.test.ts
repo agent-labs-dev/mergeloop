@@ -528,7 +528,8 @@ describe("lib.rs setup", () => {
           ),
         );
         expect(done.location).toBe("https://github.com/apps/mergeloop-acme/installations/new");
-        expect(done.cookies).toEqual(["mp_manifest="]);
+        // The setup session ends with setup.
+        expect(done.cookies).toEqual(["mp_manifest=", "mp_session="]);
         const vault = yield* Vault;
         const kept = yield* vault.get(Scope.instance, GITHUB_APP);
         expect(Option.map(kept, (r) => Redacted.value(r.value))).toEqual(
@@ -547,14 +548,15 @@ describe("lib.rs setup", () => {
           html_url: "https://github.com/apps/mergeloop-acme",
           install_url: "https://github.com/apps/mergeloop-acme/installations/new",
         });
-        // A second callback cannot replace it.
+        // A second callback cannot replace it: its setup session is gone, and were it not, the
+        // App is there (see setup.test.ts).
         const twice = redirectOf(
           yield* auth.manifestCallback(
             withCookies(setup, `mp_manifest=${state}`),
             params(`code=c&state=${state}`),
           ),
         );
-        expect(twice.location).toContain("already%20exists");
+        expect(twice.location).toContain("setup%20token%20first");
       }),
     ),
   );

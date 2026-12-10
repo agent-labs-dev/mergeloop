@@ -1,0 +1,174 @@
+// The first-run setup across a Worker's isolates, written as the sequences a review reproduced:
+// the owner unlocks on one isolate and goes on on another; two callbacks race to store the App;
+// setup ends for good once the App exists. Not in the Rust, which runs as one process.
+import { describe, expect, it } from "@effect/vitest";
+import { User } from "@mergeloop/github";
+import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import { Auth } from "../src/Auth.ts";
+import { SetupToken } from "../src/config.ts";
+import { Seen } from "../src/Seen.ts";
+import {
+  bodyOf,
+  type Call,
+  params,
+  redirectOf,
+  type Scripted,
+  setupSession,
+  statusOf,
+  stored,
+  withCookies,
+  world,
+} from "./support.ts";
+
+/** A full-entropy setup token, as a deploy generates it. */
+const TOKEN = "st_9fK2mQ7xR4vL8pW1zN6cJ3hT5yB0dG7a";
+
+/** Another isolate of the same Worker: the same stores and environment, nothing in memory. */
+const isolate = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.provide(
+    self,
+    Layer.fresh(Auth.layer).pipe(
+      Layer.provide(Layer.fresh(Seen.layerMemory)),
+      Layer.provide(Layer.fresh(SetupToken.layerConfig)),
+    ),
+  );
+
+const conversion = (slug: string) => ({
+  id: 9,
+  slug,
+  client_id: "Iv1",
+  client_secret: "cs",
+  webhook_secret: null,
+  pem: "p",
+  owner: { login: "acme" },
+  html_url: `https://github.com/apps/${slug}`,
+});
+
+/** GitHub converts each manifest code into an App of its own. */
+const github = (call: Call): Scripted => {
+  const m = /^\/app-manifests\/([^/]+)\/conversions$/.exec(call.path);
+  return m === null ? [404, "", "{}"] : [201, "", JSON.stringify(conversion(`mergeloop-${m[1]}`))];
+};
+
+const setupCookie = (reply: Parameters<typeof redirectOf>[0] | { _tag: string }) => {
+  if (reply._tag !== "NoContent" || !("cookies" in reply)) throw new Error(reply._tag);
+  return (reply.cookies as ReadonlyArray<string>)[0]?.split(";")[0] ?? "";
+};
+
+const startState = (auth: Auth["Service"], cookie: string) =>
+  Effect.map(
+    auth.startManifest(withCookies(cookie), { owner: "acme", organization: false }),
+    (r) => {
+      if (r._tag !== "Json") throw new Error(`${r._tag} ${JSON.stringify(r)}`);
+      return r.cookies[0]?.split(";")[0]?.slice("mp_manifest=".length) ?? "";
+    },
+  );
+
+describe("setup across isolates", () => {
+  it.effect("theOwnerUnlocksOnOneIsolateAndGoesOnOnAnother", () =>
+    world({ hostedApp: false, setupToken: TOKEN }).run(
+      Effect.gen(function* () {
+        const cookie = setupCookie(
+          yield* isolate(Effect.flatMap(Auth, (a) => a.unlock({ token: TOKEN }))),
+        );
+        // The next request lands elsewhere: it knows the token too, and the session is shared.
+        const state = yield* isolate(Effect.flatMap(Auth, (a) => startState(a, cookie)));
+        expect(state).toMatch(/^[A-Za-z0-9_-]{32}$/);
+        expect(
+          statusOf(yield* isolate(Effect.flatMap(Auth, (a) => a.unlock({ token: TOKEN })))),
+        ).toBe(204);
+      }),
+    ),
+  );
+
+  it.effect("withoutTheTokenSetSetupIsOffAndSaysHowToTurnItOn", () =>
+    Effect.gen(function* () {
+      for (const setupToken of [undefined, "", "   "]) {
+        const reply = yield* world({
+          hostedApp: false,
+          ...(setupToken === undefined ? {} : { setupToken }),
+        }).run(Effect.flatMap(Auth, (a) => a.unlock({ token: "" })));
+        expect(statusOf(reply)).toBe(409);
+        expect(bodyOf(reply)).toContain("MERGELOOP_SETUP_TOKEN");
+      }
+    }),
+  );
+
+  it.effect("setupEndsForGoodOnEveryIsolateOnceTheAppExists", () =>
+    world({ hostedApp: false, setupToken: TOKEN, github }).run(
+      Effect.gen(function* () {
+        const auth = yield* Auth;
+        const cookie = setupCookie(yield* auth.unlock({ token: TOKEN }));
+        const state = yield* startState(auth, cookie);
+        const done = yield* isolate(
+          Effect.flatMap(Auth, (a) =>
+            a.manifestCallback(
+              withCookies(cookie, `mp_manifest=${state}`),
+              params(`code=one&state=${state}`),
+            ),
+          ),
+        );
+        const { location, cookies } = redirectOf(done);
+        expect(location).toBe("https://github.com/apps/mergeloop-one/installations/new");
+        // The setup session ends with setup: deleted, and its cookie cleared.
+        expect(cookies).toEqual(["mp_manifest=", "mp_session="]);
+        expect(yield* stored(cookie.slice("mp_session=".length))).toEqual(Option.none());
+        // On this isolate and any other, the token unlocks nothing now.
+        for (const run of [<A, E, R>(e: Effect.Effect<A, E, R>) => e, isolate]) {
+          const again = yield* run(Effect.flatMap(Auth, (a) => a.unlock({ token: TOKEN })));
+          expect(again).toMatchObject({ status: 409, body: "Setup is done. Sign in with GitHub." });
+        }
+      }),
+    ),
+  );
+
+  it.effect("twoCallbacksRacingStoreOneAppAndTheLoserIsToldItsAppIsUnused", () => {
+    // The second callback checked for an App before the first stored its own: the vault it reads
+    // says none, as another isolate's would, until its own write.
+    let blind = true;
+    return world({
+      hostedApp: false,
+      setupToken: TOKEN,
+      github,
+      vault: (v) => ({
+        ...v,
+        get: (scope, name) =>
+          blind && name === GITHUB_APP ? Effect.succeed(Option.none()) : v.get(scope, name),
+      }),
+    }).run(
+      Effect.gen(function* () {
+        const auth = yield* Auth;
+        const cookie = setupCookie(yield* auth.unlock({ token: TOKEN }));
+        const state = yield* startState(auth, cookie);
+        const callback = (code: string) =>
+          auth.manifestCallback(
+            withCookies(cookie, `mp_manifest=${state}`),
+            params(`code=${code}&state=${state}`),
+          );
+        const first = redirectOf(yield* callback("first"));
+        expect(first.location).toBe("https://github.com/apps/mergeloop-first/installations/new");
+        yield* setupSession("setup2");
+        const second = yield* auth.manifestCallback(
+          withCookies("mp_session=setup2", `mp_manifest=${state}`),
+          params(`code=second&state=${state}`),
+        );
+        const loser = decodeURIComponent(redirectOf(second).location);
+        expect(loser.startsWith("/?error=")).toBe(true);
+        expect(loser).toContain("already exists");
+        expect(loser).toContain("mergeloop-second");
+        expect(loser).toContain("unused");
+        expect(loser).toContain("delete");
+        // The first App stands.
+        blind = false;
+        const vault = yield* Vault;
+        const kept = Option.getOrThrow(yield* vault.get(Scope.instance, GITHUB_APP));
+        expect(JSON.parse(Redacted.value(kept.value)).slug).toBe("mergeloop-first");
+        void User;
+      }),
+    );
+  });
+});

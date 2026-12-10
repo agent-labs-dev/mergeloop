@@ -1,11 +1,14 @@
 // What auth is told of the deployment: `WebConfig`'s part of `crates/web/src/lib.rs` that auth
 // reads, and the setup token.
+
+import { Str } from "@mergeloop/core";
 import type { User } from "@mergeloop/github";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 
 /** The hosted plan, as `/api/session` shows it: `PricingView` of `crates/web/src/billing.rs`. */
 export interface PricingView {
@@ -66,29 +69,38 @@ export class AuthConfig extends Context.Service<
 /** Cookies carry `Secure` when the dashboard is served over https. */
 export const secureCookies = (publicUrl: string): boolean => publicUrl.startsWith("https://");
 
+/** Where the deploy puts the setup token: a secret it generates and shows the owner once. */
+export const SETUP_TOKEN_ENV = "MERGELOOP_SETUP_TOKEN";
+
 /**
- * The setup token, which unlocks creating the self-hosted App before it exists. Each isolate
- * holds its own: whether the App exists, which the vault says, is what ends setup everywhere.
+ * The setup token, which unlocks creating the self-hosted App before it exists. A deploy-time
+ * secret, so every isolate holds the same one. Setup is closed for good once the App exists in
+ * the vault, whatever the token: `None` here only means setup was never turned on.
  */
 export class SetupToken extends Context.Service<
   SetupToken,
   {
-    readonly expected: Effect.Effect<Option.Option<Redacted.Redacted<string>>>;
-    /** Forgets it: the App exists. */
-    readonly clear: Effect.Effect<void>;
+    /** The token, trimmed; `None` when unset or blank: setup is off. */
+    readonly expected: Option.Option<Redacted.Redacted<string>>;
   }
 >()("@mergeloop/auth/SetupToken") {
-  /** The token of this process, until the App exists. `None` hosted. */
+  /** `MERGELOOP_SETUP_TOKEN` through Effect's `Config`. Unset or blank is off, never generated. */
+  static readonly layerConfig: Layer.Layer<SetupToken, Config.ConfigError> = Layer.effect(
+    SetupToken,
+    Effect.gen(function* () {
+      const raw = yield* Config.option(Config.Redacted(SETUP_TOKEN_ENV));
+      const trimmed = Option.map(raw, (t) => Str.trim(Redacted.value(t)));
+      return SetupToken.of({
+        expected: Option.map(
+          Option.filter(trimmed, (t) => t !== ""),
+          (t) => Redacted.make(t, { label: "setup-token" }),
+        ),
+      });
+    }),
+  );
+
+  /** A token given as it is. For tests only: a Worker's isolates each read `layerConfig`. */
   static readonly layerMemory = (
     token: Option.Option<Redacted.Redacted<string>>,
-  ): Layer.Layer<SetupToken> =>
-    Layer.sync(SetupToken, () => {
-      let held = token;
-      return SetupToken.of({
-        expected: Effect.sync(() => held),
-        clear: Effect.sync(() => {
-          held = Option.none();
-        }),
-      });
-    });
+  ): Layer.Layer<SetupToken> => Layer.succeed(SetupToken, SetupToken.of({ expected: token }));
 }

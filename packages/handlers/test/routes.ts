@@ -5,6 +5,9 @@ import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
 
+/** The key the walk's provider refuses. */
+export const REFUSED_KEY = "sk-the-provider-refuses-this";
+
 /** Who calls: each a way of sending a request, as a browser or an agent does. */
 export const KINDS = ["none", "setup", "user", "other", "token"] as const;
 export type Kind = (typeof KINDS)[number];
@@ -54,6 +57,8 @@ export const bearerOf = (kind: Kind): string | undefined =>
 export interface Route {
   readonly group: (typeof GROUPS)[number];
   readonly endpoint: string;
+  /** A second request to the same route, in another case: its rule is `group.endpoint/variant`. */
+  readonly variant?: string;
   readonly method: string;
   /** A path that names workspace 1. */
   readonly path: string;
@@ -245,6 +250,18 @@ export const ROUTES: ReadonlyArray<Route> = [
   },
   {
     group: "settings",
+    endpoint: "setApiKey",
+    variant: "refused",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: REFUSED_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: REFUSED_KEY },
+    },
+  },
+  {
+    group: "settings",
     endpoint: "deleteApiKey",
     method: "DELETE",
     path: "/api/w/1/settings/api-keys/anthropic",
@@ -287,6 +304,10 @@ export const ROUTES: ReadonlyArray<Route> = [
     tool: { name: "set_review_settings", args: { workspace: 1, settings: REVIEW } },
   },
 ];
+
+/** A walked request's rule's name. */
+export const keyOf = (r: Route) =>
+  `${r.group}.${r.endpoint}${r.variant === undefined ? "" : `/${r.variant}`}`;
 
 /** Each endpoint of `GROUPS` in `RoutesApi`, as `group.endpoint`. */
 export const endpointsOfGroups = (): ReadonlyArray<string> =>

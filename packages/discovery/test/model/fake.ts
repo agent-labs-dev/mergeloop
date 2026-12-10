@@ -76,6 +76,8 @@ export interface Faults {
   readonly crashAt?: number;
   /** Right after answering this call, GitHub changes, and its deliveries ask at once. */
   readonly changeAt?: number;
+  /** For an example test: run after answering each call, as GitHub or a delivery would act. */
+  readonly onCall?: (at: number) => Effect.Effect<void>;
 }
 
 export interface Ledger {
@@ -159,6 +161,7 @@ export const fakeGitHub = (
           state.ledger.injected.push({ at, key: `${d.installationId}/${d.repoId}` });
         }
       }
+      if (f.onCall !== undefined) yield* f.onCall(at);
       if (Result.isFailure(result)) return yield* Effect.fail(result.failure);
       return result.success;
     });

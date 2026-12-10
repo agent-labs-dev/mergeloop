@@ -4,10 +4,19 @@
 // suite.
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import { Discovered, Workspaces } from "@mergeloop/workspace";
+import { Discovered, type Retention, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { backoff, D1_BUDGET, RUN_BUDGET, UNIT_D1 } from "../src/drain.ts";
+import {
+  backoff,
+  D1_BUDGET,
+  drainWith,
+  FORGET_LIMIT,
+  RUN_BUDGET,
+  UNIT_D1,
+  UNITS_PER_CALL,
+} from "../src/drain.ts";
 import { Db, exec, T0 } from "./support/db.ts";
 import { harness } from "./support/harness.ts";
 
@@ -424,6 +433,7 @@ describe("drain", () => {
       // Hold, due, and one call short of the forgetting's three.
       const short = yield* h.drain({}, { d1Budget: 2 + UNIT_D1 - 1 });
       expect(short.forgotten).toBe(0);
+      expect(short.d1Calls).toBeLessThanOrEqual(2 + UNIT_D1 - 1);
       expect(yield* h.secrets()).toEqual(["installation:1"]);
       const enough = yield* h.drain({}, { d1Budget: 2 + UNIT_D1 }, T0 + 1);
       expect(enough.forgotten).toBe(1);
@@ -432,4 +442,147 @@ describe("drain", () => {
       expect(yield* h.secrets()).toEqual([]);
     }).pipe(Effect.provide(Db)),
   );
+
+  // From the mutation pass: each kills a mutant the tests above let live.
+  describe("what the mutation pass asked for", () => {
+    it.effect("aReadThatKeepsFailingWaitsLongerEachTime", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.install(h.account("o").id, 1);
+        yield* h.ask(1);
+        yield* h.drain({ failAt: 0 });
+        expect(yield* exec("SELECT due_at, tries FROM reread_asks")).toEqual([
+          { due_at: T0 + backoff(0), tries: 1 },
+        ]);
+        const at = T0 + backoff(0);
+        yield* h.drain({ failAt: 0 }, {}, at);
+        expect(yield* exec("SELECT due_at, tries FROM reread_asks")).toEqual([
+          { due_at: at + backoff(1), tries: 2 },
+        ]);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    it.effect("aGoneInstallationIsForgottenPastOneCallsRows", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        yield* exec(
+          `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${FORGET_LIMIT + 1})
+           INSERT INTO repos (installation_id, repo_id, name) SELECT 1, x, 'o/r' || x FROM n`,
+        );
+        yield* h.ask(1);
+        // Room for one call of it and no more: it stops there, within its budget.
+        const short = yield* h.drain({}, { d1Budget: 2 + UNIT_D1 });
+        expect(short.forgotten).toBe(0);
+        expect(short.d1Calls).toBeLessThanOrEqual(2 + UNIT_D1);
+        expect(yield* h.asks()).toEqual(["1/0"]);
+        const drained = yield* h.drain({}, {}, T0 + 1);
+        expect(drained.forgotten).toBe(1);
+        expect(yield* h.live()).toEqual([]);
+        expect(yield* h.asks()).toEqual([]);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    // The repository went between its read and its config file's: the installation decides.
+    it.effect("aRepositoryGitHubCannotShowByItsNodeAsksForTheInstallation", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const o = h.account("o");
+        h.install(o.id, 1);
+        const r = h.repo(o.id, "a");
+        yield* h.ask(1, r.id);
+        const drained = yield* h.drain({
+          onCall: (at) =>
+            Effect.sync(() => {
+              if (at === 1) r.deleted = true;
+            }),
+        });
+        expect([drained.escalated, drained.written]).toEqual([1, 1]);
+        expect(h.lines()).toEqual(["owner", "repository", "configured", "installation", "listing"]);
+        expect(yield* h.live()).toEqual([]);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    it.effect("aRunCallsDueOnlyWithRoomForAUnitAfterIt", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        for (let n = 1; n <= UNITS_PER_CALL + 1; n++) {
+          h.install(h.account(`o${n}`).id, n);
+          yield* h.ask(n, 0, T0 - 100 + n);
+        }
+        // Its hold, a `due`, a unit each, and room for neither another `due` and a unit.
+        const budget = 2 + UNITS_PER_CALL + UNIT_D1;
+        const drained = yield* h.drain({}, { d1Budget: budget });
+        expect(drained.written).toBe(UNITS_PER_CALL);
+        expect(drained.d1Calls).toBe(2 + UNITS_PER_CALL + 1);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    // Each ask is served at most once a run: one asked again while its installation's read was in
+    // flight waits for the next run.
+    it.effect("anAskAgainInFlightIsServedByTheNextRunNotThisOne", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const d = yield* Discovered;
+        const o = h.account("o");
+        h.install(o.id, 1);
+        h.repo(o.id, "a");
+        yield* h.ask(1, 1);
+        yield* h.ask(1);
+        yield* h.drain({
+          onCall: (at) =>
+            at === 0 ? Effect.orDie(d.ask([{ installationId: 1, repoId: 1 }], T0)) : Effect.void,
+        });
+        expect(h.lines()).toEqual(["installation", "listing", "configured"]);
+        expect(yield* h.asks()).toEqual(["1/1"]);
+        yield* h.drain({}, {}, T0 + 1);
+        expect(yield* h.asks()).toEqual([]);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    it.effect("aSecondRunAtTheSameMomentFindsTheFirstHolding", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.install(h.account("o").id, 1);
+        yield* h.ask(1);
+        const inner: Array<boolean> = [];
+        const context = yield* Effect.context<Discovered | Retention>();
+        yield* h.drain({
+          onCall: (at) =>
+            at === 0
+              ? Effect.orDie(
+                  Effect.map(
+                    Effect.provide(
+                      drainWith(T0, {
+                        budget: 10,
+                        d1Budget: 10,
+                        holdMs: 20 * 60_000,
+                        holder: "second",
+                      }),
+                      Layer.merge(h.gh, Layer.succeedContext(context)),
+                    ),
+                    (d) => {
+                      inner.push(d.held);
+                    },
+                  ),
+                )
+              : Effect.void,
+        });
+        expect(inner).toEqual([true]);
+      }).pipe(Effect.provide(Db)),
+    );
+
+    it.effect("aRateLimitOnARepositorysReadEndsTheRunAndKeepsTheAsk", () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const o = h.account("o");
+        h.install(o.id, 1);
+        h.repo(o.id, "a");
+        yield* h.ask(1, 1);
+        const drained = yield* h.drain({ rateLimitAt: 0 });
+        expect(Option.isSome(drained.rateLimitedUntil)).toBe(true);
+        expect(h.lines()).toEqual(["owner"]);
+        expect(yield* h.asks()).toEqual(["1/1"]);
+      }).pipe(Effect.provide(Db)),
+    );
+  });
 });

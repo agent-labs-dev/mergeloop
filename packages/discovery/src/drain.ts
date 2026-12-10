@@ -26,9 +26,9 @@
 // Bounded: GitHub, `RUN_BUDGET` requests (each retry, redirect hop and token mint counted, as the
 // sweep counts them); D1, `D1_BUDGET` calls (each statement or batch). Each unit costs at most one
 // D1 call but a forgetting, which takes one call per `FORGET_LIMIT` rows of each table and one to
-// settle, and stops with two left; a unit starts only with `UNIT_D1` calls left. The first unit of a run has the
-// whole GitHub budget, more than the largest read (152 requests, `Installations`' header), so a
-// run serves at least one ask unless GitHub refuses it.
+// settle, and stops with two left; a unit starts only with `UNIT_D1` calls left. The first unit
+// of a run has the whole GitHub budget, more than the largest read (152 requests, `Installations`'
+// header), so a run serves at least one ask unless GitHub refuses it.
 import {
   type Counter,
   type GitHubError,

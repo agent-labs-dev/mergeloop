@@ -219,6 +219,29 @@ describe("a tool says what went wrong", () => {
     );
   });
 
+  it.effect("aRequestTheRouteRefusesIsRefusedAsAxumRefusesIt", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        const query = textOf(
+          (yield* a.fetch(toolCall("list_history", { workspace: 1, days: "many" }))).text,
+        );
+        expect(query.meta).toEqual({ status: 400 });
+        expect(query.text.startsWith("Failed to deserialize query string: ")).toBe(true);
+        const body = textOf(
+          (yield* a.fetch(toolCall("set_repo", { workspace: 1, repo: "o/r", enabled: "yes" })))
+            .text,
+        );
+        expect(body.meta).toEqual({ status: 422 });
+        expect(
+          body.text.startsWith("Failed to deserialize the JSON body into the target type: "),
+        ).toBe(true);
+        expect(a.calls).toEqual([]);
+      }),
+    );
+  });
+
   it.effect("aRouteThatAnswersNothingIsDone", () => {
     const a = app({
       ports: {

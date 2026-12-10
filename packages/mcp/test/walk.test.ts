@@ -196,6 +196,18 @@ describe("calls", () => {
     );
   });
 
+  it.effect("aPathArgumentIsEncodedSoTheRouteGetsItWhole", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        const res = yield* a.fetch(toolCall("free_seat", { workspace: 1, login: "a?b#c%d e" }));
+        expect(resultOf(res.text).result.isError, res.text).toBe(false);
+        expect(a.calls[0]?.params).toEqual({ id: 1, login: "a?b#c%d e" });
+      }),
+    );
+  });
+
   it.effect("aRepoNamesTheWorkspaceItIsIn", () => {
     // GitHub says the caller reads o/r, on which the App's installation is 1.
     const a = app({
@@ -236,6 +248,9 @@ const refusing = (refusal: Errors.ApiError) =>
       }),
   );
 
+/** Each refusal, and the status the Rust's `ApiError` answers it with. */
+const STATUS: ReadonlyArray<number> = [400, 404, 409, 403, 503, 503, 500, 502];
+
 const REFUSALS: ReadonlyArray<Errors.ApiError> = [
   new Errors.BadRequest({ message: "days must be from 1 to 365" }),
   new Errors.NotFound({ message: "no such workspace" }),
@@ -248,7 +263,7 @@ const REFUSALS: ReadonlyArray<Errors.ApiError> = [
 ];
 
 describe("refusals", () => {
-  for (const refusal of REFUSALS) {
+  REFUSALS.forEach((refusal, k) => {
     it.effect(`aRefusalReachesTheAgentAsTheRouteAnsweredIt: ${refusal._tag}`, () => {
       const a = app({ ports: refusing(refusal) });
       return a.run(
@@ -279,6 +294,12 @@ describe("refusals", () => {
             );
             const r = resultOf(res.text).result;
             expect(r.isError, tool.name).toBe(true);
+            expect(direct.status, tool.name).toBe(STATUS[k]);
+            // An internal error's reason is the log's: the answer says only `internal error`.
+            if (refusal._tag === "Internal") {
+              expect(direct.text, tool.name).toBe("internal error");
+              expect(a.logs.some((l) => l.includes("the store is down"))).toBe(true);
+            }
             const meta: Record<string, unknown> = { status: direct.status };
             if ("refusal" in refusal && refusal.refusal !== undefined) {
               meta.refusal = refusal.refusal;
@@ -292,7 +313,7 @@ describe("refusals", () => {
         }),
       );
     });
-  }
+  });
 
   it.effect("withoutACallerEveryToolsRouteButTheSessionsAndTheChangelogsIs401", () => {
     const a = app();

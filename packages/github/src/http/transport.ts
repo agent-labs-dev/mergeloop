@@ -166,15 +166,19 @@ const sendWith = <B>(
         }
       });
       const sent = yield* exchange.pipe(
-        Effect.flatMap((res) =>
-          Effect.map(read(res), (r) => ({
+        Effect.flatMap((res) => {
+          const got = {
             url: request.url,
             carriedToken: carried,
             status: res.status,
             headers: res.headers,
-            ...r,
-          })),
-        ),
+          };
+          // A rate limit the status and headers show needs no body: a body lost after them
+          // must not turn a known limit, and its time, into a failure to retry.
+          return retryAfter(res.status, res.headers, "", 0, 0)?.kind === "rateLimit"
+            ? Effect.as(release(res), { ...got, text: "", read: Option.none<B>() })
+            : Effect.map(read(res), (r) => ({ ...got, text: r.text, read: Option.some(r.value) }));
+        }),
         Effect.timeout(TIMEOUT),
         Effect.result,
       );
@@ -217,8 +221,12 @@ const sendWith = <B>(
           reason: `${what}: ${describe(sent.failure as Failure)}${once}`,
         });
       }
-      const { url, carriedToken, status, headers, value } = sent.success;
-      return { url, carriedToken, status, headers, body: value };
+      const { url, carriedToken, status, headers, read: body } = sent.success;
+      // No body was read only for a rate limit, which was the answer above.
+      if (Option.isNone(body)) {
+        return yield* new GitHubFailed({ reason: `${what}: a rate limit that gave no time` });
+      }
+      return { url, carriedToken, status, headers, body: body.value };
     }
   });
 

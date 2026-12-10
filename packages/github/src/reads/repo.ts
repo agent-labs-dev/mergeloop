@@ -7,6 +7,7 @@ import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import * as Q from "../graphql/queries.ts";
 import type { Api } from "../http/Api.ts";
 import { Cursors } from "../http/paging.ts";
+import { refPath } from "../http/paths.ts";
 import type { PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
 import { commitsOf, diffIdOf } from "../wire/compare.ts";
 import { arr, at, bool, isNull, type Json, obj, str, u64, WireError } from "../wire/json.ts";
@@ -234,7 +235,7 @@ export const stackLayers = (
  */
 const refSha = (api: Api_, repo: RepoName, ref: string): Effect.Effect<string, GitHubError> =>
   Effect.gen(function* () {
-    const r = yield* api.rest("GET", `/repos/${repo.toString()}/git/ref/${ref}`);
+    const r = yield* api.rest("GET", `/repos/${repo.toString()}/git/ref/${refPath(ref)}`);
     if (Array.isArray(r)) return yield* new GitHubNotFound({ what: `ref ${ref}` });
     return yield* required(str(at(r, "object", "sha")), "ref sha");
   });
@@ -247,7 +248,7 @@ export const pullHead = (api: Api_, repo: RepoName, number: PrNumber) =>
   refSha(api, repo, `pull/${number}/head`);
 
 const compare = (api: Api_, repo: RepoName, base: string, head: string) =>
-  api.rest("GET", `/repos/${repo.toString()}/compare/${base}...${head}`);
+  api.rest("GET", `/repos/${repo.toString()}/compare/${refPath(base)}...${refPath(head)}`);
 
 /** Whether `head` lacks commits of `base`: it needs a rebase onto it. */
 export const behind = (api: Api_, repo: RepoName, base: string, head: string) =>

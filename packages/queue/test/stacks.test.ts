@@ -398,8 +398,9 @@ describe("a stack as one unit", () => {
     );
   });
 
-  // The fork stack the Rust's sync ejects is a tick's to eject: not while another PR's job runs.
-  it.effect("aForkStackLabeledWhileAJobRunsIsEjectedByATickAfterTheJob", () => {
+  // The fork stack the Rust's sync ejects is ejected by the next tick, which syncs the running
+  // trunk's other entries from the read that writes their labels; the sync during the job does not.
+  it.effect("aForkStackLabeledWhileAJobRunsIsEjectedByTheNextTick", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(5);
@@ -419,9 +420,9 @@ describe("a stack as one unit", () => {
         yield* wake;
         yield* until(run, 10 * MIN);
         expect(yield* exits(run)).toEqual([
-          [5, "merged"],
           [1, "ejected"],
           [2, "ejected"],
+          [5, "merged"],
         ]);
       }),
     );

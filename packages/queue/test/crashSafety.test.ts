@@ -19,7 +19,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
-import { type Env, type Fault, onHold, Run, seed } from "./support/Run.ts";
+import { ENQUEUED, type Env, type Fault, onHold, Run, seed } from "./support/Run.ts";
 
 interface Scenario {
   readonly name: string;
@@ -34,16 +34,33 @@ interface Scenario {
    */
   readonly lanes?: boolean;
   /**
+   * Its label writes, made by the steps, and its comments, made by the outbox after them, are
+   * each compared in order, but not with each other: an eviction moves when the outbox delivers.
+   */
+  readonly apart?: boolean;
+  /**
    * A known gap, as the Rust's: an eviction between a step's label writes and its commit leaves
    * what the Rust's crash there leaves. A cut with `write` among the calls GitHub took since the
    * last commit may end as one of `ends` makes of the whole run, which differ from it in the gap's
    * named difference alone; every other cut ends as the whole run.
    */
-  readonly gap?: {
-    readonly write: ReadonlyArray<unknown>;
-    readonly ends: (whole: Ended) => ReadonlyArray<Ended>;
-  };
+  readonly gap?: Gap;
 }
+
+/**
+ * A known gap: a cut in its `window` may end differently from the whole run, as `ends` makes the
+ * whole run end, or as the whole run once `forgive` takes the gap's named difference out of the
+ * cut; and in nothing else.
+ */
+interface Gap {
+  readonly window: (cut: Run) => boolean;
+  readonly ends?: (whole: Ended) => ReadonlyArray<Ended>;
+  readonly forgive?: (cut: Ended) => Ended;
+}
+
+/** The window of a gap opened by `write`, a call GitHub took since the cut's last commit. */
+const took = (write: ReadonlyArray<unknown>) => (cut: Run) =>
+  cut.repeatable.includes(JSON.stringify(write));
 
 /** What a play leaves, and GitHub's write log. */
 interface Ended {
@@ -59,8 +76,8 @@ const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to
  * check listings, the exits' heads) are not written. A stack's layers still labeled lose the label
  * to the cancel, as they would have to the ejection. All else is the whole run's.
  */
-const ejectedReadAsCancelled = (prs: ReadonlyArray<number>) => ({
-  write: ["removeLabel", prs[0], TRIGGER],
+const ejectedReadAsCancelled = (prs: ReadonlyArray<number>): Gap => ({
+  window: took(["removeLabel", prs[0], TRIGGER]),
   ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
     const said = (b: unknown) => typeof b === "string" && b.startsWith("Ejected");
     const of = (n: unknown) => prs.includes(n as number);
@@ -93,12 +110,78 @@ const ejectedReadAsCancelled = (prs: ReadonlyArray<number>) => ({
 });
 
 /**
+ * A fork stack's labels written, the tick's commit cut: its layers carry `failed`, neither the
+ * trigger, and no exit, event or comment says why; nothing reads them again. The Rust's crash
+ * between its labels and its exits leaves the same. All else is the whole run's.
+ */
+const forkStackUnsaid: Gap = {
+  window: took(["removeLabel", 1, TRIGGER]),
+  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
+    const said = (b: unknown) =>
+      typeof b === "string" && b.startsWith("Stacks with a PR from a fork");
+    const of = (n: unknown) => n === 1 || n === 2;
+    return [
+      {
+        outcome: {
+          ...o,
+          comments: o.comments.filter(([n, b]) => !(of(n) && said(b))),
+          statusComments: o.statusComments.filter((c) => !(of(c.pr) && said(c.body))),
+          events: o.events.filter(([n, k]) => !(of(n) && k === "ejected")),
+          exits: o.exits.filter(([n]) => !of(n)),
+          exitHeads: o.exitHeads.filter(([n]) => !of(n)),
+        },
+        log: log.filter((e) => !(e[0] === "stickyComment" && of(e[1]) && said(e[2]))),
+      },
+    ];
+  },
+};
+
+/**
+ * A stack merge that landed its first layer and was refused the next, cut right after: the
+ * replay reads the stack anew, the landed layer as left, so the open layer leaves and joins the
+ * queue again, where the run not cut sees the merge through with `resume_merge` and keeps the
+ * layer's place. Both are the Rust's. The named difference: #2's exit as dequeued, its events
+ * dequeued and enqueued, and its comment that it joined again.
+ */
+const prefixReplayedAsLeft: Gap = {
+  window: (cut) => cut.evictedAfter === "merge",
+  forgive: ({ outcome: o, log }) => {
+    // The first match of `is` at or after `from`, taken out.
+    const drop = <T>(xs: ReadonlyArray<T>, is: (x: T) => boolean, from = 0): Array<T> => {
+      const i = xs.findIndex((x, j) => j >= from && is(x));
+      return i < 0 ? [...xs] : xs.filter((_, j) => j !== i);
+    };
+    const joined = (n: unknown, b: unknown) => n === 2 && b === ENQUEUED;
+    const left = o.events.findIndex(([n, k]) => n === 2 && k === "dequeued");
+    const events = drop(
+      drop(o.events, ([n, k]) => n === 2 && k === "dequeued"),
+      ([n, k]) => n === 2 && k === "enqueued",
+      left,
+    );
+    const first = o.comments.findIndex(([n, b]) => joined(n, b));
+    const comments = drop(o.comments, ([n, b]) => joined(n, b), first + 1);
+    const exit = o.exits.findIndex(([n, k]) => n === 2 && k === "dequeued");
+    const said = log.findIndex((e) => e[0] === "stickyComment" && joined(e[1], e[2]));
+    return {
+      outcome: {
+        ...o,
+        comments,
+        events,
+        exits: o.exits.filter((_, i) => i !== exit),
+        exitHeads: o.exitHeads.filter((_, i) => i !== exit),
+      },
+      log: drop(log, (e) => e[0] === "stickyComment" && joined(e[1], e[2]), said + 1),
+    };
+  },
+};
+
+/**
  * A re-queue's trigger label on, the tick's commit cut: the next tick reads #1 queued, as the
  * Rust's after a crash there, with no event or comment of why, so its next comment is the first;
  * and, cut before the failed label came off, that label comes off with the merge's clean-up.
  */
-const requeuedUnsaid = {
-  write: ["addLabel", 1, TRIGGER],
+const requeuedUnsaid: Gap = {
+  window: took(["addLabel", 1, TRIGGER]),
   ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
     const said = (b: unknown) => typeof b === "string" && b.startsWith("CI on the new head");
     const outcome: Outcome = {
@@ -364,6 +447,178 @@ const scenarios: ReadonlyArray<Scenario> = [
     gap: ejectedReadAsCancelled([1, 2]),
   },
   {
+    name: "aStackWithAStaleFailedLabelIsLabeledAndMerged",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          for (const n of [1, 2]) s.pr(n).labels = [...s.pr(n).labels, FAILED];
+        }),
+      ),
+    check: (run) =>
+      Effect.sync(() => {
+        expect(run.merged()).toEqual([1, 2]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([]);
+      }),
+  },
+  {
+    name: "aWaitingStackAPersonTakesOutLeavesWhole",
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).isDraft = true;
+        }),
+      );
+      run.at(2 * MIN, (s) => {
+        s.pr(2).labels = [];
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.lane()).toEqual([]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([]);
+        expect(run.gh.writes("addLabel")).toEqual([]);
+      }),
+  },
+  {
+    name: "aRunningStackAPersonTakesOutIsCancelledWhole",
+    apart: true,
+    make: () => {
+      const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
+      run.rebase.custom = (job, gh) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        gh.state.pr(1).labels = [];
+        return { result };
+      };
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        for (const n of [1, 2]) {
+          expect((yield* run.kinds(n)).at(-1)).toBe("cancelled");
+          expect(run.labels(n)).toEqual([]);
+        }
+      }),
+  },
+  {
+    name: "aStackThatGainsALayerWhileItRunsRunsAgainWhole",
+    apart: true,
+    make: () => {
+      const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
+      run.rebase.custom = (job, gh) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        if (run.rebase.rebases === 1) {
+          const s = gh.state;
+          s.addPr(3);
+          s.pr(3).labels = [];
+          s.pr(3).baseRefName = "pr-2";
+          s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
+          s.stacks.get(10)?.push(3);
+        }
+        return { result };
+      };
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(yield* run.kinds(1)).toContain("restarted");
+      }),
+  },
+  {
+    name: "aForkStackIsEjectedWhole",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1]);
+          s.pr(2).isCrossRepository = true;
+        }),
+      ),
+    check: (run) =>
+      Effect.gen(function* () {
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+      }),
+    gap: forkStackUnsaid,
+  },
+  {
+    name: "aLayerJoinsAndLeavesAStandingStack",
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).isDraft = true;
+        }),
+      );
+      run.at(2 * MIN, (s) => {
+        s.addPr(3);
+        s.pr(3).labels = [];
+        s.pr(3).baseRefName = "pr-2";
+        s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
+        s.stacks.get(10)?.push(3);
+      });
+      run.at(4 * MIN, (s) => {
+        s.pr(3).state = "CLOSED";
+      });
+      run.at(6 * MIN, (s) => {
+        s.pr(1).isDraft = false;
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1, 2]);
+        expect(yield* run.kinds(3)).toEqual(["enqueued", "dequeued"]);
+      }),
+  },
+  {
+    name: "aStackMergeWhoseAnswerIsLostIsSeenThrough",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.mergeFails = Option.some("after");
+        }),
+      ),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.gh.writes("merge")).toHaveLength(1);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([
+          [1, "merged"],
+          [2, "merged"],
+        ]);
+      }),
+  },
+  {
+    name: "aStackMergeThatLandedOnlyItsFirstLayerIsSeenThrough",
+    make: () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.mergeFails = Option.some("after");
+          s.landsPrefix = Option.some(1);
+        }),
+      ),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.merged()).toEqual([1, 2]);
+        // The Rust's way, listed: the first layer merged outside, its trigger kept.
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([
+          [1, "merged-outside"],
+          [2, "merged"],
+        ]);
+      }),
+    gap: prefixReplayedAsLeft,
+  },
+  {
     name: "twoTrunksAtOnce",
     lanes: true,
     make: () =>
@@ -429,6 +684,12 @@ const outcome = (run: Run) =>
       runs: yield* q.runs,
       outbox: (yield* q.outbox(100)).length,
       remembered: yield* q.mergedRecently(0),
+      // Every retry mark: an ejection's is part of what it writes.
+      marks: (yield* (yield* SqlClient.SqlClient)<{
+        pr: number;
+        label: string;
+        head_sha: string;
+      }>`SELECT pr, label, head_sha FROM label_heads ORDER BY pr, label`).map((m) => ({ ...m })),
       // Every job row, started or not: one written outside its commit shows as one more.
       jobs: (yield* (yield* SqlClient.SqlClient)<{
         id: string;
@@ -506,20 +767,27 @@ const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
       return name === "stickyComment" ? [JSON.stringify([pr, body])] : [];
     }),
   ) as Outcome["comments"];
-  const log = withoutRepeats(cut.run.gh.log, whole.run.gh.log, repeatable);
+  const repeated = withoutRepeats(cut.run.gh.log, whole.run.gh.log, repeatable);
+  // The comments after the other writes, each in its order, when the two are compared apart.
+  const split = (l: ReadonlyArray<ReadonlyArray<unknown>>) =>
+    scenario.apart === true
+      ? [...l.filter((e) => e[0] !== "stickyComment"), ...l.filter((e) => e[0] === "stickyComment")]
+      : l;
+  const log = split(repeated);
+  const wholeLog = split(whole.run.gh.log);
   if (scenario.lanes === true) {
     expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
     expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));
   } else {
     const ended: Ended = { outcome: { ...cut.outcome, comments }, log };
-    const wholly: Ended = { outcome: whole.outcome, log: whole.run.gh.log };
+    const wholly: Ended = { outcome: whole.outcome, log: wholeLog };
     const gap = scenario.gap;
-    if (
-      gap !== undefined &&
-      !isDeepStrictEqual(ended, wholly) &&
-      repeatable.includes(JSON.stringify(gap.write))
-    ) {
-      const ways = gap.ends(wholly);
+    if (gap !== undefined && !isDeepStrictEqual(ended, wholly) && gap.window(cut.run)) {
+      if (gap.forgive !== undefined) {
+        expect(gap.forgive(ended), `${what}, in the gap`).toEqual(wholly);
+        return;
+      }
+      const ways = gap.ends?.(wholly) ?? [];
       if (ways.some((way) => isDeepStrictEqual(ended, way))) return;
       expect(ended, `${what}, in the gap`).toEqual(ways[0]);
     }

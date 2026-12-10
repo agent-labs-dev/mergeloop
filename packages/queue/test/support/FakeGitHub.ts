@@ -82,6 +82,11 @@ export class State {
   stalePullRefs = new Map<PrNumber, [string, number]>();
   required: Array<string> = [];
   strict = false;
+  /**
+   * A stack's next merge lands only its first this many layers, then GitHub refuses the next, as
+   * GitHub merges a stack layer by layer.
+   */
+  landsPrefix: Option.Option<number> = Option.none();
   /** The merge methods a ruleset allows, if one narrows them. The repo's default is `merge`. */
   mergeMethods: Option.Option<Array<string>> = Option.none();
   /** The checks that pass without running. */
@@ -488,6 +493,21 @@ export class Fake {
       return { kind: "rejected", reason: `${method} merges are not allowed on this repository` };
     }
     const layers = s.upTo(number).filter((n) => !s.merged.includes(n));
+    if (Option.isSome(s.landsPrefix)) {
+      const landed = layers.slice(0, s.landsPrefix.value);
+      s.landsPrefix = Option.none();
+      for (const n of landed) {
+        s.mergeCommits.set(n, `merge-${n}`);
+        s.pr(n).state = "MERGED";
+        s.trunk = `merge-${n}`;
+      }
+      s.merged.push(...landed);
+      if (landed.length < layers.length) {
+        return { kind: "rejected", reason: "Pull Request is not mergeable" };
+      }
+      s.merges += 1;
+      return { kind: "merged", sha: s.trunk };
+    }
     // As a ruleset does: every required check must have passed on each layer's head.
     for (const n of layers) {
       const checks = s.checksOf(s.head(n));
@@ -670,16 +690,19 @@ export class Fake {
           return Effect.succeed(pr);
         }),
       // The open layers only, as the seam's contract has it: merged and closed ones are left out.
+      // A stack GitHub has not is not found.
       stackLayers: (_, stack) =>
-        ok(() => {
+        Effect.suspend((): Effect.Effect<Array<PrNumber>, GitHubError> => {
+          const layers = s.stacks.get(stack);
+          if (layers === undefined) return notFound(`stack ${stack}`);
           const stale = s.staleStacks.get(stack);
           if (stale !== undefined) {
             stale[1] -= 1;
             if (stale[1] <= 0) s.staleStacks.delete(stack);
-            return [...stale[0]];
+            return Effect.succeed([...stale[0]]);
           }
-          return (s.stacks.get(stack) ?? []).filter(
-            (n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN",
+          return Effect.succeed(
+            layers.filter((n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN"),
           );
         }),
       branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
@@ -700,12 +723,16 @@ export class Fake {
           if (dir !== ".github/workflows/") throw new Error(`changesUnder ${dir}`);
           return s.changeWorkflows.includes(number);
         }),
-      branchRules: () =>
-        ok(() => ({
-          checks: [...s.required],
-          strict: s.strict,
-          mergeMethods: Option.getOrElse(s.mergeMethods, () => [...Checks.MERGE_METHODS]),
-        })),
+      // The rules of the branch asked: a PR's own branch has none, as on GitHub.
+      branchRules: (_, branch) =>
+        ok(() => {
+          const ofPr = s.sortedPrs().some((pr) => pr.headRefName === branch);
+          return {
+            checks: ofPr ? [] : [...s.required],
+            strict: ofPr ? false : s.strict,
+            mergeMethods: Option.getOrElse(s.mergeMethods, () => [...Checks.MERGE_METHODS]),
+          };
+        }),
       checks: (_, sha) =>
         Effect.gen(function* () {
           s.checksReads += 1;

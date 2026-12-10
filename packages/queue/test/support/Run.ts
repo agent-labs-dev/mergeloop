@@ -158,6 +158,7 @@ export class Run {
               ? this.fault
               : [this.fault as Fault];
         const logged = [name, ...args.slice(1)];
+        this.lastCall = name;
         const fault = faults.find((f) => f.at === n);
         if (fault?.when === "before") return this.evict(n);
         // Only a call GitHub took is made: one it refused may be made again by anyone.
@@ -185,11 +186,18 @@ export class Run {
   /** The call an eviction after it cut short, as the fake logs it. */
   evictedCall: ReadonlyArray<unknown> | undefined;
 
+  /** The name of the last call made, answered or not. */
+  private lastCall: string | undefined;
+
+  /** The last call made before the (first) eviction, answered or not: where the cut fell. */
+  evictedAfter: string | undefined;
+
   /**
    * An eviction: what was not committed is lost, and GitHub's calls since the last commit may
    * each repeat once in the replay, as their answers were lost with it.
    */
   private evict(at: number): Effect.Effect<never> {
+    this.evictedAfter ??= this.lastCall;
     this.gh.tolerate = this.sinceCommit.map((c) => JSON.stringify(c));
     this.repeatable.push(...this.gh.tolerate);
     this.sinceCommit = [];

@@ -299,7 +299,9 @@ describe("oauth.rs", () => {
         expect(redirectAllowed(uri), uri).toBe(false);
       }
       expect(hosted("HTTPS://Claude.AI/cb")).toBe("claude.ai");
-      expect(loopback("http://u@localhost:9/cb")).toBe(true);
+      // User info hides where the code goes from whoever reads the URL: refused here as for a site.
+      expect(loopback("http://u@localhost:9/cb")).toBe(false);
+      expect(loopback("http://x@127.0.0.1/cb")).toBe(false);
     }),
   );
 

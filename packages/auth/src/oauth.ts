@@ -6,6 +6,7 @@
 // Clients register themselves (RFC 7591) and redirect to a loopback address (RFC 8252) or an
 // `https` site, which the consent page names. Every JSON object here is serde_json's `json!`, so
 // its keys come out sorted.
+import { Str } from "@mergeloop/core";
 import { User } from "@mergeloop/github";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -67,9 +68,16 @@ export const server = (d: Deps): Reply => {
 const oauthError = (error: string, description: string): Reply =>
   json(400, sorted({ error, error_description: description }));
 
-/** A name the page can show: at most 100 characters, none a control character. */
+/**
+ * A name the page can show: 1 to 100 characters, not blank, and none that is a control or a
+ * format character or separates lines or paragraphs. Differs on purpose: the Rust refuses
+ * control characters alone, so a bidi override could turn the page's warning around a name, and
+ * a blank name showed as an empty bold where the page should say it gave none.
+ */
 export const validName = (name: string): boolean =>
-  [...name].length <= NAME_MAX && !/\p{Cc}/u.test(name);
+  [...name].length <= NAME_MAX &&
+  Str.trim(name) !== "" &&
+  !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name);
 
 /** The name a `client_id` from `register` carries. `None` for one without, or not from here. */
 export const nameOf = (clientId: string): Option.Option<string> => {
@@ -121,7 +129,7 @@ export const register = (body: unknown, now: number): Effect.Effect<Reply> =>
     if (name !== null && !validName(name)) {
       return oauthError(
         "invalid_client_metadata",
-        "client_name must be at most 100 characters, with no control characters.",
+        "client_name must be 1 to 100 characters, not blank, with no control or format characters.",
       );
     }
     const id = randomToken(16);

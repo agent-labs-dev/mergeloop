@@ -131,6 +131,8 @@ export const answer = (
         // The server wrote both, and checked the redirect before: a row that says otherwise is
         // no request to answer.
         if (Option.isNone(client) || !redirectAllowed(client.value.redirectUri)) {
+          // The session it would have handed over goes with it.
+          yield* d.sessions.delete(taken.value.tokenHash).pipe(Effect.mapError(internal));
           return Option.none<string>();
         }
         if (decision === "deny") {

@@ -72,8 +72,11 @@ export const hosted = (uri: string): string | undefined => {
 export const loopback = (uri: string): boolean => {
   if (uri.includes("#")) return false;
   const p = parse(uri);
+  // User info hides where the code goes from whoever reads the URL: refused, as `hosted` does.
+  // Differs on purpose: the Rust takes it here.
   return (
     p !== undefined &&
+    !p.authority.includes("@") &&
     p.scheme === "http" &&
     (p.host === "127.0.0.1" || p.host === "localhost" || p.host === "[::1]")
   );

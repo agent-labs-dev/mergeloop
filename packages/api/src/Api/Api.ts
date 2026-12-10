@@ -710,7 +710,7 @@ export class ReposGroup extends group(
       name: "set_repo",
       effect: "writes",
       description:
-        "Turns a repo's queue on or off, over what its config file says, or back to following the file. Needs a MergeLoop sign-in, or a GitHub token with admin access to the repo.",
+        "Turns a repo's queue on or off, over what its config file says, or back to following the file. Needs admin access to the repo, with a MergeLoop sign-in or a GitHub token.",
       args: { enabled: "`true` on, `false` off. Without it, the repo follows its config file." },
     },
   ),
@@ -797,7 +797,7 @@ export class SettingsGroup extends group(
       name: "propose_repo_config",
       effect: "writes",
       description:
-        "Opens a PR that writes these settings to the repo's config file, or updates the one open, and queues it if the repo queues. The file keeps only what differs from the workspace's defaults, so the rest follows them. Returns the PR, with `queued` and a `note` when it is not. The queue uses the settings once it merges. Needs a MergeLoop sign-in.",
+        "Opens a PR that writes these settings to the repo's config file, or updates the one open, and queues it if the repo queues. The file keeps only what differs from the workspace's defaults, so the rest follows them. Returns the PR, with `queued` and a `note` when it is not. The queue uses the settings once it merges. Needs a MergeLoop sign-in, and push access to the repo.",
       body: {
         name: "settings",
         description: "Every setting, as `get_repo_config` returns them in `settings`.",
@@ -829,7 +829,7 @@ export class SettingsGroup extends group(
       name: "update_repo_skill",
       effect: "writes",
       description:
-        "Opens a PR that writes the current `mergeloop` agent skill over the repo's older copies, deletes its copies under the old `mergepatrol` name, or updates the one open, and queues it if the repo queues. Returns the PR, with `queued` and a `note` when it is not. Agents read it once it merges. Refused when the repo has the current skill already. Needs a MergeLoop sign-in.",
+        "Opens a PR that writes the current `mergeloop` agent skill over the repo's older copies, deletes its copies under the old `mergepatrol` name, or updates the one open, and queues it if the repo queues. Returns the PR, with `queued` and a `note` when it is not. Agents read it once it merges. Refused when the repo has the current skill already. Needs a MergeLoop sign-in, and push access to the repo.",
     },
   ),
   tool(
@@ -843,7 +843,7 @@ export class SettingsGroup extends group(
       name: "update_repo",
       effect: "writes",
       description:
-        "Brings a queuing repo up to the latest settings and `mergeloop` agent skill: opens the PRs it needs, one for the config file in the shape MergeLoop writes now, which keeps only what differs from the workspace's defaults, and one for the skill, and queues them. Returns the PRs, each with `queued` and a `note` when it is not: an open config PR that changes the settings or would lose comments is left alone, and a new one that would drop the file's comments waits for a human. `failed` says why the skill's half failed, with the settings' PR still in `pulls`. `skipped` says why it left the repo alone: off, no config file, or one that does not parse. With neither, the repo was up to date. Safe to call again. Needs a MergeLoop sign-in.",
+        "Brings a queuing repo up to the latest settings and `mergeloop` agent skill: opens the PRs it needs, one for the config file in the shape MergeLoop writes now, which keeps only what differs from the workspace's defaults, and one for the skill, and queues them. Returns the PRs, each with `queued` and a `note` when it is not: an open config PR that changes the settings or would lose comments is left alone, and a new one that would drop the file's comments waits for a human. `failed` says why the skill's half failed, with the settings' PR still in `pulls`. `skipped` says why it left the repo alone: off, no config file, or one that does not parse. With neither, the repo was up to date. Safe to call again. Needs a MergeLoop sign-in, and push access to the repo.",
     },
   ),
   tool(

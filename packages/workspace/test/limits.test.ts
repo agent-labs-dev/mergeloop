@@ -98,7 +98,7 @@ describe("caps", () => {
           T0,
           10,
         ),
-        r.sent("g", -1),
+        r.sent("g", 1, -1),
       ];
       for (const call of calls) expect(yield* typed(call)).toBe("StoreError");
     }).pipe(Effect.provide(Services)),

@@ -27,6 +27,7 @@ describe("Migrations", () => {
         [3, "rereads"],
         [4, "reread_state"],
         [5, "redelivery_runs"],
+        [6, "pushed_commits"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = yield* exec(
@@ -44,6 +45,7 @@ describe("Migrations", () => {
         "lane_views",
         "login_codes",
         "migrations",
+        "pushed_commits",
         "redeliveries",
         "redelivery_cursor",
         "redelivery_guard",
@@ -206,6 +208,7 @@ describe("migrate, concurrently", () => {
         [3, "rereads"],
         [4, "reread_state"],
         [5, "redelivery_runs"],
+        [6, "pushed_commits"],
       ]);
       const rows = yield* exec(
         "SELECT guid, delivery_id, tries, given_up, updated_at, attempted_at FROM redeliveries ORDER BY guid",

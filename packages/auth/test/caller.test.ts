@@ -337,6 +337,99 @@ describe("lib.rs workspaces and repos", () => {
     ),
   );
 
+  // Not in the Rust: its `repo_admin` asks nothing of a user, and keeps a token's yes.
+  it.effect("an admin check for a write asks GitHub now, with the caller's own token", () => {
+    let admin = true;
+    const w = world({
+      github: (call) =>
+        call.path === "/repos/o/r"
+          ? ok({ permissions: { push: true, admin: admin && call.token !== "ghu_ro" } })
+          : github(call),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* session("ro", { github: userToken("ghu_ro", T0_SECS + 3600) });
+        const user = yield* caller(withCookies("mp_session=tok"));
+        expect(yield* user.repoAdminNow(1, repo("o/r"))).toBe(1);
+        // A user who reads the repo, but does not administer it.
+        const ro = yield* caller(withCookies("mp_session=ro"));
+        expect(yield* refusal(ro.repoAdminNow(1, repo("o/r")))).toEqual({
+          status: 403,
+          message: "You need admin access to o/r for this.",
+        });
+        // A token's yes is not kept: demoted on GitHub, it is refused at once.
+        const y = yield* caller(bearer("ghp_y"));
+        expect(yield* y.repoAdminNow(1, repo("o/r"))).toBe(1);
+        admin = false;
+        expect(yield* refusal(y.repoAdminNow(1, repo("o/r")))).toMatchObject({ status: 403 });
+        expect(yield* refusal(user.repoAdminNow(1, repo("o/r")))).toMatchObject({ status: 403 });
+        const asked = w.calls.filter((c) => c.path === "/repos/o/r");
+        // Each check asked: a token's read of the repo is kept, its admin never.
+        expect(asked.map((c) => c.token)).toEqual([
+          "ghu_tok",
+          "ghu_ro",
+          "ghp_y",
+          "ghp_y",
+          "ghp_y",
+          "ghu_tok",
+        ]);
+        // Another workspace's: refused before GitHub hears of it.
+        expect(yield* refusal(user.repoAdminNow(2, repo("o/r")))).toMatchObject({ status: 404 });
+      }),
+    );
+  });
+
+  it.effect("an admin check for a write: a token GitHub no longer takes is 401", () => {
+    const w = world({
+      github: (call) =>
+        call.path === "/repos/o/r" && call.token === "ghu_gone" ? [401, "", "{}"] : github(call),
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("gone", { github: userToken("ghu_gone", T0_SECS + 3600) });
+        const c = yield* caller(withCookies("mp_session=gone"));
+        expect(yield* refusal(c.repoAdminNow(1, repo("o/r")))).toEqual({
+          status: 401,
+          message: "Sign in again first.",
+        });
+      }),
+    );
+  });
+
+  it.effect(
+    "an admin check for a write: a token GitHub stops taking, or forbids the question",
+    () => {
+      let answer: "revoked" | "forbidden" = "revoked";
+      const w = world({
+        github: (call) =>
+          call.path === "/repos/o/r" && call.token === "ghp_y"
+            ? answer === "revoked"
+              ? [401, "", "{}"]
+              : [403, "", '{"message":"Resource protected by organization SAML enforcement"}']
+            : github(call),
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const y = yield* caller(bearer("ghp_y"));
+          // `ghp_y` reads the repo from the cache; the admin question is asked now.
+          yield* Effect.flatMap(Seen, (seen) =>
+            Effect.flatMap(hash("ghp_y"), (h) => seen.reads.put(`${h} o/r`, true)),
+          );
+          expect(yield* refusal(y.repoAdminNow(1, repo("o/r")))).toEqual({
+            status: 401,
+            message: "GitHub does not take this token.",
+          });
+          answer = "forbidden";
+          expect(yield* refusal(y.repoAdminNow(1, repo("o/r")))).toEqual({
+            status: 403,
+            message: "You need admin access to o/r for this.",
+          });
+        }),
+      );
+    },
+  );
+
   it.effect("aTokenIsCheckedAgainstAFakedGitHub", () => {
     const w = world({
       github: (call) => {

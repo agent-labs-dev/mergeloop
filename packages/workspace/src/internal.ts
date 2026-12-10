@@ -104,6 +104,7 @@ export const TABLES = {
   redelivery_cursor: { id: 0, last: 0 },
   redelivery_runs: { id: 0, holder: 64, held_until: 0 },
   redelivery_guard: { token: 64, held: 0 },
+  pushed_commits: { installation_id: 0, repo: 256, branch: 256, sha: 64, at: 0 },
   reread_asks: { installation: 0, repository: 0, gen: 0, due_at: 0, tries: 0 },
   reread_runs: { id: 0, holder: 64, held_until: 0 },
   reread_scan: { id: 0, next_page: 0 },

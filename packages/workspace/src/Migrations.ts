@@ -383,6 +383,21 @@ export const REDELIVERY_RUNS_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+/**
+ * The commits MergeLoop made for its own branches of a repo (`Pushes`): written before each push,
+ * so a branch is MergeLoop's only at a head recorded for it.
+ */
+export const PUSHES_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE pushed_commits (
+    installation_id INTEGER NOT NULL,
+    repo TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (installation_id, repo, branch, sha)
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -390,6 +405,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "3_rereads": REREADS_DDL,
   "4_reread_state": REREADS_STATE_DDL,
   "5_redelivery_runs": REDELIVERY_RUNS_DDL,
+  "6_pushed_commits": PUSHES_DDL,
 };
 
 /**

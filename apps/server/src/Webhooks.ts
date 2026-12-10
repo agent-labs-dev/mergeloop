@@ -18,7 +18,9 @@
 //    workerd's own) chunk by chunk as it comes, never allocated from a claimed length: past 25
 //    MiB, 413; longer or shorter than a `Content-Length` it gave, 400; not come in what is left,
 //    408, logged as the body's. Each refusal cancels the stream. The chunks are joined once at
-//    the end (one chunk is not copied). Effect's cached body is never filled.
+//    the end (one chunk is not copied); a chunk under `SMALL_CHUNK` is copied into a block with
+//    its neighbours and not kept, so a body cut into a million one-byte chunks holds its bytes
+//    and a part more, not two hundred times them. Effect's cached body is never filled.
 // 5. `receive`, within what is left: past it, 503.
 //
 // The isolate holds at most `BODY_BYTES_IN_FLIGHT` bytes of bodies at once, counted as they
@@ -180,9 +182,24 @@ export interface InFlight {
 }
 
 /**
+ * A chunk under this many bytes is not kept as it came: a chunk costs a couple of hundred bytes
+ * to keep, whatever it holds, and a body may arrive in chunks of any size.
+ */
+export const SMALL_CHUNK = 4096;
+/** The first block small chunks are copied into, and the largest. */
+const FIRST_BLOCK = 1024;
+const MAX_BLOCK = 1024 * 1024;
+
+/**
  * The body of `web` as it comes, chunk by chunk, each counted against `inFlight` as it arrives
  * (`taken`, given back by the caller), refused past 25 MiB, past `length` when given, or past the
  * isolate's bound; joined once at the end. Interrupted or refused, it cancels the stream.
+ *
+ * A chunk of `SMALL_CHUNK` bytes or more is kept as it came. A smaller one is copied into a
+ * block, and a full block is followed by one an eighth the size of what such chunks have
+ * brought so far (at least `FIRST_BLOCK`, at most `MAX_BLOCK`). So what is held is what was
+ * counted and a part more, whatever sizes it came in: a quarter at the very worst, one small
+ * chunk between each two kept ones.
  */
 export const readBody = (
   web: Request,
@@ -200,6 +217,16 @@ export const readBody = (
       const cancel = () => void reader.cancel().catch(() => {});
       signal.addEventListener("abort", cancel, { once: true });
       const chunks: Array<Uint8Array> = [];
+      // The block small chunks are copied into, how much of it is used, and their bytes so far.
+      let block: Uint8Array | undefined;
+      let used = 0;
+      let small = 0;
+      // The block's used part takes its place among the chunks, in the order the bytes came.
+      const seal = () => {
+        if (block !== undefined && used > 0) chunks.push(block.subarray(0, used));
+        block = undefined;
+        used = 0;
+      };
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -218,9 +245,26 @@ export const readBody = (
           }
           inFlight.bytes += value.byteLength;
           taken.bytes += value.byteLength;
-          chunks.push(value);
+          if (value.byteLength >= SMALL_CHUNK) {
+            seal();
+            chunks.push(value);
+            continue;
+          }
+          small += value.byteLength;
+          for (let from = 0; from < value.byteLength; ) {
+            if (block === undefined || used === block.byteLength) {
+              seal();
+              block = new Uint8Array(Math.max(FIRST_BLOCK, Math.min(MAX_BLOCK, small >> 3)));
+            }
+            const n = Math.min(block.byteLength - used, value.byteLength - from);
+            block.set(value.subarray(from, from + n), used);
+            used += n;
+            from += n;
+          }
         }
+        seal();
         if (length !== undefined && taken.bytes !== length) throw new Refused(400);
+        if (chunks.length === 0) return new Uint8Array(0);
         if (chunks.length === 1) return chunks[0] as Uint8Array;
         const body = new Uint8Array(taken.bytes);
         let at = 0;

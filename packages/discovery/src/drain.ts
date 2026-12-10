@@ -1,38 +1,59 @@
 // One bounded run that serves the asks: the reads of `discover_once` and `follow_renames` in
 // `crates/mergepatrol/src/queue.rs`, for one installation or one repository at a time.
 //
-// A run, in order: hold the one run (another holds it: nothing done); then, while both budgets
-// last, take up to `UNITS_PER_CALL` due asks (an installation's with the asks of its repositories
-// it answers too), and serve each; let the run go. Each ask is served at most once a run.
+// A run, in order: hold the one run as the App (another run holds it: nothing done; discovery
+// first ran as another App: nothing done, and the run fails loudly); then, while both budgets
+// last, take up to `unitsPerCall` due asks (an installation's with up to `covered` asks of its
+// repositories that its read answers too), and serve each; let the run go. An ask is served at
+// most once a run: one settled while asked again is due just after the run's time, one retried
+// later still.
 //
 // An installation's read, as the App: `GET /app/installations/{id}`.
-// - 404: it is gone. Its secrets, settings and account are forgotten (`forgetInstallation`, a
-//   bounded call, again until none remain), its live repositories retired, the asks settled.
-// - Suspended: its account is written; its repositories cannot be read and stay as they are.
-// - Otherwise, as the installation: every repository it has (`repositories`, whole or failed) and
-//   which have the config file (`configured`), written as its listing in one batch with the asks
-//   it served. What the listing lacks is retired.
-// One repository's read: the installation that has it, as the App (`installationOf`); only when
-// that is the installation asked for, the repository as that installation and its config file,
-// written in one batch with its ask. Any other answer, or a failure, asks for the installation
-// instead: one repository's read never retires anything, so GitHub's whole listing decides.
+// - 404: gone (`markGone`): its live repositories are retired, and nothing deleted; it is read
+//   again `GONE_RECHECK_MS` on, so a moment's 404 heals within it. Once GitHub has said so twice,
+//   `GONE_GRACE_MS` apart with no sighting between, what it kept is deleted (`forget`, in chunks
+//   of `forgetLimit` rows).
+// - Suspended: its account and its suspension are written; its repositories stay as they are.
+// - Otherwise, as the installation: every repository it has (`repositories`, whole or failed),
+//   which have the config file (`configured`; one GitHub will not show keeps what it had), and
+//   its live rows (`liveOf`). A live row the listing lacks is retired when GitHub's one page said
+//   so, or when its name went to a listed repository; from a listing of several pages, which a
+//   repository added and another removed between two pages can fool, only once confirmed, one
+//   by one, up to `confirmCap` a read: GitHub, by its row's name, shows no such repository to the
+//   installation, another under that name, or, as the App, another installation or none. One
+//   still the installation's, or more than the cap, leaves the read to be made again next run,
+//   retiring only what was confirmed. Written in one batch with the asks it served.
+// - Too large for one read (`TooLarge`): said and logged with its size; its account and state
+//   written, its repositories left as they are; a try.
+// One repository's read, by the name its row holds: the repository, as the installation; its id
+// must be the one asked for; then the installation that has it, as the App, must be the one asked
+// for; then its config file. Written in one batch with its ask. A 404, another id, another
+// installation, no row, or a repository GitHub no longer shows by its node, asks for the
+// installation instead: one repository's read never retires anything. A failure is a try; a
+// second asks for the installation.
 //
-// Failures: a rate limit, or the GitHub budget spent, ends the run there; the ask being served is
-// left as it was, due as before, so the next run starts with it. Another failure of an
-// installation's read is a try: the ask, and the asks it carried, wait `backoff(tries)` and go
-// behind the rest. A failure to read or write D1 ends the run; nothing is settled that was not
-// written.
+// Failures: a rate limit ends the run there, the ask untouched, first again next run. The GitHub
+// budget spent ends the run too; a unit that had the whole budget and still could not finish
+// counts a try and waits, so a read too costly for a run never stands before the others. Another
+// failure is a try of the unit's own ask: it waits `backoff(tries)` behind the rest, and the asks
+// it carried stay due, to be served alone. A failure at D1 ends the run; nothing is settled that
+// was not written, and a write of a run that lost its hold does not happen.
 //
-// Bounded: GitHub, `RUN_BUDGET` requests (each retry, redirect hop and token mint counted, as the
-// sweep counts them); D1, `D1_BUDGET` calls (each statement or batch). Each unit costs at most one
-// D1 call but a forgetting, which takes one call per `FORGET_LIMIT` rows of each table and one to
-// settle, and stops with two left; a unit starts only with `UNIT_D1` calls left. The first unit
-// of a run has the whole GitHub budget, more than the largest read (152 requests, `Installations`'
-// header), so a run serves at least one ask unless GitHub refuses it.
+// Bounded: GitHub, `budget` requests (`RUN_BUDGET`), every retry, redirect hop and token mint
+// counted. D1, `d1Budget` calls (`D1_BUDGET`), a statement or a batch each: the hold, a `due` per
+// `unitsPerCall` units, at most two a unit (its live rows and its write; for a gone installation,
+// `markGone` and a `forget` a chunk) and the release; a unit starts only with `UNIT_D1` left. Every
+// list a run hands the store is bounded by what the store takes: `unitsPerCall ≤ MAX_UNITS`,
+// `covered ≤ MAX_COVERED`, so a unit settles at most `MAX_SERVED`.
+
+import { RepoName } from "@mergeloop/core";
 import {
   type Counter,
   type GitHubError,
+  GitHubFailed,
+  GitHubNotFound,
   GitHubRateLimited,
+  type InstallationInfo,
   Installations,
   isBudgetExceeded,
   type ListedRepo,
@@ -41,9 +62,10 @@ import {
 import type { StoreError } from "@mergeloop/store/errors";
 import {
   type Asked,
-  type AskKey,
   Discovered,
-  Retention,
+  type LiveRepo,
+  MAX_COVERED,
+  MAX_UNITS,
   type Shown,
   type Unit,
   type Workspace,
@@ -55,26 +77,34 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-/** The most requests to GitHub one run sends, every retry, redirect hop and token mint counted. */
+/**
+ * The most requests to GitHub one run sends, every retry, redirect hop and token mint counted.
+ * With `D1_BUDGET`, 500 of a Worker's 1,000 subrequests.
+ */
 export const RUN_BUDGET = 400;
 
 /** The most calls to D1 one run makes, each statement or batch one. */
 export const D1_BUDGET = 100;
 
 /**
- * The D1 calls a unit needs left to start: its write (for a gone installation, one
- * `forgetInstallation` and the settling), and the run's release. A run with `D1_BUDGET` of at
- * least `2 + UNIT_D1` (its hold and one `due`) can serve one.
+ * The D1 calls a unit needs left to start: its two (its live rows and its write; or `markGone`
+ * and a `forget`), and the run's release.
  */
 export const UNIT_D1 = 3;
 
 /** How many due asks one call takes. */
 export const UNITS_PER_CALL = 20;
 
+/** How many of its repositories' asks an installation's unit carries. */
+export const COVERED = 100;
+
+/** How many of the live rows a listing of several pages lacks one read confirms gone. */
+export const CONFIRM_CAP = 5;
+
 /** How long a run holds the one run: past a Worker's longest, a cron's 15 minutes. */
 export const HOLD_MS = 20 * 60 * 1000;
 
-/** Rows of each table one `forgetInstallation` call deletes. */
+/** Rows of each table one `forget` call deletes. */
 export const FORGET_LIMIT = 1000;
 
 const MINUTE = 60 * 1000;
@@ -99,18 +129,48 @@ export class D1Calls {
   }
 }
 
-/** What a run serves with: its services, its time, and its D1 calls. */
+/** A run's sizes and budgets. */
+export interface DrainOptions {
+  readonly budget: number;
+  readonly d1Budget: number;
+  readonly holdMs: number;
+  /** Who holds the run: a fresh id each run. */
+  readonly holder: string;
+  readonly unitsPerCall: number;
+  readonly covered: number;
+  readonly confirmCap: number;
+  readonly forgetLimit: number;
+}
+
+export const DEFAULTS: Omit<DrainOptions, "holder"> = {
+  budget: RUN_BUDGET,
+  d1Budget: D1_BUDGET,
+  holdMs: HOLD_MS,
+  unitsPerCall: UNITS_PER_CALL,
+  covered: COVERED,
+  confirmCap: CONFIRM_CAP,
+  forgetLimit: FORGET_LIMIT,
+};
+
+/** What a run serves with. */
 export interface Run {
   readonly gh: Installations["Service"];
   readonly store: Discovered["Service"];
-  readonly retention: Retention["Service"];
   readonly now: number;
   readonly d1: D1Calls;
+  readonly options: DrainOptions;
+  /** This unit is the run's first: it had the whole GitHub budget. */
+  readonly first: boolean;
+  /** Installations too large to read, and their sizes. */
+  readonly tooLarge: Array<{ readonly installationId: number; readonly total: number }>;
 }
 
 /** How serving a unit ended. */
 export type Served =
   | { readonly _tag: "Written" }
+  /** Gone, as GitHub said: retired, its keeping deleted later. */
+  | { readonly _tag: "Retired" }
+  /** Gone twice a grace apart: what it kept, deleted. */
   | { readonly _tag: "Forgotten" }
   /** One repository's read asked for its installation instead. */
   | { readonly _tag: "Escalated" }
@@ -119,110 +179,198 @@ export type Served =
   /** The run must end here, the unit's asks as they were. */
   | { readonly _tag: "Stop"; readonly until: Option.Option<DateTime.Utc> };
 
-/** The unit's read failed with `e`: end the run, or let the asks wait their turn again. */
-export const failed = (
-  run: Run,
-  asks: ReadonlyArray<Asked>,
-  e: GitHubError,
-): Effect.Effect<Served, StoreError> => {
+const STOP: Served = { _tag: "Stop", until: Option.none() };
+
+/** The unit's read of `ask` failed with `e`: end the run, or let the ask wait its turn again. */
+export const failed = (run: Run, ask: Asked, e: GitHubError): Effect.Effect<Served, StoreError> => {
   if (e instanceof GitHubRateLimited) {
     return Effect.succeed({ _tag: "Stop", until: Option.some(e.until) });
   }
-  if (isBudgetExceeded(e)) return Effect.succeed({ _tag: "Stop", until: Option.none() });
-  const tries = Math.max(0, ...asks.map((a) => a.tries));
+  // The budget spent: ends the run, unless this unit had all of it: then it is too costly for a
+  // run now, and waits behind the others.
+  if (isBudgetExceeded(e) && !run.first) return Effect.succeed(STOP);
   return Effect.as(
     Effect.andThen(
-      Effect.logWarning("could not read an installation again").pipe(
-        Effect.annotateLogs({ installation: asks[0]?.installationId, error: e._tag }),
+      Effect.logWarning("could not read again").pipe(
+        Effect.annotateLogs({
+          installation: ask.installationId,
+          repository: ask.repoId,
+          error: e._tag,
+          tries: ask.tries + 1,
+        }),
       ),
-      run.d1.call(run.store.retry(asks, run.now + backoff(tries))),
+      run.d1.call(run.store.retry(run.options.holder, ask, run.now + backoff(ask.tries))),
     ),
     { _tag: "Retried" } as const,
   );
 };
 
-const workspace = (info: {
-  readonly id: number;
-  readonly account: string;
-  readonly accountType: string;
-  readonly avatarUrl: string;
-}): Workspace => ({
+const workspace = (info: InstallationInfo): Workspace => ({
   installationId: info.id,
   account: info.account,
   accountType: info.accountType,
   avatarUrl: info.avatarUrl,
 });
 
-const shown = (repo: ListedRepo, withConfig: ReadonlySet<number>): Shown => ({
+const shown = (
+  repo: ListedRepo,
+  found: { readonly withConfig: ReadonlySet<number>; readonly unreadable: ReadonlySet<number> },
+): Shown => ({
   repoId: repo.repoId,
   name: repo.name,
   private: repo.private,
-  hasConfig: withConfig.has(repo.repoId),
+  hasConfig: found.unreadable.has(repo.repoId)
+    ? Option.none()
+    : Option.some(found.withConfig.has(repo.repoId)),
 });
+
+const stopping = (e: GitHubError) => e instanceof GitHubRateLimited || isBudgetExceeded(e);
+
+/**
+ * Whether GitHub shows the live row `row` gone from `installationId`: by its name, no such
+ * repository to the installation, another repository, or, as the App, another installation or
+ * none. `Fail` with what stops the run.
+ */
+const confirmGone = (run: Run, installationId: number, row: LiveRepo) =>
+  Effect.gen(function* () {
+    const name = RepoName.parse(row.name);
+    // A row whose name no repository could have names nothing GitHub could show.
+    if (Option.isNone(name)) return true;
+    const repo = yield* Effect.result(run.gh.repository(installationId, name.value));
+    if (Result.isFailure(repo)) {
+      if (repo.failure instanceof GitHubNotFound) return true;
+      return yield* Effect.fail(repo.failure);
+    }
+    if (repo.success.repoId !== row.repoId) return true;
+    const owner = yield* run.gh.installationOf(repo.success.name);
+    return Option.getOrUndefined(owner) !== installationId;
+  });
 
 /** Reads the installation whole, and writes what it read with the asks it served. */
 export const serveInstallation = (run: Run, unit: Unit): Effect.Effect<Served, StoreError> =>
   Effect.gen(function* () {
     const id = unit.ask.installationId;
+    const holder = run.options.holder;
     const asks = [unit.ask, ...unit.covered];
     const found = yield* Effect.result(run.gh.installation(id));
-    if (Result.isFailure(found)) return yield* failed(run, asks, found.failure);
+    if (Result.isFailure(found)) return yield* failed(run, unit.ask, found.failure);
     if (Option.isNone(found.success)) {
-      // GitHub, asked as the App, says it does not exist. Each call leaves room for the
-      // settling and the release; the rest is next run's, whose read says the same again.
+      // GitHub, asked as the App, says it does not exist: retired, nothing deleted.
+      const forgettable = yield* run.d1.call(run.store.markGone(holder, id, asks, run.now));
+      if (!forgettable) return { _tag: "Retired" } as const;
+      // Said twice, a grace apart: what it kept goes, a chunk at a time, each leaving the ask
+      // until none remains; the rest next run.
       while (true) {
-        if (run.d1.left < UNIT_D1) return { _tag: "Stop", until: Option.none() } as const;
-        const swept = yield* run.d1.call(
-          run.retention.forgetInstallation(id, run.now, FORGET_LIMIT),
-        );
-        if (swept.remaining === 0) break;
+        if (run.d1.left < 2) return STOP;
+        const swept = yield* run.d1.call(run.store.forget(holder, id, run.options.forgetLimit));
+        if (swept.remaining === 0) return { _tag: "Forgotten" } as const;
       }
-      yield* run.d1.call(run.store.settle(asks, run.now));
-      return { _tag: "Forgotten" } as const;
     }
     const info = found.success.value;
     if (info.suspended) {
       yield* run.d1.call(
-        run.store.writeInstallation(workspace(info), Option.none(), asks, run.now),
+        run.store.writeInstallation(holder, workspace(info), true, Option.none(), asks, run.now),
       );
       return { _tag: "Written" } as const;
     }
-    const repos = yield* Effect.result(run.gh.repositories(id));
-    if (Result.isFailure(repos)) return yield* failed(run, asks, repos.failure);
-    const configured = yield* Effect.result(run.gh.configured(id, repos.success));
-    if (Result.isFailure(configured)) return yield* failed(run, asks, configured.failure);
-    // One GitHub could not show by its node a moment after listing it is listed all the same,
-    // without the file, as the Rust's `have_file` says of a repo it cannot show.
-    const listing = repos.success.map((r) => shown(r, configured.success.withConfig));
+    const listing = yield* Effect.result(run.gh.repositories(id));
+    if (Result.isFailure(listing)) return yield* failed(run, unit.ask, listing.failure);
+    if (listing.success._tag === "TooLarge") {
+      const total = listing.success.total;
+      run.tooLarge.push({ installationId: id, total });
+      yield* Effect.logError("an installation is too large to read").pipe(
+        Effect.annotateLogs({ installation: id, repositories: total }),
+      );
+      // Its account and state, which GitHub showed; its repositories as they are; a try.
+      yield* run.d1.call(
+        run.store.writeInstallation(holder, workspace(info), false, Option.none(), [], run.now),
+      );
+      return yield* failed(
+        run,
+        unit.ask,
+        new GitHubFailed({ reason: `installation ${id}: ${total} repositories, too many to read` }),
+      );
+    }
+    const { repos, pages } = listing.success;
+    const configured = yield* Effect.result(run.gh.configured(id, repos));
+    if (Result.isFailure(configured)) return yield* failed(run, unit.ask, configured.failure);
+    const live = yield* run.d1.call(run.store.liveOf(id));
+    const listedIds = new Set(repos.map((r) => r.repoId));
+    const listedNames = new Set(repos.map((r) => r.name.toString()));
+    const lacking = live.filter((l) => !listedIds.has(l.repoId));
+    // Its name is another listed repository's now: GitHub said where the name went.
+    const retire = lacking
+      .filter((l) => pages === 1 || listedNames.has(l.name))
+      .map((l) => l.repoId);
+    let again = false;
+    const toConfirm = lacking.filter((l) => !retire.includes(l.repoId));
+    for (const [i, row] of toConfirm.entries()) {
+      if (i >= run.options.confirmCap) {
+        again = true;
+        break;
+      }
+      const gone = yield* Effect.result(confirmGone(run, id, row));
+      if (Result.isFailure(gone)) {
+        if (stopping(gone.failure)) return yield* failed(run, unit.ask, gone.failure);
+        again = true;
+        continue;
+      }
+      if (gone.success) retire.push(row.repoId);
+      // Still the installation's: the listing missed it, and is read again.
+      else again = true;
+    }
+    if (again) {
+      yield* Effect.logWarning("a listing lacked a repository GitHub did not confirm gone").pipe(
+        Effect.annotateLogs({ installation: id, lacking: toConfirm.length }),
+      );
+    }
     yield* run.d1.call(
-      run.store.writeInstallation(workspace(info), Option.some(listing), asks, run.now),
+      run.store.writeInstallation(
+        holder,
+        workspace(info),
+        false,
+        Option.some({ repos: repos.map((r) => shown(r, configured.success)), retire }),
+        asks,
+        run.now,
+        again,
+      ),
     );
     return { _tag: "Written" } as const;
   });
 
-/** Reads one repository, as the installation that has it; anything else asks for the installation. */
+/** Reads one repository, by its row's name; anything else asks for the installation. */
 export const serveRepository = (run: Run, unit: Unit): Effect.Effect<Served, StoreError> =>
   Effect.gen(function* () {
     const { installationId, repoId } = unit.ask;
-    const escalate = Effect.as(run.d1.call(run.store.escalate(unit.ask, run.now)), {
+    const holder = run.options.holder;
+    const escalate = Effect.as(run.d1.call(run.store.escalate(holder, unit.ask, run.now)), {
       _tag: "Escalated",
     } as const);
-    const stopOrEscalate = (e: GitHubError) =>
-      e instanceof GitHubRateLimited || isBudgetExceeded(e) ? failed(run, [unit.ask], e) : escalate;
-    const owner = yield* Effect.result(run.gh.installationOf(repoId));
-    if (Result.isFailure(owner)) return yield* stopOrEscalate(owner.failure);
-    // GitHub, as the App, puts it in no installation, or in another: the installation's listing
-    // decides what this one has.
+    // GitHub's 404 says what one read can: the installation's listing decides. Another failure
+    // is a try, once: failing again (a suspended installation's token, say), the installation's
+    // read decides, which knows suspension and backs off on its own.
+    const onFailure = (e: GitHubError) =>
+      e instanceof GitHubNotFound || (unit.ask.tries > 0 && !stopping(e))
+        ? escalate
+        : failed(run, unit.ask, e);
+    const name = Option.flatMap(unit.name, RepoName.parse);
+    if (Option.isNone(name)) return yield* escalate;
+    const repo = yield* Effect.result(run.gh.repository(installationId, name.value));
+    if (Result.isFailure(repo)) return yield* onFailure(repo.failure);
+    // The name answers for another repository now: the installation decides.
+    if (repo.success.repoId !== repoId) return yield* escalate;
+    const owner = yield* Effect.result(run.gh.installationOf(repo.success.name));
+    if (Result.isFailure(owner)) return yield* onFailure(owner.failure);
+    // GitHub, as the App, puts it in no installation, or in another.
     if (Option.getOrUndefined(owner.success) !== installationId) return yield* escalate;
-    const repo = yield* Effect.result(run.gh.repository(installationId, repoId));
-    if (Result.isFailure(repo)) return yield* stopOrEscalate(repo.failure);
     const configured = yield* Effect.result(run.gh.configured(installationId, [repo.success]));
-    if (Result.isFailure(configured)) return yield* stopOrEscalate(configured.failure);
+    if (Result.isFailure(configured)) return yield* onFailure(configured.failure);
     if (configured.success.missing.has(repoId)) return yield* escalate;
     const wrote = yield* run.d1.call(
       run.store.writeRepository(
+        holder,
         installationId,
-        shown(repo.success, configured.success.withConfig),
+        shown(repo.success, configured.success),
         unit.ask,
         run.now,
       ),
@@ -243,9 +391,12 @@ export interface Drained {
   /** Another run held it: nothing was done. */
   readonly held: boolean;
   readonly written: number;
+  readonly retired: number;
   readonly forgotten: number;
   readonly escalated: number;
   readonly retried: number;
+  /** Installations too large to read, with their sizes: each a try, logged. */
+  readonly tooLarge: ReadonlyArray<{ readonly installationId: number; readonly total: number }>;
   /** Asks may be left due: a budget, a rate limit, or the run's own end stopped it. */
   readonly more: boolean;
   /** The run stopped at a rate limit, which lifts then. */
@@ -257,59 +408,76 @@ export interface Drained {
   readonly d1Calls: number;
 }
 
-/** A run failed at D1: what it wrote, with the asks it served, stays; the rest are as they were. */
+/**
+ * A run failed: at D1 (what it wrote, with the asks it served, stays; the rest are as they were),
+ * or because it is not the App discovery first ran as, when it did nothing at all.
+ */
 export class DrainFailed extends Schema.TaggedError<DrainFailed>()("DrainFailed", {
   reason: Schema.String,
 }) {}
 
-export interface DrainOptions {
-  readonly budget: number;
-  readonly d1Budget: number;
-  readonly holdMs: number;
-  /** Who holds the run: a fresh id each run. */
-  readonly holder: string;
-}
+/** What a run as another App says, loudly. */
+export const otherApp = (stored: number, running: number) =>
+  `discovery first ran as GitHub App ${stored}; this run is App ${running}, and does nothing. ` +
+  "If the App was changed on purpose, delete the row of `reread_app` in the workspace database " +
+  "(`DELETE FROM reread_app`): every installation of the old App is then gone, and forgotten " +
+  "after the grace";
 
 /** One run at `now`, served by `serve`. */
 export const drainWith = (
   now: number,
   options: DrainOptions,
   serve: Serve = SERVE,
-): Effect.Effect<Drained, DrainFailed, Installations | Discovered | Retention> =>
+): Effect.Effect<Drained, DrainFailed, Installations | Discovered> =>
   Effect.suspend(() => {
     const counter: Counter = { count: 0, limit: options.budget };
     return Effect.gen(function* () {
-      const run: Run = {
-        gh: yield* Installations,
-        store: yield* Discovered,
-        retention: yield* Retention,
-        now,
-        d1: new D1Calls(options.d1Budget),
-      };
-      const tally = { written: 0, forgotten: 0, escalated: 0, retried: 0 };
+      if (
+        options.unitsPerCall < 1 ||
+        options.unitsPerCall > MAX_UNITS ||
+        options.covered < 0 ||
+        options.covered > MAX_COVERED
+      ) {
+        return yield* new DrainFailed({ reason: "a run's sizes past what the store takes" });
+      }
+      const gh = yield* Installations;
+      const store = yield* Discovered;
+      const d1 = new D1Calls(options.d1Budget);
+      const tooLarge: Array<{ installationId: number; total: number }> = [];
+      const tally = { written: 0, retired: 0, forgotten: 0, escalated: 0, retried: 0 };
       const ended = (more: boolean, until: Option.Option<DateTime.Utc>, budgetSpent: boolean) =>
         ({
           held: false,
           ...tally,
+          tooLarge,
           more,
           rateLimitedUntil: until,
           budgetSpent,
           requests: counter.count,
-          d1Calls: run.d1.used,
+          d1Calls: d1.used,
         }) satisfies Drained;
 
-      const held = yield* run.d1.call(run.store.hold(options.holder, now, now + options.holdMs));
-      if (!held) return { ...ended(false, Option.none(), false), held: true, d1Calls: run.d1.used };
+      const hold = yield* Effect.mapError(
+        d1.call(store.hold(options.holder, gh.appId, now, now + options.holdMs)),
+        (e) => new DrainFailed({ reason: e.message }),
+      );
+      if (hold._tag === "OtherApp") {
+        const reason = otherApp(hold.appId, gh.appId);
+        yield* Effect.logError(reason);
+        return yield* new DrainFailed({ reason });
+      }
+      if (hold._tag === "Busy") return { ...ended(false, Option.none(), false), held: true };
 
+      let first = true;
       const body = Effect.gen(function* () {
-        const skip: Array<AskKey> = [];
         while (true) {
-          if (run.d1.left < UNIT_D1 + 1) return ended(true, Option.none(), true);
-          const units = yield* run.d1.call(run.store.due(now, UNITS_PER_CALL, skip));
+          if (d1.left < UNIT_D1 + 1) return ended(true, Option.none(), true);
+          const units = yield* d1.call(store.due(now, options.unitsPerCall, options.covered));
           if (units.length === 0) return ended(false, Option.none(), false);
           for (const unit of units) {
-            if (run.d1.left < UNIT_D1) return ended(true, Option.none(), true);
-            skip.push(unit.ask, ...unit.covered);
+            if (d1.left < UNIT_D1) return ended(true, Option.none(), true);
+            const run: Run = { gh, store, now, d1, options, first, tooLarge };
+            first = false;
             const served = yield* (unit.ask.repoId === 0 ? serve.installation : serve.repository)(
               run,
               unit,
@@ -317,6 +485,9 @@ export const drainWith = (
             switch (served._tag) {
               case "Written":
                 tally.written++;
+                break;
+              case "Retired":
+                tally.retired++;
                 break;
               case "Forgotten":
                 tally.forgotten++;
@@ -334,23 +505,16 @@ export const drainWith = (
         }
       });
       return yield* body.pipe(
-        Effect.ensuring(Effect.ignore(run.d1.call(run.store.release(options.holder)))),
+        Effect.ensuring(Effect.ignore(d1.call(store.release(options.holder)))),
         // The release counted too.
-        Effect.map((d) => ({ ...d, d1Calls: run.d1.used })),
+        Effect.map((d) => ({ ...d, d1Calls: d1.used })),
+        Effect.mapError((e) => new DrainFailed({ reason: e.message })),
       );
-    }).pipe(
-      Effect.mapError((e) => new DrainFailed({ reason: e.message })),
-      Effect.provideService(RequestCount, counter),
-    );
+    }).pipe(Effect.provideService(RequestCount, counter));
   });
 
 /** One run, within `RUN_BUDGET` and `D1_BUDGET`, at the time read once here: what a cron calls. */
-export const drain: Effect.Effect<Drained, DrainFailed, Installations | Discovered | Retention> =
+export const drain: Effect.Effect<Drained, DrainFailed, Installations | Discovered> =
   Effect.flatMap(Clock.currentTimeMillis, (now) =>
-    drainWith(now, {
-      budget: RUN_BUDGET,
-      d1Budget: D1_BUDGET,
-      holdMs: HOLD_MS,
-      holder: crypto.randomUUID(),
-    }),
+    drainWith(now, { ...DEFAULTS, holder: crypto.randomUUID() }),
   );

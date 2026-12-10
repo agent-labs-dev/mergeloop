@@ -22,7 +22,7 @@ export const DAY_MS = 86_400_000;
  */
 export const MAX_ROW_BYTES = 8 * 1024 * 1024;
 
-/** Each table's columns, as `Migrations.REPO_STORE_DDL` declares them. A test holds them to it. */
+/** Each table's columns, as the migrations' DDL declares them. A test holds them to it. */
 export const TABLE_COLUMNS = {
   meta: ["key", "value"],
   lanes: ["trunk", "lane", "version"],
@@ -40,7 +40,7 @@ export const TABLE_COLUMNS = {
     "at",
     "joined_seq",
   ],
-  label_heads: ["pr", "label", "head_sha"],
+  label_heads: ["pr", "label", "head_sha", "labelled_at"],
   heard_facts: ["gen", "pr", "kind", "label", "head", "delivery", "heard_at"],
   heard_deliveries: ["delivery", "heard_at"],
   gh_repo: ["id", "changes", "changed_at", "pruned_below"],
@@ -86,6 +86,14 @@ export const TABLE_COLUMNS = {
     "answer",
     "error",
   ],
+  wakeups: ["key", "at"],
+  lane_runs: ["trunk", "run", "version"],
+  jobs: ["id", "trunk", "pr", "spec", "started_at", "deadline", "started", "result", "finished_at"],
+  outbox: ["seq", "pr", "op", "replaces", "attempts", "next_at", "at"],
+  merged_recently: ["pr", "until"],
+  fork_waits: ["pr", "since"],
+  job_errors: ["trunk", "pr", "since", "spent"],
+  sticky_comments: ["pr", "comment_id"],
 } as const;
 
 export type Table = keyof typeof TABLE_COLUMNS;

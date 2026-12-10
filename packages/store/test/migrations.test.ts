@@ -1,12 +1,28 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TABLE_COLUMNS } from "../src/internal.ts";
-import { HEARD_DDL, migrate, migrateWith, REPO_STORE_DDL } from "../src/Migrations.ts";
+import { HEARD_DDL, migrate, migrateWith, migrations, REPO_STORE_DDL } from "../src/Migrations.ts";
+import { RepoStore } from "../src/RepoStore.ts";
 import { DO_MAX_STATEMENT_BYTES, exec, Sqlite, seen } from "./support.ts";
+
+/** The text of a migration as deployed, which never changes after. */
+const digest = (ddl: ReadonlyArray<string>) =>
+  createHash("sha256").update(JSON.stringify(ddl)).digest("hex");
+
+/** A label head written with a time and one without, as `main`'s server writes it, read back. */
+const useLabelHeads = Effect.gen(function* () {
+  const store = yield* RepoStore;
+  yield* store.setLabelHead(7, "mp", "a", 10);
+  yield* store.setLabelHead(8, "mp", "b");
+  expect(yield* store.labelling(7, "mp")).toEqual(Option.some({ head: "a", at: Option.some(10) }));
+  expect(yield* store.labelling(8, "mp")).toEqual(Option.some({ head: "b", at: Option.none() }));
+}).pipe(Effect.provide(RepoStore.layer));
 
 /** A migration of one statement. */
 const ddl = (statement: string) =>
@@ -24,12 +40,17 @@ const many = (n: number) =>
     ]),
   );
 
+// `main`'s, as deployed.
+const REPO_STORE_DIGEST = "f3264a02e97e0db54bc7e05b6d328e7db1d0b638baa4d526dfad0c3f29a0bbe3";
+const HEARD_DIGEST = "8adb11d69224c1772c51a969cb4e2ffccc8660a6d69b653fffa0875cd0c8cbd1";
+
 describe("Migrations", () => {
   it.effect("applyOnceAndAgainSafely", () =>
     Effect.gen(function* () {
       expect(yield* migrate).toEqual([
         [1, "repo_store"],
         [2, "heard"],
+        [3, "queue_steps"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -38,6 +59,7 @@ describe("Migrations", () => {
       expect(tables.map((t) => t.name)).toEqual([
         "events",
         "exits",
+        "fork_waits",
         "gh_prs",
         "gh_repo",
         "gh_repo_reads",
@@ -45,14 +67,59 @@ describe("Migrations", () => {
         "gh_values",
         "heard_deliveries",
         "heard_facts",
+        "job_errors",
+        "jobs",
         "label_heads",
+        "lane_runs",
         "lanes",
+        "merged_recently",
         "meta",
         "migrations",
+        "outbox",
         "review_findings",
         "review_questions",
         "reviews",
+        "sticky_comments",
+        "wakeups",
       ]);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it("neverChangeOnceDeployed", () => {
+    // `main` deployed the first two: their text is fixed, and a later column comes in a later one.
+    expect(digest(REPO_STORE_DDL)).toBe(REPO_STORE_DIGEST);
+    expect(digest(HEARD_DDL)).toBe(HEARD_DIGEST);
+  });
+
+  it.effect("bringTheLabelHeadsUpToDateFromMainsMigrations", () =>
+    Effect.gen(function* () {
+      yield* migrateWith({
+        "1_repo_store": migrations["1_repo_store"],
+        "2_heard": migrations["2_heard"],
+      });
+      yield* exec("INSERT INTO label_heads (pr, label, head_sha) VALUES (9, 'mp', 'old')");
+      expect(yield* migrate).toEqual([[3, "queue_steps"]]);
+      yield* useLabelHeads;
+      const old = yield* Effect.gen(function* () {
+        return yield* (yield* RepoStore).labelling(9, "mp");
+      }).pipe(Effect.provide(RepoStore.layer));
+      // A row from before the time was kept has none.
+      expect(old).toEqual(Option.some({ head: "old", at: Option.none() }));
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("bringTheLabelHeadsUpToDateFromNone", () =>
+    Effect.gen(function* () {
+      yield* migrate;
+      yield* useLabelHeads;
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("leaveTheLabelHeadsUsableOnceAllRan", () =>
+    Effect.gen(function* () {
+      yield* migrate;
+      expect(yield* migrate).toEqual([]);
+      yield* useLabelHeads;
     }).pipe(Effect.provide(Sqlite)),
   );
 

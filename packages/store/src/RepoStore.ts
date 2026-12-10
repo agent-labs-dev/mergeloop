@@ -181,20 +181,44 @@ export class RepoStore extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
 
     /**
-     * A fork PR's head when `label` went on it, as the `labeled` webhook told: what the queue
-     * merges, if it merges it, and cannot read back from GitHub, so nothing else evicts it; one
-     * row per PR and label. Deliveries come in no order, so an older labeling can replace a newer
-     * one: the queue checks it against its own read of the PR.
+     * A fork PR's head when `label` went on it, as the `labeled` webhook told, and when GitHub
+     * says that labelling was (none for a retry mark, which shares the table under its own label,
+     * and for a head saved without its time, which is no labelling):
+     * what the queue merges, if it merges it, and cannot read back from GitHub, so nothing else
+     * evicts it; one row per PR and label. The queue orders deliveries by the labelling's time.
      */
     readonly setLabelHead: (
       pr: PrNumber,
       label: string,
       headSha: string,
+      labelledAt?: number,
     ) => Effect.Effect<void, StoreError>;
+    /** PR `pr`'s head under `label`, and when that labelling was. */
+    readonly labelling: (
+      pr: PrNumber,
+      label: string,
+    ) => Effect.Effect<
+      Option.Option<{ readonly head: string; readonly at: Option.Option<number> }>,
+      StoreError
+    >;
     readonly labelHead: (
       pr: PrNumber,
       label: string,
     ) => Effect.Effect<Option.Option<string>, StoreError>;
+    /** Forgets every PR's head under `label`. */
+    readonly clearLabel: (label: string) => Effect.Effect<void, StoreError>;
+    /** Forgets PR `pr`'s head under `label`. */
+    readonly clearLabelHead: (pr: PrNumber, label: string) => Effect.Effect<void, StoreError>;
+    /** Every label head, retry marks too, and when its labelling was, by PR. */
+    readonly labelRows: Effect.Effect<
+      ReadonlyArray<{
+        readonly pr: PrNumber;
+        readonly label: string;
+        readonly head: string;
+        readonly at: Option.Option<number>;
+      }>,
+      StoreError
+    >;
   }
 >()("@mergeloop/store/RepoStore") {
   static readonly layer = Layer.effect(
@@ -387,14 +411,53 @@ export class RepoStore extends Context.Service<
             wrap("read last exits"),
           ),
 
-        setLabelHead: (pr, label, headSha) =>
+        setLabelHead: (pr, label, headSha, labelledAt) =>
           Effect.gen(function* () {
-            yield* naturals({ pr });
+            yield* naturals(labelledAt === undefined ? { pr } : { pr, labelledAt });
             yield* fits("label_heads", { pr, label, head_sha: headSha });
-            yield* sql`INSERT INTO label_heads (pr, label, head_sha)
-              VALUES (${pr}, ${label}, ${headSha})
-              ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha`;
+            yield* sql`INSERT INTO label_heads (pr, label, head_sha, labelled_at)
+              VALUES (${pr}, ${label}, ${headSha}, ${labelledAt ?? null})
+              ON CONFLICT (pr, label) DO UPDATE SET head_sha = excluded.head_sha,
+                labelled_at = excluded.labelled_at`;
           }).pipe(wrap("save label head")),
+        labelling: (pr, label) =>
+          sql<{ head_sha: string; labelled_at: number | null }>`SELECT head_sha, labelled_at
+            FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
+            Effect.map((rows) =>
+              Option.map(option(rows[0]), (r) => ({
+                head: r.head_sha,
+                at: Option.fromNullishOr(r.labelled_at),
+              })),
+            ),
+            wrap("read label head"),
+          ),
+        clearLabel: (label) =>
+          sql`DELETE FROM label_heads WHERE label = ${label}`.pipe(
+            Effect.asVoid,
+            wrap("clear a label's heads"),
+          ),
+        clearLabelHead: (pr, label) =>
+          sql`DELETE FROM label_heads WHERE pr = ${pr} AND label = ${label}`.pipe(
+            Effect.asVoid,
+            wrap("clear label head"),
+          ),
+        labelRows: sql<{
+          pr: number;
+          label: string;
+          head_sha: string;
+          labelled_at: number | null;
+        }>`SELECT
+            pr, label, head_sha, labelled_at FROM label_heads ORDER BY pr, label`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              pr: r.pr as PrNumber,
+              label: r.label,
+              head: r.head_sha,
+              at: Option.fromNullishOr(r.labelled_at),
+            })),
+          ),
+          wrap("read label rows"),
+        ),
         labelHead: (pr, label) =>
           sql<{ head_sha: string }>`SELECT head_sha FROM label_heads
             WHERE pr = ${pr} AND label = ${label}`.pipe(

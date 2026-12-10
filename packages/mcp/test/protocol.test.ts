@@ -186,6 +186,9 @@ describe("a tool says what went wrong", () => {
           text: "No tool merge_now.",
           meta: { status: 400 },
         });
+        // A tool's name, exactly: no case folded, no space trimmed.
+        expect((yield* call("LIST_QUEUE", { workspace: 1 })).text).toBe("No tool LIST_QUEUE.");
+        expect((yield* call(" list_queue", { workspace: 1 })).text).toBe("No tool  list_queue.");
         expect((yield* call("queue_pull", { repo: "acme/app" })).text).toBe(
           "Bad arguments: missing field `number`.",
         );
@@ -289,6 +292,10 @@ describe("a tool says what went wrong", () => {
           repos: ({ params }) =>
             Effect.gen(function* () {
               const caller = yield* CurrentCaller;
+              // A number past what JavaScript holds is no workspace: "no such".
+              if (typeof params.id !== "number") {
+                return yield* new Errors.NotFound({ message: "no such workspace" });
+              }
               return yield* caller.workspace(params.id).pipe(
                 Effect.as([]),
                 Effect.catch((e) => Effect.flatMap(Errors.fromAuth(e, 0), Effect.fail)),

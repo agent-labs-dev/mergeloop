@@ -8,13 +8,15 @@
 // call are derived from `RoutesApi`, and a call is its route, run in this process as the caller.
 import { toolsOf } from "@mergeloop/api";
 import * as Errors from "@mergeloop/api/errors";
-import { HandlersLive, McpHandlers, notImplemented } from "@mergeloop/api/handlers";
+import { HandlersLive, McpHandlers, notImplemented, ToolCall } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import {
   Auth,
   AuthConfig,
   type AuthError,
   type Caller,
+  CallerMiddleware,
+  percentEncode,
   refusalReply,
   toResponse,
 } from "@mergeloop/auth";
@@ -67,9 +69,61 @@ interface GroupService {
 
 const GROUPS = Object.values(RoutesApi.groups as unknown as Record<string, HttpApiGroup.Top>);
 
-/** The endpoint's group: by identity, as the table holds it. */
-const groupOf = (endpoint: HttpApiEndpoint.Top): HttpApiGroup.Top | undefined =>
-  GROUPS.find((g) => Object.values(g.endpoints).includes(endpoint));
+/**
+ * Each endpoint's own route, from the group services `HttpApiBuilder.group` left in `context`:
+ * Effect keeps a group's handlers and routes as two lists in one order, which is its internals'
+ * business, so they are used only where everything that ties a route to its endpoint holds: the
+ * lists the same length; each route the method and path of the endpoint at its place; each
+ * endpoint the table's own, under its own name, once; no method and path twice. A group where
+ * anything does not hold has no routes here, and each call of it answers 404: never another
+ * route. (`serve` checks again, inside the route, that the route was built from the endpoint.)
+ */
+export const ownRoutes = (
+  context: Context.Context<never>,
+): ReadonlyMap<HttpApiEndpoint.Top, HttpRouter.Route<unknown, unknown>> => {
+  const own = new Map<HttpApiEndpoint.Top, HttpRouter.Route<unknown, unknown>>();
+  for (const group of GROUPS) {
+    const service = context.mapUnsafe.get(group.key) as GroupService | undefined;
+    if (service === undefined) continue;
+    const entries = [...service.handlers.entries()];
+    if (entries.length !== service.routes.length) continue;
+    const pairs = new Map<HttpApiEndpoint.Top, HttpRouter.Route<unknown, unknown>>();
+    const seen = new Set<string>();
+    const holds = entries.every(([name, { endpoint }], i) => {
+      const route = service.routes[i];
+      const key = `${endpoint.method} ${endpoint.path}`;
+      const ok =
+        route !== undefined &&
+        name === endpoint.identifier &&
+        group.endpoints[name] === endpoint &&
+        route.method === endpoint.method &&
+        route.path === endpoint.path &&
+        Option.isNone(route.prefix) &&
+        !seen.has(key) &&
+        !pairs.has(endpoint);
+      seen.add(key);
+      if (ok) pairs.set(endpoint, route);
+      return ok;
+    });
+    if (holds) for (const [endpoint, route] of pairs) own.set(endpoint, route);
+  }
+  return own;
+};
+
+/**
+ * The URL a tool call's arguments make, for display alone: each path parameter and query value
+ * percent-encoded, dots too, so no reader takes a segment for `.` or `..`.
+ */
+export const displayUrl = (input: RouteInput): string => {
+  const encode = (v: string) => percentEncode(v).replace(/\./g, "%2E");
+  const path = input.endpoint.path.replace(/:(\w+)/g, (_, p: string) =>
+    encode(input.params[p] ?? ""),
+  );
+  const query = Object.entries(input.query)
+    .map(([k, v]) => `${encode(k)}=${encode(v)}`)
+    .join("&");
+  return query === "" ? path : `${path}?${query}`;
+};
 
 /** The Rust's `oneshot` of a route that is not there: a 404 with nothing in it. */
 const NOT_FOUND: RouteAnswer = { status: 404, text: "", refusal: undefined, retryAfter: undefined };
@@ -94,27 +148,16 @@ export class Dispatch extends Context.Service<
       Dispatch,
       Effect.gen(function* () {
         const context = yield* Layer.build(handlers);
-        const routeOf = (endpoint: HttpApiEndpoint.Top) => {
-          const group = groupOf(endpoint);
-          if (group === undefined) return undefined;
-          // As `HttpApiBuilder.layer` finds a group's routes: by the group's key.
-          const service = context.mapUnsafe.get(group.key) as GroupService | undefined;
-          if (service === undefined) return undefined;
-          const index = [...service.handlers.keys()].indexOf(endpoint.identifier);
-          const route = service.routes[index];
-          // The route is this endpoint's own: built from it, for its method.
-          return service.handlers.get(endpoint.identifier)?.endpoint === endpoint &&
-            route?.method === endpoint.method
-            ? route
-            : undefined;
-        };
+        const routes = ownRoutes(context);
         return Dispatch.of({
           call: (input) =>
             Effect.gen(function* () {
-              const route = routeOf(input.endpoint);
+              const route = routes.get(input.endpoint);
               if (route === undefined) return NOT_FOUND;
               let refusal: Errors.Refusal | undefined;
               const headers: Record<string, string> = { authorization: input.authorization };
+              // Made for the endpoint's own path; its URL then set, unparsed, to the one the
+              // arguments make, for display: nothing routes it.
               let client = HttpClientRequest.make(input.endpoint.method as "GET")(
                 `http://mergeloop${input.endpoint.path}`,
                 { headers },
@@ -122,10 +165,13 @@ export class Dispatch extends Context.Service<
               if (input.body !== undefined) {
                 client = HttpClientRequest.bodyText(client, input.body, "application/json");
               }
+              const url = displayUrl(input);
+              const request = HttpServerRequest.fromClientRequest(client).modify({ url });
               const response = yield* route.handler.pipe(
+                Effect.provideService(HttpServerRequest.HttpServerRequest, request),
                 Effect.provideService(
-                  HttpServerRequest.HttpServerRequest,
-                  HttpServerRequest.fromClientRequest(client),
+                  ToolCall,
+                  ToolCall.of({ tool: input.tool, endpoint: input.endpoint, url }),
                 ),
                 Effect.provideService(HttpServerRequest.ParsedSearchParams, input.query),
                 Effect.provideService(HttpRouter.RouteContext, { params: input.params, route }),
@@ -197,6 +243,18 @@ export class McpAuth extends Context.Service<
   );
 }
 
+/**
+ * Who calls, as one thing: the route's caller (`CallerMiddleware`) and MCP's bearer (`McpAuth`),
+ * which must come from the same sessions, so a Worker swaps both or neither.
+ */
+export type Callers = CallerMiddleware | McpAuth;
+
+/** Both, from `@mergeloop/auth`: what a Worker with sessions provides. */
+export const callersFromAuth: Layer.Layer<Callers, never, Auth | AuthConfig> = Layer.mergeAll(
+  CallerMiddleware.layer,
+  McpAuth.layer,
+);
+
 /** Options of the server: what `initialize` says of it. */
 export interface McpOptions {
   /** `serverInfo.version`: the Rust says its crate's, `0.1.0`. */
@@ -261,7 +319,10 @@ export const make = (options: McpOptions) =>
         if (!Errors.isJsonContentType(request.headers["content-type"])) {
           return text(415, Errors.JSON_CONTENT_TYPE);
         }
-        const raw = yield* Effect.orDie(request.text);
+        // Buffered as axum buffers it, up to the route's limit (`BodyLimit`): past it, a 413.
+        const read = yield* Effect.result(Errors.bodyText(request));
+        if (read._tag === "Failure") return Errors.toResponse(read.failure);
+        const raw = read.success;
         let message: unknown;
         try {
           message = JSON.parse(raw);

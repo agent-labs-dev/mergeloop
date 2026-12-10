@@ -33,6 +33,8 @@ const isObject = (u: unknown): u is Record<string, unknown> =>
  * router: `Dispatch` runs this endpoint, and only it, with exactly these.
  */
 export interface RouteInput {
+  /** The tool the call is of. */
+  readonly tool: string;
   readonly endpoint: HttpApiEndpoint.Top;
   readonly params: Readonly<Record<string, string>>;
   readonly query: Readonly<Record<string, string>>;
@@ -99,11 +101,11 @@ export const toolRequest = (
     if (endpoint.method === "GET") {
       const query: Record<string, string> = {};
       for (const k of keysOf(Object.fromEntries(args))) query[k] = yield* scalar(k, args.get(k));
-      return { endpoint, params, query, body: undefined, authorization };
+      return { tool: tool.name, endpoint, params, query, body: undefined, authorization };
     }
     const body =
       tool.body === undefined ? Object.fromEntries(args) : (args.get(tool.body.name) ?? null);
-    return { endpoint, params, query: {}, body: stringify(body), authorization };
+    return { tool: tool.name, endpoint, params, query: {}, body: stringify(body), authorization };
   });
 
 const U64_MAX = 18_446_744_073_709_551_615n;

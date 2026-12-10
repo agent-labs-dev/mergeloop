@@ -107,7 +107,36 @@ export const installDestination = (
     Option.fromNullishOr(parseU64(v)),
   );
   const found = installations.find((i) => Option.isSome(id) && i.id === id.value);
-  return found === undefined ? "/" : `/${percentEncode(found.account)}/repos`;
+  // An account GitHub names empty would make `//repos`, a URL of another site.
+  return found === undefined || found.account === ""
+    ? "/"
+    : `/${percentEncode(found.account)}/repos`;
+};
+
+/**
+ * What of GitHub's `error` the callback passes on: an OAuth error code (RFC 6749 4.1.2.1 names
+ * them, as `access_denied`), 1 to 64 lowercase letters and underscores. Anything else is said to
+ * be an error GitHub did not name: the query is not ours to repeat.
+ */
+export const oauthErrorCode = (error: string): string =>
+  /^[a-z_]{1,64}$/.test(error) ? error : "an error GitHub did not name";
+
+/**
+ * The PKCE verifier of the browser's own sign-in, if the callback's `state` is that sign-in's:
+ * `undefined` otherwise. GitHub sends the state back on an error too.
+ */
+const ownSignIn = (
+  headers: Headers,
+  state: string | undefined,
+): { readonly verifier: string } | { readonly refused: string } => {
+  const started = readCookie(headers, OAUTH_COOKIE);
+  const dot = Option.isSome(started) ? started.value.indexOf(".") : -1;
+  if (Option.isNone(started) || dot < 0) {
+    return { refused: "this sign-in link expired, or started in another browser: try again" };
+  }
+  return state !== undefined && constantTimeEqual(started.value.slice(0, dot), state)
+    ? { verifier: started.value.slice(dot + 1) }
+    : { refused: "this sign-in started in another browser: try again" };
 };
 
 /**
@@ -125,24 +154,22 @@ export const loginCallback = (
   if ("duplicate" in q) {
     return Effect.succeed(refusalReply(badQuery(`duplicate field \`${q.duplicate}\``), now));
   }
+  // Differs on purpose: the state is checked first, always. Any page can send a signed-in
+  // visitor here; until the state is their own sign-in's, nothing of the query is acted on,
+  // shown or sent on, and no cookie is touched. The Rust acted on `error` before the state.
+  const own = ownSignIn(headers, q.state);
+  if ("refused" in own) return failed(bounce(own.refused), now);
+  const verifier = own.verifier;
   const secure = secureCookies(d.config.publicUrl);
   // Anyone who can plant a cookie can plant this one: its code still waits on the consent page,
   // which names the site it would go to.
   const mcp = Option.flatMap(readCookie(headers, MCP_COOKIE), clientOfCookie);
   const result = Effect.gen(function* () {
-    if (q.error !== undefined) return yield* bounce(`GitHub sign-in failed: ${q.error}`);
+    if (q.error !== undefined) {
+      return yield* bounce(`GitHub sign-in failed: ${oauthErrorCode(q.error)}`);
+    }
     const code = q.code;
-    const state = q.state;
-    if (code === undefined || state === undefined) return yield* bounce("GitHub sign-in failed");
-    const started = readCookie(headers, OAUTH_COOKIE);
-    const dot = Option.isSome(started) ? started.value.indexOf(".") : -1;
-    if (Option.isNone(started) || dot < 0) {
-      return yield* bounce("this sign-in link expired, or started in another browser: try again");
-    }
-    const verifier = started.value.slice(dot + 1);
-    if (!constantTimeEqual(started.value.slice(0, dot), state)) {
-      return yield* bounce("this sign-in started in another browser: try again");
-    }
+    if (code === undefined) return yield* bounce("GitHub sign-in failed");
     const creds = yield* appCredentials(d);
     if (Option.isNone(creds)) return yield* bounce("no GitHub App yet");
     const nowSecs = Math.floor(now / 1000);

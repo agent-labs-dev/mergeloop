@@ -57,7 +57,8 @@ export class AuthConfig extends Context.Service<
     Layer.succeed(
       AuthConfig,
       AuthConfig.of({
-        publicUrl: options.publicUrl,
+        // As the Rust trims it: `https://host/` would make `https://host//auth/callback`.
+        publicUrl: options.publicUrl.replace(/\/+$/, ""),
         hostedApp: Option.fromNullishOr(options.hostedApp),
         analytics: Option.fromNullishOr(options.analytics),
         pricing: Option.fromNullishOr(options.pricing),

@@ -274,4 +274,45 @@ describe("Sessions", () => {
       expect(yield* s.session("a", 0)).toEqual(Option.none());
     }).pipe(Effect.provide(Services)),
   );
+
+  it.effect("aSessionIsDeletedForItsSealOnlyWhileItStillHoldsThatSeal", () =>
+    Effect.gen(function* () {
+      const s = yield* Sessions;
+      const user = (
+        github: Option.Option<{ nonce: Uint8Array; ciphertext: Uint8Array }>,
+      ): Session => ({
+        kind: { _tag: "User", login: "ada", avatarUrl: "", installations: [1] },
+        expiresAt: 1_000_000,
+        checkedAt: 0,
+        github,
+      });
+      const first = { nonce: Uint8Array.of(1, 2), ciphertext: Uint8Array.of(3, 4) };
+      const winner = { nonce: Uint8Array.of(9, 2), ciphertext: Uint8Array.of(3, 4) };
+      yield* s.create("a", user(Option.some(first)));
+      // Another holder wrote its seal: the one given is no longer there, and nothing goes.
+      yield* s.update("a", user(Option.some(winner)));
+      expect(yield* s.deleteIfSealed("a", Option.some(first))).toBe(false);
+      expect(Option.isSome(yield* s.session("a", 0))).toBe(true);
+      // A seal that differs in its ciphertext alone is another seal.
+      expect(
+        yield* s.deleteIfSealed(
+          "a",
+          Option.some({ nonce: winner.nonce, ciphertext: Uint8Array.of(3, 5) }),
+        ),
+      ).toBe(false);
+      expect(yield* s.deleteIfSealed("a", Option.none())).toBe(false);
+      // The seal it holds: gone, once.
+      expect(yield* s.deleteIfSealed("a", Option.some(winner))).toBe(true);
+      expect(yield* s.session("a", 0)).toEqual(Option.none());
+      expect(yield* s.deleteIfSealed("a", Option.some(winner))).toBe(false);
+      // A session without a token, for none.
+      yield* s.create("b", user(Option.none()));
+      expect(yield* s.deleteIfSealed("b", Option.some(first))).toBe(false);
+      expect(yield* s.deleteIfSealed("b", Option.none())).toBe(true);
+      // Another session's seal deletes nothing of this one's.
+      yield* s.create("c", user(Option.some(first)));
+      expect(yield* s.deleteIfSealed("d", Option.some(first))).toBe(false);
+      expect(Option.isSome(yield* s.session("c", 0))).toBe(true);
+    }).pipe(Effect.provide(Services)),
+  );
 });

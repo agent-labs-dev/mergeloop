@@ -207,6 +207,15 @@ export class Sessions extends Context.Service<
     ) => Effect.Effect<Option.Option<Session>, StoreError>;
     readonly delete: (tokenHash: string) => Effect.Effect<void, StoreError>;
     /**
+     * Deletes the session only while it still holds `github`, byte for byte (`None`: no token),
+     * in one conditional statement: whether it deleted. A check refused a token, and another may
+     * have replaced it meanwhile: only the token refused ends the session.
+     */
+    readonly deleteIfSealed: (
+      tokenHash: string,
+      github: Option.Option<Sealed>,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
      * Deletes up to `limit` sessions expired by `now`, and up to `limit` codes and consents nobody
      * took in time with their sessions, in one batch. Call again while `remaining` is not 0.
      */
@@ -330,6 +339,20 @@ export class Sessions extends Context.Service<
           sql`DELETE FROM sessions WHERE token_hash = ${tokenHash}`.pipe(
             Effect.asVoid,
             wrap("delete session"),
+          ),
+        deleteIfSealed: (tokenHash, sealed) =>
+          Option.match(sealed, {
+            onNone: () => sql<{ token_hash: string }>`DELETE FROM sessions
+              WHERE token_hash = ${tokenHash} AND github_nonce IS NULL
+                AND github_ciphertext IS NULL
+              RETURNING token_hash`,
+            onSome: (g) => sql<{ token_hash: string }>`DELETE FROM sessions
+              WHERE token_hash = ${tokenHash} AND github_nonce = ${g.nonce}
+                AND github_ciphertext = ${g.ciphertext}
+              RETURNING token_hash`,
+          }).pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete session if sealed"),
           ),
         deleteExpired: (now, limit) =>
           Effect.gen(function* () {

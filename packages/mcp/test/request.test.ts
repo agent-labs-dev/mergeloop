@@ -141,6 +141,9 @@ describe("in a tool call, a handler sees it is one", () => {
           Option.some({ tool: "list_events", url: "/api/w/1/events?pr=7&repo=o%2Fr" }),
         );
         expect(call?.rawBody).toBe("");
+        // A GET carries no body, so says no content type.
+        expect(call?.seen.headers["content-type"]).toBeUndefined();
+        expect(call?.seen.method).toBe("GET");
       }),
     );
   });

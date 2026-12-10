@@ -137,3 +137,67 @@ rerun. No equivalent.
 | 36  | `Http.ts`    | no caller a 403                | killed (server)                            |
 | 37  | `Http.ts`    | public URL untrimmed           | survived → killed by the test added for it |
 | 38  | `Errors.ts`  | +json not normalized           | killed (mcp)                               |
+
+# Round 3
+
+35 mutants of what round 3 changed: the guard's every check, the tool call's mark and request,
+`serve`'s check, `mime`'s parse, the form's prefix, the content types handed the decoder, the body
+limit, `OutOfRange`, the dev installation, the public URL, and the drift check. Each run against
+`@mergeloop/mcp`, `@mergeloop/api` and `@mergeloop/server` (unit). First pass: 28 killed, 7
+survived. Five were missing tests, written (a handler under a twin endpoint, a route under a
+prefix, a route built for one endpoint in another's place, a GET's content type, `OutOfRange`
+in the typed client) and killed on rerun. Two are equivalent.
+
+| #   | File           | Mutant                                  | Outcome                                    |
+| --- | -------------- | --------------------------------------- | ------------------------------------------ |
+| 1   | `Server.ts`    | guard: lengths unchecked                | killed (mcp)                               |
+| 2   | `Server.ts`    | guard: method unchecked                 | killed (mcp)                               |
+| 3   | `Server.ts`    | guard: path unchecked                   | killed (mcp)                               |
+| 4   | `Server.ts`    | guard: handler's name unchecked         | survived: equivalent (below)               |
+| 5   | `Server.ts`    | guard: endpoint not the table's         | survived → killed by the test added for it |
+| 6   | `Server.ts`    | guard: prefix unchecked                 | survived → killed by the test added for it |
+| 7   | `Server.ts`    | guard: duplicates unchecked             | survived: equivalent (below)               |
+| 8   | `Server.ts`    | guard: a broken group's good pairs kept | killed (mcp)                               |
+| 9   | `Server.ts`    | display URL keeps dots                  | killed (mcp)                               |
+| 10  | `Server.ts`    | request URL the template                | killed (mcp)                               |
+| 11  | `Server.ts`    | a body on a GET                         | survived → killed by the test added for it |
+| 12  | `Server.ts`    | catchCause removed                      | killed (mcp)                               |
+| 13  | `Handlers.ts`  | serve: the call's endpoint unchecked    | killed (mcp)                               |
+| 14  | `Handlers.ts`  | serve: the route's endpoint unchecked   | survived → killed by the test added for it |
+| 15  | `Handlers.ts`  | serve: no check                         | killed (mcp)                               |
+| 16  | `Call.ts`      | mark: no tool name                      | killed (mcp)                               |
+| 17  | `Errors.ts`    | mime: + first in the subtype a suffix   | killed (mcp)                               |
+| 18  | `Errors.ts`    | mime: parameters unchecked              | killed (mcp)                               |
+| 19  | `Errors.ts`    | mime: case kept                         | killed (mcp)                               |
+| 20  | `Errors.ts`    | form: exact type                        | killed (mcp)                               |
+| 21  | `Errors.ts`    | form: type not normalised               | killed (mcp)                               |
+| 22  | `Errors.ts`    | json: type not normalised               | killed (mcp)                               |
+| 23  | `Errors.ts`    | too large a defect                      | killed (mcp)                               |
+| 24  | `Errors.ts`    | limit 4 MiB                             | killed (mcp)                               |
+| 25  | `Errors.ts`    | route's own limit ignored               | killed (mcp)                               |
+| 26  | `Wire.ts`      | no negative carry                       | killed (mcp)                               |
+| 27  | `Wire.ts`      | OutOfRange written as 0                 | survived → killed by the test added for it |
+| 28  | `Wire.ts`      | bool takes 1 and 0                      | killed (mcp)                               |
+| 29  | `Dev.ts`       | dev installation takes +                | killed (server)                            |
+| 30  | `Listing.ts`   | OutOfRange an argument type             | killed (mcp)                               |
+| 31  | `PublicUrl.ts` | public URL defaults everywhere          | killed (server)                            |
+| 32  | `PublicUrl.ts` | public URL untrimmed                    | killed (server)                            |
+| 33  | `views.ts`     | drift: a core type not hashed           | killed (api)                               |
+| 34  | `views.ts`     | drift: multi-line attributes not joined | killed (api)                               |
+| 35  | `views.ts`     | drift: comments kept                    | killed (api)                               |
+
+## Equivalent
+
+**4, `Server.ts`: the guard does not check a handler's name is its endpoint's identifier.** It
+still checks `group.endpoints[name] === endpoint`: the handler's endpoint is the very one the table
+holds under that name. `HttpApiGroup.add` keys each endpoint by its identifier, so in any group of
+the table `group.endpoints[k].identifier === k`, and the second check implies the first. Only a
+forged table, not a forged service, could tell them apart, and the guard reads the table as given.
+The perturbation that renames a handler (`handler i under another name`) is refused by the second
+check, so no call reaches another route either way.
+
+**7, `Server.ts`: the guard does not refuse a method and path seen twice.** Every endpoint it pairs
+is the table's own, under its own key, and a `Map`'s keys are unique, so no endpoint is paired
+twice. Two distinct endpoints of one group never share a method and path: `HttpApiBuilder.layer`
+refuses to mount such a table, and the Worker mounts this one (`apps/server`'s tests). So the check
+can never be the one that refuses: no input reaches a different outcome.

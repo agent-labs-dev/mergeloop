@@ -770,3 +770,51 @@ describe("review 2: what is sent, and what is held while waiting", () => {
     expect([memory.refusals, unavailable(memory)]).toEqual([0, false]);
   });
 });
+
+describe("a hang-up during admission (review 3, R6)", () => {
+  /** A proxy whose record hears the CLI hang up while it is asked for room. */
+  const hangingUpIn = (waitMs: number) => {
+    const up = upstream("hang");
+    const bodies = new Bodies();
+    const { proxy, memory, record } = proxyOf(opus(), up.fetch, {
+      bodies,
+      caps: { ...CAPS, inFlight: 1, waitMs },
+    });
+    const leaving = new AbortController();
+    let asked = 0;
+    const slow: ModelProxy = {
+      ...proxy,
+      waitStepsMs: [2_000, 2_000],
+      record: {
+        ...record,
+        admit: async (...a) => {
+          const r = await record.admit(...a);
+          if (r._tag === "Wait" && ++asked === 1) leaving.abort();
+          return r;
+        },
+      },
+    };
+    return { slow, memory, bodies, leaving };
+  };
+
+  it("is heard at once, not after a step: its body and its place let go", async () => {
+    const { slow, memory, bodies, leaving } = hangingUpIn(10_000);
+    const first = await handle(slow, request(claude));
+    const started = Date.now();
+    const res = await handle(slow, request(claude, TOKEN, undefined, leaving.signal));
+    expect(res.status).toBe(400);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(bodies.used).toBeLessThanOrEqual(text(claude.body).length);
+    expect(memory.events).toEqual([]);
+    await first.body?.cancel();
+  });
+
+  it("during the last ask records no cap that did not happen", async () => {
+    const { slow, memory, leaving } = hangingUpIn(0);
+    const first = await handle(slow, request(claude));
+    const res = await handle(slow, request(claude, TOKEN, undefined, leaving.signal));
+    expect((await said(res)).error.message).toBe("the request was given up before it was sent");
+    expect(memory.events).toEqual([]);
+    await first.body?.cancel();
+  });
+});

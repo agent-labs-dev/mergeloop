@@ -23,6 +23,8 @@ export const META = {
   results: "results_generation",
   /** The merges of stacks some layers of which are not yet confirmed merged or not: JSON. */
   settling: "merges_settling",
+  /** A merge that waited for the review's rows, at the head it waited at: it waits so once. */
+  mergeWaited: "merge_waited",
 } as const;
 
 /**

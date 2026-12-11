@@ -50,6 +50,8 @@ export class Scripted {
   refuse: "notPorted" | "transient" | undefined = undefined;
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
+  /** How many rebases a run makes before it is taken for a loop. */
+  maxRebases = 5;
 
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
@@ -100,7 +102,8 @@ export class Scripted {
     this.rebases += 1;
     const n = this.rebases;
     const layers = job.layers.map((l) => l.number);
-    if (n > 5) throw new Error(`rebased #${job.number} ${n} times: the job is looping`);
+    if (n > this.maxRebases)
+      throw new Error(`rebased #${job.number} ${n} times: the job is looping`);
     if (this.fail !== undefined) {
       return event({ kind: "RebaseFailed", reason: this.fail, heads: this.gh.fetched(layers) });
     }

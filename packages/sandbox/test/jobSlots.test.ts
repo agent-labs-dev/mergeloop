@@ -340,6 +340,26 @@ describe("JobSlots, attempt after attempt", () => {
   );
 
   it.effect(
+    "a confirmation of attempt 1 does not let attempt 3 evict an attempt 2 that took the key since",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* setup;
+        yield* s.slots.acquire(request("k", 1, 0, 1));
+        const third = yield* Effect.forkChild(s.slots.acquire(request("k", 1, 0, 3)));
+        yield* settleDown;
+        const second = yield* Effect.forkChild(s.slots.acquire(request("k", 1, 0, 2)));
+        yield* settleDown;
+        const [forThird, forSecond] = s.fake.confirms as [Call, Call];
+        expect([forThird.attempt, forSecond.attempt]).toEqual([1, 1]);
+        yield* s.fake.settle(forSecond, "stopped");
+        expect((yield* Fiber.join(second))._tag).toBe("Acquired");
+        yield* s.fake.settle(forThird, "stopped");
+        expect((yield* Fiber.join(third))._tag).toBe("Busy");
+        expect(s.storage.snapshot().get("k")?.attempt).toBe(2);
+      }),
+  );
+
+  it.effect(
     "a confirmation that never comes leaves the earlier lease, and the later one busy",
     () =>
       Effect.gen(function* () {

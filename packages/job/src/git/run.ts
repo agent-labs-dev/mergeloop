@@ -7,10 +7,12 @@
 // `GIT_CONFIG_*` setting, an askpass program or a token. Nothing here takes a credential either:
 // the gate adds the fetch's own on the way out.
 //
-// Its bounds: every git has a timeout and a bound on what it prints, which hold whatever it starts
-// (`child.ts`); and a failure keeps the end of git's message, at most `STDERR_KEPT` bytes of whole
+// Its bounds: every git is a step with a budget of its own (`budget.ts`), its timeout and the
+// bytes it may print on stdout and stderr together, which hold whatever it starts (`child.ts`);
+// what it printed is held only within it; and a failure keeps the end of git's message, at most `STDERR_KEPT` bytes of whole
 // characters with NUL as U+FFFD.
 import { inherited } from "../agent/cli.ts";
+import * as Budget from "../budget.ts";
 import * as Child from "../child.ts";
 
 /** MergeLoop, as the committer of every commit the job makes. */
@@ -82,8 +84,6 @@ export const run = async (
   const timeoutMs = r.timeoutMs ?? TIMEOUT_MS;
   const outputMax = r.outputMax ?? OUTPUT_MAX;
   const out: Array<Buffer> = [];
-  /** What it said, on both pipes: past `outputMax`, it is cut off. */
-  let said = 0;
   const err = Child.held(STDERR_KEPT);
   const ended = await Child.run({
     file: "git",
@@ -97,18 +97,9 @@ export const run = async (
       ...r.env,
     },
     ...(r.input === undefined ? {} : { input: r.input }),
-    timeoutMs,
-    stdout: (chunk) => {
-      said += chunk.length;
-      if (said > outputMax) return false;
-      out.push(chunk);
-      return true;
-    },
-    stderr: (chunk) => {
-      said += chunk.length;
-      err.add(chunk);
-      return said <= outputMax;
-    },
+    budget: Budget.of(command, { bytes: outputMax, entries: 0, ms: timeoutMs }),
+    stdout: (chunk) => out.push(chunk),
+    stderr: (chunk) => err.add(chunk),
   });
   if (ended._tag === "Unstarted") throw new GitFailed(command, "spawn", null, "", ended.message);
   const stderr = err.text();

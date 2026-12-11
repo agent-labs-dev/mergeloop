@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import * as Group from "../../src/agent/group.ts";
+import * as Budget from "../../src/budget.ts";
 import * as Child from "../../src/child.ts";
 import * as Git from "../../src/git/run.ts";
 
@@ -281,12 +282,11 @@ describe("a bound is a bound, whatever git started does", () => {
       args: ["-c", writer],
       cwd: dir(),
       env: { PATH: process.env.PATH ?? "" },
-      timeoutMs: 300,
+      budget: Budget.of("sh", { bytes: Number.MAX_SAFE_INTEGER, entries: 0, ms: 300 }),
       stdout: () => {
         if (answered) after++;
-        return true;
       },
-      stderr: () => true,
+      stderr: () => {},
     });
     answered = true;
     using _ = escaped(pidFile);
@@ -294,6 +294,44 @@ describe("a bound is a bound, whatever git started does", () => {
     await new Promise((done) => setTimeout(done, 400));
     expect(after).toBe(0);
   });
+
+  it("once cut, reads fewer than DRAIN_MAX + READ_MAX bytes a pipe, however what it started writes", async () => {
+    // Each write size one under and one over a buffer the bytes pass through: a pipe's (16 KiB at
+    // first and 64 KiB on macOS, 64 KiB on Linux), a stream's own (64 KiB), libuv's read (64 KiB),
+    // and the drain's bound.
+    const sizes = [1, 4_095, 4_097, 16_383, 16_385, 65_535, 65_537, 131_071, 131_073];
+    const bound = Child.DRAIN_MAX + Child.READ_MAX;
+    const worst = { one: 0, both: 0 };
+    for (const size of [...sizes, Child.DRAIN_MAX - 1, Child.DRAIN_MAX + 1, 1024 * 1024])
+      for (const pipes of ["out", "err", "both"] as const)
+        for (const why of ["output", "timeout"] as const) {
+          const pidFile = join(dir(), "pid");
+          const to =
+            pipes === "both" ? "$err ? STDOUT : STDERR" : pipes === "out" ? "STDOUT" : "STDERR";
+          const flood = `perl -MPOSIX -e 'POSIX::setsid(); my $b = "x" x ${size}; my $err = fork(); open(my $f, ">", "${pidFile}.tmp"); print $f $$; close $f; rename("${pidFile}.tmp", "${pidFile}") if $err; while (1) { syswrite(${to}, $b) or exit }' & while [ ! -e ${pidFile} ]; do sleep 0.01; done; ${why === "output" ? "exit 0" : "sleep 30"}`;
+          const ended = await Child.run({
+            file: "sh",
+            args: ["-c", flood],
+            cwd: dir(),
+            env: { PATH: process.env.PATH ?? "" },
+            budget: Budget.of("sh", {
+              bytes: why === "output" ? 256 * 1024 : Number.MAX_SAFE_INTEGER,
+              entries: 0,
+              ms: why === "output" ? 30_000 : 300,
+            }),
+            stdout: () => {},
+            stderr: () => {},
+          });
+          using _ = escaped(pidFile);
+          const at = `${size} bytes a write, ${pipes}, ${why}`;
+          if (ended._tag !== "Cut") throw new Error(`not cut: ${at}`);
+          const after = ended.read - ended.before;
+          expect(after, at).toBeLessThan((pipes === "both" ? 2 : 1) * bound);
+          if (pipes === "both") worst.both = Math.max(worst.both, after);
+          else worst.one = Math.max(worst.one, after);
+        }
+    console.log(`once cut, read at most: ${worst.one} B one pipe, ${worst.both} B both`);
+  }, 120_000);
 
   it("once cut, calls no callback and reads a stated bound, though what it started floods both pipes", async () => {
     for (const why of ["output", "timeout"] as const) {
@@ -304,27 +342,30 @@ describe("a bound is a bound, whatever git started does", () => {
       let taken = 0;
       const take = (chunk: Buffer) => {
         taken += chunk.length;
-        // The output bound: the first chunk past 1 MiB says stop.
-        return why !== "output" || taken <= 1024 * 1024;
       };
       const ended = await Child.run({
         file: "sh",
         args: ["-c", flood],
         cwd: dir(),
         env: { PATH: process.env.PATH ?? "" },
-        timeoutMs: why === "output" ? 30_000 : 300,
+        // The output bound: 1 MiB.
+        budget: Budget.of("sh", {
+          bytes: why === "output" ? 1024 * 1024 : Number.MAX_SAFE_INTEGER,
+          entries: 0,
+          ms: why === "output" ? 30_000 : 300,
+        }),
         stdout: take,
         stderr: take,
       });
       using _ = escaped(pidFile);
       if (ended._tag !== "Cut") throw new Error("not cut");
       expect(ended).toMatchObject({ why, left: "held" });
-      // Every byte read before the cut was taken, and none after: no callback once cut.
+      // Every byte read before the cut was taken, and none after: no callback once cut; and
+      // none past the budget.
       expect(taken, why).toBe(ended.before);
-      // Two pipes, each giving at most 2 * (DRAIN_MAX + READ_MAX) once cut.
-      expect(ended.read - ended.before, why).toBeLessThanOrEqual(
-        4 * (Child.DRAIN_MAX + Child.READ_MAX),
-      );
+      if (why === "output") expect(taken).toBeLessThanOrEqual(1024 * 1024);
+      // Two pipes, each giving fewer than DRAIN_MAX + READ_MAX once cut.
+      expect(ended.read - ended.before, why).toBeLessThan(2 * (Child.DRAIN_MAX + Child.READ_MAX));
     }
   });
 
@@ -345,11 +386,13 @@ describe("a bound is a bound, whatever git started does", () => {
     // A process of its own runs it, so the measure is when that process can exit.
     const probe = join(dir(), "probe.ts");
     const child = new URL("../../src/child.ts", import.meta.url).pathname;
+    const budget = new URL("../../src/budget.ts", import.meta.url).pathname;
     writeFileSync(
       probe,
       `import * as Child from ${JSON.stringify(child)};
 const t0 = performance.now();
-const ended = await Child.run({ file: "sh", args: ["-c", "sleep 30"], cwd: "/tmp", env: { PATH: process.env.PATH ?? "" }, timeoutMs: 100, stdout: () => true, stderr: () => true });
+import * as Budget from ${JSON.stringify(budget)};
+const ended = await Child.run({ file: "sh", args: ["-c", "sleep 30"], cwd: "/tmp", env: { PATH: process.env.PATH ?? "" }, budget: Budget.of("sh", { bytes: 1, entries: 0, ms: 100 }), stdout: () => {}, stderr: () => {} });
 const at = performance.now() - t0;
 process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: performance.now() - t0 - at })));`,
     );
@@ -408,7 +451,7 @@ describe("git's message: its end, at most STDERR_KEPT bytes of whole characters"
     expect(await said("printf 'a\\342\\202Ab\\377'")).toBe("a\uFFFDAb\uFFFD");
   });
 
-  // Differs from the Rust on purpose: it keeps all of git's stderr, and a NUL in it.
+  // Keeps at most STDERR_KEPT bytes of stderr, with NUL as U+FFFD.
   it("keeps NULs as U+FFFD and still no more than its bound", async () => {
     const s = await said(`head -c ${Git.STDERR_KEPT} /dev/zero`);
     expect(bytes(s)).toBeLessThanOrEqual(Git.STDERR_KEPT);

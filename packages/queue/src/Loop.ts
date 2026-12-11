@@ -27,8 +27,7 @@
 // Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
 // comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
 // (`laneFailed`):
-// - A job's checks, until rewrite/ts-queue-08-checks, and its merge, until
-//   rewrite/ts-queue-09-merge.
+// - A job's merge, until rewrite/ts-queue-09-merge.
 // - Fixes: a PR whose required checks failed, with fixes left (`fix_ci`), gets a sandbox job whose
 //   agent commits a fix on its head; then its checks are waited for again.
 // - Reruns: GitHub Actions runs a failure's failed jobs once more before any fix.
@@ -1495,8 +1494,7 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       case "Rebasing":
         return yield* rebasing(c, now);
       case "AwaitingChecks":
-        // rewrite/ts-queue-08-checks replaces this.
-        return yield* new NotPorted({ feature: "checks", where: "a job's checks" });
+        return yield* awaitingChecks(c, now, phase.base);
       case "Merging":
         // rewrite/ts-queue-09-merge replaces this.
         return yield* new NotPorted({ feature: "merges", where: "a job's merge" });
@@ -1654,6 +1652,272 @@ const afterSandbox = (
       for (const n of prs) comment(c.p, n, `Rebased to ${event.head}. Waiting for checks.`);
     }
     return yield* step(c, Option.none(), event);
+  });
+
+/** Rust's `checks_verdict`. */
+const checksVerdict = (
+  c: Ctx,
+  head: string,
+  publishedAt: number,
+  rechecking: ReadonlyArray<string>,
+): Effect.Effect<
+  {
+    readonly verdict: readonly [Checks.CheckState, ReadonlyArray<string>];
+    readonly unreported: ReadonlyArray<string>;
+    readonly reruns: ReadonlyArray<number>;
+  },
+  GitHubError,
+  GitHub
+> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const required = [...(yield* gh.branchRules(c.repo, c.trunk)).checks];
+    const noneRequired = required.length === 0;
+    const checks = yield* gh.checks(c.repo, head);
+    // A recheck counts only if what failed ran again: CI may skip a commit that changes nothing.
+    if (rechecking.length > 0) {
+      if (noneRequired) required.push(...checks.byName.keys());
+      for (const name of rechecking) if (!required.includes(name)) required.push(name);
+    }
+    const skipped = rechecking.filter((n) => checks.skipped.has(n));
+    let verdict: readonly [Checks.CheckState, ReadonlyArray<string>] = Checks.verdict(
+      checks,
+      required,
+    );
+    if (verdict[0] === "Passed" && noneRequired && c.p.now - publishedAt < ms(NO_CHECKS_GRACE)) {
+      verdict = ["Pending", []];
+    } else if (verdict[0] === "Passed" && skipped.length > 0) {
+      verdict = ["Failed", skipped];
+    }
+    const judged =
+      verdict[0] === "Failed"
+        ? Option.some(verdict[1])
+        : verdict[0] === "Passed"
+          ? Option.some(required)
+          : Option.none();
+    if (Option.isSome(judged)) {
+      const running = Option.isSome(checks.workflowsRunning)
+        ? checks.workflowsRunning.value
+        : yield* gh.workflowsRunning(c.repo, head);
+      if (running && Checks.rerunning(yield* gh.checkListing(c.repo, head), judged.value)) {
+        verdict = ["Pending", verdict[1]];
+      }
+    }
+    let unreported = Checks.unreported(checks, required);
+    // A workflow run queued behind its concurrency group has no check runs yet.
+    if (
+      unreported.length > 0 &&
+      Option.isNone(checks.workflowsRunning) &&
+      (yield* gh.workflowsRunning(c.repo, head))
+    ) {
+      unreported = [];
+    }
+    const reruns =
+      verdict[0] === "Failed"
+        ? [
+            ...new Set(
+              verdict[1].flatMap((n) => Option.toArray(Option.fromNullishOr(checks.reruns.get(n)))),
+            ),
+          ].sort((a, b) => a - b)
+        : [];
+    return { verdict, unreported, reruns };
+  });
+
+const awaitingChecks = (
+  c: Ctx,
+  now: Unit,
+  base: string,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    const trunk = yield* gh.branchSha(c.repo, c.trunk);
+    // The refs, not `headRefOid`: the PR lags behind our own publish for a few seconds.
+    const branch = yield* branchHeads(c.repo, now.layers);
+    if (branch.join("\n") !== c.run.heads.join("\n")) {
+      recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
+      // The rebase that follows judges the author's head, not the one published.
+      const heads = yield* branchHeads(c.repo, now.layers);
+      c.run = { ...c.run, heads };
+      return yield* step(c, Option.some(now), { kind: "HeadMoved" });
+    }
+    if (trunk !== base) {
+      recordAll(c.p, prs, "base-moved", "the trunk moved outside the queue");
+      return yield* step(c, Option.some(now), { kind: "BaseMoved" });
+    }
+    const heads = c.run.heads;
+    // GitHub merges a stack only when every layer's required checks passed.
+    let state: Checks.CheckState = "Passed";
+    let names: Array<string> = [];
+    let reruns: ReadonlyArray<number> = [];
+    let failing = c.run.failing;
+    const silent: Array<readonly [string, string]> = [];
+    const recheck = Lane.recheck(c.lane, now.number);
+    for (const [i, head] of heads.entries()) {
+      const again = Option.match(
+        Option.filter(recheck, ([rechecked]) => rechecked === head),
+        { onNone: () => [], onSome: ([, names]) => names },
+      );
+      const checks = yield* checksVerdict(c, head, c.run.publishedAt, again);
+      for (const n of checks.unreported) silent.push([head, n]);
+      const [s, ns] = checks.verdict;
+      if (s === "Failed") {
+        failing = i;
+        // Flakes off: no rerun was refused, as none was asked for.
+        reruns = checks.reruns;
+        state = "Failed";
+        names = [...ns];
+        break;
+      }
+      if (s === "Pending") {
+        state = "Pending";
+        names.push(...ns);
+      }
+    }
+    c.run = { ...c.run, failing };
+    // Rust's `Unreported::missing`: each (head, check)'s clock, from no earlier than the publish.
+    const clocks = c.run.unreported.filter(([h, n]) =>
+      silent.some(([sh, sn]) => sh === h && sn === n),
+    );
+    const missing: Array<readonly [string, string]> = [];
+    for (const [h, n] of silent) {
+      let clock = clocks.find(([ch, cn]) => ch === h && cn === n);
+      if (clock === undefined) {
+        clock = [h, n, c.p.now];
+        clocks.push(clock);
+      }
+      const since = Math.max(clock[2], c.run.publishedAt);
+      if (
+        c.p.now - since >= ms(Job.CHECKS_MISSING_FOR) &&
+        !missing.some(([mh, mn]) => mh === h && mn === n)
+      ) {
+        missing.push([h, n]);
+      }
+    }
+    c.run = { ...c.run, unreported: clocks };
+    const missingOn = (head: string) => missing.some(([h]) => h === head);
+    const missingNames = [...new Set(missing.map(([, n]) => n))];
+    // Getting ready reads a skipped check as a pass, which a recheck's is not.
+    const rechecking = Option.exists(recheck, ([head]) => heads.includes(head));
+    if (rechecking) reruns = [];
+    switch (state) {
+      case "Passed":
+        // Flakes off: no rerun to report as passed.
+        return yield* step(c, Option.some(now), { kind: "ChecksPassed" });
+      case "Failed":
+        if (!c.run.agent && reruns.length > 0) {
+          return yield* step(c, Option.some(now), {
+            kind: "OnHold",
+            hold: { kind: "prep_checks", waiting: names },
+          });
+        }
+        if (!c.run.agent && !rechecking && Job.canFix(c.job)) {
+          return yield* step(c, Option.some(now), {
+            kind: "OnHold",
+            hold: { kind: "prep_fixing" },
+          });
+        }
+        if (reruns.length > 0) {
+          return yield* step(c, Option.some(now), {
+            kind: "ChecksRerunnable",
+            failed: names,
+            runs: reruns,
+          });
+        }
+        return yield* step(c, Option.some(now), { kind: "ChecksFailed", failed: names });
+      case "Pending": {
+        if (missing.length > 0) {
+          // Checks that never report on a head the PR does not show are not renamed: GitHub did
+          // not follow the push. Only a layer missing its checks is asked.
+          const behind = now.layers.findIndex(
+            (pr, i) => pr.headRefOid !== heads[i] && missingOn(heads[i] ?? ""),
+          );
+          const pr = now.layers[behind];
+          if (pr !== undefined) {
+            const published = heads[behind] ?? "";
+            const judged = now.layers.map((l, i) =>
+              l.number === pr.number ? pr.headRefOid : (heads[i] ?? ""),
+            );
+            return yield* finish(c, Option.some(now), {
+              kind: "ejected",
+              reason: {
+                kind: "HeadNotFollowed",
+                number: pr.number,
+                published,
+                seen: pr.headRefOid,
+              },
+              heads: judged,
+            });
+          }
+          // A layer GitHub moved to its published head, but started no pull_request run on.
+          for (const [i, layer] of now.layers.entries()) {
+            const head = heads[i] ?? "";
+            const before = c.run.unit.layers[i]?.head ?? "";
+            if (
+              before === head ||
+              !missingOn(head) ||
+              Checks.pullRequestRun(yield* gh.checkListing(c.repo, head)) ||
+              !Checks.pullRequestRun(yield* gh.checkListing(c.repo, before))
+            ) {
+              continue;
+            }
+            return yield* finish(c, Option.some(now), {
+              kind: "ejected",
+              reason: {
+                kind: "NoRunStarted",
+                number: layer.number,
+                published: head,
+                checks: missingNames,
+              },
+              heads,
+            });
+          }
+          return yield* step(c, Option.some(now), { kind: "ChecksMissing", names: missingNames });
+        }
+        if (c.p.now - c.run.publishedAt >= ms(Job.CHECKS_TIMEOUT)) {
+          return yield* step(c, Option.some(now), { kind: "ChecksTimedOut", names });
+        }
+        const more = yield* syncWhileRunning(c);
+        return save(c, { waiting: { kind: "poll" } }, more ? c.p.now : c.p.now + ms(CHECKS_POLL));
+      }
+    }
+  });
+
+/**
+ * Rust's `SyncWhileRunning::poll`: once a poll while the job waits for checks, the lane takes in
+ * the PRs labeled, unlabeled, held or released meanwhile; the job's own entries stay. A sync that
+ * fails leaves the lane as it was, as the Rust's warns. Only this lane: the others are their own
+ * ticks' and runs' to sync, as the lanes are independent.
+ */
+const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, LoopEnv> =>
+  Effect.gen(function* () {
+    const poll = ms((yield* QueueConfig).poll);
+    if (c.p.now - c.run.syncedAt < poll) return false;
+    c.run = { ...c.run, syncedAt: c.p.now };
+    const sp = new Pending(`${c.p.key}/sync`, c.p.now);
+    const synced = yield* bestEffort(
+      Effect.gen(function* () {
+        const found = yield* readRepo(c.repo, sp, false);
+        if (Option.isNone(found)) {
+          return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
+        }
+        const read = found.value;
+        const lane = laneFor(read, c.trunk);
+        const us = unitsInto(read, c.trunk);
+        return Option.some(
+          yield* syncLane(c.repo, read, c.trunk, lane, us, Lane.active(lane), sp, false),
+        );
+      }),
+      Option.none(),
+      "could not sync the lane while a job runs",
+    );
+    if (Option.isNone(synced)) return false;
+    const [lane, more] = synced.value;
+    c.p.absorb(sp);
+    c.lane = lane;
+    // PRs left to let go: the lane syncs again at its next step, not a poll later.
+    if (more) c.run = { ...c.run, syncedAt: c.p.now - poll };
+    return more;
   });
 
 /**
@@ -1858,8 +2122,6 @@ const keepCheckListings = (
 /** What MergeLoop cannot yet do, for a feature this port has yet to bring. */
 const cannotYet = (feature: string): string => {
   switch (feature) {
-    case "checks":
-      return "wait for a PR's checks";
     case "merges":
       return "merge a PR";
     case "fixes":

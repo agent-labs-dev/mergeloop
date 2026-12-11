@@ -21,8 +21,8 @@ const ticks = (run: Run, n: number) =>
 
 /** The steps not yet ported here, each with how a PR comes to it and what its comment says. */
 const STEPS: ReadonlyArray<[string, (s: State) => void, string]> = [
-  // rewrite/ts-queue-08-checks takes this out.
-  ["Checks", (s) => s.behind.push("pr-1-v0"), "wait for a PR's checks"],
+  // rewrite/ts-queue-09-merge takes this out.
+  ["Merge", () => {}, "merge a PR"],
 ];
 
 describe("a step not yet ported", () => {

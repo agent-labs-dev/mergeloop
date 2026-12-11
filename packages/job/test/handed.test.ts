@@ -440,12 +440,19 @@ describe("what the review found more", () => {
     }
   });
 
-  it("refuses an answer of nothing but space or a BOM, as the job writes none", () => {
-    for (const a of [bytes("   \n\t  "), new Uint8Array([0xef, 0xbb, 0xbf])]) {
+  it("refuses an answer of nothing but whitespace, as the job writes none", () => {
+    for (const a of [bytes("   \n\t  "), bytes("\u0085"), bytes("\u3000\u2028")]) {
       expect(reason(Handed.check(QUESTION, { "result.json": result(), "answer.md": a }))).toBe(
         "answer.md is empty",
       );
     }
+  });
+
+  it("takes a BOM alone as an answer: the Rust's trim keeps it, so its job writes it", () => {
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+    expect(Handed.check(QUESTION, { "result.json": result(), "answer.md": bom })._tag).toBe(
+      "Accepted",
+    );
   });
 });
 
@@ -459,6 +466,8 @@ describe("the files a job hands back, against the Rust's readers", () => {
       .map((l) => JSON.parse(l) as Record<string, string | boolean>);
   const inputs = lines("handed.inputs.jsonl");
   const rust = new Map(lines("handed.rust.jsonl").map((r) => [r.id, r.ok]));
+  /** Whether the Rust's job takes each answer for none: what it would never write. */
+  const empty = new Map(lines("handed.rust.jsonl").map((r) => [r.id, r.empty]));
   const done = bytes('{"outcome":{"type":"done"},"events":[]}');
   const read = (file: string, b: Uint8Array): Handed.Checked<unknown> => {
     if (file === "review.json")
@@ -471,7 +480,7 @@ describe("the files a job hands back, against the Rust's readers", () => {
       : c;
   };
   /** Where this check is stricter than the Rust on purpose: its own bounds. */
-  const BOUND = /is nested past 127 levels|holds a NUL|is empty|has a string past 16384 bytes/;
+  const BOUND = /is nested past 127 levels|holds a NUL|has a string past 16384 bytes/;
 
   it("agree on every one, but where a bound of this check refuses what the Rust takes", () => {
     expect(inputs.length).toBeGreaterThan(200);
@@ -484,6 +493,14 @@ describe("the files a job hands back, against the Rust's readers", () => {
       const ours = read(e.file as string, b);
       const theirs = rust.get(e.id);
       if (theirs === undefined) throw new Error(`no Rust reading of ${e.id}`);
+      // An answer the Rust's job would take for none is refused as empty, and only such a one.
+      if (e.file === "answer.md" && theirs) {
+        if ((reason(ours) === "answer.md is empty") !== empty.get(e.id))
+          differ.push(
+            `${e.id}: Rust ${empty.get(e.id) ? "takes it for none" : "writes it"}, this ${reason(ours)}`,
+          );
+        if (empty.get(e.id)) continue;
+      }
       if ((ours._tag === "Accepted") === theirs) continue;
       if (theirs && BOUND.test(reason(ours))) continue;
       differ.push(`${e.id}: Rust ${theirs ? "reads it" : "refuses it"}, this ${reason(ours)}`);

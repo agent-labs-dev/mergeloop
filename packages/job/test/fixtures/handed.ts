@@ -275,6 +275,76 @@ for (const [label, n] of NUMBERS) {
   );
 }
 
+// The edge of a double's range as serde_json reads it, without `float_roundtrip`: its own
+// arithmetic, not the correctly rounded parse, decides which tokens are out of range. Each on both
+// sides of `f64::MAX`, as a decimal, an exponent and a long integer, negative too; where the Rust
+// buffers a value (a tagged outcome, an untagged `settled`) and where a struct ignores it.
+const MAX_DIGITS =
+  "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368";
+const zeros = (n: number) => "0".repeat(n);
+const EDGE: ReadonlyArray<string> = [
+  "1.7976931348623156e308",
+  "1.7976931348623157e308",
+  "1.7976931348623158e308",
+  "1.7976931348623159e308",
+  "1.797693134862315e308",
+  "1.79769313486231570e308",
+  "1.7976931348623157E+308",
+  "0.17976931348623157e309",
+  "0.17976931348623158e309",
+  "17976931348623156e292",
+  "17976931348623157e292",
+  "17976931348623158e292",
+  `17976931348623156${zeros(292)}`,
+  `17976931348623157${zeros(292)}`,
+  `17976931348623158${zeros(292)}`,
+  `17976931348623157${zeros(292)}.0`,
+  `17976931348623157${zeros(291)}.9`,
+  MAX_DIGITS,
+  `${MAX_DIGITS.slice(0, -1)}9`,
+  `${MAX_DIGITS}0`,
+  "1e308",
+  "1e309",
+  "10e307",
+  "100e307",
+  "1.8e308",
+  "2e308",
+  "18446744073709551615e289",
+  "18446744073709551616e289",
+  "18446744073709551616.1e289",
+  `18446744073709551616${zeros(289)}`,
+  "1e2147483647",
+  "1e2147483648",
+  "0e2147483648",
+  "0.0e99999999999",
+  "1e-2147483648",
+  "1e-2147483649",
+  "1e-400",
+  "4.9e-324",
+  `0.${zeros(400)}1e700`,
+  `0.${zeros(400)}1e800`,
+  "0e400",
+  "0.0e400",
+  `1e${"9".repeat(400)}`,
+  `0e${"9".repeat(400)}`,
+  `1e-${"9".repeat(400)}`,
+];
+const EDGES = EDGE.flatMap((n) => [n, `-${n}`]);
+for (const n of EDGES) {
+  const label = n.length > 40 ? `${n.slice(0, 20)}..${n.slice(-6)}(${n.length})` : n;
+  add(
+    `edge ${label} in a tagged outcome`,
+    "result.json",
+    `{"outcome":{"type":"done","x":[${n}]},"events":[]}`,
+  );
+  add(`edge ${label} ignored`, "result.json", `{"outcome":{"type":"done"},"events":[],"x":${n}}`);
+  add(
+    `edge ${label} in an untagged value`,
+    "review.json",
+    dump(review()).replace('"settled":"fixed"', `"settled":[${n}]`),
+  );
+}
+
 const R = dump(result());
 const unknown = (v: string) => `${R.slice(0, -1)},"x":${v}}`;
 for (const [id, text] of [
@@ -364,6 +434,34 @@ for (const [id, b] of [
   ["a four-byte character", enc("x\u{1F600}")],
 ] as const) {
   add(`answer ${id}`, "answer.md", b);
+}
+
+// Whitespace as the Rust's job tests an answer for it (`text.trim().is_empty()`): every code point
+// in and about either set, Rust's `White_Space` and JavaScript's `trim`, alone and among spaces.
+const near = [
+  ...Array.from({ length: 0x22 }, (_, i) => i),
+  ...Array.from({ length: 0x24 }, (_, i) => 0x7e + i),
+  0x167f,
+  0x1680,
+  0x1681,
+  0x180e,
+  ...Array.from({ length: 0x13 }, (_, i) => 0x1fff + i),
+  ...Array.from({ length: 0x0a }, (_, i) => 0x2027 + i),
+  0x205e,
+  0x205f,
+  0x2060,
+  0x2fff,
+  0x3000,
+  0x3001,
+  0xfefe,
+  0xfeff,
+  0xff00,
+];
+for (const cp of near.filter((c) => c !== 0)) {
+  const c = String.fromCodePoint(cp);
+  const hex = cp.toString(16).padStart(4, "0");
+  add(`answer U+${hex} alone`, "answer.md", enc(c));
+  add(`answer U+${hex} among spaces`, "answer.md", enc(` \n${c}\t`));
 }
 
 process.stdout.write(out.map((o) => `${JSON.stringify(o)}\n`).join(""));

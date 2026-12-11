@@ -3,7 +3,7 @@
 // them, held to bounds of this check's own, and matched against the task and the outcome. The
 // answer is one value: accepted, with the files decoded, or invalid, with a reason. The bundle is
 // opaque here; its checks are the publisher's.
-import { Spend } from "@mergeloop/core";
+import { Spend, Str } from "@mergeloop/core";
 import {
   ANSWER_FILE,
   BUNDLE_FILE,
@@ -257,8 +257,9 @@ const checkReview = (b: Uint8Array): ReviewOutput => {
 
 const checkAnswer = (b: Uint8Array): string => {
   const text = utf8(ANSWER_FILE, b);
-  // The job writes its answer trimmed, and none at all when nothing is left.
-  if (text.trim() === "") refuse(`${ANSWER_FILE} is empty`);
+  // The job writes its answer trimmed as the Rust trims, and none at all when nothing is left: its
+  // whitespace is Unicode `White_Space`, which holds U+0085 and not U+FEFF.
+  if (Str.trim(text) === "") refuse(`${ANSWER_FILE} is empty`);
   if (text.includes("\u0000")) refuse(`${ANSWER_FILE} holds a NUL`);
   if ([...text].length > ANSWER_MAX) refuse(`${ANSWER_FILE} past ${ANSWER_MAX} characters`);
   return text;

@@ -907,6 +907,276 @@
 {"id":"review settled {a: -0}","ok":true}
 {"id":"review settled [1.5]","ok":true}
 {"id":"review settled {a: 1.5}","ok":true}
+{"id":"edge 1.7976931348623156e308 in a tagged outcome","ok":true}
+{"id":"edge 1.7976931348623156e308 ignored","ok":true}
+{"id":"edge 1.7976931348623156e308 in an untagged value","ok":true}
+{"id":"edge -1.7976931348623156e308 in a tagged outcome","ok":true}
+{"id":"edge -1.7976931348623156e308 ignored","ok":true}
+{"id":"edge -1.7976931348623156e308 in an untagged value","ok":true}
+{"id":"edge 1.7976931348623157e308 in a tagged outcome","ok":true}
+{"id":"edge 1.7976931348623157e308 ignored","ok":true}
+{"id":"edge 1.7976931348623157e308 in an untagged value","ok":true}
+{"id":"edge -1.7976931348623157e308 in a tagged outcome","ok":true}
+{"id":"edge -1.7976931348623157e308 ignored","ok":true}
+{"id":"edge -1.7976931348623157e308 in an untagged value","ok":true}
+{"id":"edge 1.7976931348623158e308 in a tagged outcome","ok":false}
+{"id":"edge 1.7976931348623158e308 ignored","ok":true}
+{"id":"edge 1.7976931348623158e308 in an untagged value","ok":false}
+{"id":"edge -1.7976931348623158e308 in a tagged outcome","ok":false}
+{"id":"edge -1.7976931348623158e308 ignored","ok":true}
+{"id":"edge -1.7976931348623158e308 in an untagged value","ok":false}
+{"id":"edge 1.7976931348623159e308 in a tagged outcome","ok":false}
+{"id":"edge 1.7976931348623159e308 ignored","ok":true}
+{"id":"edge 1.7976931348623159e308 in an untagged value","ok":false}
+{"id":"edge -1.7976931348623159e308 in a tagged outcome","ok":false}
+{"id":"edge -1.7976931348623159e308 ignored","ok":true}
+{"id":"edge -1.7976931348623159e308 in an untagged value","ok":false}
+{"id":"edge 1.797693134862315e308 in a tagged outcome","ok":true}
+{"id":"edge 1.797693134862315e308 ignored","ok":true}
+{"id":"edge 1.797693134862315e308 in an untagged value","ok":true}
+{"id":"edge -1.797693134862315e308 in a tagged outcome","ok":true}
+{"id":"edge -1.797693134862315e308 ignored","ok":true}
+{"id":"edge -1.797693134862315e308 in an untagged value","ok":true}
+{"id":"edge 1.79769313486231570e308 in a tagged outcome","ok":true}
+{"id":"edge 1.79769313486231570e308 ignored","ok":true}
+{"id":"edge 1.79769313486231570e308 in an untagged value","ok":true}
+{"id":"edge -1.79769313486231570e308 in a tagged outcome","ok":true}
+{"id":"edge -1.79769313486231570e308 ignored","ok":true}
+{"id":"edge -1.79769313486231570e308 in an untagged value","ok":true}
+{"id":"edge 1.7976931348623157E+308 in a tagged outcome","ok":true}
+{"id":"edge 1.7976931348623157E+308 ignored","ok":true}
+{"id":"edge 1.7976931348623157E+308 in an untagged value","ok":true}
+{"id":"edge -1.7976931348623157E+308 in a tagged outcome","ok":true}
+{"id":"edge -1.7976931348623157E+308 ignored","ok":true}
+{"id":"edge -1.7976931348623157E+308 in an untagged value","ok":true}
+{"id":"edge 0.17976931348623157e309 in a tagged outcome","ok":true}
+{"id":"edge 0.17976931348623157e309 ignored","ok":true}
+{"id":"edge 0.17976931348623157e309 in an untagged value","ok":true}
+{"id":"edge -0.17976931348623157e309 in a tagged outcome","ok":true}
+{"id":"edge -0.17976931348623157e309 ignored","ok":true}
+{"id":"edge -0.17976931348623157e309 in an untagged value","ok":true}
+{"id":"edge 0.17976931348623158e309 in a tagged outcome","ok":false}
+{"id":"edge 0.17976931348623158e309 ignored","ok":true}
+{"id":"edge 0.17976931348623158e309 in an untagged value","ok":false}
+{"id":"edge -0.17976931348623158e309 in a tagged outcome","ok":false}
+{"id":"edge -0.17976931348623158e309 ignored","ok":true}
+{"id":"edge -0.17976931348623158e309 in an untagged value","ok":false}
+{"id":"edge 17976931348623156e292 in a tagged outcome","ok":true}
+{"id":"edge 17976931348623156e292 ignored","ok":true}
+{"id":"edge 17976931348623156e292 in an untagged value","ok":true}
+{"id":"edge -17976931348623156e292 in a tagged outcome","ok":true}
+{"id":"edge -17976931348623156e292 ignored","ok":true}
+{"id":"edge -17976931348623156e292 in an untagged value","ok":true}
+{"id":"edge 17976931348623157e292 in a tagged outcome","ok":true}
+{"id":"edge 17976931348623157e292 ignored","ok":true}
+{"id":"edge 17976931348623157e292 in an untagged value","ok":true}
+{"id":"edge -17976931348623157e292 in a tagged outcome","ok":true}
+{"id":"edge -17976931348623157e292 ignored","ok":true}
+{"id":"edge -17976931348623157e292 in an untagged value","ok":true}
+{"id":"edge 17976931348623158e292 in a tagged outcome","ok":false}
+{"id":"edge 17976931348623158e292 ignored","ok":true}
+{"id":"edge 17976931348623158e292 in an untagged value","ok":false}
+{"id":"edge -17976931348623158e292 in a tagged outcome","ok":false}
+{"id":"edge -17976931348623158e292 ignored","ok":true}
+{"id":"edge -17976931348623158e292 in an untagged value","ok":false}
+{"id":"edge 17976931348623156000..000000(309) in a tagged outcome","ok":true}
+{"id":"edge 17976931348623156000..000000(309) ignored","ok":true}
+{"id":"edge 17976931348623156000..000000(309) in an untagged value","ok":true}
+{"id":"edge -1797693134862315600..000000(310) in a tagged outcome","ok":true}
+{"id":"edge -1797693134862315600..000000(310) ignored","ok":true}
+{"id":"edge -1797693134862315600..000000(310) in an untagged value","ok":true}
+{"id":"edge 17976931348623157000..000000(309) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623157000..000000(309) ignored","ok":true}
+{"id":"edge 17976931348623157000..000000(309) in an untagged value","ok":false}
+{"id":"edge -1797693134862315700..000000(310) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315700..000000(310) ignored","ok":true}
+{"id":"edge -1797693134862315700..000000(310) in an untagged value","ok":false}
+{"id":"edge 17976931348623158000..000000(309) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623158000..000000(309) ignored","ok":true}
+{"id":"edge 17976931348623158000..000000(309) in an untagged value","ok":false}
+{"id":"edge -1797693134862315800..000000(310) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315800..000000(310) ignored","ok":true}
+{"id":"edge -1797693134862315800..000000(310) in an untagged value","ok":false}
+{"id":"edge 17976931348623157000..0000.0(311) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623157000..0000.0(311) ignored","ok":true}
+{"id":"edge 17976931348623157000..0000.0(311) in an untagged value","ok":false}
+{"id":"edge -1797693134862315700..0000.0(312) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315700..0000.0(312) ignored","ok":true}
+{"id":"edge -1797693134862315700..0000.0(312) in an untagged value","ok":false}
+{"id":"edge 17976931348623157000..0000.9(310) in a tagged outcome","ok":true}
+{"id":"edge 17976931348623157000..0000.9(310) ignored","ok":true}
+{"id":"edge 17976931348623157000..0000.9(310) in an untagged value","ok":true}
+{"id":"edge -1797693134862315700..0000.9(311) in a tagged outcome","ok":true}
+{"id":"edge -1797693134862315700..0000.9(311) ignored","ok":true}
+{"id":"edge -1797693134862315700..0000.9(311) in an untagged value","ok":true}
+{"id":"edge 17976931348623157081..858368(309) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623157081..858368(309) ignored","ok":true}
+{"id":"edge 17976931348623157081..858368(309) in an untagged value","ok":false}
+{"id":"edge -1797693134862315708..858368(310) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315708..858368(310) ignored","ok":true}
+{"id":"edge -1797693134862315708..858368(310) in an untagged value","ok":false}
+{"id":"edge 17976931348623157081..858369(309) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623157081..858369(309) ignored","ok":true}
+{"id":"edge 17976931348623157081..858369(309) in an untagged value","ok":false}
+{"id":"edge -1797693134862315708..858369(310) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315708..858369(310) ignored","ok":true}
+{"id":"edge -1797693134862315708..858369(310) in an untagged value","ok":false}
+{"id":"edge 17976931348623157081..583680(310) in a tagged outcome","ok":false}
+{"id":"edge 17976931348623157081..583680(310) ignored","ok":true}
+{"id":"edge 17976931348623157081..583680(310) in an untagged value","ok":false}
+{"id":"edge -1797693134862315708..583680(311) in a tagged outcome","ok":false}
+{"id":"edge -1797693134862315708..583680(311) ignored","ok":true}
+{"id":"edge -1797693134862315708..583680(311) in an untagged value","ok":false}
+{"id":"edge 1e308 in a tagged outcome","ok":true}
+{"id":"edge 1e308 ignored","ok":true}
+{"id":"edge 1e308 in an untagged value","ok":true}
+{"id":"edge -1e308 in a tagged outcome","ok":true}
+{"id":"edge -1e308 ignored","ok":true}
+{"id":"edge -1e308 in an untagged value","ok":true}
+{"id":"edge 1e309 in a tagged outcome","ok":false}
+{"id":"edge 1e309 ignored","ok":true}
+{"id":"edge 1e309 in an untagged value","ok":false}
+{"id":"edge -1e309 in a tagged outcome","ok":false}
+{"id":"edge -1e309 ignored","ok":true}
+{"id":"edge -1e309 in an untagged value","ok":false}
+{"id":"edge 10e307 in a tagged outcome","ok":true}
+{"id":"edge 10e307 ignored","ok":true}
+{"id":"edge 10e307 in an untagged value","ok":true}
+{"id":"edge -10e307 in a tagged outcome","ok":true}
+{"id":"edge -10e307 ignored","ok":true}
+{"id":"edge -10e307 in an untagged value","ok":true}
+{"id":"edge 100e307 in a tagged outcome","ok":false}
+{"id":"edge 100e307 ignored","ok":true}
+{"id":"edge 100e307 in an untagged value","ok":false}
+{"id":"edge -100e307 in a tagged outcome","ok":false}
+{"id":"edge -100e307 ignored","ok":true}
+{"id":"edge -100e307 in an untagged value","ok":false}
+{"id":"edge 1.8e308 in a tagged outcome","ok":false}
+{"id":"edge 1.8e308 ignored","ok":true}
+{"id":"edge 1.8e308 in an untagged value","ok":false}
+{"id":"edge -1.8e308 in a tagged outcome","ok":false}
+{"id":"edge -1.8e308 ignored","ok":true}
+{"id":"edge -1.8e308 in an untagged value","ok":false}
+{"id":"edge 2e308 in a tagged outcome","ok":false}
+{"id":"edge 2e308 ignored","ok":true}
+{"id":"edge 2e308 in an untagged value","ok":false}
+{"id":"edge -2e308 in a tagged outcome","ok":false}
+{"id":"edge -2e308 ignored","ok":true}
+{"id":"edge -2e308 in an untagged value","ok":false}
+{"id":"edge 18446744073709551615e289 in a tagged outcome","ok":false}
+{"id":"edge 18446744073709551615e289 ignored","ok":true}
+{"id":"edge 18446744073709551615e289 in an untagged value","ok":false}
+{"id":"edge -18446744073709551615e289 in a tagged outcome","ok":false}
+{"id":"edge -18446744073709551615e289 ignored","ok":true}
+{"id":"edge -18446744073709551615e289 in an untagged value","ok":false}
+{"id":"edge 18446744073709551616e289 in a tagged outcome","ok":false}
+{"id":"edge 18446744073709551616e289 ignored","ok":true}
+{"id":"edge 18446744073709551616e289 in an untagged value","ok":false}
+{"id":"edge -18446744073709551616e289 in a tagged outcome","ok":false}
+{"id":"edge -18446744073709551616e289 ignored","ok":true}
+{"id":"edge -18446744073709551616e289 in an untagged value","ok":false}
+{"id":"edge 18446744073709551616.1e289 in a tagged outcome","ok":false}
+{"id":"edge 18446744073709551616.1e289 ignored","ok":true}
+{"id":"edge 18446744073709551616.1e289 in an untagged value","ok":false}
+{"id":"edge -18446744073709551616.1e289 in a tagged outcome","ok":false}
+{"id":"edge -18446744073709551616.1e289 ignored","ok":true}
+{"id":"edge -18446744073709551616.1e289 in an untagged value","ok":false}
+{"id":"edge 18446744073709551616..000000(309) in a tagged outcome","ok":false}
+{"id":"edge 18446744073709551616..000000(309) ignored","ok":true}
+{"id":"edge 18446744073709551616..000000(309) in an untagged value","ok":false}
+{"id":"edge -1844674407370955161..000000(310) in a tagged outcome","ok":false}
+{"id":"edge -1844674407370955161..000000(310) ignored","ok":true}
+{"id":"edge -1844674407370955161..000000(310) in an untagged value","ok":false}
+{"id":"edge 1e2147483647 in a tagged outcome","ok":false}
+{"id":"edge 1e2147483647 ignored","ok":true}
+{"id":"edge 1e2147483647 in an untagged value","ok":false}
+{"id":"edge -1e2147483647 in a tagged outcome","ok":false}
+{"id":"edge -1e2147483647 ignored","ok":true}
+{"id":"edge -1e2147483647 in an untagged value","ok":false}
+{"id":"edge 1e2147483648 in a tagged outcome","ok":false}
+{"id":"edge 1e2147483648 ignored","ok":true}
+{"id":"edge 1e2147483648 in an untagged value","ok":false}
+{"id":"edge -1e2147483648 in a tagged outcome","ok":false}
+{"id":"edge -1e2147483648 ignored","ok":true}
+{"id":"edge -1e2147483648 in an untagged value","ok":false}
+{"id":"edge 0e2147483648 in a tagged outcome","ok":true}
+{"id":"edge 0e2147483648 ignored","ok":true}
+{"id":"edge 0e2147483648 in an untagged value","ok":true}
+{"id":"edge -0e2147483648 in a tagged outcome","ok":true}
+{"id":"edge -0e2147483648 ignored","ok":true}
+{"id":"edge -0e2147483648 in an untagged value","ok":true}
+{"id":"edge 0.0e99999999999 in a tagged outcome","ok":true}
+{"id":"edge 0.0e99999999999 ignored","ok":true}
+{"id":"edge 0.0e99999999999 in an untagged value","ok":true}
+{"id":"edge -0.0e99999999999 in a tagged outcome","ok":true}
+{"id":"edge -0.0e99999999999 ignored","ok":true}
+{"id":"edge -0.0e99999999999 in an untagged value","ok":true}
+{"id":"edge 1e-2147483648 in a tagged outcome","ok":true}
+{"id":"edge 1e-2147483648 ignored","ok":true}
+{"id":"edge 1e-2147483648 in an untagged value","ok":true}
+{"id":"edge -1e-2147483648 in a tagged outcome","ok":true}
+{"id":"edge -1e-2147483648 ignored","ok":true}
+{"id":"edge -1e-2147483648 in an untagged value","ok":true}
+{"id":"edge 1e-2147483649 in a tagged outcome","ok":true}
+{"id":"edge 1e-2147483649 ignored","ok":true}
+{"id":"edge 1e-2147483649 in an untagged value","ok":true}
+{"id":"edge -1e-2147483649 in a tagged outcome","ok":true}
+{"id":"edge -1e-2147483649 ignored","ok":true}
+{"id":"edge -1e-2147483649 in an untagged value","ok":true}
+{"id":"edge 1e-400 in a tagged outcome","ok":true}
+{"id":"edge 1e-400 ignored","ok":true}
+{"id":"edge 1e-400 in an untagged value","ok":true}
+{"id":"edge -1e-400 in a tagged outcome","ok":true}
+{"id":"edge -1e-400 ignored","ok":true}
+{"id":"edge -1e-400 in an untagged value","ok":true}
+{"id":"edge 4.9e-324 in a tagged outcome","ok":true}
+{"id":"edge 4.9e-324 ignored","ok":true}
+{"id":"edge 4.9e-324 in an untagged value","ok":true}
+{"id":"edge -4.9e-324 in a tagged outcome","ok":true}
+{"id":"edge -4.9e-324 ignored","ok":true}
+{"id":"edge -4.9e-324 in an untagged value","ok":true}
+{"id":"edge 0.000000000000000000..01e700(407) in a tagged outcome","ok":true}
+{"id":"edge 0.000000000000000000..01e700(407) ignored","ok":true}
+{"id":"edge 0.000000000000000000..01e700(407) in an untagged value","ok":true}
+{"id":"edge -0.00000000000000000..01e700(408) in a tagged outcome","ok":true}
+{"id":"edge -0.00000000000000000..01e700(408) ignored","ok":true}
+{"id":"edge -0.00000000000000000..01e700(408) in an untagged value","ok":true}
+{"id":"edge 0.000000000000000000..01e800(407) in a tagged outcome","ok":false}
+{"id":"edge 0.000000000000000000..01e800(407) ignored","ok":true}
+{"id":"edge 0.000000000000000000..01e800(407) in an untagged value","ok":false}
+{"id":"edge -0.00000000000000000..01e800(408) in a tagged outcome","ok":false}
+{"id":"edge -0.00000000000000000..01e800(408) ignored","ok":true}
+{"id":"edge -0.00000000000000000..01e800(408) in an untagged value","ok":false}
+{"id":"edge 0e400 in a tagged outcome","ok":true}
+{"id":"edge 0e400 ignored","ok":true}
+{"id":"edge 0e400 in an untagged value","ok":true}
+{"id":"edge -0e400 in a tagged outcome","ok":true}
+{"id":"edge -0e400 ignored","ok":true}
+{"id":"edge -0e400 in an untagged value","ok":true}
+{"id":"edge 0.0e400 in a tagged outcome","ok":true}
+{"id":"edge 0.0e400 ignored","ok":true}
+{"id":"edge 0.0e400 in an untagged value","ok":true}
+{"id":"edge -0.0e400 in a tagged outcome","ok":true}
+{"id":"edge -0.0e400 ignored","ok":true}
+{"id":"edge -0.0e400 in an untagged value","ok":true}
+{"id":"edge 1e999999999999999999..999999(402) in a tagged outcome","ok":false}
+{"id":"edge 1e999999999999999999..999999(402) ignored","ok":true}
+{"id":"edge 1e999999999999999999..999999(402) in an untagged value","ok":false}
+{"id":"edge -1e99999999999999999..999999(403) in a tagged outcome","ok":false}
+{"id":"edge -1e99999999999999999..999999(403) ignored","ok":true}
+{"id":"edge -1e99999999999999999..999999(403) in an untagged value","ok":false}
+{"id":"edge 0e999999999999999999..999999(402) in a tagged outcome","ok":true}
+{"id":"edge 0e999999999999999999..999999(402) ignored","ok":true}
+{"id":"edge 0e999999999999999999..999999(402) in an untagged value","ok":true}
+{"id":"edge -0e99999999999999999..999999(403) in a tagged outcome","ok":true}
+{"id":"edge -0e99999999999999999..999999(403) ignored","ok":true}
+{"id":"edge -0e99999999999999999..999999(403) in an untagged value","ok":true}
+{"id":"edge 1e-99999999999999999..999999(403) in a tagged outcome","ok":true}
+{"id":"edge 1e-99999999999999999..999999(403) ignored","ok":true}
+{"id":"edge 1e-99999999999999999..999999(403) in an untagged value","ok":true}
+{"id":"edge -1e-9999999999999999..999999(404) in a tagged outcome","ok":true}
+{"id":"edge -1e-9999999999999999..999999(404) ignored","ok":true}
+{"id":"edge -1e-9999999999999999..999999(404) in an untagged value","ok":true}
 {"id":"result bom","ok":false}
 {"id":"result space around","ok":true}
 {"id":"result trailing text","ok":false}
@@ -966,12 +1236,234 @@
 {"id":"review summary past the bound","ok":true}
 {"id":"review no findings","ok":true}
 {"id":"review bom","ok":false}
-{"id":"answer an answer","ok":true}
+{"empty":false,"id":"answer an answer","ok":true}
 {"id":"answer invalid UTF-8","ok":false}
 {"id":"answer overlong UTF-8","ok":false}
 {"id":"answer an encoded surrogate","ok":false}
-{"id":"answer a BOM alone","ok":true}
-{"id":"answer empty","ok":true}
-{"id":"answer space alone","ok":true}
-{"id":"answer a NUL","ok":true}
-{"id":"answer a four-byte character","ok":true}
+{"empty":false,"id":"answer a BOM alone","ok":true}
+{"empty":true,"id":"answer empty","ok":true}
+{"empty":true,"id":"answer space alone","ok":true}
+{"empty":false,"id":"answer a NUL","ok":true}
+{"empty":false,"id":"answer a four-byte character","ok":true}
+{"empty":false,"id":"answer U+0001 alone","ok":true}
+{"empty":false,"id":"answer U+0001 among spaces","ok":true}
+{"empty":false,"id":"answer U+0002 alone","ok":true}
+{"empty":false,"id":"answer U+0002 among spaces","ok":true}
+{"empty":false,"id":"answer U+0003 alone","ok":true}
+{"empty":false,"id":"answer U+0003 among spaces","ok":true}
+{"empty":false,"id":"answer U+0004 alone","ok":true}
+{"empty":false,"id":"answer U+0004 among spaces","ok":true}
+{"empty":false,"id":"answer U+0005 alone","ok":true}
+{"empty":false,"id":"answer U+0005 among spaces","ok":true}
+{"empty":false,"id":"answer U+0006 alone","ok":true}
+{"empty":false,"id":"answer U+0006 among spaces","ok":true}
+{"empty":false,"id":"answer U+0007 alone","ok":true}
+{"empty":false,"id":"answer U+0007 among spaces","ok":true}
+{"empty":false,"id":"answer U+0008 alone","ok":true}
+{"empty":false,"id":"answer U+0008 among spaces","ok":true}
+{"empty":true,"id":"answer U+0009 alone","ok":true}
+{"empty":true,"id":"answer U+0009 among spaces","ok":true}
+{"empty":true,"id":"answer U+000a alone","ok":true}
+{"empty":true,"id":"answer U+000a among spaces","ok":true}
+{"empty":true,"id":"answer U+000b alone","ok":true}
+{"empty":true,"id":"answer U+000b among spaces","ok":true}
+{"empty":true,"id":"answer U+000c alone","ok":true}
+{"empty":true,"id":"answer U+000c among spaces","ok":true}
+{"empty":true,"id":"answer U+000d alone","ok":true}
+{"empty":true,"id":"answer U+000d among spaces","ok":true}
+{"empty":false,"id":"answer U+000e alone","ok":true}
+{"empty":false,"id":"answer U+000e among spaces","ok":true}
+{"empty":false,"id":"answer U+000f alone","ok":true}
+{"empty":false,"id":"answer U+000f among spaces","ok":true}
+{"empty":false,"id":"answer U+0010 alone","ok":true}
+{"empty":false,"id":"answer U+0010 among spaces","ok":true}
+{"empty":false,"id":"answer U+0011 alone","ok":true}
+{"empty":false,"id":"answer U+0011 among spaces","ok":true}
+{"empty":false,"id":"answer U+0012 alone","ok":true}
+{"empty":false,"id":"answer U+0012 among spaces","ok":true}
+{"empty":false,"id":"answer U+0013 alone","ok":true}
+{"empty":false,"id":"answer U+0013 among spaces","ok":true}
+{"empty":false,"id":"answer U+0014 alone","ok":true}
+{"empty":false,"id":"answer U+0014 among spaces","ok":true}
+{"empty":false,"id":"answer U+0015 alone","ok":true}
+{"empty":false,"id":"answer U+0015 among spaces","ok":true}
+{"empty":false,"id":"answer U+0016 alone","ok":true}
+{"empty":false,"id":"answer U+0016 among spaces","ok":true}
+{"empty":false,"id":"answer U+0017 alone","ok":true}
+{"empty":false,"id":"answer U+0017 among spaces","ok":true}
+{"empty":false,"id":"answer U+0018 alone","ok":true}
+{"empty":false,"id":"answer U+0018 among spaces","ok":true}
+{"empty":false,"id":"answer U+0019 alone","ok":true}
+{"empty":false,"id":"answer U+0019 among spaces","ok":true}
+{"empty":false,"id":"answer U+001a alone","ok":true}
+{"empty":false,"id":"answer U+001a among spaces","ok":true}
+{"empty":false,"id":"answer U+001b alone","ok":true}
+{"empty":false,"id":"answer U+001b among spaces","ok":true}
+{"empty":false,"id":"answer U+001c alone","ok":true}
+{"empty":false,"id":"answer U+001c among spaces","ok":true}
+{"empty":false,"id":"answer U+001d alone","ok":true}
+{"empty":false,"id":"answer U+001d among spaces","ok":true}
+{"empty":false,"id":"answer U+001e alone","ok":true}
+{"empty":false,"id":"answer U+001e among spaces","ok":true}
+{"empty":false,"id":"answer U+001f alone","ok":true}
+{"empty":false,"id":"answer U+001f among spaces","ok":true}
+{"empty":true,"id":"answer U+0020 alone","ok":true}
+{"empty":true,"id":"answer U+0020 among spaces","ok":true}
+{"empty":false,"id":"answer U+0021 alone","ok":true}
+{"empty":false,"id":"answer U+0021 among spaces","ok":true}
+{"empty":false,"id":"answer U+007e alone","ok":true}
+{"empty":false,"id":"answer U+007e among spaces","ok":true}
+{"empty":false,"id":"answer U+007f alone","ok":true}
+{"empty":false,"id":"answer U+007f among spaces","ok":true}
+{"empty":false,"id":"answer U+0080 alone","ok":true}
+{"empty":false,"id":"answer U+0080 among spaces","ok":true}
+{"empty":false,"id":"answer U+0081 alone","ok":true}
+{"empty":false,"id":"answer U+0081 among spaces","ok":true}
+{"empty":false,"id":"answer U+0082 alone","ok":true}
+{"empty":false,"id":"answer U+0082 among spaces","ok":true}
+{"empty":false,"id":"answer U+0083 alone","ok":true}
+{"empty":false,"id":"answer U+0083 among spaces","ok":true}
+{"empty":false,"id":"answer U+0084 alone","ok":true}
+{"empty":false,"id":"answer U+0084 among spaces","ok":true}
+{"empty":true,"id":"answer U+0085 alone","ok":true}
+{"empty":true,"id":"answer U+0085 among spaces","ok":true}
+{"empty":false,"id":"answer U+0086 alone","ok":true}
+{"empty":false,"id":"answer U+0086 among spaces","ok":true}
+{"empty":false,"id":"answer U+0087 alone","ok":true}
+{"empty":false,"id":"answer U+0087 among spaces","ok":true}
+{"empty":false,"id":"answer U+0088 alone","ok":true}
+{"empty":false,"id":"answer U+0088 among spaces","ok":true}
+{"empty":false,"id":"answer U+0089 alone","ok":true}
+{"empty":false,"id":"answer U+0089 among spaces","ok":true}
+{"empty":false,"id":"answer U+008a alone","ok":true}
+{"empty":false,"id":"answer U+008a among spaces","ok":true}
+{"empty":false,"id":"answer U+008b alone","ok":true}
+{"empty":false,"id":"answer U+008b among spaces","ok":true}
+{"empty":false,"id":"answer U+008c alone","ok":true}
+{"empty":false,"id":"answer U+008c among spaces","ok":true}
+{"empty":false,"id":"answer U+008d alone","ok":true}
+{"empty":false,"id":"answer U+008d among spaces","ok":true}
+{"empty":false,"id":"answer U+008e alone","ok":true}
+{"empty":false,"id":"answer U+008e among spaces","ok":true}
+{"empty":false,"id":"answer U+008f alone","ok":true}
+{"empty":false,"id":"answer U+008f among spaces","ok":true}
+{"empty":false,"id":"answer U+0090 alone","ok":true}
+{"empty":false,"id":"answer U+0090 among spaces","ok":true}
+{"empty":false,"id":"answer U+0091 alone","ok":true}
+{"empty":false,"id":"answer U+0091 among spaces","ok":true}
+{"empty":false,"id":"answer U+0092 alone","ok":true}
+{"empty":false,"id":"answer U+0092 among spaces","ok":true}
+{"empty":false,"id":"answer U+0093 alone","ok":true}
+{"empty":false,"id":"answer U+0093 among spaces","ok":true}
+{"empty":false,"id":"answer U+0094 alone","ok":true}
+{"empty":false,"id":"answer U+0094 among spaces","ok":true}
+{"empty":false,"id":"answer U+0095 alone","ok":true}
+{"empty":false,"id":"answer U+0095 among spaces","ok":true}
+{"empty":false,"id":"answer U+0096 alone","ok":true}
+{"empty":false,"id":"answer U+0096 among spaces","ok":true}
+{"empty":false,"id":"answer U+0097 alone","ok":true}
+{"empty":false,"id":"answer U+0097 among spaces","ok":true}
+{"empty":false,"id":"answer U+0098 alone","ok":true}
+{"empty":false,"id":"answer U+0098 among spaces","ok":true}
+{"empty":false,"id":"answer U+0099 alone","ok":true}
+{"empty":false,"id":"answer U+0099 among spaces","ok":true}
+{"empty":false,"id":"answer U+009a alone","ok":true}
+{"empty":false,"id":"answer U+009a among spaces","ok":true}
+{"empty":false,"id":"answer U+009b alone","ok":true}
+{"empty":false,"id":"answer U+009b among spaces","ok":true}
+{"empty":false,"id":"answer U+009c alone","ok":true}
+{"empty":false,"id":"answer U+009c among spaces","ok":true}
+{"empty":false,"id":"answer U+009d alone","ok":true}
+{"empty":false,"id":"answer U+009d among spaces","ok":true}
+{"empty":false,"id":"answer U+009e alone","ok":true}
+{"empty":false,"id":"answer U+009e among spaces","ok":true}
+{"empty":false,"id":"answer U+009f alone","ok":true}
+{"empty":false,"id":"answer U+009f among spaces","ok":true}
+{"empty":true,"id":"answer U+00a0 alone","ok":true}
+{"empty":true,"id":"answer U+00a0 among spaces","ok":true}
+{"empty":false,"id":"answer U+00a1 alone","ok":true}
+{"empty":false,"id":"answer U+00a1 among spaces","ok":true}
+{"empty":false,"id":"answer U+167f alone","ok":true}
+{"empty":false,"id":"answer U+167f among spaces","ok":true}
+{"empty":true,"id":"answer U+1680 alone","ok":true}
+{"empty":true,"id":"answer U+1680 among spaces","ok":true}
+{"empty":false,"id":"answer U+1681 alone","ok":true}
+{"empty":false,"id":"answer U+1681 among spaces","ok":true}
+{"empty":false,"id":"answer U+180e alone","ok":true}
+{"empty":false,"id":"answer U+180e among spaces","ok":true}
+{"empty":false,"id":"answer U+1fff alone","ok":true}
+{"empty":false,"id":"answer U+1fff among spaces","ok":true}
+{"empty":true,"id":"answer U+2000 alone","ok":true}
+{"empty":true,"id":"answer U+2000 among spaces","ok":true}
+{"empty":true,"id":"answer U+2001 alone","ok":true}
+{"empty":true,"id":"answer U+2001 among spaces","ok":true}
+{"empty":true,"id":"answer U+2002 alone","ok":true}
+{"empty":true,"id":"answer U+2002 among spaces","ok":true}
+{"empty":true,"id":"answer U+2003 alone","ok":true}
+{"empty":true,"id":"answer U+2003 among spaces","ok":true}
+{"empty":true,"id":"answer U+2004 alone","ok":true}
+{"empty":true,"id":"answer U+2004 among spaces","ok":true}
+{"empty":true,"id":"answer U+2005 alone","ok":true}
+{"empty":true,"id":"answer U+2005 among spaces","ok":true}
+{"empty":true,"id":"answer U+2006 alone","ok":true}
+{"empty":true,"id":"answer U+2006 among spaces","ok":true}
+{"empty":true,"id":"answer U+2007 alone","ok":true}
+{"empty":true,"id":"answer U+2007 among spaces","ok":true}
+{"empty":true,"id":"answer U+2008 alone","ok":true}
+{"empty":true,"id":"answer U+2008 among spaces","ok":true}
+{"empty":true,"id":"answer U+2009 alone","ok":true}
+{"empty":true,"id":"answer U+2009 among spaces","ok":true}
+{"empty":true,"id":"answer U+200a alone","ok":true}
+{"empty":true,"id":"answer U+200a among spaces","ok":true}
+{"empty":false,"id":"answer U+200b alone","ok":true}
+{"empty":false,"id":"answer U+200b among spaces","ok":true}
+{"empty":false,"id":"answer U+200c alone","ok":true}
+{"empty":false,"id":"answer U+200c among spaces","ok":true}
+{"empty":false,"id":"answer U+200d alone","ok":true}
+{"empty":false,"id":"answer U+200d among spaces","ok":true}
+{"empty":false,"id":"answer U+200e alone","ok":true}
+{"empty":false,"id":"answer U+200e among spaces","ok":true}
+{"empty":false,"id":"answer U+200f alone","ok":true}
+{"empty":false,"id":"answer U+200f among spaces","ok":true}
+{"empty":false,"id":"answer U+2010 alone","ok":true}
+{"empty":false,"id":"answer U+2010 among spaces","ok":true}
+{"empty":false,"id":"answer U+2011 alone","ok":true}
+{"empty":false,"id":"answer U+2011 among spaces","ok":true}
+{"empty":false,"id":"answer U+2027 alone","ok":true}
+{"empty":false,"id":"answer U+2027 among spaces","ok":true}
+{"empty":true,"id":"answer U+2028 alone","ok":true}
+{"empty":true,"id":"answer U+2028 among spaces","ok":true}
+{"empty":true,"id":"answer U+2029 alone","ok":true}
+{"empty":true,"id":"answer U+2029 among spaces","ok":true}
+{"empty":false,"id":"answer U+202a alone","ok":true}
+{"empty":false,"id":"answer U+202a among spaces","ok":true}
+{"empty":false,"id":"answer U+202b alone","ok":true}
+{"empty":false,"id":"answer U+202b among spaces","ok":true}
+{"empty":false,"id":"answer U+202c alone","ok":true}
+{"empty":false,"id":"answer U+202c among spaces","ok":true}
+{"empty":false,"id":"answer U+202d alone","ok":true}
+{"empty":false,"id":"answer U+202d among spaces","ok":true}
+{"empty":false,"id":"answer U+202e alone","ok":true}
+{"empty":false,"id":"answer U+202e among spaces","ok":true}
+{"empty":true,"id":"answer U+202f alone","ok":true}
+{"empty":true,"id":"answer U+202f among spaces","ok":true}
+{"empty":false,"id":"answer U+2030 alone","ok":true}
+{"empty":false,"id":"answer U+2030 among spaces","ok":true}
+{"empty":false,"id":"answer U+205e alone","ok":true}
+{"empty":false,"id":"answer U+205e among spaces","ok":true}
+{"empty":true,"id":"answer U+205f alone","ok":true}
+{"empty":true,"id":"answer U+205f among spaces","ok":true}
+{"empty":false,"id":"answer U+2060 alone","ok":true}
+{"empty":false,"id":"answer U+2060 among spaces","ok":true}
+{"empty":false,"id":"answer U+2fff alone","ok":true}
+{"empty":false,"id":"answer U+2fff among spaces","ok":true}
+{"empty":true,"id":"answer U+3000 alone","ok":true}
+{"empty":true,"id":"answer U+3000 among spaces","ok":true}
+{"empty":false,"id":"answer U+3001 alone","ok":true}
+{"empty":false,"id":"answer U+3001 among spaces","ok":true}
+{"empty":false,"id":"answer U+fefe alone","ok":true}
+{"empty":false,"id":"answer U+fefe among spaces","ok":true}
+{"empty":false,"id":"answer U+feff alone","ok":true}
+{"empty":false,"id":"answer U+feff among spaces","ok":true}
+{"empty":false,"id":"answer U+ff00 alone","ok":true}
+{"empty":false,"id":"answer U+ff00 among spaces","ok":true}

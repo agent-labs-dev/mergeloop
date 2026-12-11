@@ -1,6 +1,7 @@
 //! What the Rust's own readers make of the files a job could hand back, for the TypeScript check
 //! of them (`packages/job/src/handed.ts`) to be held to: `result.json` and `review.json` as
-//! `serde_json::from_slice` reads them into their types, `answer.md` as `read_to_string` reads it.
+//! `serde_json::from_slice` reads them into their types, `answer.md` as `read_to_string` reads it,
+//! and whether it is empty as the job tests the answer it writes (`text.trim().is_empty()`).
 //! The inputs are `packages/job/test/fixtures/handed.inputs.jsonl`; this writes, or checks,
 //! `handed.rust.jsonl` beside them. Regenerate with `packages/job/test/fixtures/regenerate.sh`.
 use mergepatrol_executor::protocol::{JobResult, ReviewOutput};
@@ -30,13 +31,22 @@ fn the_handed_back_files_read_as_the_rust_reads_them() {
                 (_, Some(h)) => hex(h),
                 _ => panic!("no bytes"),
             };
-            let ok = match e["file"].as_str() {
-                Some("result.json") => serde_json::from_slice::<JobResult>(&bytes).is_ok(),
-                Some("review.json") => serde_json::from_slice::<ReviewOutput>(&bytes).is_ok(),
-                Some("answer.md") => String::from_utf8(bytes).is_ok(),
+            let read = match e["file"].as_str() {
+                Some("result.json") => {
+                    json!({ "id": e["id"], "ok": serde_json::from_slice::<JobResult>(&bytes).is_ok() })
+                }
+                Some("review.json") => json!({
+                    "id": e["id"],
+                    "ok": serde_json::from_slice::<ReviewOutput>(&bytes).is_ok(),
+                }),
+                // As the job tests the answer it writes: none when nothing is left once trimmed.
+                Some("answer.md") => match String::from_utf8(bytes) {
+                    Ok(text) => json!({ "id": e["id"], "ok": true, "empty": text.trim().is_empty() }),
+                    Err(_) => json!({ "id": e["id"], "ok": false }),
+                },
                 other => panic!("no reader for {other:?}"),
             };
-            format!("{}\n", json!({ "id": e["id"], "ok": ok }))
+            format!("{read}\n")
         })
         .collect();
     let path = dir().join("handed.rust.jsonl");

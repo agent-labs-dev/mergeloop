@@ -1,0 +1,321 @@
+// The git a rebase job runs: the functions of `crates/git` it calls, each with the Rust's
+// arguments, run by `run.ts`. What comes from the spec or the repository reaches git only through
+// a guard of `arg.ts`, which the runner's type requires: as an operand git cannot read as an
+// option, an exclusion or a negative refspec; as the value of an option the code names (an
+// author, a message); or as data on stdin (`-F -`). What git prints is read as the Rust reads it:
+// strict UTF-8, failing with the Rust's own words where it is not.
+//
+// Differs from the Rust on purpose: an argument it would pass on and git would misread is refused
+// with an `argument` failure before any git runs.
+import { Str } from "@mergeloop/core";
+import {
+  type Arg,
+  exclusion,
+  fixed,
+  operand,
+  option,
+  type Refspec,
+  range,
+  refspec,
+} from "./arg.ts";
+import { COMMITTER, GitFailed, type Run, run } from "./run.ts";
+
+export { refspec };
+
+/** The longest a fetch may take: a first fetch of a large repository is slow; a stalled one is
+ * cut short sooner, by `http.lowSpeedTime`. */
+export const FETCH_TIMEOUT_MS = 20 * 60_000;
+
+export type RebaseStep =
+  | { readonly _tag: "Done" }
+  /** The rebase stopped: `commit` is the original commit that did not apply. */
+  | { readonly _tag: "Conflict"; readonly commit: string; readonly files: ReadonlyArray<string> };
+
+/**
+ * `bytes` as UTF-8, as the Rust's `String::from_utf8` reads them: where they are not, an error
+ * with its `Utf8Error`'s words.
+ */
+export const utf8 = (bytes: Uint8Array): string => {
+  const at = (i: number) => bytes[i] as number;
+  for (let i = 0; i < bytes.length; ) {
+    const b = at(i);
+    if (b < 0x80) {
+      i++;
+      continue;
+    }
+    // How long the character is, and the range its second byte must be in.
+    const [width, lo, hi] =
+      b >= 0xc2 && b <= 0xdf
+        ? [2, 0x80, 0xbf]
+        : b === 0xe0
+          ? [3, 0xa0, 0xbf]
+          : b === 0xed
+            ? [3, 0x80, 0x9f]
+            : b >= 0xe1 && b <= 0xef
+              ? [3, 0x80, 0xbf]
+              : b === 0xf0
+                ? [4, 0x90, 0xbf]
+                : b === 0xf4
+                  ? [4, 0x80, 0x8f]
+                  : b >= 0xf1 && b <= 0xf3
+                    ? [4, 0x80, 0xbf]
+                    : [1, 0, -1];
+    for (let k = 1; k < width || width === 1; k++) {
+      if (width === 1) throw new Error(`invalid utf-8 sequence of 1 bytes from index ${i}`);
+      if (i + k >= bytes.length) throw new Error(`incomplete utf-8 byte sequence from index ${i}`);
+      const c = at(i + k);
+      if (k === 1 ? c < lo || c > hi : (c & 0xc0) !== 0x80)
+        throw new Error(`invalid utf-8 sequence of ${k} bytes from index ${i}`);
+    }
+    i += width;
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("utf8");
+};
+
+const git = (cwd: string, args: ReadonlyArray<Arg>, more: Partial<Run> = {}) =>
+  run({ cwd, args, ...more });
+const text = async (cwd: string, args: ReadonlyArray<Arg>, more: Partial<Run> = {}) =>
+  utf8((await git(cwd, args, more)).stdout);
+const ok = async (cwd: string, args: ReadonlyArray<Arg>, more: Partial<Run> = {}) =>
+  (await git(cwd, args, { ...more, exitIsAnswer: true })).code === 0;
+
+/** The paths a listing prints, read with `-z`: as they are, where git would quote a name. */
+const paths = async (cwd: string, args: ReadonlyArray<Arg>) => {
+  const out = (await git(cwd, [...args, ...fixed("-z")])).stdout;
+  const all: Array<string> = [];
+  for (let from = 0; from < out.length; ) {
+    const end = out.indexOf(0, from);
+    const to = end < 0 ? out.length : end;
+    if (to > from) {
+      try {
+        all.push(utf8(out.subarray(from, to)));
+      } catch (e) {
+        throw new Error(`non-UTF-8 path: ${(e as Error).message}`);
+      }
+    }
+    from = to + 1;
+  }
+  return all;
+};
+
+/** Makes MergeLoop the author of the commit, as it is the committer. */
+const AS_MERGELOOP = { GIT_AUTHOR_NAME: COMMITTER.name, GIT_AUTHOR_EMAIL: COMMITTER.email };
+
+/** A fresh repository at `dir` with `url` as `origin`. */
+export const init = async (dir: string, url: string) => {
+  const remote = operand(url);
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(dir, { recursive: true });
+  await git(dir, fixed("init", "-q"));
+  await git(dir, [...fixed("remote", "add", "origin"), remote]);
+};
+
+/**
+ * Fetches `refspecs` (each made by `refspec`) from `origin`. No token: the gate adds the fetch's
+ * own on the way out. A connection that stalls is dropped, rather than waited on.
+ */
+export const fetch = async (
+  repo: string,
+  refspecs: ReadonlyArray<Refspec>,
+  timeoutMs = FETCH_TIMEOUT_MS,
+) => {
+  await git(
+    repo,
+    [
+      ...fixed(
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=60",
+        "fetch",
+        "-q",
+        "--no-tags",
+        "--force",
+        "origin",
+      ),
+      ...refspecs,
+    ],
+    { timeoutMs, what: "git fetch" },
+  );
+};
+
+export const revParse = async (wt: string, rev: string) =>
+  Str.trim(await text(wt, [...fixed("rev-parse", "--verify"), operand(rev)]));
+
+/**
+ * A named limit, not a bound this program sets: what git reads of the objects and writes of the
+ * working tree, here and in a fetch or a rebase, counts against no budget of the job's. One blob
+ * at many paths makes a bundle of 2 KiB check out 500 MiB in under a second, and one more level of
+ * trees makes it 10 GiB and past. What stops it is the container's disk, 20 GB, which fills in
+ * under a minute at that rate and fails the git that writes past it, and the run's `TIMEOUT_MS`.
+ */
+export const checkoutDetached = async (repo: string, rev: string) => {
+  await git(repo, [...fixed("checkout", "-q", "--detach"), operand(rev)]);
+};
+
+export const isAncestor = (wt: string, ancestor: string, of: string) =>
+  ok(wt, [...fixed("merge-base", "--is-ancestor"), operand(ancestor), operand(of)]);
+
+export const mergeBase = async (wt: string, a: string, b: string) =>
+  Str.trim(await text(wt, [...fixed("merge-base"), operand(a), operand(b)]));
+
+export const changedFiles = (wt: string, from: string, to: string) =>
+  paths(wt, [...fixed("diff", "--name-only", "--no-renames"), operand(from), operand(to)]);
+
+export const unmergedFiles = (wt: string) =>
+  paths(wt, fixed("diff", "--name-only", "--diff-filter=U"));
+
+/** Whether the worktree has changes to commit, untracked files included. */
+export const isDirty = async (wt: string) =>
+  Str.trim(await text(wt, fixed("status", "--porcelain"))) !== "";
+
+/** The untracked files in the worktree that `.gitignore` does not ignore. */
+export const untrackedFiles = (wt: string) =>
+  paths(wt, fixed("ls-files", "--others", "--exclude-standard"));
+
+export const commitMessage = async (wt: string, rev: string) =>
+  Str.trimEnd(await text(wt, [...fixed("log", "-1", "--format=%B"), operand(rev)]));
+
+/** `message` with `trailer`, as `git interpret-trailers` adds it, unless it is there already. */
+export const addTrailer = async (wt: string, message: string, trailer: string) =>
+  withTrailer(wt, message, option("--trailer", trailer));
+
+const withTrailer = async (wt: string, message: string, trailer: readonly [Arg, Arg]) =>
+  text(wt, [...fixed("interpret-trailers", "--if-exists", "addIfDifferent"), ...trailer], {
+    // Without the newline, older git puts the trailer right under the subject.
+    input: `${Str.trimEnd(message)}\n`,
+    what: "git interpret-trailers",
+  });
+
+/** A list of strings as Rust's `{:?}` prints it. */
+const debug = (xs: ReadonlyArray<string>) => `[${xs.map((x) => JSON.stringify(x)).join(", ")}]`;
+
+const step = async (wt: string, succeeded: boolean): Promise<RebaseStep> => {
+  const files = await unmergedFiles(wt);
+  if (succeeded && files.length === 0) return { _tag: "Done" };
+  if (!succeeded && files.length > 0)
+    return { _tag: "Conflict", commit: await revParse(wt, "REBASE_HEAD"), files };
+  throw new GitFailed(
+    "git rebase",
+    "exit",
+    null,
+    "",
+    `git rebase stopped without a conflict (exit ok: ${succeeded}, unmerged: ${debug(files)})`,
+  );
+};
+
+/** Rebases HEAD onto `onto`: the commits from `upstream`, or those not on `onto` without one. */
+export const rebase = async (wt: string, onto: string, upstream?: string): Promise<RebaseStep> => {
+  const args =
+    upstream === undefined
+      ? [...fixed("rebase", "-q"), operand(onto)]
+      : [...fixed("rebase", "-q", "--onto"), operand(onto), operand(upstream)];
+  return step(wt, await ok(wt, args));
+};
+
+export const rebaseAbort = async (wt: string) => {
+  await git(wt, fixed("rebase", "--abort"));
+};
+
+/**
+ * Commits the resolved conflict as the commit that did not apply, with its author and message,
+ * plus `trailer`, and goes on with the next commit. A resolution that leaves nothing to commit
+ * drops the commit, as git does one that applies empty. Only tracked files are staged.
+ */
+export const continueResolution = async (wt: string, trailer: string): Promise<RebaseStep> => {
+  const added = option("--trailer", trailer);
+  await git(wt, fixed("add", "-u"));
+  const staged = !(await ok(wt, fixed("diff", "--cached", "--quiet", "HEAD")));
+  if (staged) {
+    const author = Str.trim(
+      await text(wt, fixed("log", "-1", "--format=%an <%ae>", "REBASE_HEAD")),
+    );
+    const message = await withTrailer(
+      wt,
+      await text(wt, fixed("log", "-1", "--format=%B", "REBASE_HEAD")),
+      added,
+    );
+    await git(wt, [...fixed("commit", "-q"), ...option("--author", author), ...fixed("-F", "-")], {
+      input: message,
+      what: "git commit",
+    });
+  }
+  return step(
+    wt,
+    await ok(wt, staged ? fixed("rebase", "--continue") : fixed("rebase", "--skip"), {
+      env: { GIT_EDITOR: "true" },
+    }),
+  );
+};
+
+/** Whether `base..head` holds a merge commit: the branch keeps up with its base by merging. */
+export const hasMerges = async (wt: string, base: string, head: string) =>
+  Str.trim(
+    await text(wt, [...fixed("rev-list", "--merges", "-n1"), range(operand(base), operand(head))]),
+  ) !== "";
+
+/** Whether `a` and `b` merge with no conflict. Writes objects, and touches no worktree. */
+export const mergesCleanly = async (wt: string, a: string, b: string) => {
+  const r = await git(
+    wt,
+    [...fixed("merge-tree", "--write-tree", "--no-messages"), operand(a), operand(b)],
+    {
+      exitIsAnswer: true,
+    },
+  );
+  if (r.code === 0) return true;
+  if (r.code === 1) return false;
+  throw new GitFailed(
+    "git merge-tree",
+    "exit",
+    r.code,
+    r.stderr,
+    `git merge-tree: ${Str.trim(r.stderr)}`,
+  );
+};
+
+/**
+ * Merges `rev` into HEAD as a merge commit with `message`, by MergeLoop. The files it conflicts
+ * in, left for `commitMerge`: none once it is committed.
+ */
+export const merge = async (wt: string, rev: string, message: string) => {
+  const merged = await ok(
+    wt,
+    [...fixed("merge", "-q", "--no-ff", "--no-edit"), ...option("-m", message), operand(rev)],
+    {
+      env: AS_MERGELOOP,
+    },
+  );
+  const files = await unmergedFiles(wt);
+  if (merged === (files.length === 0)) return files;
+  throw new GitFailed(
+    "git merge",
+    "exit",
+    null,
+    "",
+    `git merge stopped without a conflict (exit ok: ${merged}, unmerged: ${debug(files)})`,
+  );
+};
+
+/** Commits the resolved conflict of a stopped `merge`, with its message and `trailer`. */
+export const commitMerge = async (wt: string, message: string, trailer: string) => {
+  const added = option("--trailer", trailer);
+  await git(wt, fixed("add", "-u"));
+  await git(wt, fixed("commit", "-q", "--no-verify", "-F", "-"), {
+    input: await withTrailer(wt, message, added),
+    env: AS_MERGELOOP,
+    what: "git commit",
+  });
+};
+
+/** Writes the commits `exclude..rev` to `bundle`, under `refs/heads/result`. */
+export const createBundle = async (repo: string, bundle: string, rev: string, exclude: string) => {
+  const args = [
+    ...fixed("bundle", "create", "-q"),
+    operand(bundle),
+    ...fixed("refs/heads/result"),
+    exclusion(operand(exclude)),
+  ];
+  await git(repo, [...fixed("update-ref", "refs/heads/result"), operand(rev)]);
+  await git(repo, args);
+};

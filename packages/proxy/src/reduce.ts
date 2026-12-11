@@ -22,13 +22,41 @@ export const MAX_ERROR = 64 * 1024;
 /** A run of this many characters of a secret, in any of its forms, is a leak. */
 export const SECRET_RUN = 8;
 
-/** The forms an echo of `secret` could take: as it is, in other letter case, URL- or base64-encoded. */
-const forms = (secret: string): ReadonlyArray<string> => {
-  const b64 = /^\p{ASCII}*$/u.test(secret) ? btoa(secret) : "";
-  return [secret, encodeURIComponent(secret), b64, b64.replaceAll("+", "-").replaceAll("/", "_")]
-    .filter((f) => f !== "")
-    .map((f) => f.toLowerCase());
+/**
+ * The forms of a secret the proxy looks for, the whole list: anything else is out of its reach.
+ * Each is matched in any letter case.
+ * - the secret itself, and URL-encoded (`encodeURIComponent`);
+ * - base64, in the standard alphabet and in the URL-safe one: the characters that encode the
+ *   secret's bytes alone, at each of the three byte alignments it could have within a longer
+ *   encoded text. Padded and unpadded encodings of the secret alone hold the first, so both are
+ *   caught;
+ * - hex.
+ * Not on the list, so not looked for: base32, decimal, any other encoding, compression or cipher,
+ * a secret reversed, or one with other characters between its own.
+ */
+export const secretForms = (secret: string): ReadonlyArray<string> => {
+  if (secret === "") return [];
+  const bytes = new TextEncoder().encode(secret);
+  const out = new Set<string>([secret, encodeURIComponent(secret), hex(bytes)]);
+  for (let at = 0; at < 3; at++) {
+    // Encoded after `at` bytes of anything, before two more: only the characters whose six bits
+    // all come from the secret are its own.
+    const framed = new Uint8Array(at + bytes.length + 2);
+    framed.set(bytes, at);
+    const b64 = btoa(String.fromCharCode(...framed));
+    const own = b64.slice(Math.ceil((8 * at) / 6), Math.floor((8 * (at + bytes.length)) / 6));
+    out.add(own);
+    out.add(own.replaceAll("+", "-").replaceAll("/", "_"));
+  }
+  return [...out].filter((f) => f !== "");
 };
+
+const hex = (bytes: Uint8Array): string =>
+  [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** The forms, lowercased: how every match reads them. */
+const forms = (secret: string): ReadonlyArray<string> =>
+  secretForms(secret).map((f) => f.toLowerCase());
 
 /**
  * Whether `s` holds a run of `SECRET_RUN` characters (or a whole secret shorter than that) of any

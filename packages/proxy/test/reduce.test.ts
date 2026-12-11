@@ -15,6 +15,7 @@ import {
   refusingStatus,
   responseHeaders,
   SHORTEST_SECRET,
+  secretForms,
   WITHHELD,
 } from "../src/reduce.ts";
 
@@ -440,6 +441,49 @@ describe("responseHeaders", () => {
   });
 });
 
+describe("the forms of a secret looked for (review 4, F6)", () => {
+  const forms = [KEY, TOKEN].flatMap((s) => secretForms(s));
+  const b64 = (s: string) => btoa(s);
+  const url = (s: string) => s.replaceAll("+", "-").replaceAll("/", "_");
+
+  it("are the secret, URL-encoded, base64 and base64url at every alignment, and hex", () => {
+    // One whose base64 has both characters the two alphabets spell differently.
+    const odd = "sk-ant-api03-?>~?>~?>~?>~0123456789";
+    expect(/[+/]/.test(btoa(odd)) && /[+/]/.test(btoa(`x${odd}y`))).toBe(true);
+    for (const s of [KEY, TOKEN, odd]) {
+      const whole = [
+        s,
+        b64(s),
+        b64(s).replace(/=+$/, ""),
+        url(b64(s)),
+        url(b64(s)).replace(/=+$/, ""),
+        // Within a longer encoded text, after one and after two bytes of other text.
+        b64(`x${s}y`),
+        b64(`xy${s}z`),
+        url(b64(`x${s}y`)),
+        url(b64(`xy${s}z`)),
+        [...new TextEncoder().encode(s)].map((b) => b.toString(16).padStart(2, "0")).join(""),
+      ];
+      for (const w of [...whole, ...whole.map((x) => x.toUpperCase())])
+        expect([s.slice(0, 6), w, holdsSecret(`said ${w}.`, [s])]).toEqual([
+          s.slice(0, 6),
+          w,
+          true,
+        ]);
+    }
+    // Nine forms each at most: the secret, URL-encoded (here itself), three of each alphabet, hex.
+    expect(forms.length).toBeLessThanOrEqual(2 * 9);
+  });
+
+  it("a form with one character changed is not the secret", () => {
+    for (const f of forms) {
+      // Changed in a way no letter case undoes.
+      const changed = `${f.slice(0, 10)}${f[10]?.toLowerCase() === "q" ? "z" : "q"}${f.slice(11)}`;
+      expect(holdsSecret(changed, [KEY, TOKEN])).toBe(false);
+    }
+  });
+});
+
 describe("digits slots (review 3, R2)", () => {
   it("a secret of digits in a sequence number is never written, and what is withheld is constants only", () => {
     const digits = "209715200123";
@@ -502,6 +546,67 @@ describe("digits slots (review 3, R2)", () => {
         resets_in_seconds: 60,
       },
     });
+  });
+
+  it("each slot at its bound is written, and one digit past it is not (review 4, F6)", () => {
+    const at = (n: number) => "9".repeat(n);
+    const past = (n: number) => `1${"0".repeat(n)}`;
+    const message = (m: string) => {
+      const said = bytes(
+        JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: m } }),
+      );
+      return (
+        value(reduceError("messages", 400, said, [], MODEL)) as { error: { message: string } }
+      ).error.message;
+    };
+    const FALLBACK = "the provider answered 400 (invalid_request_error)";
+    const patterns = [
+      (d: ReadonlyArray<string>) => `prompt is too long: ${d[0]} tokens > ${d[1]} maximum`,
+      (d: ReadonlyArray<string>) =>
+        `input length and \`max_tokens\` exceed context limit: ${d[0]} + ${d[1]} > ${d[2]}, decrease input length or \`max_tokens\` and try again`,
+      (d: ReadonlyArray<string>) =>
+        `max_tokens: ${d[0]} > ${d[1]}, which is the maximum allowed number of output tokens for ${MODEL}`,
+    ];
+    for (const [i, write] of patterns.entries())
+      for (let slot = 0; slot < 3; slot++) {
+        const fits = ["1", "1", "1"].map((d, j) => (j === slot ? at(8) : d));
+        const over = ["1", "1", "1"].map((d, j) => (j === slot ? past(8) : d));
+        if (i !== 1 && slot === 2) continue;
+        expect([i, slot, message(write(fits))]).toEqual([i, slot, write(fits)]);
+        expect([i, slot, message(write(over))]).toEqual([i, slot, FALLBACK]);
+      }
+    const resets = (resets_at: number, resets_in_seconds: number) =>
+      value(
+        reduceError(
+          "responses",
+          429,
+          bytes(
+            JSON.stringify({
+              error: { type: "usage_limit_reached", resets_at, resets_in_seconds },
+            }),
+          ),
+          [],
+          MODEL,
+        ),
+      ) as { error: Record<string, unknown> };
+    expect(resets(Number(at(10)), Number(at(8))).error).toMatchObject({
+      resets_at: Number(at(10)),
+      resets_in_seconds: Number(at(8)),
+    });
+    const over = resets(Number(past(10)), Number(past(8))).error;
+    expect(["resets_at" in over, "resets_in_seconds" in over]).toEqual([false, false]);
+    const frame = (sequence_number: number) =>
+      value(
+        reduceFrame(
+          "responses",
+          "error",
+          { type: "error", sequence_number, code: "server_error", message: "x" },
+          [],
+          MODEL,
+        ),
+      ) as Record<string, unknown>;
+    expect(frame(Number(at(9))).sequence_number).toBe(Number(at(9)));
+    expect("sequence_number" in frame(Number(past(9)))).toBe(false);
   });
 
   it("no slot can hold the shortest secret this deployment has", () => {

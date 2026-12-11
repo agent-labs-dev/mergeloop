@@ -220,10 +220,16 @@ export interface LaneView {
   readonly trunk: string;
   readonly entries: ReadonlyArray<EntryView>;
   readonly batch: number | null;
+  /**
+   * Not the Rust's: why the repo's queue cannot be shown or does not run as it should, its object
+   * unreachable or its alarms failing. On a repo's lanes, or on an entry of its own with no trunk.
+   */
+  readonly unavailable?: string;
 }
 export const LaneView: Schema.Codec<LaneView> = Schema.Struct({
   repo: Schema.String,
   trunk: Schema.String,
   entries: Schema.Array(EntryView),
   batch: Schema.NullOr(U32),
+  unavailable: Schema.optionalKey(Schema.String),
 });

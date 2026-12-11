@@ -1,9 +1,13 @@
 // A repository's object has one name, made in one place: `RepoQueues`, from GitHub's id of the
 // repository. Every method takes that id, and nothing else addresses an object.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
+import { RepoName } from "@mergeloop/core";
+import { QueueLanes } from "@mergeloop/handlers";
 import type { DoorMessageEncoded } from "@mergeloop/webhooks";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type RepoQueue from "../src/RepoQueue.ts";
 import { PROBE_OBJECT } from "../src/RepoQueue.ts";
@@ -45,7 +49,8 @@ describe("RepoQueues", () => {
     await Effect.runPromise(queues.status(42));
     await Effect.runPromise(queues.deliver(42, message));
     await Effect.runPromise(queues.door(42));
-    expect(names).toEqual(["repo:42", "repo:42", "repo:42", "repo:42"]);
+    await Effect.runPromise(queues.lanes(42, Option.getOrThrow(RepoName.parse("o/r"))));
+    expect(names).toEqual(["repo:42", "repo:42", "repo:42", "repo:42", "repo:42"]);
     await Effect.runPromise(queues.probe);
     expect(names.at(-1)).toBe(PROBE_OBJECT);
   });
@@ -88,5 +93,40 @@ describe("the objects' namespace", () => {
         ),
     );
     expect(addressing).toEqual(["RepoQueues.ts"]);
+  });
+});
+
+describe("the queue route's lanes", () => {
+  const OR = Option.getOrThrow(RepoName.parse("o/r"));
+  const lanesOver = (queues: Layer.Layer<RepoQueues>) =>
+    Effect.runPromiseExit(
+      Effect.flatMap(QueueLanes, (l) => l.ofRepo(42, OR)).pipe(
+        Effect.provide(RepoQueues.lanes.pipe(Layer.provide(queues))),
+      ),
+    );
+
+  it("asks the repository's object by its id, under the name the route asked by", async () => {
+    const asked: Array<string> = [];
+    const view = { repo: "o/r", trunk: "main", entries: [], batch: null };
+    const queues = Layer.succeed(
+      RepoQueues,
+      RepoQueues.of({
+        ...Effect.runSync(Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.layerMemory))),
+        lanes: (repoId, repo) =>
+          Effect.sync(() => {
+            asked.push(`${repoId} ${repo.toString()}`);
+            return [view];
+          }),
+      }),
+    );
+    expect(await lanesOver(queues)).toEqual(Exit.succeed([view]));
+    expect(asked).toEqual(["42 o/r"]);
+  });
+
+  it("fails, saying which, when the object does not answer", async () => {
+    const exit = await lanesOver(RepoQueues.layerUnavailable);
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(JSON.stringify(exit)).toContain("QueueLanesFailed");
+    expect(JSON.stringify(exit)).toContain('"repoId":42');
   });
 });

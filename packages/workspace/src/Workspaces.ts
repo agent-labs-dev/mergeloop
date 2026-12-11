@@ -93,7 +93,7 @@ const COLUMNS = `installation_id, repo_id, name, enabled, has_config, config_err
     AND s.suspended_at IS NOT NULL) AS suspended`;
 
 /** A live repository whose queue runs, as `repos_on` indexes it, of an installation not suspended. */
-const ON = `gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))
+export const ON = `gone_at IS NULL AND (enabled = 1 OR (enabled IS NULL AND has_config = 1))
   AND NOT EXISTS (SELECT 1 FROM installation_states s
     WHERE s.installation_id = repos.installation_id AND s.suspended_at IS NOT NULL)`;
 

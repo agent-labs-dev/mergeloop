@@ -58,7 +58,7 @@ import {
   SettingsLive,
   WebhooksLive,
 } from "../../src/index.ts";
-import { make as queuePort } from "../../src/queue.ts";
+import { QueueLanes, make as queuePort } from "../../src/queue.ts";
 import { GitHubAccess, type Installation } from "../../src/repoGitHub.ts";
 import { installationToken } from "../fakeGitHub.ts";
 import { headersOf, TOKENS } from "../routes.ts";
@@ -221,7 +221,9 @@ type Reads = Context.Service.Shape<typeof History>;
 const queueOver = (wrap: (h: Reads) => Reads) =>
   Layer.effect(
     QueueHandlers,
-    Effect.map(History, (h) => queuePort(wrap(h))),
+    Effect.gen(function* () {
+      return queuePort(wrap(yield* History), yield* QueueLanes);
+    }),
   ) as unknown as Layer.Layer<never, never, never>;
 
 /** Every installation the walk's world has. */
@@ -249,8 +251,8 @@ export const readsAllTenants = queueOver((h) => {
 /** Answers history with its page, but never the cursor to the next. */
 export const pageWithoutCursor = Layer.effect(
   QueueHandlers,
-  Effect.map(History, (h) => {
-    const real = queuePort(h);
+  Effect.gen(function* () {
+    const real = queuePort(yield* History, yield* QueueLanes);
     return {
       ...real,
       history: (r: Parameters<typeof real.history>[0]) =>
@@ -262,8 +264,8 @@ export const pageWithoutCursor = Layer.effect(
 /** Pages on with the cursor, but drops the filters once it has one: outcome, author, repo. */
 export const cursorDropsItsFilters = Layer.effect(
   QueueHandlers,
-  Effect.map(History, (h) => {
-    const real = queuePort(h);
+  Effect.gen(function* () {
+    const real = queuePort(yield* History, yield* QueueLanes);
     type Request = Parameters<typeof real.history>[0];
     return {
       ...real,

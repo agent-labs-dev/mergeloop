@@ -97,7 +97,8 @@ const workspaceRule = (ok: number): Rule => ({
   rust: "Caller, then caller.workspace(id): no session or a setup session 401, a token 403, a user of other workspaces 404",
   status: { none: 401, setup: 401, user: ok, other: 404, token: 403 },
   holds: (kind, a) => {
-    if (kind === "user" && !a.text.startsWith("{")) return "a user of the workspace gets its view";
+    // A view is an object, or a list of them (`lanes`).
+    if (kind === "user" && !/^[[{]/.test(a.text)) return "a user of the workspace gets its view";
     if (kind === "token" && !a.text.includes("needs a MergeLoop sign-in"))
       return "a token is told to sign in";
     if (kind === "other" && a.text !== "no such workspace")
@@ -665,7 +666,13 @@ export const RULES: Readonly<Record<string, Rule>> = {
   },
   "reviewSettings.reviewSettings": workspaceRule(200),
   "reviewSettings.setReviewSettings": workspaceRule(200),
-  "queue.lanes": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
+  "queue.lanes": readRule(
+    "Caller, caller.workspace_repos(id): the lanes of the repos the user reads",
+    (j) => {
+      const repos = [...new Set((j as Array<{ repo: string }>).map((l) => l.repo))];
+      return JSON.stringify(repos) === '["o/r"]' ? undefined : `repos ${JSON.stringify(repos)}`;
+    },
+  ),
   "queue.openPulls": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
   "queue.events": eventsRule(501),
   "queue.events/otherRepo": eventsRule(404),

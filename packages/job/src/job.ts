@@ -274,7 +274,15 @@ export const markersIn = async (
     throw spent(e);
   }
   const open = await openRegular(join(dir, file));
-  if (open === undefined) return false;
+  if (open === undefined) {
+    // Checked after the open, its last work, as is every answer it gives.
+    try {
+      Budget.check(within);
+    } catch (e) {
+      throw spent(e);
+    }
+    return false;
+  }
   try {
     // The end of what was read before: a marker can start in it. A newline at first, for the
     // file's start.
@@ -291,7 +299,10 @@ export const markersIn = async (
       read += bytesRead;
       if (read > fileMax) throw unchecked(`past ${fileMax} bytes`);
       const seen = Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
-      if (seen.includes(OPENING) || seen.includes(CLOSING)) return true;
+      if (seen.includes(OPENING) || seen.includes(CLOSING)) {
+        Budget.check(within);
+        return true;
+      }
       carry = seen.subarray(1 - OPENING.length);
     }
   } catch (e) {

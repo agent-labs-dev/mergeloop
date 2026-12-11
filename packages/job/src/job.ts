@@ -6,7 +6,7 @@
 // The agent's resolution of a conflict is the next layer's: here a conflict ends the job as the
 // Rust's does when it is left for later, or when no agent can be given it.
 import { constants } from "node:fs";
-import { type FileHandle, mkdir, mkdtemp, open, readdir, rm, writeFile } from "node:fs/promises";
+import { type FileHandle, mkdir, mkdtemp, open, opendir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ci, Provider, Trailers } from "@mergeloop/core";
@@ -18,6 +18,7 @@ import {
   RESULT_FILE,
 } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
+import * as Budget from "./budget.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
 import type { Verify } from "./verify.ts";
@@ -54,6 +55,15 @@ export const checksFor = async (
 
 /** The most of a workflow read: one past it is not read at all. */
 export const WORKFLOW_MAX = 1024 * 1024;
+/** What a read of a file asks for at a time. */
+export const READ_CHUNK = 64 * 1024;
+
+/**
+ * What reading the CI's workflows is one step of, with its budget: the bytes of every name listed
+ * and every workflow read, in all; the entries listed, whatever each turns out to be; and its time.
+ * Past any, the job fails.
+ */
+export const CI_READ: Budget.Bounds = { bytes: 16 * 1024 * 1024, entries: 1_000, ms: 10_000 };
 
 /**
  * `path` opened for reading if it is a regular file (a link to one followed, as the Rust's
@@ -72,59 +82,87 @@ export const openRegular = async (path: string): Promise<FileHandle | undefined>
   } catch {
     // Told nothing: not a file to read.
   }
-  await file.close();
+  await file.close().catch(() => undefined);
   return undefined;
 };
 
 /**
  * A workflow's text, as the Rust reads it: a regular file, and all of it UTF-8. Never a pipe it
- * would wait on or a device it would read for ever. A file past `WORKFLOW_MAX` bytes is not read.
+ * would wait on or a device it would read for ever. A file past `WORKFLOW_MAX` bytes is not read,
+ * nor one that grows as it is read. Every read is checked against `within` and spent from it, a
+ * file not kept included.
  */
-const readWorkflow = async (path: string): Promise<string | undefined> => {
+const readWorkflow = async (path: string, within: Budget.Budget): Promise<string | undefined> => {
+  Budget.check(within);
   const file = await openRegular(path);
   if (file === undefined) return undefined;
   try {
-    const bytes = Buffer.alloc(WORKFLOW_MAX + 1);
-    // Read until one past the bound, or its end: a read may give less than it was asked for.
+    // One buffer, the size the file says it is and one more, at most one past the bound. Filled,
+    // the file is past the bound, or grew as it was read: not read.
+    const bytes = Buffer.allocUnsafe(Math.min((await file.stat()).size + 1, WORKFLOW_MAX + 1));
     let got = 0;
-    for (;;) {
-      const { bytesRead } = await file.read(bytes, got, bytes.length - got, got);
-      if (bytesRead === 0) break;
+    // Until its end: a read may give less than it was asked for. Each read spent checks the
+    // budget, so it is checked before the next.
+    while (got < bytes.length) {
+      const want = Budget.readable(within, Math.min(READ_CHUNK, bytes.length - got));
+      const { bytesRead } = await file.read(bytes, got, want, null);
+      Budget.read(within, bytesRead);
+      if (bytesRead === 0) return Git.utf8(bytes.subarray(0, got));
       got += bytesRead;
-      if (got === bytes.length) return undefined;
     }
-    return Git.utf8(bytes.subarray(0, got));
-  } catch {
+    return undefined;
+  } catch (e) {
+    if (e instanceof Budget.Spent) throw e;
     return undefined;
   } finally {
-    await file.close();
+    await file.close().catch(() => undefined);
   }
 };
 
+/** What is in a directory, a few entries at a time, in whatever order. */
+async function* entries(at: string): AsyncIterable<string> {
+  for await (const entry of await opendir(at)) yield entry.name;
+}
+
 /**
- * The commands the repo's own workflows run for a pull request, read from the checkout. `list`
- * names what is in a directory, in whatever order.
+ * The commands the repo's own workflows run for a pull request, read from the checkout, one
+ * workflow at a time: only the commands are kept. All of it is one step, held to `within`: each
+ * entry `list` gives is counted as it is listed, and its name spent, before it is kept or opened.
  */
 export const checksFromCi = async (
   dir: string,
-  list: (at: string) => Promise<ReadonlyArray<string>> = (at) => readdir(at),
+  list: (at: string) => AsyncIterable<string> | Iterable<string> = entries,
+  within: Budget.Budget = Budget.of("reading the CI's workflows", CI_READ),
 ): Promise<Array<string>> => {
   const at = join(dir, ".github/workflows");
-  let names: ReadonlyArray<string>;
+  const names: Array<Buffer> = [];
   try {
-    names = await list(at);
-  } catch {
+    for await (const name of list(at)) {
+      Budget.entry(within);
+      const bytes = Buffer.from(name);
+      Budget.read(within, bytes.length);
+      names.push(bytes);
+    }
+  } catch (e) {
+    if (e instanceof Budget.Spent) throw e;
     return [];
-  }
-  const files: Array<readonly [string, string]> = [];
-  for (const name of names) {
-    const text = await readWorkflow(join(at, name));
-    if (text !== undefined) files.push([name, text]);
   }
   // The workflows in a fixed order, so a review of the same head sees the same commands: by the
   // bytes of their names, as the Rust's `str` orders them.
-  files.sort((a, b) => Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0])));
-  return [...Ci.verifyFromCi(files)];
+  names.sort(Buffer.compare);
+  const commands: Array<string> = [];
+  for (const bytes of names) {
+    const name = bytes.toString();
+    const text = await readWorkflow(join(at, name), within);
+    if (text === undefined) continue;
+    // As `Ci.verifyFromCi` takes them all at once: each command once, at most `Ci.MAX`.
+    for (const command of Ci.verifyFromCi([[name, text]])) {
+      if (commands.includes(command)) continue;
+      commands.push(command);
+      if (commands.length === Ci.MAX) return commands;
+    }
+  }
+  return commands;
 };
 
 /** A job at work: its spec, in its checkout `dir`, with the checks its agent runs. */

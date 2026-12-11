@@ -1,0 +1,365 @@
+// The model proxy, composed: a job's CLI calls it through the gate, which has already found the
+// job's record by its props. In order:
+// 1. who calls: the job running and before its deadline; the job's token, except on Claude Code's
+//    hello, which carries none and is answered here;
+// 2. the route and headers, before anything is read or asked for;
+// 3. the body: a `Content-Length` up to `MAX_BODY` (an encoding is a header the shape refuses), read within `BODY_MS`
+//    and the job's deadline, under the isolate's bound on bodies (`Bodies`); a refusal cancels it
+//    unread, so the CLI is not left waiting on its upload;
+// 4. the request decided (`request.ts`) for the job's grant and the workspace's credential;
+// 5. its reservation (`meter.ts`) admitted by the record (`job.ts`); a call that waits for room
+//    asks again, up to the cap's wait;
+// 6. the job asked again at the last moment, then forwarded, with an abort at the deadline and
+//    at the job's end (polled every `POLL_MS`);
+// 7. the answer relayed (`relay.ts`), its settle or cut, and what it was, written to the record.
+//
+// Memory: a body is held as at most one copy once decided, its encoding, and that copy is let go
+// as soon as the upstream call has taken it, before the answer is relayed. While it is read and
+// decided it is held twice (the bytes read and their encoding), and `Bodies` counts both: at most
+// `ISOLATE_BODIES` of body bytes are held in one isolate. A body is parsed and decided in one
+// synchronous step, so one parse tree at most is alive in an isolate at a time.
+//
+// Every write to the record is awaited and handed to `waitUntil`, the platform's own keeping past
+// the response (the Worker's `ctx.waitUntil`): none rests on a timer or on the isolate living on.
+
+import type { Bodies } from "./bodies.ts";
+import type { Api, Credential, Provider, Upstreams } from "./grant.ts";
+import { type Admission, CAPS, type JobRecord, live } from "./job.ts";
+import { type Reservation, reserve } from "./meter.ts";
+import { type Ledger, type Outcome, relay } from "./relay.ts";
+import { type Decided, decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
+import type { Shapes } from "./shape.ts";
+
+/** A request decided to go: only what is sent, and its reservation. */
+interface Prepared {
+  readonly _tag: "Prepared";
+  readonly api: Api;
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: Uint8Array;
+  readonly reservation: Reservation;
+}
+
+/** The largest request body. */
+export const MAX_BODY = 8 * 1024 * 1024;
+
+/** How long a body may take to arrive once its turn has come, within the job's deadline. */
+export const BODY_MS = 30_000;
+
+/** How often a call in flight asks whether its job has ended. */
+export const POLL_MS = 10_000;
+
+/** How often a call waiting for room asks again: from the first, doubling to the last. */
+export const WAIT_STEPS_MS = [100, 2_000] as const;
+
+export interface ModelProxy {
+  /** The job's key: what its bodies are counted under in the isolate. */
+  readonly job: string;
+  readonly record: JobRecord;
+  /** The workspace's credential for the provider now, or none left. */
+  readonly credential: (provider: Provider) => Promise<Credential | null>;
+  readonly shapes: Shapes;
+  readonly upstreams: Upstreams;
+  readonly fetch: (url: string, init: RequestInit) => Promise<Response>;
+  readonly bodies: Bodies;
+  /** Keeps a write going past the response: the Worker's `ctx.waitUntil`. */
+  readonly waitUntil: (p: Promise<unknown>) => void;
+  readonly pollMs?: number;
+  readonly waitStepsMs?: readonly [number, number];
+  /** How long a call waits for room in flight: the job's `Caps.waitMs`. */
+  readonly waitMs?: number;
+  readonly bodyMs?: number;
+}
+
+/** Equal strings, compared in time that depends only on their lengths. */
+const same = (a: string, b: string): boolean => {
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++)
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+};
+
+/** The proxy's own answer, in `api`'s shape: never retried, since none mends by retrying. */
+const answer = (api: Api, status: number, type: string, message: string) =>
+  new Response(errorBody(api, type, message), {
+    status,
+    headers: { "content-type": "application/json", "x-should-retry": "false" },
+  });
+
+/**
+ * What the proxy answers when the job is over, or the token is not its, and when a cap is
+ * reached: a 400, the one status on which both pinned CLIs end at once and keep the reason, and
+ * on which the job program's drivers read the run as failed, not as the provider unavailable
+ * (`record/answers.json`, from running them against the proxy: Codex retries a 401 five times
+ * and drops a 429's reason; both drivers read a 401 or 429 as the provider's refusal).
+ */
+const OVER = { status: 400, type: "invalid_request_error" } as const;
+const CAPPED = { status: 400, type: "invalid_request_error" } as const;
+
+/** `body`, read whole when it is exactly `length` bytes before `signal` aborts, else none. */
+const readExactly = async (
+  body: ReadableStream<Uint8Array> | null,
+  length: number,
+  signal: AbortSignal,
+): Promise<Uint8Array | undefined> => {
+  const out = new Uint8Array(length);
+  if (body === null) return length === 0 ? out : undefined;
+  const reader = body.getReader();
+  const gone = () => void reader.cancel().catch(() => {});
+  signal.addEventListener("abort", gone, { once: true });
+  let at = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return undefined;
+      if (done) return at === length ? out : undefined;
+      if (at + value.length > length) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      out.set(value, at);
+      at += value.length;
+    }
+  } catch {
+    return undefined;
+  } finally {
+    signal.removeEventListener("abort", gone);
+  }
+};
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+
+/** A job's call to the model proxy, answered. */
+export const handle = async (proxy: ModelProxy, request: Request): Promise<Response> => {
+  const url = new URL(request.url);
+  const path = url.pathname + url.search;
+  const api: Api = path.startsWith("/openai/") ? "responses" : "messages";
+  const headers: Record<string, string> = {};
+  request.headers.forEach((v, k) => {
+    headers[k] = v;
+  });
+  /** A write the properties rest on: awaited, and kept past the response. */
+  const durable = <T>(p: Promise<T>): Promise<T> => {
+    proxy.waitUntil(p);
+    return p;
+  };
+  const refuse = async (res: Response) => {
+    await request.body?.cancel().catch(() => {});
+    return res;
+  };
+  const refused = async (d: {
+    status: number;
+    body: string;
+    refusal: Parameters<JobRecord["event"]>[0] | undefined;
+  }) => {
+    if (d.refusal !== undefined) await durable(proxy.record.event(d.refusal));
+    return refuse(
+      new Response(d.body, { status: d.status, headers: { "content-type": "application/json" } }),
+    );
+  };
+  const over = () =>
+    refuse(answer(api, OVER.status, OVER.type, "the job has ended, or this is not its token"));
+
+  const access = await proxy.record.access();
+  if (!live(access, Date.now())) return over();
+  const blank: Incoming = { method: request.method, path, headers, body: undefined };
+  const front = decideWithoutGrant(blank, proxy.shapes);
+  if (front?._tag === "Local") return new Response(null, { status: front.status });
+  const token = headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /, "") ?? "";
+  if (!same(token, access.token)) return over();
+  if (front?._tag === "Refused") return refused(front);
+
+  const stated = headers["content-length"];
+  if (stated === undefined)
+    return refuse(answer(api, 411, "invalid_request_error", "a body without a length"));
+  if (!/^\d{1,9}$/.test(stated))
+    return refuse(answer(api, 400, "invalid_request_error", "a length that is no number"));
+  const length = Number(stated);
+  if (length > MAX_BODY)
+    return refuse(answer(api, 413, "request_too_large", `a body over ${MAX_BODY} bytes`));
+
+  const credential = await proxy.credential(access.provider);
+  if (credential === null) {
+    await durable(proxy.record.answered("refusal"));
+    return refuse(
+      answer(
+        api,
+        401,
+        "authentication_error",
+        "the workspace has no credential for the job's model",
+      ),
+    );
+  }
+  const grant = { provider: access.provider, model: access.model, credential };
+
+  // The body: its turn waited for until the deadline, then read in time; held as counted, for the
+  // job and the isolate; decided in one step, then only its encoding kept.
+  const untilDeadline = () => AbortSignal.timeout(Math.max(0, access.deadline - Date.now()));
+  const gone = () =>
+    refuse(
+      answer(api, 400, "invalid_request_error", "the request was given up before it was sent"),
+    );
+  const hold = await proxy.bodies
+    .acquire(proxy.job, length, AbortSignal.any([request.signal, untilDeadline()]))
+    .catch(() => undefined);
+  if (hold === undefined) return request.signal.aborted ? gone() : over();
+  const reading = AbortSignal.any([
+    request.signal,
+    AbortSignal.timeout(
+      Math.max(0, Math.min(proxy.bodyMs ?? BODY_MS, access.deadline - Date.now())),
+    ),
+  ]);
+  let prepared: Prepared | Exclude<Decided, { readonly _tag: "Forward" }> | undefined;
+  try {
+    const raw = await readExactly(request.body, length, reading);
+    if (raw === undefined) {
+      hold.release();
+      return reading.aborted
+        ? refuse(answer(api, 408, "timeout_error", "the body did not arrive in time"))
+        : refuse(answer(api, 400, "invalid_request_error", "a body not of its stated length"));
+    }
+    // Decided in one synchronous step: one body is parsed at a time in an isolate, by construction.
+    prepared = (() => {
+      const d = decide({ ...blank, body: raw }, grant, proxy.shapes, proxy.upstreams);
+      if (d._tag !== "Forward") return d;
+      const r = reserve(d.api, grant, d.value, d.body.length);
+      // Only what is sent is kept: the parsed value and the bytes read are let go here.
+      return {
+        _tag: "Prepared" as const,
+        api: d.api,
+        url: d.url,
+        headers: d.headers,
+        body: d.body,
+        reservation: r,
+      };
+    })();
+  } catch (e) {
+    hold.release();
+    throw e;
+  }
+  if (prepared._tag !== "Prepared") {
+    hold.release();
+    return prepared._tag === "Local"
+      ? new Response(null, { status: prepared.status })
+      : refused(prepared);
+  }
+  // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer where
+  // their offered search was taken out. One longer than what was read is no CLI's, and is not sent.
+  if (prepared.body.length > length) {
+    hold.release();
+    return answer(api, 400, "invalid_request_error", "a body that encodes longer than it was sent");
+  }
+  hold.release(length - prepared.body.length);
+  const { api: sent, url: to, headers: upstreamHeaders, reservation } = prepared;
+  let body: Uint8Array | undefined = prepared.body;
+  prepared = undefined;
+
+  const route = url.pathname.endsWith("/count_tokens") ? "count" : "generation";
+  const [first, last] = proxy.waitStepsMs ?? WAIT_STEPS_MS;
+  // Waiting for room, in turn: never past the deadline; a CLI that hangs up leaves its place.
+  let admitted: Admission;
+  let ticket: number | undefined;
+  for (let step = first, waited = 0; ; step = Math.min(2 * step, last)) {
+    admitted = await durable(
+      proxy.record.admit(route, reservation.unit, reservation.amount, Date.now(), ticket),
+    );
+    if (admitted._tag !== "Wait") break;
+    ticket = admitted.ticket;
+    const left = access.deadline - Date.now();
+    if (waited >= (proxy.waitMs ?? CAPS.waitMs) || left <= 0) break;
+    await sleep(Math.min(step, left), request.signal);
+    waited += step;
+    if (request.signal.aborted) {
+      hold.release();
+      await durable(proxy.record.withdraw(ticket));
+      return gone();
+    }
+  }
+  if (admitted._tag !== "Admitted") {
+    hold.release();
+    if (admitted._tag === "Wait") await durable(proxy.record.withdraw(admitted.ticket));
+    if (admitted._tag === "Ended" || Date.now() >= access.deadline) return over();
+    await durable(proxy.record.event({ kind: "proxy-cap", cap: admitted.cap }));
+    return answer(
+      api,
+      CAPPED.status,
+      CAPPED.type,
+      `proxy-cap: ${admitted.cap}: the job reached its cap`,
+    );
+  }
+  const id = admitted.id;
+
+  // The job asked again at the last moment: nothing is sent for a job that has ended.
+  if (!live(await proxy.record.access(), Date.now())) {
+    hold.release();
+    await durable(proxy.record.settle(id, 0));
+    return over();
+  }
+
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  let jobEnded = false;
+  const deadline = setTimeout(() => end(), Math.max(0, access.deadline - Date.now()));
+  const poll = setInterval(() => {
+    proxy.record.ended().then(
+      (ended) => ended && end(),
+      () => {},
+    );
+  }, proxy.pollMs ?? POLL_MS);
+  const stop = () => {
+    clearTimeout(deadline);
+    clearInterval(poll);
+  };
+  function end() {
+    jobEnded = true;
+    stop();
+    abort();
+  }
+  const ledger: Ledger = {
+    settle: async (amount) => {
+      stop();
+      await durable(proxy.record.settle(id, amount));
+    },
+    cut: async () => {
+      stop();
+      await durable(proxy.record.cut(id));
+    },
+    answered: async (outcome: Outcome) => {
+      if (route === "generation") await durable(proxy.record.answered(outcome));
+    },
+  };
+
+  let upstream: Response;
+  try {
+    upstream = await proxy.fetch(to, {
+      method: "POST",
+      headers: upstreamHeaders,
+      body,
+      signal: controller.signal,
+      redirect: "manual",
+    });
+  } catch {
+    await ledger.cut();
+    // Not reached, before any output: the provider's failure, unless the job ended it or the CLI
+    // hung up.
+    await ledger.answered(jobEnded || request.signal.aborted ? "other" : "refusal");
+    return answer(api, 502, "api_error", "the model API could not be reached");
+  } finally {
+    // The upstream call has taken the body: it is let go before the answer is relayed.
+    body = undefined;
+    hold.release();
+  }
+  return relay(
+    { api: sent, grant, token: access.token, ledger, abort, endedByJob: () => jobEnded },
+    upstream,
+  );
+};

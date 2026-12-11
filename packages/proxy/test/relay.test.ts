@@ -1,0 +1,1259 @@
+// A provider's answer, relayed to the CLI: the model's stream byte for byte, its usage-bearing final
+// event held until the settle commits, any cut leaving the reservation, and nothing of the key or
+// the token in what reaches the CLI, whatever the upstream echoes.
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import * as Redacted from "effect/Redacted";
+import { beforeAll, describe, expect, it } from "vitest";
+import type { Api, Grant } from "../src/grant.ts";
+import { type Json, parse } from "../src/json.ts";
+import { messagesUsage, reserve, responsesUsage, settle } from "../src/meter.ts";
+import { leaks as leaksIn } from "../src/reduce.ts";
+import { type Call, type Ledger, MAX_LINE, type Outcome, relay } from "../src/relay.ts";
+import { type Captured, capture, concat, drain, str, text, unkind } from "./upstream.ts";
+
+const KEY = "sk-ant-api03-Q7vX2mN9pL4kR8tY6wE1zA5sD3fG0hJ";
+const TOKEN = "job-token-5d1c0e9a7b3f42e8";
+const ACCESS = "eyJhbGciOiJSUzI1NiJ9.plan-access-token-c41f";
+const ACCOUNT = "acct-7f3e2a91-0c5d-4b8e";
+
+const anthropic: Grant = {
+  provider: "anthropic",
+  model: "claude-opus-5-5",
+  credential: { kind: "apiKey", key: Redacted.make(KEY) },
+};
+const openai: Grant = {
+  provider: "openai",
+  model: "gpt-6.1-sol",
+  credential: { kind: "apiKey", key: Redacted.make(KEY) },
+};
+const plan: Grant = {
+  provider: "openai",
+  model: "gpt-6.1-sol",
+  credential: { kind: "chatgpt", accessToken: Redacted.make(ACCESS), accountId: ACCOUNT },
+};
+
+/** The reservation each grant's request makes: what a cut leaves spent. */
+const reservation = (api: Api, grant: Grant): number => {
+  const run = api === "messages" ? "claude-anthropic-edit-signed" : "codex-openai-reasoned";
+  const file = join(new URL(".", import.meta.url).pathname, "..", "recordings", `${run}.json`);
+  const r = JSON.parse(readFileSync(file, "utf8")) as {
+    requests: Array<{ method: string; body: string }>;
+  };
+  const body = (r.requests.findLast((q) => q.method === "POST") as { body: string }).body;
+  return reserve(api, grant, json(text(body)), text(body).length).amount;
+};
+
+/**
+ * A job record that keeps what the relay told it and what it leaves spent: a settle's amount, or
+ * a cut's whole reservation. Its settle commits when `commit` is called, if `manual`.
+ */
+const record = (manual = false, reserved = 0) => {
+  const log: Array<string> = [];
+  const state = {
+    log,
+    settled: undefined as number | undefined,
+    spent: 0,
+    cuts: 0,
+    outcomes: [] as Array<Outcome>,
+    commit: () => {},
+  };
+  const ledger: Ledger = {
+    settle: (amount) => {
+      log.push("settle");
+      state.settled = amount;
+      state.spent = amount;
+      return manual
+        ? new Promise<void>((resolve) => {
+            state.commit = resolve;
+          })
+        : Promise.resolve();
+    },
+    cut: async () => {
+      log.push("cut");
+      state.cuts++;
+      state.spent = reserved;
+    },
+    answered: async (o) => {
+      state.outcomes.push(o);
+    },
+  };
+  return { state, ledger };
+};
+
+type Relay = (call: Call, upstream: Response) => Promise<Response>;
+
+const call = (
+  api: Api,
+  grant: Grant,
+  ledger: Ledger,
+  abort = () => {},
+  endedByJob = () => false,
+): Call => ({ api, grant, token: TOKEN, ledger, abort, endedByJob });
+
+const json = (b: Uint8Array): Json => {
+  const r = parse(b);
+  if ("error" in r) throw new Error(`not JSON: ${str(b)}`);
+  return r.value;
+};
+
+/** Every SSE event's data in `bytes`, parsed. */
+const events = (bytes: Uint8Array): Array<{ event: string; data: Json }> =>
+  str(bytes)
+    .split("\n\n")
+    .filter((e) => e.trim() !== "")
+    .map((e) => {
+      const lines = e.split("\n");
+      const ev = lines.find((l) => l.startsWith("event: "))?.slice(7) ?? "";
+      const data = lines
+        .filter((l) => l.startsWith("data: "))
+        .map((l) => l.slice(6))
+        .join("\n");
+      return { event: ev, data: json(text(data)) };
+    });
+
+/** Whether `out` holds any run of 8 characters of a secret, in its bytes or its headers. */
+const leaks = (res: Response, body: Uint8Array, secrets: ReadonlyArray<string>): boolean => {
+  const all = [str(body), ...[...res.headers].map(([k, v]) => `${k}: ${v}`)].join("\n");
+  return leaksIn(all, secrets);
+};
+
+let messagesText: Captured;
+let messagesThinking: Captured;
+let messagesTool: Captured;
+let responsesText: Captured;
+let responsesExec: Captured;
+let streamError: Captured;
+let responsesFailed: Captured;
+
+beforeAll(async () => {
+  messagesText = await capture("messages", { text: "Both sides renamed it." }, anthropic.model);
+  messagesThinking = await capture(
+    "messages",
+    { text: "Kept theirs.", thinking: "signed" },
+    anthropic.model,
+  );
+  messagesTool = await capture(
+    "messages",
+    { tool: "Read", input: { file_path: "/work/a.ts" }, thinking: "redacted" },
+    anthropic.model,
+  );
+  responsesText = await capture("responses", { text: "Kept ours.", reasoning: true }, openai.model);
+  responsesExec = await capture("responses", { exec: "git status", reasoning: true }, openai.model);
+  streamError = await capture("messages", { streamError: "overloaded_error" }, anthropic.model);
+  responsesFailed = await capture(
+    "responses",
+    { failed: "rate_limit_exceeded", message: `slow down, ${KEY}` },
+    openai.model,
+  );
+});
+
+/** What the settle should be for a clean capture: the usage its final event names. */
+const expected = (api: Api, grant: Grant, c: Captured): number => {
+  if (api === "messages") {
+    const start = dataOf(c, "message_start") as { message: { usage: Json } };
+    const delta = dataOf(c, "message_delta") as { usage: Json };
+    return settle(grant, messagesUsage(start.message.usage, delta.usage));
+  }
+  const done = dataOf(c, "response.completed") as { response: { usage: Json } };
+  return settle(grant, responsesUsage(done.response.usage));
+};
+
+/** The data of `c`'s first `name` event. */
+const dataOf = (c: Captured, name: string): Json => {
+  const e = events(c.bytes).find((e) => e.event === name);
+  if (e === undefined) throw new Error(`no ${name} event`);
+  return e.data;
+};
+
+/** Where the settled usage ends in `c`: the byte after its last event's blank line. */
+const finalEnd = (api: Api, c: Captured): number => {
+  const s = str(c.bytes);
+  const at = s.indexOf(api === "messages" ? "event: message_stop" : "event: response.completed");
+  return new TextEncoder().encode(s.slice(0, s.indexOf("\n\n", at) + 2)).length;
+};
+
+/** Where the first model output's first line ends in `c`: from there the model has answered. */
+const outputAt = (api: Api, c: Captured): number => {
+  // The model's output is on its way once the first output event's data line is sent.
+  const name =
+    api === "messages" ? "event: content_block_start\n" : "event: response.output_item.added\n";
+  const s = str(c.bytes);
+  const data = s.indexOf("\n", s.indexOf(name) + name.length);
+  return new TextEncoder().encode(s.slice(0, data + 1)).length;
+};
+
+describe("a clean stream", () => {
+  const cases = () =>
+    [
+      ["messages", anthropic, messagesText],
+      ["messages", anthropic, messagesThinking],
+      ["messages", anthropic, messagesTool],
+      ["responses", openai, responsesText],
+      ["responses", openai, responsesExec],
+      ["responses", plan, responsesExec],
+    ] as const;
+
+  it("reaches the CLI byte for byte, in any chunking, and settles at its usage once", async () => {
+    for (const [api, grant, c] of cases())
+      for (const chunk of [1, 7, 64, c.bytes.length]) {
+        const { state, ledger } = record();
+        const res = await relay(call(api, grant, ledger), unkind(c, { chunk }).response);
+        const { bytes, ended } = await drain(res);
+        expect(ended).toBe("close");
+        expect(str(bytes)).toBe(str(c.bytes));
+        expect(state.log).toEqual(["settle"]);
+        expect(state.settled).toBe(expected(api, grant, c));
+        expect(state.settled).toBeGreaterThan(0);
+        expect(state.outcomes).toEqual(["model-response"]);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("text/event-stream");
+      }
+  });
+
+  it("is settled from a slow upstream's late usage", async () => {
+    const { state, ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind(messagesText, { chunk: 40, delay: 5 }).response,
+    );
+    await drain(res);
+    expect(state.settled).toBe(expected("messages", anthropic, messagesText));
+  });
+
+  it("on a ChatGPT plan is metered in weighted tokens", async () => {
+    const { state, ledger } = record();
+    await drain(await relay(call("responses", plan, ledger), unkind(responsesText).response));
+    const done = dataOf(responsesText, "response.completed") as { response: { usage: Json } };
+    const usage = responsesUsage(done.response.usage);
+    expect(state.settled).toBe(usage.input + usage.cacheWrite + 5 * usage.output);
+  });
+});
+
+describe("the usage-bearing final event", () => {
+  for (const [api, grant, name] of [
+    ["messages", anthropic, "message_delta"],
+    ["responses", openai, "response.completed"],
+  ] as const)
+    it(`${name} reaches the CLI only once the settle has committed`, async () => {
+      const c = api === "messages" ? messagesText : responsesText;
+      const { state, ledger } = record(true);
+      const res = await relay(call(api, grant, ledger), unkind(c, { chunk: 1 }).response);
+      const reader = res.body?.getReader();
+      if (reader === undefined) throw new Error("no body");
+      const got: Array<Uint8Array> = [];
+      // Read until the relay waits on the settle; the read left waiting is kept for after.
+      let pending = reader.read();
+      for (;;) {
+        const next = await Promise.race([
+          pending,
+          new Promise<"waiting">((r) => setTimeout(() => r("waiting"), 50)),
+        ]);
+        if (next === "waiting") break;
+        if (next.done) throw new Error("the stream ended before the settle committed");
+        got.push(next.value);
+        pending = reader.read();
+      }
+      expect(state.log).toEqual(["settle"]);
+      expect(str(concat(got))).not.toContain(`event: ${name}`);
+      expect(str(c.bytes).startsWith(str(concat(got)))).toBe(true);
+      state.commit();
+      for (let next = await pending; !next.done; next = await reader.read()) got.push(next.value);
+      expect(str(concat(got))).toBe(str(c.bytes));
+    });
+
+  it("held in a wrong proxy (the Rust's: every byte straight through) shows it to this test", async () => {
+    const wrong: Relay = async (_call, upstream) => upstream;
+    const { state, ledger } = record(true);
+    const res = await wrong(call("messages", anthropic, ledger), unkind(messagesText).response);
+    const { bytes } = await drain(res);
+    expect(state.log).toEqual([]);
+    expect(str(bytes)).toContain("event: message_delta");
+  });
+});
+
+describe("a cut", () => {
+  const cases = () =>
+    [
+      ["messages", anthropic, messagesThinking],
+      ["responses", openai, responsesExec],
+    ] as const;
+
+  it("upstream, at every byte: never recorded below what was billed, and told what it was", async () => {
+    for (const [api, grant, c] of cases()) {
+      const whole = finalEnd(api, c);
+      const answered = outputAt(api, c);
+      const reserved = reservation(api, grant);
+      // The oracle: the provider bills at most the whole stream's usage, at any cut.
+      const billed = expected(api, grant, c);
+      expect(reserved).toBeGreaterThan(billed);
+      for (let at = 0; at < c.bytes.length; at++)
+        for (const cutWith of ["error", "end"] as const) {
+          const { state, ledger } = record(false, reserved);
+          let aborted = 0;
+          const res = await relay(
+            call(api, grant, ledger, () => aborted++),
+            unkind(c, { chunk: 5, cutAt: at, cutWith }).response,
+          );
+          const { bytes, ended } = await drain(res);
+          const label = `${api} cut at ${at} by ${cutWith}`;
+          expect(str(c.bytes).startsWith(str(bytes)), label).toBe(true);
+          expect(state.spent, label).toBeGreaterThanOrEqual(billed);
+          if (at >= whole) {
+            expect([state.log, state.settled], label).toEqual([["settle"], billed]);
+          } else {
+            expect([state.log, state.spent], label).toEqual([["cut"], reserved]);
+            expect(str(bytes), label).not.toContain(
+              api === "messages" ? "event: message_delta" : "event: response.completed",
+            );
+            // A clean end on a line's end closes; one inside a line, or a break, is an error.
+            const onLine = at === 0 || c.bytes[at - 1] === 10;
+            expect(ended, label).toBe(cutWith === "end" && onLine ? "close" : "error");
+          }
+          expect(state.outcomes, label).toEqual([at >= answered ? "model-response" : "refusal"]);
+          if (cutWith === "error") expect(aborted, label).toBe(1);
+        }
+    }
+    // Every cut point of two streams: its own time, not a hang.
+  }, 60_000);
+
+  it("by the CLI hanging up, at any point: the reservation left unless settled at its usage", async () => {
+    for (const [api, grant, c] of cases()) {
+      const whole = finalEnd(api, c);
+      const reserved = reservation(api, grant);
+      for (let reads = 0; reads * 9 < c.bytes.length + 9; reads++) {
+        const { state, ledger } = record(false, reserved);
+        let aborted = 0;
+        const up = unkind(c, { chunk: 9 });
+        const res = await relay(
+          call(api, grant, ledger, () => aborted++),
+          up.response,
+        );
+        const reader = res.body?.getReader();
+        if (reader === undefined) throw new Error("no body");
+        for (let i = 0; i < reads; i++) if ((await reader.read()).done) break;
+        await reader.cancel();
+        const label = `${api} after ${reads} reads`;
+        if (up.seen.pulled < whole) {
+          expect([state.log, state.spent], label).toEqual([["cut"], reserved]);
+          expect(aborted, label).toBe(1);
+          expect(up.seen.cancelled, label).toBe(true);
+        } else
+          expect([state.log, state.settled], label).toEqual([["settle"], expected(api, grant, c)]);
+        expect(state.spent, label).toBeGreaterThanOrEqual(expected(api, grant, c));
+      }
+    }
+  });
+
+  it("by a hang-up before any output says neither model response nor refusal", async () => {
+    const { state, ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind(messagesText, { chunk: 4 }).response,
+    );
+    const reader = res.body?.getReader();
+    await reader?.read();
+    await reader?.cancel();
+    expect(state.outcomes).toEqual(["other"]);
+  });
+
+  it("after the last byte changes nothing", async () => {
+    const { state, ledger } = record();
+    const res = await relay(call("messages", anthropic, ledger), unkind(messagesText).response);
+    const reader = res.body?.getReader();
+    if (reader === undefined) throw new Error("no body");
+    for (;;) if ((await reader.read()).done) break;
+    await reader.cancel();
+    expect(state.log).toEqual(["settle"]);
+  });
+
+  it("by a hang-up while the settle commits still settles", async () => {
+    const { state, ledger } = record(true);
+    const res = await relay(call("messages", anthropic, ledger), unkind(messagesText).response);
+    const reader = res.body?.getReader();
+    if (reader === undefined) throw new Error("no body");
+    const pending = reader.read().then(async function more(): Promise<void> {
+      const n = await reader.read();
+      if (!n.done) return more();
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.log).toEqual(["settle"]);
+    await reader.cancel();
+    state.commit();
+    await pending.catch(() => {});
+    expect(state.log).toEqual(["settle"]);
+  });
+
+  it("by a CLI that never reads holds the upstream back", async () => {
+    const { state, ledger } = record();
+    const up = unkind(messagesThinking, { chunk: 16 });
+    await relay(call("messages", anthropic, ledger), up.response);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(up.seen.pulled).toBeLessThan(messagesThinking.bytes.length / 2);
+    expect(state.log).toEqual([]);
+  });
+
+  it("by a line longer than MAX_LINE: aborted, the reservation left", async () => {
+    const head = str(messagesText.bytes).split("\n\n")[0];
+    const long = text(`${head}\n\nevent: ping\ndata: "${"x".repeat(MAX_LINE)}"\n\n`);
+    const { state, ledger } = record();
+    let aborted = 0;
+    const up = unkind({ ...messagesText, bytes: long }, { chunk: 65536 });
+    const res = await relay(
+      call("messages", anthropic, ledger, () => aborted++),
+      up.response,
+    );
+    const { bytes, ended } = await drain(res);
+    expect(ended).toBe("error");
+    expect(state.log).toEqual(["cut"]);
+    expect(aborted).toBe(1);
+    expect(up.seen.cancelled).toBe(true);
+    expect(bytes.length).toBeLessThan(MAX_LINE);
+  });
+
+  it("by a line longer than MAX_LINE that came whole in one chunk", async () => {
+    const head = str(messagesText.bytes).split("\n\n")[0];
+    const long = text(`${head}\n\nevent: ${"x".repeat(MAX_LINE + 8)}\n\n`);
+    const { state, ledger } = record();
+    const up = unkind({ ...messagesText, bytes: long }, { chunk: long.length });
+    const { bytes, ended } = await drain(
+      await relay(call("messages", anthropic, ledger), up.response),
+    );
+    expect(ended).toBe("error");
+    expect(state.log).toEqual(["cut"]);
+    expect(bytes.length).toBeLessThan(MAX_LINE);
+  });
+
+  it("by a line that never ends: stopped at MAX_LINE, not at the stream's end", async () => {
+    const head = str(messagesText.bytes).split("\n\n")[0];
+    const endless = text(`${head}\n\nevent: ping\ndata: "${"x".repeat(3 * MAX_LINE)}`);
+    const { state, ledger } = record();
+    let aborted = 0;
+    const up = unkind({ ...messagesText, bytes: endless }, { chunk: 65536 });
+    const res = await relay(
+      call("messages", anthropic, ledger, () => aborted++),
+      up.response,
+    );
+    const { ended } = await drain(res);
+    expect(ended).toBe("error");
+    expect(state.log).toEqual(["cut"]);
+    expect(aborted).toBe(1);
+    expect(up.seen.pulled).toBeLessThan(MAX_LINE + 2 * 65536);
+  });
+
+  it("settles from message_start's input when the final delta names only its output", async () => {
+    const s = str(messagesText.bytes)
+      .split("\n\n")
+      .map((e) => {
+        if (!e.startsWith("event: message_delta\n")) return e;
+        const data = JSON.parse(e.split("\ndata: ")[1] ?? "");
+        return `event: message_delta\ndata: ${JSON.stringify({ ...data, usage: { output_tokens: 40 } })}`;
+      })
+      .join("\n\n");
+    const start = dataOf(messagesText, "message_start") as { message: { usage: Json } };
+    const { state, ledger } = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: text(s) }).response,
+      ),
+    );
+    expect(state.settled).toBe(
+      settle(anthropic, messagesUsage(start.message.usage, { output_tokens: 40 })),
+    );
+  });
+
+  it("of a stream whose usage never names its input leaves the reservation", async () => {
+    // No `message_start`, and a delta that names only its output: the input is not known.
+    const s = str(messagesText.bytes)
+      .split("\n\n")
+      .slice(1)
+      .map((e) => {
+        if (!e.startsWith("event: message_delta\n")) return e;
+        const data = JSON.parse(e.split("\ndata: ")[1] ?? "");
+        return `event: message_delta\ndata: ${JSON.stringify({ ...data, usage: { output_tokens: 40 } })}`;
+      })
+      .join("\n\n");
+    expect(s).toContain('"usage":{"output_tokens":40}');
+    const { state, ledger } = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: text(s) }).response,
+      ),
+    );
+    expect(state.log).toEqual(["cut"]);
+  });
+
+  it("when the settle fails: the reservation left, the usage never sent, the stream broken", async () => {
+    const state = { log: [] as Array<string> };
+    const ledger: Ledger = {
+      settle: () => {
+        state.log.push("settle");
+        return Promise.reject(new Error("record unavailable"));
+      },
+      cut: async () => {
+        state.log.push("cut");
+      },
+      answered: async () => {},
+    };
+    const { bytes, ended } = await drain(
+      await relay(call("messages", anthropic, ledger), unkind(messagesText).response),
+    );
+    expect(state.log).toEqual(["settle", "cut"]);
+    expect(ended).toBe("error");
+    expect(str(bytes)).not.toContain("event: message_delta");
+  });
+
+  it("waits for the record: the CLI's stream ends only once its cut and its outcome are written", async () => {
+    const log: Array<string> = [];
+    const slow = (what: string, ms: number) => () =>
+      new Promise<void>((r) =>
+        setTimeout(() => {
+          log.push(what);
+          r();
+        }, ms),
+      );
+    // The cut is the slower: it is written before the outcome only if it was waited for.
+    const ledger: Ledger = {
+      settle: slow("settled", 5),
+      cut: slow("cut", 40),
+      answered: slow("answered", 5),
+    };
+    const up = unkind(messagesText, { chunk: 9, cutAt: 30 });
+    const { ended } = await drain(await relay(call("messages", anthropic, ledger), up.response));
+    expect(ended).toBe("error");
+    expect(log).toEqual(["cut", "answered"]);
+    const hung = await relay(call("messages", anthropic, ledger), unkind(messagesText).response);
+    log.length = 0;
+    await hung.body?.cancel();
+    expect(log).toEqual(["cut", "answered"]);
+  });
+});
+
+describe("a provider error", () => {
+  const echoing = (
+    status: number,
+    body: string,
+    headers: Record<string, string> = {},
+    secret = KEY,
+  ) =>
+    unkind({
+      status,
+      headers: {
+        "content-type": "application/json",
+        "x-echo": `Bearer ${secret}`,
+        "request-id": `req_${secret.slice(10, 30)}`,
+        ...headers,
+      },
+      bytes: text(body),
+    });
+
+  it("401 or 403 gets a fixed body, says not to retry, and counts as a refusal", async () => {
+    for (const [status, type] of [
+      [401, "authentication_error"],
+      [403, "permission_error"],
+    ] as const)
+      for (const [api, grant] of [
+        ["messages", anthropic],
+        ["responses", openai],
+        ["responses", plan],
+      ] as const) {
+        const { state, ledger } = record();
+        // The upstream echoes the credential it was sent, whichever it is.
+        const secret = grant === plan ? ACCESS : KEY;
+        const body = JSON.stringify({
+          type: "error",
+          error: { type: "invalid_key", message: `the key ${secret} for ${ACCOUNT} is not valid` },
+        });
+        const up = echoing(status, body, {}, secret);
+        const res = await relay(call(api, grant, ledger), up.response);
+        const { bytes } = await drain(res);
+        expect(res.status).toBe(status);
+        expect(res.headers.get("x-should-retry")).toBe("false");
+        const err = json(bytes) as { error: { type: string; message: string } };
+        expect(err.error.type).toBe(type);
+        expect(str(bytes)).not.toContain("invalid_key");
+        expect(leaks(res, bytes, grant === plan ? [secret, TOKEN, ACCOUNT] : [secret, TOKEN])).toBe(
+          false,
+        );
+        expect(state.log).toEqual(["settle"]);
+        expect(state.settled).toBe(0);
+        expect(state.outcomes).toEqual(["refusal"]);
+      }
+  });
+
+  it("402, 429, 5xx and 529 are written here, nothing of the key in them, as refusals", async () => {
+    for (const status of [402, 429, 500, 503, 529]) {
+      const { state, ledger } = record();
+      const message = `over the limit for ${KEY} (token ${TOKEN}), key ends ${KEY.slice(-9)}`;
+      const up = echoing(
+        status,
+        JSON.stringify({
+          type: "error",
+          error: { type: "rate_limit_error", message, key: KEY },
+          request_id: KEY,
+        }),
+        { "retry-after": "7" },
+      );
+      const res = await relay(call("messages", anthropic, ledger), up.response);
+      const { bytes } = await drain(res);
+      expect(res.status).toBe(status);
+      expect(res.headers.get("retry-after")).toBe("7");
+      expect(res.headers.get("x-should-retry")).toBeNull();
+      expect(leaks(res, bytes, [KEY, TOKEN])).toBe(false);
+      const err = json(bytes) as { type: string; error: Record<string, string> };
+      // A 402 is written as Anthropic's words for no credit, which Claude Code reads as unavailable.
+      expect(err).toEqual({
+        type: "error",
+        error:
+          status === 402
+            ? {
+                type: "billing_error",
+                message:
+                  "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.",
+              }
+            : {
+                type: "rate_limit_error",
+                message: `the provider answered ${status} (rate_limit_error)`,
+              },
+      });
+      expect(state.outcomes).toEqual(["refusal"]);
+      expect(state.settled).toBe(0);
+    }
+  });
+
+  it("400 is re-encoded as the API's own, and is no refusal", async () => {
+    const { state, ledger } = record();
+    const res = await relay(
+      call("responses", openai, ledger),
+      echoing(
+        400,
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            code: "context_length_exceeded",
+            message: `too long; your key ${KEY}`,
+            param: "input",
+          },
+        }),
+      ).response,
+    );
+    const { bytes } = await drain(res);
+    expect(json(bytes)).toEqual({
+      error: {
+        type: "invalid_request_error",
+        code: "context_length_exceeded",
+        message: "the provider answered 400 (context_length_exceeded)",
+      },
+    });
+    expect(state.outcomes).toEqual(["other"]);
+  });
+
+  it("that is not JSON, or huge, is reduced to its status's type, within MAX_ERROR", async () => {
+    for (const body of [`<html>${KEY}</html>`, `{"error":{"message":"${"y".repeat(200_000)}"}}`]) {
+      const { state, ledger } = record();
+      const up = echoing(529, body);
+      const res = await relay(call("messages", anthropic, ledger), up.response);
+      const { bytes } = await drain(res);
+      expect(bytes.length).toBeLessThanOrEqual(64 * 1024);
+      const err = json(bytes) as { error: { type: string } };
+      expect(err.error.type).toBe("overloaded_error");
+      expect(leaks(res, bytes, [KEY])).toBe(false);
+      expect(state.outcomes).toEqual(["refusal"]);
+    }
+  });
+
+  it("with an error type that holds the key loses that type", async () => {
+    const { ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      echoing(429, JSON.stringify({ type: "error", error: { type: KEY, message: "no" } })).response,
+    );
+    const { bytes } = await drain(res);
+    expect((json(bytes) as { error: { type: string } }).error.type).toBe("rate_limit_error");
+  });
+
+  it("in a stream is written here, nothing of the key in it, and counts as a refusal", async () => {
+    const withKey = text(
+      str(streamError.bytes).replace('"Overloaded"', JSON.stringify(`busy ${KEY}`)),
+    );
+    const { state, ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind({ ...streamError, bytes: withKey }, { chunk: 3 }).response,
+    );
+    const { bytes } = await drain(res);
+    expect(leaks(res, bytes, [KEY])).toBe(false);
+    const evs = events(bytes);
+    expect(evs.map((e) => e.event)).toEqual(["message_start", "error"]);
+    expect(evs[1]?.data).toEqual({
+      type: "error",
+      error: {
+        type: "overloaded_error",
+        message: "the provider's stream failed (overloaded_error)",
+      },
+    });
+    // The stream had no usage: its reservation stands.
+    expect(state.log).toEqual(["cut"]);
+    expect(state.outcomes).toEqual(["refusal"]);
+  });
+
+  it("as a failed response keeps the code Codex reads, nothing of the key", async () => {
+    const { state, ledger } = record();
+    const res = await relay(call("responses", openai, ledger), unkind(responsesFailed).response);
+    const { bytes } = await drain(res);
+    expect(leaks(res, bytes, [KEY])).toBe(false);
+    const failed = events(bytes).find((e) => e.event === "response.failed")?.data as {
+      response: { status: string; error: { code: string; message: string } };
+    };
+    expect(failed.response.status).toBe("failed");
+    expect(failed.response.error).toEqual({
+      code: "rate_limit_exceeded",
+      message: "the provider's stream failed (rate_limit_exceeded)",
+    });
+    expect(state.outcomes).toEqual(["refusal"]);
+  });
+
+  it("in a stream that is the request's own fault is no refusal", async () => {
+    const bad = text(str(streamError.bytes).replace("overloaded_error", "invalid_request_error"));
+    const { state, ledger } = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...streamError, bytes: bad }).response,
+      ),
+    );
+    expect(state.outcomes).toEqual(["other"]);
+  });
+});
+
+describe("response headers", () => {
+  it("only the allowlisted ones reach the CLI, each a value of its kind, none holding the key", async () => {
+    const { ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind(messagesText, {
+        headers: {
+          "set-cookie": "s=1",
+          "x-api-key": KEY,
+          "anthropic-organization-id": "org_1",
+          "request-id": `req_${KEY}`,
+          "x-request-id": "req_011CVa",
+          "retry-after": "1",
+        },
+      }).response,
+    );
+    await drain(res);
+    // No id of the provider's is copied, however plain.
+    expect([...res.headers.keys()].sort()).toEqual(["content-type", "retry-after"]);
+  });
+
+  it("differs from the Rust, which forwarded every header the provider sent", async () => {
+    const { ledger } = record();
+    const res = await relay(
+      call("responses", openai, ledger),
+      unkind(responsesText, { headers: { "x-echo": KEY, "openai-organization": "org" } }).response,
+    );
+    await drain(res);
+    expect(res.headers.has("x-echo")).toBe(false);
+    expect(res.headers.has("openai-organization")).toBe(false);
+  });
+
+  it("differs from the Rust, which passed a provider's error body through as it came", async () => {
+    const { ledger } = record();
+    const body = JSON.stringify({
+      error: { message: `bad key ${KEY}`, type: "invalid_request_error" },
+    });
+    const res = await relay(
+      call("responses", openai, ledger),
+      unkind({ status: 400, headers: {}, bytes: text(body) }).response,
+    );
+    const { bytes } = await drain(res);
+    expect(str(bytes)).not.toBe(body);
+    expect(leaks(res, bytes, [KEY])).toBe(false);
+  });
+
+  it("a wrong proxy that passes errors through is caught by the leak check", async () => {
+    const wrong: Relay = async (_call, upstream) => upstream;
+    const { ledger } = record();
+    const res = await wrong(
+      call("messages", anthropic, ledger),
+      unkind({ status: 500, headers: { "x-echo": KEY }, bytes: text(`{"m":"${KEY}"}`) }).response,
+    );
+    const { bytes } = await drain(res);
+    expect(leaks(res, bytes, [KEY])).toBe(true);
+  });
+});
+
+describe("what the answer is decides how it goes, never a header's spelling", () => {
+  it("a stream however its type is spelled, or with none, is read as a stream", async () => {
+    const withKey = text(
+      str(streamError.bytes).replace('"Overloaded"', JSON.stringify(`busy ${KEY}`)),
+    );
+    for (const type of [
+      "TEXT/EVENT-STREAM",
+      "Text/Event-Stream; charset=utf-8",
+      " text/event-stream",
+      "application/json",
+      "",
+    ]) {
+      const { state, ledger } = record();
+      const res = await relay(
+        call("messages", anthropic, ledger),
+        unkind({
+          status: 200,
+          headers: type === "" ? {} : { "content-type": type },
+          bytes: withKey,
+        }).response,
+      );
+      const { bytes } = await drain(res);
+      expect([type, leaks(res, bytes, [KEY])]).toEqual([type, false]);
+      expect(events(bytes).map((e) => e.event)).toEqual(["message_start", "error"]);
+      expect(state.outcomes).toEqual(["refusal"]);
+    }
+  });
+
+  it("a 2xx body that is no stream is cut and sent nowhere", async () => {
+    const body = JSON.stringify({
+      type: "message",
+      content: [{ type: "text", text: KEY }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+    for (const type of ["application/json", "text/event-stream"]) {
+      const { state, ledger } = record();
+      const res = await relay(
+        call("messages", anthropic, ledger),
+        unkind({ status: 200, headers: { "content-type": type }, bytes: text(body) }).response,
+      );
+      const { bytes, ended } = await drain(res);
+      expect([str(bytes), ended]).toEqual(["", "error"]);
+      expect(state.log).toEqual(["cut"]);
+      expect(state.outcomes).toEqual(["refusal"]);
+    }
+  });
+
+  it("a line no stream has, with nothing of a secret in it, stops the stream there", async () => {
+    const odd = text(
+      str(messagesText.bytes).replace(
+        "event: content_block_start",
+        '{\n  "text": 1\n}\nevent: content_block_start',
+      ),
+    );
+    const { state, ledger } = record();
+    const { bytes, ended } = await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: odd }).response,
+      ),
+    );
+    expect(ended).toBe("error");
+    expect(str(bytes)).not.toContain('"text": 1');
+    expect(state.log).toEqual(["cut"]);
+  });
+
+  it("a line no stream has stops the stream there", async () => {
+    const odd = text(
+      str(messagesText.bytes).replace(
+        "event: content_block_start",
+        `junk ${KEY}\nevent: content_block_start`,
+      ),
+    );
+    const { state, ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind({ ...messagesText, bytes: odd }).response,
+    );
+    const { bytes, ended } = await drain(res);
+    expect(ended).toBe("error");
+    expect(leaks(res, bytes, [KEY])).toBe(false);
+    expect(state.log).toEqual(["cut"]);
+  });
+
+  it("a whole secret in the stream, in any form, stops it before that line is sent", async () => {
+    for (const echo of [KEY, KEY.toUpperCase(), btoa(KEY), TOKEN]) {
+      const echoed = text(str(messagesText.bytes).replace("Both sides renamed it.", `see ${echo}`));
+      const { state, ledger } = record();
+      const res = await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: echoed }).response,
+      );
+      const { bytes, ended } = await drain(res);
+      expect([echo, ended, str(bytes).includes(echo)]).toEqual([echo, "error", false]);
+      expect(state.log).toEqual(["cut"]);
+    }
+    // A plan's account too.
+    const planned = text(str(responsesText.bytes).replace("Kept ours.", `for ${ACCOUNT}`));
+    const p = record();
+    const { ended } = await drain(
+      await relay(
+        call("responses", plan, p.ledger),
+        unkind({ ...responsesText, bytes: planned }).response,
+      ),
+    );
+    expect([ended, p.state.log]).toEqual(["error", ["cut"]]);
+    // A part of a key, as a model may write one, goes through.
+    const part = text(
+      str(messagesText.bytes).replace("Both sides renamed it.", `keys start ${KEY.slice(0, 13)}`),
+    );
+    const { bytes } = await drain(
+      await relay(
+        call("messages", anthropic, record().ledger),
+        unkind({ ...messagesText, bytes: part }).response,
+      ),
+    );
+    expect(str(bytes)).toBe(str(part));
+  });
+
+  it("a status with no body (204, 304) is answered as a 502 written here", async () => {
+    for (const status of [204, 205, 304]) {
+      const { state, ledger } = record();
+      const res = await relay(call("messages", anthropic, ledger), new Response(null, { status }));
+      expect(res.status).toBe(502);
+      expect(json((await drain(res)).bytes)).toEqual({
+        type: "error",
+        error: { type: "api_error", message: "the provider answered 502 (api_error)" },
+      });
+      expect(state.log).toEqual([status === 304 ? "settle" : "cut"]);
+      expect(state.outcomes).toEqual([status === 304 ? "other" : "refusal"]);
+    }
+  });
+});
+
+describe("the usage", () => {
+  /** `c` with its delta replaced by `deltas`, each with the output given. */
+  const deltas = (c: Captured, outputs: ReadonlyArray<number>) =>
+    text(
+      str(c.bytes)
+        .split("\n\n")
+        .flatMap((e) => {
+          if (!e.startsWith("event: message_delta\n")) return [e];
+          const data = JSON.parse(e.split("\ndata: ")[1] ?? "");
+          return outputs.map(
+            (o) =>
+              `event: message_delta\ndata: ${JSON.stringify({ ...data, usage: { ...data.usage, output_tokens: o } })}`,
+          );
+        })
+        .join("\n\n"),
+    );
+
+  it("is read to the last of several deltas, all held until the stream's stop", async () => {
+    const s = deltas(messagesText, [1, 50_000]);
+    const { state, ledger } = record(true);
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind({ ...messagesText, bytes: s }, { chunk: 1 }).response,
+    );
+    const reader = res.body?.getReader();
+    if (reader === undefined) throw new Error("no body");
+    const got: Array<Uint8Array> = [];
+    let pending = reader.read();
+    for (;;) {
+      const next = await Promise.race([
+        pending,
+        new Promise<"waiting">((r) => setTimeout(() => r("waiting"), 50)),
+      ]);
+      if (next === "waiting") break;
+      if (next.done) throw new Error("ended before the settle");
+      got.push(next.value);
+      pending = reader.read();
+    }
+    expect(str(concat(got))).not.toContain("message_delta");
+    const start = dataOf(messagesText, "message_start") as { message: { usage: Json } };
+    const delta = dataOf(messagesText, "message_delta") as { usage: Record<string, Json> };
+    expect(state.settled).toBe(
+      settle(
+        anthropic,
+        messagesUsage(start.message.usage, { ...delta.usage, output_tokens: 50_000 }),
+      ),
+    );
+    state.commit();
+    for (let next = await pending; !next.done; next = await reader.read()) got.push(next.value);
+    expect(str(concat(got))).toBe(str(s));
+  });
+
+  it("of deltas whose stream never stops is cut, the reservation left", async () => {
+    const s = text(
+      str(deltas(messagesText, [1, 9])).replace(/event: message_stop\ndata: [^\n]*\n\n/, ""),
+    );
+    const { state, ledger } = record();
+    const { bytes } = await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: s }).response,
+      ),
+    );
+    expect(state.log).toEqual(["cut"]);
+    expect(str(bytes)).not.toContain("message_delta");
+  });
+
+  it("of an incomplete response is held and settled once, as a completed one", async () => {
+    const s = text(
+      str(responsesText.bytes).replaceAll("response.completed", "response.incomplete"),
+    );
+    const { state, ledger } = record();
+    const { bytes } = await drain(
+      await relay(
+        call("responses", openai, ledger),
+        unkind({ ...responsesText, bytes: s }, { chunk: 3 }).response,
+      ),
+    );
+    expect(state.log).toEqual(["settle"]);
+    expect(state.settled).toBe(expected("responses", openai, responsesText));
+    expect(str(bytes)).toBe(str(s));
+  });
+});
+
+describe("the refund: what the record is told the call was", () => {
+  it("a model response, before the first output reaches the CLI, whatever the CLI does next", async () => {
+    const { state, ledger } = record(true);
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind(messagesText, { chunk: 1 }).response,
+    );
+    const reader = res.body?.getReader();
+    if (reader === undefined) throw new Error("no body");
+    let got = "";
+    // Output reaches the CLI with its first data line.
+    const data = 'data: {"type":"content_block_start"';
+    while (!got.includes(data)) {
+      const n = await reader.read();
+      if (n.done) break;
+      got += str(n.value);
+      if (!got.includes(data)) expect(state.outcomes).toEqual([]);
+    }
+    expect(state.outcomes).toEqual(["model-response"]);
+    // The CLI holds the socket, then hangs up: still a model response.
+    await reader.cancel();
+    expect(state.outcomes).toEqual(["model-response"]);
+  });
+
+  it("a refusal for a stream broken, empty or ended before any output; neither for the job's end", async () => {
+    const opening = text(str(messagesText.bytes).split("event: content_block_start")[0] ?? "");
+    for (const [bytes, cutWith] of [
+      [new Uint8Array(), "end"],
+      [opening, "end"],
+      [opening, "error"],
+    ] as const) {
+      const { state, ledger } = record();
+      await drain(
+        await relay(
+          call("messages", anthropic, ledger),
+          unkind({ ...messagesText, bytes }, { cutAt: bytes.length, cutWith }).response,
+        ),
+      );
+      expect(state.outcomes).toEqual(["refusal"]);
+      const ended = record();
+      await drain(
+        await relay(
+          call(
+            "messages",
+            anthropic,
+            ended.ledger,
+            () => {},
+            () => true,
+          ),
+          unkind({ ...messagesText, bytes }, { cutAt: bytes.length, cutWith }).response,
+        ),
+      );
+      expect(ended.state.outcomes).toEqual(["other"]);
+    }
+  });
+
+  it("an error frame after output changes nothing", async () => {
+    const late = text(
+      str(messagesText.bytes).replace(
+        "event: message_delta",
+        'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"x"}}\n\nevent: message_delta',
+      ),
+    );
+    const { state, ledger } = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: late }).response,
+      ),
+    );
+    expect(state.outcomes).toEqual(["model-response"]);
+  });
+});
+
+/** `c` with its one text delta replaced by one per piece of `texts`. */
+const deltas = (c: Captured, texts: ReadonlyArray<string>, raw = false): Uint8Array =>
+  text(
+    str(c.bytes)
+      .split("\n\n")
+      .flatMap((e) => {
+        if (!e.startsWith("event: content_block_delta\n")) return [e];
+        const data = JSON.parse(e.split("\ndata: ")[1] ?? "") as { delta: Record<string, string> };
+        return texts.map((t) => {
+          const line = JSON.stringify({ ...data, delta: { ...data.delta, text: t } });
+          // `raw`: the text as given, JSON escapes and all.
+          return `event: content_block_delta\ndata: ${raw ? line.replace(JSON.stringify(t), `"${t}"`) : line}`;
+        });
+      })
+      .join("\n\n"),
+  );
+
+/** The text the CLI decodes from the text deltas it got. */
+const decoded = (bytes: Uint8Array): string =>
+  str(bytes)
+    .split("\n\n")
+    .filter((e) => e.startsWith("event: content_block_delta\n"))
+    .map(
+      (e) =>
+        (JSON.parse(e.split("\ndata: ")[1] ?? "{}") as { delta?: { text?: string } }).delta?.text ??
+        "",
+    )
+    .join("");
+
+describe("a whole secret, wherever the stream puts it (review 2, N3)", () => {
+  it("split across two events is stopped before the CLI has it whole", async () => {
+    const s = deltas(messagesText, [`see ${KEY.slice(0, 20)}`, `${KEY.slice(20)} now`]);
+    const { state, ledger } = record();
+    const { bytes, ended } = await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: s }).response,
+      ),
+    );
+    expect(ended).toBe("error");
+    expect(decoded(bytes)).not.toContain(KEY);
+    expect(state.log).toEqual(["cut"]);
+  });
+
+  it("written with JSON escapes, or in upper case, is stopped", async () => {
+    const escaped = `see \\u0073${KEY.slice(1)}`;
+    for (const t of [
+      escaped,
+      `see ${KEY.toUpperCase()}`,
+      `see ${TOKEN.slice(0, 5)}`,
+      `see ${TOKEN.slice(5)}`,
+    ]) {
+      const s = deltas(
+        messagesText,
+        t === `see ${TOKEN.slice(0, 5)}` ? [t, TOKEN.slice(5)] : [t],
+        true,
+      );
+      const { bytes, ended } = await drain(
+        await relay(
+          call("messages", anthropic, record().ledger),
+          unkind({ ...messagesText, bytes: s }).response,
+        ),
+      );
+      expect([t, ended]).toEqual([t, t === `see ${TOKEN.slice(5)}` ? "close" : "error"]);
+      expect(decoded(bytes).toLowerCase()).not.toContain(KEY.toLowerCase());
+    }
+  });
+
+  it("in a line that is no JSON (an id, a data line of text) is stopped too", async () => {
+    for (const odd of [`id: ${KEY}`, `data: plain ${KEY}`]) {
+      const s = text(
+        str(messagesText.bytes).replace(
+          "event: content_block_stop\n",
+          `event: content_block_stop\n${odd}\n`,
+        ),
+      );
+      const { bytes, ended } = await drain(
+        await relay(
+          call("messages", anthropic, record().ledger),
+          unkind({ ...messagesText, bytes: s }).response,
+        ),
+      );
+      expect([odd, ended, str(bytes).includes(KEY)]).toEqual([odd, "error", false]);
+    }
+  });
+
+  it("is scanned with bounded memory: a long clean stream goes through", async () => {
+    const s = deltas(
+      messagesText,
+      Array.from({ length: 300 }, (_, i) => `piece ${i} of a long answer. `),
+    );
+    const { bytes, ended } = await drain(
+      await relay(
+        call("messages", anthropic, record().ledger),
+        unkind({ ...messagesText, bytes: s }).response,
+      ),
+    );
+    expect([ended, str(bytes)]).toEqual(["close", str(s)]);
+  });
+});
+
+describe("the refund, each row from both sides (review 2, N4, N5)", () => {
+  const head = (c: Captured, name: string) => {
+    const s = str(c.bytes);
+    return text(s.slice(0, s.indexOf(name) + name.length));
+  };
+
+  it("the model ran: written only once output's data is on its way, not on the event's name", async () => {
+    // The stream breaks after an output event's name, before its data: no output was sent.
+    const cut = head(messagesText, "event: content_block_start\n");
+    const { state, ledger } = record();
+    const { bytes } = await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes: cut }, { cutAt: cut.length }).response,
+      ),
+    );
+    expect(str(bytes)).not.toContain('data: {"type":"content_block_start"');
+    expect(state.outcomes).toEqual(["refusal"]);
+    // Its data sent: the model ran, whatever follows.
+    const sent = head(messagesText, '"content_block":');
+    const after = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, after.ledger),
+        unkind(
+          { ...messagesText, bytes: text(`${str(sent)}{"type":"text","text":""}}\n\n`) },
+          { cutAt: sent.length + 30 },
+        ).response,
+      ),
+    );
+    expect(after.state.outcomes).toEqual(["model-response"]);
+  });
+
+  it("this proxy's own limits are never a refusal: a first line over MAX_LINE, a secret before output", async () => {
+    // A first event too long (a provider echoing a request's tools, say).
+    const long = text(
+      `event: response.created\ndata: {"type":"response.created","tools":"${"x".repeat(MAX_LINE)}"}\n\n`,
+    );
+    const a = record();
+    await drain(
+      await relay(
+        call("responses", openai, a.ledger),
+        unkind({ ...responsesText, bytes: long }, { chunk: 65536 }).response,
+      ),
+    );
+    expect(a.state.outcomes).toEqual(["other"]);
+    // A secret in the first output: stopped before it, and the model did not reach the CLI.
+    const s = deltas(messagesText, [`see ${KEY}`]);
+    const b = record();
+    const firstText = text(str(s).replace('"text":""', `"text":"${KEY}"`));
+    const { bytes } = await drain(
+      await relay(
+        call("messages", anthropic, b.ledger),
+        unkind({ ...messagesText, bytes: firstText }).response,
+      ),
+    );
+    expect(str(bytes)).not.toContain(KEY);
+    expect(b.state.outcomes).toEqual(["other"]);
+  });
+
+  it("a provider failure before output still refunds: no stream, broken, empty", async () => {
+    for (const bytes of [
+      text('{"not":"a stream"}\n'),
+      text(""),
+      head(messagesText, "event: message_start\n"),
+    ]) {
+      const { state, ledger } = record();
+      await drain(
+        await relay(
+          call("messages", anthropic, ledger),
+          unkind({ ...messagesText, bytes }, { cutAt: bytes.length }).response,
+        ),
+      );
+      expect(state.outcomes).toEqual(["refusal"]);
+    }
+  });
+});

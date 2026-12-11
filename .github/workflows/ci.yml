@@ -76,6 +76,23 @@ jobs:
           pnpm test
           pnpm --filter @mergeloop/server test:dev
 
+  # The queue's sweeps (`packages/queue/test/sweeps`): each crash-safety scenario cut at every call
+  # and commit, and the bounded search over a fork's sequences. A job of their own beside `ts`, so
+  # each finishes within its limit; it runs whenever `ts` does.
+  ts-sweeps:
+    if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm test:sweeps
+
   # A verdict belongs to one head, and a required check to one head's sha, so a push that changes
   # nothing the suite reads would run it again for the same answer. A queued PR's head moves without
   # the author's code changing when MergeLoop rebases it. This job decides whether the previous head's

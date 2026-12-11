@@ -111,11 +111,23 @@
 //   is told (`labels.test.ts`, gap 3). The Rust failed the tick for every trunk.
 // - A re-queue half written, the trigger label on and the failed one not off, is queued with both
 //   until it merges (`labels.test.ts`).
+// - An eviction between an ejection's labels and its commit: the step's replay finds the trigger
+//   label off and takes it for a person's, so the PR leaves cancelled, saying its label was
+//   removed. The Rust's crash there leaves it dequeued, saying the same. Its retry mark is kept
+//   (`crashSafety.test.ts`, `ejectedReadAsCancelled`).
+// - An eviction between a re-queue's labels and the tick's commit: queued without the comment
+//   that says why (`crashSafety.test.ts`, `requeuedUnsaid`).
 // - A rejected merge whose ejection labels GitHub refuses polls the ended merge until the pending
 //   bound, then runs the job again, half an hour on; the Rust ran it again at the next tick
 //   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - An eviction between a fork stack's labels and the tick's commit leaves its layers carrying
+//   `failed`, neither the trigger, and nothing said; nothing reads them again. The Rust's crash
+//   between its labels and its exits leaves the same (`crashSafety.test.ts`, `forkStackUnsaid`).
+// - A stack merge GitHub lands in part, and a cut right after it: the replay reads the landed
+//   layer as left, and the open ones leave and join again, where the run not cut keeps their
+//   place. Both paths are the Rust's (`crashSafety.test.ts`, `prefixReplayedAsLeft`).
 // - A resumed stack merge where only a lower layer landed records that layer as merged
 //   outside, with a comment saying so, and leaves its trigger label on it; the upper layers run
 //   again and merge (`stacksEdgeCases.test.ts`).
@@ -133,6 +145,11 @@
 //   job again on the new head (`loopEdgeCases.test.ts`, a `fails` test). Its first try may not see one,
 //   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
 //   tell itself from the first without state.
+// - An eviction between a fork drop's labels and the tick's commit leaves a fork not yet queued
+//   out with nothing said, and a queued one as a person's removal; one between a fork drop's
+//   labels and its job step's commit reads as a person's removal, as an ejection's. The Rust's
+//   crash there leaves the drop recorded. The pin's row stays, and counts for nothing
+//   (`crashSafety.test.ts`, `forkDropUnsaid`, `syncDropReadAsLeft`, `pushedReadAsCancelled`).
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses

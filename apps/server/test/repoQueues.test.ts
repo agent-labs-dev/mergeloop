@@ -34,6 +34,8 @@ const message: DoorMessageEncoded = {
   pushed: null,
   labeled: null,
   forkLabeled: null,
+  unlabeled: null,
+  labelChanged: [],
 };
 
 describe("RepoQueues", () => {

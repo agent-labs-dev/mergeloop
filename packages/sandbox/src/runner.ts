@@ -410,7 +410,12 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
   switch (p._tag) {
     case "Accepting": {
       if (!p.leased) {
-        if (e._tag === "AtCapacity") return out(undefined, refused("AtCapacity"));
+        // A refusal can outrun the answer of the same acquire sent again, which a freed slot
+        // let through: the attempt's lease, if it has one, goes with the record.
+        if (e._tag === "AtCapacity") {
+          const release: Command = { _tag: "ReleaseLease", attempt: job.attempt };
+          return out(undefined, release, refused("AtCapacity"));
+        }
         if (e._tag === "LeaseAcquired") {
           return out(
             { ...job, phase: { _tag: "Accepting", leased: true } },

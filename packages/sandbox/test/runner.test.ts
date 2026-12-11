@@ -518,7 +518,7 @@ const TOLD = "Notifying [Revoke ReleaseLease Deliver]";
 const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = {
   Accepting: {
     LeaseAcquired: "Leased [ReadPr]",
-    AtCapacity: "none [Reply]",
+    AtCapacity: "none [ReleaseLease Reply]",
     Alarm: "Accepting []",
   },
   Leased: {

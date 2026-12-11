@@ -236,6 +236,9 @@ importers:
       '@mergeloop/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@mergeloop/queue':
+        specifier: workspace:*
+        version: link:../../packages/queue
       '@mergeloop/store':
         specifier: workspace:*
         version: link:../../packages/store

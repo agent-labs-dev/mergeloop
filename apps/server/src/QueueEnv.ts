@@ -1,0 +1,229 @@
+// What the queue's loop asks of the world (`QueueEnv` of `@mergeloop/queue`), as a repository's
+// object provides it. Each seam is real, an honest "off" where it gates nothing, or a refusal
+// where the Rust checks something before it acts that this deployment cannot: never a pass.
+//
+// - GitHub: the App's client for the repository's installation (`appGitHub`), the App read from
+//   the vault each time it is asked for (`readApp`): a failure to read it is said, never taken
+//   for "no App", and never kept. The object runs no step without one.
+// - The stores: the object's own SQLite (`QueueStore.ts`), the queue's tables with them.
+// - Workspace: the workspace's repo defaults over the deployment's (`Settings.inherited`), the
+//   Rust's `inherited`.
+// - RepoStatus: the config file's error on the repo's row (`Workspaces.setConfigError`), which
+//   the dashboard shows: the Rust's `set_config_error`.
+// - ReviewGate: on as the Rust's `read_repo` decides it (the workspace's saved settings, the
+//   repo's over them, on by default only with a key for the review's model). Not ported: where it
+//   is on, the unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`).
+//   Where it is off, nothing holds a PR, as the Rust's `review_hold` returns at once.
+// - Billing: on where the deployment bills (Stripe's bindings set, `billingOn`): not ported, so
+//   each unit leaves once (`NotPorted`, `billing`). Off, nothing is held or counted, as a
+//   self-hosted Rust runs with `billing: None`.
+// - Prep: off, as the Rust with `MERGEPATROL_PREP=false`: the lane's own job rebases a PR and
+//   waits for its checks before it merges, so nothing passes unchecked. No deployment here turns
+//   it on.
+// - Flakes, Builders, Analytics: off. They gate nothing: the merge comment's flaky-job notes, the
+//   build lane's authors, the product's analytics.
+// - Sandbox: none yet. Every job's start is refused as not ported (`NotPorted`, `sandbox`): the
+//   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
+// - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
+import { RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
+import { App, Client, GitHub, Tokens, User } from "@mergeloop/github";
+import { InstanceDefaults, stripeConfig } from "@mergeloop/handlers";
+import {
+  Analytics,
+  Billing,
+  Builders,
+  Flakes,
+  NotPorted,
+  Prep,
+  QueueConfig,
+  RepoStatus,
+  ReviewGate,
+  ReviewUnavailable,
+  Sandbox,
+  Workspace,
+} from "@mergeloop/queue";
+import { StoreError } from "@mergeloop/store";
+import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import { Settings, Workspaces } from "@mergeloop/workspace";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import { HttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+
+/** The repository an object holds, as the door's messages named it. */
+export interface Held {
+  readonly repo: RepoName;
+  readonly repoId: number;
+  readonly installationId: number;
+}
+
+/**
+ * Whether GitHub delivers webhooks here, as the Rust's `webhooks` reads it: a secret, and a URL
+ * GitHub delivers to, https. A dev stack takes deliveries on http from its own test, so counts:
+ * `dev` is `MERGELOOP_DEV_ROUTES`, a Worker variable bound when the stack is planned from
+ * Alchemy's dev context, which no request can set.
+ */
+export const webhooksOn = (secret: boolean, publicUrl: string, dev: boolean): boolean =>
+  secret && (publicUrl.startsWith("https://") || dev);
+
+const decodeCredentials = Schema.decodeUnknownOption(Schema.fromJsonString(User.AppCredentials));
+
+/** Why the queue cannot reach GitHub for its repo now: it does nothing, says so, tries again. */
+export class GitHubUnavailable extends Data.TaggedError("GitHubUnavailable")<{
+  readonly reason: string;
+}> {}
+
+/** The instance's App as the vault holds it now, and whether it has a webhook secret. */
+export interface AppNow {
+  readonly creds: User.AppCredentials;
+  readonly webhookSecret: boolean;
+}
+
+/** The App, read from the vault now. Never cached: a new App or a rotated key is read next time. */
+export const readApp: Effect.Effect<AppNow, GitHubUnavailable, Vault> = Effect.gen(function* () {
+  const vault = yield* Vault;
+  const stored = yield* Effect.mapError(
+    vault.get(Scope.instance, GITHUB_APP),
+    (e) => new GitHubUnavailable({ reason: `could not read the GitHub App: ${e.message}` }),
+  );
+  if (Option.isNone(stored)) return yield* new GitHubUnavailable({ reason: "no GitHub App yet" });
+  const creds = decodeCredentials(Redacted.value(stored.value.value));
+  if (Option.isNone(creds)) {
+    return yield* new GitHubUnavailable({ reason: "the GitHub App's record does not decode" });
+  }
+  const webhookSecret = Option.exists(creds.value.webhookSecret, (w) => Redacted.value(w) !== "");
+  return { creds: creds.value, webhookSecret };
+});
+
+/** The App's client for `installationId`, for as long as the scope lasts. */
+export const appGitHub = (app: AppNow, installationId: number) =>
+  Effect.gen(function* () {
+    const http = yield* HttpClient.HttpClient;
+    const context = yield* Layer.build(
+      Client.layer.pipe(
+        Layer.provide(Tokens.layerMemory(installationId)),
+        Layer.provide(App.layer({ appId: app.creds.id, privateKey: app.creds.pem })),
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      ),
+    ).pipe(
+      Effect.catchCause(() =>
+        Effect.fail(new GitHubUnavailable({ reason: "the GitHub App's key does not import" })),
+      ),
+    );
+    return Context.get(context, GitHub);
+  });
+
+/** Whether this deployment bills (Stripe's bindings set). Bindings it cannot read count as on. */
+export const billingOn: Effect.Effect<boolean> = stripeConfig.pipe(
+  Effect.map(Option.isSome),
+  Effect.orElseSucceed(() => true),
+);
+
+/** The sandbox of a deployment with none: every job's start refused, as not ported. */
+export const noSandbox = Layer.succeed(
+  Sandbox,
+  Sandbox.of({
+    start: () =>
+      Effect.fail(new NotPorted({ feature: "sandbox", where: "this deployment has no sandbox" })),
+  }),
+);
+
+/** What the object gives the queue's world besides the workspace's stores. */
+export interface Given {
+  readonly github: GitHub["Service"];
+  /** Whether GitHub delivers webhooks here: `webhooksOn`. */
+  readonly webhooks: boolean;
+  /** Whether the deployment bills: `billingOn`. */
+  readonly billing: boolean;
+}
+
+/**
+ * The review settings the Rust's `read_repo` makes: the workspace's saved ones with the repo's
+ * over them; on by default, but where the workspace never chose and the repo does not say, only
+ * with the workspace's key for the review's model.
+ */
+const reviewOn = (installationId: number, repo: RepoConfig.RepoSettings) =>
+  Effect.gen(function* () {
+    const saved = yield* (yield* Settings).get(installationId, "review");
+    const review = ReviewSettings.withOverrides(
+      Option.getOrElse(saved, () => ReviewSettings.DEFAULT_SETTINGS),
+      repo.review,
+    );
+    if (!review.enabled || Option.isSome(saved) || Option.isSome(repo.review.enabled)) {
+      return review.enabled;
+    }
+    const [provider] = RepoConfig.agentModel(repo.agent, "review");
+    return yield* Effect.mapError(
+      (yield* Vault).hasModelKey(Scope.installation(installationId), provider),
+      (cause) => new StoreError({ message: "could not read the workspace's model key", cause }),
+    );
+  });
+
+/** A store's failure as a reason, with what caused it, for the step's log. */
+const withCause = (e: StoreError): string =>
+  e.cause === undefined ? e.message : `${e.message}: ${String(e.cause)}`;
+
+/** The queue's world for `held`, but its stores, which the object gives from its own SQLite. */
+export const queueEnv = (held: Held, given: Given) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const context = yield* Effect.context<Settings | Vault>();
+      const settings = yield* Settings;
+      const workspaces = yield* Workspaces;
+      const instance = yield* InstanceDefaults;
+      return Layer.mergeAll(
+        Layer.succeed(GitHub, given.github),
+        Layer.succeed(
+          Workspace,
+          Workspace.of({ inherited: settings.inherited(held.installationId, instance) }),
+        ),
+        Layer.succeed(
+          RepoStatus,
+          RepoStatus.of({
+            setConfigError: (error) =>
+              workspaces.setConfigError(held.installationId, held.repoId, error),
+          }),
+        ),
+        Layer.succeed(
+          ReviewGate,
+          ReviewGate.of({
+            hold: (repo) =>
+              Effect.gen(function* () {
+                const on = yield* reviewOn(held.installationId, repo).pipe(
+                  Effect.mapError((e) => new ReviewUnavailable({ reason: withCause(e) })),
+                );
+                if (!on) return Option.none();
+                return yield* new NotPorted({
+                  feature: "review",
+                  where: "this deployment does not run the agent's review",
+                });
+              }).pipe(Effect.provide(context)),
+          }),
+        ),
+        given.billing
+          ? Layer.succeed(
+              Billing,
+              Billing.of({
+                gate: () =>
+                  Effect.fail(
+                    new NotPorted({ feature: "billing", where: "this deployment checks no plan" }),
+                  ),
+                queued: () => Effect.void,
+                jobStarted: () => Effect.void,
+                jobEnded: () => Effect.void,
+              }),
+            )
+          : Billing.off,
+        Analytics.off,
+        Prep.off,
+        Flakes.off,
+        Builders.off,
+        noSandbox,
+        QueueConfig.layer({ webhooks: given.webhooks }),
+      );
+    }),
+  );

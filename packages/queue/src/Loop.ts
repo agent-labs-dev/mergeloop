@@ -1701,6 +1701,9 @@ const tickLane = (
     }
     const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, kept, p, true);
     lane = synced;
+    // Its entry is still the lane's active one, of a read the refusal was newer than: no job is
+    // chosen from it. The next tick, at once, reads the PR again.
+    if (kept.length > 0) return true;
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
@@ -2284,7 +2287,9 @@ const mayMerge = (
     if (asRead.join("\n") !== reviewed.join("\n")) {
       return Option.some("its review threads or heads changed as it was read");
     }
-    return yield* screenLayers(trunk, settings, entry, stacked, merge, layers, p, true);
+    // With the review's rows yet to commit, no merge is asked, and the approval they lift a review
+    // GitHub requires with is shown after the commit: the next step's last read requires it.
+    return yield* screenLayers(trunk, settings, entry, stacked, merge, layers, p, !p.rowsPending());
   });
 
 /**
@@ -2365,8 +2370,21 @@ const askMerge = (
       return { kind: "screened", why: refused.value } as const;
     }
     // A review decided on rows yet to commit: the merge waits for them, and for what GitHub is
-    // shown of them, to the next step. A merge reads only what is committed.
-    if (p.rowsPending()) return { kind: "committing" } as const;
+    // shown of them, to the next step. A merge reads only what is committed. Once a merge, at a
+    // head: rows the gate still has to commit after its step committed them are its fault, which
+    // fails the step, saying so, rather than ask again at once for ever.
+    const waited = `${META.mergeWaited}:${merge.number}`;
+    const before = yield* (yield* RepoStore).meta(waited);
+    if (p.rowsPending()) {
+      if (Option.contains(before, merge.head)) {
+        return yield* new QueueFailed({
+          reason: `the review gate still had rows to commit for #${merge.top} at ${merge.head} after its step committed them`,
+        });
+      }
+      p.setMeta(waited, merge.head);
+      return { kind: "committing" } as const;
+    }
+    if (Option.isSome(before) && before.value !== "") p.setMeta(waited, "");
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   });
 
@@ -3853,6 +3871,12 @@ const resumeStep = (
       });
       p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
       return "continue" as const;
+    }
+    // The review's rows commit first: the intent stands, and the next tick merges from them.
+    if (answered.kind === "committing") {
+      p.deleteRun(trunk);
+      p.arm(TICK, p.now);
+      return "finished" as const;
     }
     let lane: Lane.Lane = { ...(yield* p.loadLane(trunk)), merging: Option.none() };
     if (answered.kind === "merged") {

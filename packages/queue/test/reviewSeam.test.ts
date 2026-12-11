@@ -79,7 +79,7 @@ const gate = (run: Run) => {
   /** Whether it approves on GitHub as it answers, as the gate does with what is committed. */
   const approving = { on: false };
   /** The ask at which it decides every head anew, as when the review was turned on just then. */
-  const knobs = { freshAt: 0 };
+  const knobs = { freshAt: 0, always: false };
   /** The steps holding rows, or writes for after the commit, it has yet to see made. */
   const unmade = { rows: new Set<GateStep>(), after: new Set<GateStep>() };
   /** The step of its latest ask. */
@@ -113,7 +113,10 @@ const gate = (run: Run) => {
           const ask = `ask ${n} at ${trunk}`;
           const fresh = heads
             .map(([pr, h]) => [pr, `${pr}@${h}`] as const)
-            .filter(([, key]) => (!kept.has(key) || n === knobs.freshAt) && !step.decided.has(key));
+            .filter(
+              ([, key]) =>
+                knobs.always || ((!kept.has(key) || n === knobs.freshAt) && !step.decided.has(key)),
+            );
           latest.step = step;
           if (fresh.length > 0) unmade.rows.add(step);
           for (const [pr, key] of fresh) {
@@ -943,7 +946,8 @@ type Change =
   | "retargeted"
   | "pushed"
   | "drafted"
-  | "changesAsked";
+  | "changesAsked"
+  | "reviewRequired";
 
 const change = (run: Run, what: Change) => {
   const pr = run.gh.state.pr(1 as never);
@@ -962,6 +966,10 @@ const change = (run: Run, what: Change) => {
       break;
     case "drafted":
       pr.isDraft = true;
+      break;
+    case "reviewRequired":
+      // GitHub requires a review: the gate's own approval is what lifts it.
+      pr.reviewDecision = Option.some("REVIEW_REQUIRED");
       break;
     case "changesAsked":
       // A person asks for changes: a hold no approval of the gate's lifts.
@@ -1017,6 +1025,7 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
       "pushed",
       "drafted",
       "changesAsked",
+      "reviewRequired",
     ] as const) {
       it.effect(`holdsItsThreePropertiesOn${path}With${what}`, () =>
         Effect.gen(function* () {
@@ -1027,6 +1036,7 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
             const run = Run.new(new Fake(setup));
             const g = gate(run);
             g.knobs.freshAt = fresh ?? 0;
+            g.approving.on = true;
             const violations: Array<string> = [];
             let seen = 0;
             let refusedAt = -1;
@@ -1042,6 +1052,11 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
                   }
                   if (name === "merge") {
                     const step = g.latest.step;
+                    if (step?.rowsPending()) {
+                      violations.push(
+                        `read ${at}, fresh at ask ${fresh}: a merge in a step with rows`,
+                      );
+                    }
                     if (step !== undefined && g.unmade.rows.has(step)) {
                       violations.push(
                         `read ${at}, fresh at ask ${fresh}: a merge with rows yet to commit`,
@@ -1055,6 +1070,19 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
                   }
                 }),
               );
+            // Job selection reads what the step read: never after its step saw the PR refused.
+            run.prep = {
+              hold: () => Effect.succeedNone,
+              takesAgentWork: (n) =>
+                Effect.sync(() => {
+                  if (refusedAt === run.committed && n === 1) {
+                    violations.push(
+                      `read ${at}, fresh at ask ${fresh}: a job chosen for a PR its step saw refused`,
+                    );
+                  }
+                  return false;
+                }),
+            };
             const hold = run.review?.hold;
             if (hold === undefined) throw new Error("no gate");
             run.review = {
@@ -1087,8 +1115,21 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
                 );
               }
             }
+            // Nothing that refuses the merge: it merges, in the one job it started, and a review
+            // GitHub requires, which the gate's approval lifts, never withholds it.
+            if (what === "none" || what === "reviewRequired") {
+              const kinds = yield* against(run, run.kinds(1));
+              if (kinds.includes("merge-withheld")) {
+                violations.push(`read ${at}, fresh at ask ${fresh}: the merge was withheld`);
+              }
+              // A review GitHub requires, read before the job's own ask of the gate, holds the job,
+              // as the Rust's `Phase::Merging` checks `hold_reason` first: only then a second.
+              if (what === "none" && starts(run) > 1) {
+                violations.push(`read ${at}, fresh at ask ${fresh}: ${starts(run)} jobs started`);
+              }
+            }
             expect(violations).toEqual([]);
-            if (what === "none") expect(run.merged()).toEqual([1]);
+            if (what === "none" || what === "reviewRequired") expect(run.merged()).toEqual([1]);
             checked += 1;
           }
           expect(checked).toBe(runs.length);
@@ -1096,4 +1137,123 @@ describe("generated orderings of the gate's decisions with GitHub's changes", ()
       );
     }
   }
+});
+
+describe("a merge that waits for the review's rows", () => {
+  // A gate whose every ask writes rows that change nothing: the merge waits once, then the step
+  // fails, saying why, and waits as a failure does: never asked again at once, for ever.
+  it.effect("waitsForTheRowsOnceThenFailsTheStep", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const g = gate(run);
+    return against(
+      run,
+      Effect.gen(function* () {
+        const start = yield* Clock.currentTimeMillis;
+        g.knobs.always = true;
+        yield* wake;
+        yield* run.alarms(
+          Effect.map(Clock.currentTimeMillis, (t) => t >= start + 5 * MIN),
+          500,
+        );
+        expect(run.merged()).toEqual([]);
+        const committing = g.asked.filter((a) => a.trunk === "main").length;
+        expect(committing).toBeLessThan(40);
+        expect(yield* (yield* QueueStore).failingSince("main", 1 as never)).not.toEqual(
+          Option.none(),
+        );
+      }),
+    );
+  });
+});
+
+describe("a PR the sync ends after the gate let it through", () => {
+  // A fork, behind, whose fork is gone: the sync ejects it after the gate's ask. GitHub is shown
+  // nothing of it.
+  it.effect("showsGitHubNothingOfAForkTheSyncEjects", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addForkPr(1);
+        s.required = ["ci"];
+        s.strict = true;
+        s.behind.push("pr-1-v0");
+        s.pr(1 as never).headRepository = Option.none();
+      }),
+    );
+    run.config = { ...run.config, webhooks: true };
+    const g = gate(run);
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, 10);
+        expect(yield* run.kinds(1)).toContain("ejected");
+        expect(g.asked.length).toBeGreaterThan(0);
+        expect(g.shown).toEqual([]);
+      }),
+    );
+  });
+});
+
+describe("a merge whose review is decided anew in its own step", () => {
+  // A review GitHub requires, read by the screening, while the gate's rows wait on the commit:
+  // the approval that lifts it comes with the commit, so the merge waits for it, never withheld.
+  it.effect("waitsForTheApprovalThatLiftsAReviewGitHubRequires", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const g = gate(run);
+    g.approving.on = true;
+    // The merge step's first ask: the sync's, the merge intent's, then the merge's.
+    g.knobs.freshAt = 3;
+    atTheScreening(run, () => {
+      run.gh.state.pr(1 as never).reviewDecision = Option.some("REVIEW_REQUIRED");
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10);
+        expect(yield* run.kinds(1)).not.toContain("merge-withheld");
+        expect(run.merged()).toEqual([1]);
+        expect(starts(run)).toBe(1);
+      }),
+    );
+  });
+
+  // A pending merge GitHub refuses for its method, asked again while the gate's rows wait: the
+  // intent stands for the next tick, and no second job is started.
+  it.effect("keepsAResumedMergesIntentWhileItsReviewCommits", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.mergePending = 2;
+      }),
+    );
+    const g = gate(run);
+    const record = run.onCall;
+    let polls = 0;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (name !== "mergeStatus") return;
+          polls += 1;
+          if (polls === 1) {
+            // The poll fails: the pending merge passes to a resume run.
+            run.gh.state.failNext.push("mergeStatus");
+            // GitHub then refuses the method, and the ask again decides the review anew.
+            run.gh.state.repoMergeMethods = Option.some(["squash"]);
+            g.knobs.freshAt = g.asked.length + 1;
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 20);
+        expect(polls).toBeGreaterThan(1);
+        expect(run.merged()).toEqual([1]);
+        expect(starts(run)).toBe(1);
+      }),
+    );
+  });
 });

@@ -348,6 +348,9 @@ describe("a refusal, further", () => {
         expect(asks).toBeGreaterThanOrEqual(2);
         const lane = yield* (yield* RepoStore).loadLane("main");
         expect(Option.isNone(lane.merging)).toBe(true);
+        // The tick that refused the merge chooses nothing from its older read: the next, at
+        // once, reads the PR again and ejects it.
+        yield* run.tryTick();
         expect(run.merged()).toEqual([]);
         expect(run.commentsOn(1).filter((c) => c.startsWith(REVIEW))).toHaveLength(1);
       }),

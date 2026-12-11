@@ -29,6 +29,9 @@ export default defineConfig({
           name: "dev",
           include: ["test/integ.test.ts", "test/whole.test.ts"],
           globalSetup: ["test/dev-setup.ts"],
+          // Each file deploys the one stack into the run's one state directory, and destroys it
+          // after: two at once read and tear down each other's state and database.
+          fileParallelism: false,
           testTimeout: 120_000,
           hookTimeout: 300_000,
         },

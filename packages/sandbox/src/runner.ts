@@ -461,6 +461,9 @@ const overdue = (job: Job, now: number): Out | undefined => {
   return undefined;
 };
 
+/** Whether a deadline has passed by `now`: then the job takes nothing but what that makes of it. */
+export const pastDeadline = (job: Job, now: number): boolean => overdue(job, now) !== undefined;
+
 const moving = (job: Job, created: string, now: number): Out => {
   if (job.request.publishMode === "createOnly")
     return finish(job, { _tag: "Output", output: created }, now);

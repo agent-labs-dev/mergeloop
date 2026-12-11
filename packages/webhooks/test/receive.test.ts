@@ -89,7 +89,7 @@ describe("receive, the Rust's tests", () => {
       expect((yield* deliver("pull_request", labeled(1, "fork/r"))).status).toBe(204);
       expect((yield* deliver("pull_request", labeled(2, "o/r"))).status).toBe(204);
       expect(door.sent.map((m) => Option.getOrNull(m.forkLabeled))).toEqual([
-        { number: 1, label: "mp", head: "s1" },
+        { number: 1, label: "mp", head: "s1", at: Option.none() },
         // A PR from the repo itself needs no pin.
         null,
       ]);

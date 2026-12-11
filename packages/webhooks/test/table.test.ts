@@ -3,6 +3,7 @@
 // copied verbatim into `fixtures/rust-table.rs` and run over the cases, serde_json taking or
 // refusing each body as the Rust is built. Then the rows the Rust does not have: the rereads.
 
+import { User } from "@mergeloop/github";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
 import { CAPS, MAX_SUITE_PRS, readPayload } from "../src/payload.ts";
@@ -82,7 +83,9 @@ describe("the event table, against the Rust", () => {
       expect(Option.getOrNull(d.labeled)).toEqual(
         differs && "labeled" in differs ? differs.labeled : want.labeled,
       );
-      expect(Option.getOrNull(d.forkLabeled)).toEqual(
+      // The Rust keeps no time of a labelling: `at` is the queue's own, tested below.
+      const fork = Option.map(d.forkLabeled, ({ at: _, ...rest }) => rest);
+      expect(Option.getOrNull(fork)).toEqual(
         differs && "forkLabeled" in differs ? differs.forkLabeled : want.forkLabeled,
       );
     });
@@ -93,25 +96,10 @@ describe("the event table, against the Rust", () => {
     for (const event of Object.keys(TABLE)) expect(events.has(event), event).toBe(true);
   });
 
-  // The events the Rust subscribes to (`WEBHOOK_EVENTS` in `crates/github/src/setup.rs`) all
-  // have a row, the ones it ignores on purpose too.
+  // The events the App subscribes to (`WEBHOOK_EVENTS`, the Rust's and `label`) all have a row,
+  // the ones it ignores on purpose too.
   it("has a row for every event the App subscribes to", () => {
-    const subscribed = [
-      "pull_request",
-      "pull_request_review",
-      "pull_request_review_comment",
-      "pull_request_review_thread",
-      "issue_comment",
-      "push",
-      "check_suite",
-      "check_run",
-      "status",
-      "workflow_run",
-      "branch_protection_rule",
-      "repository_ruleset",
-      "repository",
-      "issues",
-    ];
+    const subscribed: ReadonlyArray<string> = User.WEBHOOK_EVENTS;
     for (const e of subscribed) expect(Object.hasOwn(TABLE, e), e).toBe(true);
     // And those GitHub sends every App, subscribed or not.
     expect(Object.hasOwn(TABLE, "installation")).toBe(true);
@@ -384,5 +372,107 @@ describe("the table's rereads, not in the Rust", () => {
         continue;
       expect(rereads(event, `{"action":"deleted",${BASE7}}`), event).toEqual([]);
     }
+  });
+});
+
+// What the queue needs that the Rust's table has not: when a fork's label went on, every label
+// taken off, and the labels a repo renamed or deleted. None changes a row's Rust answer above.
+describe("the event table, beyond the Rust", () => {
+  const byCase = (name: string) => {
+    const c = ALL.find((x) => x.name === name);
+    if (c === undefined) throw new Error(`no case ${name}`);
+    const p = readPayload(caseBytes(c));
+    if (p === undefined) throw new Error(`not JSON: ${name}`);
+    return Option.getOrThrow(plan(c.event ?? undefined, p).door);
+  };
+  const AT = Date.parse("2026-12-02T15:49:56Z");
+
+  it("aForkLabellingCarriesThePayloadsUpdatedAt", () => {
+    const fork = (name: string) => Option.getOrNull(byCase(name).forkLabeled);
+    expect(fork("labeled, fork PR, with its time")).toEqual({
+      number: 3,
+      label: "mp",
+      head: "s3",
+      at: Option.some(AT),
+    });
+    // No time it can read: none, and the queue pins nothing for it.
+    expect(fork("labeled, fork PR, a time no date")?.at).toEqual(Option.none());
+    expect(fork("labeled, fork PR, open")?.at).toEqual(Option.none());
+  });
+
+  it("everyUnlabellingReachesTheQueueWithItsTime", () => {
+    const off = (name: string) => Option.getOrNull(byCase(name).unlabeled);
+    expect(off("unlabeled, own PR, with its time")).toEqual({
+      number: 3,
+      label: "mp",
+      at: Option.some(AT),
+    });
+    expect(off("unlabeled, fork PR, with its time")).toEqual({
+      number: 3,
+      label: "mp",
+      at: Option.some(AT),
+    });
+    expect(off("unlabeled")).toEqual({ number: 3, label: "mp", at: Option.none() });
+    expect(off("unlabeled, no label")).toBeNull();
+    expect(off("labeled, fork PR, with its time")).toBeNull();
+  });
+
+  it("aLabelRenamedOrDeletedNamesEveryNameItHad", () => {
+    const names = (name: string) => byCase(name).labelChanged;
+    expect(names("label renamed")).toEqual(["old", "mp"]);
+    expect(names("label deleted")).toEqual(["mp"]);
+    expect(names("label created")).toEqual([]);
+    expect(names("label recolored")).toEqual([]);
+    // An old name it cannot read: the name it has now, at least.
+    expect(names("label renamed, old name no string")).toEqual(["mp"]);
+    expect(names("labeled, fork PR, open")).toEqual([]);
+  });
+
+  const door = (event: string, body: string) => Option.getOrThrow(plan(event, of(body)).door);
+  const pr = (action: string, state: string, updatedAt: string, headRepo = "fork/r") =>
+    door(
+      "pull_request",
+      `{"action":"${action}",${BASE7},"pull_request":{"number":3,"state":"${state}","updated_at":"${updatedAt}","head":{"sha":"s3","repo":{"full_name":"${headRepo}"}}},"label":{"name":"mp"}}`,
+    );
+
+  it("aTimeBeforeTheEpochIsNoTime", () => {
+    // The store keeps a labelling's time as a natural; GitHub never wrote one before 1970.
+    expect(Option.getOrNull(pr("labeled", "open", "1969-12-31T23:59:59Z").forkLabeled)?.at).toEqual(
+      Option.none(),
+    );
+    expect(Option.getOrNull(pr("unlabeled", "open", "1969-12-31T23:59:59Z").unlabeled)?.at).toEqual(
+      Option.none(),
+    );
+    expect(Option.getOrNull(pr("labeled", "open", "1970-01-01T00:00:00Z").forkLabeled)?.at).toEqual(
+      Option.some(0),
+    );
+  });
+
+  it("aTimeWithFractionalSecondsAndAnOffsetReads", () => {
+    // 31 bytes: ISO 8601 as GitHub may write it, longer than the 20 of its usual form.
+    const at = "2026-12-02T15:49:56.123+00:00";
+    expect(Option.getOrNull(pr("labeled", "open", at).forkLabeled)?.at).toEqual(
+      Option.some(Date.parse(at)),
+    );
+  });
+
+  it("anUnlabellingOfAClosedPrStillReachesTheQueue", () => {
+    // A closed PR keeps its labels; taking one off must still clear what it pinned.
+    expect(Option.getOrNull(pr("unlabeled", "closed", "2026-12-02T15:49:56Z").unlabeled)).toEqual({
+      number: 3,
+      label: "mp",
+      at: Option.some(AT),
+    });
+  });
+
+  it("aRenameWhoseNewNameCannotBeReadStillNamesTheOldOne", () => {
+    const renamed = (label: string) =>
+      door(
+        "label",
+        `{"action":"edited",${BASE7},"label":${label},"changes":{"name":{"from":"mergeloop"}}}`,
+      ).labelChanged;
+    expect(renamed(`{"name":"${"x".repeat(CAPS.label + 1)}"}`)).toEqual(["mergeloop"]);
+    expect(renamed("{}")).toEqual(["mergeloop"]);
+    expect(renamed('{"name":7}')).toEqual(["mergeloop"]);
   });
 });

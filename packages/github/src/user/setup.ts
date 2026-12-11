@@ -67,7 +67,7 @@ export const installUrl = (app: AppCredentials): string => `${app.htmlUrl}/insta
 
 /**
  * The webhook events that wake a repo's queue: `WEBHOOK_EVENTS`, in its order, which the
- * manifest keeps.
+ * manifest keeps, and `label`.
  */
 export const WEBHOOK_EVENTS = [
   "pull_request",
@@ -84,6 +84,8 @@ export const WEBHOOK_EVENTS = [
   "repository_ruleset",
   "repository",
   "issues",
+  // Not the Rust's: a label renamed or deleted, which leaves no pin of its names standing.
+  "label",
 ] as const;
 
 /**

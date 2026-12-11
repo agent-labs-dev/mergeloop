@@ -54,7 +54,7 @@ export interface GitHub {
   readonly branchSha: (ref: string) => Effect.Effect<string | undefined>;
 }
 
-export interface Ports {
+export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly containers: Containers;
   readonly slots: Slots;
   readonly github: GitHub;
@@ -68,7 +68,7 @@ export interface Ports {
   readonly specOf: (job: R.Job) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
   readonly check: (job: R.Job, parts: ReadonlyArray<Mailbox.Part>) => Effect.Effect<R.Result>;
-  readonly parts: Mailbox.Parts;
+  readonly parts: Mailbox.Parts<B>;
 }
 
 /** The object's storage: the runner's, the mailbox's, and the spec it keeps for the JobBox. */
@@ -103,7 +103,7 @@ export const digestOf = (r: J.Request) =>
   });
 
 /** Runs each command on its port; what it learned, as the machine's event. */
-export const world = (ports: Ports, storage: Storage): O.World => ({
+export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   run: (c, record) =>
     Effect.gen(function* (): Effect.fn.Return<R.Event | undefined> {
       const { attempt } = c;
@@ -160,7 +160,12 @@ export const world = (ports: Ports, storage: Storage): O.World => ({
     }),
 });
 
-export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O.MACHINE) =>
+export const make = <B extends Mailbox.Body = Mailbox.Body>(
+  storage: Storage,
+  alarm: O.Alarm,
+  ports: Ports<B>,
+  machine = O.MACHINE,
+) =>
   Effect.gen(function* () {
     const object = yield* O.serve(storage, alarm, world(ports, storage), machine);
     // The mailbox reads the record inside its own transactions.
@@ -185,6 +190,8 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
         Effect.flatMap(digestOf(request), (digest) => object.start(request, digest)),
       cancel: (digest: string) => object.event({ _tag: "Cancel", digest }),
       ack: (attempt: number) => object.event({ _tag: "Ack", attempt }),
+      /** The record as it is stored. */
+      job: object.job,
       /** The job's state, for whoever asked for it. */
       status: Effect.map(object.job, (job) =>
         job === undefined ? undefined : { attempt: job.attempt, state: R.stateOf(job) },

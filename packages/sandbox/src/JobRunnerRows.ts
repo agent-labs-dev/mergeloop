@@ -1,0 +1,203 @@
+// The job runner's rows, in its Durable Object's SQLite: the machine's record, the commands it
+// owes, the count of attempts begun, the mailbox's box and the spec it serves, and the job's parts.
+// One lock runs every transaction alone, and every part's write between them, so nothing written
+// outside a transaction can land inside one and roll back with it.
+import type * as cf from "@cloudflare/workers-types";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as JR from "./JobRunner.ts";
+import * as Mailbox from "./mailbox.ts";
+import type * as O from "./RunnerObject.ts";
+import type * as R from "./runner.ts";
+
+/** A SQLite row holds at most 2 MB: a part is stored in chunks of this many bytes. */
+export const CHUNK = 1024 * 1024;
+
+/** A request body as the object receives it. */
+export interface StreamBody extends Mailbox.Body {
+  readonly stream: ReadableStream<Uint8Array>;
+}
+
+export const streamBody = (stream: ReadableStream<Uint8Array>): StreamBody => ({
+  stream,
+  cancel: Effect.promise(() => stream.cancel().catch(() => undefined)),
+});
+
+const TABLES = [
+  "CREATE TABLE IF NOT EXISTS runner_one (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  // AUTOINCREMENT: an id is never used again, even once the row is gone.
+  "CREATE TABLE IF NOT EXISTS runner_owed (id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS runner_chunk (part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq))",
+];
+
+/** The rows, over the object's SQLite. Creates its tables first. */
+export const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const lock = yield* Semaphore.make(1);
+  const run = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+    Effect.provideService(e, SqlClient.SqlClient, sql).pipe(Effect.orDie);
+  for (const t of TABLES) yield* run(sql.unsafe(t));
+
+  /** One value of the single-row kind: the record, the last attempt, the box, the spec. */
+  const one = <A>(key: string) => ({
+    get: run(
+      Effect.map(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`, (rows) =>
+        rows[0] === undefined ? undefined : (JSON.parse(rows[0].value) as A),
+      ),
+    ),
+    put: (value: A | undefined) =>
+      run(
+        value === undefined
+          ? sql`DELETE FROM runner_one WHERE key = ${key}`
+          : sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${JSON.stringify(value)})
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).pipe(Effect.asVoid),
+  });
+  const job = one<R.Job>("job");
+  const last = one<number>("lastAttempt");
+  const box = one<Mailbox.Box>("box");
+  const spec = one<string>("spec");
+
+  const storage: JR.Storage = {
+    job: job.get,
+    putJob: job.put,
+    owed: run(
+      Effect.map(
+        sql<{ id: number; command: string }>`SELECT id, command FROM runner_owed ORDER BY id`,
+        (rows): ReadonlyArray<O.Owed> =>
+          rows.map((r) => ({ id: Number(r.id), command: JSON.parse(r.command) as O.Action })),
+      ),
+    ),
+    owe: (commands) =>
+      Effect.forEach(
+        commands,
+        (c) => run(sql`INSERT INTO runner_owed (command) VALUES (${JSON.stringify(c)})`),
+        { discard: true },
+      ),
+    strike: (id) => run(sql`DELETE FROM runner_owed WHERE id = ${id}`).pipe(Effect.asVoid),
+    lastAttempt: Effect.map(last.get, (n) => n ?? 0),
+    setLastAttempt: last.put,
+    purge: run(
+      Effect.all([
+        sql`DELETE FROM runner_one WHERE key != 'lastAttempt'`,
+        sql`DELETE FROM runner_owed`,
+      ]),
+    ).pipe(Effect.asVoid),
+    spec: spec.get,
+    putSpec: spec.put,
+    forgetSpec: spec.put(undefined),
+    box: box.get,
+    putBox: box.put,
+    transaction: (e) => lock.withPermit(run(sql.withTransaction(e))),
+  };
+
+  const keyOf = (k: Mailbox.PartKey) => Mailbox.partKey(k);
+  const deletePart = (part: string) =>
+    lock.withPermit(run(sql`DELETE FROM runner_chunk WHERE part = ${part}`)).pipe(Effect.asVoid);
+  const fail = (reason: string) => new Mailbox.PartFailed({ reason });
+
+  /**
+   * Streams exactly `length` bytes into chunks, hashing them as they pass. The store owns the body
+   * while it reads it: on any end but success (a body longer or shorter than its length, one that
+   * breaks off, a write that fails, a cut) it cancels its reader and deletes every chunk written.
+   */
+  const put = (key: Mailbox.PartKey, body: StreamBody, length: number) =>
+    Effect.suspend(() => {
+      const part = keyOf(key);
+      const reader = body.stream.getReader();
+      return written(part, reader, length).pipe(
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit)
+            ? Effect.void
+            : Effect.andThen(
+                Effect.promise(() => reader.cancel().catch(() => undefined)),
+                deletePart(part),
+              ),
+        ),
+      );
+    });
+
+  const written = (part: string, reader: ReadableStreamDefaultReader<Uint8Array>, length: number) =>
+    Effect.gen(function* () {
+      const Digest = (crypto as unknown as { DigestStream: typeof cf.DigestStream }).DigestStream;
+      const digest = new Digest("SHA-256");
+      const hashing = digest.getWriter();
+      let seq = 0;
+      let got = 0;
+      let pending: Array<Uint8Array> = [];
+      let held = 0;
+      const flush = Effect.suspend(() => {
+        if (held === 0) return Effect.void;
+        const bytes = new Uint8Array(held);
+        let at = 0;
+        for (const p of pending) {
+          bytes.set(p, at);
+          at += p.length;
+        }
+        pending = [];
+        held = 0;
+        const n = seq++;
+        return lock.withPermit(
+          run(sql`INSERT INTO runner_chunk (part, seq, bytes) VALUES (${part}, ${n}, ${bytes})`),
+        );
+      });
+      for (;;) {
+        const { done, value } = yield* Effect.tryPromise({
+          try: () => reader.read(),
+          catch: () => fail("the body broke off"),
+        });
+        if (done) break;
+        got += value.length;
+        if (got > length) return yield* Effect.fail(fail("longer than its length"));
+        yield* Effect.promise(() => hashing.write(value));
+        for (let at = 0; at < value.length; ) {
+          const take = Math.min(CHUNK - held, value.length - at);
+          pending.push(value.subarray(at, at + take));
+          held += take;
+          at += take;
+          if (held === CHUNK) yield* flush;
+        }
+      }
+      if (got < length) return yield* Effect.fail(fail("shorter than its length"));
+      yield* flush;
+      yield* Effect.promise(() => hashing.close());
+      const hash = new Uint8Array(yield* Effect.promise(() => digest.digest));
+      return { sha256: [...hash].map((b) => b.toString(16).padStart(2, "0")).join("") };
+    });
+
+  const parts: Mailbox.Parts<StreamBody> = {
+    put,
+    delete: (key) => deletePart(keyOf(key)),
+  };
+
+  /** A part's bytes, whole, or nothing when none are stored. */
+  const read = (key: Mailbox.PartKey) =>
+    Effect.map(
+      run(
+        sql<{
+          bytes: Uint8Array | ArrayBuffer;
+        }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
+      ),
+      (rows) => {
+        if (rows.length === 0) return undefined;
+        const chunks = rows.map((r) => new Uint8Array(r.bytes));
+        const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+        let at = 0;
+        for (const c of chunks) {
+          out.set(c, at);
+          at += c.length;
+        }
+        return out;
+      },
+    );
+
+  return {
+    storage,
+    parts,
+    read,
+    /** Deletes the job's stored output: every part's bytes. */
+    purgeOutput: lock.withPermit(run(sql`DELETE FROM runner_chunk`)).pipe(Effect.asVoid),
+  };
+});

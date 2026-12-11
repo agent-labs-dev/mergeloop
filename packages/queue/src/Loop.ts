@@ -648,7 +648,11 @@ const requeue = (
             );
           }
           const head = yield* prHead(repo, pr);
-          if (head === ejected || !(yield* passed(repo, pr.baseRefName, head))) return false;
+          // What it needs is the rules of the branch it merges into: a stacked layer's own base is
+          // the branch of the layer below, which has none of its own. Differs from the Rust on
+          // purpose, which read the rules of the PR's own base.
+          const into = PullRequest.mergesInto(pr);
+          if (head === ejected || !(yield* passed(repo, into, head))) return false;
           yield* gh.addLabel(repo, pr.number, labels.trigger);
           yield* gh.removeLabel(repo, pr.number, labels.failed);
           return true;

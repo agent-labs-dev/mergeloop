@@ -74,7 +74,7 @@ export class BillingGroup extends group(
       name: "start_checkout",
       effect: "writes",
       description:
-        "A Stripe checkout page to subscribe the workspace, for the user to open. Needs a MergeLoop sign-in.",
+        "A Stripe checkout page to subscribe the workspace, for the user to open. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
   tool(
@@ -88,7 +88,7 @@ export class BillingGroup extends group(
       name: "open_billing_portal",
       effect: "writes",
       description:
-        "A Stripe page where the user manages the workspace's subscription. Needs a MergeLoop sign-in.",
+        "A Stripe page where the user manages the workspace's subscription. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
   tool(
@@ -102,7 +102,7 @@ export class BillingGroup extends group(
       name: "free_seat",
       effect: "destroys",
       description:
-        "Frees a seat. The subscription drops it at its next period. Needs a MergeLoop sign-in.",
+        "Frees a seat. The subscription drops it at its next period. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
 ) {}

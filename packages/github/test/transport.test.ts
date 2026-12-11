@@ -7,12 +7,20 @@ import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientError } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { revokeToken, Tokens } from "../src/auth/Tokens.ts";
 import { Api, graphqlBody } from "../src/http/Api.ts";
 import { countRequests } from "../src/http/RequestCount.ts";
 import { nextLink, retryAfter } from "../src/http/rateLimit.ts";
-import { type Call, INSTALLATION_TOKEN, type Scripted, scripted } from "./support/fake.ts";
+import { githubRequest, MAX_TEXT_BYTES, sendStream, sendText } from "../src/http/transport.ts";
+import {
+  answeredBy,
+  type Call,
+  INSTALLATION_TOKEN,
+  type Scripted,
+  scripted,
+} from "./support/fake.ts";
 
 /** The installation's `Api` against scripted responses, and the request lines it sent. */
 const api = (responses: ReadonlyArray<Scripted>) => {
@@ -56,7 +64,8 @@ describe("transport", () => {
     const told = { "retry-after": "5" };
     expect(wait(429, told, "")).toBe(5);
     expect(wait(403, told, "")).toBe(5);
-    const secondary = "You have exceeded a secondary rate limit.";
+    // GitHub's JSON, its `message` read: the Rust reads the raw body for the words.
+    const secondary = '{"message":"You have exceeded a secondary rate limit."}';
     expect(wait(403, none, secondary)).toBe(60);
     const graphql =
       '{"errors":[{"type":"RATE_LIMIT","message":"API rate limit already exceeded"}]}';
@@ -67,6 +76,161 @@ describe("transport", () => {
     const other = '{"errors":[{"type":"NOT_FOUND","message":"RATE_LIMIT"}]}';
     expect(wait(200, none, other)).toBeUndefined();
   });
+
+  it("everyShapeGitHubSendsARateLimitInIsOne", () => {
+    const wait = (h: { readonly [k: string]: string }, body: string) => {
+      const r = retryAfter(403, h, body, 0, 1000);
+      return r?.kind === "rateLimit" ? r.waitSecs : undefined;
+    };
+    // `Retry-After` as an HTTP-date: until then; one past what a number holds: still a limit.
+    const date = new Date((1000 + 90) * 1000).toUTCString();
+    expect(wait({ "retry-after": date }, "")).toBe(90);
+    expect(wait({ "retry-after": "99999999999999999999" }, "")).toBe(Number.MAX_SAFE_INTEGER);
+    expect(wait({ "retry-after": "soon" }, "")).toBe(60);
+    // GitHub's words in any case, without a header.
+    expect(wait({}, '{"message":"Secondary rate limit exceeded."}')).toBe(60);
+    expect(wait({}, '{"message":"API rate limit exceeded for user ID 1."}')).toBe(60);
+    expect(wait({}, '{"message":"You have triggered an abuse detection mechanism."}')).toBe(60);
+    // `x-ratelimit-remaining` unreadable, the body saying so: a limit.
+    expect(wait({ "x-ratelimit-remaining": "zero" }, '{"message":"API rate limit exceeded"}')).toBe(
+      60,
+    );
+    // A past date is a limit that lifts at once: the shortest wait, never a negative one.
+    expect(wait({ "retry-after": new Date(500 * 1000).toUTCString() }, "")).toBe(1);
+    // A blank header says nothing.
+    expect(wait({ "retry-after": "   " }, "")).toBeUndefined();
+    // A refusal that says nothing of a limit is none.
+    expect(wait({}, '{"message":"Must have admin rights to Repository."}')).toBeUndefined();
+    expect(wait({ "retry-after": "" }, "")).toBeUndefined();
+  });
+
+  it("aRefusalQuotingRateLimitIsNoRateLimit", () => {
+    const wait = (h: { readonly [k: string]: string }, body: string) =>
+      retryAfter(403, h, body, 0, 1000)?.kind;
+    const plenty = { "x-ratelimit-remaining": "4999" };
+    // Text a refusal carries from elsewhere: a ruleset's name, a policy, documentation.
+    for (const body of [
+      `{"message":"Repository rule violations found\n\nruleset 'Enforce rate limit' blocked push"}`,
+      '{"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api"}',
+      '{"message":"Your rate limit policy forbids this","errors":["API rate limit exceeded"]}',
+      "API rate limit exceeded",
+      // Not GitHub's JSON: an HTML page or a proxy's text says nothing GitHub's API says.
+      "You have exceeded a secondary rate limit.",
+      '{"message":"You have triggered abuse detection elsewhere"}',
+    ]) {
+      expect(wait(plenty, body), body).toBeUndefined();
+    }
+    // GitHub's own messages, in either case, are limits whatever the headers say.
+    for (const message of [
+      "API rate limit exceeded for user ID 1.",
+      "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+      "Secondary rate limit exceeded.",
+      "You have triggered an abuse detection mechanism. Please wait a few minutes.",
+      "api rate limit exceeded for installation ID 2.",
+    ]) {
+      expect(wait(plenty, JSON.stringify({ message })), message).toBe("rateLimit");
+    }
+  });
+
+  it.effect("everyThreeHundredFailsWhereRedirectsAreRefused", () =>
+    Effect.gen(function* () {
+      for (const answer of [
+        [300, "location: /x2\r\n", null],
+        [302, "", null],
+        [304, "", null],
+        [307, "location: https://api.github.com/x2\r\n", null],
+      ] as const) {
+        const fake = answeredBy(() => answer as Scripted);
+        const client = yield* Effect.provide(HttpClient.HttpClient, fake.http);
+        const r = yield* Effect.result(
+          sendText(client, "GET /x", Effect.succeed(githubRequest("GET", "/x", "t")), {
+            retries: false,
+            redirects: false,
+          }),
+        );
+        expect([answer[0], Result.isFailure(r), fake.calls.length]).toEqual([answer[0], true, 1]);
+      }
+    }),
+  );
+
+  it.effect("aLengthSaidUpFrontIsHeldToTheBoundExactly", () =>
+    Effect.gen(function* () {
+      const send = (answer: Scripted, maxBytes: number) => {
+        const fake = answeredBy(() => answer);
+        return Effect.flatMap(Effect.provide(HttpClient.HttpClient, fake.http), (c) =>
+          Effect.map(
+            Effect.result(
+              sendText(c, "GET /x", Effect.succeed(githubRequest("GET", "/x", "t")), {
+                retries: false,
+                maxBytes,
+              }),
+            ),
+            (r) => ({ r, call: fake.calls[0] }),
+          ),
+        );
+      };
+      // At the bound: read.
+      const at = yield* send([200, "content-length: 2000\r\n", "x".repeat(2000)], 2000);
+      expect(Result.isSuccess(at.r)).toBe(true);
+      // Said past it: refused before a byte is read, its connection let go, whatever follows.
+      const said = yield* send([200, "content-length: 100000\r\n", '{"id":1}'], 64 * 1024);
+      expect([Result.isFailure(said.r), said.call?.released()]).toEqual([true, true]);
+    }),
+  );
+
+  it.effect("aStreamedCallsRefusalIsBoundedToo", () =>
+    Effect.gen(function* () {
+      const fake = answeredBy(() => [403, "", "y".repeat(MAX_TEXT_BYTES + 1)]);
+      const client = yield* Effect.provide(HttpClient.HttpClient, fake.http);
+      const r = yield* Effect.result(
+        sendStream(client, "GET /logs", Effect.succeed(githubRequest("GET", "/logs", "t")), () =>
+          Effect.succeed("unread"),
+        ),
+      );
+      expect(Result.isFailure(r) && r.failure._tag).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("aRedirectIsRefusedWhereTheCallerSaysSo", () =>
+    Effect.gen(function* () {
+      const fake = answeredBy(() => [302, "location: /user\r\n", null]);
+      const client = yield* Effect.provide(HttpClient.HttpClient, fake.http);
+      const r = yield* Effect.result(
+        sendText(client, "GET /x", Effect.succeed(githubRequest("GET", "/x", "t")), {
+          retries: false,
+          redirects: false,
+        }),
+      );
+      expect([Result.isFailure(r) && r.failure._tag, fake.calls.length]).toEqual([
+        "GitHubFailed",
+        1,
+      ]);
+    }),
+  );
+
+  it.effect("anAnswerPastItsBoundFailsAndIsNotHeld", () =>
+    Effect.gen(function* () {
+      const send = (answer: Scripted, maxBytes?: number) =>
+        Effect.flatMap(Effect.provide(HttpClient.HttpClient, answeredBy(() => answer).http), (c) =>
+          Effect.result(
+            sendText(c, "GET /x", Effect.succeed(githubRequest("GET", "/x", "t")), {
+              retries: false,
+              ...(maxBytes === undefined ? {} : { maxBytes }),
+            }),
+          ),
+        );
+      const big = "x".repeat(2000);
+      expect(Result.isFailure(yield* send([200, "", big], 1000))).toBe(true);
+      expect(Result.isSuccess(yield* send([200, "", big], 2000))).toBe(true);
+      // A length said up front, past the bound: refused before reading.
+      expect(Result.isFailure(yield* send([200, "content-length: 5000\r\n", big], 1000))).toBe(
+        true,
+      );
+      // The default bound, for every caller of the client.
+      expect(MAX_TEXT_BYTES).toBe(16 * 1024 * 1024);
+      expect(Result.isFailure(yield* send([200, "", "y".repeat(MAX_TEXT_BYTES + 1)]))).toBe(true);
+    }),
+  );
 
   // The Rust waits for this one and sends again; here it fails at once, for the caller to wait.
   it.effect("aGraphqlRateLimitFailsAtOnce", () =>

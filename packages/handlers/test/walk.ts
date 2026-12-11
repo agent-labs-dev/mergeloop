@@ -1029,7 +1029,7 @@ export const passingTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   });
 
 /** Workspace 1's ChatGPT sign-in, and its login, as `route` finds them. */
-const signInAs = (route: Route) =>
+export const signInAs = (route: Route) =>
   Effect.gen(function* () {
     const p = route.providers;
     if (p?.device === undefined && p?.signedIn !== true) return;

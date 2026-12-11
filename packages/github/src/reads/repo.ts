@@ -238,7 +238,7 @@ export const stackLayers = (
  */
 const refSha = (api: Api_, repo: RepoName, ref: string): Effect.Effect<string, GitHubError> =>
   Effect.gen(function* () {
-    const r = yield* api.rest("GET", `/repos/${repo.toString()}/git/ref/${refPath(ref)}`);
+    const r = yield* api.rest("GET", `/repos/${repo.toString()}/git/ref/${yield* refPath(ref)}`);
     if (Array.isArray(r)) return yield* new GitHubNotFound({ what: `ref ${ref}` });
     return yield* required(str(at(r, "object", "sha")), "ref sha");
   });
@@ -251,7 +251,9 @@ export const pullHead = (api: Api_, repo: RepoName, number: PrNumber) =>
   refSha(api, repo, `pull/${number}/head`);
 
 const compare = (api: Api_, repo: RepoName, base: string, head: string) =>
-  api.rest("GET", `/repos/${repo.toString()}/compare/${refPath(base)}...${refPath(head)}`);
+  Effect.flatMap(Effect.all([refPath(base), refPath(head)]), ([b, h]) =>
+    api.rest("GET", `/repos/${repo.toString()}/compare/${b}...${h}`),
+  );
 
 /** Whether `head` lacks commits of `base`: it needs a rebase onto it. */
 export const behind = (api: Api_, repo: RepoName, base: string, head: string) =>

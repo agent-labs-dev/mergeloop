@@ -32,6 +32,7 @@ import {
   ModelProviders,
   mounted,
   OAuthLive,
+  Owners,
   type Polled,
   ProviderFailed,
   QueueLive,
@@ -172,6 +173,45 @@ export class ProviderHttp extends Context.Service<ProviderHttp, HttpClient.HttpC
   "test/ProviderHttp",
 ) {}
 
+/** The ids of installation `id`'s account, and of the walk's users, as GitHub numbers them. */
+export const ACCOUNT_IDS = { 1: 7001, 2: 7002 } as const;
+
+/**
+ * Installation `id` as the App reads it (`GET /app/installations/{id}`): on organization `o` (or
+ * `o2`), its permissions the manifest's, `members` only where `members` says. By default not
+ * approved: the rule before the owner rule.
+ */
+export const installationJson = (
+  id: number,
+  options: {
+    readonly members?: "read" | "write";
+    readonly type?: "Organization" | "User";
+    readonly login?: string;
+    readonly accountId?: number;
+  } = {},
+) => ({
+  id,
+  account: {
+    login: options.login ?? (id === 1 ? "o" : `o${id}`),
+    id: options.accountId ?? (ACCOUNT_IDS as Record<number, number>)[id] ?? 7000 + id,
+    type: options.type ?? "Organization",
+    avatar_url: "",
+  },
+  permissions: {
+    contents: "write",
+    administration: "read",
+    pull_requests: "write",
+    issues: "write",
+    checks: "read",
+    statuses: "read",
+    actions: "write",
+    metadata: "read",
+    workflows: "write",
+    ...(options.members === undefined ? {} : { members: options.members }),
+  },
+  suspended_at: null,
+});
+
 /**
  * GitHub, as the Rust tests assume it: `ghp_y`, the walk's token and every session's `ghu_` token
  * work; nothing is
@@ -188,6 +228,10 @@ export const github = (call: Call): Scripted => {
       : [401, "", "{}"];
   }
   if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
+  const installation = /^\/app\/installations\/(\d+)$/.exec(call.path);
+  if (call.method === "GET" && installation !== null) {
+    return ok(installationJson(Number(installation[1])));
+  }
   if (call.path === "/repos/o/r") {
     return live
       ? ok({
@@ -256,6 +300,8 @@ export interface AppOptions extends Options {
   readonly seed?: RepoSeed;
   /** GitHub's repo, made by the test, to read back or cut. */
   readonly repo?: FakeGitHub;
+  /** The owner rule: by default `Owners.layer`, GitHub deciding; a fixture's wrong one. */
+  readonly owners?: Layer.Layer<Owners, never, GitHubAccess | Settings>;
   /** How the handlers reach GitHub: by default `GitHubAccess.layer` over the fake. */
   readonly access?: Layer.Layer<GitHubAccess, never, never>;
 }
@@ -365,7 +411,7 @@ export const app = (options: AppOptions = {}) => {
       Workspaces,
       Effect.map(Workspaces, (s) => counted(s, "workspaces", store)),
     ),
-    options.access ?? GitHubAccess.layer,
+    (options.owners ?? Owners.layer).pipe(Layer.provideMerge(options.access ?? GitHubAccess.layer)),
     Layer.succeed(
       QueueWake,
       QueueWake.of({

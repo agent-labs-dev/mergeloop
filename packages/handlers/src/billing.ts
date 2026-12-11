@@ -1,7 +1,8 @@
 // The workspace's plan: `billing`, `checkout`, `portal`, `free_seat` and Stripe's `webhook` of
 // `crates/web/src/billing.rs`, over `crates/billing/src/lib.rs`'s `Billing`, and its `sync` of
 // seats (`syncSeats`, the Worker's `seats` cron). Each route but the webhook is a call across the
-// workspace: a signed-in user's of it only. Off, where no `Stripe` is bound, `billing` reads
+// workspace: a signed-in user's of it only, and `checkout`, `portal` and `free_seat` an owner's
+// (`owners.ts`), asked of GitHub first. Off, where no `Stripe` is bound, `billing` reads
 // `null` and the rest are 404 `billing is off`, and `syncSeats` does nothing. `Stripe.ts` says
 // what holds and how this differs from the Rust.
 //
@@ -75,6 +76,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { internal, workspace } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
+import { Owners, type OwnersShape } from "./owners.ts";
 import {
   type CheckoutSession,
   Stripe,
@@ -459,7 +461,7 @@ export const openSession = (
     }
   });
 
-export const make = (d: Deps) =>
+export const make = (d: Deps, owners: OwnersShape) =>
   onOneClock(
     BillingHandlers.of({
       billing: ({ params }) =>
@@ -468,75 +470,90 @@ export const make = (d: Deps) =>
           if (Option.isNone(d.stripe)) return null;
           return yield* view(d, id);
         }),
+      // The workspace first, then billing being on, then the owner rule: one who cannot see the
+      // workspace is answered as before, billing off says so asking GitHub nothing, and Stripe's
+      // budget starts once the rule has answered, so GitHub's time is never Stripe's.
       checkout: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* workspace(params.id);
+          yield* workspace(params.id);
           const stripe = yield* on(d);
-          const name = yield* account(d, id);
-          const [stored, seats] = yield* Effect.all([
-            d.billing.subscription(id),
-            d.billing.seatCount(id),
-          ]).pipe(Effect.mapError(storeFailed));
-          if (Option.isSome(stored) && live(stored.value)) {
-            return yield* new BadGateway({ message: "already subscribed" });
-          }
-          const customer = yield* customerOf(d, stripe, id, stored);
-          // Stripe's word, not the store's: a subscription whose webhook is late bills already.
-          // The stored subscription's customer too, where the Rust's Checkout made another.
-          const customers = [
-            ...new Set([customer, ...Option.toArray(Option.map(stored, (s) => s.customer))]),
-          ];
-          const ofCustomers = Effect.map(
-            Effect.forEach(customers, (c) => stripe.subscriptionsOf(c)),
-            (each) => each.flat(),
-          );
-          const all = yield* ofCustomers;
-          const before = all.filter((s) => bills(s.subscription));
-          yield* twoBill(id, before);
-          if (before.length > 0) return yield* new BadGateway({ message: "already subscribed" });
-          const back = settingsUrl(d, name);
-          const base = stripe.checkoutForm({
-            installationId: id,
-            customer,
-            seats: Math.max(seats, 1),
-            // A trial for a workspace that never subscribed, by the store and by Stripe.
-            trialDays: Option.isNone(stored) && all.length === 0 ? TRIAL_DAYS : undefined,
-            successUrl: `${back}?billing=subscribed`,
-            cancelUrl: back,
-          });
-          const mark = yield* digestOf(base);
-          const form: Form = [...base, [`metadata[${FORM_MARK}]`, mark]];
-          const made = yield* openSession(stripe, customer, form, mark);
-          // Read after the session was found alone: one completed before, of another session or
-          // of the Rust's, bills by Stripe or by the store. Then this one goes, and no URL leaves.
-          const now = yield* d.billing.subscription(id).pipe(Effect.mapError(storeFailed));
-          const after = (yield* ofCustomers).filter((s) => bills(s.subscription));
-          yield* twoBill(id, after);
-          if (after.length > 0 || (Option.isSome(now) && live(now.value))) {
-            yield* expireOpen(stripe, made.session);
-            return yield* new BadGateway({ message: "already subscribed" });
-          }
-          yield* Effect.logInfo("checkout started").pipe(Effect.annotateLogs({ installation: id }));
-          return { url: made.url };
-        }).pipe(stripeFailed(CHECKOUT_STEP), withBudget(CHECKOUT_CALLS, CHECKOUT_MS)),
+          const id = yield* owners.write(params.id);
+          return yield* Effect.gen(function* () {
+            const name = yield* account(d, id);
+            const [stored, seats] = yield* Effect.all([
+              d.billing.subscription(id),
+              d.billing.seatCount(id),
+            ]).pipe(Effect.mapError(storeFailed));
+            if (Option.isSome(stored) && live(stored.value)) {
+              return yield* new BadGateway({ message: "already subscribed" });
+            }
+            const customer = yield* customerOf(d, stripe, id, stored);
+            // Stripe's word, not the store's: a subscription whose webhook is late bills already.
+            // The stored subscription's customer too, where the Rust's Checkout made another.
+            const customers = [
+              ...new Set([customer, ...Option.toArray(Option.map(stored, (s) => s.customer))]),
+            ];
+            const ofCustomers = Effect.map(
+              Effect.forEach(customers, (c) => stripe.subscriptionsOf(c)),
+              (each) => each.flat(),
+            );
+            const all = yield* ofCustomers;
+            const before = all.filter((s) => bills(s.subscription));
+            yield* twoBill(id, before);
+            if (before.length > 0) return yield* new BadGateway({ message: "already subscribed" });
+            const back = settingsUrl(d, name);
+            const base = stripe.checkoutForm({
+              installationId: id,
+              customer,
+              seats: Math.max(seats, 1),
+              // A trial for a workspace that never subscribed, by the store and by Stripe.
+              trialDays: Option.isNone(stored) && all.length === 0 ? TRIAL_DAYS : undefined,
+              successUrl: `${back}?billing=subscribed`,
+              cancelUrl: back,
+            });
+            const mark = yield* digestOf(base);
+            const form: Form = [...base, [`metadata[${FORM_MARK}]`, mark]];
+            const made = yield* openSession(stripe, customer, form, mark);
+            // Read after the session was found alone: one completed before, of another session or
+            // of the Rust's, bills by Stripe or by the store. Then this one goes, and no URL leaves.
+            const now = yield* d.billing.subscription(id).pipe(Effect.mapError(storeFailed));
+            const after = (yield* ofCustomers).filter((s) => bills(s.subscription));
+            yield* twoBill(id, after);
+            if (after.length > 0 || (Option.isSome(now) && live(now.value))) {
+              yield* expireOpen(stripe, made.session);
+              return yield* new BadGateway({ message: "already subscribed" });
+            }
+            yield* Effect.logInfo("checkout started").pipe(
+              Effect.annotateLogs({ installation: id }),
+            );
+            return { url: made.url };
+          }).pipe(stripeFailed(CHECKOUT_STEP), withBudget(CHECKOUT_CALLS, CHECKOUT_MS));
+        }),
+      // The workspace first, then billing being on, then the owner rule: one who cannot see the
+      // workspace is answered as before, billing off says so asking GitHub nothing, and Stripe's
+      // budget starts once the rule has answered, so GitHub's time is never Stripe's.
       portal: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* workspace(params.id);
+          yield* workspace(params.id);
           const stripe = yield* on(d);
-          const name = yield* account(d, id);
-          // The workspace's customer, whether or not a subscription is stored yet: one a checkout
-          // refuses, its subscription's webhook late, still reaches the portal.
-          const customer = yield* knownCustomer(d, id);
-          if (Option.isNone(customer)) {
-            return yield* new Conflict({ message: "Not subscribed yet." });
-          }
-          const url = yield* stripe.portal(customer.value, settingsUrl(d, name));
-          return { url };
-        }).pipe(stripeFailed(PORTAL_STEP), withBudget(PORTAL_CALLS, PORTAL_MS)),
+          const id = yield* owners.write(params.id);
+          return yield* Effect.gen(function* () {
+            const name = yield* account(d, id);
+            // The workspace's customer, whether or not a subscription is stored yet: one a checkout
+            // refuses, its subscription's webhook late, still reaches the portal.
+            const customer = yield* knownCustomer(d, id);
+            if (Option.isNone(customer)) {
+              return yield* new Conflict({ message: "Not subscribed yet." });
+            }
+            const url = yield* stripe.portal(customer.value, settingsUrl(d, name));
+            return { url };
+          }).pipe(stripeFailed(PORTAL_STEP), withBudget(PORTAL_CALLS, PORTAL_MS));
+        }),
       freeSeat: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* workspace(params.id);
+          yield* workspace(params.id);
           yield* on(d);
+          const id = yield* owners.write(params.id);
           const freed = yield* d.billing
             .removeSeat(id, params.login)
             .pipe(Effect.mapError(storeFailed));
@@ -801,7 +818,10 @@ export const billingDeps = Effect.gen(function* () {
 /** What `billingDeps` reads. */
 export type BillingServices = Billing | Workspaces | StripeLedger | Stripe | AuthConfig;
 
-export const BillingLive: Layer.Layer<BillingHandlers, never, BillingServices> = Layer.effect(
-  BillingHandlers,
-  Effect.map(billingDeps, make),
-);
+export const BillingLive: Layer.Layer<BillingHandlers, never, BillingServices | Owners> =
+  Layer.effect(
+    BillingHandlers,
+    Effect.gen(function* () {
+      return make(yield* billingDeps, yield* Owners);
+    }),
+  );

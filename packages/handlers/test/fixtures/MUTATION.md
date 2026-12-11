@@ -985,3 +985,133 @@ The re-check's 22 surviving mutants, at the code as it is now: all killed. R01 i
 | R48 | workspace: Billing.ts   | the re-check's R48: a hold at its end still held                    | stripeLedger: under a seat sync's hold, only while it holds                                                       |
 | R07 | handlers: Stripe.ts     | the re-check's R07: no time, the latest                             | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
 | R43 | handlers: billing.ts    | the re-check's R43: the release unbounded                           | stripeSurvivors: R43: a release that hangs holds the run no longer than its bound                                 |
+
+## The owner rule: who may change a workspace
+
+`/tmp/org-owner-author/mutate.py`: each mutant alone, `vitest run --bail 1` over
+`ownerRoutes.test.ts`, `ownerWalk.test.ts`, then github's `user.test.ts` and `owner.test.ts`, the
+first failing test named, the source restored.
+
+33 mutants and a control: 26 killed at once; 6 survived, all in how strictly `user/owner.ts`
+reads GitHub's answers (another installation's id, a `members` value GitHub does not send, an
+account type, a membership state, a `/user` failure carrying an id, no time limit). Each was a
+missing test: github's `owner.test.ts` now holds each, and all six are killed on the rerun. One
+mutant (W07) first missed its text and was rerun as written; it is killed. The control survived.
+Eight wrong versions of the rule are kept as fixtures (`fixtures/ownerPorts.ts`) and rejected
+by `ownerFixtures.test.ts`.
+
+| ID  | File                  | Mutant                                        | Killed by                                                                                                                                              |
+| --- | --------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| O01 | owners.ts             | approval read backwards                       | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| O02 | owners.ts             | the rule whether or not approved              | test/ownerRoutes.test.ts > GitHub decides at each write > approval given between two writes: the member's second is refused                            |
+| O03 | owners.ts             | a pending admin an owner                      | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O04 | owners.ts             | any active member an owner                    | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| O05 | owners.ts             | a billing manager an owner                    | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O06 | owners.ts             | anyone a personal account's                   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O07 | owners.ts             | a hidden membership an owner                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O08 | owners.ts             | a hidden membership GitHub failing            | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O09 | owners.ts             | a rate limit a refusal                        | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O10 | owners.ts             | a revoked token GitHub failing                | test/ownerRoutes.test.ts > GitHub decides at each write > a token GitHub no longer takes, asked for the membership: sign in again                      |
+| O11 | owners.ts             | a membership read failing a refusal           | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O12 | owners.ts             | a personal account asked as an organization   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O13 | owners.ts             | no workspace check first                      | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: one who cannot see the workspace, as before                                |
+| O14 | owners.ts             | the installation failing read as not approved | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U01 | github: user/owner.ts | the installation read retried                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U02 | github: user/owner.ts | another installation's answer taken           | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U03 | github: user/owner.ts | any members value taken                       | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U04 | github: user/owner.ts | an answer without permissions taken           | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U05 | github: user/owner.ts | no membership read as failing                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U06 | github: user/owner.ts | any state taken                               | **survived**; test/owner.test.ts > the caller, as their own token reads them > a membership: active or pending, with its role; 404 none; any other sta |
+| U07 | github: user/owner.ts | a /user failure with an id taken              | **survived**; test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                               |
+| U08 | github: user/owner.ts | any account type taken                        | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U09 | github: user/owner.ts | the installation read unbounded               | **survived**; test/owner.test.ts > the installation, as the App reads it > GitHub silent past 30 seconds: it fails, and is sent once                   |
+| W01 | the route's handler   | set_api_key without the rule                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setApiKey: as each kind, as the rule says                                                   |
+| W02 | the route's handler   | delete_api_key without the rule               | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| W03 | the route's handler   | start_chatgpt_login without the rule          | test/ownerWalk.test.ts > the owner rule, walked > settings.startChatgptLogin: as each kind, as the rule says                                           |
+| W04 | the route's handler   | poll_chatgpt_login without the rule           | test/ownerWalk.test.ts > the owner rule, walked > settings.pollChatgptLogin: as each kind, as the rule says                                            |
+| W05 | the route's handler   | delete_chatgpt_login without the rule         | test/ownerWalk.test.ts > the owner rule, walked > settings.deleteChatgptLogin: as each kind, as the rule says                                          |
+| W06 | the route's handler   | set_repo_defaults without the rule            | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| W07 | the route's handler   | set_review_settings without the rule          | test/ownerWalk.test.ts > the owner rule, walked > reviewSettings.setReviewSettings: as each kind, as the rule says                                     |
+| W08 | the route's handler   | checkout without the rule                     | test/ownerWalk.test.ts > the owner rule, walked > billing.checkout: as each kind, as the rule says                                                     |
+| W09 | the route's handler   | portal without the rule                       | test/ownerWalk.test.ts > the owner rule, walked > billing.portal: as each kind, as the rule says                                                       |
+| W10 | the route's handler   | free_seat without the rule                    | test/ownerWalk.test.ts > the owner rule, walked > billing.freeSeat: as each kind, as the rule says                                                     |
+| C00 | owners.ts             | control: nothing changed                      | control: survives                                                                                                                                      |
+
+## The owner rule, round 2: the review's findings
+
+`/tmp/org-owner-author-r2/mutate.py`: each mutant alone, `vitest run --bail 1` over github's
+`owner.test.ts` and `transport.test.ts`, then `ownerRoutes`, `ownerWalk`, `ownerFixtures`, and the
+server's owner-rule test; the first failing test named, the source restored.
+
+28 mutants and a control: 26 killed, 2 claimed equivalent (below), the control survived. Round 3
+found T03 not equivalent and killed it; U04's check was removed. A06 first ran
+without `ownerFixtures.test.ts` in the suites and survived; with it (its workspace-2 test runs the
+real rule too), killed. The review's 12 survivors and 3 surviving wrong ports each have a test in
+this round (`ownerWalk.ts`' kinds, `ownerFixtures.test.ts`, github's `owner.test.ts`, the server's
+`http.test.ts`).
+
+| ID  | File                      | Mutant                                        | Killed by                                                                                                                                                                              |
+| --- | ------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A01 | handlers: owners.ts       | F1 again: a personal account waits on members | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A02 | handlers: owners.ts       | a personal account anyone's                   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A03 | handlers: owners.ts       | SAML read as not an owner                     | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A04 | handlers: owners.ts       | an unexplained 403 a refusal                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A05 | handlers: owners.ts       | the organization by an old name               | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A06 | handlers: owners.ts       | always installation 1                         | **survived** without `ownerFixtures`; test/ownerFixtures.test.ts > the owner rule got subtly wrong > the rule asked of installation 1 whatever the request names: a member of 2 writes |
+| A07 | handlers: owners.ts       | a revoked token GitHub failing                | test/ownerRoutes.test.ts > GitHub decides at each write > a token GitHub no longer takes, asked for the membership: sign in again                                                      |
+| A08 | handlers: owners.ts       | an unapproved organization's rule             | test/ownerRoutes.test.ts > GitHub decides at each write > approval given between two writes: the member's second is refused                                                            |
+| U01 | github: user/owner.ts     | redirects followed                            | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a redirect, on GitHub's host or off it, fails: not followed                                    |
+| U02 | github: user/owner.ts     | no bound of its own                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > an answer past OWNER_BYTES fails, as it streams: never held wh                                 |
+| U03 | github: user/owner.ts     | retried                                       | test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                                                                             |
+| U04 | github: user/owner.ts     | the answer's origin not checked               | equivalent: with redirects refused (U01, killed), every answer is the one the request that carried the credential got from `API + path`; the check is a second guard                   |
+| U05 | github: user/owner.ts     | SAML not told apart                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > the membership: SAML's 403 told apart; another 403 GitHub refu                                 |
+| U06 | github: user/owner.ts     | any account login taken                       | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                                                |
+| U07 | github: user/owner.ts     | the login unencoded                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a login is one encoded segment: an underscore taken, no name c                                 |
+| U08 | github: user/owner.ts     | a /user refusal read for an id                | test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                                                                             |
+| P01 | github: http/paths.ts     | an underscore refused                         | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a login is one encoded segment: an underscore taken, no name c                                 |
+| T01 | github: http/transport.ts | redirects followed whatever the caller says   | test/transport.test.ts > transport > aRedirectIsRefusedWhereTheCallerSaysSo                                                                                                            |
+| T02 | github: http/transport.ts | a body held past its bound                    | test/transport.test.ts > transport > anAnswerPastItsBoundFailsAndIsNotHeld                                                                                                             |
+| T03 | github: http/transport.ts | a length past the bound read anyway           | equivalent in every answer: a body past the bound fails on the stream check (T02, killed); the length check only spares reading it                                                     |
+| T04 | github: http/transport.ts | the caller's bound ignored                    | test/transport.test.ts > transport > anAnswerPastItsBoundFailsAndIsNotHeld                                                                                                             |
+| L01 | github: http/rateLimit.ts | GitHub's words in one case only               | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| L02 | github: http/rateLimit.ts | an HTTP-date no limit                         | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| L03 | github: http/rateLimit.ts | a huge retry-after no limit                   | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| B01 | handlers: billing.ts      | free_seat asks the rule before billing's off  | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > freeSeat, billing off: 404 billing is off, GitHub not asked                                   |
+| B02 | handlers: billing.ts      | checkout's rule inside Stripe's budget        | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > checkout: GitHub's time before the rule's answer is not Strip                                 |
+| S01 | handlers: settings.ts     | set_api_key reads the provider first          | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > set_api_key: the rule before the provider's name or the key i                                 |
+| W01 | server: Services.ts       | the Worker wires a no-op                      | server: test/http.test.ts > the owner rule > is wired: a workspace-wide write asks GitHub's App                                                                                        |
+| C00 | handlers: owners.ts       | control                                       | control: survives                                                                                                                                                                      |
+
+## The owner rule, round 3: the re-check
+
+`/tmp/org-owner-author-r3/mutate.py`, as round 2's. The re-check's non-equivalent survivors (N05,
+N07, N13, N14, N20, N21, N24–N26, N29), round 2's T03, which the re-check showed is not equivalent
+(a length said past the bound refuses even a short body), and this round's fixes reverted one at a
+time (F01–F07). U04 of round 2 is gone: the origin check it mutated was removed, as redirects are
+refused before any answer is read.
+
+19 mutants and a control: 18 killed at once; F05 survived, a raw body's words read as a limit, and
+is killed by a non-JSON body in `aRefusalQuotingRateLimitIsNoRateLimit`. The control survived.
+
+| ID  | File                      | Mutant                                                 | Killed by                                                                                                                                            |
+| --- | ------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N05 | github: http/rateLimit.ts | a past date a negative wait                            | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| N07 | github: http/rateLimit.ts | a blank retry-after a limit                            | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| N13 | github: http/transport.ts | a length at the bound refused                          | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| N14 | github: http/transport.ts | a length past the bound keeps its connection           | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| T03 | github: http/transport.ts | a length past the bound read anyway                    | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| N20 | github: user/owner.ts     | any SSO header SAML                                    | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N21 | github: user/owner.ts     | SAML on any status                                     | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N22 | github: user/owner.ts     | SAML case-sensitive                                    | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N24 | handlers: billing.ts      | checkout: billing off before the workspace check       | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > checkout, billing off: 404 billing is off, GitHub not asked |
+| N25 | handlers: billing.ts      | portal: billing off before the workspace check         | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > portal, billing off: 404 billing is off, GitHub not asked   |
+| N26 | handlers: billing.ts      | free_seat: billing off before the workspace check      | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > freeSeat, billing off: 404 billing is off, GitHub not asked |
+| N29 | handlers: owners.ts       | a personal account falls through to the organization's | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                           |
+| F01 | github: http/paths.ts     | a lone surrogate thrown                                | test/owner.test.ts > the round's re-check > a name with a lone surrogate is GitHub failing, never a thrown defect                                    |
+| F02 | github: http/paths.ts     | a ref's lone surrogate thrown                          | test/owner.test.ts > every name the client puts in a URL > a lone surrogate fails typed: a ref, a part, a segment                                    |
+| F03 | github: http/transport.ts | a streamed call's refusal unbounded                    | test/transport.test.ts > transport > aStreamedCallsRefusalIsBoundedToo                                                                               |
+| F04 | github: http/rateLimit.ts | any body quoting rate limit a limit                    | test/transport.test.ts > transport > aRefusalQuotingRateLimitIsNoRateLimit                                                                           |
+| F05 | github: http/rateLimit.ts | a raw body's words read                                | **survived**; test/transport.test.ts > transport > aRefusalQuotingRateLimitIsNoRateLimit                                                             |
+| F06 | github: http/rateLimit.ts | GitHub's messages in one case                          | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| F07 | github: http/transport.ts | a 3xx without a location taken                         | test/transport.test.ts > transport > everyThreeHundredFailsWhereRedirectsAreRefused                                                                  |
+| C00 | handlers: owners.ts       | control                                                | control: survives                                                                                                                                    |

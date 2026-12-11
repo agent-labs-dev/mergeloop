@@ -73,6 +73,14 @@
 //    said reaches the client: Stripe failing is 502 `Stripe failed while MergeLoop {step}.`, its
 //    words, the secrets struck out, in the log; GitHub's failures take the same way
 //    (`upstream.ts`). The model providers' rule is stricter: nothing they say is kept at all.
+// 14. A write across a workspace (`owners.ts`' `WRITES`: the model keys, the ChatGPT sign-in, the
+//    repo defaults, the review settings, billing) is made on a personal account only by the
+//    account itself, by id, always; on an organization, by an owner, once its owners approved the
+//    App reading its members, and before that by anyone signed in who sees the workspace, as
+//    before. GitHub is asked at each write, with the caller's own token. GitHub failing to say is
+//    502, and nothing is written. Not in the Rust. `test/ownerRoutes.test.ts` fails a write route
+//    of the table placed in no list; the owner walk (`test/ownerWalk.ts`) runs each as every kind
+//    of caller the rule tells apart.
 //
 // What stays 501: `pull_status`, which reads a repo's queue; the queue's `lanes`, `open_pulls` and
 // `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
@@ -189,6 +197,17 @@ export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export { CookieOrigin, CROSS_SITE, crossSite, Guards, NoStore, PRIVATE } from "./Origin.ts";
 export { OAuthLive } from "./oauth.ts";
+export {
+  ACCOUNT_ONLY,
+  type CallerToken,
+  decide,
+  OWNER_ONLY,
+  OWNER_STEP,
+  Owners,
+  type OwnersShape,
+  SSO_REQUIRED,
+  WRITES,
+} from "./owners.ts";
 export {
   type ChatGptLogin,
   DeviceLogin,

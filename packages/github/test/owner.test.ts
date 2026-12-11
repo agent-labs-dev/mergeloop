@@ -1,0 +1,317 @@
+// The owner rule's reads (`user/owner.ts`): each takes only an answer GitHub could have sent, and
+// fails on anything else, which the rule answers as GitHub failing to say.
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { HttpClient } from "effect/http";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as TestClock from "effect/testing/TestClock";
+import { part, refPath, segment } from "../src/http/paths.ts";
+import { User } from "../src/index.ts";
+import { answeredBy, type Scripted } from "./support/fake.ts";
+
+const JWT = Effect.succeed(Redacted.make("jwt"));
+const TOKEN = Redacted.make("ghu_x");
+
+const installation = (over: Record<string, unknown> = {}) => ({
+  id: 1,
+  account: { login: "o", id: 7001, type: "Organization" },
+  permissions: { contents: "write", metadata: "read" },
+  ...over,
+});
+
+/** `f` over a client that answers every request with `answer`. */
+const over = <A, E>(answer: Scripted, f: (client: HttpClient.HttpClient) => Effect.Effect<A, E>) =>
+  Effect.flatMap(Effect.provide(HttpClient.HttpClient, answeredBy(() => answer).http), (client) =>
+    Effect.result(f(client)),
+  );
+
+const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
+
+describe("the installation, as the App reads it", () => {
+  it.effect("members read or write is approved; none listed is not", () =>
+    Effect.gen(function* () {
+      for (const [permissions, members] of [
+        [{ metadata: "read" }, false],
+        [{ metadata: "read", members: "read" }, true],
+        [{ metadata: "read", members: "write" }, true],
+      ] as const) {
+        const r = yield* over(ok(installation({ permissions })), (c) =>
+          User.installationAccess(c, JWT, 1),
+        );
+        expect(Result.isSuccess(r) && r.success.members).toBe(members);
+      }
+    }),
+  );
+
+  it.effect("an answer GitHub would not send fails: another id, a members value, a type", () =>
+    Effect.gen(function* () {
+      for (const body of [
+        installation({ id: 2 }),
+        installation({ permissions: { members: "admin" } }),
+        installation({ permissions: { members: true } }),
+        installation({ account: { login: "o", id: 7001, type: "Bot" } }),
+        installation({ account: { login: "", id: 7001, type: "Organization" } }),
+        installation({ account: { login: "o", id: 0, type: "Organization" } }),
+        installation({ permissions: null }),
+      ]) {
+        const r = yield* over(ok(body), (c) => User.installationAccess(c, JWT, 1));
+        expect(Result.isFailure(r), JSON.stringify(body)).toBe(true);
+      }
+    }),
+  );
+
+  it.effect("GitHub silent past 30 seconds: it fails, and is sent once", () =>
+    Effect.gen(function* () {
+      let sent = 0;
+      const never = HttpClient.make(() =>
+        Effect.suspend(() => {
+          sent++;
+          return Effect.never;
+        }),
+      );
+      const fiber = yield* Effect.forkChild(Effect.result(User.installationAccess(never, JWT, 1)));
+      yield* TestClock.adjust("31 seconds");
+      const r = yield* Fiber.join(fiber);
+      expect([Result.isFailure(r), sent]).toEqual([true, 1]);
+    }),
+  );
+});
+
+describe("the caller, as their own token reads them", () => {
+  it.effect("their id, only from a 2xx", () =>
+    Effect.gen(function* () {
+      const good = yield* over(ok({ login: "ada", id: 7001 }), (c) => User.userId(c, TOKEN));
+      expect(good).toEqual(Result.succeed(7001));
+      const failing = yield* over([500, "", JSON.stringify({ id: 7001 })], (c) =>
+        User.userId(c, TOKEN),
+      );
+      expect(Result.isFailure(failing)).toBe(true);
+    }),
+  );
+
+  it.effect("a membership: active or pending, with its role; 404 none; any other state fails", () =>
+    Effect.gen(function* () {
+      const said = (state: string, role = "admin") =>
+        over(ok({ state, role }), (c) => User.orgMembership(c, TOKEN, "o"));
+      expect(yield* said("active")).toEqual(
+        Result.succeed({ _tag: "Member", state: "active", role: "admin" }),
+      );
+      expect(yield* said("pending")).toEqual(
+        Result.succeed({ _tag: "Member", state: "pending", role: "admin" }),
+      );
+      expect(Result.isFailure(yield* said("invited"))).toBe(true);
+      const none = yield* over([404, "", "{}"], (c) => User.orgMembership(c, TOKEN, "o"));
+      expect(none).toEqual(Result.succeed({ _tag: "None" }));
+      for (const answer of [
+        [500, "", JSON.stringify({ state: "active", role: "admin" })],
+        ok({ state: "active" }),
+        ok({ state: "active", role: 1 }),
+        [200, "", "not json"],
+      ] as const) {
+        const failing = yield* over(answer as Scripted, (c) => User.orgMembership(c, TOKEN, "o"));
+        expect(Result.isFailure(failing), JSON.stringify(answer)).toBe(true);
+      }
+    }),
+  );
+});
+
+describe("each read is GitHub's own answer, one request, of a bounded size", () => {
+  type Read = (c: HttpClient.HttpClient) => Effect.Effect<unknown, unknown>;
+  const reads: ReadonlyArray<readonly [string, Read]> = [
+    ["installationAccess", (c) => User.installationAccess(c, JWT, 1)],
+    ["userId", (c) => User.userId(c, TOKEN)],
+    ["orgMembership", (c) => User.orgMembership(c, TOKEN, "o")],
+  ];
+
+  it.effect("a redirect, on GitHub's host or off it, fails: not followed", () =>
+    Effect.gen(function* () {
+      for (const location of [
+        "https://untrusted.example/answer.json",
+        "https://api.github.com/user",
+        "/user",
+      ]) {
+        for (const [name, read] of reads) {
+          const fake = answeredBy((call) =>
+            call.url.startsWith("https://api.github.com/")
+              ? [302, `location: ${location}\r\n`, null]
+              : ok(installation()),
+          );
+          const r = yield* Effect.flatMap(Effect.provide(HttpClient.HttpClient, fake.http), (c) =>
+            Effect.result(read(c)),
+          );
+          expect([name, location, Result.isFailure(r), fake.calls.length]).toEqual([
+            name,
+            location,
+            true,
+            1,
+          ]);
+        }
+      }
+    }),
+  );
+
+  it.effect("an answer past OWNER_BYTES fails, as it streams: never held whole", () =>
+    Effect.gen(function* () {
+      const huge = ok({
+        ...installation(),
+        state: "active",
+        role: "admin",
+        id: 1,
+        padding: "x".repeat(User.OWNER_BYTES),
+      });
+      for (const [name, read] of reads) {
+        const r = yield* over(huge, read);
+        expect([name, Result.isFailure(r)]).toEqual([name, true]);
+      }
+      // Just under it, read.
+      const fits = yield* over(
+        ok({ ...installation(), padding: "x".repeat(User.OWNER_BYTES - 1000) }),
+        (c) => User.installationAccess(c, JWT, 1),
+      );
+      expect(Result.isSuccess(fits)).toBe(true);
+    }),
+  );
+
+  it.effect("/user: a 401 is the token gone, a 403 GitHub refusing, an id of 0 none", () =>
+    Effect.gen(function* () {
+      const tag = (answer: Scripted) =>
+        Effect.map(
+          over(answer, (c) => User.userId(c, TOKEN)),
+          (r) => (Result.isFailure(r) ? r.failure._tag : "success"),
+        );
+      expect(yield* tag([401, "", "{}"])).toBe("GitHubRevoked");
+      expect(yield* tag([403, "", '{"message":"Forbidden"}'])).toBe("GitHubForbidden");
+      expect(yield* tag(ok({ id: 0 }))).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("the membership: SAML's 403 told apart; another 403 GitHub refusing", () =>
+    Effect.gen(function* () {
+      const sso = yield* over(
+        [
+          403,
+          "x-github-sso: required; url=https://github.com/orgs/o/sso\r\n",
+          '{"message":"SAML"}',
+        ],
+        (c) => User.orgMembership(c, TOKEN, "o"),
+      );
+      expect(sso).toEqual(Result.succeed({ _tag: "SsoRequired" }));
+      const other = yield* over([403, "", '{"message":"Forbidden"}'], (c) =>
+        User.orgMembership(c, TOKEN, "o"),
+      );
+      expect(Result.isFailure(other) && other.failure._tag).toBe("GitHubForbidden");
+    }),
+  );
+
+  it.effect("a login is one encoded segment: an underscore taken, no name can move the path", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const fake = answeredBy((call) => {
+        asked.push(call.path);
+        return ok({ state: "active", role: "admin" });
+      });
+      const client = yield* Effect.provide(HttpClient.HttpClient, fake.http);
+      for (const org of ["acme_corp", "a.b", "o/../x", "o?x=1", "o#x"]) {
+        yield* User.orgMembership(client, TOKEN, org);
+      }
+      expect(asked).toEqual([
+        "/user/memberships/orgs/acme_corp",
+        "/user/memberships/orgs/a.b",
+        "/user/memberships/orgs/o%2F..%2Fx",
+        "/user/memberships/orgs/o%3Fx%3D1",
+        "/user/memberships/orgs/o%23x",
+      ]);
+      for (const org of ["", ".", ".."]) {
+        const r = yield* Effect.result(User.orgMembership(client, TOKEN, org));
+        expect([org, Result.isFailure(r)]).toEqual([org, true]);
+      }
+      expect(asked.length).toBe(5);
+      // The installation's account: an underscore read; a name no segment holds, not.
+      const emu = yield* over(
+        ok(installation({ account: { login: "acme_corp", id: 7001, type: "Organization" } })),
+        (c) => User.installationAccess(c, JWT, 1),
+      );
+      expect(Result.isSuccess(emu) && emu.success.accountLogin).toBe("acme_corp");
+      const dots = yield* over(
+        ok(installation({ account: { login: "..", id: 7001, type: "Organization" } })),
+        (c) => User.installationAccess(c, JWT, 1),
+      );
+      expect(Result.isFailure(dots)).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "the installation: a failure with an installation's body, a members value of none",
+    () =>
+      Effect.gen(function* () {
+        for (const answer of [
+          [500, "", JSON.stringify(installation({ permissions: { members: "read" } }))],
+          ok(installation({ permissions: { members: "" } })),
+        ] as const) {
+          const r = yield* over(answer as Scripted, (c) => User.installationAccess(c, JWT, 1));
+          expect(Result.isFailure(r), JSON.stringify(answer)).toBe(true);
+        }
+      }),
+  );
+});
+
+describe("the round's re-check", () => {
+  it.effect("SAML told apart only on a 403 that says it requires it, in any case", () =>
+    Effect.gen(function* () {
+      const ask = (answer: Scripted) =>
+        Effect.map(
+          over(answer, (c) => User.orgMembership(c, TOKEN, "o")),
+          (r) => (Result.isSuccess(r) ? r.success._tag : r.failure._tag),
+        );
+      expect(yield* ask([403, "x-github-sso: Required; url=https://x\r\n", "{}"])).toBe(
+        "SsoRequired",
+      );
+      expect(yield* ask([403, "x-github-sso: partial-results; organizations=99\r\n", "{}"])).toBe(
+        "GitHubForbidden",
+      );
+      expect(
+        yield* ask([
+          200,
+          "x-github-sso: required; url=https://x\r\n",
+          JSON.stringify({ state: "active", role: "admin" }),
+        ]),
+      ).toBe("Member");
+    }),
+  );
+
+  it.effect("a name with a lone surrogate is GitHub failing, never a thrown defect", () =>
+    Effect.gen(function* () {
+      const lone = "o\ud800";
+      const membership = yield* over(ok({ state: "active", role: "admin" }), (c) =>
+        User.orgMembership(c, TOKEN, lone),
+      );
+      expect(Result.isFailure(membership) && membership.failure._tag).toBe("GitHubFailed");
+      const installed = yield* over(
+        [
+          200,
+          "",
+          '{"id":1,"account":{"login":"\\ud800","id":7001,"type":"Organization"},"permissions":{}}',
+        ],
+        (c) => User.installationAccess(c, JWT, 1),
+      );
+      expect(Result.isFailure(installed) && installed.failure._tag).toBe("GitHubFailed");
+    }),
+  );
+});
+
+describe("every name the client puts in a URL", () => {
+  it.effect("a lone surrogate fails typed: a ref, a part, a segment", () =>
+    Effect.gen(function* () {
+      const lone = "topic\ud800";
+      const ref = yield* Effect.result(refPath(lone));
+      expect(Result.isFailure(ref) && ref.failure._tag).toBe("GitHubFailed");
+      const one = yield* Effect.result(part(lone));
+      expect(Result.isFailure(one) && one.failure._tag).toBe("GitHubFailed");
+      expect(segment(lone)).toBeUndefined();
+      expect(yield* refPath("mergeloop/config#2")).toBe("mergeloop/config%232");
+      expect(yield* part("a/b")).toBe("a%2Fb");
+    }),
+  );
+});

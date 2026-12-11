@@ -347,7 +347,7 @@ export class ReviewSettingsGroup extends group(
       name: "set_review_settings",
       effect: "writes",
       description:
-        "Sets the workspace's settings for the agent's review. A repo's config file can set its own, in `review`. Needs a MergeLoop sign-in.",
+        "Sets the workspace's settings for the agent's review. A repo's config file can set its own, in `review`. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
       body: {
         name: "settings",
         description:

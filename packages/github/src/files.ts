@@ -44,6 +44,7 @@ import { App } from "./auth/Tokens.ts";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
 import * as Q from "./graphql/queries.ts";
 import { Api, graphqlBody, type Response, statusError } from "./http/Api.ts";
+import { part } from "./http/paths.ts";
 import { arr, at, isNull, type Json, str, u64 } from "./wire/json.ts";
 import { ok, writeError } from "./writes/failure.ts";
 
@@ -391,7 +392,7 @@ export const openPrs = (
   });
 
 /** `branch` as one segment of a path: GitHub reads `mergeloop/config` there as `mergeloop%2Fconfig`. */
-const segment = (branch: string) => encodeURIComponent(branch);
+const segment = (branch: string) => part(branch, `branch ${JSON.stringify(branch)}`);
 
 /**
  * `branch`'s head, and whether GitHub vouches the bot made it: verified, signed by GitHub as its
@@ -407,7 +408,10 @@ export const branchHead = (
 ): Effect.Effect<Option.Option<BranchHead>, GitHubError> =>
   Effect.gen(function* () {
     const what = `GET branch ${branch}`;
-    const res = yield* api.request("GET", `/repos/${repo.toString()}/branches/${segment(branch)}`);
+    const res = yield* api.request(
+      "GET",
+      `/repos/${repo.toString()}/branches/${yield* segment(branch)}`,
+    );
     if (res.status === 404) return Option.none();
     if (!ok(res)) return yield* statusError(what, res);
     const sha = yield* required(str(at(res.body, "commit", "sha")), `${what}: no head`);

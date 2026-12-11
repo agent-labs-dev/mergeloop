@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 import type * as Redacted from "effect/Redacted";
 import { GitHubFailed } from "../errors.ts";
+import { part } from "../http/paths.ts";
 import { githubRequest, isSuccess, type Method, sendText } from "../http/transport.ts";
 import type * as J from "../wire/json.ts";
 import { repoPath } from "./asUser.ts";
@@ -79,7 +80,7 @@ export const removeLabel = (
   label: string,
 ): Effect.Effect<void, UserError> =>
   Effect.gen(function* () {
-    const path = `${yield* pathOf(repo)}/issues/${number}/labels/${encodeURIComponent(label)}`;
+    const path = `${yield* pathOf(repo)}/issues/${number}/labels/${yield* part(label, "a label")}`;
     const status = yield* write(client, token, "DELETE", path);
     if (status !== 404 && !isSuccess(status)) {
       return yield* new GitHubFailed({ reason: `DELETE ${path}: ${status}` });

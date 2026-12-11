@@ -3,6 +3,7 @@ import type { PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { GitHubError } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
+import { part } from "../http/paths.ts";
 import { at } from "../wire/json.ts";
 import { ok } from "./failure.ts";
 
@@ -63,9 +64,8 @@ export const removeLabel = (
   label: string,
 ): Effect.Effect<void, GitHubError> =>
   Effect.flatMap(
-    api.request(
-      "DELETE",
-      `/repos/${repo.toString()}/issues/${number}/labels/${encodeURIComponent(label)}`,
+    Effect.flatMap(part(label, "a label"), (l) =>
+      api.request("DELETE", `/repos/${repo.toString()}/issues/${number}/labels/${l}`),
     ),
     (res) =>
       ok(res) || res.status === 404

@@ -13,6 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { internal, workspace } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
+import { Owners } from "./owners.ts";
 
 type BarView = ReviewViews.ReviewSettingsView["bars"][number];
 type Kind = ReviewSettings.Kind;
@@ -134,35 +135,39 @@ export const settingsFrom = (
   };
 };
 
-export const ReviewSettingsLive: Layer.Layer<ReviewSettingsHandlers, never, Settings | History> =
-  Layer.effect(
-    ReviewSettingsHandlers,
-    Effect.gen(function* () {
-      const d: Deps = { settings: yield* Settings, history: yield* History };
-      return onOneClock(
-        ReviewSettingsHandlers.of({
-          reviewSettings: ({ params }) =>
-            Effect.gen(function* () {
-              const id = yield* workspace(params.id);
-              return yield* settingsView(d, id, yield* Clock.currentTimeMillis);
-            }),
-          setReviewSettings: ({ params, payload }) =>
-            Effect.gen(function* () {
-              const id = yield* workspace(params.id);
-              const now = yield* Clock.currentTimeMillis;
-              const was = yield* saved(d, id).pipe(Effect.mapError(storeFailed));
-              const settings = settingsFrom(payload, was);
-              yield* d.settings.set(id, "review", settings, now).pipe(Effect.mapError(storeFailed));
-              yield* Effect.logInfo("set the review settings").pipe(
-                Effect.annotateLogs({
-                  installation: id,
-                  enabled: settings.enabled,
-                  depth: settings.depth,
-                }),
-              );
-              return yield* settingsView(d, id, now);
-            }),
-        }),
-      );
-    }),
-  );
+export const ReviewSettingsLive: Layer.Layer<
+  ReviewSettingsHandlers,
+  never,
+  Settings | History | Owners
+> = Layer.effect(
+  ReviewSettingsHandlers,
+  Effect.gen(function* () {
+    const d: Deps = { settings: yield* Settings, history: yield* History };
+    const owners = yield* Owners;
+    return onOneClock(
+      ReviewSettingsHandlers.of({
+        reviewSettings: ({ params }) =>
+          Effect.gen(function* () {
+            const id = yield* workspace(params.id);
+            return yield* settingsView(d, id, yield* Clock.currentTimeMillis);
+          }),
+        setReviewSettings: ({ params, payload }) =>
+          Effect.gen(function* () {
+            const id = yield* owners.write(params.id);
+            const now = yield* Clock.currentTimeMillis;
+            const was = yield* saved(d, id).pipe(Effect.mapError(storeFailed));
+            const settings = settingsFrom(payload, was);
+            yield* d.settings.set(id, "review", settings, now).pipe(Effect.mapError(storeFailed));
+            yield* Effect.logInfo("set the review settings").pipe(
+              Effect.annotateLogs({
+                installation: id,
+                enabled: settings.enabled,
+                depth: settings.depth,
+              }),
+            );
+            return yield* settingsView(d, id, now);
+          }),
+      }),
+    );
+  }),
+);

@@ -1,13 +1,16 @@
 import { createHmac } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
-import { ModelProviders } from "@mergeloop/handlers";
+import { type Caller, CurrentCaller } from "@mergeloop/auth";
+import { ModelProviders, Owners } from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
+import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -563,5 +566,32 @@ describe("dev routes", () => {
       },
     });
     expect((await get(storeProbe)).status).toBe(404);
+  });
+});
+
+describe("the owner rule", () => {
+  it("is wired: a workspace-wide write asks GitHub's App, which a deployment without one has not", async () => {
+    // A signed-in user of workspace 1, as the caller's check would find them.
+    const caller = {
+      _tag: "User",
+      workspace: (id: number) => Effect.succeed(id),
+      user: Effect.die("unused"),
+      githubToken: Effect.succeed(Redacted.make("ghu_x")),
+    } as unknown as Caller;
+    const services = handlerServices({
+      publicUrl: "https://mergeloop.test",
+      secretKey: Redacted.make(KEY),
+    }).pipe(Layer.provideMerge(Layer.fresh(stores)));
+    const exit = await Effect.runPromiseExit(
+      Effect.gen(function* () {
+        const owners = yield* Owners;
+        return yield* owners.write(1).pipe(Effect.provideService(CurrentCaller, caller));
+      }).pipe(Effect.provide(services), Effect.scoped),
+    );
+    // The rule needs the App to ask GitHub; with none stored it refuses before any request. A
+    // rule wired as a no-op would answer the workspace.
+    expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
+      "No GitHub App yet.",
+    );
   });
 });

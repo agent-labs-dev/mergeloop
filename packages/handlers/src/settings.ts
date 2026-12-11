@@ -1,7 +1,8 @@
 // A workspace's settings: its model keys and ChatGPT login (`settings`, `set_api_key`,
 // `delete_api_key`, `start_chatgpt_login`, `poll_chatgpt_login`, `delete_chatgpt_login` of
 // `crates/web/src/api.rs`), and the defaults its repos follow (`repo_defaults`,
-// `set_repo_defaults`). Each is a call across the workspace, so a signed-in user's of it only.
+// `set_repo_defaults`). Each is a call across the workspace, so a signed-in user's of it only;
+// each write is an owner's (`owners.ts`), asked of GitHub before anything else it does.
 //
 // The keys are the vault's: a view says which are set, by hint and time, never a value. Checking
 // a key and the ChatGPT sign-in call out to the provider (`ModelProviders`, `Providers.ts`).
@@ -119,6 +120,7 @@ import * as Schema from "effect/Schema";
 import { internal, workspace } from "./common.ts";
 import { InstanceDefaults } from "./InstanceDefaults.ts";
 import { onOneClock } from "./OneClock.ts";
+import { Owners, type OwnersShape } from "./owners.ts";
 import { DeviceLogin, HOSTS, ModelProviders, type ProviderFailed } from "./Providers.ts";
 import { GitHubAccess, QueueWake } from "./repoGitHub.ts";
 import { providerView } from "./repoPlan.ts";
@@ -273,6 +275,8 @@ type Deps = {
   readonly settings: Context.Service.Shape<typeof Settings>;
   readonly instance: RepoConfig.RepoSettings;
   readonly providers: Context.Service.Shape<typeof ModelProviders>;
+  /** The owner rule, which every write across the workspace runs first. */
+  readonly owners: OwnersShape;
 } & RepoDeps;
 
 /** `defaults_view`: what the workspace's repos inherit, as its defaults. */
@@ -366,7 +370,7 @@ const make = (d: Deps) => {
       settings: ({ params }) => Effect.flatMap(w(params.id), view),
       setApiKey: ({ params, payload }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const provider = yield* providerOf(params.provider);
           const key = Str.trim(payload.value);
           if (key === "") return yield* new BadRequest({ message: "the key is empty" });
@@ -387,7 +391,7 @@ const make = (d: Deps) => {
         }),
       deleteApiKey: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const provider = yield* providerOf(params.provider);
           yield* vault
             .delete(Scope.installation(id), apiKeySecret(provider))
@@ -399,7 +403,7 @@ const make = (d: Deps) => {
       // isolate.
       startChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const device = yield* providerError(d.providers.startChatGpt);
           yield* keepDevice(vault, Scope.installation(id), device);
           return yield* view(id);
@@ -408,7 +412,7 @@ const make = (d: Deps) => {
       // after each leaves.
       pollChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const scope = Scope.installation(id);
           const read = yield* deviceLogin(vault, id);
           if (Option.isNone(read)) {
@@ -458,7 +462,7 @@ const make = (d: Deps) => {
       // Repeating it is harmless; a cut between them leaves the login, which the repeat removes.
       deleteChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const scope = Scope.installation(id);
           yield* vault.delete(scope, CHATGPT_DEVICE_LOGIN).pipe(Effect.mapError(vaultFailed));
           yield* vault.delete(scope, CHATGPT_LOGIN).pipe(Effect.mapError(vaultFailed));
@@ -469,7 +473,7 @@ const make = (d: Deps) => {
       // Applies at once, with no PR, to every repo that follows the workspace.
       setRepoDefaults: ({ params, payload }) =>
         Effect.gen(function* () {
-          const id = yield* w(params.id);
+          const id = yield* d.owners.write(params.id);
           const defaults = defaultsOf(payload);
           const why = RepoConfig.check(RepoConfig.workspaceOver(defaults, d.instance));
           if (Option.isSome(why)) return yield* new Unprocessable({ message: why.value });
@@ -495,6 +499,7 @@ export const SettingsLive: Layer.Layer<
   | Workspaces
   | QueueWake
   | Pushes
+  | Owners
 > = Layer.effect(
   SettingsHandlers,
   Effect.gen(function* () {
@@ -507,6 +512,7 @@ export const SettingsLive: Layer.Layer<
       workspaces: yield* Workspaces,
       wake: yield* QueueWake,
       pushes: yield* Pushes,
+      owners: yield* Owners,
     });
   }),
 );

@@ -20,10 +20,48 @@ const header = (headers: HeaderValues, name: string): number | undefined => {
 };
 
 /**
+ * `retry-after` in seconds from `nowSecs`, as RFC 9110 allows it: delta-seconds, or an HTTP-date.
+ * Present but neither, or past what a number holds, it still says "rate limited": a minute, or
+ * the longest the caller allows. Absent or empty: `undefined`.
+ */
+const retryAfterSecs = (headers: HeaderValues, nowSecs: number): number | undefined => {
+  const v = headers["retry-after"]?.trim();
+  if (v === undefined || v === "") return undefined;
+  if (/^\+?[0-9]+$/.test(v)) {
+    const n = Number(v.replace(/^\+/, ""));
+    return Number.isSafeInteger(n) ? n : Number.MAX_SAFE_INTEGER;
+  }
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? Math.max(Math.ceil(at / 1000) - nowSecs, 1) : 60;
+};
+
+/**
+ * How GitHub's own message for a rate limit begins, in any case: its primary limit ("API rate
+ * limit exceeded for ..."), its secondary ("You have exceeded a secondary rate limit ...", also
+ * met as "Secondary rate limit ...") and the older "You have triggered an abuse detection
+ * mechanism ...". Matched at the start of the top-level `message` of a JSON body alone: text a
+ * refusal quotes from elsewhere (a ruleset's name, a policy's) sits later in it, or in another
+ * field, and is never read as a limit.
+ */
+const LIMIT_MESSAGE =
+  /^(?:API rate limit exceeded|(?:You have exceeded a )?secondary rate limit|You have triggered an abuse detection mechanism)/i;
+
+/** Whether `body` is GitHub's JSON for a rate limit: its `message` begins as one does. */
+const saysLimited = (body: string): boolean => {
+  if (!body.trimStart().startsWith("{")) return false;
+  try {
+    const message = (JSON.parse(body) as { message?: unknown } | null)?.message;
+    return typeof message === "string" && LIMIT_MESSAGE.test(message.trim());
+  } catch {
+    return false;
+  }
+};
+
+/**
  * Whether the response is a transient failure. A primary or secondary rate limit: 429; a 403 with
- * `x-ratelimit-remaining: 0`, a `retry-after`, or "secondary rate limit" in its body; a GraphQL
- * 200 whose errors say so. It lifts after `retry-after` seconds, at `x-ratelimit-reset` when used
- * up, or else in a minute. A 5xx is retried after `backoffMs`.
+ * `x-ratelimit-remaining: 0`, any `retry-after`, or GitHub's message for a rate limit
+ * (`saysLimited`); a GraphQL 200 whose errors say so. It lifts after `retry-after`, at
+ * `x-ratelimit-reset` when used up, or else in a minute. A 5xx is retried after `backoffMs`.
  */
 export const retryAfter = (
   status: number,
@@ -33,11 +71,10 @@ export const retryAfter = (
   nowSecs: number,
 ): Retry | undefined => {
   const exhausted = header(headers, "x-ratelimit-remaining") === 0;
-  const told = header(headers, "retry-after");
+  const told = retryAfterSecs(headers, nowSecs);
   const limited =
     status === 429 ||
-    (status === 403 &&
-      (exhausted || told !== undefined || body.includes("secondary rate limit"))) ||
+    (status === 403 && (exhausted || told !== undefined || saysLimited(body))) ||
     (status >= 200 && status < 300 && graphqlRateLimited(body));
   if (!limited) {
     return status >= 500 && status < 600 ? { kind: "backoff", waitMs: backoffMs } : undefined;

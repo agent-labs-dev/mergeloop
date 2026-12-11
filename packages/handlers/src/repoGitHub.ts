@@ -127,6 +127,8 @@ export interface Installation {
   readonly github: GitHub["Service"];
   /** The App's reads of its installations: its own token, minted on its first call. */
   readonly installations: Installations["Service"];
+  /** The App's JWT, fresh each time: for a read only the App makes, sent as the caller asks. */
+  readonly jwt: Effect.Effect<Redacted.Redacted<string>>;
   readonly http: HttpClient.HttpClient;
 }
 
@@ -199,7 +201,8 @@ export class GitHubAccess extends Context.Service<GitHubAccess, GitHubAccessShap
             const files = yield* RepoFiles;
             const github = yield* GitHub;
             const installations = yield* Installations;
-            return yield* f({ id, files, github, installations, http });
+            const { jwt } = yield* App;
+            return yield* f({ id, files, github, installations, jwt, http });
           });
           return yield* Effect.provide(run, clients).pipe(
             Effect.catchTag("GitHubFailed", (e) =>

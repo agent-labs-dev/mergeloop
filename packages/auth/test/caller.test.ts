@@ -622,7 +622,9 @@ describe("lib.rs workspaces and repos", () => {
       github: (call) =>
         call.path === "/rate_limit"
           ? ok({})
-          : [403, "", "You have exceeded a secondary rate limit."],
+          : // GitHub's JSON for it: the Rust's test sends the words bare, which the client
+            // reads only as GitHub's `message`.
+            [403, "", '{"message":"You have exceeded a secondary rate limit."}'],
     }).run(
       Effect.gen(function* () {
         const c = yield* caller(bearer("ghp_dev"));

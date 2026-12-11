@@ -1364,6 +1364,14 @@ const mayMerge = (
     if (Option.isSome(review))
       return Option.some(`a review holds it: ${Hold.display(review.value)}`);
     const layers = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
+    // What the review was asked of is what the last read shows: each layer's head and its review
+    // threads. A change between the reads withholds the merge, and the next screening asks again.
+    const asRead = layers.map(
+      (l) => [l.number, l.number === merge.top ? head : l.headRefOid, l.unresolvedThreads] as const,
+    );
+    if (asRead.join("\n") !== reviewed.join("\n")) {
+      return Option.some("its review threads or heads changed as it was read");
+    }
     for (const pr of layers) {
       if (!PullRequest.isOpen(pr)) return Option.some(`#${pr.number} is not open`);
       if (!PullRequest.hasLabel(pr, settings.label))
@@ -2237,6 +2245,8 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
 
 const merging = (c: Ctx, now: Unit, head: string): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    const moved = yield* movedFromTested(c, now, head);
+    if (Option.isSome(moved)) return moved.value;
     const held = yield* holdsBeforeMerge(c, now);
     if (Option.isSome(held)) return held.value;
     yield* carryClosingIssues(c, now);
@@ -2305,7 +2315,7 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
     if (phase.kind !== "Merging" || merge === undefined) {
       return yield* new QueueFailed({ reason: "a merge without its intent" });
     }
-    const screened = yield* preMerge(c);
+    const screened = yield* preMerge(c, phase.head);
     if (Result.isFailure(screened)) return screened.failure;
     const method = yield* mergeMethod(
       c.repo,
@@ -2334,25 +2344,42 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
  * which ends the job as the PR's state calls for), its branches where the tested heads are, and
  * no hold. The unit, or the step that ended the job. The ask itself passes `mayMerge` too.
  */
-const preMerge = (c: Ctx): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+const preMerge = (
+  c: Ctx,
+  head: string,
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const screened = yield* screen(c);
     if (Result.isFailure(screened)) return screened;
     const now = screened.success;
-    // The head moved since the intent, as the refs show it, not the PR, which lags: no merge of
-    // what was not tested, and the job goes back to its rebase, as a head move does anywhere in
-    // it. The Rust asked GitHub, which refused, and ejected the PR: this differs on purpose.
-    const branch = yield* branchHeads(c.repo, now.layers);
-    if (branch.join("\n") !== c.run.heads.join("\n")) {
-      recordAll(c.p, unitPrs(now), "head-moved", "the PR branch was pushed to");
-      c.lane = { ...c.lane, merging: Option.none() };
-      c.p.saveLane(c.trunk, c.lane);
-      c.run = { ...c.run, heads: yield* branchHeads(c.repo, now.layers) };
-      return Result.fail(yield* step(c, Option.some(now), { kind: "HeadMoved" }));
-    }
+    const moved = yield* movedFromTested(c, now, head);
+    if (Option.isSome(moved)) return Result.fail(moved.value);
     const held = yield* holdsBeforeMerge(c, now);
     if (Option.isSome(held)) return Result.fail(held.value);
     return Result.succeed(now);
+  });
+
+/**
+ * Whether what would merge is no longer what was tested: the branches as the refs show them (not
+ * the PR, which lags), the heads the job tested, and the head its merge is for must all be one.
+ * Else the job goes back to its rebase, as a head move does anywhere in it, and never waits on a
+ * head the PR left. The Rust asked GitHub, which refused, and ejected the PR: this differs on
+ * purpose.
+ */
+const movedFromTested = (
+  c: Ctx,
+  now: Unit,
+  head: string,
+): Effect.Effect<Option.Option<StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const branch = yield* branchHeads(c.repo, now.layers);
+    const tested = c.run.heads.join("\n");
+    if (branch.join("\n") === tested && c.run.heads.at(-1) === head) return Option.none();
+    recordAll(c.p, unitPrs(now), "head-moved", "the PR branch was pushed to");
+    c.lane = { ...c.lane, merging: Option.none() };
+    c.p.saveLane(c.trunk, c.lane);
+    c.run = { ...c.run, heads: branch };
+    return Option.some(yield* step(c, Option.some(now), { kind: "HeadMoved" }));
   });
 
 const mergeOutcome = (

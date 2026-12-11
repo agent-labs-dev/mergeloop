@@ -2,6 +2,7 @@
 // does not typecheck. Each `@ts-expect-error` below fails the typecheck if its line ever compiles.
 import { describe, expect, it } from "@effect/vitest";
 import { fixed, operand, option } from "../../src/git/arg.ts";
+import * as Ops from "../../src/git/git.ts";
 import * as Git from "../../src/git/run.ts";
 
 describe("what git may be given, by its type", () => {
@@ -18,6 +19,9 @@ describe("what git may be given, by its type", () => {
       // @ts-expect-error an option's flag is the code's own
       option(fromSpec, "value"),
       Git.run({ cwd, args: [...fixed("remote", "add", "origin"), operand("https://x")] }),
+      // @ts-expect-error a fetch takes only what `refspec` made
+      Ops.fetch(cwd, [operand("refs/heads/main")]),
+      Ops.fetch(cwd, [Ops.refspec("refs/heads/main", "refs/x")]),
     ];
     expect(typeof typed).toBe("function");
   });

@@ -7,7 +7,16 @@
 //
 // Differs from the Rust on purpose: an argument it would pass on and git would misread is refused
 // with an `argument` failure before any git runs.
-import { type Arg, exclusion, fixed, operand, option, range, refspec } from "./arg.ts";
+import {
+  type Arg,
+  exclusion,
+  fixed,
+  operand,
+  option,
+  type Refspec,
+  range,
+  refspec,
+} from "./arg.ts";
 import { COMMITTER, GitFailed, type Run, run } from "./run.ts";
 
 export { refspec };
@@ -93,10 +102,11 @@ const AS_MERGELOOP = { GIT_AUTHOR_NAME: COMMITTER.name, GIT_AUTHOR_EMAIL: COMMIT
 
 /** A fresh repository at `dir` with `url` as `origin`. */
 export const init = async (dir: string, url: string) => {
+  const remote = operand(url);
   const { mkdir } = await import("node:fs/promises");
   await mkdir(dir, { recursive: true });
   await git(dir, fixed("init", "-q"));
-  await git(dir, [...fixed("remote", "add", "origin"), operand(url)]);
+  await git(dir, [...fixed("remote", "add", "origin"), remote]);
 };
 
 /**
@@ -105,7 +115,7 @@ export const init = async (dir: string, url: string) => {
  */
 export const fetch = async (
   repo: string,
-  refspecs: ReadonlyArray<Arg>,
+  refspecs: ReadonlyArray<Refspec>,
   timeoutMs = FETCH_TIMEOUT_MS,
 ) => {
   await git(
@@ -160,18 +170,14 @@ export const commitMessage = async (wt: string, rev: string) =>
 
 /** `message` with `trailer`, as `git interpret-trailers` adds it, unless it is there already. */
 export const addTrailer = async (wt: string, message: string, trailer: string) =>
-  text(
-    wt,
-    [
-      ...fixed("interpret-trailers", "--if-exists", "addIfDifferent"),
-      ...option("--trailer", trailer),
-    ],
-    {
-      // Without the newline, older git puts the trailer right under the subject.
-      input: `${message.trimEnd()}\n`,
-      what: "git interpret-trailers",
-    },
-  );
+  withTrailer(wt, message, option("--trailer", trailer));
+
+const withTrailer = async (wt: string, message: string, trailer: readonly [Arg, Arg]) =>
+  text(wt, [...fixed("interpret-trailers", "--if-exists", "addIfDifferent"), ...trailer], {
+    // Without the newline, older git puts the trailer right under the subject.
+    input: `${message.trimEnd()}\n`,
+    what: "git interpret-trailers",
+  });
 
 /** A list of strings as Rust's `{:?}` prints it. */
 const debug = (xs: ReadonlyArray<string>) => `[${xs.map((x) => JSON.stringify(x)).join(", ")}]`;
@@ -209,14 +215,15 @@ export const rebaseAbort = async (wt: string) => {
  * drops the commit, as git does one that applies empty. Only tracked files are staged.
  */
 export const continueResolution = async (wt: string, trailer: string): Promise<RebaseStep> => {
+  const added = option("--trailer", trailer);
   await git(wt, fixed("add", "-u"));
   const staged = !(await ok(wt, fixed("diff", "--cached", "--quiet", "HEAD")));
   if (staged) {
     const author = (await text(wt, fixed("log", "-1", "--format=%an <%ae>", "REBASE_HEAD"))).trim();
-    const message = await addTrailer(
+    const message = await withTrailer(
       wt,
       await text(wt, fixed("log", "-1", "--format=%B", "REBASE_HEAD")),
-      trailer,
+      added,
     );
     await git(wt, [...fixed("commit", "-q"), ...option("--author", author), ...fixed("-F", "-")], {
       input: message,
@@ -282,9 +289,10 @@ export const merge = async (wt: string, rev: string, message: string) => {
 
 /** Commits the resolved conflict of a stopped `merge`, with its message and `trailer`. */
 export const commitMerge = async (wt: string, message: string, trailer: string) => {
+  const added = option("--trailer", trailer);
   await git(wt, fixed("add", "-u"));
   await git(wt, fixed("commit", "-q", "--no-verify", "-F", "-"), {
-    input: await addTrailer(wt, message, trailer),
+    input: await withTrailer(wt, message, added),
     env: AS_MERGELOOP,
     what: "git commit",
   });

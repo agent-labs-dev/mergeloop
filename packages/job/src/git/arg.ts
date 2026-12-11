@@ -48,14 +48,20 @@ export const operand = (value: string): Arg => {
 
 /** What a fetch refspec names: a full ref, with none of what git reads as a pattern or a range. */
 const REF = /^refs\/[^\0- :*?[\\^~\x7f]+$/;
+const isRef = (ref: string) =>
+  REF.test(ref) && !ref.includes("..") && !ref.includes("@{") && !ref.endsWith("/");
+
+declare const refspecBrand: unique symbol;
+/** A fetch's refspec: only `refspec` makes one, so nothing else reaches a fetch as one. */
+export type Refspec = Arg & { readonly [refspecBrand]: true };
 
 /**
  * A fetch's refspec, `+src:dst`, each side a full ref: nothing git reads as an option, a negative
- * refspec, a pattern, or a second refspec.
+ * refspec, a pattern, a range, or a second refspec.
  */
-export const refspec = (src: string, dst: string): Arg => {
-  for (const side of [src, dst]) if (!REF.test(side)) refuse("a refspec of that ref", side);
-  return `+${src}:${dst}` as Arg;
+export const refspec = (src: string, dst: string): Refspec => {
+  for (const side of [src, dst]) if (!isRef(side)) refuse("a refspec of that ref", side);
+  return `+${src}:${dst}` as Refspec;
 };
 
 /** `^rev`: the commits a bundle leaves out. */

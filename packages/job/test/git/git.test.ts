@@ -247,57 +247,83 @@ describe("the job's git", () => {
   it("refuses, before any git runs, anything from elsewhere git would misread", async () => {
     const repo = mkdtempSync(join(tmpdir(), "git-arg-"));
     const marker = join(repo, "ran");
-    // A git that would show it ran: none of these may reach it.
-    const calls: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
-      ["init's url", () => Git.init(join(repo, "a"), "--mirror")],
-      ["init's url, -f", () => Git.init(join(repo, "b"), "-f")],
-      ["revParse", () => Git.revParse(repo, "--output=/tmp/x")],
-      ["checkoutDetached", () => Git.checkoutDetached(repo, "-b")],
-      ["isAncestor, first", () => Git.isAncestor(repo, "--x", "HEAD")],
-      ["isAncestor, second", () => Git.isAncestor(repo, "HEAD", "--x")],
-      ["mergeBase, first", () => Git.mergeBase(repo, "--all", "HEAD")],
-      ["mergeBase, second", () => Git.mergeBase(repo, "HEAD", "--all")],
-      ["changedFiles, from", () => Git.changedFiles(repo, "--output=x", "HEAD")],
-      ["changedFiles, to", () => Git.changedFiles(repo, "HEAD", "--output=x")],
-      ["commitMessage", () => Git.commitMessage(repo, "--output=x")],
-      ["rebase onto", () => Git.rebase(repo, "--exec=touch x")],
-      ["rebase upstream", () => Git.rebase(repo, "main", "--root")],
-      ["merge", () => Git.merge(repo, "--no-verify", "m")],
-      ["hasMerges, base", () => Git.hasMerges(repo, "--all", "x")],
-      ["hasMerges, head", () => Git.hasMerges(repo, "x", "--all")],
-      ["mergesCleanly, a", () => Git.mergesCleanly(repo, "--x", "HEAD")],
-      ["mergesCleanly, b", () => Git.mergesCleanly(repo, "HEAD", "--x")],
-      ["createBundle's file", () => Git.createBundle(repo, "--x", "HEAD", "HEAD~1")],
-      ["createBundle's rev", () => Git.createBundle(repo, join(repo, "b"), "-x", "HEAD")],
-      ["createBundle's exclusion", () => Git.createBundle(repo, join(repo, "b"), "HEAD", "-x")],
-      ["an exclusion as a revision", () => Git.revParse(repo, "^HEAD")],
-      ["a NUL in a revision", () => Git.revParse(repo, "HEAD\0x")],
-      ["a NUL in a value", () => Git.merge(repo, "HEAD", "a\0b")],
-      ["a NUL in a trailer", () => Git.addTrailer(repo, "m", "a\0b")],
-      ["an option as refspec", () => Git.fetch(repo, [Git.refspec("--upload-pack=x", "refs/x")])],
-      ["a negative refspec", () => Git.fetch(repo, [Git.refspec("^refs/heads/main", "refs/x")])],
-      ["a pattern refspec", () => Git.fetch(repo, [Git.refspec("refs/heads/*", "refs/x/*")])],
-      ["a second refspec", () => Git.fetch(repo, [Git.refspec("refs/a:refs/b", "refs/x")])],
-      ["a refspec not of a ref", () => Git.fetch(repo, [Git.refspec("main", "refs/x")])],
-      [
-        "a refspec of a revision",
-        () => Git.fetch(repo, [Git.refspec("refs/heads/a^{}", "refs/x")]),
-      ],
-      [
-        "a refspec of an ancestor",
-        () => Git.fetch(repo, [Git.refspec("refs/heads/a~1", "refs/x")]),
-      ],
-    ];
-    for (const [name, call] of calls) {
-      const e = await Promise.resolve()
-        .then(call)
-        .then(
-          () => undefined,
-          (x: unknown) => x,
-        );
-      expect(e instanceof GitFailed && e.reason, name).toBe("argument");
+    // A git that shows it ran: none of these may reach it.
+    const bin = mkdtempSync(join(tmpdir(), "git-bin-"));
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ntouch ${marker}\nexit 1\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const path = process.env.PATH;
+    process.env.PATH = `${bin}:${path}`;
+    try {
+      const calls: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+        ["init's url", () => Git.init(join(repo, "a"), "--mirror")],
+        ["init's url, -f", () => Git.init(join(repo, "b"), "-f")],
+        ["revParse", () => Git.revParse(repo, "--output=/tmp/x")],
+        ["checkoutDetached", () => Git.checkoutDetached(repo, "-b")],
+        ["isAncestor, first", () => Git.isAncestor(repo, "--x", "HEAD")],
+        ["isAncestor, second", () => Git.isAncestor(repo, "HEAD", "--x")],
+        ["mergeBase, first", () => Git.mergeBase(repo, "--all", "HEAD")],
+        ["mergeBase, second", () => Git.mergeBase(repo, "HEAD", "--all")],
+        ["changedFiles, from", () => Git.changedFiles(repo, "--output=x", "HEAD")],
+        ["changedFiles, to", () => Git.changedFiles(repo, "HEAD", "--output=x")],
+        ["commitMessage", () => Git.commitMessage(repo, "--output=x")],
+        ["rebase onto", () => Git.rebase(repo, "--exec=touch x")],
+        ["rebase upstream", () => Git.rebase(repo, "main", "--root")],
+        ["merge", () => Git.merge(repo, "--no-verify", "m")],
+        ["hasMerges, base", () => Git.hasMerges(repo, "--all", "x")],
+        ["hasMerges, head", () => Git.hasMerges(repo, "x", "--all")],
+        ["mergesCleanly, a", () => Git.mergesCleanly(repo, "--x", "HEAD")],
+        ["mergesCleanly, b", () => Git.mergesCleanly(repo, "HEAD", "--x")],
+        ["createBundle's file", () => Git.createBundle(repo, "--x", "HEAD", "HEAD~1")],
+        ["createBundle's rev", () => Git.createBundle(repo, join(repo, "b"), "-x", "HEAD")],
+        ["createBundle's exclusion", () => Git.createBundle(repo, join(repo, "b"), "HEAD", "-x")],
+        ["an exclusion as a revision", () => Git.revParse(repo, "^HEAD")],
+        ["a NUL in a revision", () => Git.revParse(repo, "HEAD\0x")],
+        ["a NUL in a value", () => Git.merge(repo, "HEAD", "a\0b")],
+        ["a NUL in a trailer", () => Git.addTrailer(repo, "m", "a\0b")],
+        ["a NUL in a merge's trailer", () => Git.commitMerge(repo, "m", "a\0b")],
+        ["a NUL in a resolution's trailer", () => Git.continueResolution(repo, "a\0b")],
+        ["an option as refspec", () => Git.fetch(repo, [Git.refspec("--upload-pack=x", "refs/x")])],
+        ["a negative refspec", () => Git.fetch(repo, [Git.refspec("^refs/heads/main", "refs/x")])],
+        ["a pattern refspec", () => Git.fetch(repo, [Git.refspec("refs/heads/*", "refs/x/*")])],
+        ["a second refspec", () => Git.fetch(repo, [Git.refspec("refs/a:refs/b", "refs/x")])],
+        ["a refspec not of a ref", () => Git.fetch(repo, [Git.refspec("main", "refs/x")])],
+        [
+          "a pattern as destination",
+          () => Git.fetch(repo, [Git.refspec("refs/x", "refs/heads/*")]),
+        ],
+        [
+          "a second refspec in the destination",
+          () => Git.fetch(repo, [Git.refspec("refs/x", "refs/a:refs/b")]),
+        ],
+        ...[" ", "?", "[", "\\", "\n", "\x7f", "..", "@{", "/"].map(
+          (c) =>
+            [
+              `a ref with ${JSON.stringify(c)}`,
+              () => Git.fetch(repo, [Git.refspec(`refs/heads/a${c}`, "refs/x")]),
+            ] as const,
+        ),
+        [
+          "a refspec of a revision",
+          () => Git.fetch(repo, [Git.refspec("refs/heads/a^{}", "refs/x")]),
+        ],
+        [
+          "a refspec of an ancestor",
+          () => Git.fetch(repo, [Git.refspec("refs/heads/a~1", "refs/x")]),
+        ],
+      ];
+      for (const [name, call] of calls) {
+        const e = await Promise.resolve()
+          .then(call)
+          .then(
+            () => undefined,
+            (x: unknown) => x,
+          );
+        expect(e instanceof GitFailed && e.reason, name).toBe("argument");
+        expect(existsSync(marker), `${name}: git ran`).toBe(false);
+      }
+    } finally {
+      process.env.PATH = path;
     }
-    expect(existsSync(marker)).toBe(false);
   });
 
   // Each answer is what the Rust's `String::from_utf8` says of the same bytes.
@@ -320,6 +346,8 @@ describe("the job's git", () => {
         "41ff",
         "f4908080",
         "e08080",
+        "e09080",
+        "f0808080",
         "41e282ac",
       ].map(read),
     ).toEqual([
@@ -330,6 +358,8 @@ describe("the job's git", () => {
       "invalid utf-8 sequence of 1 bytes from index 0",
       "invalid utf-8 sequence of 1 bytes from index 0",
       "invalid utf-8 sequence of 1 bytes from index 1",
+      "invalid utf-8 sequence of 1 bytes from index 0",
+      "invalid utf-8 sequence of 1 bytes from index 0",
       "invalid utf-8 sequence of 1 bytes from index 0",
       "invalid utf-8 sequence of 1 bytes from index 0",
       "A€",
@@ -389,7 +419,7 @@ describe("the job's git", () => {
     g("commit", "-q", "-m", "base");
     g("checkout", "-q", "-b", "pr");
     writeFileSync(join(repo, "f"), "pr\n");
-    g("commit", "-q", "-am", "--no-verify", "--author", "--exec=touch pwned <x@y>");
+    g("commit", "-q", "-am", "--no-verify", "--author", "--exec=touch x <x@y>");
     g("checkout", "-q", "main");
     writeFileSync(join(repo, "f"), "main\n");
     g("commit", "-q", "-am", "main");
@@ -400,7 +430,7 @@ describe("the job's git", () => {
       _tag: "Done",
     });
     expect(plainGit(repo, "log", "-1", "--format=%an <%ae>%n%B").trim()).toBe(
-      "--exec=touch pwned <x@y>\n--no-verify\n\nResolved-by: MergeLoop, claude-code",
+      "--exec=touch x <x@y>\n--no-verify\n\nResolved-by: MergeLoop, claude-code",
     );
   });
 });

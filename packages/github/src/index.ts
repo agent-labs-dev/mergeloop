@@ -37,3 +37,5 @@ export {
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";
 export * as User from "./user/index.ts";
+/** GraphQL's JSON of a PR as the client reads it: what a fake GitHub is held to. */
+export { readPullRequest } from "./wire/pullRequestNode.ts";

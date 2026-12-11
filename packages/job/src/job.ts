@@ -5,16 +5,8 @@
 //
 // The agent's resolution of a conflict is the next layer's: here a conflict ends the job as the
 // Rust's does when it is left for later, or when no agent can be given it.
-import {
-  type FileHandle,
-  mkdir,
-  mkdtemp,
-  open,
-  readdir,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { constants } from "node:fs";
+import { type FileHandle, mkdir, mkdtemp, open, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Ci, Provider, Trailers } from "@mergeloop/core";
@@ -64,24 +56,44 @@ export const checksFor = async (
 export const WORKFLOW_MAX = 1024 * 1024;
 
 /**
- * A workflow's text, as the Rust reads it: a regular file (a link to one followed, as `is_file`
- * does), and all of it UTF-8. Never a pipe it would wait on or a device it would read for ever.
- * Differs from the Rust on purpose: a file past `WORKFLOW_MAX` bytes is not read.
+ * `path` opened for reading if it is a regular file (a link to one followed, as the Rust's
+ * `is_file` does), else nothing. What it is is told by the open file itself, and the open cannot
+ * block: a path swapped for a pipe or a device between a look and the open is never waited on.
  */
-const readWorkflow = async (path: string): Promise<string | undefined> => {
+export const openRegular = async (path: string): Promise<FileHandle | undefined> => {
   let file: FileHandle;
   try {
-    // Nothing else runs in the job's checkout while it reads, so what `stat` saw is what opens.
-    if (!(await stat(path)).isFile()) return undefined;
-    file = await open(path);
+    file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     return undefined;
   }
   try {
+    if ((await file.stat()).isFile()) return file;
+  } catch {
+    // Told nothing: not a file to read.
+  }
+  await file.close();
+  return undefined;
+};
+
+/**
+ * A workflow's text, as the Rust reads it: a regular file, and all of it UTF-8. Never a pipe it
+ * would wait on or a device it would read for ever. A file past `WORKFLOW_MAX` bytes is not read.
+ */
+const readWorkflow = async (path: string): Promise<string | undefined> => {
+  const file = await openRegular(path);
+  if (file === undefined) return undefined;
+  try {
     const bytes = Buffer.alloc(WORKFLOW_MAX + 1);
-    // A regular file gives all it has, up to what is asked, in one read.
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    return bytesRead > WORKFLOW_MAX ? undefined : Git.utf8(bytes.subarray(0, bytesRead));
+    // Read until one past the bound, or its end: a read may give less than it was asked for.
+    let got = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(bytes, got, bytes.length - got, got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+      if (got === bytes.length) return undefined;
+    }
+    return Git.utf8(bytes.subarray(0, got));
   } catch {
     return undefined;
   } finally {

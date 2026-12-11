@@ -171,6 +171,7 @@ describe("the rebase job", () => {
         ],
         [{ trunk: "*" }, 'git: refused a refspec of that ref: "refs/heads/*"'],
         [{ head_sha: "--all" }, 'git: refused an argument it would read as an option: "--all"'],
+        [{ trunk_sha: "--all" }, 'git: refused an argument it would read as an option: "--all"'],
         [{ upstream: "^main" }, 'git: refused an argument it would read as an exclusion: "^main"'],
         [
           { task: { type: "fix_checks", failures: [] } },
@@ -246,13 +247,28 @@ describe("the rebase job", () => {
     expect(await Job.checksFromCi(dir)).toEqual(["npm run bom", "npm test"]);
   });
 
-  // Differs from the Rust on purpose: it reads every workflow whole, however large.
-  it("reads no workflow past WORKFLOW_MAX bytes, though it runs commands", async () => {
+  it("reads a workflow of WORKFLOW_MAX bytes, and none past it", async () => {
+    const pad = (text: string, size: number) => `${text}#${"x".repeat(size - text.length - 2)}\n`;
     const { dir } = workflows({
-      "big.yml": `${workflow("npm run big")}#${"x".repeat(Job.WORKFLOW_MAX)}\n`,
+      "at.yml": pad(workflow("npm run at"), Job.WORKFLOW_MAX),
+      "big.yml": pad(workflow("npm run big"), Job.WORKFLOW_MAX + 1),
       "ci.yml": workflow("npm test"),
     });
-    expect(await Job.checksFromCi(dir)).toEqual(["npm test"]);
+    expect(await Job.checksFromCi(dir)).toEqual(["npm run at", "npm test"]);
+  });
+
+  it("opens only a regular file, and never waits on what it opens", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-open-"));
+    const fifo = join(dir, "fifo");
+    execFileSync("mkfifo", [fifo]);
+    writeFileSync(join(dir, "file"), "x");
+    expect(await Job.openRegular(fifo)).toBeUndefined();
+    expect(await Job.openRegular("/dev/zero")).toBeUndefined();
+    expect(await Job.openRegular(dir)).toBeUndefined();
+    expect(await Job.openRegular(join(dir, "none"))).toBeUndefined();
+    const file = await Job.openRegular(join(dir, "file"));
+    expect(file).toBeDefined();
+    await file?.close();
   });
 
   it("orders the workflows by the bytes of their names, whatever order they are listed in", async () => {

@@ -41,11 +41,22 @@ export interface Labeled {
   readonly label: string;
 }
 
-/** `label` went on fork PR `number` at `head`: the head it merges, if it merges. */
+/**
+ * `label` went on fork PR `number` at `head`, at `at` (the payload's `pull_request.updated_at`, in
+ * ms): the head it merges, if it merges. None when GitHub's time cannot be read: no pin then.
+ */
 export interface ForkLabeled {
   readonly number: PrNumber;
   readonly label: string;
   readonly head: string;
+  readonly at: Option.Option<number>;
+}
+
+/** `label` came off PR `number`, at `at` as `ForkLabeled`'s, of any PR: a pin it ends goes. */
+export interface Unlabeled {
+  readonly number: PrNumber;
+  readonly label: string;
+  readonly at: Option.Option<number>;
 }
 
 /** One delivery, as the queue of one repository hears it. Every message wakes the queue. */
@@ -63,6 +74,9 @@ export interface DoorMessage {
   readonly pushed: Option.Option<Pushed>;
   readonly labeled: Option.Option<Labeled>;
   readonly forkLabeled: Option.Option<ForkLabeled>;
+  readonly unlabeled: Option.Option<Unlabeled>;
+  /** The labels a repo renamed or deleted, by every name each had: no pin of them stands. */
+  readonly labelChanged: ReadonlyArray<string>;
 }
 
 export interface DoorMessageEncoded {
@@ -73,7 +87,18 @@ export interface DoorMessageEncoded {
   readonly changes: ReadonlyArray<Change>;
   readonly pushed: Pushed | null;
   readonly labeled: Labeled | null;
-  readonly forkLabeled: ForkLabeled | null;
+  readonly forkLabeled: {
+    readonly number: number;
+    readonly label: string;
+    readonly head: string;
+    readonly at: number | null;
+  } | null;
+  readonly unlabeled: {
+    readonly number: number;
+    readonly label: string;
+    readonly at: number | null;
+  } | null;
+  readonly labelChanged: ReadonlyArray<string>;
 }
 
 const Id = Schema.Int.check(Schema.isGreaterThan(0));
@@ -87,8 +112,21 @@ export const DoorMessage: Schema.Codec<DoorMessage, DoorMessageEncoded> = Schema
   pushed: Schema.OptionFromNullOr(Schema.Struct({ number: PrNumber, head: Schema.String })),
   labeled: Schema.OptionFromNullOr(Schema.Struct({ number: PrNumber, label: Schema.String })),
   forkLabeled: Schema.OptionFromNullOr(
-    Schema.Struct({ number: PrNumber, label: Schema.String, head: Schema.String }),
+    Schema.Struct({
+      number: PrNumber,
+      label: Schema.String,
+      head: Schema.String,
+      at: Schema.OptionFromNullOr(Schema.Number),
+    }),
   ),
+  unlabeled: Schema.OptionFromNullOr(
+    Schema.Struct({
+      number: PrNumber,
+      label: Schema.String,
+      at: Schema.OptionFromNullOr(Schema.Number),
+    }),
+  ),
+  labelChanged: Schema.Array(Schema.String),
 });
 
 /** The queue's object did not take the message: unreachable, or it failed. */

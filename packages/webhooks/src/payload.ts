@@ -37,6 +37,11 @@ export const CAPS = {
   label: 1024,
   /** `open` or `closed`. Over: not open, so no `labeled`. */
   state: 64,
+  /**
+   * A time as GitHub writes it, ISO 8601 (`2026-12-02T15:49:56Z`, 20 bytes). Over: no time, so a
+   * fork's labelling pins nothing and an unlabelling clears nothing by time.
+   */
+  time: 64,
 } as const;
 
 /**
@@ -61,6 +66,8 @@ const PR_STATE = scalar(CAPS.state);
 const HEAD_SHA = scalar(CAPS.sha);
 const HEAD_REPO = scalar(CAPS.fullName);
 const LABEL = scalar(CAPS.label);
+const PR_UPDATED_AT = scalar(CAPS.time);
+const LABEL_FROM = scalar(CAPS.label);
 const CHECK_RUN_SHA = scalar(CAPS.sha);
 const SUITE_SHA = scalar(CAPS.sha);
 const WORKFLOW_SHA = scalar(CAPS.sha);
@@ -91,9 +98,11 @@ const ROOT = L.object({
   pull_request: L.object({
     number: PR_NUMBER,
     state: PR_STATE,
+    updated_at: PR_UPDATED_AT,
     head: L.object({ sha: HEAD_SHA, repo: L.object({ full_name: HEAD_REPO }) }),
   }),
   label: L.object({ name: LABEL }),
+  changes: L.object({ name: L.object({ from: LABEL_FROM }) }),
   check_run: L.object({ head_sha: CHECK_RUN_SHA }),
   check_suite: L.object({ head_sha: SUITE_SHA, pull_requests: suitePrs }),
   workflow_run: L.object({ head_sha: WORKFLOW_SHA }),
@@ -116,6 +125,10 @@ export interface Payload {
   readonly headSha: Slot;
   readonly headRepo: Slot;
   readonly label: Slot;
+  /** `pull_request.updated_at`: when GitHub wrote the PR last, which a labelling does. */
+  readonly prUpdatedAt: Slot;
+  /** A `label` event's `changes.name.from`: the name a renamed label had. */
+  readonly labelFrom: Slot;
   readonly checkRunSha: Slot;
   readonly suiteSha: Slot;
   /** The suite's PR numbers, in order, at most `MAX_SUITE_PRS`. */
@@ -143,6 +156,8 @@ export const readPayload = (body: Uint8Array): Payload | undefined => {
     headSha: at(s, HEAD_SHA),
     headRepo: at(s, HEAD_REPO),
     label: at(s, LABEL),
+    prUpdatedAt: at(s, PR_UPDATED_AT),
+    labelFrom: at(s, LABEL_FROM),
     checkRunSha: at(s, CHECK_RUN_SHA),
     suiteSha: at(s, SUITE_SHA),
     suitePrs: SUITE_PRS.slice(0, typeof count === "number" ? count : 0).map((p) => s[p] as number),

@@ -10,7 +10,7 @@ import { BRANCH_RULES, type Change } from "@mergeloop/store";
 import * as Option from "effect/Option";
 import { type Slot, str, u64 } from "./json.ts";
 import type { Payload } from "./payload.ts";
-import type { ForkLabeled, Labeled, Pushed } from "./QueueDoor.ts";
+import type { ForkLabeled, Labeled, Pushed, Unlabeled } from "./QueueDoor.ts";
 import type { Reread } from "./Rereads.ts";
 
 /** The repository a delivery names, under the installation it names. */
@@ -29,6 +29,8 @@ export interface Plan {
     readonly pushed: Option.Option<Pushed>;
     readonly labeled: Option.Option<Labeled>;
     readonly forkLabeled: Option.Option<ForkLabeled>;
+    readonly unlabeled: Option.Option<Unlabeled>;
+    readonly labelChanged: ReadonlyArray<string>;
   }>;
   /** What it asks to be read again from GitHub. */
   readonly rereads: ReadonlyArray<Reread>;
@@ -40,6 +42,8 @@ interface Row {
   readonly pushed?: (p: Payload) => Pushed | undefined;
   readonly labeled?: (p: Payload) => Labeled | undefined;
   readonly forkLabeled?: (p: Payload) => ForkLabeled | undefined;
+  readonly unlabeled?: (p: Payload) => Unlabeled | undefined;
+  readonly labelChanged?: (p: Payload) => ReadonlyArray<string>;
   /** What it asks to be read again, of its installation, and the repository it names by id. */
   readonly rereads?: (p: Payload, installationId: number, repoId?: number) => ReadonlyArray<Reread>;
   /** It names a repository, yet no queue hears it. */
@@ -83,7 +87,37 @@ const forkLabeled = (p: Payload): ForkLabeled | undefined => {
   const head = str(p.headSha);
   return number === undefined || label === undefined || head === undefined
     ? undefined
-    : { number, label, head };
+    : { number, label, head, at: time(p.prUpdatedAt) };
+};
+
+/** A time GitHub wrote, in ms since 1970; none when it is not one, or is before. */
+const time = (slot: Slot): Option.Option<number> => {
+  const s = str(slot);
+  const ms = s === undefined ? Number.NaN : Date.parse(s);
+  return Number.isSafeInteger(ms) && ms >= 0 ? Option.some(ms) : Option.none();
+};
+
+/** A label came off a PR, of any PR, with when. Not the Rust's: it kept a pin past its label. */
+const unlabeled = (p: Payload): Unlabeled | undefined => {
+  if (str(p.action) !== "unlabeled") return undefined;
+  const number = u64(p.prNumber);
+  const label = str(p.label);
+  return number === undefined || label === undefined
+    ? undefined
+    : { number, label, at: time(p.prUpdatedAt) };
+};
+
+/**
+ * A repo's label renamed or deleted: every name it had. Not the Rust's, which did not subscribe.
+ * An edit names whichever of its old and new names can be read.
+ */
+const labelChanged = (p: Payload): ReadonlyArray<string> => {
+  const action = str(p.action);
+  const name = str(p.label);
+  if (action === "deleted") return name === undefined ? [] : [name];
+  if (action !== "edited" || p.labelFrom === null) return [];
+  const from = str(p.labelFrom);
+  return [from, name].filter((n) => n !== undefined);
 };
 
 /** The repository events the queue reads its settings again for. */
@@ -161,7 +195,9 @@ export const TABLE: { readonly [event: string]: Row } = {
     pushed,
     labeled,
     forkLabeled,
+    unlabeled,
   },
+  label: { labelChanged },
   pull_request_review: { changes: (p) => [pr(u64(p.prNumber))] },
   pull_request_review_thread: { changes: (p) => [pr(u64(p.prNumber))] },
   check_run: { changes: (p) => [value("checks", p.checkRunSha)] },
@@ -256,6 +292,8 @@ export const plan = (event: string | undefined, payload: Payload): Plan => {
       pushed: opt(row.pushed?.(payload)),
       labeled: opt(row.labeled?.(payload)),
       forkLabeled: opt(row.forkLabeled?.(payload)),
+      unlabeled: opt(row.unlabeled?.(payload)),
+      labelChanged: row.labelChanged?.(payload) ?? [],
     }),
     rereads,
   };

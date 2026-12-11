@@ -110,6 +110,31 @@ add(
   pr("labeled", '{"number":3,"state":"open","head":{"repo":{"full_name":"fork/r"}}}', label),
 );
 add("unlabeled", "pull_request", pr("unlabeled", fork, label));
+// The labelling's time, which the queue pins a fork's head at: the payload's `updated_at`.
+const timed = (body) =>
+  body.replace('"state":"open"', '"state":"open","updated_at":"2026-12-02T15:49:56Z"');
+add("labeled, fork PR, with its time", "pull_request", pr("labeled", timed(fork), label));
+add(
+  "labeled, fork PR, a time no date",
+  "pull_request",
+  pr("labeled", fork.replace('"state":"open"', '"state":"open","updated_at":"soon"'), label),
+);
+add("unlabeled, own PR, with its time", "pull_request", pr("unlabeled", timed(own), label));
+add("unlabeled, fork PR, with its time", "pull_request", pr("unlabeled", timed(fork), label));
+add("unlabeled, no label", "pull_request", pr("unlabeled", timed(fork)));
+
+// label: a repo's label made, renamed, recolored or deleted.
+const labelEvent = (action, extra = "") =>
+  `{"action":"${action}",${base},"label":{"name":"mp"}${extra}}`;
+add("label created", "label", labelEvent("created"));
+add("label renamed", "label", labelEvent("edited", ',"changes":{"name":{"from":"old"}}'));
+add("label recolored", "label", labelEvent("edited", ',"changes":{"color":{"from":"fff"}}'));
+add("label deleted", "label", labelEvent("deleted"));
+add(
+  "label renamed, old name no string",
+  "label",
+  labelEvent("edited", ',"changes":{"name":{"from":3}}'),
+);
 add("synchronize", "pull_request", pr("synchronize", '{"number":3,"head":{"sha":"new"}}'));
 add("synchronize without a head", "pull_request", pr("synchronize", '{"number":3}'));
 add("edited", "pull_request", pr("edited", own));

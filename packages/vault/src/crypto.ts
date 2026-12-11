@@ -27,6 +27,10 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const cryptoKeySymbol: unique symbol = Symbol("@mergeloop/vault/MasterKey");
+const macKeySymbol: unique symbol = Symbol("@mergeloop/vault/MasterKey/mac");
+
+/** The domain of the keyed digests' key: `SHA-256(this || keyBytes)` is the HMAC key. */
+const MAC_DOMAIN = "mergeloop-vault-keyed-digest-v1:";
 
 /**
  * WebCrypto's key, by what `importKey` gives: the DOM lib types `CryptoKey`, but Node's types,
@@ -39,6 +43,8 @@ export interface MasterKey {
   /** Short stable identifier derived from `SHA-256("mergeloop-vault-key-id-v1:" || keyBytes)[0..8]` as hex. */
   readonly id: string;
   readonly [cryptoKeySymbol]: WebCryptoKey;
+  /** An HMAC-SHA-256 key derived from the same bytes, for `keyedDigest`: non-extractable. */
+  readonly [macKeySymbol]: WebCryptoKey;
 }
 
 /** A non-empty list of master keys: index 0 encrypts, all are tried for decryption. */
@@ -232,6 +238,57 @@ export const deriveKeyId = (
     return toHex(new Uint8Array(digest, 0, KEY_ID_BYTES));
   });
 
+/** The HMAC key of `keyBytes`: `SHA-256(MAC_DOMAIN || keyBytes)`, imported non-extractable. */
+const deriveMacKey = (keyBytes: Uint8Array): Effect.Effect<WebCryptoKey, VaultCryptoError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const prefix = utf8Encoder.encode(MAC_DOMAIN);
+      const material = new Uint8Array(prefix.byteLength + keyBytes.byteLength);
+      material.set(prefix, 0);
+      material.set(keyBytes, prefix.byteLength);
+      try {
+        const derived = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", material));
+        try {
+          return await globalThis.crypto.subtle.importKey(
+            "raw",
+            derived,
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"],
+          );
+        } finally {
+          derived.fill(0);
+        }
+      } finally {
+        material.fill(0);
+      }
+    },
+    catch: () => new VaultCryptoError({ message: "failed to derive the keyed digests' key" }),
+  });
+
+/**
+ * `hex(HMAC-SHA-256(key's mac key, label || 0x00 || data))[0..32]`: a name for `data` that only a
+ * holder of the master key can compute, so it says nothing to anyone who sees it.
+ */
+export const keyedDigest = (
+  key: MasterKey,
+  label: string,
+  data: string,
+): Effect.Effect<string, VaultCryptoError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const mac = new Uint8Array(
+        await globalThis.crypto.subtle.sign(
+          "HMAC",
+          key[macKeySymbol],
+          utf8Encoder.encode(`${label}\u0000${data}`),
+        ),
+      );
+      return toHex(mac.slice(0, 16));
+    },
+    catch: () => new VaultCryptoError({ message: "failed to compute a keyed digest" }),
+  });
+
 /** Imports raw 32-byte AES-256-GCM key material into a non-extractable `MasterKey`. */
 export const importMasterKey = (
   keyBytes: Uint8Array,
@@ -241,6 +298,7 @@ export const importMasterKey = (
       return yield* new VaultConfigError({ message: "MERGELOOP_SECRET_KEY must be 32 bytes" });
     }
     const id = yield* deriveKeyId(keyBytes);
+    const macKey = yield* deriveMacKey(keyBytes);
     const raw = toBufferSource(keyBytes);
     const key = yield* Effect.tryPromise({
       try: () =>
@@ -259,6 +317,7 @@ export const importMasterKey = (
     return {
       id,
       [cryptoKeySymbol]: key,
+      [macKeySymbol]: macKey,
     };
   });
 

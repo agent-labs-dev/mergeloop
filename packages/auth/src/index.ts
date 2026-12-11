@@ -1,7 +1,16 @@
 // Who may use MergeLoop, and as whom: sessions, GitHub sign-in, login codes, the `Caller` of a
 // request, the session view, the self-hosted App's creation, and the OAuth server MCP clients
 // sign in through. A port of `crates/web/src/auth.rs` and `oauth.rs`.
+
 export { Auth, type AuthShape } from "./Auth.ts";
+export {
+  APP_LIMITED,
+  APP_LIMITER_DOWN,
+  type AppBudget,
+  type AppUse,
+  LOOKUPS_LIMITED,
+  spendApp,
+} from "./appBudget.ts";
 export {
   type AdminRepo,
   bearerCaller,
@@ -44,11 +53,25 @@ export {
   sessionToken,
   toResponse,
 } from "./http.ts";
+export {
+  type Allowance,
+  type BindingCall,
+  callerKey,
+  Limiter,
+  LimiterDown,
+  type LimiterShape,
+  POLICIES,
+  type Policy,
+  scoped,
+  TAKE_MS,
+  TOKEN_KEY_LABEL,
+  type Who,
+} from "./Limiter.ts";
 export { McpClient, mcpRedirect } from "./mcpClient.ts";
 export { CallerMiddleware, CurrentCaller } from "./middleware.ts";
 export { nameOf, validChallenge, validName } from "./oauth.ts";
 export { hosted, loopback, redirectAllowed } from "./redirects.ts";
 export { type Readable, readableContains, Seen } from "./Seen.ts";
 export { checkDue, type Deadline, deadline, stillValid } from "./sessions.ts";
-export { installDestination } from "./signIn.ts";
+export { installDestination, TOO_MANY_INSTALLATIONS } from "./signIn.ts";
 export { SessionView } from "./views.ts";

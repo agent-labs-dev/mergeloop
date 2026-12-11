@@ -398,6 +398,54 @@ export const PUSHES_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+/**
+ * A user session's GitHub user id, as GitHub gave it at sign-in: who the user is, whatever their
+ * login is now. Null for a session made before it, until its next hourly check gains it.
+ */
+export const SESSION_USER_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE sessions ADD COLUMN user_id INTEGER",
+];
+
+/**
+ * The sign-ins whose code was traded with GitHub, by a hash of their state, until the state
+ * expires: a sign-in trades once, however often its callback is sent. Read by its hash, pruned by
+ * its expiry: each has its index.
+ */
+export const SIGN_INS_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE sign_ins (
+    state_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX sign_ins_expires_at ON sign_ins (expires_at)",
+];
+
+/**
+ * What billing keeps of Stripe that Stripe cannot be asked for at once (`StripeLedger`): each
+ * workspace's Stripe customer, once made, and the one seat sync's hold and where it got to.
+ */
+export const STRIPE_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE stripe_customers (
+    installation_id INTEGER PRIMARY KEY,
+    customer TEXT NOT NULL
+  ) STRICT`,
+  `CREATE TABLE seat_sync_runs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    holder TEXT NOT NULL,
+    held_until INTEGER NOT NULL,
+    after INTEGER NOT NULL DEFAULT 0
+  ) STRICT`,
+];
+
+/**
+ * A fair-use count that names what it counts (a job's start, a PR's joining), so a start replayed
+ * after a crash, or a step retried, is counted once: one row per workspace, kind and key. Rows
+ * without a key, as the Rust wrote them, count beside them.
+ */
+export const FAIR_USE_KEYS_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE fair_use ADD COLUMN key TEXT",
+  "CREATE UNIQUE INDEX fair_use_by_key ON fair_use (installation_id, kind, key) WHERE key IS NOT NULL",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -406,6 +454,10 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "4_reread_state": REREADS_STATE_DDL,
   "5_redelivery_runs": REDELIVERY_RUNS_DDL,
   "6_pushed_commits": PUSHES_DDL,
+  "7_stripe": STRIPE_DDL,
+  "8_session_user": SESSION_USER_DDL,
+  "9_sign_ins": SIGN_INS_DDL,
+  "10_fair_use_keys": FAIR_USE_KEYS_DDL,
 };
 
 /**

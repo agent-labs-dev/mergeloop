@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import type { App } from "../auth/Tokens.ts";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { type Api, statusError } from "../http/Api.ts";
+import { part } from "../http/paths.ts";
 import { arr, at, type Json, str, u64 } from "../wire/json.ts";
 import { ok, writeError } from "./failure.ts";
 
@@ -57,7 +58,7 @@ export const openDraftPr = (
         (str(at(e, "message")) ?? "").startsWith("A pull request already exists"),
       );
     if (!exists) return yield* writeError(what, res);
-    const query = `state=open&head=${encodeURIComponent(`${repo.owner}:${head}`)}&base=${encodeURIComponent(base)}&per_page=1`;
+    const query = `state=open&head=${yield* part(`${repo.owner}:${head}`, "a branch")}&base=${yield* part(base, "a branch")}&per_page=1`;
     const open = at(yield* api.rest("GET", `/repos/${repo.toString()}/pulls?${query}`), 0);
     const number = u64(at(open, "number"));
     const ours =

@@ -6,11 +6,22 @@ import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
 import { ADMIN, BOT, type Fault, READ, type RepoSeed } from "./fakeGitHub.ts";
+import type { Mode, SignIn } from "./fakeProviders.ts";
+import type { StripeCall, Fault as StripeFault } from "./fakeStripe.ts";
 import { INSTANCE } from "./instance.ts";
 import { CURSOR_IN_PAGE, REPOS, WS2_CURSOR } from "./seed.ts";
 
 /** The key the walk's provider refuses. */
 export const REFUSED_KEY = "sk-the-provider-refuses-this";
+
+/** A key the provider refuses with a message that holds the key itself. */
+export const ECHOED_KEY = "sk-ant-PLANTED0echoed0key0z9";
+
+/** A key the walk's provider would take, sent while it is down. */
+export const PROVIDER_KEY = "sk-ant-PLANTED0provider0down0key0y8";
+
+/** The walk's instant, in Unix seconds: `T0` of auth's tests. */
+const T0_SECS = Date.UTC(2026, 11, 8, 12) / 1000;
 
 /** Who calls: each a way of sending a request, as a browser or an agent does. */
 export const KINDS = ["none", "setup", "user", "other", "token"] as const;
@@ -72,7 +83,36 @@ export interface Route {
   readonly tool?: { readonly name: string; readonly args: Record<string, unknown> };
   /** The repo `o/r` on GitHub as the request finds it, and what GitHub fails it with. */
   readonly github?: { readonly seed?: RepoSeed; readonly fault?: Fault };
+  /**
+   * The model providers as the request finds them (`FakeProviders`), and workspace 1's ChatGPT
+   * sign-in: the seed's, with `device`'s fields over it; with `signedIn`, a login of another
+   * account stored before it.
+   */
+  readonly providers?: {
+    readonly init?: ProviderInit;
+    readonly device?: Readonly<Record<string, number>>;
+    readonly signedIn?: boolean;
+  };
+  /**
+   * Stripe, for this request: the faults it meets (`times` requests matching `when`), and how its
+   * webhook body is signed: by Stripe's secret (`signed`), or not (`unsigned`).
+   */
+  readonly stripe?: {
+    readonly faults?: ReadonlyArray<{
+      readonly when: (c: StripeCall) => boolean;
+      readonly fault: StripeFault;
+      readonly times: number;
+    }>;
+    readonly sign?: "signed" | "unsigned";
+  };
 }
+
+type ProviderInit = {
+  readonly modes?: Record<string, Mode>;
+  readonly exchange?: Mode;
+  readonly signIn?: SignIn;
+  readonly interval?: string;
+};
 
 /** A person's: theirs to keep. */
 const ADA = { login: "ada", type: "User" } as const;
@@ -215,6 +255,18 @@ const transferred: Fault = (call, writes) =>
   call.method === "GET" && /^\/repos\/(o|o2)\/r\/installation$/.test(call.path)
     ? [200, "", JSON.stringify({ id: 2 })]
     : userReads("o/r", 501, "o2/r")(call, writes);
+
+/** A request that makes a checkout session. */
+const CREATE = (c: StripeCall) => c.method === "POST" && c.path === "/v1/checkout/sessions";
+
+/** Workspace 1's subscription as an event's payload has it: not as Stripe has it now. */
+export const LYING_SUB = {
+  id: "sub_1",
+  status: "active",
+  customer: "cus_forged",
+  items: { data: [{ id: "si_forged", quantity: 99 }] },
+  metadata: { installation_id: "1" },
+};
 
 const json = (v: unknown) => ({ type: "application/json", text: JSON.stringify(v) });
 const form = (s: string) => ({ type: "application/x-www-form-urlencoded", text: s });
@@ -737,6 +789,71 @@ export const ROUTES: ReadonlyArray<Route> = [
   },
   {
     group: "settings",
+    endpoint: "setApiKey",
+    variant: "echoed",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: ECHOED_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: ECHOED_KEY },
+    },
+    providers: { init: {} },
+  },
+  {
+    group: "settings",
+    endpoint: "setApiKey",
+    variant: "down",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: PROVIDER_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: PROVIDER_KEY },
+    },
+    providers: { init: { modes: { "api.anthropic.com": "down" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "setApiKey",
+    variant: "limited",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: PROVIDER_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: PROVIDER_KEY },
+    },
+    providers: { init: { modes: { "api.anthropic.com": "limited" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "setApiKey",
+    variant: "timeout",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: PROVIDER_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: PROVIDER_KEY },
+    },
+    providers: { init: { modes: { "api.anthropic.com": "hang" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "setApiKey",
+    variant: "redirect",
+    method: "PUT",
+    path: "/api/w/1/settings/api-keys/anthropic",
+    body: json({ value: PROVIDER_KEY }),
+    tool: {
+      name: "set_api_key",
+      args: { workspace: 1, provider: "anthropic", value: PROVIDER_KEY },
+    },
+    providers: { init: { modes: { "api.anthropic.com": "redirect" } } },
+  },
+  {
+    group: "settings",
     endpoint: "deleteApiKey",
     method: "DELETE",
     path: "/api/w/1/settings/api-keys/anthropic",
@@ -751,6 +868,42 @@ export const ROUTES: ReadonlyArray<Route> = [
   },
   {
     group: "settings",
+    endpoint: "startChatgptLogin",
+    variant: "down",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt",
+    tool: { name: "start_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { modes: { "auth.openai.com": "down" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "startChatgptLogin",
+    variant: "redirect",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt",
+    tool: { name: "start_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { modes: { "auth.openai.com": "redirect" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "startChatgptLogin",
+    variant: "intervalZero",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt",
+    tool: { name: "start_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { interval: "0" } },
+  },
+  {
+    group: "settings",
+    endpoint: "startChatgptLogin",
+    variant: "intervalPast",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt",
+    tool: { name: "start_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { interval: "18446744073709551615" } },
+  },
+  {
+    group: "settings",
     endpoint: "deleteChatgptLogin",
     method: "DELETE",
     path: "/api/w/1/settings/chatgpt",
@@ -762,6 +915,82 @@ export const ROUTES: ReadonlyArray<Route> = [
     method: "POST",
     path: "/api/w/1/settings/chatgpt/poll",
     tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "done",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "entered" }, device: { expires_at: T0_SECS + 900 } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "slowDown",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "slowDown" } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "denied",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "denied" } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "down",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "entered", modes: { "auth.openai.com": "down" } } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "exchangeLost",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "entered", exchange: "lost" } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "expired",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { signIn: "entered" }, device: { expires_at: T0_SECS } },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "signedIn",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: {
+      init: { signIn: "entered" },
+      device: { expires_at: T0_SECS + 900 },
+      signedIn: true,
+    },
+  },
+  {
+    group: "settings",
+    endpoint: "pollChatgptLogin",
+    variant: "redirect",
+    method: "POST",
+    path: "/api/w/1/settings/chatgpt/poll",
+    tool: { name: "poll_chatgpt_login", args: { workspace: 1 } },
+    providers: { init: { modes: { "auth.openai.com": "redirect" } } },
   },
   {
     group: "reviewSettings",
@@ -915,10 +1144,46 @@ export const ROUTES: ReadonlyArray<Route> = [
   },
   {
     group: "billing",
+    endpoint: "checkout",
+    variant: "blip",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "outage", status: 503 }, times: 1 }] },
+  },
+  {
+    group: "billing",
+    endpoint: "checkout",
+    variant: "lostReply",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "lose" }, times: 1 }] },
+  },
+  {
+    group: "billing",
+    endpoint: "checkout",
+    variant: "refused",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "outage", status: 402 }, times: 9 }] },
+  },
+  {
+    group: "billing",
     endpoint: "portal",
     method: "POST",
     path: "/api/w/1/billing/portal",
     tool: { name: "open_billing_portal", args: { workspace: 1 } },
+  },
+  {
+    group: "billing",
+    endpoint: "portal",
+    variant: "down",
+    method: "POST",
+    path: "/api/w/1/billing/portal",
+    tool: { name: "open_billing_portal", args: { workspace: 1 } },
+    stripe: { faults: [{ when: () => true, fault: { kind: "outage", status: 500 }, times: 99 }] },
   },
   {
     group: "billing",
@@ -934,12 +1199,56 @@ export const ROUTES: ReadonlyArray<Route> = [
     path: "/webhooks/github",
     body: json({ zen: "walk" }),
   },
+  // The payload says what Stripe does not: only Stripe's own word is stored.
   {
     group: "webhooks",
     endpoint: "stripe",
     method: "POST",
     path: "/webhooks/stripe",
-    body: json({ type: "customer.subscription.updated", data: { object: { id: "sub_1" } } }),
+    body: json({ type: "customer.subscription.updated", data: { object: LYING_SUB } }),
+    stripe: { sign: "signed" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "unsigned",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: { type: "application/json", text: "{not json" },
+    stripe: { sign: "unsigned" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "theirs",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.updated", data: { object: { id: "sub_theirs" } } }),
+    stripe: { sign: "signed" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "down",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.deleted", data: { object: LYING_SUB } }),
+    stripe: {
+      sign: "signed",
+      faults: [{ when: () => true, fault: { kind: "outage", status: 503 }, times: 99 }],
+    },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "blip",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.updated", data: { object: LYING_SUB } }),
+    stripe: {
+      sign: "signed",
+      faults: [{ when: () => true, fault: { kind: "outage", status: 502 }, times: 1 }],
+    },
   },
 ];
 

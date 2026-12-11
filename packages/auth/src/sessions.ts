@@ -77,6 +77,8 @@ export const stillValid = (session: Session, now: number): Option.Option<Session
 /** Its kind's user, its token's hash, and its sealed GitHub token: whom a session signs in. */
 export interface SignedInSession {
   readonly login: string;
+  /** Their GitHub user id, from sign-in; none for a session made before sessions kept it. */
+  readonly userId: number | undefined;
   readonly installations: ReadonlyArray<number>;
   readonly tokenHash: string;
   readonly github: Option.Option<{ readonly nonce: Uint8Array; readonly ciphertext: Uint8Array }>;
@@ -87,6 +89,7 @@ export const signedInOf = (session: Session, tokenHash: string): Option.Option<S
   session.kind._tag === "User"
     ? Option.some({
         login: session.kind.login,
+        userId: session.kind.userId,
         installations: session.kind.installations,
         tokenHash,
         github: session.github,
@@ -296,6 +299,8 @@ export const recheck = (
     // From here the refresh token is kept: nothing more is spent, and the hold may end.
     const installations = yield* User.installations(d.http, token.accessToken).pipe(
       Effect.catchTags({
+        TooManyInstallations: () =>
+          Effect.fail(new AuthInternal({ reason: "more installations than MergeLoop reads" })),
         GitHubRateLimited: (e) => Effect.fail(internal(e)),
         GitHubFailed: (e) => Effect.fail(internal(e)),
         GitHubNotFound: (e) => Effect.fail(internal(e)),
@@ -303,12 +308,26 @@ export const recheck = (
       }),
     );
     yield* bounded(SAVE_BOUND)(saveWorkspaces(d, installations, claimAt));
+    // A session made before sessions kept the user's id gains it here, from GitHub, once: from
+    // then on the limiter knows it as the one person its other sessions are.
+    const userId =
+      kind.userId ??
+      (yield* User.user(d.http, token.accessToken).pipe(
+        Effect.map((u) => (u.id === undefined || u.id === 0 ? undefined : u.id)),
+        Effect.catchTags({
+          GitHubRateLimited: (e) => Effect.fail(internal(e)),
+          GitHubFailed: (e) => Effect.fail(internal(e)),
+          GitHubNotFound: (e) => Effect.fail(internal(e)),
+          GitHubForbidden: (e) => Effect.fail(internal(e)),
+        }),
+      ));
     const checked: Session = {
       kind: {
         _tag: "User",
         login: kind.login,
         avatarUrl: kind.avatarUrl,
         installations: installations.map((i) => i.id),
+        ...(userId === undefined ? {} : { userId }),
       },
       checkedAt: claimAt,
       expiresAt: claimAt + USER_SESSION,

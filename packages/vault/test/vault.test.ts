@@ -8,7 +8,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { parseMasterKeys, seal } from "../src/crypto.ts";
+import { keyedDigest, parseMasterKeys, seal } from "../src/crypto.ts";
 import {
   ANTHROPIC_API_KEY,
   CHATGPT_LOGIN,
@@ -195,6 +195,68 @@ describe("Vault (ported from crates/store/src/vault.rs)", () => {
         expect(err._tag).toBe("VaultDecryptError");
       }).pipe(Effect.provide(vaultWith(KEY, rows).layer));
     }),
+  );
+});
+
+describe("Writes of what was read", () => {
+  it.effect("deleteIf and setWithHintReplacing act only on the secret as read", () =>
+    Effect.gen(function* () {
+      const vault = yield* Vault;
+      const version = (name: string) =>
+        Effect.map(vault.get(W, name), (r) => Option.getOrThrow(r).version);
+      yield* vault.setWithHint(W, "device", "d1", "c1");
+      const first = yield* version("device");
+      yield* vault.setWithHint(W, "device", "d2", "c2");
+      // Written again since: the read is stale, for a delete and for a write in its place.
+      expect(yield* vault.deleteIf(W, "device", first)).toBe(false);
+      expect(
+        yield* vault.setWithHintReplacing(W, "login", "l1", "h1", {
+          name: "device",
+          version: first,
+        }),
+      ).toBe(false);
+      expect(Option.isNone(yield* vault.status(W, "login"))).toBe(true);
+      const second = yield* version("device");
+      expect(
+        yield* vault.setWithHintReplacing(W, "login", "l2", "h2", {
+          name: "device",
+          version: second,
+        }),
+      ).toBe(true);
+      expect(readValue(yield* vault.get(W, "login"))).toBe("l2");
+      expect(Option.isNone(yield* vault.status(W, "device"))).toBe(true);
+      yield* vault.setWithHint(W, "device", "d3", "c3");
+      expect(yield* vault.deleteIf(W, "device", yield* version("device"))).toBe(true);
+      expect(Option.isNone(yield* vault.status(W, "device"))).toBe(true);
+    }).pipe(Effect.provide(vaultWith(KEY).layer)),
+  );
+
+  it.effect(
+    "a read's version is its own: a caller changing it changes neither the row nor its re-seal",
+    () =>
+      Effect.gen(function* () {
+        const rows = makeInMemorySecretRows();
+        const [key] = yield* parseMasterKeys(Redacted.make(KEY));
+        const legacy = yield* seal(key, W, "legacy", "secret-1234");
+        rows.seed({
+          scope: W,
+          name: "legacy",
+          nonce: legacy.nonce,
+          ciphertext: legacy.ciphertext,
+          hint: "1234",
+          updatedAt: "2025-01-01T00:00:00.000Z",
+          keyId: null,
+        });
+        yield* Effect.gen(function* () {
+          const vault = yield* Vault;
+          const read = Option.getOrThrow(yield* vault.get(W, "legacy"));
+          read.version[0] = (read.version[0] ?? 0) ^ 1;
+          expect(rows.inspect(W, "legacy")?.nonce).toEqual(legacy.nonce);
+          expect((yield* Option.getOrThrow(read.reseal))._tag).toBe("Resealed");
+        }).pipe(
+          Effect.provide(Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provide(rows.layer))),
+        );
+      }),
   );
 });
 
@@ -869,6 +931,23 @@ describe("Vault.open multi-key metadata and rotateSweep termination", () => {
         yield* vault.set(Scope.instance, GITHUB_APP, '{"app_id":1}');
         expect(readValue(yield* vault.get(Scope.instance, GITHUB_APP))).toBe('{"app_id":1}');
       }).pipe(Effect.provide(layer));
+    }),
+  );
+});
+
+describe("keyedDigest", () => {
+  it.effect("is the current key's, the first in the ring: a rotation moves every name", () =>
+    Effect.gen(function* () {
+      const [current] = yield* parseMasterKeys(Redacted.make(NEW));
+      const [old] = yield* parseMasterKeys(Redacted.make(KEY));
+      if (current === undefined || old === undefined) throw new Error("no key");
+      const { layer } = vaultWith(`${NEW},${KEY}`);
+      const d = yield* Effect.provide(
+        Effect.flatMap(Vault, (v) => v.keyedDigest("label", "ghp_token")),
+        layer,
+      );
+      expect(d).toBe(yield* keyedDigest(current, "label", "ghp_token"));
+      expect(d).not.toBe(yield* keyedDigest(old, "label", "ghp_token"));
     }),
   );
 });

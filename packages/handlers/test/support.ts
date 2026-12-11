@@ -3,14 +3,16 @@
 // and 501 for the rest. Over auth's test world: the stores on SQLite in memory, the vault with a
 // test key, GitHub faked, the clock at `T0`, every log line kept.
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
-import { RoutesApi } from "@mergeloop/api/routes";
-import { type Caller, CurrentCaller } from "@mergeloop/auth";
+import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
+import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
-import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
-import type * as Context from "effect/Context";
+import { InstallationTokens } from "@mergeloop/github";
+import type { Vault } from "@mergeloop/vault";
+import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -29,9 +31,12 @@ import {
   Guards,
   InstanceDefaults,
   type KeyCheck,
+  Limiter,
   ModelProviders,
   mounted,
   OAuthLive,
+  Owners,
+  type Polled,
   ProviderFailed,
   QueueLive,
   QueueWake,
@@ -39,10 +44,12 @@ import {
   ReviewSettingsLive,
   ReviewStatsLive,
   SettingsLive,
-  Stripe,
+  type Stripe,
   WebhooksLive,
 } from "../src/index.ts";
 import { FakeGitHub, type RepoSeed } from "./fakeGitHub.ts";
+import { FakeProviders } from "./fakeProviders.ts";
+import { FakeStripe } from "./fakeStripe.ts";
 import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
 export {
@@ -102,6 +109,12 @@ export const LOGIN: ChatGptLogin = {
   hint: "ada@example.com",
 };
 
+/** The grant the fake's sign-in gives once its code is entered. */
+export const GRANT = {
+  code: Redacted.make("ac_PLANTED0service0code0z4"),
+  verifier: Redacted.make("cv_PLANTED0service0verifier0z5"),
+};
+
 /** What the fake provider says, and what it was asked. */
 export interface ProviderScript {
   /** Each key's answer: `valid`, `invalid: why`, or a failure. Default: valid. */
@@ -110,6 +123,7 @@ export interface ProviderScript {
   whileChecking?: () => Effect.Effect<void>;
   start?: () => DeviceLogin | { failed: string };
   poll?: () => "pending" | "done" | { failed: string };
+  exchange?: () => "done" | { failed: string };
 }
 
 export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
@@ -138,15 +152,68 @@ export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
           : Effect.succeed(said);
       }),
       pollChatGpt: () =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<Polled, ProviderFailed> => {
           asked.push("poll");
           const said = script.poll?.() ?? "done";
-          if (said === "pending") return Effect.succeed(Option.none());
-          if (said === "done") return Effect.succeed(Option.some(LOGIN));
+          if (said === "pending")
+            return Effect.succeed({ _tag: "Pending" as const, limited: false });
+          if (said === "done") return Effect.succeed({ _tag: "Entered" as const, grant: GRANT });
           return Effect.fail(new ProviderFailed({ message: said.failed }));
+        }),
+      exchangeChatGpt: () =>
+        Effect.suspend((): Effect.Effect<ChatGptLogin, ProviderFailed> => {
+          asked.push("exchange");
+          const said = script.exchange?.() ?? "done";
+          return said === "done"
+            ? Effect.succeed(LOGIN)
+            : Effect.fail(new ProviderFailed({ message: said.failed }));
         }),
     }),
   );
+
+/** The client `realProviders` calls the providers through: for a fixture that calls them itself. */
+export class ProviderHttp extends Context.Service<ProviderHttp, HttpClient.HttpClient>()(
+  "test/ProviderHttp",
+) {}
+
+/** The ids of installation `id`'s account, and of the walk's users, as GitHub numbers them. */
+export const ACCOUNT_IDS = { 1: 7001, 2: 7002 } as const;
+
+/**
+ * Installation `id` as the App reads it (`GET /app/installations/{id}`): on organization `o` (or
+ * `o2`), its permissions the manifest's, `members` only where `members` says. By default not
+ * approved: the rule before the owner rule.
+ */
+export const installationJson = (
+  id: number,
+  options: {
+    readonly members?: "read" | "write";
+    readonly type?: "Organization" | "User";
+    readonly login?: string;
+    readonly accountId?: number;
+  } = {},
+) => ({
+  id,
+  account: {
+    login: options.login ?? (id === 1 ? "o" : `o${id}`),
+    id: options.accountId ?? (ACCOUNT_IDS as Record<number, number>)[id] ?? 7000 + id,
+    type: options.type ?? "Organization",
+    avatar_url: "",
+  },
+  permissions: {
+    contents: "write",
+    administration: "read",
+    pull_requests: "write",
+    issues: "write",
+    checks: "read",
+    statuses: "read",
+    actions: "write",
+    metadata: "read",
+    workflows: "write",
+    ...(options.members === undefined ? {} : { members: options.members }),
+  },
+  suspended_at: null,
+});
 
 /**
  * GitHub, as the Rust tests assume it: `ghp_y`, the walk's token and every session's `ghu_` token
@@ -164,6 +231,10 @@ export const github = (call: Call): Scripted => {
       : [401, "", "{}"];
   }
   if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
+  const installation = /^\/app\/installations\/(\d+)$/.exec(call.path);
+  if (call.method === "GET" && installation !== null) {
+    return ok(installationJson(Number(installation[1])));
+  }
   if (call.path === "/repos/o/r") {
     return live
       ? ok({
@@ -182,9 +253,9 @@ export const github = (call: Call): Scripted => {
     case "GET /user":
       return live ? ok({ login: call.token.slice(4), avatar_url: "" }) : [401, "", "{}"];
     case "GET /user/installations?per_page=100&page=1":
-      return ok({
-        installations: [{ id: 1, account: { login: "o", type: "Organization", avatar_url: "" } }],
-      });
+      // As GitHub lists them to a user: each with its account and its permissions, no `members`
+      // granted, so the rule before the owner rule.
+      return ok({ total_count: 2, installations: [installationJson(1), installationJson(2)] });
     default:
       return [404, "", "{}"];
   }
@@ -213,14 +284,41 @@ export interface AppOptions extends Options {
   ) => Context.Service.Shape<typeof Settings>;
   /** The providers, instead of the scripted fake: `ModelProviders.notPorted`, say. */
   readonly modelProviders?: Layer.Layer<ModelProviders>;
-  /** Stripe: by default the Worker's, `Stripe.notPorted`; `Stripe.off`, or a fake. */
+  /**
+   * The real providers, `ModelProviders.layer`, over `FakeProviders` set up so: what the walk
+   * runs. Unset, the scripted fake of the service, as the tests before the port had it.
+   */
+  readonly realProviders?: ConstructorParameters<typeof FakeProviders>[0];
+  /** Stripe: by default the Worker's layer over `stripeApi`; `Stripe.off`, or another. */
   readonly stripe?: Layer.Layer<Stripe>;
+  /** Wraps the ledger the handlers see: to cut the Worker at one of its writes. */
+  readonly ledger?: (
+    ledger: Context.Service.Shape<typeof StripeLedger>,
+  ) => Context.Service.Shape<typeof StripeLedger>;
+  /** Stripe, as a fixture builds it over this world's fake: in place of the Worker's layer. */
+  readonly stripeWith?: (fake: FakeStripe) => Layer.Layer<Stripe>;
+  /** Stripe's API, faked, that the default layer calls. */
+  readonly stripeApi?: FakeStripe;
   /** The repo `o/r` on GitHub, as it starts: by default, no config file, no skill, no PR. */
   readonly seed?: RepoSeed;
   /** GitHub's repo, made by the test, to read back or cut. */
   readonly repo?: FakeGitHub;
+  /** The owner rule: by default `Owners.layer`, GitHub deciding; a fixture's wrong one. */
+  readonly owners?: Layer.Layer<
+    Owners,
+    never,
+    GitHubAccess | Settings | Limiter | AuthConfig | Vault
+  >;
+  /** `/api/v1`'s allowance: by default `V1BudgetLive`; a fixture's wrong one. */
+  readonly v1Budget?: Layer.Layer<V1Budget, never, Limiter | AuthConfig | Vault>;
+  /** The limiter: by default exact windows in memory on the world's clock. */
+  readonly limiter?: Layer.Layer<Limiter>;
   /** How the handlers reach GitHub: by default `GitHubAccess.layer` over the fake. */
-  readonly access?: Layer.Layer<GitHubAccess, never, never>;
+  readonly access?: Layer.Layer<
+    GitHubAccess,
+    never,
+    AuthConfig | Vault | HttpClient.HttpClient | Limiter | InstallationTokens
+  >;
 }
 
 /** The store calls a request's handlers made, by service and method. */
@@ -254,8 +352,39 @@ export interface Answer {
 /** The app, and the world it runs in. */
 export const app = (options: AppOptions = {}) => {
   const repo = options.repo ?? new FakeGitHub(options.seed);
+  const stripeApi = options.stripeApi ?? new FakeStripe();
   const otherwise = options.github ?? github;
-  const w = world({ ...options, github: (call) => repo.serve(call, otherwise) });
+  /** Every call to the vault, by method and secret, in order. */
+  const vaultCalls: Array<string> = [];
+  /** The vault call, counted in `vaultCalls`, at which the Worker stops before making it. */
+  const cut: { vaultAt: number | undefined } = { vaultAt: undefined };
+  // One limiter for the world: the caller's checks and the routes count on the same.
+  const limiter = options.limiter ?? Limiter.memory();
+  // One isolate's installation tokens, kept across the world's requests.
+  const installationTokens = InstallationTokens.memory();
+  const w = world({
+    ...options,
+    limiter,
+    github: (call) => repo.serve(call, otherwise),
+    vault: (v) => {
+      const inner = options.vault?.(v) ?? v;
+      return Object.fromEntries(
+        Object.entries(inner).map(([k, f]) => [
+          k,
+          typeof f === "function"
+            ? (...args: Array<unknown>) =>
+                Effect.suspend(() => {
+                  if (cut.vaultAt === vaultCalls.length) {
+                    return Effect.die(new Error("the Worker stopped"));
+                  }
+                  vaultCalls.push(`${k} ${typeof args[1] === "string" ? args[1] : ""}`.trim());
+                  return (f as (...a: Array<unknown>) => Effect.Effect<unknown>)(...args);
+                })
+            : f,
+        ]),
+      ) as typeof inner;
+    },
+  });
   const asked: Array<string> = [];
   /** The PRs the handlers told the queue were relabeled, as `installation repo #n`. */
   const woken: Array<string> = [];
@@ -269,10 +398,31 @@ export const app = (options: AppOptions = {}) => {
     .map((n) => notImplemented(n) as Layer.Layer<never>)
     .reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
   const wrapSettings = options.settings ?? ((s) => s);
+  const providers =
+    options.realProviders === undefined ? undefined : new FakeProviders(options.realProviders);
+  const modelProviders =
+    options.modelProviders ??
+    (providers === undefined
+      ? fakeProviders(options.providers ?? {}, asked)
+      : ModelProviders.layer.pipe(
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, providers.client)),
+        ));
   const services = Layer.mergeAll(
     InstanceDefaults.layer(INSTANCE),
-    options.modelProviders ?? fakeProviders(options.providers ?? {}, asked),
-    options.stripe ?? Stripe.notPorted,
+    modelProviders,
+    Layer.succeed(
+      ProviderHttp,
+      providers?.client ?? HttpClient.make(() => Effect.die("no client")),
+    ),
+    options.stripe ?? options.stripeWith?.(stripeApi) ?? stripeApi.layer(),
+    Layer.effect(
+      Billing,
+      Effect.map(Billing, (s) => counted(s, "billing", store)),
+    ),
+    Layer.effect(
+      StripeLedger,
+      Effect.map(StripeLedger, (s) => counted((options.ledger ?? ((l) => l))(s), "ledger", store)),
+    ),
     Layer.effect(
       Settings,
       Effect.map(Settings, (s) => counted(wrapSettings(s), "settings", store)),
@@ -281,7 +431,11 @@ export const app = (options: AppOptions = {}) => {
       Workspaces,
       Effect.map(Workspaces, (s) => counted(s, "workspaces", store)),
     ),
-    options.access ?? GitHubAccess.layer,
+    (options.owners ?? Owners.layer).pipe(
+      Layer.provideMerge(options.access ?? GitHubAccess.layer),
+      // A port that builds its own `GitHubAccess` finds the world's kept tokens too.
+      Layer.provideMerge(installationTokens),
+    ),
     Layer.succeed(
       QueueWake,
       QueueWake.of({
@@ -293,7 +447,7 @@ export const app = (options: AppOptions = {}) => {
     ),
   );
   const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(
-    Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others))),
+    Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others), options.v1Budget)),
     Layer.provide(services),
     Layer.provide(platform),
   );
@@ -331,7 +485,19 @@ export const app = (options: AppOptions = {}) => {
         self,
       ),
     );
-  return { ...w, run, asked, fetch, repo, woken, store };
+  return {
+    ...w,
+    run,
+    asked,
+    fetch,
+    repo,
+    stripe: stripeApi,
+    woken,
+    store,
+    providers,
+    vaultCalls,
+    cut,
+  };
 };
 
 /** A request to the app at `path`. */

@@ -103,6 +103,11 @@ export interface InstallationsOptions {
   readonly configPerQuery: number;
   /** Installations a page of the App's asks for. */
   readonly appPerPage: number;
+  /**
+   * Each installation's tokens, where they are kept beyond this layer: by default, its own,
+   * minted on its first call and kept for the layer's life.
+   */
+  readonly tokens?: (installationId: number) => Effect.Effect<Tokens["Service"]>;
 }
 
 /** The most pages of an installation's repositories read: 5,000 repositories. */
@@ -188,7 +193,18 @@ export class Installations extends Context.Service<
             return Effect.gen(function* () {
               return yield* Api;
             }).pipe(
-              Effect.provide(Api.layer.pipe(Layer.provide(Tokens.layerMemory(installationId)))),
+              // Built here, for this installation: `local`, so an `Api` an enclosing scope built
+              // for another installation's token is never taken for this one's.
+              Effect.provide(
+                Api.layer.pipe(
+                  Layer.provide(
+                    options.tokens === undefined
+                      ? Tokens.layerMemory(installationId)
+                      : Layer.effect(Tokens, options.tokens(installationId)),
+                  ),
+                ),
+                { local: true },
+              ),
               Effect.provideService(App, app),
               Effect.provideService(HttpClient.HttpClient, client),
               Effect.tap((api) => Effect.sync(() => apis.set(installationId, api))),

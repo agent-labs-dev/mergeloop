@@ -353,7 +353,10 @@ describe("refusals", () => {
             if ("refusal" in refusal && refusal.refusal !== undefined) {
               meta.refusal = refusal.refusal;
             }
-            if (refusal._tag === "Unavailable") {
+            if (
+              (direct.status === 503 || direct.status === 429) &&
+              direct.headers["retry-after"] !== undefined
+            ) {
               meta.retry_after = Math.max(1, Number(direct.headers["retry-after"]));
             }
             expect(r._meta, tool.name).toEqual(meta);

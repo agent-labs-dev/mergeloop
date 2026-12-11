@@ -11,14 +11,13 @@
 // lane opens a PR.
 import {
   type ApiError,
-  BadGateway,
   Conflict,
   Forbidden,
   Internal,
   Unauthorized,
   Unavailable,
 } from "@mergeloop/api/errors";
-import { AuthConfig, type Caller } from "@mergeloop/auth";
+import { AuthConfig, type Caller, CurrentCaller, Limiter, spendApp } from "@mergeloop/auth";
 import type { RepoName } from "@mergeloop/core";
 import {
   App,
@@ -26,7 +25,9 @@ import {
   describeRateLimited,
   GitHub,
   type GitHubError,
+  INSTALLATIONS_DEFAULTS,
   Installations,
+  InstallationTokens,
   type LedgerFailed,
   type NotMergeLoops,
   type PushRefused,
@@ -46,6 +47,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { authError } from "./common.ts";
+import { upstreamFailed } from "./upstream.ts";
 
 /**
  * What a call to GitHub failed with, as the Rust's `From<anyhow::Error> for ApiError` answers it:
@@ -108,21 +110,14 @@ export const onGitHub = <A, R>(
 
 /**
  * `github_failed`, where an update runs across repos and each can fail its own way: what would be
- * 500 is 502, saying which step failed for which repo, in MergeLoop's words. The Rust's `{e:#}`
- * shows GitHub's answer too; here it goes to the log only.
+ * 500 is 502, saying which step failed for which repo, in MergeLoop's words (`upstreamFailed`).
+ * The Rust's `{e:#}` shows GitHub's answer too; here it goes to the log only.
  */
 export const githubFailed =
   (step: string, repo: RepoName) =>
   (e: ApiError): Effect.Effect<never, ApiError> =>
     e._tag === "Internal"
-      ? Effect.andThen(
-          Effect.logError(`${step} failed`).pipe(
-            Effect.annotateLogs({ repo: repo.toString(), error: e.message }),
-          ),
-          Effect.fail(
-            new BadGateway({ message: `GitHub failed while MergeLoop ${step} in ${repo}.` }),
-          ),
-        )
+      ? upstreamFailed({ upstream: "GitHub", step, where: repo.toString(), detail: e.message })
       : Effect.fail(e);
 
 const decodeCredentials = Schema.decodeUnknownEffect(Schema.fromJsonString(User.AppCredentials));
@@ -134,22 +129,47 @@ export interface Installation {
   readonly github: GitHub["Service"];
   /** The App's reads of its installations: its own token, minted on its first call. */
   readonly installations: Installations["Service"];
+  /** The App's JWT, fresh each time: for a read only the App makes, sent as the caller asks. */
+  readonly jwt: Effect.Effect<Redacted.Redacted<string>>;
   readonly http: HttpClient.HttpClient;
 }
+
+/**
+ * The name the App's tokens are kept under: SHA-256 of its id and its private key, in hex. Two
+ * Apps, or one App's two keys, are two names; the key is never one.
+ */
+export const appKeyOf = (appId: number, pem: Redacted.Redacted<string>): Effect.Effect<string> =>
+  Effect.promise(async () => {
+    const bytes = new Uint8Array(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(`${appId}\n${Redacted.value(pem)}`),
+      ),
+    );
+    return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  });
 
 /** What `GitHubAccess` needs, gathered once. */
 export interface GitHubAccessShape {
   /**
    * `f` with installation `id`'s clients: 409 `No GitHub App yet.` before the App exists, the
-   * hosted one or the vault's. Its token is minted on its first call: one request.
+   * hosted one or the vault's. Then one of the caller's `app` allowance (`spendApp`), before the
+   * App is asked anything: past it 429, the limiter down 503. The installation's token is kept
+   * across requests (`InstallationTokens`): minted on its first call, then again near its expiry.
    */
   readonly withInstallation: <A, R>(
     id: number,
     f: (i: Installation) => Effect.Effect<A, ApiError, R>,
-  ) => Effect.Effect<A, ApiError, R>;
+  ) => Effect.Effect<A, ApiError, R | CurrentCaller>;
   /** The client a call as the caller goes through. */
   readonly http: HttpClient.HttpClient;
 }
+
+/** The caller's spend of `app`, and the run it guards: the spend first, in `GitHubAccess.layer`. */
+export type SpendThenRun = <A, R>(
+  spend: Effect.Effect<void, ApiError, CurrentCaller>,
+  run: Effect.Effect<A, ApiError, R>,
+) => Effect.Effect<A, ApiError, R | CurrentCaller>;
 
 export class GitHubAccess extends Context.Service<GitHubAccess, GitHubAccessShape>()(
   "@mergeloop/handlers/GitHubAccess",
@@ -157,66 +177,110 @@ export class GitHubAccess extends Context.Service<GitHubAccess, GitHubAccessShap
   static readonly layer: Layer.Layer<
     GitHubAccess,
     never,
-    AuthConfig | Vault | HttpClient.HttpClient
-  > = Layer.effect(
+    AuthConfig | Vault | HttpClient.HttpClient | Limiter | InstallationTokens
+  > = Layer.suspend(() => GitHubAccess.layerSpending((spend, run) => Effect.andThen(spend, run)));
+
+  /** As `layer`, the spend placed by `order`: the fixtures' wrong one. */
+  static layerSpending(
+    order: SpendThenRun,
+  ): Layer.Layer<
     GitHubAccess,
-    Effect.gen(function* () {
-      const config = yield* AuthConfig;
-      const vault = yield* Vault;
-      const http = yield* HttpClient.HttpClient;
-      /** `app_credentials`: the hosted App, or the one the vault keeps. */
-      const credentials = Option.match(config.hostedApp, {
-        onSome: (app) => Effect.succeed(Option.some(app)),
-        onNone: () =>
-          vault.get(Scope.instance, GITHUB_APP).pipe(
-            Effect.mapError((e) => new Internal({ message: `the vault: ${e._tag}` })),
-            Effect.flatMap((read) =>
-              Option.match(read, {
-                onNone: () => Effect.succeed(Option.none<User.AppCredentials>()),
-                onSome: (r) =>
-                  decodeCredentials(Redacted.value(r.value)).pipe(
-                    Effect.map(Option.some),
-                    // The parse error would quote the JSON, which holds the App's secrets.
-                    Effect.mapError(
-                      () => new Internal({ message: "the stored GitHub App does not parse" }),
+    never,
+    AuthConfig | Vault | HttpClient.HttpClient | Limiter | InstallationTokens
+  > {
+    return Layer.effect(
+      GitHubAccess,
+      Effect.gen(function* () {
+        const config = yield* AuthConfig;
+        const vault = yield* Vault;
+        const http = yield* HttpClient.HttpClient;
+        const limiter = yield* Limiter;
+        const kept = yield* InstallationTokens;
+        const budget = { limiter, publicUrl: config.publicUrl, keyedDigest: vault.keyedDigest };
+        const spend = Effect.flatMap(CurrentCaller, (caller) =>
+          Effect.catch(spendApp(budget, caller, "app"), authError),
+        );
+        /** `app_credentials`: the hosted App, or the one the vault keeps. */
+        const credentials = Option.match(config.hostedApp, {
+          onSome: (app) => Effect.succeed(Option.some(app)),
+          onNone: () =>
+            vault.get(Scope.instance, GITHUB_APP).pipe(
+              Effect.mapError((e) => new Internal({ message: `the vault: ${e._tag}` })),
+              Effect.flatMap((read) =>
+                Option.match(read, {
+                  onNone: () => Effect.succeed(Option.none<User.AppCredentials>()),
+                  onSome: (r) =>
+                    decodeCredentials(Redacted.value(r.value)).pipe(
+                      Effect.map(Option.some),
+                      // The parse error would quote the JSON, which holds the App's secrets.
+                      Effect.mapError(
+                        () => new Internal({ message: "the stored GitHub App does not parse" }),
+                      ),
                     ),
-                  ),
-              }),
+                }),
+              ),
             ),
-          ),
-      });
-      const withInstallation = <A, R>(
-        id: number,
-        f: (i: Installation) => Effect.Effect<A, ApiError, R>,
-      ): Effect.Effect<A, ApiError, R> =>
-        Effect.gen(function* () {
-          const creds = yield* credentials;
-          if (Option.isNone(creds)) return yield* new Conflict({ message: "No GitHub App yet." });
-          const app = App.layer({ appId: creds.value.id, privateKey: creds.value.pem });
-          const clients = Layer.mergeAll(
-            Layer.mergeAll(Client.layer, RepoFiles.layer).pipe(
-              Layer.provide(Tokens.layerMemory(id)),
-            ),
-            Installations.layer,
-          ).pipe(
-            Layer.provideMerge(app),
-            Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
-          );
-          const run = Effect.gen(function* () {
-            const files = yield* RepoFiles;
-            const github = yield* GitHub;
-            const installations = yield* Installations;
-            return yield* f({ id, files, github, installations, http });
-          });
-          return yield* Effect.provide(run, clients).pipe(
-            Effect.catchTag("GitHubFailed", (e) =>
-              Effect.fail(new Internal({ message: `the GitHub App: ${e.reason}` })),
-            ),
-          );
         });
-      return GitHubAccess.of({ withInstallation, http });
-    }),
-  );
+        const withInstallation = <A, R>(
+          id: number,
+          f: (i: Installation) => Effect.Effect<A, ApiError, R>,
+        ): Effect.Effect<A, ApiError, R | CurrentCaller> =>
+          Effect.gen(function* () {
+            const creds = yield* credentials;
+            if (Option.isNone(creds)) return yield* new Conflict({ message: "No GitHub App yet." });
+            const { id: appId, pem } = creds.value;
+            const run = Effect.gen(function* () {
+              // The App's id and key name it, as a digest: a key replaced is a new App, its tokens
+              // apart, and the key itself is never a name.
+              const appKey = yield* appKeyOf(appId, pem);
+              const app = yield* kept.app(
+                appKey,
+                Effect.provide(
+                  App,
+                  App.layer({ appId, privateKey: pem }).pipe(
+                    Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+                  ),
+                  { local: true },
+                ),
+              );
+              const tokens = yield* kept.of(app, appKey, id);
+              const clients = Layer.mergeAll(
+                Layer.mergeAll(Client.layer, RepoFiles.layer).pipe(
+                  Layer.provide(Layer.succeed(Tokens, Tokens.of(tokens))),
+                ),
+                // The App's reads of its installations take the kept tokens too.
+                Installations.layerWith({
+                  ...INSTALLATIONS_DEFAULTS,
+                  tokens: (other) => Effect.map(kept.of(app, appKey, other), Tokens.of),
+                }),
+              ).pipe(
+                Layer.provideMerge(Layer.succeed(App, app)),
+                Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+              );
+              return yield* Effect.provide(
+                Effect.gen(function* () {
+                  const files = yield* RepoFiles;
+                  const github = yield* GitHub;
+                  const installations = yield* Installations;
+                  return yield* f({ id, files, github, installations, jwt: app.jwt, http });
+                }),
+                clients,
+                // Built for installation `id` alone: `local`, so clients an enclosing scope built
+                // for another installation (a `withInstallation` inside another's `f`) are never
+                // taken for these, and none of these outlive this call.
+                { local: true },
+              );
+            }).pipe(
+              Effect.catchTag("GitHubFailed", (e) =>
+                Effect.fail(new Internal({ message: `the GitHub App: ${e.reason}` })),
+              ),
+            );
+            return yield* order(spend, run);
+          });
+        return GitHubAccess.of({ withInstallation, http });
+      }),
+    );
+  }
 }
 
 /** A call as the caller: a refusal is theirs to read, as `as_user` of the Rust says it. */

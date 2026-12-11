@@ -19,6 +19,7 @@ export {
   type InMemorySecretRows,
   makeInMemorySecretRows,
   type ReplaceCiphertextParams,
+  SECRET_ROW_CAPS,
   type SecretCursor,
   type SecretRow,
   SecretRows,

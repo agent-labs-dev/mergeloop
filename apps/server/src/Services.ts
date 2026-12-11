@@ -1,17 +1,20 @@
 // What the Worker's handlers run over, binding by binding: the workspace stores on D1, the vault
 // over them with the deploy's master keys, `Auth` with the setup token and GitHub through `fetch`,
-// the deployment's repo defaults, the model providers (not ported yet: 501), GitHub as the App's
+// the deployment's repo defaults, the model providers through `fetch`, GitHub as the App's
 // installations for the repo routes, and the queue's wake (not ported: the PRs a route labels wait
 // for their webhooks).
 import type { D1Client } from "@effect/sql-d1/D1Client";
 import * as D1 from "@effect/sql-d1/D1Client";
 import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
+import { InstallationTokens } from "@mergeloop/github";
 import {
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
   GitHubAccess,
   InstanceDefaults,
+  type Limiter,
   ModelProviders,
+  Owners,
   PRICE_USD,
   QueueWake,
   Stripe,
@@ -23,7 +26,7 @@ import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Redacted from "effect/Redacted";
@@ -59,6 +62,13 @@ export interface HandlerOptions {
   readonly publicUrl: string;
   /** `MERGELOOP_SECRET_KEY`: the vault's master keys. */
   readonly secretKey: Redacted.Redacted<string>;
+  /**
+   * The limiter (`@mergeloop/auth`'s `Limiter`): the Worker's rate-limit bindings. Required, so
+   * no deployment counts in one isolate's memory by default.
+   */
+  readonly limiter: Layer.Layer<Limiter>;
+  /** How GitHub and the rest are reached: the Worker's `fetch`, or a test's fake. */
+  readonly http?: Layer.Layer<HttpClient.HttpClient>;
 }
 
 /**
@@ -70,15 +80,20 @@ export const handlerServices = (options: HandlerOptions) =>
   Layer.mergeAll(
     Auth.layer,
     InstanceDefaults.layerConfig,
-    ModelProviders.notPorted,
-    GitHubAccess.layer,
+    ModelProviders.layer,
+    // Who may change a workspace: GitHub, asked at each write, through the App's access.
+    Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer)),
     QueueWake.notPorted,
-    // Billing is on where Stripe's bindings are set: the plan reads, Stripe's calls are 501.
+    // Billing is on where Stripe's bindings are set, Stripe called over `fetch`; else off.
     Stripe.layerConfig,
   ).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Seen.layerMemory,
+        // One limiter for the caller's checks and the routes alike.
+        options.limiter,
+        // The isolate's installation tokens: minted once an hour each, not once a request.
+        InstallationTokens.memory(),
         SetupToken.layerConfig,
         // The session names the plan exactly where billing is on, as the Rust's.
         Layer.unwrap(
@@ -89,7 +104,7 @@ export const handlerServices = (options: HandlerOptions) =>
               : AuthConfig.make({ publicUrl: options.publicUrl });
           }),
         ).pipe(Layer.provide(Stripe.layerConfig)),
-        FetchHttpClient.layer,
+        options.http ?? FetchHttpClient.layer,
         // A key that does not parse stops the Worker, as an unset one does. The vault's
         // messages describe the key's shape, never its bytes.
         Layer.catchCause(Vault.layerFromKeys(options.secretKey), (cause) =>

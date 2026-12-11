@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { type GitHubError, GitHubFailed } from "../errors.ts";
+import { part } from "../http/paths.ts";
 import { API, isSuccess, sendText, USER_AGENT } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
 import { withUserTimeout } from "./timeout.ts";
@@ -112,6 +113,10 @@ export const manifest = (publicUrl: string, owner: string): { readonly [k: strin
     actions: "write",
     metadata: "read",
     workflows: "write",
+    // Differs on purpose from the Rust's: whether a member of the account's organization owns
+    // it, which a write across a workspace asks (`@mergeloop/handlers`' `owners.ts`). An
+    // installation made before it keeps the rule before until its owners approve it.
+    members: "read",
   },
 });
 
@@ -191,7 +196,7 @@ export const convertManifest = (
   Effect.gen(function* () {
     const what = "POST /app-manifests/{code}/conversions";
     // The code goes in the path: one segment of it, whatever the callback carried.
-    const url = `${API}/app-manifests/${encodeURIComponent(code)}/conversions`;
+    const url = `${API}/app-manifests/${yield* part(code, "the manifest's code")}/conversions`;
     const request = HttpClientRequest.post(url).pipe(
       HttpClientRequest.setHeaders({
         accept: "application/vnd.github+json",

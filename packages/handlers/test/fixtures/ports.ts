@@ -12,7 +12,14 @@ import { CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
 import { type Files, NotMergeLoops } from "@mergeloop/github";
 import type { StoreError } from "@mergeloop/store/errors";
-import { apiKeySecret, Scope, Vault, type VaultShape } from "@mergeloop/vault";
+import {
+  apiKeySecret,
+  CHATGPT_DEVICE_LOGIN,
+  CHATGPT_LOGIN,
+  Scope,
+  Vault,
+  type VaultShape,
+} from "@mergeloop/vault";
 import { History, Workspaces } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -38,9 +45,12 @@ import { workspace } from "../../src/common.ts";
 import {
   AuthLive,
   BillingLive,
+  type DeviceLogin,
   type GROUPS,
+  type KeyCheck,
   ModelProviders,
   OAuthLive,
+  ProviderFailed,
   QueueLive,
   ReposLive,
   ReviewSettingsLive,
@@ -53,6 +63,7 @@ import { GitHubAccess, type Installation } from "../../src/repoGitHub.ts";
 import { installationToken } from "../fakeGitHub.ts";
 import { headersOf, TOKENS } from "../routes.ts";
 import { REPOS } from "../seed.ts";
+import { ProviderHttp } from "../support.ts";
 
 type Group = (typeof GROUPS)[number];
 
@@ -94,6 +105,8 @@ const EVERY_REPO = Object.values(REPOS).map((r) => r.name);
 /** A caller who is everyone: a user of every workspace, who reads every repo. */
 const everyone = {
   _tag: "User",
+  // Who the limiter counts them as: the walk's user.
+  signedIn: { login: "ada" },
   workspace: (id: number) => Effect.succeed(id),
   workspaceRepos: (id: number) =>
     Effect.succeed([
@@ -194,7 +207,9 @@ export const writesBeforeTheProviderCheck = settingsWith(
       Effect.gen(function* () {
         const id = yield* workspace(r.params.id);
         yield* vault.set(Scope.installation(id), secretOf(r), r.payload.value);
-        const check = yield* providers.checkApiKey("anthropic", Redacted.make(r.payload.value));
+        const check = yield* providers
+          .checkApiKey("anthropic", Redacted.make(r.payload.value))
+          .pipe(Effect.mapError((e) => new BadGateway({ message: e.message })));
         if (check._tag === "Invalid") return yield* new Unprocessable({ message: check.why });
         return yield* (real.settings as SetApiKey)(r);
       }),
@@ -702,3 +717,206 @@ export const adminFromCache = Layer.effect(
     } as never;
   }),
 ).pipe(Layer.provide(ReposLive)) as unknown as Layer.Layer<never, never, never>;
+
+// Four wrong ways to call a model provider, each answering every status the walk's plain routes
+// expect: one passes the provider's error body to the caller; one takes a provider down for a
+// key refused; one keeps a finished sign-in's login in the sign-in first and copies it, so a cut
+// and a repeat copy it twice, over the job's refresh. (The fourth, storing the key before the
+// provider answered, is `writesBeforeTheProviderCheck` above.)
+
+/** The real settings port over `providers` in place of the deployment's. */
+const settingsOverProviders = (
+  providers: Layer.Layer<ModelProviders, never, ProviderHttp | ModelProviders>,
+) => SettingsLive.pipe(Layer.provide(providers)) as unknown as Layer.Layer<never, never, never>;
+
+/** Checks a key with the Rust's request, and passes the provider's body on as its words. */
+export const passesTheProviderBody = settingsOverProviders(
+  Layer.effect(
+    ModelProviders,
+    Effect.gen(function* () {
+      const client = yield* ProviderHttp;
+      const real = yield* ModelProviders;
+      return ModelProviders.of({
+        ...real,
+        checkApiKey: (_provider, key) =>
+          client
+            .execute(
+              HttpClientRequest.get("https://api.anthropic.com/v1/models?limit=1", {
+                headers: { "x-api-key": Redacted.value(key), "anthropic-version": "2023-06-01" },
+              }),
+            )
+            .pipe(
+              Effect.timeout("15 seconds"),
+              Effect.flatMap((res) =>
+                Effect.map(res.text, (text): KeyCheck | ProviderFailed =>
+                  res.status < 300
+                    ? { _tag: "Valid" }
+                    : res.status === 401 || res.status === 403
+                      ? { _tag: "Invalid", why: text }
+                      : new ProviderFailed({ message: text }),
+                ),
+              ),
+              Effect.catch((e) =>
+                Effect.succeed(new ProviderFailed({ message: String((e as Error).message) })),
+              ),
+              Effect.flatMap((r) =>
+                r instanceof ProviderFailed ? Effect.fail(r) : Effect.succeed(r),
+              ),
+            ),
+      });
+    }),
+  ),
+);
+
+/** Takes any failure to check a key for the provider refusing it. */
+export const downIsInvalid = settingsOverProviders(
+  Layer.effect(
+    ModelProviders,
+    Effect.map(ModelProviders, (real) =>
+      ModelProviders.of({
+        ...real,
+        checkApiKey: (provider, key) =>
+          real
+            .checkApiKey(provider, key)
+            .pipe(
+              Effect.catchTag("ProviderFailed", (e) =>
+                Effect.succeed({ _tag: "Invalid", why: e.message } as KeyCheck),
+              ),
+            ),
+      }),
+    ),
+  ),
+);
+
+type Poll = (r: {
+  readonly params: { readonly id: number };
+}) => Effect.Effect<unknown, unknown, CurrentCaller>;
+
+/**
+ * Keeps a finished sign-in's login in the sign-in before it copies it to the login, so either
+ * write can be cut; a poll that finds a login kept so copies it again.
+ */
+export const storesLoginTwice = Layer.effect(
+  SettingsHandlers,
+  Effect.gen(function* () {
+    const real = (yield* SettingsHandlers) as unknown as Record<"settings", Poll>;
+    const vault = yield* Vault;
+    const providers = yield* ModelProviders;
+    const pollChatgptLogin: Poll = (r) =>
+      Effect.gen(function* () {
+        const id = yield* workspace(r.params.id);
+        const scope = Scope.installation(id);
+        const read = yield* vault.get(scope, CHATGPT_DEVICE_LOGIN);
+        if (Option.isNone(read)) return yield* new Conflict({ message: "no ChatGPT sign-in" });
+        const device = JSON.parse(Redacted.value(read.value.value)) as DeviceLogin & {
+          staged?: { json: string; hint: string };
+        };
+        let staged = device.staged;
+        if (staged === undefined) {
+          const polled = yield* providers.pollChatGpt(device);
+          if (polled._tag !== "Entered") return yield* real.settings(r);
+          const login = yield* providers.exchangeChatGpt(polled.grant);
+          staged = { json: Redacted.value(login.json), hint: login.hint };
+          yield* vault.setWithHint(
+            scope,
+            CHATGPT_DEVICE_LOGIN,
+            Redacted.make(JSON.stringify({ ...device, staged })),
+            device.user_code,
+          );
+        }
+        yield* vault.setWithHint(scope, CHATGPT_LOGIN, Redacted.make(staged.json), staged.hint);
+        yield* vault.delete(scope, CHATGPT_DEVICE_LOGIN);
+        return yield* real.settings(r);
+      }).pipe(
+        Effect.catch((e) =>
+          e instanceof ProviderFailed
+            ? Effect.andThen(
+                vault.delete(Scope.installation(r.params.id), CHATGPT_DEVICE_LOGIN),
+                Effect.fail(new Unprocessable({ message: e.message })),
+              )
+            : Effect.fail(e),
+        ),
+      ) as ReturnType<Poll>;
+    return { ...real, pollChatgptLogin } as never;
+  }),
+).pipe(Layer.provide(SettingsLive)) as unknown as Layer.Layer<never, never, never>;
+
+// Three wrong ways to run the sign-in, each wrong in one rule the review's round changed, and each
+// answering every status the walk expects: one removes whatever sign-in is there when OpenAI says
+// no; one writes the login and removes the sign-in whatever is there, as the Rust's does; one
+// keeps a client gone from stopping the whole poll, its first ask to OpenAI and its view too.
+// `fixtures.test.ts` runs `signIn.ts`'s tests over each: each fails those it names.
+
+/** The real settings port over a vault `wrong` makes of the deployment's. */
+const settingsOverVault = (wrong: (v: VaultShape) => VaultShape) =>
+  SettingsLive.pipe(
+    Layer.provide(Layer.effect(Vault, Effect.map(Vault, wrong))),
+  ) as unknown as Layer.Layer<never, never, never>;
+
+/** A refusal removes the sign-in it read, as the Rust's does, instead of ending it in place. */
+export const forgetsOnRefusal = settingsOverVault((v) => ({
+  ...v,
+  setWithHintReplacing: (scope, name, value, hint, replaced) =>
+    name === CHATGPT_DEVICE_LOGIN && replaced.name === CHATGPT_DEVICE_LOGIN
+      ? v.deleteIf(scope, name, replaced.version)
+      : v.setWithHintReplacing(scope, name, value, hint, replaced),
+}));
+
+/** A write over the sign-in that finds it changed gives up, without a second look. */
+export const looksOnce = settingsOverVault((v) => {
+  let missed = false;
+  return {
+    ...v,
+    setWithHintReplacing: (scope, name, value, hint, replaced) =>
+      Effect.map(v.setWithHintReplacing(scope, name, value, hint, replaced), (written) => {
+        missed = !written;
+        return written;
+      }),
+    get: (scope, name) =>
+      name === CHATGPT_DEVICE_LOGIN && missed
+        ? Effect.sync(() => {
+            missed = false;
+            return Option.none();
+          })
+        : v.get(scope, name),
+  };
+});
+
+/** The login written, and the sign-in removed, whatever is there: the Rust's two writes. */
+export const signsInWhateverIsThere = settingsOverVault((v) => ({
+  ...v,
+  setWithHintReplacing: (scope, name, value, hint, replaced) =>
+    Effect.as(
+      Effect.andThen(v.setWithHint(scope, name, value, hint), v.delete(scope, replaced.name)),
+      true,
+    ),
+}));
+
+/** A 429 to a poll is not yet, and nothing more: the client is not asked to wait longer. */
+export const noSlowerOn429 = settingsOverProviders(
+  Layer.effect(
+    ModelProviders,
+    Effect.map(ModelProviders, (real) =>
+      ModelProviders.of({
+        ...real,
+        pollChatGpt: (device) =>
+          Effect.map(real.pollChatGpt(device), (p) =>
+            p._tag === "Pending" ? { ...p, limited: false } : p,
+          ),
+      }),
+    ),
+  ),
+);
+
+/** A poll a client gone cannot stop from its first ask to OpenAI on. */
+export const holdsTheWholePoll = settingsOverProviders(
+  Layer.effect(
+    ModelProviders,
+    Effect.map(ModelProviders, (real) =>
+      ModelProviders.of({
+        ...real,
+        pollChatGpt: (device) => Effect.uninterruptible(real.pollChatGpt(device)),
+      }),
+    ),
+  ),
+);

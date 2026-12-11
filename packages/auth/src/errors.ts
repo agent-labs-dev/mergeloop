@@ -8,10 +8,14 @@ import type { VaultError } from "@mergeloop/vault";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
-/** `ApiError::Status`: a status and a message for the user, the body as plain text. */
+/**
+ * `ApiError::Status`: a status and a message for the user, the body as plain text; for a 429 or a
+ * 503, how long until the caller may ask again, in `Retry-After`.
+ */
 export class AuthRefused extends Schema.TaggedError<AuthRefused>()("AuthRefused", {
   status: Schema.Number,
   message: Schema.String,
+  retryAfterSecs: Schema.optional(Schema.Number),
 }) {}
 
 /** `ApiError::GitHubLimited`: GitHub's rate limit is used up until `until`. A 503. */
@@ -26,8 +30,10 @@ export class AuthInternal extends Schema.TaggedError<AuthInternal>()("AuthIntern
 
 export type AuthError = AuthRefused | AuthLimited | AuthInternal;
 
-export const refused = (status: number, message: string): AuthRefused =>
-  new AuthRefused({ status, message });
+export const refused = (status: number, message: string, retryAfterSecs?: number): AuthRefused =>
+  new AuthRefused(
+    retryAfterSecs === undefined ? { status, message } : { status, message, retryAfterSecs },
+  );
 
 /** What a store, the vault or GitHub failing is to a request: `From<anyhow::Error> for ApiError`. */
 export const internal = (

@@ -2,7 +2,7 @@
 // public repos. Ported from `BillingStore` in `crates/store/src/billing.rs`. Times are unix
 // milliseconds here, seconds in Postgres.
 
-import { type StoreError, wrap } from "@mergeloop/store/errors";
+import { StoreError, wrap } from "@mergeloop/store/errors";
 import { naturals, option } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -12,6 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
 import { recordFits } from "./internal.ts";
 import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
+import type { SeatSyncHold } from "./StripeLedger.ts";
 import { type Page, pageSize } from "./Workspaces.ts";
 
 /** A workspace's Stripe subscription, as Stripe last told. */
@@ -24,6 +25,17 @@ export interface Subscription {
   readonly quantity: number;
   readonly trialEnd: Option.Option<number>;
 }
+
+/** The longest key a fair-use count may name. */
+export const MAX_KEY = 200;
+
+/** A key as a count names it: visible ASCII, at most `MAX_KEY` characters. */
+const plainKey = (key: string) =>
+  /^[\x21-\x7e]{1,200}$/.test(key)
+    ? Effect.void
+    : Effect.fail(
+        new StoreError({ message: "a fair-use key is visible ASCII, at most 200 characters" }),
+      );
 
 /** `pr` for a PR that joined a queue, `job` for a job. */
 export type FairUse = "pr" | "job";
@@ -68,6 +80,27 @@ export class Billing extends Context.Service<
       installationId: number,
       quantity: number,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * Saves `s` as the workspace's subscription only in place of the one read, `expected` (its
+     * Stripe id; `None`: none stored), and only while `hold`, if given, still holds the seat
+     * sync: one statement. Whether it was written.
+     */
+    readonly replaceSubscription: (
+      installationId: number,
+      s: Subscription,
+      expected: Option.Option<string>,
+      hold?: SeatSyncHold,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Sets the quantity of the workspace's subscription `subscription`, only while it is still the
+     * one stored and `hold` holds the seat sync: one statement. Whether it was written.
+     */
+    readonly setQuantityOf: (
+      installationId: number,
+      subscription: string,
+      quantity: number,
+      hold: SeatSyncHold,
+    ) => Effect.Effect<boolean, StoreError>;
     /** Gives `login` a seat: whether they had none. */
     readonly addSeat: (
       installationId: number,
@@ -95,6 +128,8 @@ export class Billing extends Context.Service<
       limit: number,
       after: Option.Option<number>,
     ) => Effect.Effect<Page<Unsynced, number>, StoreError>;
+    /** How many live subscriptions' quantity is not their seats: one statement. */
+    readonly unsyncedCount: Effect.Effect<number, StoreError>;
     readonly recordFairUse: (
       installationId: number,
       kind: FairUse,
@@ -106,6 +141,22 @@ export class Billing extends Context.Service<
       kind: FairUse,
       at: number,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * Counts one use of `kind` named `key` at `at`, unless that key is counted already: one
+     * statement. Whether it counted now.
+     */
+    readonly countOnce: (
+      installationId: number,
+      kind: FairUse,
+      key: string,
+      at: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Takes back the use of `kind` named `key`: one statement. Whether there was one. */
+    readonly uncount: (
+      installationId: number,
+      kind: FairUse,
+      key: string,
+    ) => Effect.Effect<boolean, StoreError>;
     /** How many of `kind` the workspace recorded since `since`, inclusive. */
     readonly fairUseSince: (
       installationId: number,
@@ -151,6 +202,50 @@ export class Billing extends Context.Service<
             yield* naturals({ installationId, quantity });
             yield* sql`UPDATE billing SET quantity = ${quantity}
               WHERE installation_id = ${installationId}`;
+          }).pipe(wrap("save quantity")),
+        replaceSubscription: (installationId, s, expected, hold) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, quantity: s.quantity });
+            if (Option.isSome(s.trialEnd)) yield* naturals({ trialEnd: s.trialEnd.value });
+            yield* recordFits("billing", {
+              stripe_customer: s.customer,
+              stripe_subscription: s.id,
+              stripe_item: s.item,
+              status: s.status,
+            });
+            const held =
+              hold === undefined
+                ? sql`1 = 1`
+                : sql`EXISTS (SELECT 1 FROM seat_sync_runs WHERE id = 1
+                    AND holder = ${hold.holder} AND held_until > ${hold.now})`;
+            const over = Option.match(expected, {
+              onNone: () => sql`0`,
+              onSome: (id) => sql`billing.stripe_subscription = ${id}`,
+            });
+            const rows = yield* sql<{ installation_id: number }>`INSERT INTO billing
+                (installation_id, stripe_customer, stripe_subscription, stripe_item, status,
+                 quantity, trial_end)
+              SELECT ${installationId}, ${s.customer}, ${s.id}, ${s.item}, ${s.status},
+                ${s.quantity}, ${Option.getOrNull(s.trialEnd)}
+              WHERE ${held}
+              ON CONFLICT (installation_id) DO UPDATE SET stripe_customer = excluded.stripe_customer,
+                stripe_subscription = excluded.stripe_subscription,
+                stripe_item = excluded.stripe_item, status = excluded.status,
+                quantity = excluded.quantity, trial_end = excluded.trial_end
+              WHERE ${over}
+              RETURNING installation_id`;
+            return rows.length === 1;
+          }).pipe(wrap("replace subscription")),
+        setQuantityOf: (installationId, subscription, quantity, hold) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, quantity });
+            const rows = yield* sql<{ installation_id: number }>`UPDATE billing
+              SET quantity = ${quantity}
+              WHERE installation_id = ${installationId} AND stripe_subscription = ${subscription}
+                AND EXISTS (SELECT 1 FROM seat_sync_runs WHERE id = 1
+                  AND holder = ${hold.holder} AND held_until > ${hold.now})
+              RETURNING installation_id`;
+            return rows.length === 1;
           }).pipe(wrap("save quantity")),
         addSeat: (installationId, login, at) =>
           Effect.gen(function* () {
@@ -215,6 +310,14 @@ export class Billing extends Context.Service<
                   : Option.none(),
             };
           }).pipe(wrap("read unsynced subscriptions")),
+        unsyncedCount: sql<{ n: number }>`SELECT count(*) AS n FROM (SELECT b.installation_id
+            FROM billing b LEFT JOIN seats s USING (installation_id)
+            WHERE b.status IN ('trialing', 'active', 'past_due')
+            GROUP BY b.installation_id
+            HAVING max(count(s.login), 1) <> b.quantity)`.pipe(
+          Effect.map((rows) => rows[0]?.n ?? 0),
+          wrap("count unsynced subscriptions"),
+        ),
         recordFairUse: (installationId, kind, at) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, at });
@@ -229,6 +332,24 @@ export class Billing extends Context.Service<
             Effect.asVoid,
             wrap("unrecord fair use"),
           ),
+        countOnce: (installationId, kind, key, at) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, at });
+            yield* plainKey(key);
+            const rows = yield* sql<{ one: number }>`INSERT OR IGNORE INTO fair_use
+              (installation_id, kind, at, key) VALUES (${installationId}, ${kind}, ${at}, ${key})
+              RETURNING 1 AS one`;
+            return rows.length === 1;
+          }).pipe(wrap("count fair use once")),
+        uncount: (installationId, kind, key) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId });
+            yield* plainKey(key);
+            const rows = yield* sql<{ one: number }>`DELETE FROM fair_use
+              WHERE installation_id = ${installationId} AND kind = ${kind} AND key = ${key}
+              RETURNING 1 AS one`;
+            return rows.length === 1;
+          }).pipe(wrap("uncount fair use")),
         fairUseSince: (installationId, kind, since) =>
           sql<{ n: number }>`SELECT count(*) AS n FROM fair_use
             WHERE installation_id = ${installationId} AND kind = ${kind} AND at >= ${since}`.pipe(

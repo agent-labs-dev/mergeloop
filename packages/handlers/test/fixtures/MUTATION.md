@@ -518,3 +518,850 @@ which the check guarantees are the same.
 | I11 | handlers: repoGitHub.ts   | GitHub's word in the 409                 | guards: a push GitHub refuses ... not in its words; walk                                           |
 | I12 | handlers: repoSettings.ts | the skill's step named as the settings'  | walk: "settings.updateRepo/skillFails"                                                             |
 | I13 | handlers: repos.ts        | the asked name written                   | **survived**; repos: set_repo writes a renamed repo's row under the name GitHub gives it now       |
+
+## The model providers: the key check and ChatGPT's device sign-in
+
+`/tmp/providers-author/mutate.py`: each mutant alone, `vitest run --bail 1` over
+`providers.test.ts`, `providerRoutes.test.ts`, `walk.test.ts`, `fixtures.test.ts`,
+`settings.test.ts` and `rust.test.ts`, the first failing test named, the source restored.
+
+61 mutants: 58 killed, 2 equivalent (below), 1 control. The first run left 11 survivors besides
+the control. Each was a missing test until shown otherwise, and nine got one and were killed on the
+rerun: P24, W15, W16 and W17 (new Rust fixture cases), W1, W2 and W7 (`providers.test.ts`), S3
+(`beforeAnswer` on the fake: another tab's login lands before this tab's exchange is refused), and
+S4 (a poll at the very second the code expires, still within the interval). S4 first looked
+equivalent, since the provider checks expiry too, but a pending poll two seconds before expiry puts
+the next ask past it, and the mutant answered the view there. Two mutants were redone before the
+rerun: P27's pattern had stopped matching, and S9's first form was a syntax error, so its kill
+proved nothing; it is now `Effect.interruptible(`.
+
+| ID  | File            | Mutant                                       | Killed by                                                                                                               |
+| --- | --------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| P1  | Providers.ts    | Anthropic's check without ?limit=1           | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| P2  | Providers.ts    | another anthropic-version                    | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| P3  | Providers.ts    | OpenAI's key as x-api-key                    | providers: 1. the same requests as the Rust's > check openai: taken                                                     |
+| P4  | Providers.ts    | only 200 takes a key                         | providers: 1. the same requests as the Rust's > check anthropic: taken, any body                                        |
+| P5  | Providers.ts    | a 403 is no refusal                          | providers: 1. the same requests as the Rust's > check anthropic: refused 403                                            |
+| P6  | Providers.ts    | the key's message not cut                    | providers: 1. the same requests as the Rust's > check openai: refused, the message echoing the key                      |
+| P7  | Providers.ts    | another word for no message                  | providers: 1. the same requests as the Rust's > check anthropic: refused, no JSON                                       |
+| P8  | Providers.ts    | any key sent                                 | providers: 3. the provider down is not the provider saying no > a 401 and a 403 are the provider saying no; a key no …  |
+| P9  | Providers.ts    | another default interval                     | providers: 1. the same requests as the Rust's > start: no interval                                                      |
+| P10 | Providers.ts    | the interval not trimmed                     | providers: 1. the same requests as the Rust's > start: usercode, padded interval                                        |
+| P11 | Providers.ts    | both codes taken                             | providers: 1. the same requests as the Rust's > start: both codes                                                       |
+| P12 | Providers.ts    | a code a second shorter                      | providers: 1. the same requests as the Rust's > start: a code                                                           |
+| P13 | Providers.ts    | expired a second late                        | providers: 5. polling is bounded and honest about time > an expired sign-in is told so, and nothing is asked            |
+| P14 | Providers.ts    | a 404 not pending                            | providers: 1. the same requests as the Rust's > poll: pending 404                                                       |
+| P15 | Providers.ts    | a 429 no slow-down                           | providers: 1. the same requests as the Rust's > poll: limited 429                                                       |
+| P16 | Providers.ts    | the code's 5xx ends the sign-in              | providers: 4. a poll says whether OpenAI decided anything > the code's poll down: transient { modes: [Object] }         |
+| P17 | Providers.ts    | the exchange's 429 ends the sign-in          | providers: 4. a poll says whether OpenAI decided anything > the exchange limited: transient { signIn: 'entered', …(1) } |
+| P18 | Providers.ts    | another redirect_uri                         | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P19 | Providers.ts    | the exchange's code not cut                  | providers: 1. the same requests as the Rust's > poll: token refused, echoing the grant                                  |
+| P20 | Providers.ts    | the account from the access token first      | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P21 | Providers.ts    | no email as empty                            | providers: 1. the same requests as the Rust's > poll: done, no ID token                                                 |
+| P22 | Providers.ts    | the hint the account                         | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P23 | Providers.ts    | padding not stripped                         | providers: 1. the same requests as the Rust's > poll: access token's payload padded                                     |
+| P24 | Providers.ts    | a refresh token of another type let through  | providers: 1. the same requests as the Rust's > poll: refresh token not a string                                        |
+| P25 | Providers.ts    | a timeout not said                           | providers: 3. the provider down is not the provider saying no > no answer in 15 seconds: a failure, never `Invalid`     |
+| P26 | Providers.ts    | a bad ID token passed over                   | providers: 1. the same requests as the Rust's > poll: id token not a JWT                                                |
+| P27 | Providers.ts    | unreached is a refusal                       | providers: 4. a poll says whether OpenAI decided anything > the code's poll lost: transient { modes: [Object] }         |
+| W1  | providerWire.ts | no host check                                | providers: 9. only the hosts it must > a request off the list dies before the client sees it                            |
+| W2  | providerWire.ts | fetch follows redirects                      | providers: 9. only the hosts it must > fetch is told never to follow a redirect                                         |
+| W3  | providerWire.ts | trace headers sent                           | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| W4  | providerWire.ts | headers in spans                             | providers: 2. a key or token never leaves > no span holds a key, a device's id or a token, whatever headers tracing a…  |
+| W5  | providerWire.ts | a 30s timeout                                | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| W6  | providerWire.ts | no cap on the body                           | providers: 3. the provider down is not the provider saying no > a body past the cap reads as one that does not parse    |
+| W7  | providerWire.ts | a body not UTF-8 read anyway                 | providers: 3. the provider down is not the provider saying no > a body not UTF-8 reads as one that does not parse       |
+| W8  | providerWire.ts | JSON keys unsorted                           | **equivalent** (below)                                                                                                  |
+| W9  | providerWire.ts | no accept header                             | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| W10 | providerWire.ts | an unknown status unnamed                    | providers: 1. the same requests as the Rust's > check anthropic: 599                                                    |
+| W11 | providerWire.ts | runs of 7 cut                                | providers: 2. a key or token never leaves > a cut leaves no six characters of a secret, and keeps the message within …  |
+| W12 | providerWire.ts | the message not cut to length                | providers: 2. a key or token never leaves > a cut leaves no six characters of a secret, and keeps the message within …  |
+| W13 | providerWire.ts | no plus in a u64                             | providers: 1. the same requests as the Rust's > start: interval with a plus                                             |
+| W14 | providerWire.ts | no u64 bound                                 | providers: 1. the same requests as the Rust's > start: interval past u64                                                |
+| W15 | providerWire.ts | base64 not canonical                         | providers: 1. the same requests as the Rust's > poll: access token's last symbol with bits past its bytes               |
+| W16 | providerWire.ts | JavaScript's trim                            | providers: 1. the same requests as the Rust's > start: interval after a next-line                                       |
+| W17 | providerWire.ts | as_u64 by value                              | providers: 1. the same requests as the Rust's > poll: expiry written as a fraction                                      |
+| W18 | providerWire.ts | base64 of any alphabet                       | providers: 1. the same requests as the Rust's > poll: access token's payload not base64                                 |
+| W19 | providerWire.ts | a missing field not null                     | **equivalent** (below)                                                                                                  |
+| S1  | settings.ts     | no finished check first                      | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S2  | settings.ts     | a login of the very start not finished       | providerRoutes: 4. the routes that call a provider, cut between any two calls > leave, once sent again, one login or …  |
+| S3  | settings.ts     | no finished check after a refusal            | providerRoutes: 4. two tabs, a client gone > the exchange refused once another tab stored the login: this tab is told…  |
+| S4  | settings.ts     | expired a second late                        | providerRoutes: 5. expiry before the interval > asked at the very second the code expires, within the interval: expired |
+| S5  | settings.ts     | no interval                                  | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S6  | settings.ts     | pending keeps no next ask                    | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S7  | settings.ts     | slow-down keeps the interval                 | providerRoutes: 5. the interval, on the request's one clock > slowed down: the next ask waits the longer interval       |
+| S8  | settings.ts     | down ends the sign-in                        | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S9  | settings.ts     | a client gone stops the exchange             | providerRoutes: 4. two tabs, a client gone > a client gone during the exchange: the tokens OpenAI issued are still st…  |
+| S10 | settings.ts     | the sign-in removed before the login written | settings: a write is one store call, repeatable > the two writes of a poll and of a removal, as their handlers say      |
+| S11 | settings.ts     | the finished sign-in kept                    | settings: a write is one store call, repeatable > the two writes of a poll and of a removal, as their handlers say      |
+| S12 | settings.ts     | an expired sign-in kept                      | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S13 | settings.ts     | the interval a second long                   | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S14 | settings.ts     | slow-down's next ask at the old interval     | providerRoutes: 5. the interval, on the request's one clock > slowed down: the next ask waits the longer interval       |
+| C0  | settings.ts     | control: a no-op                             | control: survives by construction                                                                                       |
+
+Equivalent:
+
+- W8 (`withJson` sends keys in the order given, not sorted): both callers build their bodies with
+  keys already in order (`client_id`; `device_auth_id`, `user_code`), so every byte sent is the
+  same. The sort stays because serde_json without `preserve_order` sorts, and a new body must too.
+- W19 (`at` without its early `return null` for an absent key): the next step's object check
+  returns `null` for `undefined`, and the last step's `cur ?? null` does, so every path gives
+  `null` either way.
+
+## The model providers, round 2: a sign-in finished by its own code, written over what it read
+
+41 mutants (`/tmp/providers-author-r2/mutate2.py`), each alone, against the handlers suites that
+guard the change (`providers`, `signIn`, `settings`, `providerRoutes`, `rust`, `walk`, `fixtures`),
+and the vault's and the workspace's suites for the vault's two new writes. 36 killed at once, 4
+survived, and the control C0 survived by construction.
+
+| id  | file            | mutant                                          | killed by                                                                                            |
+| --- | --------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| R1  | providerWire.ts | any scheme on the list                          | providers: 9. only the hosts it must > plain http is off the list                                    |
+| R2  | providerWire.ts | a user in the URL let through                   | providers: 9. only the hosts it must > a user alone is off the list                                  |
+| R3  | providerWire.ts | a password in the URL let through               | providers: 9. only the hosts it must > a password alone is off the list (added)                      |
+| R4  | providerWire.ts | any port                                        | providers: 9. only the hosts it must > another port is off the list                                  |
+| R5  | providerWire.ts | a trailing dot let through                      | providers: 9. only the hosts it must > a trailing dot is off the list                                |
+| R6  | providerWire.ts | a malformed URL throws                          | providers: 9. only the hosts it must > not a URL is off the list                                     |
+| R7  | providerWire.ts | a span of each request                          | providers: 1. the same requests as the Rust's > check anthropic: taken                               |
+| R8  | providerWire.ts | a byte-order mark dropped                       | providers: 1. the same requests as the Rust's > start: a byte-order mark before the answer           |
+| R9  | providerWire.ts | an interval past 2^53 - 1 read                  | providers: 1. the same requests as the Rust's > start: interval u64's most                           |
+| R10 | providerWire.ts | any code passed on                              | providers: 1. the same requests as the Rust's > poll: token refused, echoing the grant               |
+| R11 | providerWire.ts | no code passed on                               | providers: 1. the same requests as the Rust's > check anthropic: refused, as Anthropic answers       |
+| R12 | Providers.ts    | an expiry past 2^53 - 1 read                    | providers: 1. the same requests as the Rust's > poll: expiry 2^53                                    |
+| R13 | Providers.ts    | base64 of a lone symbol's length                | providers: 1. the same requests as the Rust's > poll: access token's payload a lone symbol long      |
+| R14 | Providers.ts    | no key length cap                               | providers: 3. > a key no provider issues is refused unsent                                           |
+| R15 | Providers.ts    | control characters in a key                     | providers: 3. > a key no provider issues is refused unsent                                           |
+| R16 | Providers.ts    | Anthropic's error type not read                 | providers: 1. the same requests as the Rust's > check anthropic: refused, as Anthropic answers       |
+| R17 | Providers.ts    | no interval floor                               | providers: 1. the same requests as the Rust's > start: interval zero                                 |
+| R18 | Providers.ts    | no interval ceiling                             | providers: 1. the same requests as the Rust's > start: interval 61                                   |
+| R19 | Providers.ts    | a 429 to the poll ends the sign-in              | providers: 1. the same requests as the Rust's > poll: limited 429                                    |
+| R20 | Providers.ts    | the exchange's 429 ends the sign-in             | providers: 4. a poll says whether OpenAI decided anything > the exchange limited: transient          |
+| R21 | Providers.ts    | an id token not a string let through            | providers: 1. the same requests as the Rust's > poll: id token not a string                          |
+| R22 | Providers.ts    | a request off the list transient                | **removed** (below)                                                                                  |
+| R23 | settings.ts     | the poll removes whatever sign-in is there      | settings: the settings refusals, as the Rust's > a poll OpenAI refuses ends the sign-in              |
+| R24 | settings.ts     | the login written whatever is there             | signIn: a poll changes or removes only the sign-in it read > exchanged while another tab signed out  |
+| R25 | settings.ts     | a client gone does not stop the first ask       | signIn: a client gone stops all but the exchange and its write > gone while OpenAI has yet to answer |
+| R26 | settings.ts     | a client gone stops the exchange                | providerRoutes: 4. two tabs, a client gone > a client gone during the exchange                       |
+| R27 | settings.ts     | any stored page linked                          | signIn: what a stored sign-in says > a page off OpenAI's sign-in is not linked                       |
+| R28 | settings.ts     | a lookalike host linked                         | signIn: what a stored sign-in says > a page off OpenAI's sign-in is not linked                       |
+| R29 | settings.ts     | the device's id as its hint                     | signIn: what a stored sign-in says > a started sign-in's hint is its code                            |
+| R30 | settings.ts     | the parse error quoting the row                 | **equivalent** (below)                                                                               |
+| R31 | settings.ts     | a sign-in gone by the write: answered as stored | signIn: a poll changes or removes only the sign-in it read > exchanged while another tab signed out  |
+| R32 | settings.ts     | no log of a login added                         | signIn: what a stored sign-in says > a login stored is logged, without its tokens                    |
+| R33 | settings.ts     | expired a second late                           | **removed** (below)                                                                                  |
+| R34 | settings.ts     | OpenAI down ends the sign-in                    | fixtures: the caller walk, with auth's port swapped > rejects a port that does nothing               |
+| R35 | vault memory    | deleteIf of any nonce                           | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R36 | vault memory    | putReplacing of any nonce                       | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R37 | vault memory    | putReplacing keeps the replaced                 | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R38 | Secrets.ts (D1) | deleteIf of any nonce                           | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| R39 | Secrets.ts (D1) | putReplacing writes over any nonce              | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| R40 | Secrets.ts (D1) | putReplacing deletes any nonce                  | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| C0  | settings.ts     | control: a no-op                                | control: survives by construction                                                                    |
+
+Survivors:
+
+- R3: the off-list cases had a user and a password, and a user alone, but no password alone. Added.
+- R22: every request is to a fixed host on the list, so no route can meet `send`'s refusal of one
+  off it, and whether `unreached` called it transient was untestable through a route. The special
+  case is removed; `send`'s refusal stays, tested on its own (R1-R6).
+- R33: `pollChatgptLogin` checked expiry, and so does `pollChatGpt` before it asks, as the Rust's
+  `poll` does; the route's check, which the Rust lacks, could not differ in what a route did. It is
+  removed: past expiry, the provider fails unasked, and the route removes the sign-in read, 422.
+- R30 (the review's M37): Effect 4.2.1's `SchemaError` quotes no input, not for JSON that does
+  not parse, a key missing, nor a value of the wrong type; even `JSON.stringify` of the error holds
+  none of it (probed with a planted device id in seven row shapes). The test now plants two shapes,
+  cut short and short of a field, and stays as a tripwire for an Effect that starts quoting.
+
+Wrong implementations, each wrong in one rule this round changed, in `fixtures/ports.ts` and run
+by `fixtures.test.ts` against the sign-in tests of the rule they break:
+
+- `forgetsWhateverIsThere` (`deleteIf` as a plain delete): fails "denied, while another tab
+  started a sign-in: the new one is kept".
+- `signsInWhateverIsThere` (`setWithHintReplacing` as a write and a delete): fails "the code
+  exchanged while another tab signed out" and "the code exchanged while another tab started
+  again".
+- `holdsTheWholePoll` (the first ask uninterruptible too): fails "gone while OpenAI has yet to
+  answer whether the code was entered: stops at once".
+- `storesLoginTwice`, from round 1, now also fails the walk (8 vault calls, past 6).
+
+The review's wrong implementations:
+
+- W2 (redacts the raw key, not its URL-encoded form): no redaction is left to get wrong, since no
+  provider text is passed on. Its analog, the provider's message passed on with the raw key cut
+  out, fails 20 providers tests, among them "a provider that echoes the key, in any case or
+  encoding: none of it is passed on".
+- W8 (a trailing-dot host accepted): R5, killed by "a trailing dot is off the list".
+
+## The model providers, round 3: one meaning for a write in place, and no login lost to a race
+
+39 mutants of this round's change (`/tmp/providers-author-r3/mutate3.py`), each alone, against
+the vault's suite, the workspace's `secretWrites` and `secrets`, and the handlers' sign-in, key and
+route suites, quick ones first with `--bail 1`. All 39 killed; the control C0 survived.
+
+| id  | file            | mutant                                   | killed by                                                                         |
+| --- | --------------- | ---------------------------------------- | --------------------------------------------------------------------------------- |
+| V1  | SecretRows.ts   | memory deleteIf: any scope               | secretWrites: in memory: deleteIf, a scope no row can have                        |
+| V2  | SecretRows.ts   | memory putReplacing: no size check       | secretWrites: in memory: putReplacing, a hint a byte past its cap                 |
+| V3  | SecretRows.ts   | memory: no hint cap                      | secretWrites: in memory: putReplacing, a hint a byte past its cap                 |
+| V4  | SecretRows.ts   | memory putReplacing: any scope           | secretWrites: in memory: putReplacing, a scope no row can have                    |
+| V5  | SecretRows.ts   | memory putReplacing: the replaced kept   | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on …  |
+| V6  | SecretRows.ts   | memory: no row limit                     | secretWrites: in memory: putReplacing, a row past the row limit                   |
+| D1  | Secrets.ts (D1) | putReplacing: any workspace's row        | secrets: deleteIfAndPutReplacingActOnlyOnTheRowRead                               |
+| D2  | Secrets.ts (D1) | `UPDATE` without `OR REPLACE`            | secretWrites: on the workspace database: putReplacing another name, over a row …  |
+| D3  | Secrets.ts (D1) | putReplacing: updated_at not moved       | secretWrites: on the workspace database: putReplacing another name, … as read     |
+| D4  | Secrets.ts (D1) | putReplacing: the hint not written       | secretWrites: on the workspace database: putReplacing another name, … as read     |
+| D5  | Secrets.ts (D1) | putReplacing: no size check              | secretWrites: on the workspace database: putReplacing, a hint a byte past its cap |
+| D6  | Secrets.ts (D1) | deleteIf: any name                       | secretWrites: on the workspace database: deleteIf, another name of that version   |
+| D7  | Secrets.ts (D1) | putReplacing: any version                | secrets: deleteIfAndPutReplacingActOnlyOnTheRowRead                               |
+| H1  | providerWire.ts | a URL the parser tidies let through      | providers: 9. > an empty user is off the list                                     |
+| H2  | Providers.ts    | any user code kept                       | signInBounds: longer than any code: 502, nothing kept                             |
+| H3  | Providers.ts    | an empty user code kept                  | signInBounds: empty: 502, nothing kept                                            |
+| H4  | Providers.ts    | a 65-character user code kept            | signInBounds: longer than any code: 502, nothing kept                             |
+| H5  | Providers.ts    | a space in a user code                   | signInBounds: with a space: 502, nothing kept                                     |
+| H6  | Providers.ts    | a control or format character in a hint  | signInBounds: an email with a NUL                                                 |
+| H7  | Providers.ts    | a hint not well-formed                   | signInBounds: an email with a lone surrogate                                      |
+| H8  | Providers.ts    | a 255-character hint                     | signInBounds: an email of 255 characters                                          |
+| H9  | Providers.ts    | an empty hint                            | signInBounds: an empty email                                                      |
+| H10 | Providers.ts    | the hint as claimed                      | signInBounds: an email past the hint's cap                                        |
+| H11 | Providers.ts    | a key one past the cap sent              | providers: 3. > a key no provider issues is refused unsent                        |
+| H12 | Providers.ts    | a long key blamed on the provider        | providers: 3. > a key no provider issues is refused unsent                        |
+| H13 | settings.ts     | a key no provider was asked about stored | providerRoutes: 3. a key no provider could have issued is refused as ours         |
+| H14 | Providers.ts    | a 429 not told                           | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| H15 | settings.ts     | a 429 asks no longer wait                | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| S1  | settings.ts     | an expired sign-in shown                 | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S2  | settings.ts     | shown in its last second                 | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S3  | settings.ts     | a refusal leaves the sign-in under way   | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S4  | settings.ts     | a refusal removes the sign-in            | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S5  | settings.ts     | no second look                           | signIn: another tab refused the spent code before this tab wrote                  |
+| S6  | settings.ts     | the second look writes over any sign-in  | signIn: the code exchanged while another tab started again                        |
+| S7  | settings.ts     | an expired sign-in written again         | signIn: the code expired: 422, nothing asked or written                           |
+| S8  | settings.ts     | ended a second late                      | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S9  | settings.ts     | sign-out deletes the login first         | settings: the one write of a poll and the two of a removal                        |
+| S10 | settings.ts     | every not-yet asks a longer wait         | signIn: a 429 to a poll > not yet without a 429: the interval as given            |
+| S11 | settings.ts     | the longer wait dropped                  | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| C0  | settings.ts     | control: a no-op                         | control: survives by construction                                                 |
+
+The re-check's survivors, written again as it wrote them and run against the tests added for them:
+all killed. V02 (memory `deleteIf` true for no row) and V05 (memory `putReplacing` writing with no
+row replaced) by `secretWrites`'s "no row there" and "the replaced not there"; V08 (a read's
+version the row's own bytes) by vault's "a read's version is its own"; V11 (the hint dropped) by
+`secretWrites`'s "setWithHintReplacing over both implementations"; W02, W03 and W05 by the
+allowlist tables in providers ("the error codes passed on, each of them"); W08 by "an interval at
+the most a number holds exactly". Its D07, D02, D11 and D06 were of the batch `putReplacing` this
+round replaced; the same rules on the one statement are D1, D6, D3 and D5 above.
+
+Wrong implementations, each wrong in one rule this round made, in `fixtures/ports.ts`, run by
+`fixtures.test.ts` against every sign-in test: those named must fail, and every other passes.
+
+- `forgetsOnRefusal` (a refusal removes the sign-in it read, as the Rust's): fails "another tab
+  refused the spent code before this tab wrote" and "OpenAI said no: 422, the sign-in kept".
+- `looksOnce` (a write that finds the row changed gives up): fails "another tab refused the spent
+  code before this tab wrote" and "the sign-in re-sealed during the exchange".
+- `noSlowerOn429` (a 429 is not yet, nothing more): fails "the answer's interval is longer".
+
+Round 2's `forgetsWhateverIsThere` is gone: the poll no longer calls `deleteIf`, so it changed
+nothing. `signsInWhateverIsThere` now also fails four tests of this round's rules, named there.
+`storesLoginTwice` is caught by the cut walk; the walk's count no longer flags it, as a poll may
+now make 8 vault calls.
+
+## The Stripe slice: checkout, the portal, Stripe's webhook, the seat sync
+
+`/tmp/stripe-author/mutate.py`: each mutant alone, the suites run in order (`stripeRust`, `stripe`,
+`stripeLedger`, `history`, `walk`, the billing and webhook halves of `fixtures`), `--bail 1`, the
+first failing test named, the source restored. Survivors got a test, then were run again.
+
+52 mutants: 46 killed on the first run, 1 control, 5 survived, each a missing test, written, and
+killed by it on the rerun. No equivalent. S3 first looked equivalent: Effect's `fromEnv` already reads
+`""` as unset. The Worker's provider (Alchemy's `Workers/ConfigProvider.ts`) keeps empty strings,
+so the rule matters there, and its test now reads the bindings as the Worker does.
+
+| ID  | File                       | Mutant                                        | Killed by                                                                                       |
+| --- | -------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| W1  | handlers: StripeWire.ts    | checkout form: two fields swapped             | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W2  | handlers: StripeWire.ts    | a trial without `payment_method_collection`   | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W3  | handlers: StripeWire.ts    | the customer first                            | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W4  | handlers: StripeWire.ts    | proration on an equal quantity                | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W5  | handlers: StripeWire.ts    | a space as %20                                | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W6  | handlers: StripeWire.ts    | `3.0` read as an integer                      | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W7  | handlers: StripeWire.ts    | quantity not cut to u32                       | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W8  | handlers: StripeWire.ts    | `-0` an integer                               | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W9  | handlers: StripeWire.ts    | an installation id trimmed                    | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W10 | handlers: StripeWire.ts    | the first `t` kept                            | stripeRust: on every header the Rust was asked about                                            |
+| W11 | handlers: StripeWire.ts    | a bad `t` does not unset                      | stripeRust: on every header the Rust was asked about                                            |
+| W12 | handlers: StripeWire.ts    | hex in lower case only                        | stripeRust: on every header the Rust was asked about                                            |
+| W13 | handlers: StripeWire.ts    | tolerance one second short                    | stripeRust: on every header the Rust was asked about                                            |
+| W14 | handlers: StripeWire.ts    | comparison exits at the first difference      | stripe: compares every byte, wherever two signatures first differ                               |
+| W15 | handlers: StripeWire.ts    | only the last signature counts                | stripeRust: on every header the Rust was asked about                                            |
+| W16 | handlers: StripeWire.ts    | no `no message`                               | stripeRust: each call's result, or its failure in the Rust's words                              |
+| W17 | handlers: StripeWire.ts    | unknown status unnamed                        | stripeRust: each call's result, or its failure in the Rust's words                              |
+| W18 | handlers: StripeWire.ts    | no `.` after the time                         | stripeRust: on every header the Rust was asked about                                            |
+| H1  | handlers: StripeHttp.ts    | no idempotency key                            | stripeRust: each call's method, path, form's bytes and headers                                  |
+| H2  | handlers: StripeHttp.ts    | a 4xx retried                                 | stripe: not in an answer, a tool's result or a log line, even where Stripe echoes them          |
+| H3  | handlers: StripeHttp.ts    | a 5xx not retried                             | stripe: a 5xx, a 429, a 409, no answer: sent again, with the same key                           |
+| H4  | handlers: StripeHttp.ts    | Stripe-Should-Retry ignored                   | stripe: a 4xx is Stripe's answer: sent once, and not `down`                                     |
+| H5  | handlers: StripeHttp.ts    | no secret struck out                          | stripe: not in an answer, a tool's result or a log line, even where Stripe echoes them          |
+| H6  | handlers: StripeHttp.ts    | the call budget ignored                       | **survived**; stripe: a budget spent: the next call sends nothing, and fails `down`             |
+| H7  | handlers: StripeHttp.ts    | attempts unbounded                            | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| H8  | handlers: StripeHttp.ts    | no attempt timeout                            | stripe: a 5xx, a 429, a 409, no answer: sent again, with the same key                           |
+| H9  | handlers: StripeHttp.ts    | no `accept`                                   | stripeRust: each call's method, path, form's bytes and headers                                  |
+| H10 | handlers: StripeHttp.ts    | a 2xx unread not retried                      | **survived**; stripe: a 2xx garbled on the way: sent again under its key                        |
+| S1  | handlers: Stripe.ts        | trial end not in milliseconds                 | **survived**; stripe: a trial's end is stored in the store's milliseconds                       |
+| S2  | handlers: Stripe.ts        | an installation past 2^53 taken               | stripe: a subscription is MergeLoop's only by an installation its metadata names                |
+| S3  | handlers: Stripe.ts        | an empty webhook secret set                   | **survived**; stripe: an empty binding is unset, under the Worker's own provider                |
+| B1  | handlers: billing.ts       | a fresh attempt of another form reused        | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B2  | handlers: billing.ts       | the last attempt not retired                  | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B3  | handlers: billing.ts       | an open session left open                     | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B4  | handlers: billing.ts       | a completed session always refuses            | stripe: a subscription ended: its completed session does not stop a new checkout                |
+| B5  | handlers: billing.ts       | a refused attempt kept                        | stripe: a 5xx Stripe keeps under the key: the next checkout gets a key of its own               |
+| B6  | handlers: billing.ts       | a lost attempt dropped                        | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| B7  | handlers: billing.ts       | the session never recorded                    | stripe: an attempt a day old is not sent again: its session expires, a new one opens            |
+| B8  | handlers: billing.ts       | the webhook does not read again               | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B9  | handlers: billing.ts       | kept changing taken as done                   | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B10 | handlers: billing.ts       | a quantity change not seen                    | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B11 | handlers: billing.ts       | seats set from the store, unread              | stripe: seats: set once, prorated once, though the sync is cut after Stripe took it             |
+| B12 | handlers: billing.ts       | no hold                                       | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| B13 | handlers: billing.ts       | an ended subscription not stored              | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| B14 | handlers: billing.ts       | a second trial                                | history: checkout and the portal check what the Rust's check, then ask Stripe                   |
+| B15 | handlers: billing.ts       | a subscription of another installation billed | **survived**; stripe: seats: a subscription Stripe says is another installation's is not billed |
+| B16 | handlers: billing.ts       | a lost session never asked for                | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| L1  | workspace: StripeLedger.ts | any attempt replaced                          | stripeLedger: an attempt replaces only the one its request read                                 |
+| L2  | workspace: StripeLedger.ts | a session settled on any attempt              | stripeLedger: a checkout attempt is the workspace's own, and settles with its session           |
+| L3  | workspace: StripeLedger.ts | any attempt dropped                           | stripeLedger: a checkout attempt is the workspace's own, and settles with its session           |
+| L4  | workspace: StripeLedger.ts | a held sync taken                             | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| C0  | handlers: billing.ts       | control: a no-op                              | control: survives by construction                                                               |
+
+## The Stripe slice, round 2: Stripe asked at each decision, the ledger only the customer
+
+`/tmp/stripe-author-r2/mutate.py`: each mutant alone, the suites in order (`stripeAttacks`, `stripe`,
+`stripeFixtures`, `stripeRust`, `stripeLedger`, `history`, `walk`, the billing and webhook halves of
+`fixtures`), `--bail 1`, the first failing test named, the source restored. Survivors got a test, then
+were run again against it.
+
+48 mutants of this round's code and a control: 27 killed on their first run; 21 survived,
+each a missing test but N39, written, and killed by it on the rerun. N39 is equivalent (its row
+says why). Writing the survivors' tests found one bug, fixed in the same commit: a create that met a 409
+(a request of the same key still running) moved to the next round's key, so two sessions could open;
+now the key moves only past a 5xx Stripe answered (N49).
+
+The review's 13 surviving mutants that still have code to mutate, at the code as it is now: all
+killed. M30 to M32 mutated the checkout ledger's windows, which are gone; M41 (the release dropped) is
+N29 here.
+
+| ID  | File                       | Mutant                                           | Killed by                                                                                                                                                      |
+| --- | -------------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N01 | handlers: billing.ts       | the recorded customer not used                   | history: checkout and the portal check what the Rust's check, then ask Stripe                                                                                  |
+| N02 | handlers: billing.ts       | a customer made, not recorded                    | stripe: Stripe forgetting its keys changes nothing: the next checkout reads Stripe                                                                             |
+| N03 | handlers: billing.ts       | Stripe's subscriptions not asked before          | **survived**; stripe: a customer Stripe bills already: refused before any session is made                                                                      |
+| N04 | handlers: billing.ts       | the stored subscription's customer not asked     | history: checkout and the portal check what the Rust's check, then ask Stripe                                                                                  |
+| N05 | handlers: billing.ts       | a trial though Stripe had one                    | **survived**; stripe: no trial for a customer Stripe has had a subscription of, though the store has none                                                      |
+| N06 | handlers: billing.ts       | no form mark on a session                        | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N07 | handlers: billing.ts       | an open session of another form handed back      | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N08 | handlers: billing.ts       | other open sessions not expired                  | stripeAttacks: two clicks at once, the first slow at Stripe: one session                                                                                       |
+| N09 | handlers: billing.ts       | a key of the request's own                       | stripe: two checkouts of different forms at once, the first slow: one session open                                                                             |
+| N10 | handlers: billing.ts       | a key without its round                          | **survived**; stripe: a 500 Stripe keeps under the key, nothing made: the next round's key makes one                                                           |
+| N11 | handlers: billing.ts       | another's session not read again                 | **survived**; stripe: a key another request used for another form: the sessions read again, one made                                                           |
+| N12 | handlers: billing.ts       | no check after the session is made               | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N13 | handlers: billing.ts       | the session made beside a subscription left open | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N14 | handlers: billing.ts       | every expiry failure swallowed                   | **survived**; stripe: an open session Stripe fails to expire: no second made beside it                                                                         |
+| N15 | handlers: billing.ts       | a session no longer open fails the checkout      | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N16 | handlers: billing.ts       | an expired incomplete one bills                  | **survived**; stripe: a subscription Stripe will never bill again does not stop a checkout                                                                     |
+| N17 | handlers: billing.ts       | of two, not the later                            | **survived**; stripe: of two, the later by when Stripe made it, not by its id                                                                                  |
+| N18 | handlers: billing.ts       | a billing one not preferred                      | **survived**; stripe: one that bills over a later one that ended                                                                                               |
+| N19 | handlers: billing.ts       | another installation's stored one kept           | **survived**; stripe: a stored one Stripe says is now another's, or has none of: replaced                                                                      |
+| N20 | handlers: billing.ts       | a stored one Stripe has none of: 500             | **survived**; stripe: a stored one Stripe says is now another's, or has none of: replaced                                                                      |
+| N21 | handlers: billing.ts       | the write in place of none                       | stripeAttacks: a seat sync reading an old subscription does not undo a new one                                                                                 |
+| N22 | handlers: billing.ts       | the same written again                           | **survived**; stripe: a subscription stored as Stripe has it: nothing written again                                                                            |
+| N23 | handlers: billing.ts       | no hold check before a seat change               | **survived**; stripe: a run whose hold another took writes nothing (Stripe's active)                                                                           |
+| N24 | handlers: billing.ts       | seats as the page read them                      | stripeAttacks: a seat freed while the sync reads Stripe is not billed                                                                                          |
+| N25 | handlers: billing.ts       | the sync's place not moved                       | stripeAttacks: ten workspaces skipped do not stop the eleventh                                                                                                 |
+| N26 | handlers: billing.ts       | no wrap to the first                             | stripeAttacks: a run that lost its hold writes nothing, to Stripe or the store                                                                                 |
+| N27 | handlers: billing.ts       | one failure stops the run                        | stripeAttacks: one workspace Stripe refuses does not stop the rest                                                                                             |
+| N28 | handlers: billing.ts       | an ended subscription stored without the hold    | **survived**; stripe: a run whose hold another took writes nothing (Stripe's canceled)                                                                         |
+| N29 | handlers: billing.ts       | the hold never let go                            | stripe: holds the sync through every call to Stripe, and lets it go after                                                                                      |
+| N30 | handlers: billing.ts       | control: not applied                             | control: not applied                                                                                                                                           |
+| N31 | workspace: StripeLedger.ts | a later customer replaces the first              | stripeLedger: a workspace's customer is the first recorded, and its own                                                                                        |
+| N32 | workspace: StripeLedger.ts | the hold's end not checked                       | stripeLedger: one seat sync holds at a time, until its hold ends or it lets go                                                                                 |
+| N33 | workspace: StripeLedger.ts | any run moves the place                          | stripeLedger: the sync's place moves only while its run holds                                                                                                  |
+| N34 | workspace: Billing.ts      | a subscription replaces any                      | stripeAttacks: a seat sync reading an old subscription does not undo a new one                                                                                 |
+| N35 | workspace: Billing.ts      | a quantity set on any subscription               | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N36 | workspace: Billing.ts      | a quantity set without the hold                  | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N37 | workspace: Billing.ts      | a subscription replaced without the hold         | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N38 | handlers: Stripe.ts        | any price's subscription a workspace's           | **survived**; stripe: another product's subscription on the customer does not stop a checkout                                                                  |
+| N39 | handlers: Stripe.ts        | subscriptions of another customer kept           | **equivalent**: Stripe's list with `customer=` returns that customer's subscriptions only (its documented filter; the fake keeps it), so the filter drops none |
+| N40 | handlers: Stripe.ts        | another product's subscriptions counted          | **survived**; stripe: another product's subscription on the customer does not stop a checkout                                                                  |
+| N41 | handlers: Stripe.ts        | a customer's key of the request's own            | stripe: cut before or after Stripe takes any of its calls, and sent again: one session, its own                                                                |
+| N42 | handlers: Stripe.ts        | one session read                                 | stripeAttacks: two clicks at once, the first slow at Stripe: one session                                                                                       |
+| N43 | handlers: StripeHttp.ts    | a redirect a refusal                             | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| N44 | handlers: StripeHttp.ts    | Stripe's error type not carried                  | **survived**; stripe: a key another request used for another form: the sessions read again, one made                                                           |
+| N45 | handlers: StripeWire.ts    | the form mark read from another key              | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N46 | handlers: StripeWire.ts    | checking stops at the first match                | stripe: each signature is checked by the platform's own `crypto.subtle.verify`, none compared here                                                             |
+| N47 | handlers: StripeWire.ts    | when Stripe made it not read                     | **survived**; stripe: of two, the later by when Stripe made it, not by its id                                                                                  |
+| N48 | handlers: billing.ts       | one round                                        | stripe: a 500 Stripe keeps under the key, its session made: found, not made twice                                                                              |
+| N49 | handlers: billing.ts       | a key moved on past a 409                        | stripe: two checkouts of different forms at once, the first slow: one session open                                                                             |
+| M06 | handlers: StripeWire.ts    | the review's M06: an id not escaped              | stripe: a subscription's id is escaped in its path; a key on an object's prototype is no key                                                                   |
+| M07 | handlers: StripeWire.ts    | the review's M07: a prototype key read           | stripe: a subscription's id is escaped in its path; a key on an object's prototype is no key                                                                   |
+| M15 | handlers: StripeHttp.ts    | the review's M15: redirects followed             | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| M18 | handlers: StripeHttp.ts    | the review's M18: no budget not down             | stripe: outside a budget, a call sends nothing and fails `down`                                                                                                |
+| M19 | handlers: StripeHttp.ts    | the review's M19: a call at the deadline         | stripe: at its deadline, a call sends nothing                                                                                                                  |
+| M20 | handlers: StripeHttp.ts    | the review's M20: a wait past the deadline       | stripe: no wait for a retry the deadline would not leave time to send                                                                                          |
+| M21 | handlers: StripeHttp.ts    | the review's M21: no doubling                    | stripe: a retry waits half a second, then a second                                                                                                             |
+| M22 | handlers: StripeHttp.ts    | the review's M22: a 300 taken                    | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| M25 | handlers: Stripe.ts        | the review's M25: a trial end below zero         | stripe: a trial's end below zero, or past what milliseconds hold, is none                                                                                      |
+| M26 | handlers: Stripe.ts        | the review's M26: a trial end past milliseconds  | stripe: a trial's end below zero, or past what milliseconds hold, is none                                                                                      |
+| M27 | handlers: Stripe.ts        | the review's M27: an expiry's key its own        | stripe: an expiry is sent under one key, the session's own, however often                                                                                      |
+| M37 | handlers: billing.ts       | the review's M37: a status change unseen         | stripeAttacks: canceled, then subscribing again with the same seats: a page that works                                                                         |
+| M38 | handlers: billing.ts       | the review's M38: a trial end change unseen      | stripe: Stripe's trial end changing after the write: written again                                                                                             |
+
+## The Stripe slice, round 3: one key a checkout, MergeLoop's by product, whole lists
+
+`/tmp/stripe-author-r3/mutate.py`: each mutant alone, the suites in order (`stripeRecheck`,
+`stripeSurvivors`, `stripeAttacks`, `stripe`, `stripeFixtures`, `stripeRust`, `stripeLedger`, `history`,
+`walk`, the billing and webhook halves of `fixtures`), `--bail 1`, the first failing test named, the
+source restored. Survivors got a test, then were run again against it.
+
+31 mutants of this round's code, three wrong implementations of mine among them (WR1: any 5xx
+moves the key; WR2: MergeLoop's by price; WR3: the cursor passes every workspace of its page), the
+re-check's W6 (the cursor never passes a failure), and a control. 9 survived the first run, each a missing test, written, and killed by it on the rerun: P01, P04, P08,
+P10, P15, P23, P24, P28, P29. P06's first form did not compile, and was run again in one that does. No
+equivalent. P04's test calls `openSession` itself (exported for it): a route's budget never leaves a
+create with nothing to send.
+
+The re-check's 22 surviving mutants, at the code as it is now: all killed. R01 is P09 here.
+
+| ID  | File                    | Mutant                                                              | Killed by                                                                                                         |
+| --- | ----------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| P01 | handlers: billing.ts    | a 500 moves the key though not replayed                             | **survived**; stripe: P01: a 500 Stripe did not keep moves no request to a key of its own                         |
+| WR1 | handlers: billing.ts    | wrong implementation: any 5xx moves the key                         | stripeRecheck: a request that met 503s and one that did not make one session between them                         |
+| P03 | handlers: billing.ts    | the customer's key never moves                                      | stripeRecheck: a 500 Stripe saved for the customer: one customer, made under the next key                         |
+| P04 | handlers: billing.ts    | a spent budget read as Stripe down                                  | **survived**; stripe: P04: a create the budget left nothing for fails at once, in its own words                   |
+| P05 | handlers: billing.ts    | the key ignores the keys spent                                      | stripeRecheck: a 500 Stripe saved and replays: every request moves to the same next key                           |
+| P06 | handlers: billing.ts    | the key ignores the newest session                                  | stripeRecheck: an open session behind three newer ended ones is found (first run: did not compile; target fixed)  |
+| P07 | handlers: Stripe.ts     | a session listed open that is not, taken as open                    | stripeSurvivors: R19: a session listed as open that is not is no open session                                     |
+| P08 | handlers: Stripe.ts     | open sessions past a page taken in part                             | **survived**; stripe: P08: open sessions past a page are refused, not read in part                                |
+| P09 | handlers: Stripe.ts     | one page of subscriptions                                           | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P10 | handlers: Stripe.ts     | subscriptions past the pages taken in part                          | **survived**; stripe: P10: subscriptions past the pages read are refused, not read in part                        |
+| P11 | handlers: Stripe.ts     | any product's subscription MergeLoop's                              | stripe: another product's subscription on the customer does not stop a checkout                                   |
+| WR2 | handlers: Stripe.ts     | wrong implementation: MergeLoop's by its price                      | stripeRecheck: subscribers on the old price are still billed, ended, and refused a second                         |
+| P13 | handlers: Stripe.ts     | the product asked each time                                         | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P14 | handlers: billing.ts    | access no rank of its own                                           | stripeRecheck: an earlier active one kept over a later incomplete one                                             |
+| P15 | handlers: billing.ts    | an ended one over one that bills                                    | **survived**; stripe: P15: one that bills over a later one ended                                                  |
+| P16 | handlers: billing.ts    | two that bill not logged                                            | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P17 | handlers: billing.ts    | the webhook does not log two                                        | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P18 | handlers: billing.ts    | the checkout does not log two before                                | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P19 | handlers: billing.ts    | the portal for a stored customer only                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| P20 | handlers: billing.ts    | the view manageable by the store only                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| P21 | handlers: billing.ts    | no last look                                                        | stripeRecheck: a subscription stored while the checkout ran: its session goes, and it says so                     |
+| P22 | handlers: billing.ts    | the last look ignores the store                                     | stripeRecheck: a subscription stored while the checkout ran: its session goes, and it says so                     |
+| P23 | handlers: billing.ts    | a session found among others skips the last look                    | **survived**; stripe: P23: its own session found beside another: the last look still runs                         |
+| P24 | handlers: billing.ts    | no cap on the sessions expired                                      | **survived**; stripe: P24: more open sessions than a round expires: refused, none expired                         |
+| WR3 | handlers: billing.ts    | wrong implementation: the cursor passes every workspace of the page | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| W6  | handlers: billing.ts    | the review's W6: the cursor never passes a failure                  | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| P27 | handlers: billing.ts    | no word of what is still due                                        | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| P28 | handlers: billing.ts    | the hold checked for now only                                       | **survived**; stripe: P28: a hold that ends before the budget does stops the seat change                          |
+| P29 | workspace: Billing.ts   | every live subscription counted due                                 | **survived**; stripe: P29: a run that leaves nothing due says nothing of it                                       |
+| P30 | handlers: Stripe.ts     | the second page the first again                                     | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P32 | handlers: Stripe.ts     | the customer's key the same, spent or not                           | stripeRecheck: a 500 Stripe saved for the customer: one customer, made under the next key                         |
+| P99 | handlers: billing.ts    | control: not applied                                                | control: not applied                                                                                              |
+| R03 | handlers: Stripe.ts     | the re-check's R03: a customer unescaped                            | stripeSurvivors: R03, R04: a customer is escaped in each list's query                                             |
+| R04 | handlers: Stripe.ts     | the re-check's R04: a customer unescaped                            | stripeSurvivors: R03, R04: a customer is escaped in each list's query                                             |
+| R05 | handlers: Stripe.ts     | the re-check's R05: a customer without an id taken                  | stripeSurvivors: R05: a customer Stripe answered without an id is a failure                                       |
+| R06 | handlers: Stripe.ts     | the re-check's R06: a time past milliseconds taken                  | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R11 | handlers: Stripe.ts     | the re-check's R11: a time below zero taken                         | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R08 | handlers: Stripe.ts     | the re-check's R08: a session without an id taken                   | stripeSurvivors: R08, R18: a session listed without an id is a failure                                            |
+| R18 | handlers: StripeWire.ts | the re-check's R18: a session's id may be none                      | stripeSurvivors: R08, R18: a session listed without an id is a failure                                            |
+| R19 | handlers: StripeWire.ts | the re-check's R19: every session open                              | stripeSurvivors: R19: a session listed as open that is not is no open session                                     |
+| R21 | handlers: StripeWire.ts | the re-check's R21: a list without data its own item                | stripeSurvivors: R21: a list without its data is empty                                                            |
+| R26 | handlers: billing.ts    | the re-check's R26: only access bills                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| R27 | handlers: billing.ts    | the re-check's R27: a tie to the lesser id                          | stripeSurvivors: R27: of two made in the same second, the greater id, in either order                             |
+| R29 | handlers: billing.ts    | the re-check's R29: a short mark                                    | stripeSurvivors: R29: a session's form mark is 32 hex digits                                                      |
+| R30 | handlers: billing.ts    | the re-check's R30: a 400 to send again swallowed                   | stripeSurvivors: R30: an expiry Stripe says to send again is no session ended                                     |
+| R35 | handlers: billing.ts    | the re-check's R35: a 404 to send again taken                       | stripeSurvivors: R35: a stored subscription Stripe failed to read, though 404, keeps it: 500                      |
+| R36 | handlers: billing.ts    | the re-check's R36: another id the same                             | stripeSurvivors: R36: another subscription of the same fields is still another, and written                       |
+| R37 | handlers: billing.ts    | the re-check's R37: another customer the same                       | stripeSurvivors: R37, R38: a stored subscription whose customer Stripe changed is written                         |
+| R38 | handlers: billing.ts    | the re-check's R38: another item the same                           | stripeSurvivors: R37, R38: a stored subscription whose item Stripe changed is written                             |
+| R39 | handlers: billing.ts    | the re-check's R39: a run goes on without its hold                  | stripeSurvivors: R39: a run whose hold another took asks Stripe of no workspace after                             |
+| R40 | handlers: billing.ts    | the re-check's R40: a place of 1 read as none                       | stripeSurvivors: R40: a run starts after the installation the last got past, the first too                        |
+| R48 | workspace: Billing.ts   | the re-check's R48: a hold at its end still held                    | stripeLedger: under a seat sync's hold, only while it holds                                                       |
+| R07 | handlers: Stripe.ts     | the re-check's R07: no time, the latest                             | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R43 | handlers: billing.ts    | the re-check's R43: the release unbounded                           | stripeSurvivors: R43: a release that hangs holds the run no longer than its bound                                 |
+
+## The owner rule: who may change a workspace
+
+`/tmp/org-owner-author/mutate.py`: each mutant alone, `vitest run --bail 1` over
+`ownerRoutes.test.ts`, `ownerWalk.test.ts`, then github's `user.test.ts` and `owner.test.ts`, the
+first failing test named, the source restored.
+
+33 mutants and a control: 26 killed at once; 6 survived, all in how strictly `user/owner.ts`
+reads GitHub's answers (another installation's id, a `members` value GitHub does not send, an
+account type, a membership state, a `/user` failure carrying an id, no time limit). Each was a
+missing test: github's `owner.test.ts` now holds each, and all six are killed on the rerun. One
+mutant (W07) first missed its text and was rerun as written; it is killed. The control survived.
+Eight wrong versions of the rule are kept as fixtures (`fixtures/ownerPorts.ts`) and rejected
+by `ownerFixtures.test.ts`.
+
+| ID  | File                  | Mutant                                        | Killed by                                                                                                                                              |
+| --- | --------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| O01 | owners.ts             | approval read backwards                       | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| O02 | owners.ts             | the rule whether or not approved              | test/ownerRoutes.test.ts > GitHub decides at each write > approval given between two writes: the member's second is refused                            |
+| O03 | owners.ts             | a pending admin an owner                      | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O04 | owners.ts             | any active member an owner                    | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| O05 | owners.ts             | a billing manager an owner                    | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O06 | owners.ts             | anyone a personal account's                   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O07 | owners.ts             | a hidden membership an owner                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O08 | owners.ts             | a hidden membership GitHub failing            | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O09 | owners.ts             | a rate limit a refusal                        | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O10 | owners.ts             | a revoked token GitHub failing                | test/ownerRoutes.test.ts > GitHub decides at each write > a token GitHub no longer takes, asked for the membership: sign in again                      |
+| O11 | owners.ts             | a membership read failing a refusal           | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O12 | owners.ts             | a personal account asked as an organization   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| O13 | owners.ts             | no workspace check first                      | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: one who cannot see the workspace, as before                                |
+| O14 | owners.ts             | the installation failing read as not approved | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U01 | github: user/owner.ts | the installation read retried                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U02 | github: user/owner.ts | another installation's answer taken           | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U03 | github: user/owner.ts | any members value taken                       | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U04 | github: user/owner.ts | an answer without permissions taken           | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U05 | github: user/owner.ts | no membership read as failing                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| U06 | github: user/owner.ts | any state taken                               | **survived**; test/owner.test.ts > the caller, as their own token reads them > a membership: active or pending, with its role; 404 none; any other sta |
+| U07 | github: user/owner.ts | a /user failure with an id taken              | **survived**; test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                               |
+| U08 | github: user/owner.ts | any account type taken                        | **survived**; test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type  |
+| U09 | github: user/owner.ts | the installation read unbounded               | **survived**; test/owner.test.ts > the installation, as the App reads it > GitHub silent past 30 seconds: it fails, and is sent once                   |
+| W01 | the route's handler   | set_api_key without the rule                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setApiKey: as each kind, as the rule says                                                   |
+| W02 | the route's handler   | delete_api_key without the rule               | test/ownerRoutes.test.ts > GitHub decides at each write > an owner demoted between two writes: the second is refused                                   |
+| W03 | the route's handler   | start_chatgpt_login without the rule          | test/ownerWalk.test.ts > the owner rule, walked > settings.startChatgptLogin: as each kind, as the rule says                                           |
+| W04 | the route's handler   | poll_chatgpt_login without the rule           | test/ownerWalk.test.ts > the owner rule, walked > settings.pollChatgptLogin: as each kind, as the rule says                                            |
+| W05 | the route's handler   | delete_chatgpt_login without the rule         | test/ownerWalk.test.ts > the owner rule, walked > settings.deleteChatgptLogin: as each kind, as the rule says                                          |
+| W06 | the route's handler   | set_repo_defaults without the rule            | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                             |
+| W07 | the route's handler   | set_review_settings without the rule          | test/ownerWalk.test.ts > the owner rule, walked > reviewSettings.setReviewSettings: as each kind, as the rule says                                     |
+| W08 | the route's handler   | checkout without the rule                     | test/ownerWalk.test.ts > the owner rule, walked > billing.checkout: as each kind, as the rule says                                                     |
+| W09 | the route's handler   | portal without the rule                       | test/ownerWalk.test.ts > the owner rule, walked > billing.portal: as each kind, as the rule says                                                       |
+| W10 | the route's handler   | free_seat without the rule                    | test/ownerWalk.test.ts > the owner rule, walked > billing.freeSeat: as each kind, as the rule says                                                     |
+| C00 | owners.ts             | control: nothing changed                      | control: survives                                                                                                                                      |
+
+## The owner rule, round 2: the review's findings
+
+`/tmp/org-owner-author-r2/mutate.py`: each mutant alone, `vitest run --bail 1` over github's
+`owner.test.ts` and `transport.test.ts`, then `ownerRoutes`, `ownerWalk`, `ownerFixtures`, and the
+server's owner-rule test; the first failing test named, the source restored.
+
+28 mutants and a control: 26 killed, 2 claimed equivalent (below), the control survived. Round 3
+found T03 not equivalent and killed it; U04's check was removed. A06 first ran
+without `ownerFixtures.test.ts` in the suites and survived; with it (its workspace-2 test runs the
+real rule too), killed. The review's 12 survivors and 3 surviving wrong ports each have a test in
+this round (`ownerWalk.ts`' kinds, `ownerFixtures.test.ts`, github's `owner.test.ts`, the server's
+`http.test.ts`).
+
+| ID  | File                      | Mutant                                        | Killed by                                                                                                                                                                              |
+| --- | ------------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A01 | handlers: owners.ts       | F1 again: a personal account waits on members | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A02 | handlers: owners.ts       | a personal account anyone's                   | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A03 | handlers: owners.ts       | SAML read as not an owner                     | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A04 | handlers: owners.ts       | an unexplained 403 a refusal                  | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A05 | handlers: owners.ts       | the organization by an old name               | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                                             |
+| A06 | handlers: owners.ts       | always installation 1                         | **survived** without `ownerFixtures`; test/ownerFixtures.test.ts > the owner rule got subtly wrong > the rule asked of installation 1 whatever the request names: a member of 2 writes |
+| A07 | handlers: owners.ts       | a revoked token GitHub failing                | test/ownerRoutes.test.ts > GitHub decides at each write > a token GitHub no longer takes, asked for the membership: sign in again                                                      |
+| A08 | handlers: owners.ts       | an unapproved organization's rule             | test/ownerRoutes.test.ts > GitHub decides at each write > approval given between two writes: the member's second is refused                                                            |
+| U01 | github: user/owner.ts     | redirects followed                            | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a redirect, on GitHub's host or off it, fails: not followed                                    |
+| U02 | github: user/owner.ts     | no bound of its own                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > an answer past OWNER_BYTES fails, as it streams: never held wh                                 |
+| U03 | github: user/owner.ts     | retried                                       | test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                                                                             |
+| U04 | github: user/owner.ts     | the answer's origin not checked               | equivalent: with redirects refused (U01, killed), every answer is the one the request that carried the credential got from `API + path`; the check is a second guard                   |
+| U05 | github: user/owner.ts     | SAML not told apart                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > the membership: SAML's 403 told apart; another 403 GitHub refu                                 |
+| U06 | github: user/owner.ts     | any account login taken                       | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                                                |
+| U07 | github: user/owner.ts     | the login unencoded                           | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a login is one encoded segment: an underscore taken, no name c                                 |
+| U08 | github: user/owner.ts     | a /user refusal read for an id                | test/owner.test.ts > the caller, as their own token reads them > their id, only from a 2xx                                                                                             |
+| P01 | github: http/paths.ts     | an underscore refused                         | test/owner.test.ts > each read is GitHub's own answer, one request, of a bounded size > a login is one encoded segment: an underscore taken, no name c                                 |
+| T01 | github: http/transport.ts | redirects followed whatever the caller says   | test/transport.test.ts > transport > aRedirectIsRefusedWhereTheCallerSaysSo                                                                                                            |
+| T02 | github: http/transport.ts | a body held past its bound                    | test/transport.test.ts > transport > anAnswerPastItsBoundFailsAndIsNotHeld                                                                                                             |
+| T03 | github: http/transport.ts | a length past the bound read anyway           | equivalent in every answer: a body past the bound fails on the stream check (T02, killed); the length check only spares reading it                                                     |
+| T04 | github: http/transport.ts | the caller's bound ignored                    | test/transport.test.ts > transport > anAnswerPastItsBoundFailsAndIsNotHeld                                                                                                             |
+| L01 | github: http/rateLimit.ts | GitHub's words in one case only               | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| L02 | github: http/rateLimit.ts | an HTTP-date no limit                         | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| L03 | github: http/rateLimit.ts | a huge retry-after no limit                   | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                                                            |
+| B01 | handlers: billing.ts      | free_seat asks the rule before billing's off  | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > freeSeat, billing off: 404 billing is off, GitHub not asked                                   |
+| B02 | handlers: billing.ts      | checkout's rule inside Stripe's budget        | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > checkout: GitHub's time before the rule's answer is not Strip                                 |
+| S01 | handlers: settings.ts     | set_api_key reads the provider first          | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > set_api_key: the rule before the provider's name or the key i                                 |
+| W01 | server: Services.ts       | the Worker wires a no-op                      | server: test/http.test.ts > the owner rule > is wired: a workspace-wide write asks GitHub's App                                                                                        |
+| C00 | handlers: owners.ts       | control                                       | control: survives                                                                                                                                                                      |
+
+## The owner rule, round 3: the re-check
+
+`/tmp/org-owner-author-r3/mutate.py`, as round 2's. The re-check's non-equivalent survivors (N05,
+N07, N13, N14, N20, N21, N24–N26, N29), round 2's T03, which the re-check showed is not equivalent
+(a length said past the bound refuses even a short body), and this round's fixes reverted one at a
+time (F01–F07). U04 of round 2 is gone: the origin check it mutated was removed, as redirects are
+refused before any answer is read.
+
+19 mutants and a control: 18 killed at once; F05 survived, a raw body's words read as a limit, and
+is killed by a non-JSON body in `aRefusalQuotingRateLimitIsNoRateLimit`. The control survived.
+
+| ID  | File                      | Mutant                                                 | Killed by                                                                                                                                            |
+| --- | ------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N05 | github: http/rateLimit.ts | a past date a negative wait                            | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| N07 | github: http/rateLimit.ts | a blank retry-after a limit                            | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| N13 | github: http/transport.ts | a length at the bound refused                          | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| N14 | github: http/transport.ts | a length past the bound keeps its connection           | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| T03 | github: http/transport.ts | a length past the bound read anyway                    | test/transport.test.ts > transport > aLengthSaidUpFrontIsHeldToTheBoundExactly                                                                       |
+| N20 | github: user/owner.ts     | any SSO header SAML                                    | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N21 | github: user/owner.ts     | SAML on any status                                     | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N22 | github: user/owner.ts     | SAML case-sensitive                                    | test/owner.test.ts > the round's re-check > SAML told apart only on a 403 that says it requires it, in any case                                      |
+| N24 | handlers: billing.ts      | checkout: billing off before the workspace check       | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > checkout, billing off: 404 billing is off, GitHub not asked |
+| N25 | handlers: billing.ts      | portal: billing off before the workspace check         | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > portal, billing off: 404 billing is off, GitHub not asked   |
+| N26 | handlers: billing.ts      | free_seat: billing off before the workspace check      | test/ownerRoutes.test.ts > billing off, Stripe's budget, and what a route checks first > freeSeat, billing off: 404 billing is off, GitHub not asked |
+| N29 | handlers: owners.ts       | a personal account falls through to the organization's | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                           |
+| F01 | github: http/paths.ts     | a lone surrogate thrown                                | test/owner.test.ts > the round's re-check > a name with a lone surrogate is GitHub failing, never a thrown defect                                    |
+| F02 | github: http/paths.ts     | a ref's lone surrogate thrown                          | test/owner.test.ts > every name the client puts in a URL > a lone surrogate fails typed: a ref, a part, a segment                                    |
+| F03 | github: http/transport.ts | a streamed call's refusal unbounded                    | test/transport.test.ts > transport > aStreamedCallsRefusalIsBoundedToo                                                                               |
+| F04 | github: http/rateLimit.ts | any body quoting rate limit a limit                    | test/transport.test.ts > transport > aRefusalQuotingRateLimitIsNoRateLimit                                                                           |
+| F05 | github: http/rateLimit.ts | a raw body's words read                                | **survived**; test/transport.test.ts > transport > aRefusalQuotingRateLimitIsNoRateLimit                                                             |
+| F06 | github: http/rateLimit.ts | GitHub's messages in one case                          | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
+| F07 | github: http/transport.ts | a 3xx without a location taken                         | test/transport.test.ts > transport > everyThreeHundredFailsWhereRedirectsAreRefused                                                                  |
+| C00 | handlers: owners.ts       | control                                                | control: survives                                                                                                                                    |
+
+## The limiter: the owner rule's writes and `/api/v1`
+
+`/tmp/rate-limit-author/mutate.py`: each mutant alone, `vitest run --bail 1` over `limiter`, `limits`,
+`ownerWalk`, `ownerRoutes` and `ownerFixtures`, then the server's owner-rule tests; the first failing
+test named, the source restored.
+
+16 mutants and a control: 15 killed at once; L15 survived, `x-ratelimit-limit` dropped, as `/api/v1`
+answered only refusals and the header went only on the route's own answers. The header now goes on
+every answer, as the Rust's, and a test holds it: killed on the rerun. The control survived. Six wrong
+uses of the limiter are kept as fixtures (`fixtures/limitPorts.ts`), each rejected by `limits.test.ts`.
+
+| ID  | File                 | Mutant                                | Killed by                                                                                                                             |
+| --- | -------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| L01 | handlers: owners.ts  | counted after GitHub                  | test/limits.test.ts > the limiter used subtly wrong > counted after GitHub is asked: a caller past the bound still spends the App's   |
+| L02 | handlers: owners.ts  | not counted                           | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L03 | handlers: owners.ts  | no workspace count                    | test/limits.test.ts > the owner rule's writes, counted > a workspace's thirtieth write a minute is its last, whoever makes them       |
+| L04 | handlers: owners.ts  | no caller count                       | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L05 | handlers: owners.ts  | the limiter down lets a write through | test/limits.test.ts > the limiter used subtly wrong > the limiter's fault a 500: it is 503, nothing done                              |
+| L06 | handlers: owners.ts  | a 429 with no Retry-After             | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L07 | handlers: Limiter.ts | every user one key                    | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L08 | handlers: Limiter.ts | a token in a key                      | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L09 | handlers: Limiter.ts | one fewer than the allowance          | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a window at a time, on the clock                          |
+| L10 | handlers: Limiter.ts | a window that never turns             | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a window at a time, on the clock                          |
+| L11 | handlers: Limiter.ts | a binding waited on forever           | test/limiter.test.ts > the limiter > on bindings: a binding failing, or slower than TAKE_MS, is LimiterDown                           |
+| L12 | handlers: Limiter.ts | deployments count together            | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L13 | handlers: v1.ts      | v1 fails closed                       | test/limits.test.ts > /api/v1, past its bound > the limiter down: served as it would be, never a 500                                  |
+| L14 | handlers: v1.ts      | v1's 429 without Retry-After          | test/limits.test.ts > /api/v1, past its bound > each kind of caller: counted after the caller's check, 429 as the Rust's              |
+| L15 | handlers: v1.ts      | v1's limit unsaid                     | **survived** first; test/limits.test.ts > /api/v1, past its bound > within the bound: the route's own answer, with the allowance said |
+| L16 | handlers: v1.ts      | v1 one key for all                    | test/limits.test.ts > /api/v1, past its bound > one caller's calls spend none of another's                                            |
+| C00 | handlers: owners.ts  | control                               | control: survives                                                                                                                     |
+
+## The limiter, round 2: the limiter's own failure, a refused caller, one person one caller
+
+`/tmp/rate-limit-author-r2/mutate.py`: each mutant alone, `vitest run --bail 1` over `limiter`,
+`limits`, github's `owner`, `ownerRoutes` and `ownerFixtures`, `ownerWalk`, the server's owner-rule
+and `rateLimits` tests, mcp's `units`, then workspace's `sessions`; the first failing test named, the
+source restored.
+
+25 mutants and a control. 19 were killed at once, and P02 and P17 did not apply as written: their lines
+had been reformatted. Four survived, and each is answered:
+
+- P11, a checkout uncounted: the walk read each route's cost from `WRITES`, so it agreed with any
+  change to it. The walk now holds its own table of costs.
+- P19, only the first page of `/user/installations` read: nothing tested the paging. Three tests now
+  do: found on a later page, listed nowhere, and past `MAX_INSTALLATION_PAGES`.
+- P23, a session's user id not read back: a session test now keeps one.
+- P15, the owner count keying a token by the token itself: equivalent, as a write needs a sign-in
+  and a token alone never reaches the count. The count no longer takes a digest, and the mutant is
+  retired.
+
+P02, rewritten for the reformatted line, made a binding that interrupts itself the limiter down
+rather than an interruption, and it survived. That was the better behaviour: an interruption from
+outside never reaches `catchCause`, which a scratch test confirmed. The code now does the same, and a
+test holds it. P02 is now the old code's shape, and that test kills it. The control survived.
+
+| ID  | File                   | Mutant                                                 | Killed by                                                                                                                                                        |
+| --- | ---------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P01 | handlers: Limiter.ts   | no suspend: a thrown binding                           | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                            |
+| P02 | handlers: Limiter.ts   | a binding interrupting itself passed through, not down | the code's former shape, which **survived**: now the code; test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does |
+| P03 | handlers: Limiter.ts   | any success value taken                                | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                            |
+| P04 | handlers: Limiter.ts   | a hang said as a failure                               | test/limiter.test.ts > the limiter > on bindings: a hang past TAKE_MS is the limiter down, timed out                                                             |
+| P05 | handlers: Limiter.ts   | the user id ignored                                    | test/limiter.test.ts > the limiter > a key: a user by their GitHub id, else their login in lower case; a token by a keyed digest                                 |
+| P06 | handlers: Limiter.ts   | a login's case counts                                  | test/limiter.test.ts > the limiter > a key: a user by their GitHub id, else their login in lower case; a token by a keyed digest                                 |
+| P07 | handlers: Limiter.ts   | the path dropped from the scope                        | test/limiter.test.ts > the limiter > a key within its deployment: the whole public URL, so two paths of one host count apart                                     |
+| P08 | handlers: Limiter.ts   | a second's window                                      | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a whole window at a time                                                             |
+| P09 | handlers: owners.ts    | a poll counted as a write                              | test/limits.test.ts > the owner rule's writes, counted as WRITES says > a sign-in polled every five seconds for a minute, then cancelled: never refused          |
+| P10 | handlers: owners.ts    | removing a key counted                                 | test/limits.test.ts > the owner rule's writes, counted as WRITES says > a caller's tenth counted write a minute is their last; another's are their own           |
+| P11 | handlers: owners.ts    | a checkout uncounted                                   | **survived** first; test/ownerWalk.test.ts > the owner rule, walked > billing.checkout: as each kind, as the rule says                                           |
+| P12 | handlers: owners.ts    | counted before the rule                                | test/limits.test.ts > the owner rule's writes, counted as WRITES says > members refused over and over leave the owner every write                                |
+| P13 | handlers: owners.ts    | an unlisted installation written                       | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                       |
+| P14 | handlers: owners.ts    | a poll told it is a write                              | test/limits.test.ts > the owner rule's writes, counted as WRITES says > polls past one a second are refused, as polls                                            |
+| P15 | handlers: owners.ts    | the token itself a key                                 | **survived**, equivalent: a write is a signed-in caller's, so the token's digest was never reached. The count now takes no digest; mutant retired                |
+| P16 | handlers: v1.ts        | v1: the token itself a key                             | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| P17 | handlers: v1.ts        | v1: a malformed call without the header                | test/limits.test.ts > /api/v1, past its bound > a call of the wrong shape is counted, and says the allowance like any other                                      |
+| P18 | handlers: v1.ts        | v1: unscoped                                           | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| P19 | github: user/owner.ts  | only the first page read                               | **survived** first; test/owner.test.ts > the installation, as the user's own token lists it > found on a later page: each page read until it is, and no further  |
+| P20 | github: user/owner.ts  | the first installation taken                           | test/ownerFixtures.test.ts > the owner rule got subtly wrong > the rule asked of installation 1 whatever the request names: a member of 2 writes                 |
+| P21 | server: RateLimits.ts  | namespaces one a host                                  | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two deployments other namespaces: two hosts, two paths of one                                 |
+| P22 | server: RateLimits.ts  | every binding the writes' limit                        | test/rateLimits.test.ts > the Worker's rate-limit bindings > declares one a policy, its allowance the policy's, its namespace the deployment's                   |
+| P23 | workspace: Sessions.ts | a session's user id not read                           | **survived** first; test/sessions.test.ts > Sessions > aUsersGitHubIdIsKeptWithTheirSession                                                                      |
+| P24 | mcp: Call.ts           | MCP drops a 429's Retry-After                          | test/units.test.ts > fromRoute > a503OrA429WithRetryAfterIsARateLimit                                                                                            |
+| P25 | vault: crypto.ts       | a keyed digest that is the data                        | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| C00 | handlers: owners.ts    | control                                                | control: survives                                                                                                                                                |
+
+## The App's credential, spent with care: a bound per caller, a token kept
+
+`/tmp/claude-501/app-budget/mutate.py`: each mutant alone, `vitest run --bail 1` over github's
+`installationTokens` and `auth`, the api tests, handlers' `limiter`, `appBudget` (the bounds, and the
+repeating walk of the repo routes), auth's `caller`, then the server's `rateLimits` and `http`; the
+first failing test named, the source restored.
+
+18 mutants and a control. 15 were killed at once, and three survived, each answered by a test:
+
+- A09, the App named by its id alone, so a rotated key keeps its tokens: nothing tested how
+  `GitHubAccess` names the App. A self-hosted world now replaces the vault's App key and must mint
+  anew.
+- A16, one count for every caller: the "another stranger" check used a token GitHub refuses, so it
+  never reached the count. It now uses a token GitHub takes, and must be asked.
+- A17, `lookups` as loose as `app`: the stranger test read its bound from `POLICIES`, and the
+  allowance table's test was not among the suites. Both now say ten.
+
+The control survived.
+
+| ID  | File                    | Mutant                           | Killed by                                                                                                                                                                  |
+| --- | ----------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A01 | github: auth/Tokens.ts  | renewed only at expiry           | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A02 | github: auth/Tokens.ts  | a 404 not remembered             | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A03 | github: auth/Tokens.ts  | one token for every installation | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A04 | github: auth/Tokens.ts  | tokens kept across Apps          | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A05 | github: auth/Tokens.ts  | no cap                           | test/installationTokens.test.ts > an installation's tokens, kept > holds at most its cap of installations: the oldest goes first                                           |
+| A06 | github: auth/Tokens.ts  | a token minted per request       | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A07 | handlers: repoGitHub.ts | withInstallation not counted     | test/appBudget.test.ts > the App's credential, bounded per caller > a workspace's repo config read again and again: one token, then 429, the App not asked                 |
+| A08 | handlers: repoGitHub.ts | counted after the App is asked   | test/appBudget.test.ts > the App's credential, bounded per caller > a workspace's repo config read again and again: one token, then 429, the App not asked                 |
+| A09 | handlers: repoGitHub.ts | the App named by its id alone    | **survived** first; test/appBudget.test.ts > the App's credential, bounded per caller > the App's key replaced: none of the old key's tokens used                          |
+| A10 | auth: caller.ts         | lookups not counted              | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A11 | auth: caller.ts         | repoAdminNow not counted         | test/appBudget.test.ts > the App's credential, bounded per caller > a repo turned on again and again by its admin: the App asked 30 times a minute                         |
+| A12 | auth: caller.ts         | a lookup counted after it        | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A13 | auth: appBudget.ts      | the limiter down lets it through | test/appBudget.test.ts > the App's credential, bounded per caller > the limiter down: 503, Retry-After 10, the App not asked                                               |
+| A14 | auth: appBudget.ts      | a lookup told it is an app call  | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A15 | auth: appBudget.ts      | a 429 without Retry-After        | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A16 | auth: appBudget.ts      | one count for every caller       | **survived** first; test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute |
+| A17 | auth: Limiter.ts        | a stranger as loose as a member  | **survived** first; test/limiter.test.ts > the limiter > the allowances: writes that call a shared service, a sign-in's polls, v1 at the Rust's rate, the App's credential |
+| A18 | api: Errors.ts          | auth's 429 loses its Retry-After | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| C00 | github: auth/Tokens.ts  | control                          | control: survives                                                                                                                                                          |
+
+## The limiter, round 3: one person from the day it ships, the rule's reads bounded
+
+`~/.t3/scratch/rate-limit-author-r3/mutate440.py`: the review's eleven survivors (MA), then mine of
+what this round changed (N). Each alone, `vitest run --bail 1` over github's `owner` and `user`,
+the vault, workspace's `sessions`, auth's `userId`, `recheck`, `caller` and `signIn`, the
+server's `rateLimits`, handlers' `limiter`, `limits`, `ownerSource`, `ownerFixtures` and
+`ownerRoutes`, then the owner walk; the first failing test named, the source restored.
+
+All 22 mutants were killed and the control survived. The review's survivors were answered
+first by tests:
+
+- the session's id at sign-in, at a check, and gained at a check (MA7, MA8);
+- the listing's rows validated through the read the rule calls (MA2a, MA2b);
+- a page without its count (MA1), and a plain 403 on the listing (MA3), in the walk;
+- `/api/v1`'s internal error logged (MA4);
+- the keyed digest's separator and current key (MA5, MA6);
+- namespaces by origin alone, and never 0 (MA10, MA11).
+
+| ID   | File                   | Mutant                                        | Killed by                                                                                                                                                   |
+| ---- | ---------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MA1  | github: user/owner.ts  | a page without its count read                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| MA2a | github: user/owner.ts  | any members value taken                       | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                     |
+| MA2b | github: user/owner.ts  | an account id of 0 taken                      | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                     |
+| MA3  | handlers: owners.ts    | a plain 403 on the listing read as not listed | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| MA4  | handlers: v1.ts        | v1's internal error unlogged                  | test/limits.test.ts > /api/v1, an internal error > is logged with its reason, and answered 500 with the allowance said                                      |
+| MA5  | vault: crypto.ts       | label and data run together                   | test/crypto.test.ts > keyedDigest > a name only the master key's holder can make: stable, keyed, labelled, 32 hex                                           |
+| MA6  | vault: Vault.ts        | the oldest key's digest                       | test/vault.test.ts > keyedDigest > is the current key's, the first in the ring: a rotation moves every name                                                 |
+| MA7  | auth: signIn.ts        | sign-in keeps no id                           | test/userId.test.ts > a session's GitHub user id > sign-in keeps the id GitHub gave                                                                         |
+| MA8  | auth: sessions.ts      | the check drops the id                        | test/userId.test.ts > a session's GitHub user id > a session made before sessions kept it gains it at its next check                                        |
+| MA10 | server: RateLimits.ts  | namespaces blind to the origin                | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two hosts on one path other namespaces, and every id a positive integer                  |
+| MA11 | server: RateLimits.ts  | a namespace of 0                              | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two hosts on one path other namespaces, and every id a positive integer                  |
+| N01  | github: user/owner.ts  | past the bound read on                        | test/owner.test.ts > the installation, as the user's own token lists it > past MAX_INSTALLATION_PAGES pages, as the first page counts: one request, no more |
+| N02  | github: user/owner.ts  | SAML's partial results ignored                | test/owner.test.ts > the installation, as the user's own token lists it > SAML's partial results, and it not listed: SsoPartial, never not listed           |
+| N03  | github: user/owner.ts  | a short list read as the end                  | test/owner.test.ts > the installation, as the user's own token lists it > a list without its count, or short of it, fails: never read as not listed         |
+| N04  | handlers: owners.ts    | partial results as not listed                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| N05  | handlers: owners.ts    | no deadline to speak of                       | test/ownerSource.test.ts > the rule's reads within RULE_DEADLINE_MS > pages each slower than nothing, together past 30 seconds: 502, nothing written        |
+| N06  | handlers: owners.ts    | no token, GitHub asked anyway                 | test/ownerFixtures.test.ts > the owner rule got subtly wrong > the token opened first and /user's 403 a refusal                                             |
+| N07  | auth: sessions.ts      | a session made before gains no id             | test/userId.test.ts > a session's GitHub user id > a session made before sessions kept it gains it at its next check                                        |
+| N08  | workspace: Sessions.ts | the store keeps no id gained                  | test/sessions.test.ts > Sessions > aUsersGitHubIdIsKeptWithTheirSession                                                                                     |
+| N09  | github: user/asUser.ts | sign-in's bound not the rule's                | test/userId.test.ts > the bound on a user's installations > past it at sign-in: told so, in words, and no session made                                      |
+| N10  | auth: signIn.ts        | past the bound at sign-in: internal           | test/userId.test.ts > the bound on a user's installations > past it at sign-in: told so, in words, and no session made                                      |
+| N11  | handlers: Limiter.ts   | the policy left out of a binding's key        | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                       |
+| C00  | github: user/owner.ts  | control                                       | control: survives                                                                                                                                           |
+
+## The App's credential, round 2: a sign-in's trade, the App kept, only GitHub's 404 remembered
+
+`~/.t3/scratch/rate-limit-author-r3/mutate473.py`: the review's survivors (MB) and wrong
+implementations, then mine of what this round changed (R). The wrong implementations are W1
+(MB9 with MB10), W2 (MB4) and W3 (MB6). Each alone, `vitest run --bail 1` over github's
+`installationTokens` and `auth`, workspace's `sessions`, auth's `signInBound`, `signIn`, `caller` and
+`consent`, the server's `rateLimits`, handlers' `limiter`, then `appBudget`; the first failing test
+named, the source restored.
+
+19 mutants and a control. 17 were killed at once. R08 (an expired state taken) was answered by a
+test; R13 (sign-ins loosely bounded) was killed once the allowance table's test ran unfiltered.
+
+R04 survives. With it, the per-request `Installations` builds its own token store on each
+request, yet the test that reads an installation's repositories three times sees one mint. The
+`Api` built on the first request is reused, so the stores built later are never asked for a
+token. I did not find why. The change passes the kept tokens to `Installations` explicitly,
+so it does not depend on that reuse. The control survived.
+
+| ID   | File                                   | Mutant                                          | Killed by                                                                                                                                                                            |
+| ---- | -------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| MB3  | github: auth/Tokens.ts                 | a stale refusal forgets the new token           | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > a token refused after it was replaced: the new one is kept                                    |
+| MB4  | github: auth/Tokens.ts                 | any mint failure remembered as gone             | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > only GitHub's 404 is remembered: a 500, a 429 or a 403 is asked again                         |
+| MB6  | auth: caller.ts                        | a lookup charged when the installation is known | test/appBudget.test.ts > the App's credential, each use counted once and only where it is spent > a repo the caller's check already knows asks the App nothing, and spends no lookup |
+| MB8  | auth: caller.ts                        | the app allowance spent before the admin check  | test/appBudget.test.ts > the App's credential, bounded per caller > a repo turned on again and again by its admin: the App asked 30 times a minute                                   |
+| MB9  | auth: appBudget.ts                     | a key unscoped                                  | test/signInBound.test.ts > an address, as a key > a digest only the deployment can make, within it; never the address itself                                                         |
+| MB10 | auth: appBudget.ts                     | a token itself a key                            | test/appBudget.test.ts > the App's credential, each use counted once and only where it is spent > a key is the deployment's and the caller's, never a token as sent                  |
+| R01  | github: auth/Tokens.ts                 | the first kept evicted, not the least used      | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > past its cap, the least recently used goes, not the first kept                                |
+| R02  | github: auth/Tokens.ts                 | the App made every request                      | test/installationTokens.test.ts > the App, kept > made once for its key; another key, another App, its tokens apart                                                                  |
+| R03  | handlers: repoGitHub.ts                | the key itself a name                           | test/appBudget.test.ts > the name the App's tokens are kept under > a digest of the App's id and key: never the key, another for another key                                         |
+| R04  | github: installations/Installations.ts | the installations' reads mint their own         | **survived**: see below                                                                                                                                                              |
+| R05  | auth: signIn.ts                        | sign-ins uncounted                              | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R06  | auth: signIn.ts                        | a sign-in traded again                          | test/signInBound.test.ts > a sign-in's trade with GitHub > once a sign-in: its callback sent again trades nothing                                                                    |
+| R07  | auth: signIn.ts                        | any state taken                                 | test/signInBound.test.ts > a sign-in's trade with GitHub > a state this server did not start trades nothing, however the cookie matches                                              |
+| R08  | auth: signIn.ts                        | an expired state taken                          | **survived** first; test/signInBound.test.ts > a sign-in's trade with GitHub > a sign-in past its ten minutes trades nothing                                                         |
+| R09  | auth: appBudget.ts                     | an address itself a key                         | test/signInBound.test.ts > an address, as a key > a digest only the deployment can make, within it; never the address itself                                                         |
+| R10  | auth: http.ts                          | auth's refusal without Retry-After              | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R11  | auth: signIn.ts                        | a limited sign-in redirected                    | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R12  | workspace: Sessions.ts                 | a used sign-in used again                       | test/sessions.test.ts > Sessions > aSignInIsUsedOnceWhileItLastsAndItsMarkIsSweptAfter                                                                                               |
+| R13  | auth: Limiter.ts                       | sign-ins loosely bounded                        | **survived** first; test/limiter.test.ts > the limiter > the allowances: writes that call a shared service, a sign-in's polls, v1 at the Rust's rate, the App's credential           |
+| C00  | github: auth/Tokens.ts                 | control                                         | control: survives                                                                                                                                                                    |
+
+## The App's credential, round 3: one network one caller, each installation its own clients
+
+`~/.t3/scratch/rate-limit-author-r3/mutate473r4.py`: mutants of the closure check's three fixes,
+and R04 again. Each alone, `vitest run --bail 1` over auth's `network` and `signInBound`,
+workspace's `sessions` and `migrations`, github's `installationTokens`, handlers' `appBudget`
+(the bounds, the kept tokens, the limiter down, each installation's token), then the server's
+unit tests; the first failing test named, the source restored.
+
+R04, which survived last round, is corrected here. Last round's section said the `Api` built on
+the first request was reused for reasons not found; the closure check found them. Effect reuses a
+layer an enclosing `provide` built: `withInstallation`'s clients had built `Api.layer` for
+installation `id`'s token, so `Installations` took that `Api` for every installation, and its
+`tokens` option was never read. A call for installation 2 from installation 1's scope carried
+installation 1's token. Both builds are now `local` to their call. With that, R04 is killed by
+the test that reads three times and mints once.
+
+12 mutants and a control. 11 were killed at once. Q11 (`withInstallation`'s clients taken from
+an enclosing scope) survived until the nested call's test also called through those clients.
+The control survived. Not run, as equivalent in the code as it stands:
+
+- `local` on the App's builds (`withInstallation`, `caller.installationNow`): each builds a new
+  layer value, so nothing is reused;
+- `local` on the crons' `Installations` and `Hooks`: nothing encloses them that builds either.
+
+| ID  | File                                   | Mutant                                        | Killed by                                                                                                                                                                           |
+| --- | -------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q01 | auth: network.ts                       | an IPv6 address counted whole                 | test/network.test.ts > networkOf > an IPv6 address is its /64: any interface of one network is one caller                                                                           |
+| Q02 | auth: network.ts                       | a mapped IPv4 address counted as IPv6         | test/network.test.ts > networkOf > an IPv4 address carried in IPv6 is that IPv4 address                                                                                             |
+| Q03 | auth: network.ts                       | a zone kept                                   | test/network.test.ts > networkOf > an IPv6 address is its /64: any interface of one network is one caller                                                                           |
+| Q04 | auth: network.ts                       | `::` standing for nothing                     | test/network.test.ts > networkOf > anything else is no address                                                                                                                      |
+| Q05 | auth: network.ts                       | an octet with a leading zero taken            | test/network.test.ts > networkOf > anything else is no address                                                                                                                      |
+| Q06 | auth: appBudget.ts                     | the address, not its network                  | test/signInBound.test.ts > one network, one count > an IPv6 network's addresses are one caller: its eleventh sign-in a minute waits                                                 |
+| Q07 | auth: signIn.ts                        | the limiter down redirected                   | test/signInBound.test.ts > the limiter down at sign-in > 503 with Retry-After 10, nothing traded, the sign-in's cookies kept                                                        |
+| Q08 | auth: signIn.ts                        | a state any deployment with the key takes     | test/signInBound.test.ts > a sign-in state, the deployment's own > a state another deployment signed, with the same key, trades nothing here                                        |
+| Q09 | workspace: Migrations.ts               | sign-ins pruned by a scan                     | test/sessions.test.ts > Sessions > signInsArePrunedByTheirExpiryIndexSixteenAUse                                                                                                    |
+| Q10 | github: installations/Installations.ts | an installation's Api from an enclosing scope | test/appBudget.test.ts > a call for an installation carries that installation's token > from one installation's scope, another's call carries the other's token                     |
+| Q11 | handlers: repoGitHub.ts                | clients from an enclosing scope               | **survived** first; test/appBudget.test.ts > a call for an installation carries that installation's token > from one installation's scope, another's call carries the other's token |
+| R04 | github: installations/Installations.ts | the installations' reads mint their own       | **survived** last round; test/appBudget.test.ts > the App's reads of its installations > take the kept token: one mint across requests, not one a request                           |
+| C00 | auth: network.ts                       | control                                       | control: survives                                                                                                                                                                   |

@@ -622,7 +622,9 @@ describe("lib.rs workspaces and repos", () => {
       github: (call) =>
         call.path === "/rate_limit"
           ? ok({})
-          : [403, "", "You have exceeded a secondary rate limit."],
+          : // GitHub's JSON for it: the Rust's test sends the words bare, which the client
+            // reads only as GitHub's `message`.
+            [403, "", '{"message":"You have exceeded a secondary rate limit."}'],
     }).run(
       Effect.gen(function* () {
         const c = yield* caller(bearer("ghp_dev"));
@@ -675,7 +677,7 @@ describe("the hourly check", () => {
     });
     return w.run(
       Effect.gen(function* () {
-        yield* session("tok", { checkedAt: T0 - RECHECK, github: live() });
+        yield* session("tok", { checkedAt: T0 - RECHECK, github: live(), userId: 4200 });
         const c = yield* caller(withCookies("mp_session=tok"));
         // GitHub says 2 now, not 1.
         expect(yield* c.workspace(2)).toBe(2);
@@ -745,7 +747,7 @@ describe("the hourly check", () => {
     const w = world({ github: () => installations([1]) });
     return w.run(
       Effect.gen(function* () {
-        yield* session("tok", { checkedAt: T0 - RECHECK, github: live() });
+        yield* session("tok", { checkedAt: T0 - RECHECK, github: live(), userId: 4200 });
         const sessions = yield* Sessions;
         expect(yield* sessions.claimCheck(yield* hash("tok"), T0, T0 + MIN)).toBe(true);
         expect((yield* caller(withCookies("mp_session=tok")))._tag).toBe("User");
@@ -776,6 +778,7 @@ describe("the hourly check", () => {
         yield* session("tok", {
           checkedAt: T0 - RECHECK,
           github: userToken("ghu_old", T0_SECS + 1800, "ghr_old"),
+          userId: 4200,
         });
         const c = yield* caller(withCookies("mp_session=tok"));
         expect(Redacted.value(yield* c.githubToken)).toBe("ghu_new");

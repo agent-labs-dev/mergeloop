@@ -39,7 +39,7 @@ export const branchRules = (
     let mergeMethods = [...defaultBranchRules.mergeMethods];
     const rulesRes = yield* api.request(
       "GET",
-      `/repos/${repo.toString()}/rules/branches/${refPath(branch)}`,
+      `/repos/${repo.toString()}/rules/branches/${yield* refPath(branch)}`,
     );
     let active: ReadonlyArray<Json>;
     if (isSuccess(rulesRes.status)) active = arr(rulesRes.body) ?? [];
@@ -74,7 +74,7 @@ export const branchRules = (
     // sees, and the branch counts as strict: a batch would be refused on a strict one.
     const classic = yield* api.request(
       "GET",
-      `/repos/${repo.toString()}/branches/${refPath(branch)}/protection/required_status_checks`,
+      `/repos/${repo.toString()}/branches/${yield* refPath(branch)}/protection/required_status_checks`,
     );
     if (isSuccess(classic.status)) {
       strict ||= at(classic.body, "strict") === true;

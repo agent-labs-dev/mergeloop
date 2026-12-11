@@ -2,7 +2,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Billing, type Subscription } from "../src/Billing.ts";
+import { Billing, MAX_KEY, type Subscription } from "../src/Billing.ts";
 import { Services } from "./support.ts";
 
 const sub = (status: string, quantity: number): Subscription => ({
@@ -78,6 +78,64 @@ describe("Billing", () => {
       expect(unsynced[0]?.subscription).toEqual(sub("active", 1));
       yield* b.setQuantity(2, 2);
       expect(yield* Effect.map(b.unsynced(1000, Option.none()), (p) => p.rows)).toEqual([]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aKeyedUseCountsOnceHoweverOftenItIsRecorded", () =>
+    Effect.gen(function* () {
+      const b = yield* Billing;
+      // A start replayed after a crash, or a step retried, records the same key again.
+      expect(yield* b.countOnce(1, "job", "job:7:1", 30)).toBe(true);
+      expect(yield* b.countOnce(1, "job", "job:7:1", 31)).toBe(false);
+      expect(yield* b.countOnce(1, "job", "job:8:1", 31)).toBe(true);
+      // The same key in another workspace, or of another kind, is its own.
+      expect(yield* b.countOnce(2, "job", "job:7:1", 31)).toBe(true);
+      expect(yield* b.countOnce(1, "pr", "job:7:1", 31)).toBe(true);
+      expect(yield* b.fairUseSince(1, "job", 0)).toBe(2);
+      // Taken back once: a second take-back finds nothing.
+      expect(yield* b.uncount(1, "job", "job:7:1")).toBe(true);
+      expect(yield* b.uncount(1, "job", "job:7:1")).toBe(false);
+      expect(yield* b.fairUseSince(1, "job", 0)).toBe(1);
+      // Unkeyed rows (the Rust's) count beside keyed ones.
+      yield* b.recordFairUse(1, "job", 40);
+      expect(yield* b.fairUseSince(1, "job", 0)).toBe(2);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("aKeyIsPlainAndBounded", () =>
+    Effect.gen(function* () {
+      const b = yield* Billing;
+      // Empty, too long, NUL, space, tab, DEL, beyond ASCII: refused to count and to take back.
+      for (const key of [
+        "",
+        "x".repeat(MAX_KEY + 1),
+        "a\u0000b",
+        "a b",
+        "a\tb",
+        "a\u007fb",
+        "a\u00e9b",
+      ]) {
+        const counted = yield* Effect.exit(b.countOnce(1, "job", key, 1));
+        const taken = yield* Effect.exit(b.uncount(1, "job", key));
+        expect([JSON.stringify(key), counted._tag, taken._tag]).toEqual([
+          JSON.stringify(key),
+          "Failure",
+          "Failure",
+        ]);
+      }
+      // The longest, and every visible character, are a key.
+      expect(yield* b.countOnce(1, "job", "x".repeat(MAX_KEY), 1)).toBe(true);
+      expect(yield* b.countOnce(1, "job", "!~", 1)).toBe(true);
+      // A workspace or a time that is no natural number is refused as well.
+      for (const [installationId, at] of [
+        [-1, 1],
+        [1, -1],
+        [1, 1.5],
+      ] as const) {
+        const r = yield* Effect.exit(b.countOnce(installationId, "job", "k", at));
+        expect([installationId, at, r._tag]).toEqual([installationId, at, "Failure"]);
+      }
+      expect((yield* Effect.exit(b.uncount(-1, "job", "k")))._tag).toBe("Failure");
     }).pipe(Effect.provide(Services)),
   );
 

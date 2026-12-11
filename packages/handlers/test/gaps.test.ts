@@ -121,7 +121,13 @@ describe("an internal error", () => {
     );
   });
 
-  it.effect("a device sign-in that does not parse: 500, logged without its JSON", () => {
+  it.effect.each<readonly [string, string]>([
+    ["cut short", '{"device_auth_id":"PLANTED0corrupt0device0q3"'],
+    [
+      "short of a field",
+      '{"device_auth_id":"PLANTED0corrupt0device0q3","user_code":"C","interval_secs":5}',
+    ],
+  ])("a device sign-in that does not parse, %s: 500, logged without its JSON", ([, row]) => {
     const { a, run } = signedIn();
     return run(
       Effect.gen(function* () {
@@ -129,7 +135,7 @@ describe("an internal error", () => {
         yield* vault.setWithHint(
           Scope.installation(1),
           CHATGPT_DEVICE_LOGIN,
-          Redacted.make('{"device_auth_id":"PLANTED0corrupt0device0q3"'),
+          Redacted.make(row),
           "c",
         );
         const res = yield* a.fetch(req("GET", "/api/w/1/settings", { headers: user }));

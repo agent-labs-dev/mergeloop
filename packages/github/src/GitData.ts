@@ -81,7 +81,10 @@ const createRef = (
     const exists =
       res.status === 422 && (str(at(res.body, "message")) ?? "").includes("already exists");
     if (exists) {
-      const now = yield* api.rest("GET", `/repos/${repo.toString()}/git/ref/${refPath(path)}`);
+      const now = yield* api.rest(
+        "GET",
+        `/repos/${repo.toString()}/git/ref/${yield* refPath(path)}`,
+      );
       if (str(at(now, "object", "sha")) === sha) return;
     }
     return yield* writeError(what, res);
@@ -98,7 +101,10 @@ const deleteRef = (api: Api_, repo: RepoName, name: string): Effect.Effect<void,
   Effect.gen(function* () {
     const what = `delete ref ${name}`;
     const path = yield* fullRef(what, name);
-    const res = yield* api.request("DELETE", `/repos/${repo.toString()}/git/refs/${refPath(path)}`);
+    const res = yield* api.request(
+      "DELETE",
+      `/repos/${repo.toString()}/git/refs/${yield* refPath(path)}`,
+    );
     const gone =
       res.status === 404 ||
       (res.status === 422 && (str(at(res.body, "message")) ?? "").includes("does not exist"));

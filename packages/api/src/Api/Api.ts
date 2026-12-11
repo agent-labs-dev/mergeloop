@@ -872,7 +872,7 @@ export class SettingsGroup extends group(
       name: "set_repo_defaults",
       effect: "writes",
       description:
-        "Sets what the workspace's repos follow where their config files say nothing. It applies at once, with no PR, to every repo that follows it. Needs a MergeLoop sign-in.",
+        "Sets what the workspace's repos follow where their config files say nothing. It applies at once, with no PR, to every repo that follows it. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
       body: {
         name: "defaults",
         description: "Every default, as `get_repo_defaults` returns them in `defaults`.",
@@ -905,7 +905,7 @@ export class SettingsGroup extends group(
       name: "set_api_key",
       effect: "writes",
       description:
-        "Sets the workspace's API key for a model provider, once the provider takes it. Needs a MergeLoop sign-in.",
+        "Sets the workspace's API key for a model provider, once the provider takes it. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
       args: { value: "The key." },
     },
   ),
@@ -920,7 +920,7 @@ export class SettingsGroup extends group(
       name: "delete_api_key",
       effect: "destroys",
       description:
-        "Removes the workspace's API key for a model provider. Needs a MergeLoop sign-in.",
+        "Removes the workspace's API key for a model provider. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
   tool(
@@ -934,7 +934,7 @@ export class SettingsGroup extends group(
       name: "start_chatgpt_login",
       effect: "writes",
       description:
-        "Starts a sign-in to a ChatGPT plan, for the workspace's Codex runs: returns a code, and the page where the user enters it. Then call `poll_chatgpt_login`. Needs a MergeLoop sign-in.",
+        "Starts a sign-in to a ChatGPT plan, for the workspace's Codex runs: returns a code, and the page where the user enters it. Then call `poll_chatgpt_login`. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
   tool(
@@ -947,7 +947,8 @@ export class SettingsGroup extends group(
     {
       name: "delete_chatgpt_login",
       effect: "destroys",
-      description: "Removes the workspace's ChatGPT login. Needs a MergeLoop sign-in.",
+      description:
+        "Removes the workspace's ChatGPT login. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
   tool(
@@ -961,7 +962,7 @@ export class SettingsGroup extends group(
       name: "poll_chatgpt_login",
       effect: "writes",
       description:
-        "Asks once whether the user entered the ChatGPT code, and keeps the login once they have. Call it no more often than the sign-in's `interval_secs`. Needs a MergeLoop sign-in.",
+        "Asks once whether the user entered the ChatGPT code, and keeps the login once they have. Call it no more often than the sign-in's `interval_secs`. Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.",
     },
   ),
 ) {}

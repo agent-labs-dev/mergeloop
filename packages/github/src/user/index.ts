@@ -5,6 +5,7 @@ export * from "./errors.ts";
 export * from "./installation.ts";
 export * from "./labels.ts";
 export * from "./listing.ts";
+export * from "./owner.ts";
 export * from "./setup.ts";
 export * from "./timeout.ts";
 export * from "./token.ts";

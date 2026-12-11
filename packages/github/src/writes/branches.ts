@@ -49,7 +49,9 @@ export const deleteBranch = (
   branch: string,
 ): Effect.Effect<void, GitHubError> =>
   Effect.flatMap(
-    api.request("DELETE", `/repos/${repo.toString()}/git/refs/heads/${refPath(branch)}`),
+    Effect.flatMap(refPath(branch), (ref) =>
+      api.request("DELETE", `/repos/${repo.toString()}/git/refs/heads/${ref}`),
+    ),
     (res) =>
       ok(res) || res.status === 404 || res.status === 422
         ? Effect.void
@@ -66,10 +68,12 @@ export const fastForwardBranch = (
   sha: string,
 ): Effect.Effect<void, GitHubError> =>
   Effect.asVoid(
-    api.rest("PATCH", `/repos/${repo.toString()}/git/refs/heads/${refPath(branch)}`, {
-      sha,
-      force: false,
-    }),
+    Effect.flatMap(refPath(branch), (ref) =>
+      api.rest("PATCH", `/repos/${repo.toString()}/git/refs/heads/${ref}`, {
+        sha,
+        force: false,
+      }),
+    ),
   );
 
 /**

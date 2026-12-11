@@ -1,6 +1,7 @@
 // The Worker's bounded runs as the GitHub App: discovery's `drain` and `scan`, the webhooks'
 // `sweep`, each on a cron of its own, and the drain once more after a delivery that asked for a
-// reread (`Webhooks.ts`).
+// reread (`Webhooks.ts`); and billing's seat sync and fair-use prune, on their own, which need
+// no App.
 //
 // Each scheduled run is one bounded run, within a time limit shorter than its schedule's
 // interval, and logged, its failure too: Alchemy's cron source swallows a failure, so a run
@@ -19,10 +20,17 @@
 // - a delivery: the secret 1, its object 1, its asks 1 (`MAX_ASKS` a statement; a delivery asks
 //   for one), then the drain after it, 501: 504. At most one such drain runs in an isolate at a
 //   time, and none for a delivery its object had applied already.
+// - seats: `SYNC_CALLS` 63 to Stripe, 46 to D1 (`billing.ts`): 109. Off (no Stripe), none. Its
+//   budget starts before its hold (`StripeLedger.holdSeatSync`, `SYNC_HOLD_MS`) and ends before
+//   it; every write carries the hold, and its release is bounded, so two never set one
+//   subscription's seats in turn.
+// - prune: `PRUNE_BATCHES` 20 to D1. Two at once delete different rows, or none.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { pruneCounts } from "@mergeloop/billing";
 import { drain, drainHolding, RELEASE_MS, scan } from "@mergeloop/discovery";
 import { App, Hooks, Installations, User } from "@mergeloop/github";
+import { syncSeats } from "@mergeloop/handlers";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { sweep } from "@mergeloop/webhooks";
 import { Redeliveries } from "@mergeloop/workspace";
@@ -90,7 +98,7 @@ export interface Run<R> {
 export const DRAIN = {
   cron: "*/2 * * * *",
   limit: Duration.minutes(10),
-  run: asApp(drain.pipe(Effect.provide(Installations.layer))),
+  run: asApp(drain.pipe(Effect.provide(Installations.layer, { local: true }))),
 };
 
 /**
@@ -100,7 +108,7 @@ export const DRAIN = {
 export const SCAN = {
   cron: "17 * * * *",
   limit: Duration.minutes(10),
-  run: asApp(scan.pipe(Effect.provide(Installations.layer))),
+  run: asApp(scan.pipe(Effect.provide(Installations.layer, { local: true }))),
 };
 
 /**
@@ -141,7 +149,7 @@ export const SWEEP_ONCE = Effect.gen(function* () {
 export const SWEEP = {
   cron: "*/5 * * * *",
   limit: Duration.minutes(4),
-  run: asApp(SWEEP_ONCE.pipe(Effect.provide(Hooks.layer))),
+  run: asApp(SWEEP_ONCE.pipe(Effect.provide(Hooks.layer, { local: true }))),
 };
 
 /** The drain after a delivery: within the 30 seconds workerd keeps `waitUntil` work after it. */
@@ -156,7 +164,7 @@ export const HOLD_AFTER_DELIVERY_MS = 30_000;
 
 /** The drain after a delivery, holding the run for `HOLD_AFTER_DELIVERY_MS`. */
 export const DRAIN_AFTER_DELIVERY = asApp(
-  drainHolding(HOLD_AFTER_DELIVERY_MS).pipe(Effect.provide(Installations.layer)),
+  drainHolding(HOLD_AFTER_DELIVERY_MS).pipe(Effect.provide(Installations.layer, { local: true })),
 );
 
 /**
@@ -190,11 +198,27 @@ export interface Scheduled<R> {
   readonly run: Effect.Effect<unknown, unknown, R>;
 }
 
+/** Billing's seats, set in Stripe where they changed: every minute, as the Rust's loop. */
+export const SEATS = {
+  cron: "* * * * *",
+  limit: Duration.seconds(45),
+  run: syncSeats,
+};
+
+/** The fair-use counts older than a day, deleted: hourly, as the Rust's prune loop. */
+export const PRUNE = {
+  cron: "41 * * * *",
+  limit: Duration.seconds(45),
+  run: pruneCounts,
+};
+
 /** The Worker's scheduled runs, each on its own cron. */
 export const CRONS = [
   { name: "drain", ...DRAIN },
   { name: "scan", ...SCAN },
   { name: "sweep", ...SWEEP },
+  { name: "seats", ...SEATS },
+  { name: "prune", ...PRUNE },
 ] as const;
 
 /**

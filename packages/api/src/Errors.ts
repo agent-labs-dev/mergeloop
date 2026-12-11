@@ -71,8 +71,12 @@ export class PayloadTooLarge extends make("PayloadTooLarge", 413) {}
 export class UnsupportedMediaType extends make("UnsupportedMediaType", 415) {}
 /** 422: a JSON body of the wrong shape. */
 export class Unprocessable extends make("Unprocessable", 422) {}
-/** 429. */
-export class TooManyRequests extends make("TooManyRequests", 429) {}
+/** 429. With `retryAfterSecs`, how long until the caller may ask again, in `Retry-After`. */
+export class TooManyRequests extends Data.TaggedError("TooManyRequests")<{
+  readonly message: string;
+  readonly retryAfterSecs?: number | undefined;
+}> {}
+statusOf.TooManyRequests = 429;
 /** 500: says only `internal error`; `message` is for the log. */
 export class Internal extends make("Internal", 500) {}
 /**
@@ -115,8 +119,8 @@ export const refused = (refusal: Refusal, message: string): Forbidden | Conflict
     ? new Forbidden({ message, refusal })
     : new Conflict({ message, refusal });
 
-/** A refusal with a status: `ApiError::Status`. */
-export const withStatus = (status: number, message: string): ApiError => {
+/** A refusal with a status: `ApiError::Status`; a 429's or a 503's `Retry-After` with it. */
+export const withStatus = (status: number, message: string, retryAfterSecs?: number): ApiError => {
   switch (status) {
     case 400:
       return new BadRequest({ message });
@@ -137,13 +141,17 @@ export const withStatus = (status: number, message: string): ApiError => {
     case 422:
       return new Unprocessable({ message });
     case 429:
-      return new TooManyRequests({ message });
+      return new TooManyRequests(
+        retryAfterSecs === undefined ? { message } : { message, retryAfterSecs },
+      );
     case 501:
       return new NotImplemented({ message });
     case 502:
       return new BadGateway({ message });
     case 503:
-      return new Unavailable({ message });
+      return new Unavailable(
+        retryAfterSecs === undefined ? { message } : { message, retryAfterSecs },
+      );
     default:
       return new Internal({ message });
   }
@@ -156,7 +164,7 @@ export const withStatus = (status: number, message: string): ApiError => {
 export const fromAuth = (e: AuthError, nowMs: number): Effect.Effect<ApiError> => {
   switch (e._tag) {
     case "AuthRefused":
-      return Effect.succeed(withStatus(e.status, e.message));
+      return Effect.succeed(withStatus(e.status, e.message, e.retryAfterSecs));
     case "AuthInternal":
       return Effect.succeed(new Internal({ message: e.reason }));
     case "AuthLimited":
@@ -187,7 +195,7 @@ export const toResponse = (e: ApiError): HttpServerResponse.HttpServerResponse =
     status: statusOfError(e),
     // Whole seconds, at least 1: `wait.as_secs().max(1)`.
     headers:
-      e._tag === "Unavailable" && e.retryAfterSecs !== undefined
+      (e._tag === "Unavailable" || e._tag === "TooManyRequests") && e.retryAfterSecs !== undefined
         ? { "retry-after": String(Math.max(1, Math.floor(e.retryAfterSecs))) }
         : {},
   });

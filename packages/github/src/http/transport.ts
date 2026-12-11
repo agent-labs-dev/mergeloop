@@ -138,6 +138,7 @@ const sendWith = <B>(
     res: HttpClientResponse.HttpClientResponse,
   ) => Effect.Effect<Read<B>, HttpClientError.HttpClientError | GitHubFailed>,
   retries: boolean,
+  follow = true,
 ): Effect.Effect<Sent<B>, GitHubError> =>
   Effect.gen(function* () {
     let backoffMs = FIRST_BACKOFF_MS;
@@ -153,6 +154,11 @@ const sendWith = <B>(
           const res = yield* client
             .execute(request)
             .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
+          // Refusing redirects, any 3xx is one: none is an answer of the resource asked for.
+          if (!follow && res.status >= 300 && res.status < 400) {
+            yield* release(res);
+            return yield* new GitHubFailed({ reason: `${what}: a redirect, not followed` });
+          }
           const location = res.headers.location;
           if (!REDIRECTS.has(res.status) || location === undefined) return res;
           yield* release(res);
@@ -230,16 +236,68 @@ const sendWith = <B>(
     }
   });
 
-/** Whether a failed attempt is sent again: set by what repeating the request does. */
+/** How a request is sent: set by what repeating it does, and by what its answer may be. */
 export interface SendOptions {
   /**
    * Retry a 5xx, a network failure or a timeout. True only for a request that is harmless to
    * repeat: a read, or a write that sets a state. A request that creates something goes once.
    */
   readonly retries: boolean;
+  /**
+   * Follow a redirect (by default). `false`: any 3xx fails the call, so its answer is the one the
+   * request to `API + path` that carried the token got, in one request: `fetch` is told
+   * `redirect: "manual"`, so it follows none itself.
+   */
+  readonly redirects?: boolean;
+  /** The most bytes of a body held: past it, the call fails. By default `MAX_TEXT_BYTES`. */
+  readonly maxBytes?: number;
 }
 
-/** The status and the whole body, as text. */
+/**
+ * The most of an answer `sendText` holds, a bound on what GitHub can make a Worker of 128 MiB
+ * hold: well past any page or GraphQL answer this client reads. A job log streams instead.
+ */
+export const MAX_TEXT_BYTES = 16 * 1024 * 1024;
+
+/** The body as text, failing once it passes `max` bytes: never held past it. */
+const boundedText = (
+  what: string,
+  res: HttpClientResponse.HttpClientResponse,
+  max: number,
+): Effect.Effect<string, HttpClientError.HttpClientError | GitHubFailed> => {
+  const tooLarge = () => new GitHubFailed({ reason: `${what}: an answer past ${max} bytes` });
+  const length = Number(res.headers["content-length"]);
+  if (Number.isFinite(length) && length > max) {
+    return Effect.andThen(release(res), Effect.fail(tooLarge()));
+  }
+  const chunks: Array<Uint8Array> = [];
+  let total = 0;
+  return Stream.runForEach(
+    Stream.catchIf(
+      res.stream,
+      (e) => e.reason._tag === "EmptyBodyError",
+      () => Stream.empty,
+    ),
+    (chunk) => {
+      total += chunk.length;
+      if (total > max) return Effect.fail(tooLarge());
+      chunks.push(chunk);
+      return Effect.void;
+    },
+  ).pipe(
+    Effect.map(() => {
+      const all = new Uint8Array(total);
+      let at = 0;
+      for (const c of chunks) {
+        all.set(c, at);
+        at += c.length;
+      }
+      return new TextDecoder().decode(all);
+    }),
+  );
+};
+
+/** The status and the whole body, as text, up to `options.maxBytes`. */
 export const sendText = (
   client: HttpClient.HttpClient,
   what: string,
@@ -250,8 +308,13 @@ export const sendText = (
     client,
     what,
     build,
-    (res) => Effect.map(res.text, (text) => ({ text, value: text })),
+    (res) =>
+      Effect.map(boundedText(what, res, options.maxBytes ?? MAX_TEXT_BYTES), (text) => ({
+        text,
+        value: text,
+      })),
     options.retries,
+    options.redirects ?? true,
   );
 
 /**
@@ -283,7 +346,7 @@ export const sendStream = <A>(
             ),
             (ok) => ({ text: "", value: { ok } }),
           )
-        : Effect.map(res.text, (text) => ({ text, value: { text } })),
+        : Effect.map(boundedText(what, res, MAX_TEXT_BYTES), (text) => ({ text, value: { text } })),
     true,
   );
 

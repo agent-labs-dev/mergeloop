@@ -1,11 +1,17 @@
 export {
   App,
+  GONE_FOR,
+  InstallationTokens,
   type MintedToken,
+  memoryTokens,
+  RENEW_BEFORE,
   revokeToken,
   type Scope,
   scopedToken,
+  TOKENS_CAP,
   type Token,
   Tokens,
+  type TokensShape,
 } from "./auth/Tokens.ts";
 export * as Client from "./Client.ts";
 export * as Checks from "./checks.ts";

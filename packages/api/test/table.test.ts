@@ -20,7 +20,15 @@ import * as SchemaAST from "effect/SchemaAST";
 import { agentOf, PATH_ARGS, routesOf, type Tool, tool, toolsOf } from "../src/Agent.ts";
 import { Body } from "../src/Errors.ts";
 import { RoutesApi } from "../src/Routes.ts";
-import { axumPath, ROUTES, PATH_ARGS as RUST_PATH_ARGS, read, readmeTools } from "./rust.ts";
+import {
+  axumPath,
+  INTENDED,
+  intended,
+  ROUTES,
+  PATH_ARGS as RUST_PATH_ARGS,
+  read,
+  readmeTools,
+} from "./rust.ts";
 
 const ROWS = routesOf(RoutesApi);
 
@@ -214,7 +222,7 @@ describe("the table is ROUTES", () => {
       if (agent._tag !== "Tool") throw new Error(`${where} is exempt; the Rust's is a tool`);
       expect(agent.name, where).toBe(rust.agent.name);
       expect(agent.effect, where).toBe(rust.agent.effect.toLowerCase());
-      expect(agent.description, where).toBe(rust.agent.description);
+      expect(agent.description, where).toBe(intended(agent.name, rust.agent.description));
       const body = rust.agent.args.find((a) => a.ty.kind === "Body");
       if (body !== undefined) {
         expect(agent.body, where).toEqual({ name: body.name, description: body.description });
@@ -226,6 +234,20 @@ describe("the table is ROUTES", () => {
         );
       }
     });
+  });
+
+  it("eachIntendedDifferenceIsOneSentenceOfTheRustsReplaced", () => {
+    // Each names a tool of both tables, whose Rust description holds the sentence once and whose
+    // own holds the replacement once: the list cannot outlive what it excuses.
+    for (const [name, d] of Object.entries(INTENDED)) {
+      const rust = ROUTES.find((r) => r.agent._tag === "Tool" && r.agent.name === name);
+      const ours = toolsOf(RoutesApi).find((t) => t.tool.name === name);
+      expect(rust, name).toBeDefined();
+      expect(ours, name).toBeDefined();
+      const theirs = rust?.agent._tag === "Tool" ? rust.agent.description : "";
+      expect(theirs.split(d.rust).length - 1, name).toBe(1);
+      expect((ours?.tool.description ?? "").split(d.ours).length - 1, name).toBe(1);
+    }
   });
 
   it("pathArgumentsAreTheRustsByteForByte", () => {

@@ -119,14 +119,28 @@ export type CallError =
       readonly status: number;
       readonly text: string;
     }
-  | { readonly _tag: "Limited"; readonly secs: number; readonly text: string }
+  | {
+      readonly _tag: "Limited";
+      /** 503, GitHub's limit; 429, one of MergeLoop's own. */
+      readonly status: number;
+      readonly secs: number;
+      readonly text: string;
+    }
   | { readonly _tag: "Internal" };
 
 /** An `ApiError` met before the route answered: building its request. */
 export const callError = (e: ApiError): CallError => {
   if (e._tag === "Internal") return { _tag: "Internal" };
-  if (e._tag === "Unavailable" && e.retryAfterSecs !== undefined) {
-    return { _tag: "Limited", secs: e.retryAfterSecs, text: e.message };
+  if (
+    (e._tag === "Unavailable" || e._tag === "TooManyRequests") &&
+    e.retryAfterSecs !== undefined
+  ) {
+    return {
+      _tag: "Limited",
+      status: e._tag === "Unavailable" ? 503 : 429,
+      secs: e.retryAfterSecs,
+      text: e.message,
+    };
   }
   if ("refusal" in e && e.refusal !== undefined) {
     return {
@@ -148,7 +162,10 @@ export interface RouteAnswer {
   readonly retryAfter: string | undefined;
 }
 
-/** `answer`: the route's answer as the agent reads it. Only a rate limit is a 503 with `Retry-After`. */
+/**
+ * `answer`: the route's answer as the agent reads it. A rate limit is a 503 with `Retry-After`
+ * (GitHub's, as the Rust's), or a 429 with one (MergeLoop's own limits, which the Rust has not).
+ */
 export const fromRoute = (answer: RouteAnswer): Effect.Effect<string, CallError> => {
   if (answer.status >= 200 && answer.status < 300) {
     return Effect.succeed(answer.text === "" ? "Done." : answer.text);
@@ -162,9 +179,15 @@ export const fromRoute = (answer: RouteAnswer): Effect.Effect<string, CallError>
     });
   }
   // `retry_after`: the header as `u64::from_str` reads it, trimmed, a leading `+` allowed.
-  const secs = answer.status === 503 ? answer.retryAfter?.trim() : undefined;
+  const secs =
+    answer.status === 503 || answer.status === 429 ? answer.retryAfter?.trim() : undefined;
   if (secs !== undefined && /^\+?[0-9]+$/.test(secs) && BigInt(secs) <= U64_MAX) {
-    return Effect.fail({ _tag: "Limited", secs: Number(BigInt(secs)), text: answer.text });
+    return Effect.fail({
+      _tag: "Limited",
+      status: answer.status,
+      secs: Number(BigInt(secs)),
+      text: answer.text,
+    });
   }
   return Effect.fail({ _tag: "Status", status: answer.status, text: answer.text });
 };
@@ -181,7 +204,7 @@ export const result = (outcome: Option.Option<CallError>, text: string): unknown
     e._tag === "Internal"
       ? [{ status: 500 }, "Internal error."]
       : e._tag === "Limited"
-        ? [{ status: 503, retry_after: Math.max(1, e.secs) }, e.text]
+        ? [{ status: e.status, retry_after: Math.max(1, e.secs) }, e.text]
         : e._tag === "Refused"
           ? [{ status: e.status, refusal: e.refusal }, e.text]
           : [{ status: e.status }, e.text];

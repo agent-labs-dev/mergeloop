@@ -54,6 +54,7 @@ export const TABLES = {
     checking_until: 0,
     github_nonce: 64,
     github_ciphertext: 64 * 1024,
+    user_id: 0,
   },
   login_codes: {
     code_hash: 128,
@@ -63,6 +64,7 @@ export const TABLES = {
     token_ciphertext: 4096,
     expires_at: 0,
   },
+  sign_ins: { state_hash: 128, expires_at: 0 },
   consents: {
     request_hash: 128,
     browser_hash: 128,
@@ -92,7 +94,7 @@ export const TABLES = {
     trial_end: 0,
   },
   seats: { installation_id: 0, login: 256, added_at: 0 },
-  fair_use: { installation_id: 0, kind: 8, at: 0 },
+  fair_use: { installation_id: 0, kind: 8, at: 0, key: 200 },
   redeliveries: {
     guid: 256,
     delivery_id: 0,
@@ -105,6 +107,8 @@ export const TABLES = {
   redelivery_runs: { id: 0, holder: 64, held_until: 0 },
   redelivery_guard: { token: 64, held: 0 },
   pushed_commits: { installation_id: 0, repo: 256, branch: 256, sha: 64, at: 0 },
+  stripe_customers: { installation_id: 0, customer: 256 },
+  seat_sync_runs: { id: 0, holder: 64, held_until: 0, after: 0 },
   reread_asks: { installation: 0, repository: 0, gen: 0, due_at: 0, tries: 0 },
   reread_runs: { id: 0, holder: 64, held_until: 0 },
   reread_scan: { id: 0, next_page: 0 },

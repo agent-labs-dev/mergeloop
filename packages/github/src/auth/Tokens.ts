@@ -181,58 +181,86 @@ export const revokeToken = (
     }
   });
 
-/** The token the client acts with: one installation's. */
-export class Tokens extends Context.Service<
-  Tokens,
-  {
-    readonly installationId: number;
-    /** A token of the installation that GitHub takes for at least 5 more minutes. */
-    readonly token: Effect.Effect<Token, GitHubError>;
-    /**
-     * Forgets `token`, which GitHub refused (401), if it is still the one kept: the next `token`
-     * mints anew. A token already replaced is left alone.
-     */
-    readonly invalidate: (token: Token) => Effect.Effect<void>;
-  }
->()("@mergeloop/github/Tokens") {
+/** What `Tokens` gives: a token of one installation. */
+export interface TokensShape {
+  readonly installationId: number;
+  /** A token of the installation that GitHub takes for at least 5 more minutes. */
+  readonly token: Effect.Effect<Token, GitHubError>;
   /**
-   * Mints through `App` and keeps the token in memory, minting again 5 minutes before it
-   * expires. GitHub's tokens live an hour: counted from when it answered, as the Rust does.
-   *
-   * Callers that ask while a mint is under way wait for it, and share its token, or its failure
-   * as GitHub answered it. The mint is charged to the caller that started it, whose
-   * `RequestCount` its requests count in; waiters pay nothing for it. A mint that ends for its
-   * own caller's sake, its budget spent or the caller interrupted, says nothing of GitHub: its
-   * waiters start again, and one of them mints, charged to itself.
+   * Forgets `token`, which GitHub refused (401), if it is still the one kept: the next `token`
+   * mints anew. A token already replaced is left alone.
    */
+  readonly invalidate: (token: Token) => Effect.Effect<void>;
+}
+
+/** How long before a kept token expires it is minted anew: 5 minutes. */
+export const RENEW_BEFORE = 300_000;
+
+/**
+ * How long an installation GitHub says does not exist (a mint's 404) is taken at its word: a
+ * minute, then it is asked again. Long enough that a caller repeating a call on one costs the App
+ * one request a minute; short enough that an installation GitHub had not finished creating when
+ * first asked (its webhook can come first) works a minute later. Never for ever: a 404 is GitHub's
+ * answer at one moment, not a fact.
+ */
+export const GONE_FOR = 60_000;
+
+/**
+ * Installation `installationId`'s tokens, minted through `app` and kept in memory, minted again
+ * `RENEW_BEFORE` it expires. GitHub's tokens live an hour: counted from when it answered, as the
+ * Rust does. A 404 is remembered `GONE_FOR`.
+ *
+ * Callers that ask while a mint is under way wait for it, and share its token, or its failure
+ * as GitHub answered it. The mint is charged to the caller that started it, whose
+ * `RequestCount` its requests count in; waiters pay nothing for it. A mint that ends for its
+ * own caller's sake, its budget spent or the caller interrupted, says nothing of GitHub: its
+ * waiters start again, and one of them mints, charged to itself.
+ */
+export const memoryTokens = (app: App["Service"], installationId: number): TokensShape => {
+  let cached: { readonly token: Token; readonly expiresAt: number } | undefined;
+  let goneUntil = Number.NEGATIVE_INFINITY;
+  const fresh = Effect.map(Clock.currentTimeMillis, (now) =>
+    cached !== undefined && cached.expiresAt > now + RENEW_BEFORE ? cached.token : undefined,
+  );
+  const current = sharedFlight(
+    fresh,
+    app.mint(installationId).pipe(
+      Effect.tap((m) =>
+        Effect.map(Clock.currentTimeMillis, (at) => {
+          cached = { token: m.token, expiresAt: at + 3_600_000 };
+        }),
+      ),
+      Effect.tapError((e) =>
+        e._tag === "GitHubNotFound"
+          ? Effect.map(Clock.currentTimeMillis, (at) => {
+              goneUntil = at + GONE_FOR;
+            })
+          : Effect.void,
+      ),
+      Effect.map((m) => m.token),
+    ),
+  );
+  const token = Effect.flatMap(Clock.currentTimeMillis, (now) =>
+    now < goneUntil
+      ? Effect.fail(new GitHubNotFound({ what: `installation ${installationId}` }))
+      : current,
+  );
+  const invalidate = (refused: Token) =>
+    Effect.sync(() => {
+      if (cached !== undefined && Redacted.value(cached.token) === Redacted.value(refused)) {
+        cached = undefined;
+      }
+    });
+  return { installationId, token, invalidate };
+};
+
+/** The token the client acts with: one installation's. */
+export class Tokens extends Context.Service<Tokens, TokensShape>()("@mergeloop/github/Tokens") {
+  /** `memoryTokens` of the `App` provided, for the layer's life. */
   static layerMemory(installationId: number): Layer.Layer<Tokens, never, App> {
     return Layer.effect(
       Tokens,
-      Effect.gen(function* () {
-        const app = yield* App;
-        let cached: { readonly token: Token; readonly expiresAt: number } | undefined;
-        const fresh = Effect.map(Clock.currentTimeMillis, (now) =>
-          cached !== undefined && cached.expiresAt > now + 300_000 ? cached.token : undefined,
-        );
-        const current = sharedFlight(
-          fresh,
-          app.mint(installationId).pipe(
-            Effect.tap((m) =>
-              Effect.map(Clock.currentTimeMillis, (at) => {
-                cached = { token: m.token, expiresAt: at + 3_600_000 };
-              }),
-            ),
-            Effect.map((m) => m.token),
-          ),
-        );
-        const invalidate = (refused: Token) =>
-          Effect.sync(() => {
-            if (cached !== undefined && Redacted.value(cached.token) === Redacted.value(refused)) {
-              cached = undefined;
-            }
-          });
-        return Tokens.of({ installationId, token: current, invalidate });
-      }),
+      Effect.map(App, (app) => Tokens.of(memoryTokens(app, installationId))),
     );
   }
 
@@ -244,6 +272,86 @@ export class Tokens extends Context.Service<
         installationId,
         token: Effect.succeed(typeof value === "string" ? token(value) : value),
         invalidate: () => Effect.void,
+      }),
+    );
+  }
+}
+
+/** The installations whose tokens `InstallationTokens.memory` keeps at most: the oldest goes. */
+export const TOKENS_CAP = 1_000;
+
+/**
+ * The App, and every installation's tokens, kept across requests: an isolate's. The App is made
+ * once for its key, so what it learns that does not change (its bot's login) is asked once, and
+ * its private key is imported once. A token is minted once an hour per installation, not once a
+ * request. Each installation's are its own (`memoryTokens`), found by its id alone, so a request
+ * is only ever given the installation it names. Kept for one App: another, as when the vault's
+ * App is replaced or its key rotated, drops all of it at once. Past `cap` installations, the
+ * least recently used goes.
+ */
+export class InstallationTokens extends Context.Service<
+  InstallationTokens,
+  {
+    /**
+     * The App `appKey` names, made by `make` the first time: a digest of its id and private key,
+     * never the key itself.
+     */
+    readonly app: <E>(
+      appKey: string,
+      make: Effect.Effect<App["Service"], E>,
+    ) => Effect.Effect<App["Service"], E>;
+    /** Installation `id`'s tokens, minted through `app`, the App `appKey` names. */
+    readonly of: (app: App["Service"], appKey: string, id: number) => Effect.Effect<TokensShape>;
+  }
+>()("@mergeloop/github/InstallationTokens") {
+  /** In memory, at most `cap` installations: the value's, however often the layer is built. */
+  static memory(cap: number = TOKENS_CAP): Layer.Layer<InstallationTokens> {
+    let kept:
+      | {
+          readonly key: string;
+          app: App["Service"] | undefined;
+          readonly tokens: Map<number, TokensShape>;
+        }
+      | undefined;
+    /** The App `appKey` names' entry: a new one, all else dropped, for another key. */
+    const entry = (appKey: string) => {
+      if (kept === undefined || kept.key !== appKey) {
+        kept = { key: appKey, app: undefined, tokens: new Map() };
+      }
+      return kept;
+    };
+    return Layer.succeed(
+      InstallationTokens,
+      InstallationTokens.of({
+        app: (appKey, make) =>
+          Effect.suspend(() => {
+            const known = entry(appKey).app;
+            if (known !== undefined) return Effect.succeed(known);
+            return Effect.tap(make, (made) =>
+              Effect.sync(() => {
+                const now = entry(appKey);
+                now.app ??= made;
+              }),
+            );
+          }),
+        of: (app, appKey, id) =>
+          Effect.sync(() => {
+            const tokens = entry(appKey).tokens;
+            const found = tokens.get(id);
+            if (found !== undefined) {
+              // Used again: the most recently used now.
+              tokens.delete(id);
+              tokens.set(id, found);
+              return found;
+            }
+            if (tokens.size >= cap) {
+              const oldest = tokens.keys().next();
+              if (oldest.done !== true) tokens.delete(oldest.value);
+            }
+            const made = memoryTokens(app, id);
+            tokens.set(id, made);
+            return made;
+          }),
       }),
     );
   }

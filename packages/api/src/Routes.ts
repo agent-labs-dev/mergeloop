@@ -14,6 +14,9 @@ import { OAuthGroup } from "./Api/OAuth.ts";
 import { AgentReviewGroup, ReviewSettingsGroup } from "./Api/Review.ts";
 import { ReviewStatsGroup } from "./Api/ReviewStats.ts";
 import { V1Group } from "./Api/V1.ts";
+
+export { V1Budget } from "./Api/V1.ts";
+
 import { WebhooksGroup } from "./Api/Webhook.ts";
 import { ApiErrors, BodyLimit } from "./Errors.ts";
 import { SystemGroup } from "./System.ts";

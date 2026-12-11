@@ -181,6 +181,37 @@ export const rustPathArgs = (route: RustRoute) =>
     });
 
 /** `Tool::listing`, as JSON values; serde_json sorts the keys when it writes them. */
+/**
+ * Where a description differs from the Rust's on purpose, each a whole sentence replaced: what the
+ * Rust says, and what this table says in its place. The owner rule (`@mergeloop/handlers`'
+ * `owners.ts`) is the TypeScript's alone, so its routes say who may call them now.
+ */
+const RUST_WHO = "Needs a MergeLoop sign-in.";
+const OWNER_WHO =
+  "Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.";
+export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly ours: string }>> =
+  Object.fromEntries(
+    [
+      "set_repo_defaults",
+      "set_api_key",
+      "delete_api_key",
+      "start_chatgpt_login",
+      "delete_chatgpt_login",
+      "poll_chatgpt_login",
+      "set_review_settings",
+      "start_checkout",
+      "open_billing_portal",
+      "free_seat",
+    ].map((name) => [name, { rust: RUST_WHO, ours: OWNER_WHO }]),
+  );
+
+/** The Rust's description of `name`, with its intended difference made. */
+export const intended = (name: string, rust: string): string => {
+  const d = INTENDED[name];
+  return d === undefined ? rust : rust.replace(d.rust, d.ours);
+};
+
+/** A tool's listing as the Rust's MCP server lists it, its intended differences made. */
 export const rustListing = (route: RustRoute): unknown => {
   if (route.agent._tag !== "Tool") throw new Error("not a tool");
   const tool = route.agent;
@@ -203,7 +234,7 @@ export const rustListing = (route: RustRoute): unknown => {
         : { readOnlyHint: false, destructiveHint: true };
   return {
     name: tool.name,
-    description: tool.description,
+    description: intended(tool.name, tool.description),
     inputSchema: { type: "object", properties, required },
     annotations,
   };

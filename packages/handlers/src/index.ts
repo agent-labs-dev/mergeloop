@@ -29,6 +29,7 @@
 // 5. A write is one store call, so a Worker cut between two awaits leaves no half-write. Two
 //    routes write twice, where the vault holds one secret per call: `poll_chatgpt_login` and
 //    `delete_chatgpt_login`, each saying at the write what a cut leaves; both are repeatable.
+//    The routes that call a model provider list their calls and cuts in `settings.ts`.
 // 6. No handler reads `Date.now()`: the time is Effect's `Clock`, which `oneClock` fixes at the
 //    request's first read, so the caller's middleware (`callerOnOneClock`), the flow, the handler
 //    and the stores agree on it.
@@ -65,9 +66,27 @@
 //    client but values this code owns; its text goes to the log. A list says nothing of a repo the
 //    caller cannot read, not even how many. Each repo route runs within a budget of requests to
 //    GitHub; each module states its worst.
+// 13. A billing route that calls Stripe calls it as the Rust does, within its budget, never twice
+//    for one charge, and the webhook stores only what Stripe says when asked: `Stripe.ts` states
+//    the nine properties and `billing.ts` each route's worst case and what a cut leaves. The walk
+//    runs them over a fake Stripe (`test/fakeStripe.ts`), its faults per route. Nothing Stripe
+//    said reaches the client: Stripe failing is 502 `Stripe failed while MergeLoop {step}.`, its
+//    words, the secrets struck out, in the log; GitHub's failures take the same way
+//    (`upstream.ts`). The model providers' rule is stricter: nothing they say is kept at all.
+// 14. A write across a workspace (`owners.ts`' `WRITES`: the model keys, the ChatGPT sign-in, the
+//    repo defaults, the review settings, billing) is made on a personal account only by the
+//    account itself, by id, always; on an organization, by an owner, once its owners approved the
+//    App reading its members, and before that by anyone signed in who sees the workspace, as
+//    before. GitHub is asked at each write, with the caller's own token. GitHub failing to say is
+//    502, and nothing is written. Not in the Rust. `test/ownerRoutes.test.ts` fails a write route
+//    of the table placed in no list; the owner walk (`test/ownerWalk.ts`) runs each as every kind
+//    of caller the rule tells apart.
+// 15. What callers share is limited per caller (`Limiter.ts`): the owner rule's writes that call
+//    a shared service, 10 a minute, and a sign-in's polls, 60, counted after the rule
+//    (`owners.ts`' `WRITES`); `/api/v1`, 84 a caller a minute (`v1.ts`). On a deployment,
+//    Cloudflare's rate-limit bindings count them, per location.
 //
-// What stays 501: `pull_status`, which reads a repo's queue; under `ModelProviders.notPorted`, the routes that call out to a model provider; under
-// `Stripe.notPorted`, the billing routes that call Stripe; the queue's `lanes`, `open_pulls` and
+// What stays 501: `pull_status`, which reads a repo's queue; the queue's `lanes`, `open_pulls` and
 // `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
 // here: its entries are built into the Rust's binary from `content/changelog/`, which the
 // Worker's build does not bundle yet.
@@ -155,41 +174,104 @@ import { WebhooksLive } from "./webhooks.ts";
 export { AuthLive } from "./auth.ts";
 export {
   BillingLive,
+  type BillingServices,
+  CHECKOUT_CALLS,
+  CHECKOUT_MS,
+  CHECKOUT_STRIPE_CALLS,
+  CREATE_ROUNDS,
+  EXPIRES,
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
   PRICE_USD,
+  RELEASE_MS as SEAT_SYNC_RELEASE_MS,
   SEAT_PAGE,
   SEAT_PAGES,
+  SYNC_CALLS,
+  SYNC_HOLD_MS,
+  SYNC_MS,
+  SYNC_PAGE,
+  syncSeats,
   TRIAL_DAYS,
+  WEBHOOK_CALLS,
+  WEBHOOK_MS,
+  WEBHOOK_WRITES,
 } from "./billing.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
+export {
+  type Allowance,
+  APP_LIMITED,
+  APP_LIMITER_DOWN,
+  type BindingCall,
+  callerKey,
+  Limiter,
+  LimiterDown,
+  type LimiterShape,
+  LOOKUPS_LIMITED,
+  POLICIES,
+  type Policy,
+  scoped,
+  spendApp,
+  TAKE_MS,
+  TOKEN_KEY_LABEL,
+} from "./Limiter.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export { CookieOrigin, CROSS_SITE, crossSite, Guards, NoStore, PRIVATE } from "./Origin.ts";
 export { OAuthLive } from "./oauth.ts";
 export {
+  ACCOUNT_ONLY,
+  type Approval,
+  asTheApp,
+  type CallerToken,
+  type Count,
+  countWrites,
+  decide,
+  decideWith,
+  LIMITER_DOWN,
+  OWNER_ONLY,
+  OWNER_STEP,
+  Owners,
+  type OwnersShape,
+  POLLS_LIMITED,
+  RULE_DEADLINE_MS,
+  SSO_REQUIRED,
+  type Target,
+  theCallersListing,
+  WRITES,
+  WRITES_LIMITED,
+  type Write,
+} from "./owners.ts";
+export {
   type ChatGptLogin,
   DeviceLogin,
+  type Grant,
+  HOSTS,
   type KeyCheck,
   ModelProviders,
+  type Polled,
   ProviderFailed,
 } from "./Providers.ts";
 export { HISTORY_PAGE, llmStats, QueueLive } from "./queue.ts";
-export { GitHubAccess, QueueWake } from "./repoGitHub.ts";
+export { appKeyOf, GitHubAccess, QueueWake } from "./repoGitHub.ts";
 export { BUDGETS } from "./repoSettings.ts";
 export { REPO_PAGE, REPO_PAGES, REPOS_BUDGET, ReposLive } from "./repos.ts";
 export { HISTORY_DAYS, history, ReviewSettingsLive, settingsFrom } from "./reviewSettings.ts";
 export { ReviewStatsLive } from "./reviewStats.ts";
 export {
-  type CheckoutRequest,
+  type CheckoutSession,
+  PAGE as STRIPE_PAGE,
   STRIPE_ENV,
   Stripe,
   type StripeApi,
   type StripeConfig,
   StripeFailed,
+  SUBSCRIPTION_PAGES,
+  type SubscriptionNow,
   stripeConfig,
 } from "./Stripe.ts";
+export { ATTEMPTS, budgetSpent, StripeBudget, withBudget } from "./StripeHttp.ts";
 export { providerView, SettingsLive } from "./settings.ts";
+export { V1_LIMITED, V1BudgetLive } from "./v1.ts";
 export { stripeRoute, WebhooksLive } from "./webhooks.ts";
 
 /** The groups this package serves, by their name in `RoutesApi`. */

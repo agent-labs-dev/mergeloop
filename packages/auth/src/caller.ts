@@ -13,10 +13,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import { spendApp } from "./appBudget.ts";
 import { hash } from "./crypto.ts";
 import { appCredentials, type Deps } from "./deps.ts";
 import { type AuthError, type AuthRefused, internal, refused } from "./errors.ts";
 import { type Headers, sessionToken } from "./http.ts";
+import type { Who } from "./Limiter.ts";
 import { repoKey } from "./names.ts";
 import { type Readable, readable, readableContains } from "./Seen.ts";
 import {
@@ -54,6 +56,8 @@ const userCall =
 export interface SignedIn {
   /** Their GitHub login. */
   readonly login: string;
+  /** Their GitHub user id, from sign-in; none for a session made before sessions kept it. */
+  readonly userId: number | undefined;
   readonly installations: ReadonlyArray<number>;
   /** The workspace, if the user can access it: 404 `no such workspace` if not. */
   readonly workspace: (installationId: number) => Effect.Effect<number, AuthRefused>;
@@ -83,6 +87,7 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
   });
   return {
     login: s.login,
+    userId: s.userId,
     installations: s.installations,
     workspace,
     githubToken,
@@ -165,7 +170,6 @@ export type Caller =
   | ({ readonly _tag: "User"; readonly signedIn: SignedIn } & CallerOps)
   | ({ readonly _tag: "Token"; readonly token: Redacted.Redacted<string> } & CallerOps);
 
-/** The installation of the App on the repo, if it has one: as the App reads it, kept `SEEN_FOR`. */
 /** The App's installation on `repo`, as GitHub says now: no cache. */
 const installationNow = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
   User.installationFor(repo).pipe(
@@ -173,14 +177,27 @@ const installationNow = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
       App.layer({ appId: creds.id, privateKey: creds.pem }).pipe(
         Layer.provide(Layer.succeed(HttpClient.HttpClient, d.http)),
       ),
+      // The App these credentials name, never one an enclosing scope built.
+      { local: true },
     ),
     Effect.mapError(internal),
   );
 
-const installationOf = (d: Deps, creds: User.AppCredentials, repo: RepoName, key: string) =>
+/**
+ * The installation of the App on the repo, if it has one: as the App reads it, an installation
+ * kept `SEEN_FOR`. Asking the App takes one of `who`'s `lookups` first (`appBudget.ts`).
+ */
+const installationOf = (
+  d: Deps,
+  who: Who,
+  creds: User.AppCredentials,
+  repo: RepoName,
+  key: string,
+) =>
   Effect.gen(function* () {
     const seen = yield* d.seen.installations.get(key);
     if (Option.isSome(seen)) return seen;
+    yield* spendApp(d.budget, who, "lookups");
     const id = yield* installationNow(d, creds, repo);
     // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
     // installed is refused for up to 5 minutes. Only an installation is kept.
@@ -218,7 +235,7 @@ const makeCaller = (
         if (!reads) return yield* noRepo(repo);
         yield* d.seen.reads.put(key, true);
       }
-      return yield* installationOf(d, creds.value, repo, name);
+      return yield* installationOf(d, who, creds.value, repo, name);
     });
 
   const workspaceOf = (repo: RepoName) =>
@@ -277,7 +294,9 @@ const makeCaller = (
           return yield* refused(403, `You need admin access to ${repo} for this.`);
         }
         // The repository GitHub just named, in the installation GitHub says holds it now: one
-        // whose name moved to another installation is not this workspace's.
+        // whose name moved to another installation is not this workspace's. The App asked, so
+        // one of the caller's `app` allowance first.
+        yield* spendApp(d.budget, who, "app");
         const holder = yield* installationNow(d, creds.value, seen.value.name);
         if (!Option.contains(holder, id)) return yield* noRepo(repo);
         return { installationId: id, repoId: seen.value.repoId, name: seen.value.name };

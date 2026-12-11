@@ -22,6 +22,7 @@ import { Auth } from "../src/Auth.ts";
 import { AuthConfig, type PricingView, SetupToken } from "../src/config.ts";
 import { hash } from "../src/crypto.ts";
 import type { Reply } from "../src/http.ts";
+import { Limiter } from "../src/Limiter.ts";
 import { Seen } from "../src/Seen.ts";
 
 export type { Call, Scripted };
@@ -73,6 +74,8 @@ export interface Options {
   readonly pricing?: PricingView;
   /** GitHub's answer to each request. Default: 404. */
   readonly github?: (call: Call) => Scripted;
+  /** The limiter: by default exact windows in memory, one for the world. */
+  readonly limiter?: Layer.Layer<Limiter>;
 }
 
 /** A world for one test: its layer, what GitHub was asked, and what was logged. */
@@ -122,6 +125,7 @@ export const world = (options: Options = {}) => {
   const hosted = options.hostedApp === undefined ? app : options.hostedApp;
   const base = Layer.mergeAll(
     Layer.fresh(Seen.layerMemory),
+    options.limiter ?? Limiter.memory(),
     Layer.fresh(SetupToken.layerConfig),
     AuthConfig.make({
       publicUrl: options.publicUrl ?? "http://localhost:8080",
@@ -164,6 +168,8 @@ export const session = (
   token: string,
   options: {
     readonly login?: string;
+    /** The user's GitHub id, as sign-in keeps it; none, as a session made before it was kept. */
+    readonly userId?: number;
     readonly installations?: ReadonlyArray<number>;
     readonly github?: User.UserToken | null;
     readonly checkedAt?: number;
@@ -191,6 +197,7 @@ export const session = (
         login: options.login ?? "ada",
         avatarUrl: "",
         installations: options.installations ?? [1],
+        ...(options.userId === undefined ? {} : { userId: options.userId }),
       },
       expiresAt: options.expiresAt ?? T0 + 10 * MIN,
       checkedAt: options.checkedAt ?? T0,

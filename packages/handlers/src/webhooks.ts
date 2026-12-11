@@ -3,13 +3,11 @@
 // `Caller`: each is signed by its sender.
 import { PayloadTooLarge } from "@mergeloop/api/errors";
 import { notImplementedPort, WebhooksHandlers } from "@mergeloop/api/handlers";
-import type { Billing, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import type { HttpServerRequest } from "effect/http";
 import * as Layer from "effect/Layer";
-import { billingDeps, stripeWebhook } from "./billing.ts";
+import { type BillingServices, billingDeps, stripeWebhook } from "./billing.ts";
 import { onOneClock } from "./OneClock.ts";
-import type { Stripe } from "./Stripe.ts";
 
 const later = notImplementedPort("webhooks");
 
@@ -35,7 +33,7 @@ const bodyBytes = (request: HttpServerRequest.HttpServerRequest) =>
 export const stripeRoute: Effect.Effect<
   ReturnType<typeof notImplementedPort<"webhooks">>["stripe"],
   never,
-  Billing | Workspaces | Stripe
+  BillingServices
 > = Effect.map(
   billingDeps,
   (d) =>
@@ -46,10 +44,9 @@ export const stripeRoute: Effect.Effect<
       }),
 );
 
-export const WebhooksLive: Layer.Layer<WebhooksHandlers, never, Billing | Workspaces | Stripe> =
-  Layer.effect(
-    WebhooksHandlers,
-    Effect.map(stripeRoute, (stripe) =>
-      onOneClock(WebhooksHandlers.of({ github: later.github, stripe })),
-    ),
-  );
+export const WebhooksLive: Layer.Layer<WebhooksHandlers, never, BillingServices> = Layer.effect(
+  WebhooksHandlers,
+  Effect.map(stripeRoute, (stripe) =>
+    onOneClock(WebhooksHandlers.of({ github: later.github, stripe })),
+  ),
+);

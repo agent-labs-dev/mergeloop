@@ -16,6 +16,16 @@
 //   compare on the 12-byte `expectedNonce` (equivalent to comparing `expectedCiphertext` because
 //   every seal draws a fresh 96-bit CSPRNG nonce, and cheaper / smaller bound parameter on D1) or
 //   on `expectedCiphertext`.
+// - `deleteIf` MUST delete the row only while its `nonce` is `expectedNonce`, in ONE atomic
+//   statement, returning `true` iff it deleted it.
+// - `putReplacing` MUST, atomically (one statement, or `D1.batch`'s one transaction), write `row`
+//   in place of the row `replaced` names in the same scope, only while that row's `nonce` is
+//   `replaced.expectedNonce`; otherwise change nothing. `true` iff it wrote. When the two names
+//   are one, it is a compare-and-swap of that row; when they differ, the replaced row is gone
+//   after, and any row of `row`'s name written over.
+// - `deleteIf` and `putReplacing` refuse a scope `Scope.fromKey` cannot read back, and a row
+//   past `SECRET_ROW_CAPS`, as the workspace database's does: the in-memory rows below check both,
+//   and a table in `packages/workspace/test/secretWrites.test.ts` holds the two to one behaviour.
 // - `listUnrotated` MUST page rows where `key_id IS NULL OR key_id != currentKeyId` ordered by
 //   `(scope, name)` in Unicode code-point / UTF-8 byte order (SQLite `BINARY` collation), strictly
 //   after `after` when given, and return raw `scopeKey` strings without parsing them so a single
@@ -26,7 +36,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { constantTimeEqual, constantTimeEqualStrings } from "./crypto.ts";
-import type { SecretRowsError } from "./errors.ts";
+import { SecretRowsError } from "./errors.ts";
 import { Scope } from "./scope.ts";
 
 /** Cursor identifying a row's position in `(scopeKey, name)` order. */
@@ -126,6 +136,22 @@ export interface SecretRowsShape {
 
   readonly delete: (scope: Scope, name: string) => Effect.Effect<void, SecretRowsError>;
 
+  /** Deletes the row only while its nonce is `expectedNonce`: `true` iff this call deleted it. */
+  readonly deleteIf: (
+    scope: Scope,
+    name: string,
+    expectedNonce: Uint8Array,
+  ) => Effect.Effect<boolean, SecretRowsError>;
+
+  /**
+   * Writes `row` and deletes the row named `replaced.name` in its scope, together, only while
+   * that row's nonce is `replaced.expectedNonce`; else changes nothing. `true` iff it wrote.
+   */
+  readonly putReplacing: (
+    row: SecretRowWrite,
+    replaced: { readonly name: string; readonly expectedNonce: Uint8Array },
+  ) => Effect.Effect<boolean, SecretRowsError>;
+
   /**
    * Single atomic compare-and-swap statement: updates `nonce`, `ciphertext`, and `key_id` together
    * while preserving `hint` and `updated_at`, only if the stored row still matches `expectedNonce`
@@ -206,6 +232,60 @@ const toSecretRow = (scope: Scope, row: StoredRow): SecretRow => ({
 
 const mapKey = (scopeKey: string, name: string): string => `${scopeKey}\0${name}`;
 
+/**
+ * The most UTF-8 (or BLOB) bytes each column of a secret row holds, and the row as a whole, as the
+ * workspace database caps them (`packages/workspace/src/internal.ts`, `TABLES.secrets`).
+ */
+export const SECRET_ROW_CAPS = {
+  scope: 64,
+  name: 1024,
+  nonce: 64,
+  hint: 1024,
+  keyId: 128,
+  /** The whole row: each column's bytes and the record's overhead, `9 + 17` a column. */
+  row: 2_000_000,
+} as const;
+
+const utf8Bytes = (s: string) => new TextEncoder().encode(s).length;
+
+/** The row's scope key, if `Scope.fromKey` reads it back, as the database's `keyOf` asks. */
+const keyOf = (scope: Scope): Effect.Effect<string, SecretRowsError> => {
+  const key = Scope.key(scope);
+  return Scope.fromKey(key).pipe(
+    Effect.as(key),
+    Effect.mapError(() => new SecretRowsError({ message: `bad scope ${JSON.stringify(key)}` })),
+  );
+};
+
+/** Fails unless every column and the row are within `SECRET_ROW_CAPS`. */
+const fits = (scopeKey: string, row: SecretRowWrite): Effect.Effect<void, SecretRowsError> => {
+  const columns = [
+    utf8Bytes(scopeKey),
+    utf8Bytes(row.name),
+    row.nonce.length,
+    row.ciphertext.length,
+    utf8Bytes(row.hint),
+    utf8Bytes(row.keyId),
+  ];
+  const [scope, name, nonce, , hint, keyId] = columns as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const total = 9 + 17 * 7 + columns.reduce((a, b) => a + b, 0);
+  const over =
+    scope > SECRET_ROW_CAPS.scope ||
+    name > SECRET_ROW_CAPS.name ||
+    nonce > SECRET_ROW_CAPS.nonce ||
+    hint > SECRET_ROW_CAPS.hint ||
+    keyId > SECRET_ROW_CAPS.keyId ||
+    total > SECRET_ROW_CAPS.row;
+  return over ? Effect.fail(new SecretRowsError({ message: "secret too large" })) : Effect.void;
+};
+
 /** Handle for an in-memory `SecretRows` instance, exposing direct row inspection/seeding for tests. */
 export interface InMemorySecretRows {
   readonly service: SecretRowsShape;
@@ -283,6 +363,32 @@ export const makeInMemorySecretRows = (options?: {
     delete: (scope, name) =>
       Effect.sync(() => {
         store.delete(mapKey(Scope.key(scope), name));
+      }),
+
+    deleteIf: (scope, name, expectedNonce) =>
+      Effect.map(keyOf(scope), (scopeKey) => {
+        const key = mapKey(scopeKey, name);
+        const existing = store.get(key);
+        if (existing === undefined || !constantTimeEqual(existing.nonce, expectedNonce)) {
+          return false;
+        }
+        store.delete(key);
+        return true;
+      }),
+
+    putReplacing: (row, replaced) =>
+      Effect.gen(function* () {
+        const scopeKey = yield* keyOf(row.scope);
+        yield* fits(scopeKey, row);
+        const now = yield* Clock.currentTimeMillis;
+        const key = mapKey(scopeKey, replaced.name);
+        const existing = store.get(key);
+        if (existing === undefined || !constantTimeEqual(existing.nonce, replaced.expectedNonce)) {
+          return false;
+        }
+        store.delete(key);
+        write(row, now);
+        return true;
       }),
 
     replaceCiphertext: (params) => {

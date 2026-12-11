@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 // The tests of `crates/github/src/setup.rs` that are its user and setup half, ported by name in
 // camelCase, and tests of what the port adds: the token exchange, the refresh, paging bounds, a
 // repo name with dot segments, and no secret in any failure.
@@ -124,8 +125,30 @@ describe("User", () => {
       // `json!` objects are `BTreeMap`s: keys sorted at every depth.
       const text = User.sortedJson(User.manifest("https://m.example", "acme"));
       expect(text).toBe(
-        '{"callback_urls":["https://m.example/auth/callback"],"default_events":["pull_request","pull_request_review","pull_request_review_comment","pull_request_review_thread","issue_comment","push","check_suite","check_run","status","workflow_run","branch_protection_rule","repository_ruleset","repository","issues"],"default_permissions":{"actions":"write","administration":"read","checks":"read","contents":"write","issues":"write","metadata":"read","pull_requests":"write","statuses":"read","workflows":"write"},"description":"Merge queue that rebases PRs and resolves conflicts with an agent.","hook_attributes":{"active":true,"url":"https://m.example/webhooks/github"},"name":"mergeloop-acme","public":false,"redirect_url":"https://m.example/setup/callback","setup_url":"https://m.example/setup/installed","url":"https://m.example"}',
+        '{"callback_urls":["https://m.example/auth/callback"],"default_events":["pull_request","pull_request_review","pull_request_review_comment","pull_request_review_thread","issue_comment","push","check_suite","check_run","status","workflow_run","branch_protection_rule","repository_ruleset","repository","issues"],"default_permissions":{"actions":"write","administration":"read","checks":"read","contents":"write","issues":"write","members":"read","metadata":"read","pull_requests":"write","statuses":"read","workflows":"write"},"description":"Merge queue that rebases PRs and resolves conflicts with an agent.","hook_attributes":{"active":true,"url":"https://m.example/webhooks/github"},"name":"mergeloop-acme","public":false,"redirect_url":"https://m.example/setup/callback","setup_url":"https://m.example/setup/installed","url":"https://m.example"}',
       );
+    }),
+  );
+
+  it.effect("theManifestAsksTheRustsPermissionsAndMembersRead", () =>
+    Effect.sync(() => {
+      // Differs on purpose: the owner rule reads an organization's members. The Rust's manifest,
+      // which a self-hoster's App is made from until the Worker serves it, lacks it.
+      const rust = readFileSync(
+        new URL("../../../crates/github/src/setup.rs", import.meta.url),
+        "utf8",
+      );
+      const block = rust.slice(
+        rust.indexOf('"default_permissions"'),
+        rust.indexOf("}),", rust.indexOf('"default_permissions"')),
+      );
+      const theirs = Object.fromEntries(
+        [...block.matchAll(/"(\w+)": "(read|write)"/g)].map((m) => [m[1], m[2]]),
+      );
+      expect(User.manifest("https://m.example", "acme").default_permissions).toEqual({
+        ...theirs,
+        members: "read",
+      });
     }),
   );
 

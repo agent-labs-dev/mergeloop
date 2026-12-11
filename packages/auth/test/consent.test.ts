@@ -376,14 +376,15 @@ describe("the consent page", () => {
         // A cookie a sibling site planted, or an old one: the browser gets a secret of its own.
         const auth = yield* Auth;
         const p = yield* pkce;
-        const toGithub = redirectOf(
-          yield* auth.authorize(
-            params(
-              `response_type=code&redirect_uri=${percentEncode(REDIRECT)}&code_challenge=${p.challenge}&code_challenge_method=S256`,
-            ),
-          ),
-        );
+        // Each its own sign-in: a sign-in trades its code once.
         for (const planted of ["x", "y".repeat(31), "z".repeat(33)]) {
+          const toGithub = redirectOf(
+            yield* auth.authorize(
+              params(
+                `response_type=code&redirect_uri=${percentEncode(REDIRECT)}&code_challenge=${p.challenge}&code_challenge_method=S256`,
+              ),
+            ),
+          );
           const back = redirectOf(
             yield* auth.loginCallback(
               withCookies(...toGithub.cookies, `mp_consent=${planted}`),

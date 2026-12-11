@@ -11,6 +11,7 @@ import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
 import { webhookServices } from "./Mount.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
+import { rateLimits } from "./RateLimits.ts";
 import RepoQueue from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
 import { CRONS, registerCrons } from "./Runs.ts";
@@ -72,13 +73,16 @@ export default class Api extends Cloudflare.Worker<Api>()(
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
+    // The deployment's rate-limit bindings, and the limiter over them (`RateLimits.ts`).
+    const url = yield* publicUrl;
+    const limiter = yield* rateLimits(url);
     const sql = yield* SQL.D1(d1);
     const queues = yield* RepoQueue;
 
     const services = webhookServices.pipe(
       Layer.provideMerge(
         Layer.mergeAll(
-          handlerServices({ publicUrl: yield* publicUrl, secretKey: yield* secretKey }),
+          handlerServices({ publicUrl: url, secretKey: yield* secretKey, limiter }),
           RepoQueues.durable(queues),
         ),
       ),
@@ -98,6 +102,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     return { fetch };
   }).pipe(
     Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
+    Effect.provide(Cloudflare.Workers.RateLimitBinding),
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),
   ),
 ) {}

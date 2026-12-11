@@ -27,6 +27,71 @@ export interface Limits {
   readonly kept?: { readonly bytes: number; readonly keep: (s: string) => string };
 }
 
+const U64_MAX = 2n ** 64n - 1n;
+/** serde_json's `POW10`: each a literal, so each correctly rounded. */
+const POW10 = Array.from({ length: 309 }, (_, k) => Number(`1e${k}`));
+
+/**
+ * Whether serde_json, built without `float_roundtrip` as this repo's is, reads the number token
+ * `n` within a double's range, by its own arithmetic (`parse_integer` and what it calls): the
+ * significand as a `u64` until a digit would overflow it, each digit of the integer part past
+ * that a power of ten, the fraction's past that dropped, then `f64_from_parts`, which
+ * multiplies by a power of ten and refuses infinity. Not the correctly
+ * rounded parse: it refuses some tokens `Number` reads as finite. `n` is a valid JSON number.
+ */
+export const inRange = (n: string): boolean => {
+  let i = n.startsWith("-") ? 1 : 0;
+  const digit = (k: number) => {
+    const c = n.charCodeAt(k);
+    return c >= 0x30 && c <= 0x39 ? c - 0x30 : -1;
+  };
+  let significand = 0n;
+  let exponent = 0;
+  /** `significand * 10 + d`, or nothing past `u64::MAX`: serde_json's `overflow!`. */
+  const times10 = (d: number) => {
+    const next = significand * 10n + BigInt(d);
+    return next > U64_MAX ? undefined : next;
+  };
+  // `parse_integer`, then `parse_long_integer` once a digit would overflow.
+  let long = false;
+  for (; digit(i) >= 0; i++) {
+    const next = long ? undefined : times10(digit(i));
+    if (next === undefined) {
+      long = true;
+      exponent++;
+    } else significand = next;
+  }
+  // `parse_decimal`, then `parse_decimal_overflow`, which drops the rest.
+  if (n[i] === ".") {
+    i++;
+    let dropping = false;
+    for (; digit(i) >= 0; i++) {
+      const next = dropping ? undefined : times10(digit(i));
+      if (next === undefined) dropping = true;
+      else {
+        significand = next;
+        exponent--;
+      }
+    }
+  }
+  // `parse_exponent`. Its refusal of an exponent past `i32::MAX`, and its saturation, decide as
+  // plain arithmetic does: a non-zero significand far past either end is infinite or zero.
+  if (n[i] === "e" || n[i] === "E") {
+    i++;
+    const up = n[i] !== "-";
+    if (n[i] === "+" || n[i] === "-") i++;
+    let e = 0;
+    for (; digit(i) >= 0; i++) e = Math.min(e * 10 + digit(i), 1e10);
+    exponent += up ? e : -e;
+  }
+  // `f64_from_parts`: a division is never infinite; past `POW10`, only zero is finite.
+  const pow = POW10[exponent];
+  return (
+    exponent < 0 ||
+    (pow === undefined ? significand === 0n : Number.isFinite(Number(significand) * pow))
+  );
+};
+
 /** Why a text is refused: not JSON as serde_json reads it, nested too deep, past a bound, or a
  * struct's field given twice (as `path.field`). */
 export type Refusal =
@@ -329,7 +394,7 @@ export const read = (
     const n = NUMBER.exec(text)?.[0];
     if (n === undefined || n === "") return refuse(NOT_JSON);
     const whole = finite || limits.finite === true || shape._tag === "Buffered";
-    if (whole && !Number.isFinite(Number(n))) refuse(SERDE);
+    if (whole && !inRange(n)) refuse(SERDE);
     i += n.length;
     return /[.eE]|^-0$/.test(n) ? FLOAT : Number(n);
   };

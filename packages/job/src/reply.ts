@@ -42,10 +42,10 @@ const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
  * Whether serde_json would lex `json`: it reads every token before any is dropped or converted,
  * which JSON.parse does first. So, over the text itself, in one pass: no lone surrogate in any
  * string, escaped or raw, key or value, kept or overwritten by a later duplicate key; no number
- * outside a double's range; no nesting past `DEPTH_MAX`. What is not JSON at all is left to
- * JSON.parse.
+ * outside a double's range; no nesting past `DEPTH_MAX`, which is `"deep"`. What is not JSON at
+ * all is left to JSON.parse.
  */
-const lexes = (json: string): boolean => {
+const lexes = (json: string): boolean | "deep" => {
   if (!json.isWellFormed()) return false;
   let depth = 0;
   for (let i = 0; i < json.length; i++) {
@@ -79,7 +79,7 @@ const lexes = (json: string): boolean => {
       if (token === undefined || !Number.isFinite(Number(token))) return false;
       i += token.length - 1;
     } else if (c === "{" || c === "[") {
-      if (++depth > DEPTH_MAX) return false;
+      if (++depth > DEPTH_MAX) return "deep";
     } else if (c === "}" || c === "]") depth--;
   }
   return true;
@@ -88,12 +88,17 @@ const lexes = (json: string): boolean => {
 /** A number serde reads as a float, which no field of a review takes. */
 const FLOAT = Symbol("float");
 
+/** Why a span holds no value: it is not JSON, or it is JSON that serde_json refuses. */
+type NoValue = "not JSON" | "refused";
+
 /**
  * `json` as serde_json reads it, each string made keepable and cut to `STRING_MAX`: what it
- * would not lex does not parse, and a number with a fraction or an exponent, or `-0`, is a float.
+ * would not lex is refused, and a number with a fraction or an exponent, or `-0`, is a float.
+ * Nesting past `DEPTH_MAX` is refused unread, so JSON.parse never meets it.
  */
-const parse = (json: string): Result.Result<unknown, string> => {
-  if (!lexes(json)) return Result.fail(NO_PARSE);
+const parse = (json: string): Result.Result<unknown, NoValue> => {
+  const lexed = lexes(json);
+  if (lexed === "deep") return Result.fail("refused");
   let value: unknown;
   try {
     value = JSON.parse(json, (_key, v, context?: { source?: string }) => {
@@ -105,9 +110,9 @@ const parse = (json: string): Result.Result<unknown, string> => {
       return v;
     });
   } catch {
-    return Result.fail(NO_PARSE);
+    return Result.fail("not JSON");
   }
-  return Result.succeed(value);
+  return lexed ? Result.succeed(value) : Result.fail("refused");
 };
 
 /**
@@ -132,8 +137,9 @@ const closing = (s: string, start: number): { end: number; reached: number } => 
 /**
  * The one review among the outermost JSON objects in `text`, wherever prose puts braces around
  * it: none when there is none, or more than one. A well-formed object ends where its brackets
- * close, so each `{` is tried there; one that does not parse is tried again from the next `{`.
- * Lexing and parsing a span cost no more than finding its close, which is what is counted: past
+ * close, so each `{` is tried there. A span that is not JSON is prose, and is tried again from
+ * the next `{`; an object serde_json refuses is passed over whole, so nothing inside it is read
+ * in its place. Lexing and parsing a span cost no more than finding its close, which is what is counted: past
  * `4 × length` characters, it gives up, so a hostile answer cannot make it quadratic.
  */
 const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> => {
@@ -143,9 +149,9 @@ const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> =>
     if (budget <= 0) return Option.none();
     const { end, reached } = closing(text, i);
     budget -= reached - i;
-    const value = end < 0 ? Result.fail(NO_PARSE) : parse(text.slice(i, end));
+    const value = end < 0 ? Result.fail<NoValue>("not JSON") : parse(text.slice(i, end));
     if (Result.isFailure(value)) {
-      i = text.indexOf("{", i + 1);
+      i = text.indexOf("{", value.failure === "refused" ? end : i + 1);
       continue;
     }
     const decoded = Schema.decodeUnknownResult(schema)(value.success);

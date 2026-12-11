@@ -26,20 +26,25 @@ interface Read {
   readonly other: number;
 }
 
+/** The caller's own listing of the App's installations, where the rule reads installation 1. */
+const listing = (p: string) => p.startsWith("/user/installations?");
+const row = (b: Body) => (b.installations as ReadonlyArray<Body>)[0] as Body;
+
 const READS: ReadonlyArray<Read> = [
   {
-    name: "the installation's id, as the App reads it",
+    name: "the installation's id, in the caller's listing",
     kind: "owner",
-    path: (p) => p === "/app/installations/1",
-    holder: (b) => b,
+    path: listing,
+    holder: row,
     key: "id",
-    other: 502,
+    // Another installation listed, this one not: no workspace of theirs.
+    other: 404,
   },
   {
     name: "the installation's account id, an organization",
     kind: "owner",
-    path: (p) => p === "/app/installations/1",
-    holder: (b) => b.account as Body,
+    path: listing,
+    holder: (b) => row(b).account as Body,
     key: "id",
     // The membership's organization is the account's no longer.
     other: 502,
@@ -47,8 +52,8 @@ const READS: ReadonlyArray<Read> = [
   {
     name: "the installation's account id, a personal account",
     kind: "personalSelf",
-    path: (p) => p === "/app/installations/1",
-    holder: (b) => b.account as Body,
+    path: listing,
+    holder: (b) => row(b).account as Body,
     key: "id",
     // The caller is not that account.
     other: 403,

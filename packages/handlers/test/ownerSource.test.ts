@@ -60,7 +60,7 @@ describe("the installation's source, switched in one place", () => {
               return ok(installationJson(1, { members: "read" }));
             }
             if (call.path === "/user/memberships/orgs/o") {
-              return ok({ state: "active", role, organization: { login: "o" } });
+              return ok({ state: "active", role, organization: { login: "o", id: 7001 } });
             }
             return github(call);
           },

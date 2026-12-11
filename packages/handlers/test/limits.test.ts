@@ -303,7 +303,15 @@ describe("the owner rule's writes, counted as WRITES says", () => {
       const a = app({
         github: (call) =>
           call.path === "/user/memberships/orgs/o" && !call.token.includes("user0session")
-            ? [200, "", JSON.stringify({ state: "active", role: "member" })]
+            ? [
+                200,
+                "",
+                JSON.stringify({
+                  state: "active",
+                  role: "member",
+                  organization: { login: "o", id: 7001 },
+                }),
+              ]
             : githubAs("owner")(call),
       });
       yield* a.run(

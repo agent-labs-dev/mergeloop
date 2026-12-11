@@ -14,12 +14,13 @@ describe("the membership belongs to the installation's organization", () => {
       const a = app({
         github: (call) => {
           calls.push(call.path);
+          // The installation, wherever the rule reads it: as the App, and in the caller's listing.
+          const installation = installationJson(1, { members: "read", accountId: 7001 });
           if (call.path === "/app/installations/1") {
-            return [
-              200,
-              "",
-              JSON.stringify(installationJson(1, { members: "read", accountId: 7001 })),
-            ];
+            return [200, "", JSON.stringify(installation)];
+          }
+          if (call.path.startsWith("/user/installations?")) {
+            return [200, "", JSON.stringify({ total_count: 1, installations: [installation] })];
           }
           if (call.path === "/user/memberships/orgs/o") {
             // Between the two reads, organization 7001 renamed and a different organization
@@ -50,7 +51,8 @@ describe("the membership belongs to the installation's organization", () => {
               headers: { cookie: `mp_session=${cookie}`, origin: "http://localhost:8080" },
             }),
           );
-          expect(calls).toContain("/app/installations/1");
+          // From the listing on, the rule reads the installation there, not as the App.
+          expect(calls.some((c) => c.startsWith("/user/installations?"))).toBe(true);
           expect(calls).toContain("/user/memberships/orgs/o");
           expect([response.status, Option.isSome(yield* vault.get(scope, key))]).toEqual([
             502,

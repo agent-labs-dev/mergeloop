@@ -142,6 +142,10 @@ export const installationOfUser = (
         });
       }
       if (total > MAX_INSTALLATION_PAGES * PER_PAGE) return yield* new TooManyInstallations();
+      // Each row is matched by its id: one whose id does not read could be this installation.
+      if (rows.some((r) => !J.u64(J.at(r, "id")))) {
+        return yield* new GitHubFailed({ reason: `${what}: an installation without its id` });
+      }
       const row = rows.find((r) => J.u64(J.at(r, "id")) === id);
       if (row !== undefined) {
         const access = accessOf(row, id);

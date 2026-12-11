@@ -607,7 +607,11 @@ describe("the owner rule", () => {
                     ],
                   })
                 : request.url.includes("/user/memberships/orgs/o")
-                  ? JSON.stringify({ state: "active", role })
+                  ? JSON.stringify({
+                      state: "active",
+                      role,
+                      organization: { login: "o", id: 9001 },
+                    })
                   : "{}",
               { status: request.url.includes("api.github.com/user") ? 200 : 404 },
             ),

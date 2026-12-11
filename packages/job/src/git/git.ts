@@ -7,6 +7,7 @@
 //
 // Differs from the Rust on purpose: an argument it would pass on and git would misread is refused
 // with an `argument` failure before any git runs.
+import { Str } from "@mergeloop/core";
 import {
   type Arg,
   exclusion,
@@ -139,7 +140,7 @@ export const fetch = async (
 };
 
 export const revParse = async (wt: string, rev: string) =>
-  (await text(wt, [...fixed("rev-parse", "--verify"), operand(rev)])).trim();
+  Str.trim(await text(wt, [...fixed("rev-parse", "--verify"), operand(rev)]));
 
 export const checkoutDetached = async (repo: string, rev: string) => {
   await git(repo, [...fixed("checkout", "-q", "--detach"), operand(rev)]);
@@ -149,7 +150,7 @@ export const isAncestor = (wt: string, ancestor: string, of: string) =>
   ok(wt, [...fixed("merge-base", "--is-ancestor"), operand(ancestor), operand(of)]);
 
 export const mergeBase = async (wt: string, a: string, b: string) =>
-  (await text(wt, [...fixed("merge-base"), operand(a), operand(b)])).trim();
+  Str.trim(await text(wt, [...fixed("merge-base"), operand(a), operand(b)]));
 
 export const changedFiles = (wt: string, from: string, to: string) =>
   paths(wt, [...fixed("diff", "--name-only", "--no-renames"), operand(from), operand(to)]);
@@ -159,14 +160,14 @@ export const unmergedFiles = (wt: string) =>
 
 /** Whether the worktree has changes to commit, untracked files included. */
 export const isDirty = async (wt: string) =>
-  (await text(wt, fixed("status", "--porcelain"))).trim() !== "";
+  Str.trim(await text(wt, fixed("status", "--porcelain"))) !== "";
 
 /** The untracked files in the worktree that `.gitignore` does not ignore. */
 export const untrackedFiles = (wt: string) =>
   paths(wt, fixed("ls-files", "--others", "--exclude-standard"));
 
 export const commitMessage = async (wt: string, rev: string) =>
-  (await text(wt, [...fixed("log", "-1", "--format=%B"), operand(rev)])).trimEnd();
+  Str.trimEnd(await text(wt, [...fixed("log", "-1", "--format=%B"), operand(rev)]));
 
 /** `message` with `trailer`, as `git interpret-trailers` adds it, unless it is there already. */
 export const addTrailer = async (wt: string, message: string, trailer: string) =>
@@ -175,7 +176,7 @@ export const addTrailer = async (wt: string, message: string, trailer: string) =
 const withTrailer = async (wt: string, message: string, trailer: readonly [Arg, Arg]) =>
   text(wt, [...fixed("interpret-trailers", "--if-exists", "addIfDifferent"), ...trailer], {
     // Without the newline, older git puts the trailer right under the subject.
-    input: `${message.trimEnd()}\n`,
+    input: `${Str.trimEnd(message)}\n`,
     what: "git interpret-trailers",
   });
 
@@ -219,7 +220,9 @@ export const continueResolution = async (wt: string, trailer: string): Promise<R
   await git(wt, fixed("add", "-u"));
   const staged = !(await ok(wt, fixed("diff", "--cached", "--quiet", "HEAD")));
   if (staged) {
-    const author = (await text(wt, fixed("log", "-1", "--format=%an <%ae>", "REBASE_HEAD"))).trim();
+    const author = Str.trim(
+      await text(wt, fixed("log", "-1", "--format=%an <%ae>", "REBASE_HEAD")),
+    );
     const message = await withTrailer(
       wt,
       await text(wt, fixed("log", "-1", "--format=%B", "REBASE_HEAD")),
@@ -240,9 +243,9 @@ export const continueResolution = async (wt: string, trailer: string): Promise<R
 
 /** Whether `base..head` holds a merge commit: the branch keeps up with its base by merging. */
 export const hasMerges = async (wt: string, base: string, head: string) =>
-  (
-    await text(wt, [...fixed("rev-list", "--merges", "-n1"), range(operand(base), operand(head))])
-  ).trim() !== "";
+  Str.trim(
+    await text(wt, [...fixed("rev-list", "--merges", "-n1"), range(operand(base), operand(head))]),
+  ) !== "";
 
 /** Whether `a` and `b` merge with no conflict. Writes objects, and touches no worktree. */
 export const mergesCleanly = async (wt: string, a: string, b: string) => {
@@ -260,7 +263,7 @@ export const mergesCleanly = async (wt: string, a: string, b: string) => {
     "exit",
     r.code,
     r.stderr,
-    `git merge-tree: ${r.stderr.trim()}`,
+    `git merge-tree: ${Str.trim(r.stderr)}`,
   );
 };
 

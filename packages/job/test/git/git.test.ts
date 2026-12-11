@@ -433,4 +433,36 @@ describe("the job's git", () => {
       "--exec=touch x <x@y>\n--no-verify\n\nResolved-by: MergeLoop, claude-code",
     );
   });
+
+  it("trims what it reads as the Rust trims: U+0085 is whitespace to it, U+FEFF is not", async () => {
+    const repo = realpathSync(mkdtempSync(join(tmpdir(), "git-trim-")));
+    const g = (...args: Array<string>) =>
+      execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], {
+        cwd: repo,
+      });
+    const edit = (text: string, ...commit: Array<string>) => {
+      writeFileSync(join(repo, "f"), text);
+      g("commit", "-q", "--cleanup=verbatim", "-a", ...commit);
+    };
+    g("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "f"), "base\n");
+    g("add", "f");
+    g("commit", "-q", "-m", "base");
+    g("checkout", "-q", "-b", "pr");
+    edit("pr 1\n", "-m", "one\u0085", "--author", "\u0085a <a@example.com>");
+    edit("pr 2\n", "-m", "two\ufeff", "--author", "\ufeffb <b@example.com>");
+    expect(await Git.commitMessage(repo, "pr~1")).toBe("one");
+    expect(await Git.commitMessage(repo, "pr")).toBe("two\ufeff");
+    expect(await Git.addTrailer(repo, "one\u0085", "T: x")).toBe("one\n\nT: x\n");
+    expect(await Git.addTrailer(repo, "two\ufeff", "T: x")).toBe("two\ufeff\n\nT: x\n");
+    g("checkout", "-q", "main");
+    edit("main\n", "-m", "main");
+    g("checkout", "-q", "pr");
+    expect((await Git.rebase(repo, "main"))._tag).toBe("Conflict");
+    writeFileSync(join(repo, "f"), "both 1\n");
+    expect((await Git.continueResolution(repo, "T: x"))._tag).toBe("Conflict");
+    writeFileSync(join(repo, "f"), "both 2\n");
+    expect(await Git.continueResolution(repo, "T: x")).toEqual({ _tag: "Done" });
+    expect(plainGit(repo, "log", "-2", "--format=%an")).toBe("\ufeffb\na\n");
+  });
 });

@@ -13,6 +13,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Socket } from "node:net";
@@ -301,7 +302,37 @@ describe("the rebase job", () => {
     expect(looked).toEqual([false, false, false, false, true]);
   }, 10_000);
 
-  // Differs from the Rust on purpose: it reads a file that is not all UTF-8 as empty.
+  it("reads at most its bound of a file, and fails the job past it, however sparse the file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    // A gibibyte that takes no disk, as an agent can leave in an instant.
+    const sparse = join(dir, "sparse");
+    writeFileSync(sparse, "");
+    truncateSync(sparse, 1024 * 1024 * 1024);
+    const started = performance.now();
+    await expect(Job.markersIn(sparse)).rejects.toThrow(
+      `conflict markers could not be checked in ${sparse}: past ${Job.MARKER_FILE_MAX} bytes`,
+    );
+    expect(performance.now() - started).toBeLessThan(1_000);
+    // At the bound, it is read.
+    const at = join(dir, "at");
+    writeFileSync(at, Buffer.concat([Buffer.alloc(16), Buffer.from("\n<<<<<<< HEAD\n")]));
+    expect(await Job.markersIn(at, Job.scan({ fileMax: 30 }))).toBe(true);
+    await expect(Job.markersIn(at, Job.scan({ fileMax: 29 }))).rejects.toThrow("past 29 bytes");
+  });
+
+  it("reads at most its bound in all, and stops at its deadline, failing the job either way", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    for (const f of ["a", "b"]) writeFileSync(join(dir, f), "x".repeat(100));
+    await expect(Job.markersLeft(dir, ["a", "b"], Job.scan({ totalMax: 150 }))).rejects.toThrow(
+      `conflict markers could not be checked in ${join(dir, "b")}: past 150 bytes in all`,
+    );
+    expect(await Job.markersLeft(dir, ["a", "b"], Job.scan({ totalMax: 200 }))).toBeUndefined();
+    await expect(
+      Job.markersIn(join(dir, "a"), Job.scan({ until: performance.now() - 1 })),
+    ).rejects.toThrow("past its time");
+  });
+
+  // Bytes that are not UTF-8 are checked too.
   it("finds a conflict marker in a file that is not all UTF-8", async () => {
     const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
     writeFileSync(join(dir, "f"), Buffer.from("\xff\n<<<<<<< HEAD\n", "latin1"));

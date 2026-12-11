@@ -554,6 +554,8 @@ describe("the runner's object", () => {
         // Every operation of the life was one to crash at.
         expect(crashes).toBe(total);
       }),
+    // Each crash point is a life rebuilt: sized for every one of them on a loaded runner.
+    60_000,
   );
 
   // Owed work is always woken: whatever is evicted, an alarm is set for what is owed.

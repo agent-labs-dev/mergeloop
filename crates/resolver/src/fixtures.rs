@@ -311,3 +311,47 @@ fn the_recorded_claude_runs_read_as_the_rust_reads_them() {
         path.display()
     );
 }
+
+/// What the Rust's own `codex::Run` reads of each recorded run in `agent/codex-*.jsonl`, priced
+/// as `gpt-6.1-sol`, held to `agent/codex.rust.jsonl`.
+#[test]
+fn the_recorded_codex_runs_read_as_the_rust_reads_them() {
+    use std::os::unix::process::ExitStatusExt;
+    let agent = dir().join("agent");
+    let mut names: Vec<String> = std::fs::read_dir(&agent)
+        .expect("the recordings")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("codex-") && n.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    let read: String = names
+        .iter()
+        .map(|name| {
+            let text = std::fs::read_to_string(agent.join(name)).expect("a recording");
+            let mut run = crate::codex::Run::default();
+            for line in text.lines() {
+                if let Ok(event) = serde_json::from_str::<Value>(line) {
+                    run.on(&event, 10).expect("within its turns");
+                }
+            }
+            let ended =
+                crate::cli::Ended::Exited(std::process::ExitStatus::from_raw(0), String::new());
+            let r = run.end(ended, Some("gpt-6.1-sol"));
+            let out = json!({
+                "turns": r.turns, "cost": r.cost_usd, "text": r.text, "outcome": outcome_json(&r.outcome),
+            });
+            format!("{}\n", json!({ "name": name, "out": out }))
+        })
+        .collect();
+    let path = agent.join("codex.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &read).expect("write the fixtures");
+        return;
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        kept == read,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a26306-d030-7181-b18a-385b040256b8"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5 (unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses"}
+{"type":"turn.failed","error":{"message":"unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses"}}

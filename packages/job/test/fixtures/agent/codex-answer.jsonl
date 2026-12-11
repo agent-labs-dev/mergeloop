@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a262d5-76c5-7b31-95b0-48b6b848580c"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Resolved the conflict in src/a.ts."}}
+{"type":"turn.completed","usage":{"input_tokens":5200,"cached_input_tokens":4000,"cache_write_input_tokens":0,"output_tokens":60,"reasoning_output_tokens":20}}

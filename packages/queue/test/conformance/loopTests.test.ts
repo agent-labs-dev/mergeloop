@@ -2,7 +2,7 @@
 // ones the tracer path passes, in the Rust's order. The rest are declared in
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
-import { Job, Lane } from "@mergeloop/core";
+import { Hold, Job, Lane } from "@mergeloop/core";
 import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
@@ -19,6 +19,7 @@ const CHECKS_POLL = ms(Loop.CHECKS_POLL);
 const CHECKS_MISSING_FOR = ms(Job.CHECKS_MISSING_FOR);
 const CHECKS_TIMEOUT = ms(Job.CHECKS_TIMEOUT);
 const NO_CHECKS_GRACE = ms(Loop.NO_CHECKS_GRACE);
+const PIN_WAIT = ms(Loop.PIN_WAIT);
 const MIN = 60_000;
 const RELEASE = "version: 1\nbranches: [release]\n";
 
@@ -1593,6 +1594,26 @@ describe("loop_tests", () => {
   );
 
   test(
+    "aPrThatLeftBeforeIsEjectedAgainBeforeItJoins",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.rebase.fail = "conflict";
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        // Labeled again, now in a stack with a PR from a fork: ejected before it joins.
+        run.gh.state.addStack(10, [1, 2], [1]);
+        run.gh.state.pr(2).isCrossRepository = true;
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        const of1 = (yield* run.exits()).filter(([n]) => n === 1).map(([, o]) => o);
+        expect(of1).toEqual(["ejected", "ejected"]);
+      }),
+  );
+
+  test(
     "aStackThatMergesDuringARestartIsSeenThrough",
     () => Run.new(new Fake((s) => s.addStack(10, [1, 2], [2]))),
     (run) =>
@@ -1698,6 +1719,23 @@ describe("loop_tests", () => {
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2, 3]);
         expect(run.gh.state.merges).toBe(1);
+      }),
+  );
+
+  test(
+    "aStackWithAPrFromAForkIsEjected",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1]);
+          s.pr(2).isCrossRepository = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
       }),
   );
 
@@ -1812,6 +1850,328 @@ describe("loop_tests", () => {
         expect(run.labels(2)).not.toContain(TRIGGER);
       }),
   );
+
+  test(
+    "aStackWithAForkLayerGetsNoLabelOnIt",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.pr(1).isCrossRepository = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* readRepoNow();
+        expect(run.labels(1)).not.toContain(TRIGGER);
+      }),
+  );
+  // Forks: `loop_tests.rs`'s tests of a PR from a fork.
+
+  test(
+    "aGreenForkPrBehindTheTrunkNeedsNoEditsByMaintainers",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.pr(1).maintainerCanModify = false;
+          s.behind.push("pr-1-v0");
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases).toBe(0);
+      }),
+  );
+
+  test(
+    "aPrEjectedWhileTheLaneSyncsKeepsTheCommentThatSaysWhy",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(ReviewRequired)"]]);
+        run.gh.state.push(1, "untrusted");
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("dequeued");
+        expect(run.commentsOn(1).at(-1)).toContain("Dequeued: new commits were pushed");
+      }),
+  );
+
+  test(
+    "aForkPrIsRebasedCheckedAndMerged",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          // The PR API lags behind the queue's own publish to the fork.
+          s.lagReads = 2;
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
+    "aPushToAForkPrAfterItWasQueuedTakesItOutOfTheQueue",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.checks.set("ci", "Pending");
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        run.gh.andThen((s) => s.push(1, "untrusted"));
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect((yield* run.kinds(1)).slice(3)).toEqual(["pushed", "dequeued"]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.lastComment()).toContain("Dequeued: new commits were pushed");
+        expect((yield* run.exits()).some(([n, o]) => n === 1 && o === "dequeued")).toBe(true);
+      }),
+  );
+
+  test(
+    "aForkPrPushedToSinceItsLabelWentOnIsNotQueued",
+    () => withWebhooks(Run.new(new Fake(forkPr))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* pinned("what-the-maintainer-saw");
+        // The pull ref may only lag behind the label: it waits a while first.
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual([]);
+        yield* TestClock.adjust(PIN_WAIT);
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual(["pushed"]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.merged()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aForkPrGoesByItsPullRefWhichThePrLagsBehind",
+    () =>
+      withWebhooks(
+        Run.new(
+          new Fake((s) => {
+            forkPr(s);
+            // Pushed just before the label went on: GraphQL still shows the head before.
+            s.branches.set("pr-1", "pr-1-v1");
+          }),
+        ),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* pinned("pr-1-v1");
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "withWebhooksAForkPrWaitsForTheLabeledWebhook",
+    () => withWebhooks(Run.new(new Fake(forkPr))),
+    (run) =>
+      Effect.gen(function* () {
+        // Polled before the webhook came: the author may have pushed since the label.
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([]);
+        yield* pinned("pr-1-v0");
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "aForkPrLabeledAgainWaitsAfreshForItsWebhook",
+    () => withWebhooks(Run.new(new Fake(forkPr))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        run.gh.state.pr(1).labels = [];
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        // Polled before the new label's webhook.
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual([]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+      }),
+  );
+
+  test(
+    "withWebhooksAForkPrWhoseWebhookNeverComesLeaves",
+    () => withWebhooks(Run.new(new Fake(forkPr))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(PIN_WAIT);
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["unpinned"]);
+        expect(run.labels(1)).toEqual([]);
+        expect(run.lastComment()).toContain("no webhook for its label");
+      }),
+  );
+
+  test(
+    "aForkPrQueuesAtTheHeadItsLabelWentOnAt",
+    () => withWebhooks(Run.new(new Fake(forkPr))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* pinned("pr-1-v0");
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "noAgentFixesAForkPrWhoseChecksFail",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.checks.set("ci", "Failed");
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.rebase.fixes).toEqual([]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("required checks failed: ci");
+      }),
+  );
+
+  test(
+    "aForkPrThatNeedsARebaseWaitsUntilItsAuthorAllowsEdits",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.pr(1).maintainerCanModify = false;
+          behindAndFailing(s);
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "held"]);
+        expect(run.lastComment()).toContain("only once its author allows edits by maintainers");
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.gh.state.comments.length).toBe(1);
+        run.gh.state.pr(1).maintainerCanModify = true;
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect((yield* run.kinds(1)).slice(2, 4)).toEqual(["released", "rebasing"]);
+      }),
+  );
+
+  test(
+    "aForkPrOnTheTrunkNeedsNoEditsByMaintainers",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.pr(1).maintainerCanModify = false;
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  test(
+    "aForkPrBehindTheTrunkFromAnOrganizationIsEjected",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          const pr = s.pr(1);
+          pr.maintainerCanModify = false;
+          pr.headRepository = Option.some({
+            nameWithOwner: "org/r",
+            owner: { kind: "Organization" },
+          });
+          behindAndFailing(s);
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("a fork that an organization owns");
+      }),
+  );
+
+  test(
+    "aForkPrBehindTheTrunkThatChangesWorkflowsIsEjected",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          behindAndFailing(s);
+          s.changeWorkflows.push(1);
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("changes workflow files");
+      }),
+  );
+
+  test(
+    "aForkPrWhoseCiWaitsForApprovalIsHeldUntilAMaintainerApproves",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          // GitHub holds the runs on the head the queue publishes, and shows them as failed.
+          s.awaitingApproval.push("pr-1-r1");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.lane()).toEqual([[1, "Held(WorkflowApproval)"]]);
+        expect(run.lastComment()).toContain(Hold.display({ kind: "workflow_approval" }));
+        // It stays held, without a word more.
+        const comments = run.gh.state.comments.length;
+        yield* TestClock.adjust(MIN);
+        expect(yield* run.tick()).toBe("idle");
+        expect(run.gh.state.comments.length).toBe(comments);
+        run.gh.state.awaitingApproval = [];
+        run.gh.state.checksOn.clear();
+        yield* TestClock.adjust(MIN);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
 });
 
 /** PR 1 held for a required review, which its comment says. */
@@ -1831,6 +2191,32 @@ function quickCheckFirst(ci: "Passed" | "Failed", after: number, run: Run): void
   run.gh.andThen((s) => {
     s.checks.set("ci", ci);
   });
+}
+
+/** Ticks until the next merge, which a restart cuts short: GitHub merges it meanwhile, or not. */
+/** Rust's `fork_pr`: PR 1 from a fork, `ci` required. */
+function forkPr(s: State) {
+  s.required = ["ci"];
+  s.addForkPr(1);
+}
+
+/** Its head behind the trunk, with a failed check: only a rebase gets it merged. */
+function behindAndFailing(s: State) {
+  s.behind.push("pr-1-v0");
+  s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+}
+
+/** The labeled webhook recorded PR 1's head as `head`, at its labelling's time: the clock's start. */
+function pinned(head: string) {
+  return Effect.flatMap(RepoStore, (store) =>
+    seed(store.transaction(store.setLabelHead(1, TRIGGER, head, 0))),
+  );
+}
+
+/** Rust's `with_webhooks`: GitHub delivers webhooks to this MergeLoop. */
+function withWebhooks(run: Run): Run {
+  run.config = { ...run.config, webhooks: true };
+  return run;
 }
 
 /** Rust's `read_repo` as a tick makes it, committed: what it read. */

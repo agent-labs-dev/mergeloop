@@ -5,16 +5,22 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./object": "./src/JobSlotsObject.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/sql-sqlite-do": "4.2.1",
+    "alchemy": "2.0.0-beta.88",
     "effect": "4.2.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
+    "@effect/sql-sqlite-node": "4.2.1",
     "@effect/vitest": "4.2.1",
     "vitest": "^5.1.2"
   }

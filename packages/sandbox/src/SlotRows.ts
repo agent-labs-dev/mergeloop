@@ -1,0 +1,106 @@
+// The job slots' rows in their object's own SQLite: `JobSlots.Storage` over an `effect/sql` client.
+// Times are unix milliseconds; `released` is 0 or 1. Tables are STRICT.
+import * as Effect from "effect/Effect";
+import * as Migrator from "effect/sql/Migrator";
+import * as SqlClient from "effect/sql/SqlClient";
+import { isSqlError, type SqlError } from "effect/sql/SqlError";
+import type * as JobSlots from "./JobSlots.ts";
+import type * as Slots from "./slots.ts";
+
+const tables = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE slot_leases (
+    key TEXT PRIMARY KEY,
+    installation_id INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    ceiling INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    failures INTEGER NOT NULL
+  ) STRICT`;
+  yield* sql`CREATE TABLE slot_seen (
+    key TEXT PRIMARY KEY,
+    attempt INTEGER NOT NULL,
+    released INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`;
+});
+
+/** Brings the slots' tables up to date. Run it on activation, before any call. */
+export const migrate = Migrator.make({})({
+  loader: Migrator.fromRecord({ "1_slots": tables }),
+  table: "slot_migrations",
+});
+
+interface LeaseRow {
+  readonly key: string;
+  readonly installation_id: number;
+  readonly attempt: number;
+  readonly ceiling: number;
+  readonly expires_at: number;
+  readonly failures: number;
+}
+
+interface SeenRow {
+  readonly key: string;
+  readonly attempt: number;
+  readonly released: number;
+  readonly at: number;
+}
+
+/**
+ * The rows as the slots' storage. The database refusing a statement is a defect: the object's
+ * call fails, and its transaction, if any, rolls back.
+ */
+export const storage = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const run = <A>(statement: Effect.Effect<A, SqlError>) => Effect.orDie(statement);
+  const rows: JobSlots.Storage = {
+    all: run(sql<LeaseRow>`SELECT * FROM slot_leases`).pipe(
+      Effect.map(
+        (rs): Slots.Leases =>
+          new Map(
+            rs.map((r) => [
+              r.key,
+              {
+                key: r.key,
+                installationId: r.installation_id,
+                attempt: r.attempt,
+                ceiling: r.ceiling,
+                expiresAt: r.expires_at,
+                failures: r.failures,
+              },
+            ]),
+          ),
+      ),
+    ),
+    put: (l) =>
+      Effect.asVoid(
+        run(sql`INSERT INTO slot_leases
+            (key, installation_id, attempt, ceiling, expires_at, failures)
+          VALUES (${l.key}, ${l.installationId}, ${l.attempt}, ${l.ceiling}, ${l.expiresAt}, ${l.failures})
+          ON CONFLICT (key) DO UPDATE SET installation_id = excluded.installation_id,
+            attempt = excluded.attempt, ceiling = excluded.ceiling,
+            expires_at = excluded.expires_at, failures = excluded.failures`),
+      ),
+    remove: (key) => Effect.asVoid(run(sql`DELETE FROM slot_leases WHERE key = ${key}`)),
+    seen: run(sql<SeenRow>`SELECT * FROM slot_seen`).pipe(
+      Effect.map(
+        (rs): Slots.Seens =>
+          new Map(
+            rs.map((r) => [r.key, { attempt: r.attempt, released: r.released === 1, at: r.at }]),
+          ),
+      ),
+    ),
+    see: (key, s) =>
+      Effect.asVoid(
+        run(sql`INSERT INTO slot_seen (key, attempt, released, at)
+          VALUES (${key}, ${s.attempt}, ${s.released ? 1 : 0}, ${s.at})
+          ON CONFLICT (key) DO UPDATE SET attempt = excluded.attempt,
+            released = excluded.released, at = excluded.at`),
+      ),
+    forget: (key) => Effect.asVoid(run(sql`DELETE FROM slot_seen WHERE key = ${key}`)),
+    transaction: (effect) =>
+      sql.withTransaction(effect).pipe(Effect.catchIf(isSqlError, Effect.die)),
+  };
+  return rows;
+});

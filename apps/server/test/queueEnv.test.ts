@@ -252,8 +252,9 @@ describe("the review gate", () => {
             [[1 as never, "h", 0]],
             "main",
             {
+              decide: () => true,
               record: () => {},
-              writeRows: (w) => void rows.push(w),
+              writeRows: (_, w) => void rows.push(w),
               afterCommit: () => {},
               rowsPending: () => rows.length > 0,
               decided: new Map(),

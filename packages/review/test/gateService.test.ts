@@ -99,9 +99,17 @@ const layer = (
 /**
  * Asks `g` as a step does: GitHub given with the ask; what the gate wrote committed after it
  * answers, unless `commit` is false, as for a step that failed; its writes on GitHub made after
- * the commit, unless `after` is false, as for one cut short there. `decided` is the step's memo,
- * shared by asks of one step.
+ * the commit, unless `after` is false, as for one cut short there, and of no PR in `dropped`, as
+ * for PRs the step refused. `decided` is the step, shared by asks of one step: each write filed
+ * under its PR, a later decision for the PR discarding an earlier one's, as the queue's step does.
  */
+/** What the asks of one step share: its decisions, by PR, and its memo. */
+const stepShared = () => ({
+  current: new Map<number, string>(),
+  decided: new Map<string, unknown>(),
+});
+type Shared = ReturnType<typeof stepShared>;
+
 const ask = (
   g: ReviewGate["Service"],
   hub: Hub,
@@ -112,13 +120,19 @@ const ask = (
     trunk?: string;
     commit?: boolean;
     after?: boolean;
-    decided?: Map<string, unknown>;
+    dropped?: ReadonlyArray<number>;
+    decided?: Shared;
   } = {},
 ) =>
   Effect.gen(function* () {
-    const events: Array<readonly [number, string, string]> = [];
-    const rows: Array<Effect.Effect<void, Store.StoreError>> = [];
-    const later: Array<Effect.Effect<void, GitHubRateLimited, GitHub>> = [];
+    const shared = options.decided ?? stepShared();
+    let events: Array<readonly [number, string, string]> = [];
+    let rows: Array<readonly [number, Effect.Effect<void, Store.StoreError>]> = [];
+    let later: Array<{
+      prs: ReadonlyArray<number>;
+      key: string;
+      write: Effect.Effect<void, GitHubRateLimited, GitHub>;
+    }> = [];
     const held = yield* g
       .hold(
         SETTINGS,
@@ -126,11 +140,21 @@ const ask = (
         heads.map(([n, h]) => [pr(n), h, 0] as const),
         options.trunk ?? "main",
         {
+          decide: (n, key) => {
+            if (shared.current.get(n) === key) return false;
+            shared.current.set(n, key);
+            rows = rows.filter(([m]) => m !== n);
+            events = events.filter(([m]) => m !== n);
+            later = later.filter((l) => !l.prs.includes(n));
+            return true;
+          },
           record: (n, k, m) => void events.push([n, k, m]),
-          writeRows: (w) => void rows.push(w),
-          afterCommit: (_, w) => void later.push(w),
+          writeRows: (n, w) => void rows.push([n, w]),
+          afterCommit: (prs, key, write) => {
+            later = [...later.filter((l) => l.key !== key), { prs, key, write }];
+          },
           rowsPending: () => rows.length > 0,
-          decided: options.decided ?? new Map(),
+          decided: shared.decided,
         },
         layers,
       )
@@ -138,9 +162,12 @@ const ask = (
     /** What GitHub was shown before the step committed. */
     const before = [...writes];
     if (options.commit === false) return { held, events, before };
-    for (const w of rows) yield* w;
+    for (const [, w] of rows) yield* w;
     if (options.after !== false) {
-      for (const w of later) yield* w.pipe(Effect.provide(github(hub)));
+      for (const { prs, write } of later) {
+        if (prs.some((n) => options.dropped?.includes(n))) continue;
+        yield* write.pipe(Effect.provide(github(hub)));
+      }
     }
     return { held, events, before };
   });
@@ -561,13 +588,28 @@ describe("what GitHub is shown, and when", () => {
     ),
   );
 
+  // A carry the step then refuses its PR for: what GitHub would be shown of it after the commit
+  // is filed under the PR, so the refusal withholds it.
+  it.effect("showsGitHubNothingOfACarryWhosePrTheStepRefused", () =>
+    run(
+      Effect.gen(function* () {
+        yield* approvedAt(1, "h1", Option.some("d1"));
+        const g = yield* gateWith(fixed(on));
+        const ids = { "main..h2": "d1" };
+        const r = yield* ask(g, { diffIds: ids }, [[1, "h2"]], [layer(1)], { dropped: [1] });
+        expect(r.held).toEqual(Option.none());
+        expect(writes).toEqual([]);
+      }),
+    ),
+  );
+
   // Two asks of one step show GitHub one approval.
   it.effect("showsOneApprovalForTwoAsksOfOneStep", () =>
     run(
       Effect.gen(function* () {
         yield* approvedAt(1, "h1");
         const g = yield* gateWith(fixed(on));
-        const decided = new Map<string, unknown>();
+        const decided = stepShared();
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
         expect(writes).toEqual([["approve", 1, "h1", approveBody("h1")]]);
@@ -582,7 +624,7 @@ describe("what GitHub is shown, and when", () => {
         yield* approvedAt(1, "h");
         yield* approvedAt(2, "h");
         const g = yield* gateWith(fixed(on));
-        const decided = new Map<string, unknown>();
+        const decided = stepShared();
         yield* ask(g, {}, [[1, "h"]], [layer(1)], { decided });
         yield* ask(g, {}, [[2, "h"]], [layer(2)], { decided });
         expect(writes).toEqual([
@@ -600,7 +642,7 @@ describe("what GitHub is shown, and when", () => {
         yield* approvedAt(1, "h1");
         yield* approvedAt(1, "h2");
         const g = yield* gateWith(fixed(on));
-        const decided = new Map<string, unknown>();
+        const decided = stepShared();
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
         yield* ask(g, {}, [[1, "h2"]], [layer(1)], { decided });
         expect(writes).toEqual([

@@ -1,0 +1,20 @@
+{"name":"codex-answer.jsonl","out":{"cost":0.0034,"outcome":{"_tag":"Resolved"},"text":"Resolved the conflict in src/a.ts.","turns":1}}
+{"name":"codex-bad-gateway.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 502 Bad Gateway: Bad gateway., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-forbidden.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-gateway-timeout.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-gave-up.jsonl","out":{"cost":0.0034,"outcome":{"_tag":"GaveUp","why":"both sides rename the function"},"text":"Both sides rename it.\nMERGEPATROL_GIVE_UP: both sides rename the function","turns":1}}
+{"name":"codex-key-refused.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 401 Unauthorized: Incorrect API key provided., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-not-found.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 404 Not Found: Not found., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-outage.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: We’re currently experiencing high demand, which may cause temporary errors."},"text":"","turns":0}}
+{"name":"codex-overloaded.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 529 <unknown status code>: Overloaded., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-payment-required.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 402 Payment Required: Payment required., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-quota-refused.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: Quota exceeded. Check your plan and billing details."},"text":"","turns":0}}
+{"name":"codex-rate-limited-stream.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: rate limit exceeded: Rate limit exceeded."},"text":"","turns":0}}
+{"name":"codex-rate-limited.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: exceeded retry limit, last status: 429 Too Many Requests"},"text":"","turns":0}}
+{"name":"codex-request-refused.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: {\"error\":{\"message\":\"Invalid 'input': too long.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}"},"text":"","turns":0}}
+{"name":"codex-stream-failed.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: stream disconnected before completion: An error occurred."},"text":"","turns":0}}
+{"name":"codex-tool-then-answer.jsonl","out":{"cost":0.0068,"outcome":{"_tag":"Resolved"},"text":"Checked: done.","turns":2}}
+{"name":"codex-unavailable.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":0}}
+{"name":"codex-usage-limit.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: You’ve hit your usage limit. Try again later."},"text":"","turns":0}}
+{"name":"codex-work-then-unavailable.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses"},"text":"","turns":1}}
+{"name":"codex-work-then-usage-limit.jsonl","out":{"cost":null,"outcome":{"_tag":"Failed","why":"codex: You’ve hit your usage limit. Try again later."},"text":"","turns":1}}

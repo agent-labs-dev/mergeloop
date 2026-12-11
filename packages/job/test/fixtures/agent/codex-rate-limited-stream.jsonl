@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a26306-d030-71f1-85f7-d49f7070c717"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5 (rate limit exceeded: Rate limit exceeded.)"}
+{"type":"error","message":"Reconnecting... 2/5 (rate limit exceeded: Rate limit exceeded.)"}
+{"type":"error","message":"Reconnecting... 3/5 (rate limit exceeded: Rate limit exceeded.)"}
+{"type":"error","message":"Reconnecting... 4/5 (rate limit exceeded: Rate limit exceeded.)"}
+{"type":"error","message":"Reconnecting... 5/5 (rate limit exceeded: Rate limit exceeded.)"}
+{"type":"error","message":"rate limit exceeded: Rate limit exceeded."}
+{"type":"turn.failed","error":{"message":"rate limit exceeded: Rate limit exceeded."}}

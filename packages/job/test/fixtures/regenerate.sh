@@ -4,6 +4,9 @@
 # reads (`crates/mergepatrol/src/job/fixtures.rs`), and what its readers make of the files a job
 # hands back (`crates/executor/tests/handed_fixtures.rs`). Run it after a change to either, or to the
 # inputs. Cargo's build goes to $CARGO_TARGET_DIR, by default /tmp.
+#
+# The recorded agent runs in agent/ are made by agent/record-claude.ts and record-codex.ts, with the pinned CLI on
+# PATH and a local fake of the API (no provider is called); this script then reads them again.
 set -eu
 cd "$(dirname "$0")"
 node inputs.ts > prompts.inputs.jsonl

@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a26306-d030-7243-b7aa-4302f62e9d6b"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo checked'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/bin/zsh -lc 'echo checked'","aggregated_output":"checked\n","exit_code":0,"status":"completed"}}
+{"type":"error","message":"You’ve hit your usage limit. Try again later."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again later."}}

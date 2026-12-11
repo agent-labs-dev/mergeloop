@@ -2,17 +2,19 @@
 // only where it is one the pinned CLIs parse, headers by pattern. An echo of a secret, in any
 // letter case or encoding, reaches nothing the CLI gets.
 import { describe, expect, it } from "vitest";
-import { parse } from "../src/json.ts";
+import { type Json, parse } from "../src/json.ts";
 import {
   FAILED_ID,
   holdsSecret,
   leaks,
+  MAX_DIGITS,
   MAX_ERROR,
   reduceError,
   reduceFrame,
   refusingFrame,
   refusingStatus,
   responseHeaders,
+  SHORTEST_SECRET,
   WITHHELD,
 } from "../src/reduce.ts";
 
@@ -207,8 +209,10 @@ describe("reduceError", () => {
     });
   });
 
-  it("has a second line: a secret that only built values can hold (one of digits) is withheld", () => {
-    const digits = "209715200";
+  it("has a second line: a secret with a run of eight digits, which a count can hold, is withheld", () => {
+    // A key of the shortest length with eight digits in a row, as a key can have.
+    const digits = "20971520";
+    const secret = `sk-test-${digits}${"x".repeat(SHORTEST_SECRET - 16)}`;
     const said = bytes(
       JSON.stringify({
         type: "error",
@@ -218,7 +222,7 @@ describe("reduceError", () => {
         },
       }),
     );
-    expect(value(reduceError("messages", 400, said, [digits], MODEL))).toEqual({
+    expect(value(reduceError("messages", 400, said, [secret], MODEL))).toEqual({
       type: "error",
       error: { type: "invalid_request_error", message: WITHHELD },
     });
@@ -343,8 +347,9 @@ describe("reduceFrame", () => {
       }
   });
 
-  it("has a second line in a frame too: a secret of digits is withheld", () => {
-    const digits = "209715200";
+  it("has a second line in a frame too: a run of eight digits of a secret is withheld", () => {
+    const digits = "20971520";
+    const secret = `sk-test-${digits}${"x".repeat(SHORTEST_SECRET - 16)}`;
     const frame = {
       type: "error",
       error: {
@@ -352,7 +357,7 @@ describe("reduceFrame", () => {
         message: `prompt is too long: ${digits} tokens > 200000 maximum`,
       },
     };
-    expect(value(reduceFrame("messages", "error", frame, [digits], MODEL))).toEqual({
+    expect(value(reduceFrame("messages", "error", frame, [secret], MODEL))).toEqual({
       type: "error",
       error: { type: "api_error", message: WITHHELD },
     });
@@ -410,7 +415,7 @@ describe("refusals", () => {
 });
 
 describe("responseHeaders", () => {
-  it("keeps only what the CLIs read, each only as a value of its kind, holding no secret", () => {
+  it("keeps only what the CLIs read, each only as a value of its kind, no id of the provider's", () => {
     const h = new Headers({
       "content-type": "text/event-stream",
       "retry-after": "3",
@@ -425,7 +430,6 @@ describe("responseHeaders", () => {
     expect(Object.fromEntries(responseHeaders(h, SECRETS))).toEqual({
       "retry-after": "3",
       "retry-after-ms": "3000",
-      "request-id": "req_011CVa",
       "x-should-retry": "true",
     });
     const odd = new Headers({
@@ -433,5 +437,91 @@ describe("responseHeaders", () => {
       "x-should-retry": "TRUE",
     });
     expect(Object.fromEntries(responseHeaders(odd, SECRETS))).toEqual({});
+  });
+});
+
+describe("digits slots (review 3, R2)", () => {
+  it("a secret of digits in a sequence number is never written, and what is withheld is constants only", () => {
+    const digits = "209715200123";
+    for (const frame of [
+      {
+        type: "response.failed",
+        sequence_number: Number(digits),
+        response: { error: { code: "server_error", message: "x" } },
+      },
+      {
+        type: "error",
+        sequence_number: Number(digits),
+        code: "server_error",
+        message: `prompt is too long: ${digits.slice(0, 8)} tokens > 1 maximum`,
+      },
+    ]) {
+      const out = reduceFrame("responses", frame.type, frame as unknown as Json, [digits], MODEL);
+      expect(out).not.toContain(digits);
+      expect(out).not.toContain(digits.slice(0, 9));
+    }
+    const leaky = reduceFrame(
+      "responses",
+      "error",
+      {
+        type: "error",
+        sequence_number: 7,
+        code: "server_error",
+        message: `prompt is too long: ${digits.slice(0, 8)} tokens > 1 maximum`,
+      },
+      [digits.slice(0, 8)],
+      MODEL,
+    );
+    expect(value(leaky)).toEqual({ type: "error", code: "server_error", message: WITHHELD });
+  });
+
+  it("each slot takes only as many digits as its field can hold; a longer value is not written", () => {
+    const long = "1".repeat(MAX_DIGITS + 1);
+    const said = bytes(
+      JSON.stringify({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: `prompt is too long: ${long} tokens > 200000 maximum`,
+        },
+      }),
+    );
+    expect(
+      (value(reduceError("messages", 400, said, SECRETS, MODEL)) as { error: { message: string } })
+        .error.message,
+    ).toBe("the provider answered 400 (invalid_request_error)");
+    const resets = bytes(
+      JSON.stringify({
+        error: { type: "usage_limit_reached", resets_at: 10 ** MAX_DIGITS, resets_in_seconds: 60 },
+      }),
+    );
+    expect(value(reduceError("responses", 429, resets, SECRETS, MODEL))).toEqual({
+      error: {
+        type: "usage_limit_reached",
+        message: "the provider answered 429 (usage_limit_reached)",
+        resets_in_seconds: 60,
+      },
+    });
+  });
+
+  it("no slot can hold the shortest secret this deployment has", () => {
+    expect(MAX_DIGITS).toBeLessThan(SHORTEST_SECRET);
+  });
+
+  it("copies no provider id into a header", () => {
+    const h = new Headers({
+      "request-id": "req_011CVa",
+      "x-request-id": btoa(`x${KEY}`).slice(0, 60),
+      "retry-after": "3",
+    });
+    expect(Object.fromEntries(responseHeaders(h, SECRETS))).toEqual({ "retry-after": "3" });
+  });
+});
+
+describe("headers, second line", () => {
+  it("drops a number that is a run of eight digits of a secret", () => {
+    const secret = `sk-test-20971520${"x".repeat(SHORTEST_SECRET - 16)}`;
+    const h = new Headers({ "retry-after-ms": "20971520", "retry-after": "3" });
+    expect(Object.fromEntries(responseHeaders(h, [secret]))).toEqual({ "retry-after": "3" });
   });
 });

@@ -54,12 +54,13 @@ export const holdsSecret = (s: string, secrets: ReadonlyArray<string>): boolean 
   return secrets.some((secret) => secret !== "" && forms(secret).some((f) => lower.includes(f)));
 };
 
-/** Each response header the CLIs read, and the values it may have; any other stays here. */
+/**
+ * Each response header the CLIs read, and the values it may have; any other stays here. A
+ * provider's request id is not copied: it is the provider's text, and no CLI needs it.
+ */
 const HEADER_VALUES: Readonly<Record<string, RegExp>> = {
   "retry-after": /^\d{1,6}$/,
   "retry-after-ms": /^\d{1,9}$/,
-  "request-id": /^[A-Za-z0-9_-]{1,128}$/,
-  "x-request-id": /^[A-Za-z0-9_-]{1,128}$/,
   "x-should-retry": /^(true|false)$/,
 };
 export const RESPONSE_HEADERS: ReadonlySet<string> = new Set(Object.keys(HEADER_VALUES));
@@ -123,16 +124,16 @@ const MESSAGES: ReadonlyArray<{
   readonly names?: true;
 }> = [
   {
-    read: /^prompt is too long: (\d{1,12}) tokens > (\d{1,12}) maximum$/,
+    read: /^prompt is too long: (\d{1,8}) tokens > (\d{1,8}) maximum$/,
     write: ([a, b]) => `prompt is too long: ${a} tokens > ${b} maximum`,
   },
   {
-    read: /^input length and `max_tokens` exceed context limit: (\d{1,12}) \+ (\d{1,12}) > (\d{1,12}), decrease input length or `max_tokens` and try again$/,
+    read: /^input length and `max_tokens` exceed context limit: (\d{1,8}) \+ (\d{1,8}) > (\d{1,8}), decrease input length or `max_tokens` and try again$/,
     write: ([a, b, c]) =>
       `input length and \`max_tokens\` exceed context limit: ${a} + ${b} > ${c}, decrease input length or \`max_tokens\` and try again`,
   },
   {
-    read: /^max_tokens: (\d{1,12}) > (\d{1,12}), which is the maximum allowed number of output tokens for (.{1,128})$/,
+    read: /^max_tokens: (\d{1,8}) > (\d{1,8}), which is the maximum allowed number of output tokens for (.{1,128})$/,
     write: ([a, b], model) =>
       `max_tokens: ${a} > ${b}, which is the maximum allowed number of output tokens for ${model}`,
     names: true,
@@ -222,8 +223,24 @@ const typeOf = (status: number): string =>
 
 const listed = (set: ReadonlySet<string>, v: Json | undefined): string | undefined =>
   typeof v === "string" && set.has(v) ? v : undefined;
-const count = (v: Json | undefined): number | undefined =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+/**
+ * The shortest secret this deployment holds: a job's token is minted as `job_` and 43 characters
+ * (`mintToken` in `job.ts`), never all digits; a provider's key is longer still (OpenRouter's 73
+ * characters, Anthropic's about 108, OpenAI's about 164) and a ChatGPT access token is a JWT.
+ */
+export const SHORTEST_SECRET = 32;
+
+/**
+ * The most digits any slot writes: a count of tokens (8), a sequence number (9), a time in Unix
+ * seconds (10). Below `SHORTEST_SECRET`, so no slot can hold a secret.
+ */
+export const MAX_DIGITS = 10;
+
+/** A count of at most `digits` digits, or none. */
+const count = (v: Json | undefined, digits: number): number | undefined =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && String(v).length <= digits
+    ? v
+    : undefined;
 
 /**
  * A provider's error, built: its type and code only from the lists, its message only as this
@@ -237,7 +254,10 @@ const built = (e: Obj | undefined, fallback: string, said: string, model: string
     code,
     message: message(e?.message, model) ?? `${said} (${code ?? type})`,
     // A plan's usage limit says when it resets, which Codex shows.
-    resets: { resets_at: count(e?.resets_at), resets_in_seconds: count(e?.resets_in_seconds) },
+    resets: {
+      resets_at: count(e?.resets_at, MAX_DIGITS),
+      resets_in_seconds: count(e?.resets_in_seconds, 8),
+    },
   };
 };
 
@@ -286,9 +306,9 @@ export const reduceFrame = (
 ): string => {
   const fallback = api === "messages" ? "api_error" : "server_error";
   const b = built(errorOf(frame), fallback, "the provider's stream failed", model);
-  const sequence = isObj(frame) ? count(frame.sequence_number) : undefined;
+  const sequence = isObj(frame) ? count(frame.sequence_number, 9) : undefined;
   const at = sequence === undefined ? {} : { sequence_number: sequence };
-  const shaped = (type: string, code: string | undefined, message: string) =>
+  const shaped = (type: string, code: string | undefined, message: string, at: object) =>
     JSON.stringify(
       api === "messages"
         ? { type: "error", error: { type, message } }
@@ -305,6 +325,7 @@ export const reduceFrame = (
             }
           : { type: "error", ...at, code: code ?? type, message },
     );
-  const body = shaped(b.type, b.code, b.message);
-  return leaks(body, secrets) ? shaped(fallback, undefined, WITHHELD) : body;
+  const body = shaped(b.type, b.code, b.message, at);
+  // Withheld: constants only, no digits of the provider's.
+  return leaks(body, secrets) ? shaped(fallback, undefined, WITHHELD, {}) : body;
 };

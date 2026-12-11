@@ -26,6 +26,7 @@ import {
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
@@ -58,6 +59,8 @@ const gate = (run: Run) => {
     heads: ReadonlyArray<readonly [number, string]>;
     layers: ReadonlyArray<number>;
     step: GateStep;
+    /** When it was asked, by the test's clock. */
+    at: number;
   }> = [];
   const written: Array<string> = [];
   const after: Array<string> = [];
@@ -79,7 +82,7 @@ const gate = (run: Run) => {
   /** Whether it approves on GitHub as it answers, as the gate does with what is committed. */
   const approving = { on: false };
   /** The ask at which it decides every head anew, as when the review was turned on just then. */
-  const knobs = { freshAt: 0, always: false };
+  const knobs: { freshAt: number; always: boolean | number } = { freshAt: 0, always: false };
   /** The steps holding rows, or writes for after the commit, it has yet to see made. */
   const unmade = { rows: new Set<GateStep>(), after: new Set<GateStep>() };
   /** The step of its latest ask. */
@@ -114,16 +117,20 @@ const gate = (run: Run) => {
           const fresh = heads
             .map(([pr, h]) => [pr, `${pr}@${h}`] as const)
             .filter(
-              ([, key]) =>
-                knobs.always || ((!kept.has(key) || n === knobs.freshAt) && !step.decided.has(key)),
+              ([pr, key]) =>
+                knobs.always === true ||
+                knobs.always === pr ||
+                ((!kept.has(key) || n === knobs.freshAt) && !step.decided.has(key)),
             );
           latest.step = step;
           if (fresh.length > 0) unmade.rows.add(step);
           for (const [pr, key] of fresh) {
+            step.decide(pr as never, key);
             step.decided.set(key, true);
             step.record(pr, "review-noted", ask);
             const store = rows.store;
             step.writeRows(
+              pr as never,
               Effect.andThen(
                 store === undefined ? Effect.void : store.setMeta(`review-row:${key}`, ask),
                 Effect.sync(() => {
@@ -140,6 +147,7 @@ const gate = (run: Run) => {
             heads: heads.map(([pr, h]) => [pr, h] as const),
             layers: layers.map((l) => l.number),
             step,
+            at: run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0,
           });
           const held = Option.firstSomeOf(heads.map(([pr]) => holds(pr)));
           calls.push(Option.isSome(held) ? "review.hold:held" : "review.hold");
@@ -149,6 +157,7 @@ const gate = (run: Run) => {
               unmade.after.add(step);
               step.afterCommit(
                 prs as never,
+                `pass:${heads.map(([pr, h]) => `${pr}@${h}`).join()}`,
                 Effect.suspend(() => {
                   if (rows.limited) {
                     rows.limited = false;
@@ -1161,6 +1170,253 @@ describe("a merge that waits for the review's rows", () => {
         expect(yield* (yield* QueueStore).failingSince("main", 1 as never)).not.toEqual(
           Option.none(),
         );
+      }),
+    );
+  });
+});
+
+describe("a merge whose review keeps writing rows at the same heads", () => {
+  // The gate writes rows for PR 1 at every ask: its merge waits once at those heads, then fails
+  // before GitHub is asked, intent and all, as a job's failure, until `JOB_ERRORS_FOR` ejects it.
+  // The PR behind it is never starved.
+  it.effect("ejectsItPastTheJobErrorsAndMergesThePrBehindIt", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.addPr(2);
+      }),
+    );
+    // Each failure runs the job again from its start, a rebase each time.
+    run.rebase.maxRebases = 100;
+    const g = gate(run);
+    g.knobs.always = 1;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, Duration.toMinutes(Loop.JOB_ERRORS_FOR) + 15);
+        expect(yield* run.kinds(1)).toContain("ejected");
+        expect(run.merged()).toEqual([2]);
+        const lane = yield* run.savedLane("main");
+        expect(Option.flatMap(lane, (l) => l.merging)).toEqual(Option.none());
+      }),
+    );
+  });
+});
+
+describe("what a merge that waited for the review's rows leaves", () => {
+  const waited = (n: number) =>
+    Effect.map(
+      Effect.flatMap(RepoStore, (s) => s.meta(`merge_waited:${n}`)),
+      (v) => Option.getOrElse(v, () => ""),
+    );
+
+  // The step that fails a merge before GitHub is asked drops its intent: the lane is left holding
+  // nothing that only that step could clear.
+  it.effect("dropsTheIntentWithTheStepThatFailed", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const g = gate(run);
+    g.knobs.always = 1;
+    return against(
+      run,
+      Effect.gen(function* () {
+        const failing = Effect.map(
+          Effect.flatMap(QueueStore, (q) => q.failingSince("main", 1 as never)),
+          Option.isSome,
+        );
+        yield* wake;
+        yield* run.alarms(failing, 500);
+        const lane = yield* run.savedLane("main");
+        expect(Option.flatMap(lane, (l) => l.merging)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // A stack's merge waited once at its layers' heads; the layer below moves before the next ask,
+  // its top the same, and the gate's rows are of its new head: those are other heads, and the
+  // merge waits for them once more rather than fail.
+  it.effect("waitsAgainWhenALowerLayerMovedUnderTheSameTop", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10, [1, 2], [1, 2]);
+        s.mergeFails = Option.some("before");
+      }),
+    );
+    const g = gate(run);
+    // The job's merge asks the gate afresh: its rows wait once, at the layers' first heads.
+    g.knobs.freshAt = 4;
+    const record = run.onCall;
+    let moved = false;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          // GitHub's 502 at the merge leaves its intent for the tick: before the tick asks again,
+          // the layer below moves along commits its top already has.
+          if (name === "merge" && !moved) {
+            moved = true;
+            run.gh.state.push(1 as never, "pr-1-moved");
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 15);
+        expect(moved).toBe(true);
+        expect(run.merged()).toEqual([1, 2]);
+        expect(starts(run)).toBe(1);
+        expect(yield* (yield* QueueStore).failingSince("main", 10 as never)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // Asked of GitHub, or refused by its screening, the merge waited for nothing more: no mark
+  // of its wait is left to fail a later wait at the same heads.
+  it.effect("clearsTheWaitOnceGitHubIsAsked", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const g = gate(run);
+    g.knobs.freshAt = 3;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10);
+        expect(run.merged()).toEqual([1]);
+        expect(g.written.length).toBeGreaterThan(0);
+        expect(yield* waited(1)).toBe("");
+      }),
+    );
+  });
+
+  it.effect("clearsTheWaitWhenTheScreeningRefuses", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const g = gate(run);
+    g.knobs.freshAt = 3;
+    let asks = 0;
+    atTheScreening(run, () => {
+      asks += 1;
+      // The ask after the wait: the PR is a draft now.
+      if (asks === 2) run.gh.state.pr(1 as never).isDraft = true;
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10);
+        expect(asks).toBeGreaterThanOrEqual(2);
+        expect(yield* run.kinds(1)).toContain("merge-withheld");
+        expect(yield* waited(1)).toBe("");
+      }),
+    );
+  });
+
+  // Two trunks' merges, each with a gate that writes rows at every ask: each waits once at its
+  // heads, then fails, and is ejected; neither's wait lets the other wait again.
+  it.effect("boundsEachTrunksWaitOnItsOwn", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addBranch("release");
+        s.config = Option.some("version: 1\nbranches: [main, release]\n");
+        s.addPr(1);
+        s.addPr(2);
+        s.retarget(2, "release");
+      }),
+    );
+    run.rebase.maxRebases = 200;
+    const g = gate(run);
+    g.knobs.always = true;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, Duration.toMinutes(Loop.JOB_ERRORS_FOR) + 15);
+        expect(yield* run.kinds(1)).toContain("ejected");
+        expect(yield* run.kinds(2)).toContain("ejected");
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  // A resumed merge whose ask waits for the review's rows: the next tick asks again at once.
+  it.effect("asksAgainAtOnceAfterAResumedMergeWaited", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.mergePending = 2;
+      }),
+    );
+    const g = gate(run);
+    const record = run.onCall;
+    let polls = 0;
+    let waitedAt = -1;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (name !== "mergeStatus") return;
+          polls += 1;
+          if (polls === 1) {
+            run.gh.state.failNext.push("mergeStatus");
+            run.gh.state.repoMergeMethods = Option.some(["squash"]);
+            g.knobs.freshAt = g.asked.length + 1;
+            waitedAt = g.knobs.freshAt;
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 20);
+        expect(run.merged()).toEqual([1]);
+        const asks = g.asked.map((a) => a.at);
+        const at = asks[waitedAt - 1] ?? -1;
+        const next = asks[waitedAt] ?? -1;
+        expect(at).toBeGreaterThanOrEqual(0);
+        expect(next - at).toBeLessThan(Duration.toMillis(Duration.seconds(30)));
+      }),
+    );
+  });
+
+  // A resumed merge's ask after the method's refusal, at heads it already waited at: the resume
+  // run fails it before GitHub is asked, its intent with it, and the job's failures eject it.
+  it.effect("ejectsAResumedMergeWhoseReviewKeepsWritingRows", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.mergePending = 2;
+      }),
+    );
+    run.rebase.maxRebases = 200;
+    const g = gate(run);
+    // The job's merge waits once for the rows of its own ask.
+    g.knobs.freshAt = 3;
+    const record = run.onCall;
+    let polls = 0;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (name !== "mergeStatus") return;
+          polls += 1;
+          if (polls === 1) {
+            run.gh.state.failNext.push("mergeStatus");
+            run.gh.state.repoMergeMethods = Option.some(["squash"]);
+            g.knobs.always = 1;
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, Duration.toMinutes(Loop.JOB_ERRORS_FOR) + 20);
+        expect(polls).toBeGreaterThan(0);
+        expect(yield* run.kinds(1)).toContain("ejected");
+        const lane = yield* run.savedLane("main");
+        expect(Option.flatMap(lane, (l) => l.merging)).toEqual(Option.none());
       }),
     );
   });

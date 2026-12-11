@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
-import { Analytics } from "./Seams.ts";
+import { Analytics, type GateStep } from "./Seams.ts";
 
 type Logged =
   | {
@@ -21,6 +21,8 @@ type Logged =
       readonly pr: PrNumber;
       readonly event: string;
       readonly message: string;
+      /** Of the review gate's decision for `pr`: a later decision for `pr` discards it. */
+      readonly gate?: true;
     }
   | {
       readonly kind: "exit";
@@ -50,7 +52,7 @@ export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
 export class Pending {
   private readonly lanes = new Map<string, Lane.Lane | null>();
   private readonly runs = new Map<string, unknown>();
-  private readonly log: Array<Logged> = [];
+  private log: Array<Logged> = [];
   /** Each head written under a label, with when, or `None` where one is cleared, in order. */
   private readonly labelHeads: Array<
     readonly [PrNumber, string, Option.Option<readonly [string, Option.Option<number>]>]
@@ -72,17 +74,47 @@ export class Pending {
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
-  /** What the review gate writes of its reviews, made inside the step's transaction. */
-  private readonly writes: Array<Effect.Effect<void, StoreError>> = [];
-  /** What the review gate writes on GitHub about which PRs, once the step has committed. */
-  private readonly after: Array<{
+  /** The review gate's rows, each of a PR's decision, made inside the step's transaction. */
+  private writes: Array<{
+    readonly pr: PrNumber;
+    readonly write: Effect.Effect<void, StoreError>;
+  }> = [];
+  /** What the review gate writes on GitHub about which PRs, by key, once the step has committed. */
+  private after: Array<{
     readonly prs: ReadonlyArray<PrNumber>;
+    readonly key: string;
     readonly write: Effect.Effect<void, GitHubRateLimited, GitHub>;
   }> = [];
+  /** The review gate's decision each PR's writes are of, by its key. */
+  private readonly current = new Map<PrNumber, string>();
   /** The PRs the step refused: nothing it held for after its commit is said of them. */
   private readonly dropped = new Set<PrNumber>();
   /** What the review gate decided in this step, by its own key. */
   readonly decided = new Map<string, unknown>();
+  /**
+   * What the review gate is let write: every write filed under the PR whose decision it is of.
+   * The rule, enforced here alone: at commit, the gate's writes for a PR (its rows, its events,
+   * what GitHub is shown after) are those of the last decision the step made for that PR, and
+   * none of an earlier one; and GitHub is shown nothing of a PR the step refused or ended.
+   */
+  readonly gate: GateStep = {
+    decide: (pr, key) => {
+      if (this.current.get(pr) === key) return false;
+      this.current.set(pr, key);
+      this.writes = this.writes.filter((w) => w.pr !== pr);
+      this.after = this.after.filter((a) => !a.prs.includes(pr));
+      this.log = this.log.filter((l) => !(l.kind === "event" && l.gate && l.pr === pr));
+      return true;
+    },
+    record: (pr, event, message) =>
+      void this.log.push({ kind: "event", pr, event, message, gate: true }),
+    writeRows: (pr, write) => void this.writes.push({ pr, write }),
+    afterCommit: (prs, key, write) => {
+      this.after = [...this.after.filter((a) => a.key !== key), { prs, key, write }];
+    },
+    rowsPending: () => this.writes.length > 0,
+    decided: this.decided,
+  };
   private pruneBefore: Option.Option<number> = Option.none();
 
   constructor(
@@ -210,14 +242,6 @@ export class Pending {
     this.consumeAt = Option.some([key, value]);
   }
 
-  /** A write of the review gate's on GitHub about `prs`, made once this has committed. */
-  afterCommit(
-    prs: ReadonlyArray<PrNumber>,
-    write: Effect.Effect<void, GitHubRateLimited, GitHub>,
-  ): void {
-    this.after.push({ prs, write });
-  }
-
   /** Whether the review gate has rows yet to commit with this. */
   rowsPending(): boolean {
     return this.writes.length > 0;
@@ -226,11 +250,6 @@ export class Pending {
   /** The step refused `prs`: nothing held for after its commit is said of them. */
   drop(prs: ReadonlyArray<PrNumber>): void {
     for (const pr of prs) this.dropped.add(pr);
-  }
-
-  /** A write of the review gate's own rows, made as this commits. */
-  writeRows(write: Effect.Effect<void, StoreError>): void {
-    this.writes.push(write);
   }
 
   record(pr: PrNumber, event: string, message: string): void {
@@ -362,7 +381,7 @@ export class Pending {
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
           });
           if (Option.isSome(consumed) && unchanged) yield* q.consume(...consumed.value);
-          for (const w of self.writes) yield* w;
+          for (const w of self.writes) yield* w.write;
           for (const [trunk, lane] of self.lanes) {
             if (lane === null) yield* store.deleteLane(trunk);
             else yield* store.saveLane(trunk, lane);

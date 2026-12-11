@@ -214,29 +214,36 @@ export class ReviewUnavailable extends Schema.TaggedError<ReviewUnavailable>()(
 
 /**
  * What a step lets the review gate write, all of it its own: committed with the step's own writes
- * or not at all.
+ * or not at all. Each write is of the gate's decision for a PR, and the step keeps the rule: at
+ * commit, the gate's writes for a PR (its rows, its events, what GitHub is shown after) are those
+ * of the last decision the step made for that PR, none of an earlier one; and GitHub is shown
+ * nothing of a PR the step refused or ended.
  */
 export interface GateStep {
-  /** An event of the repo's, as the Rust's `record` writes it. */
-  readonly record: (pr: PrNumber, kind: string, message: string) => void;
-  /** A write of its reviews' rows, made inside the step's transaction. */
-  readonly writeRows: (write: Effect.Effect<void, StoreError>) => void;
   /**
-   * A write on GitHub about PRs `prs`, made once the step has committed, and never for a step that
-   * failed, nor for a PR the step refused, ejected, let go or merged: what the step says to
-   * GitHub of a PR agrees with what it committed of it. One cut short after the commit is the
-   * gate's to make again at its next ask. GitHub's rate limit met there is kept, as the step's.
+   * Starts the decision `key` for PR `pr`: whatever an earlier decision for `pr` wrote in this step
+   * is discarded. False when `pr`'s decision is `key` already: it stands, and nothing is.
+   */
+  readonly decide: (pr: PrNumber, key: string) => boolean;
+  /** An event of `pr`'s decision, as the Rust's `record` writes it. */
+  readonly record: (pr: PrNumber, kind: string, message: string) => void;
+  /** A write of the reviews' rows for `pr`'s decision, made inside the step's transaction. */
+  readonly writeRows: (pr: PrNumber, write: Effect.Effect<void, StoreError>) => void;
+  /**
+   * A write on GitHub about PRs `prs`, by `key`, made once the step has committed: one of the same
+   * key replaces it, and a later decision for any of `prs` discards it. Never made for a step that
+   * failed, nor for a PR the step refused, ejected, let go or merged: what the step says to GitHub
+   * of a PR agrees with what it committed of it. One cut short after the commit is the gate's to
+   * make again at its next ask. GitHub's rate limit met there is kept, as the step's.
    */
   readonly afterCommit: (
     prs: ReadonlyArray<PrNumber>,
+    key: string,
     write: Effect.Effect<void, GitHubRateLimited, GitHub>,
   ) => void;
   /** Whether the step holds rows of the gate's yet to commit: no merge is asked in it. */
   readonly rowsPending: () => boolean;
-  /**
-   * What the gate decided earlier in this step, by its own key: a second ask of the same PR in
-   * one step sees it, and decides nothing again.
-   */
+  /** What the gate decided earlier in this step, by its own key. */
   readonly decided: Map<string, unknown>;
 }
 

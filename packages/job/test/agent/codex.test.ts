@@ -176,6 +176,11 @@ describe("Codex", () => {
       _tag: "Failed",
       why: "codex exited (exit status: 0) with no result: boom",
     });
+    // Trimmed as the Rust trims: U+0085 is whitespace to it, U+FEFF is not.
+    expect(Codex.run().end(ok("\ufeffboom\u0085"), "gpt-6.1-sol").outcome).toEqual({
+      _tag: "Failed",
+      why: "codex exited (exit status: 0) with no result: \ufeffboom",
+    });
   });
 
   it("runs as the Rust does: one turn, no user config, nothing asked for approval", () => {

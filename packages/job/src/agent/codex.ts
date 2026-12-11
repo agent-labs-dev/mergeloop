@@ -1,6 +1,6 @@
 // Codex, headless (`codex exec`), in the job's worktree, for models behind the Responses API:
 // `crates/resolver/src/codex.rs`. It ignores the user's config and reads no project docs of its own.
-import { keepable, Price, Provider } from "@mergeloop/core";
+import { keepable, Price, Provider, Str } from "@mergeloop/core";
 import * as Option from "effect/Option";
 import { gaveUp } from "../markers.ts";
 import type { Outcome } from "../reply.ts";
@@ -152,7 +152,7 @@ export const run = () => {
     if (!completed) {
       return {
         _tag: "Failed",
-        why: `codex exited (${ended.status}) with no result: ${ended.stderr.trim()}`,
+        why: `codex exited (${ended.status}) with no result: ${Str.trim(ended.stderr)}`,
       };
     }
     return Option.match(gaveUp(lastMessage), {

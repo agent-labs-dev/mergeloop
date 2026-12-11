@@ -160,6 +160,11 @@ const decide = (
       step.record(number, "review-carried", "its changes are those of the head it approved");
       return { status: "approved", started: false };
     }
+    // A head with a review of its own keeps it, as `startReview` would: a stale one runs
+    // again, any other stands, and nothing is written or told for it.
+    if (atHead !== undefined && atHead.status !== "stale") {
+      return { status: atHead.status, started: false };
+    }
     const since = todo.kind === "after" ? Option.some(todo.at) : Option.none<string>();
     if (todo.kind === "after") {
       step.record(
@@ -168,11 +173,9 @@ const decide = (
         `it approved the changes up to ${todo.at.slice(0, 7)}: only the commits pushed after it are reviewed`,
       );
     }
-    // `startReview` makes a pending review, waits a stale one's again, and keeps any other: a
-    // head the PR came back to keeps its review, and no worker is woken for it.
+    // `startReview` makes a pending review, or waits a stale one's again.
     step.writeRows(Effect.asVoid(store.startReview(number, head, diffId, since, now)));
-    const waits = atHead === undefined || atHead.status === "stale";
-    return { status: waits ? "pending" : atHead.status, started: waits };
+    return { status: "pending", started: true };
   });
 
 /**

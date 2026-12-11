@@ -53,6 +53,7 @@ export const implementation = <R>(runners: Effect.Effect<SlotsObject.RunnerNames
         const inRuntime = <A>(e: Effect.Effect<A, never, RuntimeContext>) =>
           Effect.provideService(e, RuntimeContext, runtime);
         const alarm: SlotsObject.Alarm = {
+          get: inRuntime(state.storage.getAlarm()),
           set: (at) => inRuntime(state.storage.setAlarm(at)),
           delete: inRuntime(state.storage.deleteAlarm()),
         };

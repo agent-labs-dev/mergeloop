@@ -110,7 +110,7 @@ export const storage = Effect.gen(function* () {
     roundBegan: (at) =>
       Effect.asVoid(
         run(sql`INSERT INTO slot_meta (key, value) VALUES ('last_round', ${at})
-          ON CONFLICT (key) DO UPDATE SET value = excluded.value`),
+          ON CONFLICT (key) DO UPDATE SET value = max(value, excluded.value)`),
       ),
     transaction: (effect) =>
       sql.withTransaction(effect).pipe(Effect.catchIf(isSqlError, Effect.die)),

@@ -28,7 +28,10 @@ export interface Lease {
   readonly attempt: number;
   /** When the job must be over: its acceptance plus `JOB_CEILING_MS`. */
   readonly ceiling: number;
-  /** When reconcile starts to ask about it: `ceiling + GRACE_MS`. */
+  /**
+   * When reconcile next asks about it: `ceiling + GRACE_MS`, then `RETRY_MS` after the start of
+   * each round that kept it.
+   */
   readonly expiresAt: number;
   /** Reconcile rounds in a row whose runner did not confirm its container stopped. */
   readonly failures: number;

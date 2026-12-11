@@ -115,7 +115,8 @@ const rounds = (
       yield* settleDown;
       yield* fake.settle(fake.calls.at(-1) as Call, reply);
       yield* settleDown;
-      yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+      // The next round comes RETRY_MS on, as a lease kept is asked again then.
+      yield* TestClock.adjust(JobSlots.RETRY_MS);
       report = yield* Fiber.join(fiber);
     }
     return report;
@@ -209,7 +210,7 @@ describe("JobSlots", () => {
       const fiber = yield* Effect.forkChild(s.slots.reconcile);
       yield* settleDown;
       yield* s.slots.release("k", 1);
-      yield* s.slots.acquire(request("k", 1, DUE + 1_000, 2));
+      yield* s.slots.acquire(request("k", 1, yield* Clock.currentTimeMillis, 2));
       yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
       expect(yield* Fiber.join(fiber)).toEqual({ released: [], kept: [], abandoned: [] });
       expect(s.fake.destroyed).toEqual([]);
@@ -254,6 +255,7 @@ describe("JobSlots", () => {
       const late = yield* Effect.forkChild(s.slots.reconcile);
       yield* settleDown;
       for (let round = 1; round <= 2; round++) {
+        if (round > 1) yield* TestClock.adjust(JobSlots.RETRY_MS);
         const fiber = yield* Effect.forkChild(s.slots.reconcile);
         yield* settleDown;
         yield* s.fake.settle(s.fake.calls.at(-1) as Call, "running");
@@ -462,7 +464,7 @@ describe("JobSlots over interleavings", () => {
           const fail = (why: string) => {
             throw new Error(`seed ${seed}: ${why}\n${steps.join("\n")}`);
           };
-          for (let step = 0; step < 80; step++) {
+          for (let step = 0; step < 90; step++) {
             const before = storage.snapshot();
             const destroyedBefore = fake.destroyed.length;
             const now = yield* Clock.currentTimeMillis;
@@ -476,6 +478,7 @@ describe("JobSlots over interleavings", () => {
               "late release",
               "time",
               "reconcile",
+              "round later",
               "answer",
               "answer",
               "rebuild",
@@ -540,9 +543,11 @@ describe("JobSlots over interleavings", () => {
             } else if (op === "time") {
               yield* TestClock.adjust(pick([0.25, 1, 10, 30, 60]) * MIN);
               steps.push("time");
-            } else if (op === "reconcile") {
+            } else if (op === "reconcile" || op === "round later") {
+              // A lease kept is asked again RETRY_MS on: a round then counts its next failure.
+              if (op === "round later") yield* TestClock.adjust(JobSlots.RETRY_MS);
               reconciling.push(yield* Effect.forkChild(slots.reconcile));
-              steps.push("reconcile");
+              steps.push(op);
             } else if (op === "answer") {
               const open = [...fake.calls, ...fake.confirms].filter(
                 (c) => !Deferred.isDoneUnsafe(c.reply),

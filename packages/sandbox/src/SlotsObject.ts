@@ -5,15 +5,17 @@
 // the cron's period.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 import * as JobSlots from "./JobSlots.ts";
 import * as Slots from "./slots.ts";
 
-/** How long after a round the object asks again about what that round left due: the cron's. */
-export const RETRY_MS = 10 * 60_000;
+/** How long after a round a lease it kept is asked about again: the cron's period. */
+export const RETRY_MS = JobSlots.RETRY_MS;
 
 /** The object's storage: the slots' rows, and when its last reconcile round began. */
 export interface Storage extends JobSlots.Storage {
   readonly lastRound: Effect.Effect<number | null>;
+  /** Records a round that began at `at`; the record never moves back. */
   readonly roundBegan: (at: number) => Effect.Effect<void>;
 }
 
@@ -30,7 +32,7 @@ export const nextAlarm = (
 ): number | null => {
   let next: number | null = null;
   const at = (due: number) => {
-    const when = lastRound !== null && due <= lastRound ? lastRound + RETRY_MS : due;
+    const when = JobSlots.nextAsk(due, lastRound);
     if (next === null || when < next) next = when;
   };
   for (const l of leases.values()) at(l.expiresAt);
@@ -40,6 +42,7 @@ export const nextAlarm = (
 
 /** The object's alarm. Set only inside a storage transaction, meant to commit with the rows. */
 export interface Alarm {
+  readonly get: Effect.Effect<number | null>;
   readonly set: (at: number) => Effect.Effect<void>;
   readonly delete: Effect.Effect<void>;
 }
@@ -47,9 +50,11 @@ export interface Alarm {
 /**
  * The object's calls over its rows, its runners and its alarm. Built on every activation, it
  * first sets the alarm from what the rows need, so an object rebuilt at any point keeps its
- * schedule. A call that changed the rows sets it again; a round records when it began, with the
- * alarm, in one transaction. Once a call has committed, failing to set the alarm does not fail
- * it: the next call, round, activation or the Worker's cron sets it.
+ * schedule. A call that changed the rows sets it again: never before now, and an alarm already due
+ * is left to fire. Rounds run one at a time, whatever fires them, and a round records when it
+ * began, with the alarm, before it asks anything, so a call meanwhile schedules from it. Once a
+ * call has committed, failing to set the alarm does not fail it: the next call, round, activation
+ * or the Worker's cron sets it.
  */
 export const serve = (
   storage: Storage,
@@ -64,17 +69,29 @@ export const serve = (
         Effect.gen(function* () {
           if (began !== undefined) yield* storage.roundBegan(began);
           const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
-          yield* want === null ? alarm.delete : alarm.set(want);
+          const now = yield* Clock.currentTimeMillis;
+          if (want === null) yield* alarm.delete;
+          else if (want > now) yield* alarm.set(want);
+          else {
+            // Due now: an alarm already due fires as it is; moving it would push it back.
+            const set = yield* alarm.get;
+            if (set === null || set > now) yield* alarm.set(now);
+          }
         }),
       );
     const after = (began?: number) => Effect.catchCause(reschedule(began), () => Effect.void);
     yield* reschedule();
-    const round = Effect.gen(function* () {
-      const began = yield* Clock.currentTimeMillis;
-      const report = yield* slots.reconcile;
-      yield* after(began);
-      return report;
-    });
+    const oneRound = Semaphore.makeUnsafe(1);
+    const round = Semaphore.withPermit(
+      oneRound,
+      Effect.gen(function* () {
+        const began = yield* Clock.currentTimeMillis;
+        yield* after(began);
+        const report = yield* slots.reconcile;
+        yield* after();
+        return report;
+      }),
+    );
     return {
       acquire: (req: Slots.AcquireRequest) =>
         Effect.tap(slots.acquire(req), (got) => (got._tag === "Acquired" ? after() : Effect.void)),

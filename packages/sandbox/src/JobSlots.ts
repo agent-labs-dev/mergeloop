@@ -41,6 +41,16 @@ export interface Runner {
 
 /** How long a runner has to answer. */
 export const ANSWER_WITHIN_MS = 30_000;
+/** How long after a round a lease it kept is asked about again: the cron's period. */
+export const RETRY_MS = 10 * 60_000;
+
+/**
+ * When something due at `due` is next asked about: at its time, or, when the round that began at
+ * `lastRound` was to ask about it and did not get to, `RETRY_MS` after that round.
+ */
+export const nextAsk = (due: number, lastRound: number | null): number =>
+  lastRound !== null && due <= lastRound ? lastRound + RETRY_MS : due;
+
 /** How many runners a reconcile asks at once. */
 export const ASKED_AT_ONCE = 8;
 
@@ -149,12 +159,17 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
      * Asks one lease's runner, then applies the verdict if the lease is as it was asked. A lease
      * to abandon is checked before its container is destroyed, and the runner checks the attempt.
      */
-    const ask = (lease: Slots.Lease) =>
+    const ask = (lease: Slots.Lease, began: number) =>
       Effect.gen(function* () {
         const verdict = Slots.judge(lease, yield* answer(lease));
         if (verdict._tag !== "Abandon") {
           const write =
-            verdict._tag === "Keep" ? storage.put(verdict.lease) : free(lease.key, lease.attempt);
+            verdict._tag === "Keep"
+              ? storage.put({
+                  ...verdict.lease,
+                  expiresAt: Math.max(verdict.lease.expiresAt, began + RETRY_MS),
+                })
+              : free(lease.key, lease.attempt);
           return {
             key: lease.key,
             verdict,
@@ -176,6 +191,11 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         return { key: lease.key, verdict, destroyed, applied };
       });
 
+    /**
+     * A round: forgets attempts seen long enough, and asks about every lease due. A lease it keeps
+     * is next due `RETRY_MS` after the round began, so its failures count once a round, however
+     * often a round is run.
+     */
     const reconcile: Effect.Effect<Report> = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       yield* storage.transaction(
@@ -186,7 +206,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         }),
       );
       const due = Slots.due(yield* storage.transaction(storage.all), now);
-      const asked = yield* Effect.forEach(due, ask, { concurrency: ASKED_AT_ONCE });
+      const asked = yield* Effect.forEach(due, (l) => ask(l, now), { concurrency: ASKED_AT_ONCE });
       const done = asked.filter((a) => a.applied);
       return {
         released: done.filter((a) => a.verdict._tag === "Release").map((a) => a.key),

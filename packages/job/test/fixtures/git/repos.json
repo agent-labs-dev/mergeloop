@@ -1,0 +1,28 @@
+{
+  "linear": {
+    "main": "095e89f055a89c0e95310519a32dc37ba6315741",
+    "pr": "ab8d1fb8851adf44bc7f60561767c9fe6af561e4"
+  },
+  "conflict": {
+    "main": "678d83542e6e29fae4c84722cb41ed17ebea7c3f",
+    "pr": "4a6d08faeffb8320eb652383f196dcca270dc7eb"
+  },
+  "merged": {
+    "main": "446bb9eeab1cb07a66d7135544cb5fed3475adf6",
+    "pr": "2cfeb076b3cf9729acaf092e005c8900d8054b70"
+  },
+  "stack": {
+    "layer": "f4066da27b245fef6012566fe7b4e4e692410814",
+    "layer2": "3277e1eb77f53871a25cab8c8eb67ac075c40e10",
+    "main": "f1edad8e77411a04b0f48b898a34928b640f2751",
+    "pr": "2ab8c74548ce599772ca92dc952121751d40979c"
+  },
+  "upstream": {
+    "main": "ef4c6c5e7e4c5612e1b95d4d47a13ee0c576f8bd",
+    "pr": "0ee4a92c7ef20b64683373975e79eb693c9d8f31"
+  },
+  "bytes": {
+    "main": "e3f98a256a2a63cc0db8cff41bafa51aef047b06",
+    "pr": "1785eecc98ed7580bc09a8f91011a230e516c295"
+  }
+}

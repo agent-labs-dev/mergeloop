@@ -954,6 +954,9 @@ pub fn cache_path(data_dir: &Path, owner: &str, name: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
 
     #[tokio::test]

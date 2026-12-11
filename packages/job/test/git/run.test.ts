@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Group from "../../src/agent/group.ts";
 import * as Budget from "../../src/budget.ts";
 import * as Child from "../../src/child.ts";
+import { fixed } from "../../src/git/arg.ts";
 import * as Git from "../../src/git/run.ts";
 import { runs as alive } from "../runs.ts";
 
@@ -37,7 +38,7 @@ describe("git, as the job program runs it", () => {
   it("is given hooks off before its arguments, MergeLoop as committer, and no prompt", async () => {
     const parent = fakeGit('printf "%s\\n" "$@"; env');
     const out = (
-      await Git.run({ cwd: dir(), args: ["status", "--porcelain"] }, parent)
+      await Git.run({ cwd: dir(), args: fixed("status", "--porcelain") }, parent)
     ).stdout.toString();
     const [first, second, ...rest] = out.split("\n");
     expect([first, second, rest[0], rest[1]]).toEqual([
@@ -62,7 +63,7 @@ describe("git, as the job program runs it", () => {
       GITHUB_TOKEN: "ghs_secret",
       GIT_AUTHOR_DATE: "1700000000 +0000",
     };
-    const env = (await Git.run({ cwd: dir(), args: ["x"] }, parent)).stdout.toString();
+    const env = (await Git.run({ cwd: dir(), args: fixed("x") }, parent)).stdout.toString();
     expect(env).not.toMatch(/secret|GIT_CONFIG|ASKPASS|TOKEN/);
     // What the image and git's identity need goes through.
     expect(env).toContain("GIT_AUTHOR_DATE=1700000000 +0000\n");
@@ -70,9 +71,11 @@ describe("git, as the job program runs it", () => {
 
   it("reads no input unless given some, and takes what it is given", async () => {
     const parent = fakeGit("cat");
-    expect((await Git.run({ cwd: dir(), args: [] }, parent)).stdout.toString()).toBe("");
+    expect((await Git.run({ cwd: dir(), args: fixed() }, parent)).stdout.toString()).toBe("");
     expect(
-      (await Git.run({ cwd: dir(), args: [], input: "a message\n" }, parent)).stdout.toString(),
+      (
+        await Git.run({ cwd: dir(), args: fixed(), input: "a message\n" }, parent)
+      ).stdout.toString(),
     ).toBe("a message\n");
   });
 
@@ -83,10 +86,10 @@ describe("git, as the job program runs it", () => {
     writeFileSync(join(repo, ".git/hooks/pre-commit"), `#!/bin/sh\ntouch ${marker}\n`);
     chmodSync(join(repo, ".git/hooks/pre-commit"), 0o755);
     writeFileSync(join(repo, "a.txt"), "a\n");
-    await Git.run({ cwd: repo, args: ["add", "a.txt"] });
+    await Git.run({ cwd: repo, args: fixed("add", "a.txt") });
     await Git.run({
       cwd: repo,
-      args: ["commit", "-q", "--author", "A <a@example.com>", "-m", "a"],
+      args: fixed("commit", "-q", "--author", "A <a@example.com>", "-m", "a"),
     });
     expect(existsSync(marker)).toBe(false);
     expect(
@@ -98,7 +101,7 @@ describe("git, as the job program runs it", () => {
     const parent = fakeGit(
       `printf 'fatal: bad\\0thing \\377 ' >&2; head -c ${Git.STDERR_KEPT * 3} /dev/zero | tr '\\0' 'x' >&2; exit 3`,
     );
-    const e = await failure(Git.run({ cwd: dir(), args: ["log"] }, parent));
+    const e = await failure(Git.run({ cwd: dir(), args: fixed("log") }, parent));
     expect(e.reason).toBe("exit");
     expect(e.code).toBe(3);
     expect(e.command).toBe("git log");
@@ -106,7 +109,7 @@ describe("git, as the job program runs it", () => {
     expect(e.message.startsWith("git log: ")).toBe(true);
     const short = await failure(
       Git.run(
-        { cwd: dir(), args: ["log"] },
+        { cwd: dir(), args: fixed("log") },
         fakeGit("printf 'fatal: bad\\0thing \\377' >&2; exit 3"),
       ),
     );
@@ -114,7 +117,7 @@ describe("git, as the job program runs it", () => {
     // Its message trims stderr as the Rust trims: U+0085 is whitespace to it, U+FEFF is not.
     const odd = await failure(
       Git.run(
-        { cwd: dir(), args: ["log"] },
+        { cwd: dir(), args: fixed("log") },
         fakeGit("printf '\\357\\273\\277fatal\\302\\205' >&2; exit 3"),
       ),
     );
@@ -122,7 +125,10 @@ describe("git, as the job program runs it", () => {
   });
 
   it("answers an exit status instead of failing, where the caller reads it", async () => {
-    const got = await Git.run({ cwd: dir(), args: ["x"], exitIsAnswer: true }, fakeGit("exit 1"));
+    const got = await Git.run(
+      { cwd: dir(), args: fixed("x"), exitIsAnswer: true },
+      fakeGit("exit 1"),
+    );
     expect(got.code).toBe(1);
   });
 
@@ -130,7 +136,7 @@ describe("git, as the job program runs it", () => {
     const marker = join(dir(), "late");
     const parent = fakeGit(`(sleep 1; touch ${marker}) & sleep 30`);
     const started = performance.now();
-    const e = await failure(Git.run({ cwd: dir(), args: ["fetch"], timeoutMs: 200 }, parent));
+    const e = await failure(Git.run({ cwd: dir(), args: fixed("fetch"), timeoutMs: 200 }, parent));
     expect(e.reason).toBe("timeout");
     expect(e.message).toBe("git fetch: no result after 0.2s");
     expect(performance.now() - started).toBeLessThan(5_000);
@@ -141,7 +147,7 @@ describe("git, as the job program runs it", () => {
   it("stops what it left running once it exits", async () => {
     const marker = join(dir(), "late");
     await Git.run(
-      { cwd: dir(), args: [] },
+      { cwd: dir(), args: fixed() },
       fakeGit(`(sleep 1; touch ${marker}) >/dev/null 2>&1 & exit 0`),
     );
     await new Promise((r) => setTimeout(r, 1_500));
@@ -156,31 +162,39 @@ describe("git, as the job program runs it", () => {
     );
     for (let i = 0; i < 100; i++) {
       const cwd = dir();
-      await Git.run({ cwd, args: [] }, parent);
+      await Git.run({ cwd, args: fixed() }, parent);
       expect(alive(Number(readFileSync(join(cwd, "pid"), "utf8")))).toBe(false);
     }
   }, 60_000);
 
   it("ends once git does, though something it started holds its output open", async () => {
     const started = performance.now();
-    const got = await Git.run({ cwd: dir(), args: [] }, fakeGit("printf done; sleep 30 & exit 0"));
+    const got = await Git.run(
+      { cwd: dir(), args: fixed() },
+      fakeGit("printf done; sleep 30 & exit 0"),
+    );
     expect(got.stdout.toString()).toBe("done");
     expect(performance.now() - started).toBeLessThan(5_000);
   });
 
   it("is cut off once it says more than its bound, and reads no more of it", async () => {
     const parent = fakeGit("yes 0123456789abcdef");
-    const e = await failure(Git.run({ cwd: dir(), args: ["log"], outputMax: 64 * 1024 }, parent));
+    const e = await failure(
+      Git.run({ cwd: dir(), args: fixed("log"), outputMax: 64 * 1024 }, parent),
+    );
     expect(e.reason).toBe("output");
     expect(e.message).toBe("git log: said more than 65536 bytes");
-    const exact = await Git.run({ cwd: dir(), args: [], outputMax: 4 }, fakeGit("printf abcd"));
+    const exact = await Git.run(
+      { cwd: dir(), args: fixed(), outputMax: 4 },
+      fakeGit("printf abcd"),
+    );
     expect(exact.stdout.toString()).toBe("abcd");
   });
 
   it("says nothing is left of a git cut at its bound that floods its own pipes, once its group is gone", async () => {
     for (const script of ["yes 0123456789abcdef", "head -c 8000000 /dev/zero; sleep 30"]) {
       const e = await failure(
-        Git.run({ cwd: dir(), args: ["log"], outputMax: 16 }, fakeGit(script)),
+        Git.run({ cwd: dir(), args: fixed("log"), outputMax: 16 }, fakeGit(script)),
       );
       expect([e.reason, e.left], script).toEqual(["output", "none"]);
     }
@@ -188,18 +202,21 @@ describe("git, as the job program runs it", () => {
 
   it("counts what it says on stderr against the same bound", async () => {
     const e = await failure(
-      Git.run({ cwd: dir(), args: ["log"], outputMax: 4096 }, fakeGit("yes 0123456789abcdef >&2")),
+      Git.run(
+        { cwd: dir(), args: fixed("log"), outputMax: 4096 },
+        fakeGit("yes 0123456789abcdef >&2"),
+      ),
     );
     expect(e.reason).toBe("output");
   });
 
   it("fails as such when it cannot start", async () => {
-    const e = await failure(Git.run({ cwd: join(dir(), "missing"), args: ["status"] }));
+    const e = await failure(Git.run({ cwd: join(dir(), "missing"), args: fixed("status") }));
     expect(e.reason).toBe("spawn");
   });
 
   it("names a git killed by a signal", async () => {
-    const e = await failure(Git.run({ cwd: dir(), args: ["gc"] }, fakeGit("kill -9 $$")));
+    const e = await failure(Git.run({ cwd: dir(), args: fixed("gc") }, fakeGit("kill -9 $$")));
     expect(e.reason).toBe("signal");
     expect(e.message).toBe("git gc: killed by SIGKILL");
   });
@@ -207,7 +224,7 @@ describe("git, as the job program runs it", () => {
   it("is given what the caller adds to its environment, after the rest", async () => {
     const env = (
       await Git.run(
-        { cwd: dir(), args: [], env: { GIT_EDITOR: "true", GIT_COMMITTER_NAME: "Other" } },
+        { cwd: dir(), args: fixed(), env: { GIT_EDITOR: "true", GIT_COMMITTER_NAME: "Other" } },
         fakeGit("env"),
       )
     ).stdout.toString();
@@ -244,7 +261,7 @@ describe("a bound is a bound, whatever git started does", () => {
     const started = performance.now();
     const e = await failure(
       Git.run(
-        { cwd: dir(), args: ["status"], timeoutMs: 500 },
+        { cwd: dir(), args: fixed("status"), timeoutMs: 500 },
         fakeGit(`${escapes(pidFile)}; exit 0`),
       ),
     );
@@ -263,7 +280,7 @@ describe("a bound is a bound, whatever git started does", () => {
     const started = performance.now();
     const e = await failure(
       Git.run(
-        { cwd: dir(), args: ["log"], outputMax: 4, timeoutMs: 30_000 },
+        { cwd: dir(), args: fixed("log"), outputMax: 4, timeoutMs: 30_000 },
         // Its last process is its own, run by exec: no fork races the kill (see Group.stop).
         fakeGit(`${escapes(pidFile)}; printf abcdefgh; exec sleep 30`),
       ),
@@ -422,14 +439,14 @@ process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: pe
 
   it("says nothing is left when its group took all it started", async () => {
     const e = await failure(
-      Git.run({ cwd: dir(), args: ["fetch"], timeoutMs: 200 }, fakeGit("sleep 30 & sleep 30")),
+      Git.run({ cwd: dir(), args: fixed("fetch"), timeoutMs: 200 }, fakeGit("sleep 30 & sleep 30")),
     );
     expect(e.left).toBe("none");
     expect(e.message).toBe("git fetch: no result after 0.2s");
   });
 
   it("is among the groups stopped at once on the job program's way out, while it runs", async () => {
-    const running = failure(Git.run({ cwd: dir(), args: ["gc"] }, fakeGit("sleep 30")));
+    const running = failure(Git.run({ cwd: dir(), args: fixed("gc") }, fakeGit("sleep 30")));
     await new Promise((r) => setTimeout(r, 300));
     const group = [...Group.running()].at(-1);
     expect(group).toBeDefined();
@@ -442,7 +459,7 @@ process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: pe
   it("takes input bigger than a pipe holds, from a git that reads none of it", async () => {
     const input = Buffer.alloc(8 * 1024 * 1024, 120);
     for (let i = 0; i < 5; i++) {
-      const got = await Git.run({ cwd: dir(), args: ["apply"], input }, fakeGit("exit 0"));
+      const got = await Git.run({ cwd: dir(), args: fixed("apply"), input }, fakeGit("exit 0"));
       expect(got.code).toBe(0);
     }
   });
@@ -450,7 +467,7 @@ process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: pe
 
 describe("git's message: its end, at most STDERR_KEPT bytes of whole characters", () => {
   const said = async (printf: string) =>
-    (await failure(Git.run({ cwd: dir(), args: ["log"] }, fakeGit(`${printf} >&2; exit 1`))))
+    (await failure(Git.run({ cwd: dir(), args: fixed("log") }, fakeGit(`${printf} >&2; exit 1`))))
       .stderr;
   const bytes = (s: string) => Buffer.byteLength(s, "utf8");
 

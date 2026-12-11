@@ -24,8 +24,8 @@ export interface Lease {
   /** The runner's key: one job. */
   readonly key: string;
   readonly installationId: number;
-  /** The runner's attempt at the job: every call about this lease names it. */
-  readonly attempt: string;
+  /** The runner's attempt at the job, numbered by the runner: every call about it names it. */
+  readonly attempt: number;
   /** When the job must be over: its acceptance plus `JOB_CEILING_MS`. */
   readonly ceiling: number;
   /** When reconcile starts to ask about it: `ceiling + GRACE_MS`. */
@@ -39,8 +39,8 @@ export type Leases = ReadonlyMap<string, Lease>;
 export interface AcquireRequest {
   readonly key: string;
   readonly installationId: number;
-  /** A new one on each attempt; a replay sends the same. */
-  readonly attempt: string;
+  /** The runner's number for its attempt: higher for each new one; a replay sends the same. */
+  readonly attempt: number;
   /** When the runner accepted the job: a replay sends the same. */
   readonly acceptedAt: number;
 }
@@ -49,8 +49,15 @@ export type Acquired =
   | { readonly _tag: "Acquired"; readonly lease: Lease }
   /** A replay: the lease the attempt already holds, unchanged. */
   | { readonly _tag: "Held"; readonly lease: Lease }
-  /** The key holds a lease for a later attempt, or another at the same time. */
+  /**
+   * A later attempt of the job whose earlier one holds the key: its runner must confirm that
+   * one's containers stopped before `replace` gives this one the lease, in the same slot.
+   */
+  | { readonly _tag: "Confirm"; readonly held: Lease }
+  /** A later attempt of the job has been seen, or this one was released: it takes nothing. */
   | { readonly _tag: "Superseded" }
+  /** Accepted longer ago than `ACQUIRE_WITHIN_MS`: a delayed request, never granted. */
+  | { readonly _tag: "Stale" }
   | { readonly _tag: "AtCapacity"; readonly scope: "installation" | "total" }
   /** The key holds a lease for another installation. */
   | { readonly _tag: "KeyReused" };
@@ -67,22 +74,49 @@ export const leaseOf = (req: AcquireRequest): Lease => {
   };
 };
 
-export const acquire = (leases: Leases, req: AcquireRequest, limits = LIMITS): Acquired => {
+/** The longest an acquire may take to arrive after its attempt was accepted. */
+export const ACQUIRE_WITHIN_MS = 60_000;
+/** How long a key's highest attempt is remembered once no lease holds it: past any stale one. */
+export const SEEN_FOR_MS = 10 * 60_000;
+
+/** A key's highest attempt seen, whether it was released, and when that last changed. */
+export interface Seen {
+  readonly attempt: number;
+  readonly released: boolean;
+  readonly at: number;
+}
+
+export type Seens = ReadonlyMap<string, Seen>;
+
+export const acquire = (
+  leases: Leases,
+  seen: Seens,
+  req: AcquireRequest,
+  now: number,
+  limits = LIMITS,
+): Acquired => {
+  if (now - req.acceptedAt > ACQUIRE_WITHIN_MS) return { _tag: "Stale" };
   const held = leases.get(req.key);
-  if (held !== undefined) {
-    if (held.installationId !== req.installationId) return { _tag: "KeyReused" };
-    if (held.attempt === req.attempt) return { _tag: "Held", lease: held };
-    // A runner starts a new attempt only once the last one ended: its lease goes, and the new
-    // one takes no second slot. An earlier attempt's late acquire takes nothing.
-    const lease = leaseOf(req);
-    return lease.ceiling > held.ceiling ? { _tag: "Acquired", lease } : { _tag: "Superseded" };
-  }
+  if (held !== undefined && held.installationId !== req.installationId)
+    return { _tag: "KeyReused" };
+  const last = seen.get(req.key);
+  if (held?.attempt === req.attempt) return { _tag: "Held", lease: held };
+  const highest = Math.max(held?.attempt ?? 0, last?.attempt ?? 0);
+  if (req.attempt < highest || (last?.attempt === req.attempt && last.released))
+    return { _tag: "Superseded" };
+  if (held !== undefined) return { _tag: "Confirm", held };
   let mine = 0;
   for (const l of leases.values()) if (l.installationId === req.installationId) mine++;
   if (mine >= limits.perInstallation) return { _tag: "AtCapacity", scope: "installation" };
   if (leases.size >= limits.total) return { _tag: "AtCapacity", scope: "total" };
   return { _tag: "Acquired", lease: leaseOf(req) };
 };
+
+/** The keys whose highest attempt may be forgotten: no lease holds them, and `SEEN_FOR_MS` passed. */
+export const forgotten = (seen: Seens, leases: Leases, now: number): Array<string> =>
+  [...seen.entries()]
+    .filter(([key, s]) => !leases.has(key) && s.at + SEEN_FOR_MS <= now)
+    .map(([key]) => key);
 
 /** The leases reconcile asks about at `now`: past their expiry, the oldest first. */
 export const due = (leases: Leases, now: number): Array<Lease> =>

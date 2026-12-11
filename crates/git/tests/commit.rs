@@ -24,32 +24,36 @@ fn sh(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn a_commit_keeps_the_fix_when_verify_removes_an_untracked_file() {
+async fn a_fix_commits_the_verified_contents_of_tracked_and_named_files() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path();
     sh(wt, &["init", "-q", "-b", "main"]);
     std::fs::write(wt.join("a.txt"), "before\n").unwrap();
-    sh(wt, &["add", "a.txt"]);
+    std::fs::write(wt.join("gone.txt"), "obsolete\n").unwrap();
+    sh(wt, &["add", "a.txt", "gone.txt"]);
     sh(wt, &["commit", "-q", "-m", "root"]);
     let root = sh(wt, &["rev-parse", "HEAD"]);
 
     // The agent fixes a tracked file, adds a module, and runs checks that leave output.
     std::fs::write(wt.join("a.txt"), "fixed\n").unwrap();
-    std::fs::write(wt.join("new.txt"), "the fix\n").unwrap();
+    std::fs::remove_file(wt.join("gone.txt")).unwrap();
+    std::fs::write(wt.join("[part].txt"), "the fix\n").unwrap();
     std::fs::write(wt.join("coverage.out"), "the agent's check output\n").unwrap();
-    let new = Git.untracked_files(wt).await.unwrap();
-    assert_eq!(new, ["coverage.out", "new.txt"]);
+    std::fs::write(wt.join("p.txt"), "another file\n").unwrap();
+    sh(wt, &["add", "--", "coverage.out"]);
+    let selected = Git.fix_tree(wt, &["./[part].txt".into()]).await.unwrap();
 
     // MergeLoop's verify command cleans previous output before running successfully.
     std::fs::remove_file(wt.join("coverage.out")).unwrap();
-    Git.commit(wt, &new, "fix: repair a")
+    std::fs::write(wt.join("[part].txt"), "formatted\n").unwrap();
+    Git.commit(wt, &selected, "fix: repair a")
         .await
         .expect("a successful verify that cleans output must not prevent the fix commit");
 
     assert_eq!(
         Git.changed_files(wt, &root, "HEAD").await.unwrap(),
-        ["a.txt", "new.txt"]
+        ["[part].txt", "a.txt", "gone.txt"]
     );
     assert_eq!(sh(wt, &["show", "HEAD:a.txt"]), "fixed");
-    assert_eq!(sh(wt, &["show", "HEAD:new.txt"]), "the fix");
+    assert_eq!(sh(wt, &["show", "HEAD:[part].txt"]), "formatted");
 }

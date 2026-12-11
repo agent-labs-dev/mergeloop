@@ -571,44 +571,41 @@ impl Git {
         Ok(())
     }
 
-    /// Whether the worktree has changes to commit, untracked files included.
-    pub async fn is_dirty(&self, wt: &Path) -> Result<bool> {
-        Ok(!self
-            .run(wt, &["status", "--porcelain"])
-            .await?
-            .trim()
-            .is_empty())
-    }
-
-    /// The untracked files in the worktree that `.gitignore` does not ignore.
-    pub async fn untracked_files(&self, wt: &Path) -> Result<Vec<String>> {
-        self.paths(wt, &["ls-files", "--others", "--exclude-standard"])
-            .await
-    }
-
-    /// Commits the changes to tracked files, and the untracked files in `new` still there, as
-    /// MergeLoop.
-    pub async fn commit(&self, wt: &Path, new: &[String], message: &str) -> Result<()> {
+    /// Selects the fix from working files. A check the fixer ran may have staged its own output.
+    pub async fn fix_tree(&self, wt: &Path, additions: &[String]) -> Result<String> {
+        self.run(wt, &["read-tree", "--reset", "HEAD"]).await?;
         self.run(wt, &["add", "-u"]).await?;
-        let left = self.untracked_files(wt).await?;
-        let new: Vec<&str> = new
-            .iter()
-            .filter(|f| left.contains(f))
-            .map(String::as_str)
-            .collect();
-        if !new.is_empty() {
-            let mut cmd = self.git(
-                wt,
-                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            );
-            cmd.env("GIT_LITERAL_PATHSPECS", "1");
-            input(
-                cmd.stdin(Stdio::piped()),
-                new.join("\0").as_bytes(),
-                "git add",
-            )
-            .await?;
+        if !additions.is_empty() {
+            let mut add = vec!["--literal-pathspecs", "add", "--force", "--"];
+            for file in additions {
+                let path = Path::new(file);
+                if !path.components().all(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                }) {
+                    bail!("expected a repository-relative file: {file}");
+                }
+                let kind = tokio::fs::symlink_metadata(wt.join(path))
+                    .await
+                    .with_context(|| format!("reading requested fix file {file}"))?
+                    .file_type();
+                if !(kind.is_file() || kind.is_symlink()) {
+                    bail!("expected a file: {file}");
+                }
+                add.push(file);
+            }
+            self.run(wt, &add).await?;
         }
+        Ok(self.run(wt, &["write-tree"]).await?.trim().to_owned())
+    }
+
+    /// Commits the selected paths with any changes the verifier made to their contents.
+    pub async fn commit(&self, wt: &Path, fix_tree: &str, message: &str) -> Result<()> {
+        // A check may stage its output. Restore only the index, keeping worktree edits from checks.
+        self.run(wt, &["read-tree", fix_tree]).await?;
+        self.run(wt, &["add", "-u"]).await?;
         let author = format!("{} <{}>", COMMITTER.0, COMMITTER.1);
         let mut cmd = self.git(wt, &["commit", "-q", "--author", &author, "-F", "-"]);
         input(cmd.stdin(Stdio::piped()), message.as_bytes(), "git commit").await?;

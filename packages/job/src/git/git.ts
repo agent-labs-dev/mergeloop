@@ -142,6 +142,13 @@ export const fetch = async (
 export const revParse = async (wt: string, rev: string) =>
   Str.trim(await text(wt, [...fixed("rev-parse", "--verify"), operand(rev)]));
 
+/**
+ * A named limit, not a bound this program sets: what git reads of the objects and writes of the
+ * working tree, here and in a fetch or a rebase, counts against no budget of the job's. One blob
+ * at many paths makes a bundle of 2 KiB check out 500 MiB in under a second, and one more level of
+ * trees makes it 10 GiB and past. What stops it is the container's disk, 20 GB, which fills in
+ * under a minute at that rate and fails the git that writes past it, and the run's `TIMEOUT_MS`.
+ */
 export const checkoutDetached = async (repo: string, rev: string) => {
   await git(repo, [...fixed("checkout", "-q", "--detach"), operand(rev)]);
 };

@@ -105,7 +105,7 @@ const repos = {
     git("checkout", "-q", "main");
     commit(git, write, "trunk.txt", "trunk\n");
     git("checkout", "-q", "-b", "layer2");
-    commit(git, write, "layer.txt", "layer\n", "change layer.txt again");
+    commit(git, write, "layer.txt", "layer, rebased\n", "the layer, rebased");
   }),
   // The PR's only change is already on the trunk.
   upstream: make("upstream", (git, write) => {
@@ -114,6 +114,34 @@ const repos = {
     commit(git, write, "x.txt", "same\n");
     git("checkout", "-q", "main");
     commit(git, write, "x.txt", "same\n", "the same change on main");
+  }),
+  // The PR changes a line and puts it back; the trunk changes it: replayed, its first commit
+  // conflicts, while a merge of the whole does not.
+  revert: make("revert", (git, write) => {
+    commit(git, write, "shared.txt", "a\nb\nc\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "shared.txt", "a\nfrom the pr\nc\n", "change b in the pr");
+    commit(git, write, "shared.txt", "a\nb\nc\n", "put b back");
+    commit(git, write, "pr.txt", "pr\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "shared.txt", "a\nfrom main\nc\n", "change b on main");
+  }),
+  // A repository whose CI runs commands on a pull request, and sets no verify commands.
+  ci: make("ci", (git, write) => {
+    commit(git, write, "shared.txt", "1\n");
+    execFileSync("mkdir", ["-p", ".github/workflows"], {
+      cwd: git("rev-parse", "--show-toplevel"),
+    });
+    commit(
+      git,
+      write,
+      ".github/workflows/ci.yml",
+      "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n      - run: npm run lint\n",
+    );
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "pr.txt", "pr\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "trunk\n");
   }),
   // The PR adds a file whose name is not UTF-8, then a commit whose message is not, written as
   // it is: `git commit` would read such a message as Latin-1. No file of it is ever checked out.
@@ -127,6 +155,37 @@ const repos = {
       "c=$(printf 'tree %s\\nparent %s\\nauthor Ada <ada@example.com> %s +0000\\ncommitter Ada <ada@example.com> %s +0000\\n\\nhi\\377\\n' $(git rev-parse HEAD^{tree}) $(git rev-parse HEAD) $CLOCK $CLOCK | git hash-object -t commit -w --stdin) && git update-ref refs/heads/pr $c",
     );
     git("checkout", "-q", "-f", "main");
+  }),
+  // The PR's workflows: one that runs a command for a pull request; one that would, with a byte
+  // that is not UTF-8 in it; one past what is read, with nothing in it to run; and a link to a
+  // device that never ends.
+  workflows: make("workflows", (git, write, sh) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "pr");
+    const run = (cmd: string) =>
+      `on: pull_request\\njobs:\\n  t:\\n    runs-on: x\\n    steps:\\n      - run: ${cmd}\\n`;
+    sh(
+      [
+        "mkdir -p .github/workflows",
+        `printf '${run("npm test")}' > .github/workflows/ci.yml`,
+        `printf '${run("npm run bad")}# \\377\\n' > .github/workflows/bad.yml`,
+        `{ printf 'on: pull_request\\n'; head -c 2097152 /dev/zero | tr '\\0' '#'; printf '\\n'; } > .github/workflows/big.yml`,
+        "ln -s /dev/zero .github/workflows/zero.yml",
+        "git add .github",
+        "git commit -q -m 'workflows'",
+      ].join(" && "),
+    );
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "trunk\n");
+  }),
+  // A PR from a fork: the base repository holds it only as `refs/pull/42/head`.
+  fork: make("fork", (git, write) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "pr.txt", "pr\n");
+    git("update-ref", "refs/pull/42/head", "pr");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "trunk\n");
   }),
 };
 writeFileSync(join(here, "repos.json"), `${JSON.stringify(repos, null, 2)}\n`);

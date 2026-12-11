@@ -5,6 +5,7 @@ export * as Group from "./agent/group.ts";
 export * as Git from "./git/git.ts";
 export * as GitRun from "./git/run.ts";
 export * as Handed from "./handed.ts";
+export * as Job from "./job.ts";
 export * as Markers from "./markers.ts";
 export * as Prompts from "./prompts.ts";
 export * as Question from "./question.ts";

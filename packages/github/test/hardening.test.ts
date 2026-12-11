@@ -593,7 +593,8 @@ describe("hardening", () => {
         }
       }
       expect(failures).toBeGreaterThan(80);
-      const { http } = scripted([[401, "", '{"message":"Bad credentials"}']]);
+      // A failed revoke: a 404, as a 401 counts as revoked.
+      const { http } = scripted([[404, "", '{"message":"Not Found"}']]);
       const e = yield* Effect.flip(
         revokeToken(Redacted.make(INSTALLATION_TOKEN)).pipe(Effect.provide(http)),
       );

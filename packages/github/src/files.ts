@@ -424,30 +424,33 @@ export const branchHead = (
   });
 
 /**
- * Creates a blob of `text`'s UTF-8 bytes, base64 as the Rust sends them.
+ * Creates a blob of `content`, bytes or a string's UTF-8 bytes, base64 as the Rust sends them.
  *
  * Requests: 1. Retried: a blob is its content's, so a repeat makes the same one.
  */
 export const createBlob = (
   api: Api_,
   repo: RepoName,
-  text: string,
+  content: Uint8Array | string,
 ): Effect.Effect<string, GitHubError> =>
   Effect.flatMap(
     api.rest(
       "POST",
       `/repos/${repo.toString()}/git/blobs`,
-      { content: Base64.encode(text), encoding: "base64" },
+      { content: Base64.encode(content), encoding: "base64" },
       { retries: true },
     ),
     (r) => required(str(at(r, "sha")), "blob sha"),
   );
 
-/** One entry of a tree to make: a blob's sha, or `null` to delete the path. */
+/**
+ * One entry of a tree to make: a blob's sha (a file, `100644` or `100755`, or a symlink,
+ * `120000`), a commit's for a submodule (`160000`, type `commit`), or `null` to delete the path.
+ */
 export interface TreeEntry {
   readonly path: string;
   readonly mode: string;
-  readonly type: "blob";
+  readonly type: "blob" | "commit";
   readonly sha: string | null;
 }
 
@@ -503,16 +506,32 @@ export const createCommit = (
   message: string,
   tree: string,
   parent: string,
+): Effect.Effect<string, GitHubError> => createCommitOf(api, repo, message, tree, [parent]);
+
+/**
+ * `createCommit` on each of `parents`, the first parent first: the Rust's `create_commit_of`, as
+ * for a merge commit. At least one parent: a root commit is never what publishing makes.
+ *
+ * Requests: 1. Retried: a repeat makes another commit no ref points at.
+ */
+export const createCommitOf = (
+  api: Api_,
+  repo: RepoName,
+  message: string,
+  tree: string,
+  parents: ReadonlyArray<string>,
 ): Effect.Effect<string, GitHubError> =>
-  Effect.flatMap(
-    api.rest(
-      "POST",
-      `/repos/${repo.toString()}/git/commits`,
-      { message, tree, parents: [parent] },
-      { retries: true },
-    ),
-    (r) => required(str(at(r, "sha")), "commit sha"),
-  );
+  parents.length === 0
+    ? Effect.fail(new GitHubFailed({ reason: "create a commit: no parent" }))
+    : Effect.flatMap(
+        api.rest(
+          "POST",
+          `/repos/${repo.toString()}/git/commits`,
+          { message, tree, parents: [...parents] },
+          { retries: true },
+        ),
+        (r) => required(str(at(r, "sha")), "commit sha"),
+      );
 
 const commitTree = (api: Api_, repo: RepoName, sha: string) =>
   Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}/git/commits/${sha}`), (r) =>

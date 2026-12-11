@@ -316,9 +316,37 @@ describe("transport", () => {
     }),
   );
 
+  // Differs from the Rust on purpose: a 401 says the token no longer works, revoked before or
+  // expired, which is what revoking it is for, so it succeeds; the Rust fails it.
+  it.effect("aTokenGitHubNoLongerTakesIsRevoked", () =>
+    Effect.gen(function* () {
+      const { http, calls } = scripted([[401, "", '{"message":"Bad credentials"}']]);
+      yield* revokeToken(Redacted.make("t")).pipe(Effect.provide(http));
+      expect(calls.length).toBe(1);
+    }),
+  );
+
+  it.effect("a revoke is sent again after a 5xx", () =>
+    Effect.gen(function* () {
+      const { http, calls } = scripted([
+        [502, "", "{}"],
+        [204, "", ""],
+      ]);
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(revokeToken(Redacted.make("t")).pipe(Effect.provide(http))),
+      );
+      for (let i = 0; i < 40; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 second");
+      }
+      expect((yield* Fiber.join(fiber))._tag).toBe("Success");
+      expect(calls.length).toBe(2);
+    }),
+  );
+
   it.effect("aRefusedRevokeFails", () =>
     Effect.gen(function* () {
-      const { http } = scripted([[401, "", '{"message":"Bad credentials"}']]);
+      const { http } = scripted([[403, "", '{"message":"Forbidden"}']]);
       const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
       expect(e._tag).toBe("GitHubFailed");
     }),

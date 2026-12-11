@@ -1,3 +1,5 @@
+export * as Cli from "./agent/cli.ts";
+export * as Group from "./agent/group.ts";
 export * as Handed from "./handed.ts";
 export * as Markers from "./markers.ts";
 export * as Prompts from "./prompts.ts";

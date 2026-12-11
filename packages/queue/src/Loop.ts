@@ -3321,16 +3321,14 @@ const mergeOutcome = (
         }
         // A required check GitHub says it expects, which reads passed on the heads the job tested,
         // which are the PRs' still: GitHub has yet to catch up with its own checks. The job asks
-        // again, `CHECK_REFUSALS` times for those heads, counted; then, or on a read that
+        // again, `CHECK_REFUSALS` times at most, however its heads move; then, or on a read that
         // disagrees, it ejects. Differs from the Rust on purpose, which ejected at once.
         const expected = /Required status check "([^"]+)" is expected/.exec(r)?.[1];
         if (expected !== undefined && (yield* checkPassed(c, expected))) {
-          const heads = c.run.heads.join("\n");
-          const before = c.run.checkRefusals;
-          const count = before?.heads === heads ? before.count + 1 : 1;
+          const count = (c.run.checkRefusals ?? 0) + 1;
           if (count <= CHECK_REFUSALS) {
             recordAll(c.p, prs, "merge-refused", r);
-            c.run = { ...c.run, checkRefusals: { heads, count } };
+            c.run = { ...c.run, checkRefusals: count };
             return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
           }
         }

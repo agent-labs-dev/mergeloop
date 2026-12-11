@@ -144,6 +144,15 @@ const repos = {
     commit(git, write, "trunk.txt", "trunk\n");
   }),
   // The PR adds a file whose name is not UTF-8, then a commit whose message is not, written as
+  // Two of the PR's commits conflict with the trunk, one after the other.
+  twice: make("twice", (git, write) => {
+    commit(git, write, "shared.txt", "a\nb\nc\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "shared.txt", "a\nfrom the pr\nc\n", "change b in the pr");
+    commit(git, write, "shared.txt", "a\nfrom the pr, again\nc\n", "change b again");
+    git("checkout", "-q", "main");
+    commit(git, write, "shared.txt", "a\nfrom main\nc\n", "change b on main");
+  }),
   // it is: `git commit` would read such a message as Latin-1. No file of it is ever checked out.
   bytes: make("bytes", (git, write, sh) => {
     commit(git, write, "shared.txt", "1\n");
@@ -186,6 +195,15 @@ const repos = {
     git("update-ref", "refs/pull/42/head", "pr");
     git("checkout", "-q", "main");
     commit(git, write, "trunk.txt", "trunk\n");
+  }),
+  // The PR changes a file the trunk deletes: a modify/delete conflict.
+  deleted: make("deleted", (git, write) => {
+    commit(git, write, "shared.txt", "a\nb\nc\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "shared.txt", "a\nfrom the pr\nc\n", "change b in the pr");
+    git("checkout", "-q", "main");
+    git("rm", "-q", "shared.txt");
+    git("commit", "-q", "-m", "delete shared.txt");
   }),
 };
 writeFileSync(join(here, "repos.json"), `${JSON.stringify(repos, null, 2)}\n`);

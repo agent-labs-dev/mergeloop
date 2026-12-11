@@ -3,6 +3,7 @@
 // leaves, byte for byte, and a bundle of the same commits (`crates/mergepatrol/tests/job_fixtures.rs`).
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -12,6 +13,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Socket } from "node:net";
@@ -27,10 +29,20 @@ const fixtures = new URL("./fixtures/", import.meta.url).pathname;
 const read = (p: string) => JSON.parse(readFileSync(join(fixtures, p), "utf8"));
 const git = (cwd: string, ...args: Array<string>) => execFileSync("git", args, { cwd }).toString();
 
+/** The git the tests run, put on a scenario's PATH alone. */
+const GIT = execFileSync("sh", ["-c", "command -v git"]).toString().trim();
+
 /** The commit time of every commit a job makes here: the Rust check's own. */
 const COMMIT_TIME = "1700500000 +0000";
 
-type Scenario = { name: string; repo: string; spec: Record<string, unknown> };
+type Scenario = {
+  name: string;
+  repo: string;
+  spec: Record<string, unknown>;
+  /** The fake CLI's script, and its name: `claude` unless it says. */
+  agent?: string;
+  cli?: string;
+};
 
 /** The spec of a scenario, as the Rust check builds it. */
 const specOf = (repos: Record<string, Record<string, string>>, sc: Scenario, bundle: string) => {
@@ -63,7 +75,8 @@ const specOf = (repos: Record<string, Record<string, string>>, sc: Scenario, bun
     update: "rebase",
   };
   for (const [k, v] of Object.entries(sc.spec)) {
-    if (k === "provider" || k === "settings_url" || k === "api") spec.resolver[k] = v;
+    if (["provider", "settings_url", "api", "model", "timeout_secs", "max_turns"].includes(k))
+      spec.resolver[k] = v;
     else if (k === "trunk_sha" || k === "upstream" || k === "head_sha") spec[k] = at(v);
     else spec[k] = v;
   }
@@ -117,6 +130,16 @@ describe("the rebase job, against the Rust binary", () => {
         // Served as GitHub serves it: a fetch gets what its refspecs reach, not every object.
         git(tmp, "clone", "-q", "--mirror", fixture, "origin.git");
         const out = join(tmp, "out");
+        // The scenario's agent, a fake CLI, and git, on a PATH with no real agent on it.
+        const bin = join(tmp, "bin");
+        mkdirSync(bin);
+        symlinkSync(GIT, join(bin, "git"));
+        if (sc.agent !== undefined) {
+          const cli = join(bin, sc.cli ?? "claude");
+          writeFileSync(cli, `#!/bin/sh\n${sc.agent.replaceAll("$BIN", bin)}`);
+          chmodSync(cli, 0o755);
+        }
+        process.env.PATH = `${bin}:/usr/bin:/bin`;
         await Job.runTo(specOf(repos, sc, join(tmp, "origin.git")), out);
         const result = readFileSync(join(out, "result.json"), "utf8");
         const bundled = join(out, "result.bundle");
@@ -238,6 +261,130 @@ describe("the rebase job", () => {
     } finally {
       rmSync(left, { recursive: true, force: true });
     }
+  });
+
+  /** The marker check's budget, with `bounds` in place of its own, its time `ms` from now. */
+  const markerScan = (bounds: Partial<Budget.Bounds>, ms: number = Job.MARKER_READ.ms) =>
+    Budget.of("the marker check", { ...Job.MARKER_READ, ...bounds, ms });
+
+  it("finds a conflict marker only at a line's start, wherever the reads of the file fall", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    const at = (name: string, text: string | Buffer) => {
+      writeFileSync(join(dir, name), text);
+      return Job.markersIn(dir, name);
+    };
+    expect(await at("first", "<<<<<<< HEAD\nx\n")).toBe(true);
+    expect(await at("closing", "a\n>>>>>>> pr\nb\n")).toBe(true);
+    expect(await at("crlf", "a\r\n<<<<<<< HEAD\r\n")).toBe(true);
+    expect(await at("no-space", "a\n<<<<<<<\n>>>>>>>\n")).toBe(false);
+    expect(await at("inside", "a <<<<<<< b\nc >>>>>>> d\n")).toBe(false);
+    expect(await at("separator", "a\n=======\nb\n")).toBe(false);
+    expect(await at("empty", "")).toBe(false);
+    // A marker across the end of one read and the start of the next, at each place it can be.
+    for (let cut = -10; cut <= 10; cut++) {
+      const pad = "x".repeat(Job.MARKER_CHUNK + cut);
+      expect(await at(`cut${cut}`, `${pad}\n>>>>>>> pr\n`), `cut ${cut}`).toBe(true);
+      expect(await at(`half${cut}`, `${pad}\n>>>>>>>\n `), `half ${cut}`).toBe(false);
+    }
+  });
+
+  it("looks for conflict markers only in a regular file, never what blocks or never ends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    execFileSync("mkfifo", [join(dir, "fifo")]);
+    symlinkSync("/dev/zero", join(dir, "zero"));
+    mkdirSync(join(dir, "dir"));
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "job-markers-")), "linked");
+    writeFileSync(elsewhere, "<<<<<<< HEAD\n");
+    symlinkSync(elsewhere, join(dir, "linked"));
+    const looked = await Promise.race([
+      Promise.all(["fifo", "zero", "dir", "gone", "linked"].map((f) => Job.markersIn(dir, f))),
+      new Promise((r) => setTimeout(() => r("still reading"), 5_000)),
+    ]);
+    // A link to a regular file is read, as the Rust's `read_to_string` follows it.
+    expect(looked).toEqual([false, false, false, false, true]);
+  }, 10_000);
+
+  it("reads at most its bound of a file, and fails the job past it, however sparse the file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    // A gibibyte that takes no disk, as an agent can leave in an instant.
+    const sparse = join(dir, "sparse");
+    writeFileSync(sparse, "");
+    truncateSync(sparse, 1024 * 1024 * 1024);
+    const started = performance.now();
+    // Named as the repository names it, never by where the job's checkout is.
+    const within = markerScan({});
+    await expect(Job.markersIn(dir, "sparse", within)).rejects.toThrow(
+      `conflict markers could not be checked in sparse: past ${Job.MARKER_FILE_MAX} bytes`,
+    );
+    // Read to one past its bound, and no further.
+    expect(within.bytes).toBe(Job.MARKER_FILE_MAX + 1);
+    expect(performance.now() - started).toBeLessThan(1_000);
+    // At the bound, it is read.
+    const at = join(dir, "at");
+    writeFileSync(at, Buffer.concat([Buffer.alloc(16), Buffer.from("\n<<<<<<< HEAD\n")]));
+    expect(await Job.markersIn(dir, "at", undefined, 30)).toBe(true);
+    await expect(Job.markersIn(dir, "at", undefined, 29)).rejects.toThrow("past 29 bytes");
+  });
+
+  it("reads at most its bound in all, and stops at its deadline, failing the job either way", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    for (const f of ["a", "b"]) writeFileSync(join(dir, f), "x".repeat(100));
+    const within = markerScan({ bytes: 150 });
+    await expect(Job.markersLeft(dir, ["a", "b"], within)).rejects.toThrow(
+      "conflict markers could not be checked in b: past 150 bytes in all",
+    );
+    // Its last read asked for what was left and one more.
+    expect(within.bytes).toBe(151);
+    expect(await Job.markersLeft(dir, ["a", "b"], markerScan({ bytes: 200 }))).toBeUndefined();
+    await expect(Job.markersIn(dir, "a", markerScan({}, -1))).rejects.toThrow(
+      "conflict markers could not be checked in a: past its time",
+    );
+  });
+
+  it("checks its time and counts an entry before each file it opens, whatever the file is", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    // What an agent can leave in a resolution's files' place: nothing, pipes, and links that
+    // resolve through 31 links to nothing.
+    const missing = Array.from({ length: 20_000 }, (_, i) => `gone${i}`);
+    const fifos = Array.from({ length: 5_000 }, (_, i) => `fifo${i}`);
+    execFileSync("xargs", ["mkfifo"], { cwd: dir, input: fifos.join("\n") });
+    for (let i = 0; i < 30; i++) symlinkSync(`hop${i + 1}`, join(dir, `hop${i}`));
+    const chains = Array.from({ length: 10_000 }, (_, i) => `chain${i}`);
+    for (const c of chains) symlinkSync("hop0", join(dir, c));
+    for (const files of [missing, fifos, chains]) {
+      // Its time already up: it fails at the first, and opens none.
+      const expired = markerScan({}, -1);
+      const started = performance.now();
+      await expect(Job.markersLeft(dir, files, expired)).rejects.toThrow(
+        `conflict markers could not be checked in ${files[0]}: past its time`,
+      );
+      expect(expired.entries).toBe(1);
+      // With its time: each counted, so past MARKER_READ's entries it fails.
+      const fresh = markerScan({});
+      const at = files.length > Job.MARKER_READ.entries ? files : [...files, ...missing];
+      await expect(Job.markersLeft(dir, at, fresh)).rejects.toThrow(
+        `conflict markers could not be checked in ${at[Job.MARKER_READ.entries]}: past ${Job.MARKER_READ.entries} files`,
+      );
+      console.log(
+        `${files[0]?.replace(/[0-9]+$/, "")} x${files.length}: expired, 1 entry; fresh, past ${fresh.entries - 1} in ${Math.round(performance.now() - started)} ms`,
+      );
+    }
+  }, 60_000);
+
+  it("spends an entry on each file, read or not, and reads within one budget across them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    writeFileSync(join(dir, "a"), "x".repeat(100));
+    mkdirSync(join(dir, "d"));
+    const within = markerScan({});
+    expect(await Job.markersLeft(dir, ["a", "d", "gone", "a"], within)).toBeUndefined();
+    expect([within.entries, within.bytes]).toEqual([4, 200]);
+  });
+
+  // Bytes that are not UTF-8 are checked too.
+  it("finds a conflict marker in a file that is not all UTF-8", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    writeFileSync(join(dir, "f"), Buffer.from("\xff\n<<<<<<< HEAD\n", "latin1"));
+    expect(await Job.markersIn(dir, "f")).toBe(true);
   });
 
   const workflow = (cmd: string) =>

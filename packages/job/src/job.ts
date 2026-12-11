@@ -9,7 +9,7 @@ import { constants } from "node:fs";
 import { type FileHandle, mkdir, mkdtemp, open, opendir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve as absolute, join } from "node:path";
-import { Ci, Provider, Trailers } from "@mergeloop/core";
+import { Ci, Provider, Spend, Trailers } from "@mergeloop/core";
 import {
   BUNDLE_FILE,
   type JobEvent,
@@ -18,20 +18,22 @@ import {
   RESULT_FILE,
 } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
+import { agentOf } from "./agent/resolver.ts";
 import * as Budget from "./budget.ts";
 import * as Child from "./child.ts";
 import * as Command from "./command.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
+import { resolvePrompt, type Stopped } from "./prompts.ts";
 import type { Verify } from "./verify.ts";
 
 /** How a rebase's failure starts when it stopped at a conflict, as `leave_conflicts` asks. */
 export const LEFT_CONFLICT = "it conflicts";
 
-/** Where the rebase stopped: replaying a commit, or merging the base in. */
-export type Stopped =
-  | { readonly _tag: "Replay"; readonly commitMessage: string }
-  | { readonly _tag: "Merge" };
+/** The agent outlasted its time: not the PR's failure, and the job says so. */
+export class AgentTimedOut extends Error {}
+/** The model's provider would not run the agent, before it did any work. */
+export class AgentUnavailable extends Error {}
 
 const event = (events: Array<JobEvent>, kind: string, message: string) => {
   console.error(`${kind}: ${message}`);
@@ -216,6 +218,113 @@ export const verify = async (
   }
 };
 
+/** A line that begins as either of these, at the file's start or after a newline, is a marker. */
+const OPENING = Buffer.from("\n<<<<<<< ");
+const CLOSING = Buffer.from("\n>>>>>>> ");
+
+/** What the marker check reads of a file at a time. */
+export const MARKER_CHUNK = 64 * 1024;
+/** The most of one file the marker check reads: a file past it fails the job. */
+export const MARKER_FILE_MAX = 16 * 1024 * 1024;
+/**
+ * The marker check of one resolution's files is one step, with its budget: 64 MiB read of them in
+ * all, 10,000 files, whatever each turns out to be, and a minute.
+ */
+export const MARKER_READ: Budget.Bounds = {
+  bytes: 64 * 1024 * 1024,
+  entries: 10_000,
+  ms: 60_000,
+};
+
+const markerCheck = () => Budget.of("the marker check", MARKER_READ);
+
+/**
+ * Whether `file`, which the agent left in `dir`, has a line that begins as a conflict marker
+ * does, as the Rust looks: only in a regular file (a link to one followed, as the open decides,
+ * never waiting on one that is not), a missing one having none. Read a chunk at a time.
+ *
+ * Its bounds: it is an entry of `within`, counted, and its time checked, before it is opened,
+ * whatever it is; every read asks for no more than `within` has left and is spent from it; and
+ * at most `fileMax` bytes of it are read. A file it cannot read whole within them fails the job:
+ * it is never taken as resolved. It reads bytes, so a file with bytes that are not UTF-8 is
+ * checked too; and a read that fails once the file is open fails the job.
+ */
+export const markersIn = async (
+  dir: string,
+  file: string,
+  within: Budget.Budget = markerCheck(),
+  fileMax = MARKER_FILE_MAX,
+): Promise<boolean> => {
+  // Named as the repository names it: never where the job's checkout is.
+  const unchecked = (why: string) =>
+    new Error(`conflict markers could not be checked in ${file}: ${why}`);
+  const spent = (e: unknown) =>
+    e instanceof Budget.Spent
+      ? unchecked(
+          e.bound === "time"
+            ? "past its time"
+            : e.bound === "bytes"
+              ? `past ${within.bounds.bytes} bytes in all`
+              : `past ${within.bounds.entries} files`,
+        )
+      : e;
+  try {
+    Budget.entry(within);
+  } catch (e) {
+    throw spent(e);
+  }
+  const open = await openRegular(join(dir, file));
+  if (open === undefined) {
+    // Checked after the open, its last work, as is every answer it gives.
+    try {
+      Budget.check(within);
+    } catch (e) {
+      throw spent(e);
+    }
+    return false;
+  }
+  try {
+    // The end of what was read before: a marker can start in it. A newline at first, for the
+    // file's start.
+    let carry = Buffer.from("\n");
+    let read = 0;
+    const chunk = Buffer.alloc(MARKER_CHUNK);
+    for (;;) {
+      const want = Budget.readable(within, Math.min(chunk.length, fileMax + 1 - read));
+      const { bytesRead } = await open.read(chunk, 0, want, null);
+      // Spent, which checks the time before the next read; and counted as read, so a sparse
+      // file, or one that grows, is held to it too.
+      Budget.read(within, bytesRead);
+      if (bytesRead === 0) return false;
+      read += bytesRead;
+      if (read > fileMax) throw unchecked(`past ${fileMax} bytes`);
+      const seen = Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
+      if (seen.includes(OPENING) || seen.includes(CLOSING)) {
+        Budget.check(within);
+        return true;
+      }
+      carry = seen.subarray(1 - OPENING.length);
+    }
+  } catch (e) {
+    throw spent(e);
+  } finally {
+    await open.close().catch(() => undefined);
+  }
+};
+
+/** The first of a resolution's files left with a conflict marker, all one step with one budget. */
+export const markersLeft = async (
+  dir: string,
+  files: ReadonlyArray<string>,
+  within: Budget.Budget = markerCheck(),
+): Promise<string | undefined> => {
+  for (const f of files) if (await markersIn(dir, f, within)) return f;
+  // Checked after its last work, files or none: past its budget it answers nothing.
+  if (Budget.past(within) !== undefined)
+    throw new Error("conflict markers could not be checked: past its time or its bounds");
+  return undefined;
+};
+
 /** A job at work: its spec, in its checkout `dir`, with the checks its agent runs. */
 interface Job {
   readonly spec: JobSpec;
@@ -226,16 +335,17 @@ interface Job {
 }
 
 /**
- * Has the agent resolve the conflict in `files`, and gives the trailer of the commit it resolved,
- * which names the agent. Without one to give it, as the Rust: a conflict left for later, or a job
- * with no key.
+ * Has the agent resolve the conflict in `files`, where the update `stopped`, and checks what it
+ * left: HEAD where it was, and no conflict markers. Gives the trailer of the commit it resolved,
+ * which names the agent. Without one to give it: a conflict left for later, or a job with no key.
  */
 const resolve = async (
   job: Job,
   files: ReadonlyArray<string>,
-  _stopped: Stopped,
+  stopped: Stopped,
+  transcript: string,
 ): Promise<string> => {
-  const { spec, events } = job;
+  const { spec, dir, events } = job;
   event(events, "conflict", files.join(", "));
   if (spec.leave_conflicts) throw new Error(`${LEFT_CONFLICT} in ${files.join(", ")}`);
   if (Option.isNone(spec.resolver.api)) {
@@ -249,8 +359,48 @@ const resolve = async (
       }),
     );
   }
-  throw new Error("the agent that resolves a conflict is not part of this job program yet");
+  const agent = agentOf(spec.resolver);
+  const stoppedAt = await Git.revParse(dir, "HEAD");
+  await mkdir(join(transcript, ".."), { recursive: true });
+  const prompt = resolvePrompt({
+    conflictedFiles: files,
+    prTitle: spec.pr_title,
+    prBody: spec.pr_body,
+    stopped,
+    trunk: spec.trunk,
+    verify: job.checks,
+  });
+  const run = await agent.resolve(dir, prompt, transcript).catch((e: unknown) => {
+    throw new Error(`the resolver failed: ${e instanceof Error ? e.message : String(e)}`);
+  });
+  const spend: Spend.Spend = {
+    task: "rebase",
+    done: run.outcome._tag === "Resolved",
+    files: files.join(", "),
+    turns: run.turns,
+    costUsd: run.costUsd,
+    model: Option.some(spec.resolver.model),
+    effort: Option.some(spec.resolver.effort),
+  };
+  event(events, Spend.kind(spend), Spend.message(spend));
+  const o = run.outcome;
+  if (o._tag === "GaveUp") throw new Error(`the resolver gave up: ${o.why}`);
+  if (o._tag === "Failed" || o._tag === "OverTurns")
+    throw new Error(`the resolver failed: ${o.why}`);
+  if (o._tag === "TimedOut") throw new AgentTimedOut(o.why);
+  if (o._tag === "Unavailable") throw new AgentUnavailable(o.why);
+  if ((await Git.revParse(dir, "HEAD")) !== stoppedAt) throw new Error("the agent moved HEAD");
+  const left = await markersLeft(dir, files);
+  if (left !== undefined) throw new Error(`conflict markers are left in ${left}`);
+  return `${Trailers.RESOLVED_BY}, ${agent.name}`;
 };
+
+/**
+ * A provider's refusal after the job's agent has already worked fails the job as any other, so it
+ * still counts: only a refusal before any work is the provider's alone.
+ */
+const afterWork = (e: unknown, worked: boolean): unknown =>
+  worked && e instanceof AgentUnavailable ? new Error(`the resolver failed: ${e.message}`) : e;
 
 /** Merges `trunk_sha` into the PR's head, with the agent on its conflicts, once. */
 const mergeIn = async (job: Job) => {
@@ -268,17 +418,31 @@ const mergeIn = async (job: Job) => {
     event(events, "base-merged", spec.trunk_sha);
     return;
   }
-  await Git.commitMerge(dir, message, await resolve(job, files, { _tag: "Merge" }));
+  const transcript = join(job.out, "transcripts", `merge-${spec.trunk_sha.slice(0, 12)}.jsonl`);
+  await Git.commitMerge(dir, message, await resolve(job, files, { _tag: "Merge" }, transcript));
+  await verify(spec, dir, "the resolution", events);
 };
 
 /** Replays the PR's commits from `step`, with the agent on each that conflicts. */
 const replay = async (job: Job, first: Git.RebaseStep) => {
   let step = first;
+  let resolvedAny = false;
   while (step._tag === "Conflict") {
     const commitMessage = await Git.commitMessage(job.dir, step.commit);
-    const trailer = await resolve(job, step.files, { _tag: "Replay", commitMessage });
+    const transcript = join(job.out, "transcripts", `${step.commit.slice(0, 12)}.jsonl`);
+    const worked = resolvedAny;
+    const trailer = await resolve(
+      job,
+      step.files,
+      { _tag: "Replay", commitMessage },
+      transcript,
+    ).catch((e: unknown) => {
+      throw afterWork(e, worked);
+    });
+    resolvedAny = true;
     step = await Git.continueResolution(job.dir, trailer);
   }
+  if (resolvedAny) await verify(job.spec, job.dir, "the resolution", job.events);
 };
 
 /**
@@ -370,7 +534,13 @@ export const runTo = async (spec: JobSpec, out: string) => {
     await run(spec, dir, out, events);
     outcome = { type: "done" };
   } catch (e) {
-    outcome = { type: "failed", reason: e instanceof Error ? e.message : String(e) };
+    const reason = e instanceof Error ? e.message : String(e);
+    outcome =
+      e instanceof AgentTimedOut
+        ? { type: "timed_out", reason }
+        : e instanceof AgentUnavailable
+          ? { type: "unavailable", reason }
+          : { type: "failed", reason };
   }
   await rm(dir, { recursive: true, force: true });
   // As serde_json writes it, pretty.

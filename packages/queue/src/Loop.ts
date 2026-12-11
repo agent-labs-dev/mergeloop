@@ -102,9 +102,12 @@
 // - A sandbox, where a deployment has none: its `Sandbox.start` refuses each job (`NotPorted`,
 //   feature `sandbox`). The Rust always had its executor. A start refused for now (`SandboxError`:
 //   down, at capacity, not started by the platform, a timeout) is transient, and runs again.
-// - Batches: with `batch_size` over 1 on a trunk that does not require branches to be up to date,
-//   PRs are tested together on a batch branch. Here that trunk's tick fails (`NotPorted`) at every
-//   poll instead, and merges nothing, until the setting is 1.
+// - Gates, where a deployment cannot check one that the repo's settings or its own ask for: the
+//   agent's review (`ReviewGate.hold`), the hosted plan (`Billing.gate`) refuse (`NotPorted`). The
+//   unit leaves once, saying so, wherever it is: the sync ejects a waiting one, the screening
+//   before a merge (`holdsBeforeMerge`, `mayMerge`) one a job runs, and a merge resumed drops its
+//   intent for the sync to eject it. The Rust always had both. Never a pass.
+// - Batches: a lane takes one PR at a time, whatever `batch_size` says, as the Rust does at 1.
 //
 // Known gaps, as the Rust's, each shown by a test:
 // - An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again each
@@ -221,6 +224,7 @@ import {
 import {
   type Analytics,
   Billing,
+  type BillingUnavailable,
   Builders,
   Flakes,
   NotPorted,
@@ -331,7 +335,8 @@ export type LoopError =
   | MergeTimedOut
   | JobFailed
   | ForkRefused
-  | SandboxError;
+  | SandboxError
+  | BillingUnavailable;
 
 export type LoopEnv =
   | GitHub
@@ -371,6 +376,8 @@ export const describe = (e: LoopError): string => {
       return e.reason;
     case "ForkRefused":
       return e.reason;
+    case "BillingUnavailable":
+      return e.message;
     case "SandboxError":
       return e.reason;
   }
@@ -564,6 +571,10 @@ export interface RepoRead {
   readonly left: ReadonlyArray<PrNumber>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
+  /** The billing gate this deployment cannot check: every unit leaves, saying so. */
+  readonly refused: Option.Option<NotPorted>;
+  /** The billing gate could not read the plan: each trunk's tick fails for now. */
+  readonly planUnread: Option.Option<BillingUnavailable>;
   /** What each PR the read saw looks like: Rust's `ctx.prs`, which exits keep. */
   readonly summaries: Map<PrNumber, Lane.PrSummary>;
   /** Failed PRs with new heads are left to read: the tick runs again soon. */
@@ -705,8 +716,26 @@ export const readRepo = (
         summaries.set(pr.number, yield* builders.summary(pr.number, PullRequest.summary(pr)));
       }
     }
-    const gate = yield* (yield* Billing).gate(snap.private);
-    return Option.some({ settings, snap, units: us, left, lanes, gate, summaries, moreToRequeue });
+    const gated = yield* Effect.result((yield* Billing).gate(snap.private));
+    const gate = Result.isSuccess(gated) ? gated.success : Option.none();
+    const failed = Result.isFailure(gated) ? Option.some(gated.failure) : Option.none();
+    const refused = Option.filter(failed, (e): e is NotPorted => e._tag === "NotPorted");
+    const planUnread = Option.filter(
+      failed,
+      (e): e is BillingUnavailable => e._tag === "BillingUnavailable",
+    );
+    return Option.some({
+      settings,
+      snap,
+      units: us,
+      left,
+      lanes,
+      gate,
+      refused,
+      planUnread,
+      summaries,
+      moreToRequeue,
+    });
   });
 
 /**
@@ -1620,6 +1649,7 @@ const syncRunning = (
   p: Pending,
 ): Effect.Effect<boolean, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
     const lane = laneFor(read, trunk);
     const [, more] = yield* syncLane(
       repo,
@@ -1642,6 +1672,8 @@ const tickLane = (
   p: Pending,
 ): Effect.Effect<boolean, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    // A plan that could not be read holds nothing and merges nothing: the trunk tries again.
+    if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
     let us = unitsInto(read, trunk);
     const trunkSha = yield* laneTrunkSha(repo, read, trunk, us);
     let lane = laneFor(read, trunk);
@@ -1659,7 +1691,8 @@ const tickLane = (
     }
     const pickable = setAside(read, lane, aside);
     let next = Lane.active(pickable);
-    if (next.length === 0) next = Lane.next(pickable, read.settings.batch_size);
+    // Batches are not ported: one PR at a time, whatever `batch_size` says.
+    if (next.length === 0) next = Lane.next(pickable, 1);
     const number = next[0];
     if (number === undefined) {
       // The default branch's lane stays, empty, on the dashboard. Another goes once drained.
@@ -1693,7 +1726,8 @@ const tickLane = (
     const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
     const run: JobRun = {
       kind: "job",
-      id: `${trunk}/${number}/${started}`,
+      // The repo's node id first: a job's id names one job in the whole deployment.
+      id: `${read.snap.id}/${trunk}/${number}/${started}`,
       unit: unitRef(unit),
       settings: encodeSettings(read.settings),
       snap: {
@@ -1701,6 +1735,7 @@ const tickLane = (
         defaultBranch: read.snap.defaultBranch,
         mergeMethod: read.snap.mergeMethod,
         mergeMethods: read.snap.mergeMethods,
+        private: read.snap.private,
       },
       job: encodeJob(Job.start(number, fixAttempts)),
       heads: [],
@@ -1775,6 +1810,42 @@ const syncLane = (
     };
     // The PRs this sync took out of the queue with a comment that says why.
     const dropped = new Set<PrNumber>();
+    // A fork's head as the sync acts on it: its pull ref's, not the lagging listing's.
+    const acting = new Map<PrNumber, string>();
+    // A unit a gate this deployment cannot check refuses: it leaves once, saying what MergeLoop
+    // cannot yet do. A tick's to write; a refusal of its labels leaves it for the next.
+    const refuse = (unit: Unit, refusal: NotPorted) =>
+      Effect.gen(function* () {
+        if (!write) return leave(unit.number);
+        const judged = unit.layers.map(
+          (pr) =>
+            [
+              pr.number,
+              Option.some(pr.headRefOid),
+              PullRequest.hasLabel(pr, labels.trigger),
+            ] as const,
+        );
+        const reason: Job.EjectReason = { kind: "NotPorted", what: cannotYet(refusal.feature) };
+        const why = `Ejected: ${Job.display(reason)}.`;
+        const ejected = yield* Effect.result(
+          eject(
+            repo,
+            p,
+            read.summaries,
+            trunk,
+            settings,
+            judged,
+            why,
+            Job.reasonKind(reason),
+            isFork(unit),
+          ),
+        );
+        // Its exits are written: no word of leaving follows (`exitLeft`).
+        if (Result.isFailure(ejected)) {
+          if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
+          leave(unit.number);
+        }
+      });
     for (const unit of us) {
       if (unit.stacked && unit.layers.some((pr) => pr.isCrossRepository)) {
         if (!write) {
@@ -1809,6 +1880,7 @@ const syncLane = (
       let pin = Option.none<string>();
       if (isFork(unit)) {
         t = { ...t, headRefOid: yield* (yield* GitHub).pullHead(repo, t.number) };
+        acting.set(unit.number, t.headRefOid);
         const pinned = yield* forkPin(lane0, t, labels.trigger, p);
         if (pinned.kind === "wait") continue;
         if (pinned.kind === "join") pin = Option.some(pinned.head);
@@ -1830,6 +1902,10 @@ const syncLane = (
           continue;
         }
       }
+      if (Option.isSome(read.refused)) {
+        yield* refuse(unit, read.refused.value);
+        continue;
+      }
       const draft = Option.filter(unitHold(unit), (h) => Hold.innermost(h).kind === "draft");
       let hold: Option.Option<Hold.Hold>;
       if (Option.isSome(gate)) hold = Option.some(gate.value.reason);
@@ -1846,7 +1922,13 @@ const syncLane = (
               ? ([pr.number, t.headRefOid, t.unresolvedThreads] as const)
               : ([pr.number, pr.headRefOid, pr.unresolvedThreads] as const),
           );
-          hold = yield* review.hold(unit.stacked, heads);
+          const reviewed = yield* Effect.result(review.hold(settings, unit.stacked, heads));
+          if (Result.isFailure(reviewed)) {
+            if (reviewed.failure._tag !== "NotPorted") return yield* reviewed.failure;
+            yield* refuse(unit, reviewed.failure);
+            continue;
+          }
+          hold = reviewed.success;
         }
         if (Option.isNone(hold)) hold = unitHold(unit);
         if (Option.isNone(hold) && isFork(unit)) {
@@ -1939,7 +2021,14 @@ const syncLane = (
         case "enqueued": {
           const unit = us.find((u) => u.number === change.number);
           const by = unit === undefined ? [] : authors(unit, read.summaries);
-          yield* billing.queued(read.snap.private, by);
+          yield* billing.queued(read.snap.private, by, {
+            repo: `${repo.owner}/${repo.name}`,
+            pr: change.number,
+            head: acting.get(change.number) ?? (unit === undefined ? "" : top(unit).headRefOid),
+            // The PR's last enqueue as stored: the same for this one replayed or tried again, a
+            // newer one for each enqueue after it.
+            enqueue: `after ${Option.getOrElse(yield* (yield* RepoStore).lastEnqueued(change.number), () => "none")}`,
+          });
           number = change.number;
           kind = "enqueued";
           message = "added to the queue";
@@ -2081,6 +2170,7 @@ const mergeAnswered = (
   repo: RepoName,
   trunk: string,
   settings: RepoConfig.RepoSettings,
+  isPrivate: boolean,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
   outcome: PullRequest.MergeOutcome | { readonly kind: "screened"; readonly why: string },
@@ -2102,8 +2192,19 @@ const mergeAnswered = (
         const now = yield* gh.snapshot(repo, RepoConfig.labels(settings));
         const again = yield* mergeMethod(repo, trunk, now.mergeMethod, now.mergeMethods);
         if (again === method) return outcome;
-        const second = yield* askMerge(repo, trunk, settings, lane, merge, again, p);
-        return yield* mergeAnswered(repo, trunk, settings, lane, merge, second, again, true, p);
+        const second = yield* askMerge(repo, trunk, settings, isPrivate, lane, merge, again, p);
+        return yield* mergeAnswered(
+          repo,
+          trunk,
+          settings,
+          isPrivate,
+          lane,
+          merge,
+          second,
+          again,
+          true,
+          p,
+        );
       }
     }
   });
@@ -2119,6 +2220,7 @@ const mayMerge = (
   repo: RepoName,
   trunk: string,
   settings: RepoConfig.RepoSettings,
+  isPrivate: boolean,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
   p: Pending,
@@ -2143,7 +2245,9 @@ const mayMerge = (
     const reviewed = first.map(
       (l) => [l.number, l.number === merge.top ? head : l.headRefOid, l.unresolvedThreads] as const,
     );
-    const review = yield* (yield* ReviewGate).hold(stacked, reviewed);
+    const review = yield* (yield* ReviewGate).hold(settings, stacked, reviewed);
+    // Billing's refusal stops every merge; what it holds is for the waiting units, as the Rust's.
+    yield* (yield* Billing).gate(isPrivate);
     if (Option.isSome(review))
       return Option.some(`a review holds it: ${Hold.display(review.value)}`);
     const layers = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
@@ -2189,6 +2293,7 @@ const askMerge = (
   repo: RepoName,
   trunk: string,
   settings: RepoConfig.RepoSettings,
+  isPrivate: boolean,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
   method: string,
@@ -2199,7 +2304,7 @@ const askMerge = (
   LoopEnv
 > =>
   Effect.gen(function* () {
-    const refused = yield* mayMerge(repo, trunk, settings, lane, merge, p);
+    const refused = yield* mayMerge(repo, trunk, settings, isPrivate, lane, merge, p);
     if (Option.isSome(refused)) return { kind: "screened", why: refused.value } as const;
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   });
@@ -2244,19 +2349,39 @@ const resumeMerge = (
       ? yield* mergeMethod(repo, trunk, read.snap.mergeMethod, read.snap.mergeMethods)
       : "";
     const first = open
-      ? yield* askMerge(repo, trunk, read.settings, lane0, merge, method, p)
+      ? yield* askMerge(
+          repo,
+          trunk,
+          read.settings,
+          read.snap.private,
+          lane0,
+          merge,
+          method,
+          p,
+        ).pipe(
+          // A gate refusing drops the intent: the sync after it ejects the unit, saying why.
+          Effect.catchTag("NotPorted", () =>
+            Effect.succeed({ kind: "screened", why: "a gate refuses it" } as const),
+          ),
+        )
       : ({ kind: "screened", why: "the read shows it otherwise" } as const);
     if (first.kind !== "screened") {
       const outcome = yield* mergeAnswered(
         repo,
         trunk,
         read.settings,
+        read.snap.private,
         lane0,
         merge,
         first,
         method,
         false,
         p,
+      ).pipe(
+        // Refused at the method's retry too: the intent goes, for the sync to eject the unit.
+        Effect.catchTag("NotPorted", () =>
+          Effect.succeed({ kind: "screened", why: "a gate refuses it" } as const),
+        ),
       );
       if (outcome.kind === "pending") {
         const run: ResumeRun = {
@@ -2267,6 +2392,7 @@ const resumeMerge = (
           retried: outcome.retried,
           since: p.now,
           settings: encodeSettings(read.settings),
+          private: read.snap.private,
         };
         p.saveRun(trunk, run);
         p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
@@ -2442,11 +2568,14 @@ export const laneStep = (
         if (record === undefined) {
           return yield* new QueueFailed({ reason: `the sandbox job ${w.id} was never recorded` });
         }
+        const isPrivate = c.run.snap.private ?? false;
         if (Option.isSome(record.result)) {
+          yield* (yield* Billing).jobEnded(isPrivate, w.id);
           const at = Option.getOrElse(record.finishedAt, () => p.now);
           return yield* afterSandbox(c, record.result.value as JobResult, at);
         }
         if (p.now >= record.deadline) {
+          yield* (yield* Billing).jobEnded(isPrivate, w.id);
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
             agentUnavailable: null,
@@ -2487,6 +2616,7 @@ export const laneStep = (
           repo,
           trunk,
           c.settings,
+          c.run.snap.private ?? false,
           c.lane,
           { ...merge, head: phase.head },
           outcome,
@@ -2734,6 +2864,10 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
     }
     const timeout = ms((yield* QueueConfig).jobTimeout);
     const id = `${c.run.id}/${c.run.jobs}`;
+    // Billing is told the job before it is recorded, as the Rust counts it before it starts: a plan
+    // it cannot read records nothing, and its deadline does not run meanwhile. A step that repeats
+    // tells it again by the same id.
+    yield* (yield* Billing).jobStarted(c.run.snap.private ?? false, id);
     const job: SandboxJob = {
       id,
       repo: c.repo.toString(),
@@ -3074,6 +3208,10 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
     const synced = yield* bestEffort(
       Effect.gen(function* () {
         const found = yield* readRepo(c.repo, sp, false);
+        // A plan it could not read changes no hold: this sync waits for the next.
+        if (Option.exists(found, (r) => Option.isSome(r.planUnread))) {
+          return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
+        }
         if (Option.isNone(found)) {
           return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
         }
@@ -3125,7 +3263,7 @@ const holdsBeforeMerge = (
     if (Option.isSome(held)) {
       return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: held.value }));
     }
-    const review = yield* (yield* ReviewGate).hold(now.stacked, reviewed);
+    const review = yield* (yield* ReviewGate).hold(c.settings, now.stacked, reviewed);
     if (Option.isSome(review)) {
       return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: review.value }));
     }
@@ -3177,11 +3315,22 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       c.run.snap.mergeMethods,
     );
     const asked = { ...merge, head: phase.head };
-    const first = yield* askMerge(c.repo, c.trunk, c.settings, c.lane, asked, method, c.p);
+    const isPrivate = c.run.snap.private ?? false;
+    const first = yield* askMerge(
+      c.repo,
+      c.trunk,
+      c.settings,
+      isPrivate,
+      c.lane,
+      asked,
+      method,
+      c.p,
+    );
     const answered = yield* mergeAnswered(
       c.repo,
       c.trunk,
       c.settings,
+      isPrivate,
       c.lane,
       asked,
       first,
@@ -3577,6 +3726,10 @@ const cannotYet = (feature: string): string => {
       return "run a PR's checks again on a new commit";
     case "sandbox":
       return "run a job here: this deployment has no sandbox for one";
+    case "review":
+      return "review a PR with its agent here";
+    case "billing":
+      return "check this workspace's plan here";
     default:
       return `do this (${feature})`;
   }
@@ -3605,6 +3758,7 @@ const resumeStep = (
           repo,
           trunk,
           settings,
+          run.private ?? false,
           yield* p.loadLane(trunk),
           merge,
           yield* gh.mergeStatus(repo, merge.top, merge.head, run.uuid),
@@ -3659,11 +3813,26 @@ export const laneFailed = (
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
+    // The plan could not be read: nothing of the run is lost, failed or done again. The step runs
+    // again at the next poll from what it had committed: a job's start or end not yet told is
+    // still its run's (`started` false, or its result kept), a merge still waits.
+    if (error._tag === "BillingUnavailable") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
     if (run.kind === "resume") {
       // Its merge is asked for no more: it is polled again, until GitHub answers at
       // `MERGE_PENDING_FOR` that it has not landed. Then the run goes, the failure counts toward
       // the PR's ejection, and the lane's tick sees the merge through as Rust's `resume_merge`.
-      // Any other failure, a 502 at the bound among them, keeps the intent.
+      // Any other failure, a 502 at the bound among them, keeps the intent. A gate refusing drops
+      // it: the tick's sync, at once, ejects the unit, saying why.
+      if (error._tag === "NotPorted") {
+        const lane = yield* p.loadLane(trunk);
+        p.saveLane(trunk, { ...lane, merging: Option.none() });
+        p.deleteRun(trunk);
+        p.arm(TICK, p.now);
+        return false;
+      }
       if (error._tag !== "MergeTimedOut") p.arm(laneKey(trunk), p.now + poll);
       else {
         p.noteFailing(trunk, decodeMerge(run.merge).number);
@@ -3716,6 +3885,7 @@ export const laneFailed = (
         retried: run.waiting.retried,
         since: run.waiting.since,
         settings: run.settings,
+        private: run.snap.private ?? false,
       };
       p.noteFailing(trunk, number);
       p.saveRun(trunk, resume);

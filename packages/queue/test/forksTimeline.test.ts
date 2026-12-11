@@ -398,7 +398,7 @@ describe("a fork holds its lane only within its bounds", () => {
         expect(run.labels(1)).toEqual([FAILED]);
         expect(run.merged()).toEqual([2]);
         // Each try a start and a rebase: `FORK_SPEND` of them, no more.
-        const tries = run.rebase.started.filter((id) => id.startsWith("main/1/")).length;
+        const tries = run.rebase.started.filter((id) => id.startsWith("R/main/1/")).length;
         expect(tries).toBe(Loop.FORK_SPEND / 2);
       }),
     );

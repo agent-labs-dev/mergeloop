@@ -799,12 +799,12 @@ export const runScenario = (
         // each rebase (as the sandbox saw them), within `FORK_SPEND` for each labelling made.
         // Each rebase is its run's, under that run's labelling; one of a run never seen, the
         // last labelling's.
-        const ids = run.rebase.started.filter((id) => id.split("/")[1] === "1");
+        const ids = run.rebase.started.filter((id) => id.split("/")[2] === "1");
         const spent = new Map<number, number>();
         const spend = (k: number) => spent.set(k, (spent.get(k) ?? 0) + 1);
         for (const k of runsOf1.values()) spend(k);
         for (const id of ids) {
-          const runId = id.split("/").slice(0, 3).join("/");
+          const runId = id.split("/").slice(0, 4).join("/");
           const k = runsOf1.get(runId) ?? labelling;
           if (!runsOf1.has(runId)) {
             runsOf1.set(runId, k);

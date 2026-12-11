@@ -68,6 +68,8 @@ export class State {
   /** The config file on the trunk. */
   config: Option.Option<string> = Option.none();
   private = false;
+  /** The repo's GraphQL node id, as GitHub names it across the deployment. */
+  repoNodeId = "R";
   trunk = "trunk-0";
   branches = new Map<string, string>();
   prs = new Map<PrNumber, Pr>();
@@ -812,7 +814,7 @@ export class Fake {
             failed = failed.reverse();
           }
           return Effect.succeed({
-            id: "R",
+            id: s.repoNodeId,
             defaultBranch: "main",
             trunkSha: s.trunk,
             private: s.private,

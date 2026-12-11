@@ -98,12 +98,13 @@ describe("hardening", () => {
   });
 
   it.effect("aRateLimitOnALaterTrunkIsRecordedAndHoldsEveryCall", () => {
-    // `main` fails first, for a batch this slice has not ported; then `release` hits the limit.
+    // `main` runs first, its two PRs one at a time (batches are not ported); then `release` hits
+    // the limit.
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
         s.config = Option.some("version: 1\nbranches: [release]\n");
-        // A batch, which this slice has not ported: `main` fails every tick.
+        // A batch of two, which this slice takes one at a time.
         s.addPr(3);
         s.addPr(4);
         s.addPr(2);
@@ -126,13 +127,12 @@ describe("hardening", () => {
     return against(
       run,
       Effect.gen(function* () {
-        // `main` fails every tick, for its batch: three ticks, each failing.
         for (let i = 0; i < 3; i++) yield* run.tryTick();
         expect(limitedAt).toBeGreaterThanOrEqual(0);
         const refused = callsAt.findIndex(([, name]) => name === "branchSha");
         const during = callsAt.slice(refused + 1).filter(([at]) => at < limitedAt + 10 * MIN);
         expect(during).toEqual([]);
-        expect(run.merged()).toEqual([2]);
+        expect(run.merged()).toEqual([3, 4, 2]);
         // The trunk the limit cut off goes on once it lifts, not a poll after.
         const second = callsAt.find(
           ([at, name]) => at >= limitedAt + 10 * MIN && name === "branchSha",
@@ -306,7 +306,7 @@ describe("hardening", () => {
         yield* run.tick();
         expect(run.rebase.started).toEqual([]);
         const q = yield* QueueStore;
-        const job = Option.getOrThrow(yield* q.job("main/1/1/0"));
+        const job = Option.getOrThrow(yield* q.job("R/main/1/1/0"));
         expect(Option.isSome(job.finishedAt)).toBe(true);
       }),
     );

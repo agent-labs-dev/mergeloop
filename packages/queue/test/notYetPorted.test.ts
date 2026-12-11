@@ -1,0 +1,268 @@
+// What this layer of the port refuses: a stack, and a unit with a PR from a fork, each come with a
+// layer further up. Until then the loop acts on neither on any path: each test puts one where that
+// path finds it, as a later version's state would, and the step fails loudly (`NotPorted`) with
+// nothing written to GitHub, no sandbox job, and nothing merged. The layer that ports a kind takes
+// it out of `KINDS`.
+import { describe, expect, it } from "@effect/vitest";
+import { Lane, type PrNumber } from "@mergeloop/core";
+import { RepoStore } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
+import { FAILED, Fake, type State } from "./support/FakeGitHub.ts";
+import { type Env, Run, seed } from "./support/Run.ts";
+
+const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
+
+/** The feature a failed tick's step named as not ported, if that is how it failed. */
+const notPorted = (ran: Result.Result<unknown, unknown>): string | undefined => {
+  if (Result.isSuccess(ran)) return undefined;
+  const error = (ran.failure as { readonly error?: { readonly _tag?: string; feature?: string } })
+    .error;
+  return error?._tag === "NotPorted" ? error.feature : undefined;
+};
+
+type Kind = "forks" | "stacks";
+
+/** The kinds this layer refuses: rewrite/ts-queue-13-stacks and -15-forks take theirs out. */
+const KINDS: ReadonlyArray<Kind> = ["forks", "stacks"];
+
+/** A unit of `kind` on GitHub, `labeled` or not: PR 1 from a fork, or stack 10 of PRs 1 and 2. */
+const unitOf = (kind: Kind, s: State, labeled: boolean): void => {
+  if (kind === "forks") {
+    s.addForkPr(1);
+    if (!labeled) s.pr(1).labels = [];
+  } else s.addStack(10, [1, 2], labeled ? [2] : []);
+};
+
+/** The unit's number, and its lane entry as a version that queues it saves it. */
+const entryOf = (kind: Kind): [PrNumber, Lane.Candidate] => {
+  const number = (kind === "forks" ? 1 : 10) as PrNumber;
+  return [
+    number,
+    {
+      number,
+      priority: false,
+      hold: Option.none(),
+      summary: Lane.emptyPrSummary,
+      layers: kind === "stacks" ? [1 as PrNumber, 2 as PrNumber] : [],
+      pin: kind === "forks" ? Option.some("pr-1-v0") : Option.none(),
+      labeled: kind === "stacks" ? [2 as PrNumber] : [],
+    },
+  ];
+};
+
+/** `main`'s lane with the unit's entry active. */
+const laneWith = (kind: Kind): Lane.Lane => {
+  const [number, candidate] = entryOf(kind);
+  const [synced] = Lane.sync(Lane.emptyLane, [candidate]);
+  return Lane.activate(synced, number);
+};
+
+/** What reached GitHub or a sandbox for a unit: every write but the repo's labels made once. */
+const acted = (run: Run) => run.gh.log.filter(([name]) => name !== "createLabel");
+
+/** Three ticks in a row each refuse `kind`, and nothing reached GitHub or a sandbox. */
+const refusedThrice = (run: Run, kind: Kind) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < 3; i++) expect(notPorted(yield* run.tryTick())).toBe(kind);
+    expect(acted(run)).toEqual([]);
+    expect(run.merged()).toEqual([]);
+  });
+
+describe("not yet ported", () => {
+  for (const kind of KINDS) {
+    describe(kind, () => {
+      it.effect("isRefusedAtItsJoinNeverQueued", () => {
+        const run = Run.new(new Fake((s) => unitOf(kind, s, true)));
+        run.config = { ...run.config, webhooks: true };
+        return against(
+          run,
+          Effect.gen(function* () {
+            yield* refusedThrice(run, kind);
+            expect(yield* run.lane()).toEqual([]);
+          }),
+        );
+      });
+
+      // A draft would join on hold, with a comment, and start no job.
+      it.effect("isRefusedAtItsJoinOnHoldNeverWritten", () => {
+        const run = Run.new(
+          new Fake((s) => {
+            unitOf(kind, s, true);
+            s.pr(1).isDraft = true;
+          }),
+        );
+        return against(
+          run,
+          Effect.gen(function* () {
+            yield* refusedThrice(run, kind);
+            expect(yield* run.lane()).toEqual([]);
+          }),
+        );
+      });
+
+      // Unlabeled, it would leave the queue with a comment: the entry is refused first.
+      it.effect("isRefusedAsALanesEntryNeverWritten", () => {
+        const run = Run.new(new Fake((s) => unitOf(kind, s, false)));
+        return against(
+          run,
+          Effect.gen(function* () {
+            yield* seed(
+              (yield* RepoStore).transaction((yield* RepoStore).saveLane("main", laneWith(kind))),
+            );
+            yield* refusedThrice(run, kind);
+            expect((yield* run.lane()).length).toBe(1);
+          }),
+        );
+      });
+
+      // Ejected with its retry mark, pushed to a head whose checks pass: a re-queue would put the
+      // trigger label back. A fork's is never re-queued, as the Rust's; a stack's is refused.
+      it.effect("isNeverQueuedAgainNorWritten", () => {
+        const run = Run.new(
+          new Fake((s) => {
+            unitOf(kind, s, false);
+            s.pr(1).labels = [FAILED];
+            s.push(1, "pr-1-v1");
+            s.required = ["ci"];
+            s.checks.set("ci", "Passed");
+          }),
+        );
+        return against(
+          run,
+          Effect.gen(function* () {
+            yield* seed((yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, "pr-1-v0"));
+            yield* run.tryTick();
+            yield* run.tryTick();
+            expect(acted(run)).toEqual([]);
+            expect(run.labels(1)).toEqual([FAILED]);
+            expect(run.merged()).toEqual([]);
+          }),
+        );
+      });
+    });
+  }
+});
+
+// Each kind held where the store can hold one, as a later version would leave it: three ticks, and
+// every step they let run, write nothing to GitHub and start no sandbox job. Where a step would act
+// on it, the step is refused (`NotPorted`); a fork is never queued again, as the Rust's, so its
+// re-queue acts on nothing.
+type Held = "forks" | "stacks" | "forkStacks";
+
+/** The kinds this layer refuses: rewrite/ts-queue-13-stacks and -15-forks take theirs out. */
+const HELD: ReadonlyArray<Held> = ["forks", "stacks", "forkStacks"];
+
+/** What a refusal of `kind` may name: a stack with a fork layer is either, until stacks come. */
+const named = (kind: Held): ReadonlyArray<string> =>
+  kind === "forks" ? ["forks"] : kind === "stacks" ? ["stacks"] : ["forks", "stacks"];
+
+/** On GitHub: PR 1 from a fork, or stack 10 of PRs 1 and 2, its PR 2 from a fork for `forkStacks`. */
+const heldOn = (kind: Held, s: State, labeled: boolean): void => {
+  if (kind === "forks") {
+    s.addForkPr(1);
+    if (!labeled) s.pr(1).labels = [];
+    return;
+  }
+  s.addStack(10, [1, 2], labeled ? [2] : []);
+  if (kind === "forkStacks") {
+    const pr = s.pr(2);
+    pr.isCrossRepository = true;
+    pr.maintainerCanModify = true;
+    pr.headRepository = Option.some({ nameWithOwner: "someone/r", owner: { kind: "User" } });
+  }
+};
+
+/** Its lane entry as a version saves it; `carried`, as one carried over from before forks had heads. */
+const heldEntry = (kind: Held, carried: boolean): Lane.Lane => {
+  const stacked = kind !== "forks";
+  const number = (stacked ? 10 : 1) as PrNumber;
+  const [synced] = Lane.sync(Lane.emptyLane, [
+    {
+      number,
+      priority: false,
+      hold: Option.none(),
+      summary: Lane.emptyPrSummary,
+      layers: stacked ? [1 as PrNumber, 2 as PrNumber] : [],
+      pin: !stacked && !carried ? Option.some("pr-1-v0") : Option.none(),
+      labeled: stacked ? [2 as PrNumber] : [],
+    },
+  ]);
+  return Lane.activate(synced, number);
+};
+
+interface Place {
+  /** How GitHub shows the unit there, labeled or not, and anything more. */
+  readonly github: (kind: Held, s: State) => void;
+  /** What the store holds. */
+  readonly store: (kind: Held) => Effect.Effect<void, unknown, Env>;
+  /** Whether a step would act on it, so is refused. */
+  readonly acts: (kind: Held) => boolean;
+}
+
+const saveLane = (lane: Lane.Lane) =>
+  Effect.flatMap(RepoStore, (store) => seed(store.transaction(store.saveLane("main", lane))));
+
+const PLACES: ReadonlyArray<readonly [string, Place]> = [
+  [
+    "aLanesEntry",
+    {
+      github: (kind, s) => heldOn(kind, s, true),
+      store: (kind) => saveLane(heldEntry(kind, false)),
+      acts: () => true,
+    },
+  ],
+  [
+    "anEntryThatLeft",
+    {
+      github: (kind, s) => heldOn(kind, s, false),
+      store: (kind) => saveLane(heldEntry(kind, true)),
+      acts: () => true,
+    },
+  ],
+  [
+    "anEjectedPrWithAGreenPush",
+    {
+      github: (kind, s) => {
+        heldOn(kind, s, false);
+        s.pr(1).labels = [FAILED];
+        s.push(1, "pr-1-v1");
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+      },
+      store: () =>
+        Effect.flatMap(RepoStore, (store) =>
+          seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "pr-1-v0")),
+        ),
+      acts: (kind) => kind !== "forks",
+    },
+  ],
+];
+
+describe("not yet ported, held in the store", () => {
+  for (const kind of HELD) {
+    for (const [place, { github, store, acts }] of PLACES) {
+      it.effect(`${kind}: ${place} has nothing written nor started`, () => {
+        const run = Run.new(new Fake((s) => github(kind, s)));
+        return against(
+          run,
+          Effect.gen(function* () {
+            yield* store(kind);
+            for (let i = 0; i < 3; i++) {
+              const ran = yield* run.tryTick();
+              if (acts(kind)) expect(named(kind)).toContain(notPorted(ran));
+              else expect(Result.isSuccess(ran)).toBe(true);
+              yield* TestClock.adjust(Duration.minutes(1));
+            }
+            expect(acted(run)).toEqual([]);
+            expect(run.rebase.started).toEqual([]);
+            expect(run.merged()).toEqual([]);
+          }),
+        );
+      });
+    }
+  }
+});

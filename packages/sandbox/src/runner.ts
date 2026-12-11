@@ -65,15 +65,17 @@ export type Failure =
   | "MoveUnknown"
   | "Refused"
   | "Conflict"
-  | "Rejected";
+  | "Rejected"
+  /** The job's files failed the checks at done. */
+  | "Invalid";
 export type Result =
   | { readonly _tag: "Output"; readonly output: string }
   | { readonly _tag: "Failure"; readonly failure: Failure; readonly reason: string };
 
-type PrepareReport =
+export type PrepareReport =
   | { readonly _tag: "Clean"; readonly created: string }
   | { readonly _tag: "Conflict" };
-type PublishReport =
+export type PublishReport =
   | { readonly _tag: "Created"; readonly created: string }
   | { readonly _tag: "Rejected"; readonly reason: string };
 
@@ -217,7 +219,8 @@ export type Event =
   | ({ readonly _tag: "UpdateSent"; readonly update: number } & Of)
   | ({ readonly _tag: "BranchRead"; readonly read: number; readonly sha: string } & Of)
   | ({ readonly _tag: "NotStarted" | "SpecFetched" } & OfRun)
-  | ({ readonly _tag: "Done"; readonly output: string } & OfRun)
+  /** The job's files at done, as checked: its output, or why they were refused. */
+  | ({ readonly _tag: "Done"; readonly result: Result } & OfRun)
   | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
   | ({ readonly _tag: "Published"; readonly report: PublishReport } & OfRun)
   | ({
@@ -604,14 +607,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       if (e._tag === "SpecFetched")
         return at({ fetched: true, deadline: p.deadline ?? now + RUN_MS, aliveAt: job.checks });
       if (e._tag === "Done")
-        return check(
-          {
-            ...job,
-            phase: { ...p, ending: { _tag: "Output", output: e.output } },
-          },
-          p.run,
-          true,
-        );
+        return check({ ...job, phase: { ...p, ending: e.result } }, p.run, true);
       if (e._tag === "Prepared" || e._tag === "Published")
         return check({ ...job, phase: { ...p, ending: e.report } }, p.run, true);
       if (e._tag === "ContainerStatus")

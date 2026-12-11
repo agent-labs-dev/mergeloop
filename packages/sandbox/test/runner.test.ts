@@ -56,7 +56,7 @@ const ev = {
   notStarted: (j: R.Job): R.Event => ({ _tag: "NotStarted", ...id(j) }),
   done:
     (output = "o"): Make =>
-    (j) => ({ _tag: "Done", ...id(j), output }),
+    (j) => ({ _tag: "Done", ...id(j), result: { _tag: "Output", output } }),
   clean: (j: R.Job): R.Event => ({
     _tag: "Prepared",
     ...id(j),
@@ -121,6 +121,20 @@ const drive = (more: Partial<J.Request>, ...steps: Array<Make | [number, Make]>)
 const accepted = [ev.lease, ev.pr()];
 
 describe("step, rule by rule", () => {
+  it("ends a run whose files fail their checks as invalid, and publishes nothing", () => {
+    const invalid: Make = (j) => ({
+      _tag: "Done",
+      ...id(j),
+      result: { _tag: "Failure", failure: "Invalid", reason: "result.json: no outcome" },
+    });
+    const { job, last } = drive({}, ...accepted, ev.fetched, invalid, ev.status(false));
+    expect(tags(last)).toEqual(["Revoke", "ReleaseLease", "Deliver"]);
+    expect(job?.phase).toMatchObject({
+      _tag: "Notifying",
+      result: { _tag: "Failure", failure: "Invalid", reason: "result.json: no outcome" },
+    });
+  });
+
   it("accepts after the lease and the PR, and starts the phase's one container", () => {
     const { job, effects } = drive({}, ev.lease, ev.pr());
     expect(tags(effects)).toEqual(["AcquireLease", "ReadPr", "Reply", "StartContainer"]);
@@ -1419,7 +1433,7 @@ describe("the runner over interleavings", () => {
         if (phase._tag === "Running") {
           const output = `out${b.run}`;
           world.outputs.set(b.attempt, output);
-          return feed({ _tag: "Done", ...at, output });
+          return feed({ _tag: "Done", ...at, result: { _tag: "Output", output } });
         }
       };
 

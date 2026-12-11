@@ -52,7 +52,7 @@ const doneEvent = (j: R.Job): R.Event => ({
   _tag: "Done",
   attempt: j.attempt,
   run: runOf(j),
-  output: "o",
+  result: { _tag: "Output", output: "o" },
 });
 
 /** A body the test controls: how many bytes it really carries, when it has sent them, and when

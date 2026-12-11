@@ -10,7 +10,7 @@ import type { Credential, Provider } from "../src/grant.ts";
 import { handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
 import { type Access, CAPS, type Caps, memoryRecord, unavailable } from "../src/job.ts";
 import type { Json } from "../src/json.ts";
-import { messagesUsage, responsesUsage, settle } from "../src/meter.ts";
+import { messagesUsage, reserve, responsesUsage, settle } from "../src/meter.ts";
 import { leaks as leaksIn } from "../src/reduce.ts";
 import type { Recorded, Shapes } from "../src/shape.ts";
 import shapesJson from "../src/shapes.json" with { type: "json" };
@@ -291,7 +291,15 @@ describe("a forwarded call", () => {
           : null;
       expect(memory.spent).toBe(
         provider === "anthropic"
-          ? settle(grant, messagesUsage(start, (usage as { usage: Json }).usage))
+          ? settle(
+              grant,
+              // At the cache writes the request's own reservation read.
+              messagesUsage(
+                reserve("messages", grant, JSON.parse(r.body) as Json, text(r.body).length).writes,
+                start,
+                (usage as { usage: Json }).usage,
+              ),
+            )
           : settle(grant, responsesUsage((usage as { response: { usage: Json } }).response.usage)),
       );
       expect(memory.responses).toBe(1);

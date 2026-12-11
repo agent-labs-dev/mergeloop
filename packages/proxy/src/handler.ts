@@ -517,7 +517,15 @@ const forward = async (
       body = undefined;
     }
     return relay(
-      { api: sent, grant, token: access.token, ledger, abort, endedByJob: () => jobEnded },
+      {
+        api: sent,
+        grant,
+        token: access.token,
+        ledger,
+        abort,
+        endedByJob: () => jobEnded,
+        writes: reservation.writes,
+      },
       upstream,
     );
   } catch (e) {

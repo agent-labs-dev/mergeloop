@@ -892,10 +892,13 @@ const eject = (
   });
 
 /**
- * Rust's `merged`, with `exit_once`. The PRs' labels come off before the step commits, as the
- * Rust's before it saves, the failed label too, which an ejection half written and overtaken may
- * have left: a merged PR carries none. Their comments go after the commit. The queue remembers
- * each merge for `MERGED_FOR`, for the reads that still show it open.
+ * Rust's `merged`, with `exit_once`, for the merge of `top` as `sha`. A merge of a stack's top
+ * proves nothing of a layer that left it meanwhile: each other PR of `recorded` is confirmed
+ * merged first, and one that is not stays as it is, labelled, for the next read. The merged PRs'
+ * labels come off before the step commits, as the Rust's before it saves, the failed label too,
+ * which an ejection half written and overtaken may have left: a merged PR carries none. Their
+ * comments go after the commit. The queue remembers each merge for `MERGED_FOR`, for the reads
+ * that still show it open.
  */
 const merged = (
   repo: RepoName,
@@ -903,10 +906,21 @@ const merged = (
   summaries: Summaries,
   trunk: string,
   settings: RepoConfig.RepoSettings,
-  prs: ReadonlyArray<PrNumber>,
+  recorded: ReadonlyArray<PrNumber>,
+  top: PrNumber,
   sha: string,
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs: Array<PrNumber> = [];
+    for (const n of recorded) {
+      if (n === top) {
+        prs.push(n);
+        continue;
+      }
+      const current = yield* gh.pullRequest(repo, n);
+      if (Option.isSome(yield* gh.mergedAs(repo, n, current.headRefOid))) prs.push(n);
+    }
     for (const n of prs) {
       p.rememberMerged(n, p.now + ms(MERGED_FOR));
       if (yield* p.hasLeft(n)) {
@@ -927,7 +941,6 @@ const merged = (
         }),
       );
     }
-    const gh = yield* GitHub;
     const labels = RepoConfig.labels(settings);
     for (const n of prs) {
       for (const label of [labels.trigger, labels.priority, labels.failed]) {
@@ -1631,20 +1644,22 @@ const resumeMerge = (
       }
       if (outcome.kind === "merged") sha = Option.some(outcome.sha);
     } else {
-      // A stack can change while the job is down: each recorded layer is confirmed.
-      const mergedPrs: Array<PrNumber> = [];
-      let topSha: Option.Option<string> = Option.none();
-      for (const n of merge.prs) {
-        const current = yield* gh.pullRequest(repo, n);
-        const prSha = yield* gh.mergedAs(repo, n, current.headRefOid);
-        if (Option.isSome(prSha)) {
-          if (n === merge.top) topSha = prSha;
-          mergedPrs.push(n);
-        }
-      }
+      // A stack can change while the job is down: its top is confirmed here, its other layers
+      // by `merged`.
+      const current = yield* gh.pullRequest(repo, merge.top);
+      const topSha = yield* gh.mergedAs(repo, merge.top, current.headRefOid);
       if (Option.isSome(topSha)) {
         lane = Lane.remove({ ...lane, merging: Option.none() }, merge.number);
-        yield* merged(repo, p, read.summaries, trunk, read.settings, mergedPrs, topSha.value);
+        yield* merged(
+          repo,
+          p,
+          read.summaries,
+          trunk,
+          read.settings,
+          merge.prs,
+          merge.top,
+          topSha.value,
+        );
         p.saveLane(trunk, lane);
         p.clearFailing(trunk, merge.number);
         return true;
@@ -1653,7 +1668,7 @@ const resumeMerge = (
     lane = { ...lane, merging: Option.none() };
     if (Option.isSome(sha)) {
       lane = Lane.remove(lane, merge.number);
-      yield* merged(repo, p, read.summaries, trunk, read.settings, merge.prs, sha.value);
+      yield* merged(repo, p, read.summaries, trunk, read.settings, merge.prs, merge.top, sha.value);
       p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
@@ -2657,7 +2672,7 @@ const finish = (
     switch (outcome.kind) {
       case "merged":
         lane = Lane.remove(lane, number);
-        yield* merged(repo, p, summaries, trunk, settings, prs, outcome.sha);
+        yield* merged(repo, p, summaries, trunk, settings, prs, prs.at(-1) ?? number, outcome.sha);
         break;
       case "ejected": {
         if (Job.judgedChecks(outcome.reason)) yield* keepCheckListings(c, prs, outcome.heads);
@@ -2838,7 +2853,7 @@ const resumeStep = (
       const summaries = new Map<PrNumber, Lane.PrSummary>();
       yield* entrySummaries(lane.entries, summaries);
       lane = Lane.remove(lane, merge.number);
-      yield* merged(repo, p, summaries, trunk, settings, merge.prs, answered.sha);
+      yield* merged(repo, p, summaries, trunk, settings, merge.prs, merge.top, answered.sha);
       p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);

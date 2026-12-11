@@ -19,6 +19,8 @@ import {
 } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
 import * as Budget from "./budget.ts";
+import * as Child from "./child.ts";
+import * as Command from "./command.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
 import type { Verify } from "./verify.ts";
@@ -192,6 +194,26 @@ export const checksFromCi = async (
   }
   Budget.check(within);
   return commands;
+};
+
+/** Runs the repo's verify commands in `dir`, which must pass after `what` the agent did. */
+export const verify = async (
+  spec: JobSpec,
+  dir: string,
+  what: string,
+  events: Array<JobEvent>,
+  timeoutMs = Command.VERIFY_TIMEOUT_MS,
+) => {
+  for (const cmd of spec.verify) {
+    event(events, "verify", cmd);
+    const ran = await Command.run(dir, cmd, timeoutMs);
+    // Said in its log only: the result stays the Rust's.
+    const left = Child.leftSaid(ran.left);
+    if (left !== "") console.error(`verify: \`${cmd}\`${left}`);
+    if (ran.timedOut) throw new Error(`\`${cmd}\` timed out`);
+    if (!ran.passed)
+      throw new Error(`\`${cmd}\` failed after ${what}:\n\`\`\`\n${ran.tail}\n\`\`\``);
+  }
 };
 
 /** A job at work: its spec, in its checkout `dir`, with the checks its agent runs. */

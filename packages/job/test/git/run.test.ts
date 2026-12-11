@@ -12,6 +12,7 @@ import * as Budget from "../../src/budget.ts";
 import * as Child from "../../src/child.ts";
 import { fixed } from "../../src/git/arg.ts";
 import * as Git from "../../src/git/run.ts";
+import { escaped, escapes } from "../escapes.ts";
 import { runs as alive } from "../runs.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "git-run-"));
@@ -232,28 +233,6 @@ describe("git, as the job program runs it", () => {
     expect(env).toContain("GIT_COMMITTER_NAME=Other\n");
   });
 });
-
-/**
- * A command that starts a process in a session of its own, outside the group, holding the output
- * open for ten seconds; it goes on once that process is running. Its pid is written to `pidFile`.
- */
-const escapes = (pidFile: string) =>
-  `perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", "${pidFile}.tmp"); print $f $$; close $f; rename("${pidFile}.tmp", "${pidFile}"); sleep 10' & while [ ! -e ${pidFile} ]; do sleep 0.01; done`;
-
-const escaped = (pidFile: string) => {
-  const pid = Number(readFileSync(pidFile, "utf8"));
-  return {
-    pid,
-    [Symbol.dispose]: () => {
-      try {
-        // Its session: it, and what it forked.
-        process.kill(-pid, "SIGKILL");
-      } catch {
-        // Gone already.
-      }
-    },
-  };
-};
 
 describe("a bound is a bound, whatever git started does", () => {
   it("answers at its timeout though what it started escaped its group and holds its output", async () => {

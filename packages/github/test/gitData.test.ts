@@ -10,7 +10,6 @@ import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
 import { GitData, type GitTreeEntry } from "../src/GitData.ts";
-import { Api } from "../src/http/Api.ts";
 import { INSTALLATION_TOKEN, repo, type Scripted, scripted } from "./support/fake.ts";
 
 const run = <A, E>(
@@ -19,7 +18,6 @@ const run = <A, E>(
 ) => {
   const { http, calls } = scripted(responses);
   const layer = GitData.layer.pipe(
-    Layer.provide(Api.layer),
     Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
     Layer.provide(http),
   );

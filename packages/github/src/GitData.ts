@@ -203,7 +203,8 @@ export class GitData extends Context.Service<
     ) => Effect.Effect<void, GitHubError>;
   }
 >()("@mergeloop/github/GitData") {
-  static readonly layer: Layer.Layer<GitData, never, Api> = Layer.effect(
+  /** As the installation `Tokens` acts for. */
+  static readonly layer = Layer.effect(
     GitData,
     Api.useSync((api) =>
       GitData.of({
@@ -219,5 +220,5 @@ export class GitData extends Context.Service<
         setTitle: (repo, number, title) => setTitle(api, repo, number, title),
       }),
     ),
-  );
+  ).pipe(Layer.provide(Api.layer));
 }

@@ -1,15 +1,20 @@
 // The request bodies an isolate holds, counted: in all (`ISOLATE_BODIES`, against the isolate's
-// 128 MB) and per job (`JOB_BODIES`), so one job's bodies, waiting for admission or for a slow
-// provider, leave room for every other job's. A body that does not fit waits its turn; a smaller
-// one may pass it only until it has waited `AGED_MS`, so none waits for ever behind others. Ageing
-// protects a waiter only against what keeps it out: one held back by its own job's bound holds
-// back only its own job's later calls, never another job's. The
-// accounting only adds what a hold took and releases what it holds: never less than nothing.
+// 128 MB) and per job (`JOB_BODIES`). The isolate holds at least twice what one job may, so no one
+// job's bodies can fill it. A body waits only for:
+// - its own job's bound (its job's bodies held, and its own, past `JOB_BODIES`); or
+// - the isolate's, which only two or more other jobs' bodies together can fill: a body of at most
+//   `JOB_BODIES` is kept out of an isolate of `2 * JOB_BODIES` only by more than `JOB_BODIES`
+//   that is not its own job's.
+// A body that does not fit waits its turn; a smaller one may pass it only until it has waited
+// `AGED_MS`, so none waits for ever behind others. Ageing protects a waiter only against what
+// keeps it out: one held back by its own job's bound holds back only its own job's later calls;
+// one held back by the isolate's holds back everyone, as an isolate full of others' bodies does.
+// The accounting only adds what a hold took and releases what it holds: never less than nothing.
 
 /** The most body bytes one isolate holds. */
 export const ISOLATE_BODIES = 24 * 1024 * 1024;
 
-/** The most body bytes one job holds: half the isolate, so another job always has room. */
+/** The most body bytes one job holds: half the isolate, so no one job fills it. */
 export const JOB_BODIES = 12 * 1024 * 1024;
 
 /** How long a waiting body may be passed by smaller ones before nothing passes it. */
@@ -37,6 +42,8 @@ export class Bodies {
   readonly perJob: number;
   private readonly now: () => number;
   constructor(max = ISOLATE_BODIES, perJob = JOB_BODIES, now: () => number = Date.now) {
+    // Below twice a job's bound, one job's bodies could fill the isolate and hold every other back.
+    if (max < 2 * perJob) throw new Error("an isolate that one job's bodies could fill");
     this.max = max;
     this.perJob = perJob;
     this.now = now;

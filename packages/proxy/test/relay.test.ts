@@ -11,7 +11,7 @@ import { type Json, parse } from "../src/json.ts";
 import { messagesUsage, reserve, responsesUsage, settle } from "../src/meter.ts";
 import { leaks as leaksIn } from "../src/reduce.ts";
 import { type Call, type Ledger, MAX_LINE, type Outcome, relay } from "../src/relay.ts";
-import { type Captured, capture, concat, drain, str, text, unkind } from "./upstream.ts";
+import { type Captured, capture, concat, drain, str, text, unkind, until } from "./upstream.ts";
 
 const KEY = "sk-ant-api03-Q7vX2mN9pL4kR8tY6wE1zA5sD3fG0hJ";
 const TOKEN = "job-token-5d1c0e9a7b3f42e8";
@@ -279,21 +279,25 @@ describe("a cut", () => {
       ["responses", openai, responsesExec],
     ] as const;
 
-  it("upstream, at every byte: never recorded below what was billed, and told what it was", async () => {
-    for (const [api, grant, c] of cases()) {
-      const whole = finalEnd(api, c);
-      const answered = outputAt(api, c);
-      const reserved = reservation(api, grant);
-      // The oracle: the provider bills at most the whole stream's usage, at any cut.
-      const billed = expected(api, grant, c);
-      expect(reserved).toBeGreaterThan(billed);
-      for (let at = 0; at < c.bytes.length; at++)
-        for (const cutWith of ["error", "end"] as const) {
+  // Each stream, cut by an error and by an end, its own test: every byte of it a cut point, in the
+  // upstream's usual chunks (any chunking is tested above).
+  // The streams are read once the suite starts: each test takes its own by its place.
+  for (const [n, api] of (["messages", "responses"] as const).entries())
+    for (const cutWith of ["error", "end"] as const)
+      it(`upstream ${api}, by ${cutWith}, at every byte: never recorded below what was billed, and told what it was`, async () => {
+        const [, grant, c] = cases()[n] as ReturnType<typeof cases>[number];
+        const whole = finalEnd(api, c);
+        const answered = outputAt(api, c);
+        const reserved = reservation(api, grant);
+        // The oracle: the provider bills at most the whole stream's usage, at any cut.
+        const billed = expected(api, grant, c);
+        expect(reserved).toBeGreaterThan(billed);
+        for (let at = 0; at < c.bytes.length; at++) {
           const { state, ledger } = record(false, reserved);
           let aborted = 0;
           const res = await relay(
             call(api, grant, ledger, () => aborted++),
-            unkind(c, { chunk: 5, cutAt: at, cutWith }).response,
+            unkind(c, { cutAt: at, cutWith }).response,
           );
           const { bytes, ended } = await drain(res);
           const label = `${api} cut at ${at} by ${cutWith}`;
@@ -313,9 +317,7 @@ describe("a cut", () => {
           expect(state.outcomes, label).toEqual([at >= answered ? "model-response" : "refusal"]);
           if (cutWith === "error") expect(aborted, label).toBe(1);
         }
-    }
-    // Every cut point of two streams: its own time, not a hang.
-  }, 60_000);
+      });
 
   it("by the CLI hanging up, at any point: the reservation left unless settled at its usage", async () => {
     for (const [api, grant, c] of cases()) {
@@ -376,7 +378,7 @@ describe("a cut", () => {
       const n = await reader.read();
       if (!n.done) return more();
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => state.log.length > 0);
     expect(state.log).toEqual(["settle"]);
     await reader.cancel();
     state.commit();
@@ -1346,7 +1348,8 @@ describe("the secret scan, built once (review 3, R1)", () => {
     let seed = 7;
     const random = (n: number) => {
       seed = (seed * 1103515245 + 12345) % 2 ** 31;
-      return seed % n;
+      // The high bits: the low bits of this generator repeat with a short period.
+      return Math.floor(seed / 2 ** 16) % n;
     };
     const escaped = (s: string, style: number) =>
       style === 0
@@ -1376,7 +1379,7 @@ describe("the secret scan, built once (review 3, R1)", () => {
       expect([cut, r.whole]).toEqual([cut, false]);
       expect([cut, r.ended]).toEqual([cut, "error"]);
     }
-  }, 60_000);
+  });
 
   it("states its limit: a secret interleaved with other text is not one it can see", async () => {
     const interleaved = [...KEY].join(" ");

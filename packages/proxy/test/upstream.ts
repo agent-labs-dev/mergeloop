@@ -125,3 +125,11 @@ export const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
   }
   return out;
 };
+
+/** Resolves once `holds` does, letting pending work run between checks: no time is waited on. */
+export const until = async (holds: () => boolean) => {
+  for (let i = 0; !holds(); i++) {
+    if (i > 10_000) throw new Error("never reached");
+    await new Promise((r) => setImmediate(r));
+  }
+};

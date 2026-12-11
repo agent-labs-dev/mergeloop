@@ -21,6 +21,8 @@ export const META = {
   trigger: "trigger",
   /** Results stored, each advancing it: the step reading them takes its wakeup only if none came since. */
   results: "results_generation",
+  /** The merges of stacks some layers of which are not yet confirmed merged or not: JSON. */
+  settling: "merges_settling",
 } as const;
 
 /**

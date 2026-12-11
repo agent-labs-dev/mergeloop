@@ -85,15 +85,7 @@
 // retry mark is a config error, and a retry mark's name is refused in any case. And: one screening
 // for every ask of a merge; a merge only into the trunk it was queued for, the review gate asked
 // again before an ask again; the screening's read of the PRs the last request before the merge.
-import {
-  Closing,
-  Hold,
-  Job,
-  Lane,
-  type PrNumber,
-  RepoConfig,
-  type RepoName,
-} from "@mergeloop/core";
+import { Closing, Hold, Job, Lane, PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import {
   Checks,
   GitHub,
@@ -101,7 +93,7 @@ import {
   type GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
-import { QueueStore, type RepoStore, type StoreError } from "@mergeloop/store";
+import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -567,7 +559,10 @@ export const readRepo = (
     const settings = parsed.success;
     const labels = RepoConfig.labels(settings);
     let snap = yield* gh.snapshot(repo, labels);
-    const merged = yield* (yield* QueueStore).mergedRecently(p.now);
+    const merged = [
+      ...(yield* (yield* QueueStore).mergedRecently(p.now)),
+      ...(yield* settlingLayers),
+    ];
     let moreToRequeue = false;
     if (tick) {
       const failed = snap.failed.filter((pr) => !merged.includes(pr.number));
@@ -892,13 +887,57 @@ const eject = (
   });
 
 /**
+ * What GitHub shows of a layer of a merged stack. Merged only when REST shows it merged at the
+ * head the PR read shows; not merged only when the PR read shows it open or closed and its pull
+ * ref is at that head, so REST's "not merged at it" is REST's "not merged". Any read that
+ * disagrees with another, as a PR read lagging behind a publish does, confirms neither.
+ */
+const confirmLayer = (
+  repo: RepoName,
+  n: PrNumber,
+): Effect.Effect<"merged" | "open" | "unconfirmed", GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const pr = yield* gh.pullRequest(repo, n);
+    if (Option.isSome(yield* gh.mergedAs(repo, n, pr.headRefOid))) return "merged";
+    if (pr.state === "MERGED") return "unconfirmed";
+    return (yield* gh.pullHead(repo, n)) === pr.headRefOid ? "open" : "unconfirmed";
+  });
+
+/**
+ * The merges of stacks with layers no step could yet confirm merged or not: kept until each is
+ * one or the other, and asked of again by each tick.
+ */
+const Settling = Schema.Array(
+  Schema.Struct({
+    trunk: Schema.String,
+    top: PrNumber,
+    sha: Schema.String,
+    prs: Schema.Array(PrNumber),
+    summaries: Schema.Array(Schema.Tuple([PrNumber, Lane.PrSummary])),
+  }),
+);
+type Settling = typeof Settling.Type;
+const SettlingJson = Schema.fromJsonString(Settling);
+const encodeSettling = Schema.encodeSync(SettlingJson);
+const decodeSettling = Schema.decodeUnknownSync(SettlingJson);
+
+const settlingMerges: Effect.Effect<Settling, StoreError, RepoStore> = Effect.map(
+  Effect.flatMap(RepoStore, (s) => s.meta(META.settling)),
+  (v) => (Option.isSome(v) && v.value !== "" ? decodeSettling(v.value) : []),
+);
+
+/** The layers of stacks whose merges are still settling: no read queues them meanwhile. */
+const settlingLayers: Effect.Effect<ReadonlyArray<PrNumber>, StoreError, RepoStore> = Effect.map(
+  settlingMerges,
+  (merges) => merges.flatMap((m) => m.prs),
+);
+
+/**
  * Rust's `merged`, with `exit_once`, for the merge of `top` as `sha`. A merge of a stack's top
  * proves nothing of a layer that left it meanwhile: each other PR of `recorded` is confirmed
- * merged first, and one that is not stays as it is, labelled, for the next read. The merged PRs'
- * labels come off before the step commits, as the Rust's before it saves, the failed label too,
- * which an ejection half written and overtaken may have left: a merged PR carries none. Their
- * comments go after the commit. The queue remembers each merge for `MERGED_FOR`, for the reads
- * that still show it open.
+ * merged first, and one confirmed not merged stays as it is, labelled. One confirmed neither way
+ * is kept with the merge in `META.settling`, for the tick to ask of again: never dropped.
  */
 const merged = (
   repo: RepoName,
@@ -911,16 +950,77 @@ const merged = (
   sha: string,
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const gh = yield* GitHub;
     const prs: Array<PrNumber> = [];
+    const unconfirmed: Array<PrNumber> = [];
     for (const n of recorded) {
-      if (n === top) {
-        prs.push(n);
-        continue;
-      }
-      const current = yield* gh.pullRequest(repo, n);
-      if (Option.isSome(yield* gh.mergedAs(repo, n, current.headRefOid))) prs.push(n);
+      const confirmed = n === top ? "merged" : yield* confirmLayer(repo, n);
+      if (confirmed === "merged") prs.push(n);
+      if (confirmed === "unconfirmed") unconfirmed.push(n);
     }
+    yield* finalize(repo, p, summaries, trunk, settings, prs, sha);
+    if (unconfirmed.length > 0) {
+      const settling = yield* settlingMerges;
+      const record = {
+        trunk,
+        top,
+        sha,
+        prs: unconfirmed,
+        summaries: unconfirmed.map((n) => [n, summaries.get(n) ?? Lane.emptyPrSummary] as const),
+      };
+      p.setMeta(META.settling, encodeSettling([...settling, record]));
+    }
+  });
+
+/**
+ * The tick's part of `merged`: each layer still settling is asked of again, finalized once
+ * confirmed merged, let go once confirmed not merged, and kept while neither.
+ */
+const settle = (
+  repo: RepoName,
+  p: Pending,
+  settings: RepoConfig.RepoSettings,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const settling = yield* settlingMerges;
+    if (settling.length === 0) return;
+    const kept: Array<Settling[number]> = [];
+    for (const m of settling) {
+      const prs: Array<PrNumber> = [];
+      const unconfirmed: Array<PrNumber> = [];
+      for (const n of m.prs) {
+        const confirmed = yield* confirmLayer(repo, n);
+        if (confirmed === "merged") prs.push(n);
+        if (confirmed === "unconfirmed") unconfirmed.push(n);
+      }
+      yield* finalize(repo, p, new Map(m.summaries), m.trunk, settings, prs, m.sha);
+      if (unconfirmed.length > 0) {
+        kept.push({
+          ...m,
+          prs: unconfirmed,
+          summaries: m.summaries.filter(([n]) => unconfirmed.includes(n)),
+        });
+      }
+    }
+    p.setMeta(META.settling, kept.length === 0 ? "" : encodeSettling(kept));
+  });
+
+/**
+ * The exits of `prs`, confirmed merged in the merge `sha`. Their labels come off before the step
+ * commits, as the Rust's before it saves, the failed label too, which an ejection half written and
+ * overtaken may have left: a merged PR carries none. Their comments go after the commit. The queue
+ * remembers each merge for `MERGED_FOR`, for the reads that still show it open.
+ */
+const finalize = (
+  repo: RepoName,
+  p: Pending,
+  summaries: Summaries,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  prs: ReadonlyArray<PrNumber>,
+  sha: string,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
     for (const n of prs) {
       p.rememberMerged(n, p.now + ms(MERGED_FOR));
       if (yield* p.hasLeft(n)) {
@@ -993,6 +1093,7 @@ export const tickStep = (
       yield* repoPart.commit(Option.some(due));
       return [];
     }
+    yield* settle(repo, repoPart, found.value.settings);
     yield* repoPart.commit(Option.none());
     const read = found.value;
     const failures: Array<readonly [string, LoopError]> = [];

@@ -28,7 +28,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
-import { type Fake, Hung, type Intercept } from "./FakeGitHub.ts";
+import { type Fake, Hung, type Intercept, TRIGGER } from "./FakeGitHub.ts";
 import { Scripted } from "./Scripted.ts";
 
 export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -319,6 +319,7 @@ export class Run {
   tick() {
     const self = this;
     return Effect.gen(function* () {
+      yield* self.forksLabeled();
       const queue = yield* Queue;
       const q = yield* QueueStore;
       const store = yield* RepoStore;
@@ -483,6 +484,7 @@ export class Run {
     const self = this;
     const finished = Effect.isEffect(done) ? done : Effect.sync(done);
     return Effect.gen(function* () {
+      yield* self.forksLabeled();
       const queue = yield* Queue;
       for (let i = 0; i < limit; i++) {
         if (yield* finished) return;
@@ -571,7 +573,69 @@ export class Run {
 
   /** A webhook: something changed on GitHub. */
   webhook() {
-    return Effect.flatMap(Queue, (queue) => this.entry(queue.wake));
+    return Effect.andThen(
+      this.forksLabeled(),
+      Effect.flatMap(Queue, (queue) => this.entry(queue.wake)),
+    );
+  }
+
+  /**
+   * A run whose fork PRs are queued as GitHub queues them with webhooks: on, and at its start,
+   * the `labeled` delivery of each fork PR carrying the trigger, at its head and labelling's time.
+   * For tests of what a queued fork does; a fork is never queued without webhooks.
+   */
+  withForksLabeled(): Run {
+    this.config = { ...this.config, webhooks: true };
+    this.forksToDeliver = true;
+    return this;
+  }
+  private forksToDeliver = false;
+  private forksLabeled() {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.forksToDeliver) return;
+      self.forksToDeliver = false;
+      for (const pr of self.gh.state.sortedPrs()) {
+        if (!pr.isCrossRepository || !pr.labels.includes(TRIGGER)) continue;
+        yield* self.labeled(pr.number, self.gh.state.head(pr.number));
+      }
+    });
+  }
+
+  /**
+   * When `label` last changed on PR `pr` as `kind`, as its timeline shows it: the time a delivery
+   * of that change carries. A test that delivers late takes it when the change is made.
+   */
+  labelTime(pr: PrNumber, kind: "labeled" | "unlabeled", label: string = TRIGGER) {
+    return Effect.map(
+      Clock.currentTimeMillis,
+      (now) => this.gh.state.labelTime(pr, label, kind) ?? Math.floor(now / 1000) * 1000,
+    );
+  }
+
+  /** GitHub's `label` webhook: a repo admin renamed `names[0]` to `names[1]`, or deleted it. */
+  labelChanged(names: ReadonlyArray<string>) {
+    return Effect.flatMap(Queue, (queue) => this.entry(queue.labelChanged(names)));
+  }
+
+  /** GitHub's `unlabeled` webhook: `label` came off PR `pr`, at `at`, by default its last time. */
+  unlabeled(pr: PrNumber, label: string = TRIGGER, at?: number) {
+    const self = this;
+    return Effect.gen(function* () {
+      const when = at ?? (yield* self.labelTime(pr, "unlabeled", label));
+      const queue = yield* Queue;
+      yield* self.entry(queue.unlabeled(pr, label, when));
+    });
+  }
+
+  /** GitHub's `labeled` webhook: `label` went on PR `pr` at `head`, at `at`, by default its last time. */
+  labeled(pr: PrNumber, head: string, label: string = TRIGGER, at?: number) {
+    const self = this;
+    return Effect.gen(function* () {
+      const when = at ?? (yield* self.labelTime(pr, "labeled", label));
+      const queue = yield* Queue;
+      yield* self.entry(queue.labeled(pr, label, head, when));
+    });
   }
 
   /**

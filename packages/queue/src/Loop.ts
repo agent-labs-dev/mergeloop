@@ -27,15 +27,69 @@
 // entry as it was, or does not join, and every pick of a lane's entries passes it over for that
 // tick (`setAside`); nothing is stored, and the next tick decides again from what GitHub shows.
 //
-// Until rewrite/ts-queue-15-forks, a unit with a PR from a fork is refused wherever the loop would
-// act on it (`handles`): at its join, as a lane's entry, at each step of its job, and in a merge's
-// resumption, poll and screening. The refusal fails the step loudly (`NotPorted`) before any write
-// to GitHub or request of the sandbox, at most its PRs read to tell its kind, so it is never
-// queued, written to, nor merged, whatever state put it there. A stack with a fork layer gets no
-// labels (`labelLayers`).
+// A fork PR merges only at a head a maintainer labeled, or one the queue published from it, and
+// only while that labelling still stands on GitHub. How:
+// - The pin: the `labeled` webhook records the head and the time of the labelling
+//   (`Queue.labeled`); a fork's head is its pull ref. Without webhooks no fork is queued, runs or
+//   merges, and the PR is told webhooks are needed. Every decision about a fork reads its pin
+//   through `forkLabelling`: its join, each step of its job, and the screening of its merge.
+// - Whether the pin stands is asked of the PR's timeline, read with the PR (`pinStanding`): the
+//   trigger's last event is a labelling from `LABEL_TIME_LATE` before to `LABEL_TIME_EARLY` after
+//   the pin's time, no other event of the trigger falls in that window, after it, or in the
+//   `LABEL_QUIET` before it, and the read did not cut its history off (`TIMELINE_EVENTS`).
+// - A read that finds no pin waits `PIN_WAIT` from the first read that waited (`fork_waits`, the
+//   one thing forks store), and a read behind the labelling (`lags`) is waited for the same way; a
+//   queued fork keeps its place meanwhile. A fork pushed to is dropped, its labels off as an
+//   ejection's. It is never batched, fixed, run with an agent, or queued again by a push.
+// - A label renamed or deleted leaves no pin of its names standing (`Queue.labelChanged`), and a
+//   `labeled` delivery of those names from before the change pins nothing: each name keeps the
+//   change's time, `LABEL_QUIET` on, in the repo's meta (`labelChangedKey`). Deliveries are
+//   ordered by their labelling's time: an older one never replaces a newer pin, nor clears one.
+//   Clearing rows is housekeeping; a row nobody cleared merges nothing.
+// - Every ask of a merge goes through `askMerge`, which asks `mayMerge` first: each PR open,
+//   labeled and on no hold; the unit the shape it was; merging into the trunk it was queued,
+//   rebased and checked for; its top at the head; no review holding it; a fork's head one its
+//   entry holds and its pin standing. The read of the PRs that says all this is the last request
+//   before the ask. There is no other call to merge.
+// - A fork's cost to the queue is counted: each job it starts and each rebase, 1 each, at most
+//   `FORK_SPEND` (16) a labelling, in `job_errors` under `FORK_FAILURES` (`since` the labelling's
+//   time, `spent` the count). A new labelling or a merge clears it, and so does a day after the
+//   labelling once the PR is unlabeled. Nothing counted happens past the bound: the start, or the
+//   rebase, that would pass it ejects the fork. A failure on the trunk's clock gives back what its
+//   run spent, once, and an ejection GitHub fails is tried again as one. A healthy run spends 2,
+//   or 3 when the trunk moves once.
+//
+// Assumed of GitHub, with the constants they set: a `labeled` delivery's `pull_request.updated_at`
+// is within `LABEL_TIME_LATE` (2s) after and `LABEL_TIME_EARLY` (1s) before its labelling's
+// `createdAt`, and never more than `LABEL_QUIET` (30s) after it; GraphQL's `timelineItems(last:
+// 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT])` lists the label events in order, read with the
+// PR as freshly as its labels; a rename or a delete of a label sends a `label` delivery; a fork's
+// pull ref shows a push within `PULL_REF_WAIT` (30s); the host's clock keeps GitHub's time. A
+// checklist kept with the operators verifies these before forks are switched on.
+//
+// What fails closed, and what the PR is told:
+// - A pin that does not stand, or a read that has not caught up by `PIN_WAIT`: the fork is dropped
+//   as unpinned, its labels off, with a comment saying what MergeLoop could not tell.
+// - A labelling inside the quiet after its label came off, or a timeline it cannot tell apart
+//   (`ambiguous`): dropped at once, told to wait 30 seconds and add the label again.
+// - A queued fork whose labelling no longer stands, or whose head is not one its entry holds:
+//   leaves as unpinned, its job stops, and a resumed merge is not asked.
+// - A fork past `FORK_SPEND`: ejected, `failed` on it, with a comment saying its jobs and rebases
+//   reached the bound for its labelling.
+// - Webhooks off: no fork joins, and the PR is told webhooks are needed.
+// - At cutover, forks queued by the Rust are not carried, as its pins have no time of labelling: a
+//   fork still labeled is dropped after `PIN_WAIT` with a comment asking for the label again, and
+//   joins as usual once webhooks are live. A lane entry carried with no heads leaves the same way.
+//
+// The server keeps `Queue.labeled`'s contract: every fork PR's `labeled` and `unlabeled` delivery,
+// each with its payload's `pull_request.updated_at`; every `label` delivery that renames or deletes
+// a label to `Queue.labelChanged` (`edited`: `changes.name.from` and `label.name`; `deleted`:
+// `label.name`); the table never written otherwise.
 //
 // A unit whose label write GitHub refuses in a sync is set aside for the tick, as one the read
-// left. A running PR that becomes a stack's layer restarts.
+// left. A stack with a PR from a fork reaching a job, a job's step or a merge's screening is a
+// defect that fails the step: the sync ejects such a stack or sets it aside, and no guard acts on
+// one quietly. A running PR that becomes a stack's layer restarts.
 //
 // Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
 // comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
@@ -69,6 +123,8 @@
 //   joined on its own, so when it merges no merged exit is recorded (`stacksEdgeCases.test.ts`).
 // - A stack half labeled, then a person takes the label off the layer they labeled, is
 //   labeled again whole and merges: its entry never saved which layers were labeled.
+// - A fork layer stacked on a queued stack leaves twice in its history, ejected and
+//   dequeued (`stacksEdgeCases.test.ts`).
 // - A stack's ejection GitHub refuses after one layer lost the trigger reads, on the step tried
 //   again, as a person taking the stack out: it leaves cancelled, `failed` on every layer and its
 //   retry mark kept, as the Rust's does (`stacks.test.ts`, a `fails` test). So does an eviction
@@ -84,12 +140,27 @@
 // ejection decided without a read of the PR reads it first; a cancel writes no label a PR lacks; a
 // re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick; a stack
 // gets the trigger on every layer before any loses a stale `failed`; a stack layer's exit keeps the
-// summary its entry saved, where the Rust's kept the tick's read. Differs from the Rust on purpose:
-// a merge asked again after a refused method is screened again; a refused label write in a sync
-// sets the unit aside; a running PR that becomes a stack's layer restarts; a trigger named as a
-// retry mark is a config error, and a retry mark's name is refused in any case. And: one screening
-// for every ask of a merge; a merge only into the trunk it was queued for, the review gate asked
-// again before an ask again; the screening's read of the PRs the last request before the merge.
+// summary its entry saved, where the Rust's kept the tick's read. For a fork: the wait for its pin
+// is stored, where the Rust's restarted with the process; a drop GitHub refuses records nothing and
+// its wait goes on, where the Rust's recorded the drop and waited afresh; a fork's drop or ejection
+// is a tick's to write, never the read while a job runs; a label named as a retry mark is no pin; a
+// fork drop takes its priority label off before the trigger. Differs from the Rust on purpose: a
+// pin stands only while the PR's timeline shows its labelling last, asked at the join, each sync,
+// each job step and every ask of a merge; deliveries are ordered by their labelling's time; a
+// queued fork whose pin no longer stands leaves, its job stops, and a resumed merge is not asked; a
+// merge asked again after a refused method is screened again; a fork's checks are its published
+// head's, its pull ref given `PULL_REF_WAIT`; a fork's jobs and rebases bounded by `FORK_SPEND` a
+// labelling, however they end; a refused label write in a sync sets the unit aside; a running PR
+// that becomes a stack's layer restarts; only the trigger's pins are kept, and a trigger named as a
+// retry mark is a config error. And: one screening for every ask of a merge; the tie's window and
+// its fail-closed ambiguity; an outage on the trunk's clock, spending nothing of a fork's; a pull
+// ref not showing the queue's push, or a head put back, fails the job; a fork's spend kept across
+// trunks; a retry mark's name refused in any case. And: a merge only into the trunk it was queued
+// for, the review gate asked again before an ask again; no fork without webhooks; an entry with no
+// head leaves; a fork's spend keyed by its PR and its labelling; a lagging read waited for in the
+// job, never by an ejection's read; a renamed or deleted label's pins cleared, and its old
+// deliveries refused; the quiet before a labelling, and a labelling inside it dropped at once with
+// what to do; the screening's read of the PRs the last request before the merge.
 import { Closing, Hold, Job, Lane, PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import {
   Checks,
@@ -98,7 +169,7 @@ import {
   type GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
-import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -191,6 +262,17 @@ export class QueueFailed extends Schema.TaggedError<QueueFailed>()("QueueFailed"
   reason: Schema.String,
 }) {}
 
+/**
+ * A fork's job failed on the fork's side: the push to its fork refused, its pull ref
+ * not showing the queue's push, a head the queue rebased put back, the PR retargeted or restacked
+ * while it ran. Its job runs again at the next poll, and what it spent stays spent (`FORK_SPEND`).
+ * A sandbox's own failure inside a fork's job cannot be told from a refused push by what the job
+ * reports: it is one too.
+ */
+export class ForkRefused extends Schema.TaggedError<ForkRefused>()("ForkRefused", {
+  reason: Schema.String,
+}) {}
+
 /** A sandbox job failed, as the Rust's `Sandbox` methods fail with an error. */
 export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   reason: Schema.String,
@@ -223,6 +305,7 @@ export type LoopError =
   | QueueFailed
   | MergeTimedOut
   | JobFailed
+  | ForkRefused
   | SandboxError;
 
 export type LoopEnv =
@@ -261,6 +344,8 @@ export const describe = (e: LoopError): string => {
       return `GitHub's merge of #${e.top} was still pending after ${Duration.toMinutes(MERGE_PENDING_FOR)} minutes`;
     case "JobFailed":
       return e.reason;
+    case "ForkRefused":
+      return e.reason;
     case "SandboxError":
       return e.reason;
   }
@@ -294,36 +379,9 @@ const top = (u: Unit): PullRequest.PullRequest => {
   return pr;
 };
 const unitPrs = (u: Unit): Array<PrNumber> => u.layers.map((pr) => pr.number);
-/** A unit with a PR from a fork. */
+const isFork = (u: Unit): boolean => !u.stacked && top(u).isCrossRepository;
+/** A unit with a PR from a fork: a fork, or a stack with a fork layer, which the sync ejects. */
 const hasFork = (u: Unit): boolean => u.layers.some((pr) => pr.isCrossRepository);
-
-/** What kind of unit a step would act on: a stack, and whether it has a PR from a fork. */
-interface Kind {
-  readonly stacked: boolean;
-  readonly fork: boolean;
-}
-
-const kindOf = (u: Unit): Kind => ({ stacked: u.stacked, fork: hasFork(u) });
-
-/** A lane entry's kind, as it saved it: a stack's layers, a fork's heads. */
-const entryKind = (e: Lane.Entry): Kind => ({
-  stacked: e.layers.length > 0,
-  fork: e.heads.length > 0,
-});
-
-/**
- * Whether this layer acts on a unit of `kind`, asked before any request a step makes for it.
- * rewrite/ts-queue-15-forks replaces this: until then a unit with a PR from a fork is refused,
- * never acted on.
- */
-/** A job's unit's kind, as its run saved it. */
-const runKind = (run: JobRun): Kind => ({
-  stacked: run.unit.stacked,
-  fork: run.unit.layers.some((l) => l.isCrossRepository),
-});
-
-const handles = (kind: Kind, where: string): Effect.Effect<void, NotPorted> =>
-  kind.fork ? Effect.fail(new NotPorted({ feature: "forks", where })) : Effect.void;
 const unitHasLabel = (u: Unit, label: string): boolean =>
   u.layers.every((pr) => PullRequest.hasLabel(pr, label));
 const unitHold = (u: Unit): Option.Option<Hold.Hold> => {
@@ -583,6 +641,29 @@ export const readRepo = (
     }
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
     const lanes = yield* p.allLanes;
+    // A fork PR labeled again waits afresh for its pin.
+    p.keepForkWaits(labeled.map((pr) => pr.number));
+    // Housekeeping only: whether a pin stands is asked of the PR's timeline. The table holds the
+    // trigger's pins, and a pin of a PR not labeled goes a day after its labelling.
+    const store = yield* RepoStore;
+    if (!Option.contains(yield* store.meta(META.trigger), labels.trigger)) {
+      p.setMeta(META.trigger, labels.trigger);
+    }
+    const shown = snap.labeled.map((pr) => pr.number);
+    for (const pin of yield* store.labelRows) {
+      // Retry marks share the table under their own names: never swept as pins.
+      if (RepoConfig.isRetryMark(pin.label)) continue;
+      // A head saved without its labelling's time is no pin: it goes once its PR is unlabeled.
+      const old =
+        !shown.includes(pin.pr) &&
+        Option.match(pin.at, { onNone: () => true, onSome: (at) => p.now - at >= ms(KEEP_FOR) });
+      if (pin.label !== labels.trigger || old) p.clearLabelHead(pin.pr, pin.label);
+    }
+    // So is a fork's count of failures: kept while it is labeled, its count for good.
+    for (const failing of yield* (yield* QueueStore).failingUnder(FORK_FAILURES)) {
+      const old = !shown.includes(failing.pr) && p.now - failing.since >= ms(KEEP_FOR);
+      if (old) p.clearFailing(FORK_FAILURES, failing.pr);
+    }
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
     const all = yield* units(repo, labeled);
@@ -641,17 +722,6 @@ const requeue = (
       last = pr.number;
       const done = yield* Effect.result(
         Effect.gen(function* () {
-          // The unit is refused, not the PR alone: a stack's layers are read for a fork.
-          if (Option.isSome(pr.stack)) {
-            const layers = yield* Effect.forEach(
-              yield* gh.stackLayers(repo, pr.stack.value.number),
-              (n) => gh.pullRequest(repo, n),
-            );
-            yield* handles(
-              { stacked: true, fork: layers.some((l) => l.isCrossRepository) },
-              "a re-queue",
-            );
-          }
           const head = yield* prHead(repo, pr);
           // What it needs is the rules of the branch it merges into: a stacked layer's own base is
           // the branch of the layer below, which has none of its own. Differs from the Rust on
@@ -664,9 +734,7 @@ const requeue = (
         }),
       );
       if (Result.isFailure(done)) {
-        if (done.failure._tag === "GitHubRateLimited" || done.failure._tag === "NotPorted") {
-          return yield* done.failure;
-        }
+        if (done.failure._tag === "GitHubRateLimited") return yield* done.failure;
         yield* Effect.logWarning("could not queue a failed PR again", pr.number, done.failure);
         continue;
       }
@@ -790,11 +858,6 @@ const exitLeft = (
     for (const n of prs) {
       if (yield* p.hasLeft(n)) continue;
       const pr = yield* gh.pullRequest(repo, n);
-      // An entry cannot say its unit is no fork: one carried over from before has no heads.
-      yield* handles(
-        { stacked: Option.isSome(pr.stack), fork: pr.isCrossRepository },
-        "a lane's entry, leaving",
-      );
       if (pr.state === "MERGED") {
         p.rememberMerged(n, p.now + ms(MERGED_FOR));
         const sha = yield* gh.mergedAs(repo, n, pr.headRefOid);
@@ -871,6 +934,7 @@ const eject = (
   prs: ReadonlyArray<readonly [PrNumber, Option.Option<string>, boolean]>,
   why: string,
   reason: string,
+  forked = false,
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
@@ -890,9 +954,326 @@ const eject = (
       p.clearLabelHead(n, labels.trigger);
     }
     for (const [n, head] of prs) {
-      comment(p, n, `${why}\n\nAdd \`${labels.trigger}\` again to retry.`);
+      const again = forked
+        ? forkAgain(labels.trigger, "to retry")
+        : `Add \`${labels.trigger}\` again to retry.`;
+      comment(p, n, `${why}\n\n${again}`);
       exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
     }
+  });
+
+// Fork PRs: Rust's `fork_pin`, `drop_fork` and `fork_block`.
+
+/** Rust's `Pin`: what the queue does with a fork PR's head, as its pull ref shows it. */
+type Pin =
+  /** In the lane, at a head it may merge. */
+  | { readonly kind: "keep" }
+  /** Joins the lane at `head`, the one its label went on at. */
+  | { readonly kind: "join"; readonly head: string }
+  /** Not yet in the lane: its pin has not come, or the pull ref does not show it yet. */
+  | { readonly kind: "wait" }
+  /** Leaves the queue. */
+  | { readonly kind: "drop"; readonly drop: string; readonly why: string };
+
+/**
+ * Rust's `fork_pin`: what a fork PR's author pushed after a maintainer queued it, nobody queued.
+ * The queue merges only the head the label went on at, and the heads it published itself. The pin
+ * comes from the `labeled` webhook; without webhooks no fork is queued. Rust's
+ * `Unpinned` is the stored wait: it starts at the first read that waits, and ends when the PR joins
+ * or is dropped, or a read finds the PR no longer labeled (`readRepo`).
+ */
+const forkPin = (
+  lane: Lane.Lane,
+  pr: PullRequest.PullRequest,
+  trigger: string,
+  p: Pending,
+): Effect.Effect<Pin, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const head = pr.headRefOid;
+    const entry = lane.entries.find((e) => e.number === pr.number);
+    const row = yield* forkLabelling(pr.number, trigger, p);
+    if (row === "no-webhooks") return unpinned("no-webhooks");
+    const standing = pinStanding(row, pr, trigger);
+    if (entry !== undefined) {
+      // An entry with no head was queued before forks were pinned: no head of it is known queued.
+      if (entry.heads.length === 0) return unpinned("none");
+      // A read that has yet to show the labelling keeps the entry; the job asks again.
+      if (!pinnedAt(row, entry)) return unpinned("gone");
+      if (standing === "gone" || standing === "ambiguous" || standing === "unreadable") {
+        return unpinned(standing);
+      }
+      if (entry.heads.includes(head)) return { kind: "keep" } as const;
+      return {
+        kind: "drop",
+        drop: "pushed",
+        why: "new commits were pushed to it after it was queued",
+      } as const;
+    }
+    const pin =
+      standing === "stands" && Option.isSome(row) ? Option.some(row.value.head) : Option.none();
+    if (Option.contains(pin, head)) {
+      p.endForkWait(pr.number);
+      return { kind: "join", head } as const;
+    }
+    // A labelling the timeline shows too close after another, or past what it lists, or among
+    // items it cannot tell, stays so: no later read mends it, so nothing is waited for.
+    if (standing === "ambiguous" || standing === "unreadable") return unpinned(standing);
+    // The webhook may come after the poll, the timeline lag the label, and the pull ref the push.
+    const since = yield* p.forkWait(pr.number);
+    if (Option.isNone(since)) p.startForkWait(pr.number, p.now);
+    const waited = Option.match(since, { onNone: () => 0, onSome: (t) => p.now - t });
+    if (waited < ms(PIN_WAIT)) return { kind: "wait" } as const;
+    // The wait ends with the drop, once GitHub took its labels: it says what was wrong.
+    if (Option.isSome(pin)) {
+      return {
+        kind: "drop",
+        drop: "pushed",
+        why: "new commits were pushed to it after its label went on",
+      } as const;
+    }
+    return unpinned(Option.isNone(row) ? "none" : standing === "stands" ? "gone" : standing);
+  });
+
+/**
+ * How far apart a `labeled` delivery's time, its payload's `pull_request.updated_at`, and its
+ * labelling's `createdAt` on the PR's timeline may be. Assumed of GitHub, to be set by the live
+ * checks under "at cutover": `updated_at` is written in the same request as the label, so at most
+ * `LABEL_TIME_LATE` after the event (two writes across a second's boundary, another change to the
+ * PR before the payload is built), and at most `LABEL_TIME_EARLY` before it (the two writes in the
+ * other order across a boundary). A delivery outside them is never matched to its labelling: the
+ * fork fails closed.
+ */
+export const LABEL_TIME_LATE = Duration.seconds(2);
+export const LABEL_TIME_EARLY = Duration.seconds(1);
+/**
+ * How long before a pin's labelling the trigger must have had no other event on the PR. A pin
+ * stands only then: so a delivery whose time runs up to this late, past `LABEL_TIME_LATE`, is never
+ * matched to a later labelling, as a relabel's unlabelling falls inside it. Only liveness rests on
+ * `LABEL_TIME_LATE`; safety rests on no delivery running later than this. A maintainer who puts
+ * the label back within it of taking it off, or of MergeLoop taking it off, is told to wait.
+ */
+export const LABEL_QUIET = Duration.seconds(30);
+/**
+ * How many label events the read of a PR returns, of every label, newest last: GraphQL's
+ * `timelineItems(last: 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT])`. A read with this many
+ * may have lost older ones: what it no longer shows is never taken for absent.
+ */
+export const TIMELINE_EVENTS = 20;
+
+/** Whether the read's timeline may have cut off events of any label at or after `since`. */
+const cutOff = (pr: PullRequest.PullRequest, since: number): boolean => {
+  const [oldest] = pr.labelEvents;
+  return (
+    pr.labelEvents.length >= TIMELINE_EVENTS &&
+    oldest !== undefined &&
+    (oldest.kind === "unreadable" || oldest.at >= since)
+  );
+};
+
+/** A label event the read could tell: of a named label, at a time. */
+type Told = Exclude<PullRequest.LabelEvent, { readonly kind: "unreadable" }>;
+
+/**
+ * Whether a pin stands, asked of the PR's timeline as read. GitHub cannot put on a label that is
+ * on, so a second labelling always follows an unlabelling: a pin stands when the label's last
+ * event is a labelling within the window of the pin's time (`LABEL_TIME_LATE` before it to
+ * `LABEL_TIME_EARLY` after), no other event of the label falls in that window or after, and the
+ * read has not cut off events from the window's start.
+ * - `stands`: so.
+ * - `lags`: the read shows nothing of the label from the window's start on, as a read behind the
+ *   delivery does: a fork waits for it, a queued one keeps its place, and no merge is asked.
+ * - `gone`: no pin, or the label taken off, or put on again, after the window.
+ * - `ambiguous`: another event of the label inside the window, two deliveries of one time at two
+ *   heads, or a read cut off inside it: it cannot tell which labelling the pin is of.
+ * - `unreadable`: the timeline as read has an item it cannot tell (`LabelEvent`'s `unreadable`),
+ *   which may be any label's event at any time: no pin stands while it shows.
+ */
+const pinStanding = (
+  row: Option.Option<{ readonly head: string; readonly at: number }>,
+  pr: PullRequest.PullRequest,
+  label: string,
+): Standing => {
+  if (Option.isNone(row)) return "gone";
+  if (row.value.head === "") return "ambiguous";
+  if (pr.labelEvents.some((e) => e.kind === "unreadable")) return "unreadable";
+  const at = row.value.at;
+  const from = at - ms(LABEL_TIME_LATE);
+  const until = at + ms(LABEL_TIME_EARLY);
+  const events = pr.labelEvents.filter(
+    (e): e is Told => e.kind !== "unreadable" && e.label === label,
+  );
+  const last = events.at(-1);
+  if (last === undefined || last.at < from) return cutOff(pr, from) ? "ambiguous" : "lags";
+  if (last.at > until || last.kind !== "labeled") return "gone";
+  const prev = events.at(-2);
+  const lo = Math.min(last.at, at) - ms(LABEL_QUIET);
+  if (prev !== undefined && prev.at >= lo) return "ambiguous";
+  if (cutOff(pr, lo)) return "ambiguous";
+  return "stands";
+};
+
+type Standing = "stands" | "lags" | "gone" | "ambiguous" | "unreadable";
+
+/** Whether the pin is the head the entry joined at. */
+const pinnedAt = (
+  row: Option.Option<{ readonly head: string; readonly at: number }>,
+  entry: Lane.Entry,
+): boolean => {
+  const [joined] = entry.heads;
+  return joined !== undefined && Option.exists(row, (r) => r.head === joined);
+};
+
+/**
+ * Whether a queued fork may merge now: its pin is the head it joined at, and the timeline of
+ * `pr` as just read says that labelling is the last thing that happened to the label. `None`
+ * when it may; else why not, for its drop.
+ */
+const pinRefusal = (
+  entry: Lane.Entry,
+  pr: PullRequest.PullRequest,
+  trigger: string,
+  p: Pending,
+): Effect.Effect<Option.Option<Unpinned>, LoopError, LoopEnv> =>
+  Effect.map(forkLabelling(entry.number, trigger, p), (row) => {
+    if (row === "no-webhooks") return Option.some<Unpinned>("no-webhooks");
+    if (Option.isNone(row)) return Option.some<Unpinned>("none");
+    if (!pinnedAt(row, entry)) return Option.some<Unpinned>("gone");
+    const standing = pinStanding(row, pr, trigger);
+    return standing === "stands" ? Option.none() : Option.some(standing);
+  });
+
+/** Why a fork has no pin that stands. */
+type Unpinned = Standing | "none" | "no-webhooks";
+
+/**
+ * A fork PR's pin, as every decision about a fork reads it: its join, each step of its job, and
+ * the screening of its merge. Only a delivery says which head a maintainer labeled, so without
+ * webhooks there is none, and no fork is queued, runs or merges.
+ */
+const forkLabelling = (
+  pr: PrNumber,
+  trigger: string,
+  p: Pending,
+): Effect.Effect<
+  Option.Option<{ readonly head: string; readonly at: number }> | "no-webhooks",
+  LoopError,
+  LoopEnv
+> =>
+  Effect.gen(function* () {
+    if (!(yield* QueueConfig).webhooks) return "no-webhooks" as const;
+    // A head saved without its labelling's time, as a server that does not keep it saves one, is
+    // no pin: the fork waits for a delivery that says when, as for none.
+    return Option.flatMap(yield* p.labelling(pr, trigger), (r) =>
+      Option.map(r.at, (at) => ({ head: r.head, at })),
+    );
+  });
+
+/** Why a fork without a pin that stands leaves, as what MergeLoop found. */
+const unpinnedWhy = (why: Unpinned): string => {
+  switch (why) {
+    case "no-webhooks":
+      return "MergeLoop queues a PR from a fork only when GitHub sends it webhooks, which say which commits its label went on at; this MergeLoop receives none";
+    case "none":
+      return "GitHub sent no webhook for its label, so MergeLoop cannot tell which commits were queued";
+    case "ambiguous":
+      return `GitHub's record of its label shows another change to the label within ${Duration.toSeconds(LABEL_QUIET)} seconds before it went on, or more label changes than MergeLoop reads, so MergeLoop cannot tell which commits were queued`;
+    case "unreadable":
+      return "GitHub's record of its labels has an entry MergeLoop cannot read, as a deleted label may leave, so MergeLoop cannot tell which commits were queued";
+    case "lags":
+      return "GitHub has not yet shown the labelling MergeLoop recorded for it, so MergeLoop cannot tell which commits were queued";
+    case "gone":
+    case "stands":
+      return "its label was taken off, or put on again, since the head MergeLoop recorded for it, so MergeLoop cannot tell which commits were queued";
+  }
+};
+
+const unpinned = (why: Unpinned) =>
+  ({ kind: "drop", drop: "unpinned", why: unpinnedWhy(why) }) as const;
+
+/**
+ * Rust's `drop_fork`: takes a fork PR out of the queue, for a maintainer to queue it as it is now.
+ * The labels are written first, before the step commits: a refusal fails it (`LabelsRefused`)
+ * with nothing recorded, and the PR's wait for its pin, if it had one, goes on. The Rust recorded
+ * the drop before its labels, and had forgotten the wait: a refusal there recorded a drop that
+ * did not happen, and the PR waited `PIN_WAIT` afresh.
+ */
+const dropFork = (
+  repo: RepoName,
+  p: Pending,
+  settings: RepoConfig.RepoSettings,
+  n: PrNumber,
+  kind: string,
+  why: string,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const labels = RepoConfig.labels(settings);
+    // The priority label first: a stop between the two leaves the PR queued, for the next tick to
+    // drop again, never out of the queue still carrying it. The Rust's took the trigger off first.
+    yield* labelWrites(gh.removeLabel(repo, n, labels.priority));
+    yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
+    p.record(n, kind, why);
+    p.endForkWait(n);
+    p.clearLabelHead(n, labels.trigger);
+    comment(
+      p,
+      n,
+      `Dequeued: ${why}. MergeLoop merges a PR from a fork only as it was when its label went on. ${forkAgain(labels.trigger, "to queue it as it is now")}`,
+    );
+  });
+
+/**
+ * What a fork's comment asks of a maintainer: the label again, no sooner than `LABEL_QUIET` after
+ * it came off, as one sooner is a labelling MergeLoop cannot tell from the one before.
+ */
+const forkAgain = (trigger: string, what: string): string =>
+  `Wait ${Duration.toSeconds(LABEL_QUIET)} seconds after its label came off, then add \`${trigger}\` again ${what}: MergeLoop cannot tell a labelling sooner than that from the one before.`;
+
+/** Rust's `Block`: what stops the queue from taking a fork PR on. */
+type Block =
+  /** A maintainer, or the author, can lift it without a push. */
+  | { readonly kind: "hold"; readonly hold: Hold.Hold }
+  /** Only the author's push can mend it, which drops the PR from the queue anyway. */
+  | { readonly kind: "eject"; readonly why: string };
+
+/**
+ * Rust's `fork_block`: why the queue cannot take fork PR `pr` on now, onto `trunk` at `trunkSha`.
+ * A PR already on the trunk, or that merges as it is, needs nothing pushed to its fork.
+ */
+const forkBlock = (
+  repo: RepoName,
+  trunk: string,
+  trunkSha: string,
+  pr: PullRequest.PullRequest,
+): Effect.Effect<Option.Option<Block>, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    if (yield* gh.awaitingApproval(repo, pr.headRefOid)) {
+      return Option.some<Block>({ kind: "hold", hold: { kind: "workflow_approval" } });
+    }
+    if (!(yield* gh.behind(repo, trunkSha, pr.headRefOid))) return Option.none();
+    if (yield* greenAndClean(repo, trunk, pr)) return Option.none();
+    const rebaseIt = `rebase it onto \`${trunk}\` yourself`;
+    const eject = (why: string) => Option.some<Block>({ kind: "eject", why });
+    if (Option.isNone(pr.headRepository)) {
+      return eject(
+        `it is behind \`${trunk}\`, and its fork is gone, so MergeLoop cannot push a rebase`,
+      );
+    }
+    if (pr.headRepository.value.owner.kind === "Organization") {
+      return eject(
+        `it is behind \`${trunk}\`, and MergeLoop cannot push to a fork that an organization owns: ${rebaseIt}`,
+      );
+    }
+    if (yield* gh.changesUnder(repo, pr.number, ".github/workflows/")) {
+      return eject(
+        `it is behind \`${trunk}\`, and it changes workflow files, which GitHub does not let MergeLoop push to a fork: ${rebaseIt}`,
+      );
+    }
+    if (!pr.maintainerCanModify) {
+      return Option.some<Block>({ kind: "hold", hold: { kind: "fork_edits_off", trunk } });
+    }
+    return Option.none();
   });
 
 /** What GitHub's one authority on a layer's merge says of it, with the head it merged at. */
@@ -955,6 +1336,40 @@ const settlingLayers: Effect.Effect<ReadonlyArray<PrNumber>, StoreError, RepoSto
  * merged first, and one confirmed not merged stays as it is, labelled. One confirmed neither way
  * is kept with the merge in `META.settling`, for the tick to ask of again: never dropped.
  */
+/**
+ * A fork's job starts: it spends one, counted for the labelling its pin is of. Whether it has spent
+ * `FORK_SPEND` already, so is ejected rather than run. Only a new labelling, or a merge, starts the
+ * count again.
+ */
+const spendForkStart = (
+  p: Pending,
+  pr: PrNumber,
+  trigger: string,
+): Effect.Effect<boolean, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const labelled = Option.flatMap(yield* p.labelling(pr, trigger), (r) => r.at);
+    const known = yield* (yield* QueueStore).forkSpent(pr);
+    const spent = Option.match(known, {
+      onNone: () => 0,
+      onSome: (k) => (Option.contains(labelled, k.labelled) ? k.spent : 0),
+    });
+    if (spent >= FORK_SPEND) return true;
+    p.spendFork(
+      pr,
+      Option.orElse(labelled, () => Option.some(0)),
+      1,
+    );
+    return false;
+  });
+
+const overspentWhy = `its jobs and rebases since its label went on reached ${FORK_SPEND}`;
+
+/** What a fork's job waits on once its spend reached `FORK_SPEND`: its ejection. */
+const overspent = {
+  kind: "eject",
+  reason: encodeReason({ kind: "Fork", reason: overspentWhy }),
+} as const;
+
 const merged = (
   repo: RepoName,
   p: Pending,
@@ -1069,6 +1484,7 @@ const finalize = (
         yield* labelWrites(gh.removeLabel(repo, n, label));
       }
       p.clearLabelHead(n, labels.trigger);
+      p.clearFailing(FORK_FAILURES, n);
     }
   });
 
@@ -1206,7 +1622,6 @@ const tickLane = (
     let lane = laneFor(read, trunk);
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
-      yield* handles(yield* mergeKind(repo, lane, merge, us), "a merge to resume");
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
       if (resumed === "pending") return false;
       lane = yield* p.loadLane(trunk);
@@ -1242,10 +1657,15 @@ const tickLane = (
 
     // `run_job`'s setup: the locals its loop keeps. The fixes used are read by the job's first
     // step, where a failure counts against the job, as in the Rust.
-    const fixAttempts = RepoConfig.fixCiAllowed(read.settings.fix_ci);
+    // A stack with a PR from a fork never gets here: the sync ejects it, or sets it aside.
+    if (unit.stacked && hasFork(unit)) return yield* forkStackReached("a job's start");
+    // No agent fixes a fork PR: its job is told it is one (`LayerSpec.isCrossRepository`), and
+    // has no fixes. `agent` is whether this job, not the prep, works on the PR's checks.
+    const fixAttempts = isFork(unit) ? 0 : RepoConfig.fixCiAllowed(read.settings.fix_ci);
     const agent = !(yield* (yield* Prep).takesAgentWork(number, top(unit).headRefOid));
     const started = (yield* metaNumber(META.runs)) + 1;
     p.setMeta(META.runs, String(started));
+    const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
     const run: JobRun = {
       kind: "job",
       id: `${trunk}/${number}/${started}`,
@@ -1268,7 +1688,7 @@ const tickLane = (
       jobs: 0,
       fixesCounted: fixAttempts === 0,
       syncedAt: p.now,
-      waiting: { kind: "none" },
+      waiting: atBound ? overspent : { kind: "none" },
     };
     p.saveRun(trunk, run);
     p.arm(laneKey(trunk), p.now);
@@ -1291,9 +1711,10 @@ const syncLane = (
   us0: ReadonlyArray<Unit>,
   running: ReadonlyArray<PrNumber>,
   p: Pending,
-  _write: boolean,
+  write: boolean,
 ): Effect.Effect<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>], LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    // A fork's entry from before the queue pinned forks takes the head it has: `forkPin`.
     const lane0 = laneIn;
     const settings = read.settings;
     const labels = RepoConfig.labels(settings);
@@ -1323,12 +1744,67 @@ const syncLane = (
     // A unit whose label write GitHub refused, or that waits for a tick to write it, keeps its
     // entry and is set aside for this tick, as a stack the read left is: no pick takes it.
     const aside: Array<PrNumber> = [];
+    const leave = (n: PrNumber) => {
+      kept(n);
+      aside.push(n);
+    };
     // The PRs this sync took out of the queue with a comment that says why.
     const dropped = new Set<PrNumber>();
-    for (const e of lane0.entries) yield* handles(entryKind(e), "a lane's entry");
     for (const unit of us) {
-      yield* handles(kindOf(unit), "a unit's join");
-      const t = top(unit);
+      if (unit.stacked && unit.layers.some((pr) => pr.isCrossRepository)) {
+        if (!write) {
+          leave(unit.number);
+          continue;
+        }
+        const summaries = read.summaries;
+        const judged = unit.layers.map(
+          (pr) =>
+            [
+              pr.number,
+              Option.some(pr.headRefOid),
+              PullRequest.hasLabel(pr, labels.trigger),
+            ] as const,
+        );
+        const why = "Stacks with a PR from a fork are not supported yet.";
+        // A refusal leaves this stack for the next tick, as a stack's label write does: the trunk
+        // syncs on. The ejection's own writes were buffered after its labels, so none is kept.
+        const ejected = yield* Effect.result(
+          eject(repo, p, summaries, trunk, settings, judged, why, "fork", true),
+        );
+        if (Result.isFailure(ejected)) {
+          if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
+          leave(unit.number);
+          continue;
+        }
+        for (const n of unitPrs(unit)) dropped.add(n);
+        continue;
+      }
+      // A fork PR's head from its pull ref, which the PR's GraphQL lags behind; and its pin.
+      let t = top(unit);
+      let pin = Option.none<string>();
+      if (isFork(unit)) {
+        t = { ...t, headRefOid: yield* (yield* GitHub).pullHead(repo, t.number) };
+        const pinned = yield* forkPin(lane0, t, labels.trigger, p);
+        if (pinned.kind === "wait") continue;
+        if (pinned.kind === "join") pin = Option.some(pinned.head);
+        if (pinned.kind === "drop") {
+          // A tick's to write; a refusal leaves it for the next.
+          if (!write) {
+            leave(unit.number);
+            continue;
+          }
+          const gone = yield* Effect.result(
+            dropFork(repo, p, settings, unit.number, pinned.drop, pinned.why),
+          );
+          if (Result.isFailure(gone)) {
+            if (gone.failure._tag !== "LabelsRefused") return yield* gone.failure;
+            leave(unit.number);
+            continue;
+          }
+          dropped.add(unit.number);
+          continue;
+        }
+      }
       const draft = Option.filter(unitHold(unit), (h) => Hold.innermost(h).kind === "draft");
       let hold: Option.Option<Hold.Hold>;
       if (Option.isSome(gate)) hold = Option.some(gate.value.reason);
@@ -1348,6 +1824,30 @@ const syncLane = (
           hold = yield* review.hold(unit.stacked, heads);
         }
         if (Option.isNone(hold)) hold = unitHold(unit);
+        if (Option.isNone(hold) && isFork(unit)) {
+          const trunkSha = yield* laneTrunkSha(repo, read, trunk, us0);
+          const block = yield* forkBlock(repo, trunk, trunkSha, t);
+          if (Option.isSome(block) && block.value.kind === "hold")
+            hold = Option.some(block.value.hold);
+          if (Option.isSome(block) && block.value.kind === "eject") {
+            if (!write) {
+              leave(unit.number);
+              continue;
+            }
+            const why = `Ejected: ${block.value.why}.`;
+            const judged = [[t.number, Option.some(t.headRefOid), true] as const];
+            const ejected = yield* Effect.result(
+              eject(repo, p, read.summaries, trunk, settings, judged, why, "fork", true),
+            );
+            if (Result.isFailure(ejected)) {
+              if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
+              leave(unit.number);
+              continue;
+            }
+            dropped.add(unit.number);
+            continue;
+          }
+        }
       }
       const first = unit.layers[0] ?? t;
       const summary = yield* builders.summary(first.number, PullRequest.summary(first));
@@ -1365,11 +1865,12 @@ const syncLane = (
         summary: {
           ...summary,
           fixes: unit.layers.reduce((n, pr) => n + pr.fixCommits, 0),
-          fixBudget: RepoConfig.fixCiAllowed(settings.fix_ci),
+          // No agent fixes a fork PR.
+          fixBudget: isFork(unit) ? 0 : RepoConfig.fixCiAllowed(settings.fix_ci),
           stack,
         },
         layers: unit.stacked ? unitPrs(unit) : [],
-        pin: Option.none(),
+        pin,
         labeled: unit.stacked
           ? unit.layers
               .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
@@ -1421,6 +1922,7 @@ const syncLane = (
           break;
         }
         case "dequeued": {
+          // A fork's spend stays: only a labelling or a merge starts it again.
           p.clearFailing(trunk, change.number);
           const left = yield* exitLeft(repo, p, read.summaries, trunk, prsOf(change.number));
           yield* commentLeft(
@@ -1594,7 +2096,7 @@ const mayMerge = (
   settings: RepoConfig.RepoSettings,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
-  _p: Pending,
+  p: Pending,
 ): Effect.Effect<Option.Option<string>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
@@ -1603,19 +2105,11 @@ const mayMerge = (
     // A stack's entry keeps its layers; a PR's keeps none.
     const entry = lane.entries.find((e) => e.number === merge.number);
     const stacked = (entry?.layers.length ?? 0) > 0;
-    yield* handles(
-      { stacked: stacked || merge.prs.length > 1, fork: false },
-      "a merge's screening",
-    );
     if (stacked) {
       const now = yield* gh.stackLayers(repo, merge.number);
       if (now.join() !== merge.prs.join()) return Option.some("its stack changed");
     }
     const first = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
-    yield* handles(
-      { stacked, fork: first.some((l) => l.isCrossRepository) },
-      "a merge's screening, as read",
-    );
     const firstTop = first.find((l) => l.number === merge.top);
     if (firstTop === undefined) return Option.some("its top is not among its PRs");
     const head = yield* prHead(repo, firstTop);
@@ -1654,37 +2148,15 @@ const mayMerge = (
     if (into !== trunk) return Option.some(`it merges into \`${into}\` now, not \`${trunk}\``);
     const pr = layers.find((l) => l.number === merge.top);
     if (pr === undefined) return Option.some("its top is not among its PRs");
-
-    return Option.none();
-  });
-
-/**
- * The kind of unit a pending merge is of: a stack when it has more than one PR, its lane entry
- * saved layers, or GitHub shows a PR of it in one; a fork as the tick's read `us` shows it, or as
- * its PRs read now, the one request made before `handles` asks. An entry cannot say a unit is no fork: one saved before forks were
- * pinned has no heads.
- */
-const mergeKind = (
-  repo: RepoName,
-  lane: Lane.Lane,
-  merge: Lane.PendingMerge,
-  us: ReadonlyArray<Unit>,
-): Effect.Effect<Kind, GitHubError, GitHub> =>
-  Effect.gen(function* () {
-    const entry = lane.entries.find((e) => e.number === merge.number);
-    const unit = us.find((u) => u.number === merge.number);
-    const stacked =
-      merge.prs.length > 1 ||
-      (entry !== undefined && entryKind(entry).stacked) ||
-      (unit?.stacked ?? false);
-    const saved = entry !== undefined && entryKind(entry).fork;
-    if (unit !== undefined) return { stacked, fork: saved || hasFork(unit) };
-    const gh = yield* GitHub;
-    const prs = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
-    return {
-      stacked: stacked || prs.some((pr) => Option.isSome(pr.stack)),
-      fork: saved || prs.some((pr) => pr.isCrossRepository),
-    };
+    if (!layers.some((l) => l.isCrossRepository)) return Option.none();
+    if (stacked) return yield* forkStackReached("a merge's screening");
+    // A fork merging is running, so its entry is in its lane: one that is not is a defect.
+    if (entry === undefined) {
+      return yield* new QueueFailed({ reason: `fork #${pr.number} reached a merge with no entry` });
+    }
+    if (!entry.heads.includes(merge.head)) return Option.some("its head is none it was queued at");
+    const refused = yield* pinRefusal(entry, pr, settings.label, p);
+    return Option.map(refused, unpinnedWhy);
   });
 
 /** Every ask of a merge: `mayMerge`, then GitHub. */
@@ -1706,6 +2178,16 @@ const askMerge = (
     if (Option.isSome(refused)) return { kind: "screened", why: refused.value } as const;
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   });
+
+/**
+ * A stack with a PR from a fork where none can be: the sync ejects such a stack, or sets it aside
+ * when GitHub refuses the ejection. Reaching here is a defect, which fails the step loudly rather
+ * than act on it quietly.
+ */
+const forkStackReached = (where: string): Effect.Effect<never, QueueFailed> =>
+  Effect.fail(
+    new QueueFailed({ reason: `a stack with a PR from a fork reached ${where}: a defect` }),
+  );
 
 /**
  * Rust's `resume_merge`: the merge a failed job left in `lane.merging`. Whether it merged;
@@ -1810,7 +2292,9 @@ type Outcome =
   | { readonly kind: "held"; readonly hold: Hold.Hold }
   | { readonly kind: "cancelled" }
   | { readonly kind: "left" }
-  | { readonly kind: "restarted"; readonly why: string };
+  | { readonly kind: "restarted"; readonly why: string }
+  /** A fork PR's author pushed to it after it was queued, or its labelling no longer stands. */
+  | { readonly kind: "pushed"; readonly drop: string; readonly why: string };
 
 /** What a step of a job works with: the run, decoded, and where it writes. */
 interface Ctx {
@@ -1894,7 +2378,6 @@ export const laneStep = (
     if (Option.isNone(found)) return "idle" as const;
     const run = found.value as LaneRun;
     if (run.kind === "resume") return yield* resumeStep(repo, trunk, run, p);
-    yield* handles(runKind(run), "a job's step");
     const c: Ctx = {
       repo,
       trunk,
@@ -2030,7 +2513,7 @@ const readUnit = (c: Ctx): Effect.Effect<Unit, GitHubError, GitHub> =>
 const judge = (
   c: Ctx,
   now: Unit,
-  _ejecting = false,
+  ejecting = false,
 ): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
@@ -2067,9 +2550,42 @@ const judge = (
     if (!now.stacked && Option.isSome(top(now).stack)) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} is now a layer of a stack` });
     }
+    // A stack with a fork layer never runs: the sync ejects it, or sets it aside.
+    if (now.stacked && hasFork(now)) return yield* forkStackReached("a job's step");
     const base = PullRequest.mergesInto(now.layers[0] ?? top(now));
     if (base !== c.trunk) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} now targets \`${base}\`` });
+    }
+    if (isFork(now)) {
+      const head = yield* prHead(c.repo, top(now));
+      const queued = c.lane.entries.find((e) => e.number === now.number);
+      // At each step: a queued fork whose pin no longer stands leaves.
+      if (queued === undefined) {
+        return yield* ended({ kind: "pushed", drop: "unpinned", why: unpinnedWhy("none") });
+      }
+      const refused = yield* pinRefusal(queued, top(now), c.settings.label, c.p);
+      // A read behind the pin's labelling waits for one that shows it, up to `PIN_WAIT` from the
+      // first that did not: the fork keeps its place, and no merge is asked meanwhile.
+      if (Option.contains(refused, "lags")) {
+        // An ejection's read goes on to eject: a lagging read keeps no PR in the queue.
+        if (ejecting) return Result.succeed(now);
+        const since = yield* c.p.forkWait(now.number);
+        if (Option.isNone(since)) c.p.startForkWait(now.number, c.p.now);
+        const waited = Option.match(since, { onNone: () => 0, onSome: (t) => c.p.now - t });
+        if (waited < ms(PIN_WAIT)) {
+          return Result.fail(save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL)));
+        }
+      }
+      if (Option.isSome(refused)) {
+        return yield* ended({ kind: "pushed", drop: "unpinned", why: unpinnedWhy(refused.value) });
+      }
+      c.p.endForkWait(now.number);
+      if (!queued.heads.includes(head)) {
+        const why = "new commits were pushed to it after it was queued";
+        return yield* ended({ kind: "pushed", drop: "pushed", why });
+      }
+      // The head the job may work on: the sandbox's rebase refuses any other.
+      return Result.succeed({ ...now, layers: [{ ...top(now), headRefOid: head }] });
     }
     return Result.succeed(now);
   });
@@ -2157,6 +2673,21 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
         base,
       });
     }
+    if (isFork(now)) {
+      const trunk = yield* gh.branchSha(c.repo, c.trunk);
+      const block = yield* forkBlock(c.repo, c.trunk, trunk, top(now));
+      if (Option.isSome(block) && block.value.kind === "eject") {
+        const reason: Job.EjectReason = { kind: "Fork", reason: block.value.why };
+        return yield* finish(c, Option.some(now), {
+          kind: "ejected",
+          reason,
+          heads: [top(now).headRefOid],
+        });
+      }
+      if (Option.isSome(block) && block.value.kind === "hold") {
+        return yield* step(c, Option.some(now), { kind: "OnHold", hold: block.value.hold });
+      }
+    }
     recordAll(c.p, prs, "rebasing", `onto ${c.trunk}`);
     for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
     return yield* addJob(c, now, {
@@ -2168,6 +2699,14 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
 /** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */
 const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    // A fork's rebase spends one more of the queue: past the bound, it ends as a start would.
+    if (isFork(now)) {
+      const known = yield* (yield* QueueStore).forkSpent(now.number);
+      if (Option.exists(known, (k) => k.spent >= FORK_SPEND)) {
+        return save(c, { waiting: overspent }, c.p.now);
+      }
+      c.p.spendFork(now.number, Option.none(), 1);
+    }
     const timeout = ms((yield* QueueConfig).jobTimeout);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
@@ -2213,6 +2752,10 @@ const afterSandbox = (
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (result.kind === "error") {
+      const [only] = c.run.unit.layers;
+      if (!c.run.unit.stacked && only !== undefined && only.isCrossRepository) {
+        return yield* new ForkRefused({ reason: result.reason });
+      }
       return yield* new JobFailed({
         reason: result.reason,
         agentUnavailable: result.agentUnavailable,
@@ -2234,7 +2777,16 @@ const afterSandbox = (
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };
     const layers = c.run.unit.layers;
     if (event.kind === "Rebased") {
-      const heads = yield* branchHeads(c.repo, layers);
+      // A fork PR may merge the head the queue published itself.
+      const [only] = layers;
+      if (!c.run.unit.stacked && only !== undefined && only.isCrossRepository) {
+        c.lane = Lane.accept(c.lane, c.run.unit.number, event.head);
+        c.p.saveLane(c.trunk, c.lane);
+      }
+      // A fork's is the head the job published: its pull ref may show it only seconds later, and
+      // the checks that gate the merge are that commit's.
+      const forked = !c.run.unit.stacked && only !== undefined && only.isCrossRepository;
+      const heads = forked ? [event.head] : yield* branchHeads(c.repo, layers);
       c.run = { ...c.run, heads };
       const prs = layers.map((l) => l.number);
       recordAll(c.p, prs, "published", event.head);
@@ -2324,6 +2876,9 @@ const awaitingChecks = (
     // The refs, not `headRefOid`: the PR lags behind our own publish for a few seconds.
     const branch = yield* branchHeads(c.repo, now.layers);
     if (branch.join("\n") !== c.run.heads.join("\n")) {
+      const behind = yield* forkBehind(c, now, branch);
+      if (behind === "wait")
+        return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL));
       recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
       // The rebase that follows judges the author's head, not the one published.
       const heads = yield* branchHeads(c.repo, now.layers);
@@ -2335,6 +2890,13 @@ const awaitingChecks = (
       return yield* step(c, Option.some(now), { kind: "BaseMoved" });
     }
     const heads = c.run.heads;
+    // Runs waiting for approval can show as failed checks.
+    if (isFork(now) && (yield* gh.awaitingApproval(c.repo, heads[0] ?? ""))) {
+      return yield* step(c, Option.some(now), {
+        kind: "OnHold",
+        hold: { kind: "workflow_approval" },
+      });
+    }
     // GitHub merges a stack only when every layer's required checks passed.
     let state: Checks.CheckState = "Passed";
     let names: Array<string> = [];
@@ -2641,12 +3203,43 @@ const movedFromTested = (
     const branch = yield* branchHeads(c.repo, now.layers);
     const tested = c.run.heads.join("\n");
     if (branch.join("\n") === tested && c.run.heads.at(-1) === head) return Option.none();
+    if (branch.join("\n") !== tested) {
+      const behind = yield* forkBehind(c, now, branch);
+      if (behind === "wait") {
+        return Option.some(save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL)));
+      }
+    }
     recordAll(c.p, unitPrs(now), "head-moved", "the PR branch was pushed to");
     c.lane = { ...c.lane, merging: Option.none() };
     c.p.saveLane(c.trunk, c.lane);
     c.run = { ...c.run, heads: branch };
     return Option.some(yield* step(c, Option.some(now), { kind: "HeadMoved" }));
   });
+
+/**
+ * A fork whose pull ref shows a head other than the one the queue published, a head its entry had
+ * already: the pull ref has yet to show the queue's push, or its author put back a head the queue
+ * rebased. Rust's `publish_to_fork` waits `PULL_REF_WAIT` for the pull ref, then fails the job:
+ * so does this, `wait` until then and a failed job after, which counts toward the fork's bound. A
+ * head the entry never had is a push the next step's screen drops (`moved`).
+ */
+const forkBehind = (
+  c: Ctx,
+  now: Unit,
+  branch: ReadonlyArray<string>,
+): Effect.Effect<"wait" | "moved", ForkRefused> => {
+  const queued = c.lane.entries.find((e) => e.number === now.number);
+  const shown = branch[0] ?? "";
+  if (!isFork(now) || queued === undefined || !queued.heads.includes(shown)) {
+    return Effect.succeed("moved");
+  }
+  if (c.p.now - c.run.publishedAt < ms(PULL_REF_WAIT)) return Effect.succeed("wait");
+  return Effect.fail(
+    new ForkRefused({
+      reason: `the PR did not show the push to its fork: its pull ref shows ${shown}, a head the queue had rebased`,
+    }),
+  );
+};
 
 const mergeOutcome = (
   c: Ctx,
@@ -2830,6 +3423,7 @@ const finish = (
           judged,
           `Ejected: ${Job.display(outcome.reason)}.`,
           Job.reasonKind(outcome.reason),
+          c.run.unit.layers.some((l) => l.isCrossRepository),
         );
         break;
       }
@@ -2884,6 +3478,11 @@ const finish = (
         recordAll(p, prs, "restarted", outcome.why);
         break;
       }
+      case "pushed":
+        lane = Lane.remove(lane, number);
+        yield* dropFork(repo, p, settings, number, outcome.drop, outcome.why);
+        exit(p, summaries, trunk, number, "dequeued", outcome.why, Option.none(), Option.none());
+        break;
     }
     p.saveLane(trunk, lane);
     p.deleteRun(trunk);
@@ -2941,7 +3540,6 @@ const resumeStep = (
     const gh = yield* GitHub;
     const settings = decodeSettings(run.settings);
     const merge = decodeMerge(run.merge);
-    yield* handles(yield* mergeKind(repo, yield* p.loadLane(trunk), merge, []), "a merge's poll");
     const bound = p.now - run.since >= ms(MERGE_PENDING_FOR);
     // Past the bound it may have landed as the bound passed: that is a merge, not a failure.
     const landed = bound ? yield* gh.mergedAs(repo, merge.top, merge.head) : Option.none();
@@ -3008,13 +3606,6 @@ export const laneFailed = (
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
-    // A unit of a kind this layer does not handle: its run goes, nothing written to GitHub, and
-    // the tick refuses the unit again. A merge it left pending stays in the lane, never resumed.
-    if (error._tag === "NotPorted" && (error.feature === "stacks" || error.feature === "forks")) {
-      p.deleteRun(trunk);
-      p.arm(TICK, p.now + poll);
-      return true;
-    }
     if (run.kind === "resume") {
       // Its merge is asked for no more: it is polled again, until GitHub answers at
       // `MERGE_PENDING_FOR` that it has not landed. Then the run goes, the failure counts toward
@@ -3030,8 +3621,9 @@ export const laneFailed = (
       }
       return true;
     }
-    // An ejection GitHub failed is tried again as one at the next poll.
-    if (run.waiting.kind === "eject" && error._tag !== "NotPorted") {
+    // An ejection GitHub failed is tried again as one at the next poll: its run gave back what it
+    // spent, if anything, when it came to eject, and gives back nothing more.
+    if (run.waiting.kind === "eject") {
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
@@ -3076,6 +3668,17 @@ export const laneFailed = (
       p.saveRun(trunk, resume);
       p.arm(laneKey(trunk), p.now + poll);
       return true;
+    }
+    // A fork's job that failed on the fork's side runs again at the next poll: what it
+    // spent stays spent, and `FORK_SPEND` bounds it. A failure outside it, as GitHub's 502 or a
+    // job timing out, counts on the trunk's clock, as anyone's, and gives a fork's spend back.
+    if (error._tag === "ForkRefused") {
+      p.deleteRun(trunk);
+      p.arm(TICK, p.now + poll);
+      return true;
+    }
+    if (run.unit.layers.some((l) => l.isCrossRepository)) {
+      p.spendFork(number, Option.none(), -(1 + run.jobs));
     }
     const since = Option.getOrElse(
       yield* (yield* QueueStore).failingSince(trunk, number),

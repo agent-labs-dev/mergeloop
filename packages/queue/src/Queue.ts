@@ -15,7 +15,7 @@
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
 //   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
-import type { RepoName } from "@mergeloop/core";
+import { type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
@@ -29,6 +29,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
+  LABEL_QUIET,
   type LoopEnv,
   type LoopError,
   laneFailed,
@@ -40,6 +41,7 @@ import {
   tickStep,
   wakeStep,
 } from "./Loop.ts";
+import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
@@ -53,6 +55,20 @@ export const OUTBOX = "outbox";
  */
 export const WAKE = "wake";
 export const RESULTS = "results";
+
+/**
+ * Whether `label` may be a pin's: the trigger, as the last read of the repo named it, or any label
+ * before a first read, which the read then sweeps. A retry mark's name never is.
+ */
+const isTrigger = (
+  store: RepoStore["Service"],
+  label: string,
+): Effect.Effect<boolean, StoreError> =>
+  Effect.map(store.meta(META.trigger), (trigger) =>
+    RepoConfig.isRetryMark(label)
+      ? false
+      : Option.match(trigger, { onNone: () => true, onSome: (t) => t === label }),
+  );
 
 /** How soon a failed entry point's wakeup runs again. */
 const WAKE_RETRY = 15_000;
@@ -100,6 +116,41 @@ export class Queue extends Context.Service<
      * poll reads now, as the Rust's `Wakers` cut the waits short.
      */
     readonly wake: Effect.Effect<void, StoreError>;
+    /**
+     * A person put `label` on fork PR `pr` at `head`, at `at`, as GitHub's `labeled` webhook tells:
+     * the head a maintainer queued, Rust's `set_label_head` from `webhook.rs`. In one transaction,
+     * with a wakeup; no call to GitHub. Only the trigger label, as the last read of the repo's
+     * config named it, is recorded, and only when its labelling is later than the one recorded:
+     * a delivery out of order never replaces a newer one. Two of one time at two heads leave a pin
+     * of no head, which never stands.
+     *
+     * The caller's contract: call it for a fork PR's every `labeled` delivery, and `unlabeled` for
+     * every `unlabeled` one; pass as `at` the payload's `pull_request.updated_at`, in milliseconds,
+     * which this takes for the labelling's `createdAt` on the PR's timeline; and never write the
+     * table otherwise. Whether a pin stands is asked of the timeline before it counts.
+     */
+    readonly labeled: (
+      pr: PrNumber,
+      label: string,
+      head: string,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * `label` came off PR `pr` at `at`, as GitHub's `unlabeled` webhook tells: a pin of a labelling
+     * no later than that is cleared. In one transaction, with a wakeup; no call to GitHub.
+     */
+    readonly unlabeled: (
+      pr: PrNumber,
+      label: string,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * A repo admin renamed or deleted labels, as GitHub's `label` webhook tells (`edited` with a
+     * new name: the old name and the new; `deleted`: the name). GitHub sends no `unlabeled` or
+     * `labeled` for it, and a PR's past events take the label's new name: so no pin of any of
+     * `names` stands after it, on any PR. In one transaction, with a wakeup; no call to GitHub.
+     */
+    readonly labelChanged: (names: ReadonlyArray<string>) => Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
@@ -288,6 +339,68 @@ export class Queue extends Context.Service<
           wake: Effect.flatMap(Clock.currentTimeMillis, (now) =>
             store.transaction(q.armBy(WAKE, now)),
           ),
+          labeled: (pr, label, head, at) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              store.transaction(
+                Effect.gen(function* () {
+                  // A delivery from before its label was renamed or deleted, late or replayed,
+                  // puts back no pin `labelChanged` cleared.
+                  const changed = yield* store.meta(labelChangedKey(label));
+                  const after = Option.match(changed, {
+                    onNone: () => true,
+                    onSome: (u) => at > Number(u),
+                  });
+                  if (after && (yield* isTrigger(store, label))) {
+                    const known = yield* store.labelling(pr, label);
+                    // A head saved without its time is older than any delivery that has one.
+                    const was = Option.flatMap(known, (k) => k.at);
+                    if (Option.isNone(was) || at > was.value) {
+                      yield* store.setLabelHead(pr, label, head, at);
+                    } else if (at === was.value && Option.exists(known, (k) => head !== k.head)) {
+                      // Two labellings of one time at two heads: neither is taken. The pin says
+                      // so (no head), and a fork of it is dropped for it, never merged.
+                      yield* store.setLabelHead(pr, label, "", at);
+                    }
+                  }
+                  yield* q.armBy(WAKE, now);
+                }),
+              ),
+            ),
+          labelChanged: (names) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              store.transaction(
+                Effect.gen(function* () {
+                  // Until `LABEL_QUIET` past now, so a clock behind GitHub's by that much still
+                  // refuses every delivery of a labelling from before the change.
+                  const until = now + Duration.toMillis(LABEL_QUIET);
+                  for (const name of names) {
+                    if (RepoConfig.isRetryMark(name)) continue;
+                    yield* store.clearLabel(name);
+                    const key = labelChangedKey(name);
+                    const was = Number(Option.getOrElse(yield* store.meta(key), () => "0"));
+                    yield* store.setMeta(key, String(Math.max(was, until)));
+                  }
+                  yield* q.armBy(WAKE, now);
+                }),
+              ),
+            ),
+          unlabeled: (pr, label, at) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              store.transaction(
+                Effect.gen(function* () {
+                  if (yield* isTrigger(store, label)) {
+                    const known = yield* store.labelling(pr, label);
+                    if (
+                      Option.isSome(known) &&
+                      Option.match(known.value.at, { onNone: () => true, onSome: (t) => t <= at })
+                    ) {
+                      yield* store.clearLabelHead(pr, label);
+                    }
+                  }
+                  yield* q.armBy(WAKE, now);
+                }),
+              ),
+            ),
           jobFinished: (id, result) =>
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;

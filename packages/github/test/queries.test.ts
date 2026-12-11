@@ -18,7 +18,8 @@ describe("queries", () => {
   it("theQueriesAreTheRusts", () => {
     const summary = match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/);
     const prTail = match(repoRs, /summary_fields!\(\),\n\s*"([^"]*)"/);
-    expect(Q.PR_FIELDS).toBe(summary + prTail);
+    // Differs from the Rust on purpose: the PR's label events follow its fields.
+    expect(Q.PR_FIELDS).toBe(summary + prTail + Q.LABEL_EVENTS_FIELDS);
     const owners = match(codeownersRs, /FIELDS: &str = "((?:[^"\\]|\\.)*)";/).replaceAll(
       '\\"',
       '"',

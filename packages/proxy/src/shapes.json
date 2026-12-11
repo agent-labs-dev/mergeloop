@@ -1,0 +1,1794 @@
+{
+  "HEAD /anthropic/api/hello": {
+    "queries": [""],
+    "headers": {
+      "accept": ["*/*"],
+      "user-agent": true
+    }
+  },
+  "POST /anthropic/v1/messages": {
+    "queries": ["beta=true"],
+    "headers": {
+      "accept": ["application/json"],
+      "anthropic-beta": [
+        "claude-code-20250219",
+        "context-management-2025-06-27",
+        "effort-2025-11-24",
+        "interleaved-thinking-2025-05-14",
+        "per-turn-control-2026-07-01",
+        "thinking-display-updates-2026-08-18",
+        "thinking-token-count-2026-05-13"
+      ],
+      "anthropic-dangerous-direct-browser-access": ["true"],
+      "anthropic-version": ["2023-06-01"],
+      "content-type": ["application/json"],
+      "user-agent": true,
+      "x-api-key": true,
+      "x-app": ["cli"],
+      "x-claude-code-session-id": true,
+      "x-stainless-arch": true,
+      "x-stainless-lang": ["js"],
+      "x-stainless-os": true,
+      "x-stainless-package-version": ["0.128.0"],
+      "x-stainless-retry-count": true,
+      "x-stainless-runtime": ["node"],
+      "x-stainless-runtime-version": true,
+      "x-stainless-timeout": ["600"]
+    },
+    "body": {
+      "object": {
+        "context_management": {
+          "object": {
+            "edits": {
+              "array": {
+                "typed": {
+                  "clear_thinking_20251015": {
+                    "keep": {
+                      "string": ["all"]
+                    },
+                    "type": {
+                      "string": ["clear_thinking_20251015"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "max_tokens": {
+          "number": true
+        },
+        "messages": {
+          "array": {
+            "object": {
+              "content": {
+                "string": true,
+                "array": {
+                  "typed": {
+                    "redacted_thinking": {
+                      "data": {
+                        "string": true
+                      },
+                      "type": {
+                        "string": ["redacted_thinking"]
+                      }
+                    },
+                    "text": {
+                      "cache_control": {
+                        "typed": {
+                          "ephemeral": {
+                            "type": {
+                              "string": ["ephemeral"]
+                            }
+                          }
+                        }
+                      },
+                      "text": {
+                        "string": true
+                      },
+                      "type": {
+                        "string": ["text"]
+                      }
+                    },
+                    "thinking": {
+                      "signature": {
+                        "string": true
+                      },
+                      "thinking": {
+                        "string": true
+                      },
+                      "type": {
+                        "string": ["thinking"]
+                      }
+                    },
+                    "tool_result": {
+                      "cache_control": {
+                        "typed": {
+                          "ephemeral": {
+                            "type": {
+                              "string": ["ephemeral"]
+                            }
+                          }
+                        }
+                      },
+                      "content": {
+                        "string": true,
+                        "array": {
+                          "typed": {
+                            "image": {
+                              "source": {
+                                "typed": {
+                                  "base64": {
+                                    "data": {
+                                      "string": true
+                                    },
+                                    "media_type": {
+                                      "string": [
+                                        "image/gif",
+                                        "image/jpeg",
+                                        "image/png",
+                                        "image/webp"
+                                      ]
+                                    },
+                                    "type": {
+                                      "string": ["base64"]
+                                    }
+                                  }
+                                }
+                              },
+                              "type": {
+                                "string": ["image"]
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "is_error": {
+                        "boolean": [false, true]
+                      },
+                      "tool_use_id": {
+                        "string": true
+                      },
+                      "type": {
+                        "string": ["tool_result"]
+                      }
+                    },
+                    "tool_use": {
+                      "id": {
+                        "string": true
+                      },
+                      "input": {
+                        "opaque": true
+                      },
+                      "name": {
+                        "string": ["Bash", "Edit", "Read"]
+                      },
+                      "type": {
+                        "string": ["tool_use"]
+                      }
+                    }
+                  }
+                }
+              },
+              "output_config": {
+                "object": {
+                  "effort": {
+                    "string": ["high", "low", "max", "medium", "xhigh"]
+                  }
+                }
+              },
+              "role": {
+                "string": ["assistant", "system", "user"]
+              }
+            }
+          }
+        },
+        "metadata": {
+          "object": {
+            "user_id": {
+              "string": true
+            }
+          }
+        },
+        "model": {
+          "string": true
+        },
+        "output_config": {
+          "object": {
+            "effort": {
+              "string": ["high", "low", "max", "medium", "xhigh"]
+            }
+          }
+        },
+        "stream": {
+          "boolean": [true]
+        },
+        "system": {
+          "array": {
+            "typed": {
+              "text": {
+                "cache_control": {
+                  "typed": {
+                    "ephemeral": {
+                      "type": {
+                        "string": ["ephemeral"]
+                      }
+                    }
+                  }
+                },
+                "text": {
+                  "string": true
+                },
+                "type": {
+                  "string": ["text"]
+                }
+              }
+            }
+          }
+        },
+        "thinking": {
+          "typed": {
+            "adaptive": {
+              "display": {
+                "string": ["updates"]
+              },
+              "type": {
+                "string": ["adaptive"]
+              }
+            }
+          }
+        },
+        "tools": {
+          "array": {
+            "object": {
+              "description": {
+                "string": true
+              },
+              "input_schema": {
+                "typed": {
+                  "object": {
+                    "$schema": {
+                      "string": ["https://json-schema.org/draft/2020-12/schema"]
+                    },
+                    "additionalProperties": {
+                      "boolean": [false]
+                    },
+                    "properties": {
+                      "object": {
+                        "allow_large": {
+                          "typed": {
+                            "boolean": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["boolean"]
+                              }
+                            }
+                          }
+                        },
+                        "command": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "dangerouslyDisableSandbox": {
+                          "typed": {
+                            "boolean": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["boolean"]
+                              }
+                            }
+                          }
+                        },
+                        "description": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "file_path": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "limit": {
+                          "typed": {
+                            "integer": {
+                              "description": {
+                                "string": true
+                              },
+                              "exclusiveMinimum": {
+                                "number": true
+                              },
+                              "maximum": {
+                                "number": true
+                              },
+                              "type": {
+                                "string": ["integer"]
+                              }
+                            }
+                          }
+                        },
+                        "new_string": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "offset": {
+                          "typed": {
+                            "integer": {
+                              "description": {
+                                "string": true
+                              },
+                              "maximum": {
+                                "number": true
+                              },
+                              "minimum": {
+                                "number": true
+                              },
+                              "type": {
+                                "string": ["integer"]
+                              }
+                            }
+                          }
+                        },
+                        "old_string": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "pages": {
+                          "typed": {
+                            "string": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["string"]
+                              }
+                            }
+                          }
+                        },
+                        "replace_all": {
+                          "typed": {
+                            "boolean": {
+                              "default": {
+                                "boolean": [false]
+                              },
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["boolean"]
+                              }
+                            }
+                          }
+                        },
+                        "timeout": {
+                          "typed": {
+                            "number": {
+                              "description": {
+                                "string": true
+                              },
+                              "type": {
+                                "string": ["number"]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "required": {
+                      "array": {
+                        "string": ["command", "file_path", "new_string", "old_string"]
+                      }
+                    },
+                    "type": {
+                      "string": ["object"]
+                    }
+                  }
+                }
+              },
+              "name": {
+                "string": ["Bash", "Edit", "Read"]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "POST /openai/v1/responses": {
+    "queries": [""],
+    "headers": {
+      "accept": ["text/event-stream"],
+      "authorization": true,
+      "content-type": ["application/json"],
+      "originator": ["codex_exec"],
+      "session-id": true,
+      "thread-id": true,
+      "user-agent": true,
+      "x-client-request-id": true,
+      "x-codex-beta-features": ["remote_compaction_v2"],
+      "x-codex-turn-metadata": true,
+      "x-codex-window-id": true,
+      "x-openai-internal-codex-responses-lite": ["true"]
+    },
+    "body": {
+      "object": {
+        "client_metadata": {
+          "object": {
+            "root_turn_id": {
+              "string": true
+            },
+            "session_id": {
+              "string": true
+            },
+            "thread_id": {
+              "string": true
+            },
+            "turn_id": {
+              "string": true
+            },
+            "x-codex-installation-id": {
+              "string": true
+            },
+            "x-codex-turn-metadata": {
+              "string": true
+            },
+            "x-codex-window-id": {
+              "string": true
+            }
+          }
+        },
+        "include": {
+          "array": {
+            "string": ["reasoning.encrypted_content"]
+          }
+        },
+        "input": {
+          "array": {
+            "typed": {
+              "additional_tools": {
+                "id": {
+                  "string": true
+                },
+                "role": {
+                  "string": ["developer"]
+                },
+                "tools": {
+                  "array": {
+                    "typed": {
+                      "namespace": {
+                        "description": {
+                          "string": true
+                        },
+                        "name": {
+                          "string": ["clock", "collaboration", "functions"]
+                        },
+                        "tools": {
+                          "array": {
+                            "typed": {
+                              "custom": {
+                                "description": {
+                                  "string": true
+                                },
+                                "format": {
+                                  "typed": {
+                                    "grammar": {
+                                      "definition": {
+                                        "string": true
+                                      },
+                                      "syntax": {
+                                        "string": ["lark"]
+                                      },
+                                      "type": {
+                                        "string": ["grammar"]
+                                      }
+                                    }
+                                  }
+                                },
+                                "name": {
+                                  "string": ["exec"]
+                                },
+                                "type": {
+                                  "string": ["custom"]
+                                }
+                              },
+                              "function": {
+                                "description": {
+                                  "string": true
+                                },
+                                "name": {
+                                  "string": [
+                                    "followup_task",
+                                    "interrupt_agent",
+                                    "list_agents",
+                                    "request_user_input",
+                                    "request_user_input_async",
+                                    "send_message",
+                                    "sleep",
+                                    "spawn_agent",
+                                    "wait",
+                                    "wait_agent"
+                                  ]
+                                },
+                                "parameters": {
+                                  "typed": {
+                                    "object": {
+                                      "additionalProperties": {
+                                        "boolean": [false]
+                                      },
+                                      "properties": {
+                                        "object": {
+                                          "cell_id": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "duration_ms": {
+                                            "typed": {
+                                              "number": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["number"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "fork_turns": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "max_tokens": {
+                                            "typed": {
+                                              "number": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["number"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "message": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "encrypted": {
+                                                  "boolean": [true]
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "model": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "path_prefix": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "questions": {
+                                            "typed": {
+                                              "array": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "items": {
+                                                  "typed": {
+                                                    "object": {
+                                                      "additionalProperties": {
+                                                        "boolean": [false]
+                                                      },
+                                                      "properties": {
+                                                        "object": {
+                                                          "header": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "id": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "options": {
+                                                            "typed": {
+                                                              "array": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "items": {
+                                                                  "typed": {
+                                                                    "object": {
+                                                                      "additionalProperties": {
+                                                                        "boolean": [false]
+                                                                      },
+                                                                      "properties": {
+                                                                        "object": {
+                                                                          "description": {
+                                                                            "typed": {
+                                                                              "string": {
+                                                                                "description": {
+                                                                                  "string": true
+                                                                                },
+                                                                                "type": {
+                                                                                  "string": [
+                                                                                    "string"
+                                                                                  ]
+                                                                                }
+                                                                              }
+                                                                            }
+                                                                          },
+                                                                          "label": {
+                                                                            "typed": {
+                                                                              "string": {
+                                                                                "description": {
+                                                                                  "string": true
+                                                                                },
+                                                                                "type": {
+                                                                                  "string": [
+                                                                                    "string"
+                                                                                  ]
+                                                                                }
+                                                                              }
+                                                                            }
+                                                                          }
+                                                                        }
+                                                                      },
+                                                                      "required": {
+                                                                        "array": {
+                                                                          "string": [
+                                                                            "description",
+                                                                            "label"
+                                                                          ]
+                                                                        }
+                                                                      },
+                                                                      "type": {
+                                                                        "string": ["object"]
+                                                                      }
+                                                                    },
+                                                                    "string": {
+                                                                      "type": {
+                                                                        "string": ["string"]
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                },
+                                                                "minItems": {
+                                                                  "number": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["array"]
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "question": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "title": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      },
+                                                      "required": {
+                                                        "array": {
+                                                          "string": [
+                                                            "header",
+                                                            "id",
+                                                            "options",
+                                                            "question",
+                                                            "title"
+                                                          ]
+                                                        }
+                                                      },
+                                                      "type": {
+                                                        "string": ["object"]
+                                                      }
+                                                    }
+                                                  }
+                                                },
+                                                "minItems": {
+                                                  "number": true
+                                                },
+                                                "type": {
+                                                  "string": ["array"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "reasoning_effort": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "target": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "task_name": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "terminate": {
+                                            "typed": {
+                                              "boolean": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["boolean"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "timeout_ms": {
+                                            "typed": {
+                                              "number": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["number"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "yield_time_ms": {
+                                            "typed": {
+                                              "number": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["number"]
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "required": {
+                                        "array": {
+                                          "string": [
+                                            "cell_id",
+                                            "duration_ms",
+                                            "message",
+                                            "questions",
+                                            "target",
+                                            "task_name"
+                                          ]
+                                        }
+                                      },
+                                      "type": {
+                                        "string": ["object"]
+                                      }
+                                    }
+                                  }
+                                },
+                                "strict": {
+                                  "boolean": [false]
+                                },
+                                "type": {
+                                  "string": ["function"]
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "type": {
+                          "string": ["namespace"]
+                        }
+                      }
+                    }
+                  }
+                },
+                "type": {
+                  "string": ["additional_tools"]
+                }
+              },
+              "custom_tool_call": {
+                "call_id": {
+                  "string": true
+                },
+                "id": {
+                  "string": true
+                },
+                "input": {
+                  "string": true
+                },
+                "name": {
+                  "string": ["exec"]
+                },
+                "status": {
+                  "string": ["completed"]
+                },
+                "type": {
+                  "string": ["custom_tool_call"]
+                }
+              },
+              "custom_tool_call_output": {
+                "call_id": {
+                  "string": true
+                },
+                "id": {
+                  "string": true
+                },
+                "output": {
+                  "string": true
+                },
+                "type": {
+                  "string": ["custom_tool_call_output"]
+                }
+              },
+              "function_call": {
+                "arguments": {
+                  "string": true
+                },
+                "call_id": {
+                  "string": true
+                },
+                "id": {
+                  "string": true
+                },
+                "name": {
+                  "string": ["exec_command", "view_image"]
+                },
+                "status": {
+                  "string": ["completed"]
+                },
+                "type": {
+                  "string": ["function_call"]
+                }
+              },
+              "function_call_output": {
+                "call_id": {
+                  "string": true
+                },
+                "id": {
+                  "string": true
+                },
+                "output": {
+                  "string": true,
+                  "array": {
+                    "typed": {
+                      "input_image": {
+                        "detail": {
+                          "string": ["high"]
+                        },
+                        "image_url": {
+                          "string": true
+                        },
+                        "type": {
+                          "string": ["input_image"]
+                        }
+                      }
+                    }
+                  }
+                },
+                "type": {
+                  "string": ["function_call_output"]
+                }
+              },
+              "message": {
+                "content": {
+                  "array": {
+                    "typed": {
+                      "input_text": {
+                        "text": {
+                          "string": true
+                        },
+                        "type": {
+                          "string": ["input_text"]
+                        }
+                      },
+                      "output_text": {
+                        "annotations": {
+                          "array": {}
+                        },
+                        "text": {
+                          "string": true
+                        },
+                        "type": {
+                          "string": ["output_text"]
+                        }
+                      }
+                    }
+                  }
+                },
+                "id": {
+                  "string": true
+                },
+                "role": {
+                  "string": ["assistant", "developer", "user"]
+                },
+                "status": {
+                  "string": ["completed"]
+                },
+                "type": {
+                  "string": ["message"]
+                }
+              },
+              "reasoning": {
+                "content": {
+                  "null": true
+                },
+                "encrypted_content": {
+                  "string": true
+                },
+                "id": {
+                  "string": true
+                },
+                "summary": {
+                  "array": {
+                    "typed": {
+                      "summary_text": {
+                        "text": {
+                          "string": true
+                        },
+                        "type": {
+                          "string": ["summary_text"]
+                        }
+                      }
+                    }
+                  }
+                },
+                "type": {
+                  "string": ["reasoning"]
+                }
+              }
+            }
+          }
+        },
+        "model": {
+          "string": true
+        },
+        "parallel_tool_calls": {
+          "boolean": [false, true]
+        },
+        "prompt_cache_key": {
+          "string": true
+        },
+        "reasoning": {
+          "object": {
+            "context": {
+              "string": ["all_turns"]
+            },
+            "effort": {
+              "string": ["high", "low", "max", "medium", "xhigh"]
+            },
+            "summary": {
+              "string": ["auto"]
+            }
+          }
+        },
+        "store": {
+          "boolean": [false]
+        },
+        "stream": {
+          "boolean": [true]
+        },
+        "text": {
+          "object": {
+            "verbosity": {
+              "string": ["low"]
+            }
+          }
+        },
+        "tool_choice": {
+          "string": ["auto"]
+        },
+        "tools": {
+          "array": {
+            "typed": {
+              "function": {
+                "description": {
+                  "string": true
+                },
+                "name": {
+                  "string": [
+                    "create_goal",
+                    "exec_command",
+                    "get_goal",
+                    "request_user_input",
+                    "update_goal",
+                    "view_image",
+                    "write_stdin"
+                  ]
+                },
+                "parameters": {
+                  "typed": {
+                    "object": {
+                      "additionalProperties": {
+                        "boolean": [false]
+                      },
+                      "properties": {
+                        "object": {
+                          "chars": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "cmd": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "justification": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "login": {
+                            "typed": {
+                              "boolean": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["boolean"]
+                                }
+                              }
+                            }
+                          },
+                          "max_output_tokens": {
+                            "typed": {
+                              "number": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["number"]
+                                }
+                              }
+                            }
+                          },
+                          "objective": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "path": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "prefix_rule": {
+                            "typed": {
+                              "array": {
+                                "description": {
+                                  "string": true
+                                },
+                                "items": {
+                                  "typed": {
+                                    "string": {
+                                      "type": {
+                                        "string": ["string"]
+                                      }
+                                    }
+                                  }
+                                },
+                                "type": {
+                                  "string": ["array"]
+                                }
+                              }
+                            }
+                          },
+                          "questions": {
+                            "typed": {
+                              "array": {
+                                "description": {
+                                  "string": true
+                                },
+                                "items": {
+                                  "typed": {
+                                    "object": {
+                                      "additionalProperties": {
+                                        "boolean": [false]
+                                      },
+                                      "properties": {
+                                        "object": {
+                                          "header": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "id": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "options": {
+                                            "typed": {
+                                              "array": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "items": {
+                                                  "typed": {
+                                                    "object": {
+                                                      "additionalProperties": {
+                                                        "boolean": [false]
+                                                      },
+                                                      "properties": {
+                                                        "object": {
+                                                          "description": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          },
+                                                          "label": {
+                                                            "typed": {
+                                                              "string": {
+                                                                "description": {
+                                                                  "string": true
+                                                                },
+                                                                "type": {
+                                                                  "string": ["string"]
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      },
+                                                      "required": {
+                                                        "array": {
+                                                          "string": ["description", "label"]
+                                                        }
+                                                      },
+                                                      "type": {
+                                                        "string": ["object"]
+                                                      }
+                                                    }
+                                                  }
+                                                },
+                                                "type": {
+                                                  "string": ["array"]
+                                                }
+                                              }
+                                            }
+                                          },
+                                          "question": {
+                                            "typed": {
+                                              "string": {
+                                                "description": {
+                                                  "string": true
+                                                },
+                                                "type": {
+                                                  "string": ["string"]
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      },
+                                      "required": {
+                                        "array": {
+                                          "string": ["header", "id", "options", "question"]
+                                        }
+                                      },
+                                      "type": {
+                                        "string": ["object"]
+                                      }
+                                    }
+                                  }
+                                },
+                                "type": {
+                                  "string": ["array"]
+                                }
+                              }
+                            }
+                          },
+                          "sandbox_permissions": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "enum": {
+                                  "array": {
+                                    "string": ["require_escalated", "use_default"]
+                                  }
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "session_id": {
+                            "typed": {
+                              "number": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["number"]
+                                }
+                              }
+                            }
+                          },
+                          "shell": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "status": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "enum": {
+                                  "array": {
+                                    "string": ["blocked", "complete", "paused"]
+                                  }
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "token_budget": {
+                            "typed": {
+                              "integer": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["integer"]
+                                }
+                              }
+                            }
+                          },
+                          "tty": {
+                            "typed": {
+                              "boolean": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["boolean"]
+                                }
+                              }
+                            }
+                          },
+                          "workdir": {
+                            "typed": {
+                              "string": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["string"]
+                                }
+                              }
+                            }
+                          },
+                          "yield_time_ms": {
+                            "typed": {
+                              "number": {
+                                "description": {
+                                  "string": true
+                                },
+                                "type": {
+                                  "string": ["number"]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "required": {
+                        "array": {
+                          "string": [
+                            "cmd",
+                            "objective",
+                            "path",
+                            "questions",
+                            "session_id",
+                            "status"
+                          ]
+                        }
+                      },
+                      "type": {
+                        "string": ["object"]
+                      }
+                    }
+                  }
+                },
+                "strict": {
+                  "boolean": [false]
+                },
+                "type": {
+                  "string": ["function"]
+                }
+              },
+              "namespace": {
+                "description": {
+                  "string": true
+                },
+                "name": {
+                  "string": ["multi_agent_v1"]
+                },
+                "tools": {
+                  "array": {
+                    "typed": {
+                      "function": {
+                        "description": {
+                          "string": true
+                        },
+                        "name": {
+                          "string": [
+                            "close_agent",
+                            "resume_agent",
+                            "send_input",
+                            "spawn_agent",
+                            "wait_agent"
+                          ]
+                        },
+                        "parameters": {
+                          "typed": {
+                            "object": {
+                              "additionalProperties": {
+                                "boolean": [false]
+                              },
+                              "properties": {
+                                "object": {
+                                  "fork_context": {
+                                    "typed": {
+                                      "boolean": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["boolean"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "id": {
+                                    "typed": {
+                                      "string": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["string"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "interrupt": {
+                                    "typed": {
+                                      "boolean": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["boolean"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "items": {
+                                    "typed": {
+                                      "array": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "items": {
+                                          "typed": {
+                                            "object": {
+                                              "additionalProperties": {
+                                                "boolean": [false]
+                                              },
+                                              "properties": {
+                                                "object": {
+                                                  "audio_url": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "image_url": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "name": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "path": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "text": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  },
+                                                  "type": {
+                                                    "typed": {
+                                                      "string": {
+                                                        "description": {
+                                                          "string": true
+                                                        },
+                                                        "type": {
+                                                          "string": ["string"]
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              },
+                                              "type": {
+                                                "string": ["object"]
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "type": {
+                                          "string": ["array"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "message": {
+                                    "typed": {
+                                      "string": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["string"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "model": {
+                                    "typed": {
+                                      "string": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["string"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "reasoning_effort": {
+                                    "typed": {
+                                      "string": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["string"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "target": {
+                                    "typed": {
+                                      "string": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["string"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "targets": {
+                                    "typed": {
+                                      "array": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "items": {
+                                          "typed": {
+                                            "string": {
+                                              "type": {
+                                                "string": ["string"]
+                                              }
+                                            }
+                                          }
+                                        },
+                                        "type": {
+                                          "string": ["array"]
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "timeout_ms": {
+                                    "typed": {
+                                      "number": {
+                                        "description": {
+                                          "string": true
+                                        },
+                                        "type": {
+                                          "string": ["number"]
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "required": {
+                                "array": {
+                                  "string": ["id", "target", "targets"]
+                                }
+                              },
+                              "type": {
+                                "string": ["object"]
+                              }
+                            }
+                          }
+                        },
+                        "strict": {
+                          "boolean": [false]
+                        },
+                        "type": {
+                          "string": ["function"]
+                        }
+                      }
+                    }
+                  }
+                },
+                "type": {
+                  "string": ["namespace"]
+                }
+              },
+              "web_search": {
+                "external_web_access": {
+                  "boolean": [true]
+                },
+                "type": {
+                  "string": ["web_search"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

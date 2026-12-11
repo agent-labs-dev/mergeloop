@@ -26,7 +26,7 @@ import {
   upstreamUrl,
 } from "./grant.ts";
 import { encode, type Json, parse } from "./json.ts";
-import type { Shapes } from "./shape.ts";
+import type { RouteShape, Shapes } from "./shape.ts";
 import { TRANSPORT_HEADERS } from "./shape.ts";
 
 /** The pinned CLI each API's requests were recorded from: what a refusal names. */
@@ -85,13 +85,13 @@ export const errorBody = (api: Api, type: string, message: string): string =>
 /** The credential headers the CLI may send to the proxy: its job's token, never forwarded. */
 const TOKEN_HEADERS: ReadonlySet<string> = new Set(["x-api-key", "authorization"]);
 
-/** `request`, decided for `grant`, against `shapes`, with `upstreams` where it would go. */
-export const decide = (
+type Refuse = (status: number, at: string, why: string) => Decided;
+
+/** What of `request` is decided before any grant: its route, its headers, and the local hello. */
+const front = (
   request: Incoming,
-  grant: Grant,
   shapes: Shapes,
-  upstreams: Upstreams,
-): Decided => {
+): Decided | { readonly api: Api; readonly shape: RouteShape; readonly refuse: Refuse } => {
   const api: Api | undefined = request.path.startsWith(`${PREFIX.messages}/`)
     ? "messages"
     : request.path.startsWith(`${PREFIX.responses}/`)
@@ -105,8 +105,8 @@ export const decide = (
   });
   if (api === undefined) return notFound("messages");
   const refusing =
-    (route: string) =>
-    (status: number, at: string, why: string): Decided => ({
+    (route: string): Refuse =>
+    (status, at, why) => ({
       _tag: "Refused",
       status,
       body: errorBody(
@@ -129,6 +129,28 @@ export const decide = (
       ? { _tag: "Local", status: 200 }
       : refuse(400, "body", "a body never seen on this route");
   }
+  return { api, shape: found.shape, refuse };
+};
+
+/**
+ * A request that carries no token, Claude Code's `HEAD /anthropic/api/hello`, decided without a
+ * grant: answered here, or refused. Undefined for any request that needs one.
+ */
+export const decideWithoutGrant = (request: Incoming, shapes: Shapes): Decided | undefined => {
+  const f = front(request, shapes);
+  return "_tag" in f ? f : undefined;
+};
+
+/** `request`, decided for `grant`, against `shapes`, with `upstreams` where it would go. */
+export const decide = (
+  request: Incoming,
+  grant: Grant,
+  shapes: Shapes,
+  upstreams: Upstreams,
+): Decided => {
+  const f = front(request, shapes);
+  if ("_tag" in f) return f;
+  const { api, shape, refuse } = f;
   const path = request.path.slice(PREFIX[api].length);
   const url = upstreamUrl(upstreams, grant, api, path);
   if (url === undefined)
@@ -136,7 +158,7 @@ export const decide = (
   if (request.body === undefined) return refuse(400, "body", "a request without a body");
   const parsed = parse(request.body);
   if ("error" in parsed) return refuse(400, "body", parsed.error.why);
-  const u = checkBody(parsed.value, found.shape);
+  const u = checkBody(parsed.value, shape);
   if (u !== undefined) return refuse(400, u.at, u.why);
   const value = withoutOfferedSearch(parsed.value);
   const d = denied(value);

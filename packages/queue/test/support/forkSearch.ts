@@ -44,6 +44,45 @@ export type QueueState =
   | "running_merge_pending"
   | "resumed_merge";
 
+/**
+ * A merge GitHub had accepted before the unlabel, with no labelling after: the queue asked while
+ * the PR was labelled, and GitHub's asynchronous merge cannot be taken back. The Rust's cannot
+ * either. Reached since the setup reaches a pending merge.
+ */
+const acceptedPending = (v: Violation) =>
+  v.kind === "property" &&
+  v.state === "running_merge_pending" &&
+  v.seq.some((m) => /^U_(now|late|lost)$/.test(m)) &&
+  !v.seq.some((m) => /^L_/.test(m));
+
+/** The states a fork is queued in: in a lane, or its job running. */
+const QUEUED: ReadonlySet<QueueState> = new Set([
+  "waiting_lane",
+  "running_rebasing",
+  "running_checks",
+  "running_merge_pending",
+]);
+
+/**
+ * Whether a search can start from `st` with `opts`: a fork is queued only on a pin, so only where
+ * webhooks deliver its first labelling, stamped within `LABEL_TIME_EARLY` before and
+ * `LABEL_TIME_LATE` after it. Without one, a queued state cannot be reached: the family's
+ * `not_queued` search is that start. Nor does a job wait on its checks where each rebase's checks
+ * pass at once, as a hook's green rebases do.
+ */
+const startable = (st: QueueState, opts: ScenarioOpts): boolean => {
+  if (!QUEUED.has(st)) return true;
+  if (st === "running_checks" && opts.greenRebase === true && opts.onCallHook !== undefined) {
+    return false;
+  }
+  const skew = opts.skewL0Ms ?? 0;
+  return (
+    (opts.webhooks ?? true) &&
+    skew >= -Duration.toMillis(Loop.LABEL_TIME_EARLY) &&
+    skew <= Duration.toMillis(Loop.LABEL_TIME_LATE)
+  );
+};
+
 interface MergeSnap {
   readonly pr: number;
   readonly origHead: string;
@@ -898,10 +937,12 @@ export const mainSearch = (part: "families" | "loops") =>
     const violations: Array<Violation> = [];
     let runs = 0;
     const search = (st: QueueState, seq: ReadonlyArray<string>, opts: ScenarioOpts) =>
-      Effect.map(runScenario(st, seq, opts), (v) => {
-        runs += 1;
-        if (v !== null) violations.push(v);
-      });
+      startable(st, opts)
+        ? Effect.map(runScenario(st, seq, opts), (v) => {
+            runs += 1;
+            if (v !== null) violations.push(v);
+          })
+        : Effect.void;
 
     const states: ReadonlyArray<QueueState> = [
       "not_queued",
@@ -1187,8 +1228,8 @@ export const mainSearch = (part: "families" | "loops") =>
         seq: v.seq.join(" "),
         snap: v.snap,
       }));
-    expect(shown(violations.filter((v) => !lostOrLagging(v)))).toEqual([]);
-    expect(shown(violations.filter((v) => !knownLimit(v)))).toEqual([]);
+    expect(shown(violations.filter((v) => !lostOrLagging(v) && !acceptedPending(v)))).toEqual([]);
+    expect(shown(violations.filter((v) => !knownLimit(v) && !acceptedPending(v)))).toEqual([]);
     expect(runs, [...byFamily].map(([k, vs]) => `${k}: ${vs.length}`).join("; ")).toBeGreaterThan(
       part === "families" ? 1_000 : 20,
     );
@@ -1203,10 +1244,12 @@ export const earlierFamilies = (part: 1 | 2 | 3 | 4) =>
     const violations: Array<Violation> = [];
     let runs = 0;
     const search = (st: QueueState, seq: ReadonlyArray<string>, opts: ScenarioOpts) =>
-      Effect.map(runScenario(st, seq, opts), (v) => {
-        runs += 1;
-        if (v !== null) violations.push(v);
-      });
+      startable(st, opts)
+        ? Effect.map(runScenario(st, seq, opts), (v) => {
+            runs += 1;
+            if (v !== null) violations.push(v);
+          })
+        : Effect.void;
     const states: ReadonlyArray<QueueState> = [
       "not_queued",
       "waiting_pin",
@@ -1529,6 +1572,6 @@ export const earlierFamilies = (part: 1 | 2 | 3 | 4) =>
         skews: v.skews,
         seq: v.seq.join(" "),
       }));
-    expect(shown(violations.filter((v) => !knownLimit(v)))).toEqual([]);
+    expect(shown(violations.filter((v) => !knownLimit(v) && !acceptedPending(v)))).toEqual([]);
     expect(runs).toBeGreaterThan(500);
   });

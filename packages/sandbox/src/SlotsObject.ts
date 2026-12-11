@@ -70,13 +70,14 @@ export const serve = (
           if (began !== undefined) yield* storage.roundBegan(began);
           const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
           const now = yield* Clock.currentTimeMillis;
-          if (want === null) yield* alarm.delete;
-          else if (want > now) yield* alarm.set(want);
-          else {
-            // Due now: an alarm already due fires as it is; moving it would push it back.
-            const set = yield* alarm.get;
-            if (set === null || set > now) yield* alarm.set(now);
-          }
+          // Written only when it moves. Due now: an alarm already due fires as it is; moving it
+          // would push it back.
+          const set = yield* alarm.get;
+          if (want === null) {
+            if (set !== null) yield* alarm.delete;
+          } else if (want > now) {
+            if (set !== want) yield* alarm.set(want);
+          } else if (set === null || set > now) yield* alarm.set(now);
         }),
       );
     const after = (began?: number) => Effect.catchCause(reschedule(began), () => Effect.void);
@@ -96,7 +97,8 @@ export const serve = (
       acquire: (req: Slots.AcquireRequest) =>
         Effect.tap(slots.acquire(req), (got) => (got._tag === "Acquired" ? after() : Effect.void)),
       release: (key: string, attempt: number) =>
-        Effect.tap(slots.release(key, attempt), (freed) => (freed ? after() : Effect.void)),
+        // Freeing nothing, it may still remember the attempt released, a row forgotten in time.
+        Effect.tap(slots.release(key, attempt), () => after()),
       /** A round for the Worker's cron. */
       reconcile: round,
       /** The object's alarm: a round, which also forgets attempts seen long enough. */

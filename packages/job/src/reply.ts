@@ -27,47 +27,77 @@ export const DEPTH_MAX = 127;
 /** The most of any one string a review keeps: 16 KiB, in bytes of UTF-8. */
 export const STRING_MAX = MAX_MARKER_VALUE;
 export const CODE_MAX = 200;
+/** The most checks, and evidence files, a finding keeps. */
+export const LIST_MAX = 20;
 export const PLACES_MAX = 20;
 export const VOTES_MAX = 9;
 
 const NOT_JSON = "the agent's review is not JSON";
 const NO_PARSE = "the agent's review does not parse";
 
-/** How deep `json` nests its arrays and objects, read past strings; stops past `DEPTH_MAX`. */
-const tooDeep = (json: string): boolean => {
+const HEX4 = /^[0-9a-fA-F]{4}$/;
+const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+/**
+ * Whether serde_json would lex `json`: it reads every token before any is dropped or converted,
+ * which JSON.parse does first. So, over the text itself, in one pass: no lone surrogate in any
+ * string, escaped or raw, key or value, kept or overwritten by a later duplicate key; no number
+ * outside a double's range; no nesting past `DEPTH_MAX`. What is not JSON at all is left to
+ * JSON.parse.
+ */
+const lexes = (json: string): boolean => {
+  if (!json.isWellFormed()) return false;
   let depth = 0;
-  let inString = false;
   for (let i = 0; i < json.length; i++) {
-    const c = json[i];
-    if (inString) {
-      if (c === "\\") i++;
-      else if (c === '"') inString = false;
-    } else if (c === '"') inString = true;
-    else if (c === "{" || c === "[") {
-      if (++depth > DEPTH_MAX) return true;
+    const c = json[i] as string;
+    if (c === '"') {
+      // An escaped high surrogate must be followed at once by an escaped low one.
+      let high = false;
+      for (i++; i < json.length && json[i] !== '"'; i++) {
+        if (json[i] !== "\\") {
+          if (high) return false;
+          continue;
+        }
+        const e = json[++i];
+        if (e !== "u") {
+          if (high) return false;
+          continue;
+        }
+        const hex = json.slice(i + 1, i + 5);
+        if (!HEX4.test(hex)) return false;
+        i += 4;
+        const u = Number.parseInt(hex, 16);
+        const isHigh = u >= 0xd800 && u < 0xdc00;
+        const isLow = u >= 0xdc00 && u < 0xe000;
+        if (high !== isLow) return false;
+        high = isHigh;
+      }
+      if (high) return false;
+    } else if (c === "-" || (c >= "0" && c <= "9")) {
+      NUMBER.lastIndex = i;
+      const token = NUMBER.exec(json)?.[0];
+      if (token === undefined || !Number.isFinite(Number(token))) return false;
+      i += token.length - 1;
+    } else if (c === "{" || c === "[") {
+      if (++depth > DEPTH_MAX) return false;
     } else if (c === "}" || c === "]") depth--;
   }
-  return false;
+  return true;
 };
 
 /** A number serde reads as a float, which no field of a review takes. */
 const FLOAT = Symbol("float");
 
 /**
- * `json` as serde_json reads it, each string made keepable and cut to `STRING_MAX`: a lone
- * surrogate does not parse, and a number with a fraction or an exponent, or `-0`, is a float.
+ * `json` as serde_json reads it, each string made keepable and cut to `STRING_MAX`: what it
+ * would not lex does not parse, and a number with a fraction or an exponent, or `-0`, is a float.
  */
 const parse = (json: string): Result.Result<unknown, string> => {
-  if (tooDeep(json)) return Result.fail(NO_PARSE);
-  let broken = false;
+  if (!lexes(json)) return Result.fail(NO_PARSE);
   let value: unknown;
   try {
-    value = JSON.parse(json, (key, v, context?: { source?: string }) => {
-      if (!key.isWellFormed()) broken = true;
-      if (typeof v === "string") {
-        if (!v.isWellFormed()) broken = true;
-        return bounded(v);
-      }
+    value = JSON.parse(json, (_key, v, context?: { source?: string }) => {
+      if (typeof v === "string") return bounded(v);
       const source = context?.source;
       if (typeof v === "number" && source !== undefined && /[.eE]|^-0$/.test(source)) {
         return FLOAT;
@@ -77,7 +107,7 @@ const parse = (json: string): Result.Result<unknown, string> => {
   } catch {
     return Result.fail(NO_PARSE);
   }
-  return broken ? Result.fail(NO_PARSE) : Result.succeed(value);
+  return Result.succeed(value);
 };
 
 /**
@@ -103,7 +133,8 @@ const closing = (s: string, start: number): { end: number; reached: number } => 
  * The one review among the outermost JSON objects in `text`, wherever prose puts braces around
  * it: none when there is none, or more than one. A well-formed object ends where its brackets
  * close, so each `{` is tried there; one that does not parse is tried again from the next `{`.
- * Past `4 × length` characters read, it gives up: a hostile answer cannot make it quadratic.
+ * Lexing and parsing a span cost no more than finding its close, which is what is counted: past
+ * `4 × length` characters, it gives up, so a hostile answer cannot make it quadratic.
  */
 const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> => {
   let budget = 4 * text.length + 4_096;
@@ -117,7 +148,6 @@ const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> =>
       i = text.indexOf("{", i + 1);
       continue;
     }
-    budget -= end - i;
     const decoded = Schema.decodeUnknownResult(schema)(value.success);
     if (Result.isSuccess(decoded)) found.push(decoded.success);
     i = text.indexOf("{", end);
@@ -140,13 +170,11 @@ export const replyJson = <A>(
   if (outcome._tag !== "Resolved") return Result.fail(`the agent failed: ${outcome.why}`);
   return Option.match(theOne(schema, text), {
     onSome: (a) => Result.succeed(a),
+    // The Rust's error: had its reading, from the first `{` to the last, decoded, the search
+    // would have found that object.
     onNone: () => {
       const start = text.indexOf("{");
-      const end = text.lastIndexOf("}");
-      if (start < 0 || start >= end) return Result.fail(NOT_JSON);
-      return Result.flatMap(parse(text.slice(start, end + 1)), (value) =>
-        Result.mapError(Schema.decodeUnknownResult(schema)(value), () => NO_PARSE),
-      );
+      return Result.fail(start < 0 || start >= text.lastIndexOf("}") ? NOT_JSON : NO_PARSE);
     },
   });
 };
@@ -154,9 +182,11 @@ export const replyJson = <A>(
 /** A finding within the bounds a review keeps. */
 const withinBounds = (f: Review.Finding): Review.Finding => ({
   ...f,
+  checked: f.checked.slice(0, LIST_MAX),
+  evidence: Option.map(f.evidence, (e) => ({ ...e, files: e.files.slice(0, LIST_MAX) })),
   code: f.code.slice(0, CODE_MAX),
-  related: f.related.slice(0, PLACES_MAX),
-  also_at: f.also_at.slice(0, PLACES_MAX),
+  related: f.related.slice(0, PLACES_MAX).map((r) => ({ ...r, code: r.code.slice(0, CODE_MAX) })),
+  also_at: f.also_at.slice(0, PLACES_MAX).map((a) => ({ ...a, code: a.code.slice(0, CODE_MAX) })),
   verified: Option.map(f.verified, (v) => ({ ...v, votes: v.votes.slice(0, VOTES_MAX) })),
 });
 

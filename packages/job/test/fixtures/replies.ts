@@ -68,6 +68,35 @@ add(
 );
 add("parses/duplicate-key", '{"summary": "first", "summary": "second", "findings": []}');
 
+// What JSON.parse normalises before any check could see it: a duplicate key's dropped value, a
+// number too large for a double. serde_json reads every token first.
+add(
+  "no-parse/lone-surrogate-behind-a-duplicate",
+  '{"summary": "\\ud800", "summary": "ok", "findings": []}',
+);
+add(
+  "no-parse/lone-surrogate-in-an-unknown-duplicate",
+  '{"x": "\\ud800", "x": "ok", "summary": "s", "findings": []}',
+);
+add(
+  "no-parse/lone-low-surrogate-nested-duplicate",
+  '{"summary": "s", "findings": [], "a": {"k": "\\udc00", "k": "ok"}}',
+);
+add(
+  "no-parse/lone-surrogate-proto-duplicate",
+  '{"summary": "s", "findings": [], "__proto__": "\\ud800", "__proto__": "ok"}',
+);
+add("no-parse/high-surrogate-then-not-low", '{"summary": "\\ud800\\u0041", "findings": []}');
+add("no-parse/high-surrogate-then-a-character", '{"summary": "\\ud800A\\udc00", "findings": []}');
+add("no-parse/high-surrogate-then-an-escape", '{"summary": "\\ud800\\n\\udc00", "findings": []}');
+add("no-parse/number-overflow-unknown-key", '{"summary": "s", "findings": [], "x": 1e500}');
+add("no-parse/negative-overflow-unknown-key", '{"summary": "s", "findings": [], "x": -1e500}');
+add("no-parse/overflow-behind-a-duplicate", '{"summary": "s", "findings": [], "x": 1e999, "x": 1}');
+add("no-parse/long-integer-overflow", `{"summary": "s", "findings": [], "x": 1${"0".repeat(400)}}`);
+add("parses/long-integer-in-range", `{"summary": "s", "findings": [], "x": 1${"0".repeat(300)}}`);
+add("parses/underflow-unknown-key", '{"summary": "s", "findings": [], "x": 1e-400}');
+add("parses/duplicate-key-keeps-the-last", '{"summary": "a", "findings": [], "summary": "b"}');
+
 // What it keeps of what parses.
 add(
   "kept/no-title-dropped",

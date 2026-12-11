@@ -115,6 +115,21 @@ describe("parseReview, against the Rust", () => {
         "parses/float-in-an-unknown-key",
         "no-parse/confidence-256",
       ],
+      "what JSON.parse normalises: duplicates' dropped values, numbers out of range": [
+        "no-parse/lone-surrogate-behind-a-duplicate",
+        "no-parse/lone-surrogate-in-an-unknown-duplicate",
+        "no-parse/lone-low-surrogate-nested-duplicate",
+        "no-parse/lone-surrogate-proto-duplicate",
+        "no-parse/high-surrogate-then-not-low",
+        "no-parse/high-surrogate-then-a-character",
+        "no-parse/high-surrogate-then-an-escape",
+        "no-parse/number-overflow-unknown-key",
+        "no-parse/negative-overflow-unknown-key",
+        "no-parse/overflow-behind-a-duplicate",
+        "no-parse/long-integer-overflow",
+        "parses/long-integer-in-range",
+        "parses/underflow-unknown-key",
+      ],
       "nesting: 127 deep parses, 128 does not; brackets in strings do not count": [
         "parses/depth-127",
         "no-parse/depth-128",
@@ -129,6 +144,7 @@ describe("parseReview, against the Rust", () => {
         "kept/nul",
         "kept/whole-finding",
         "parses/duplicate-key",
+        "parses/duplicate-key-keeps-the-last",
         "parses/surrogate-pair",
       ],
       "FINDINGS_MAX: over, at, none": ["kept/most-first-of-30", "kept/exactly-25", "kept/none"],
@@ -170,6 +186,18 @@ describe("parseReview", () => {
     }
   });
 
+  it("replyJson alone: a run that did not end is the agent failing, whatever stopped it", () => {
+    const Any = Schema.Struct({});
+    for (const tag of ["Failed", "OverTurns", "TimedOut", "Unavailable"] as const) {
+      expect(Reply.replyJson(Any, { _tag: tag, why: "w" }, "{}")).toEqual(
+        Result.fail("the agent failed: w"),
+      );
+    }
+    expect(Reply.replyJson(Any, { _tag: "GaveUp", why: "w" }, "{}")).toEqual(
+      Result.fail("the agent gave up: w"),
+    );
+  });
+
   // `a_nul_an_agent_writes_in_its_json_is_kept_as_u_fffd`, of `reply_json`.
   it("aNulAnAgentWritesInItsJsonIsKeptAsUFffd", () => {
     const Reply_ = Schema.Struct({
@@ -193,6 +221,28 @@ describe("parseReview bounds what it keeps, where the Rust keeps it whole", () =
     expect(utf8(r.findings[0]?.title ?? "")).toBe(Reply.STRING_MAX);
     expect(utf8(r.findings[0]?.checked[0] ?? "")).toBe(Reply.STRING_MAX);
     expect(r.summary.isWellFormed()).toBe(true);
+  });
+
+  it("keeps LIST_MAX checks and evidence files, CODE_MAX lines at each related and also_at place", () => {
+    const n = 1_000;
+    const many = <T>(f: (i: number) => T) => Array.from({ length: n }, (_, i) => f(i));
+    const code = many((i) => ({ number: i, kind: "added", text: "x" }));
+    const r = ok(
+      review([
+        finding("t", {
+          checked: many((i) => `c${i}`),
+          evidence: { command: "c", files: many((i) => `f${i}`) },
+          related: [{ file: "a", line: 1, why: "w", code }],
+          also_at: [{ file: "a", line: 1, code }],
+        }),
+      ]),
+    ).findings[0];
+    expect(r?.checked.length).toBe(Reply.LIST_MAX);
+    expect(Option.map(r?.evidence ?? Option.none(), (e) => e.files.length)).toEqual(
+      Option.some(Reply.LIST_MAX),
+    );
+    expect(r?.related[0]?.code.length).toBe(Reply.CODE_MAX);
+    expect(r?.also_at[0]?.code.length).toBe(Reply.CODE_MAX);
   });
 
   it("keeps CODE_MAX code lines, PLACES_MAX related and also_at places, VOTES_MAX votes", () => {
@@ -290,12 +340,18 @@ describe("parseReview on hostile answers", () => {
     const r = ok(review(findings));
     expect(r.findings.length).toBe(Reply.FINDINGS_MAX);
     expect(r.findings.at(-1)?.title).toBe("n99999");
-  });
+    // A result, not a time: decoding 100,000 findings is slow on a loaded machine.
+  }, 30_000);
 
   it("brackets in a string past an escaped quote are not nesting", () => {
     const brackets = "[".repeat(10_000);
     const text = `{"summary": "\\\\\\"${brackets}", "findings": []}`;
     expect(ok(text).summary).toBe(`\\"${brackets}`.slice(0, Reply.STRING_MAX));
+  });
+
+  it("a lone surrogate in the text itself does not parse, as no UTF-8 the Rust reads holds one", () => {
+    const text = `{"summary": "a${String.fromCharCode(0xd800)}b", "findings": []}`;
+    expect(read({ _tag: "Resolved" }, text)).toEqual({ err: "the agent's review does not parse" });
   });
 
   it("a key that names a prototype is only a key", () => {

@@ -29,6 +29,20 @@
 {"id":"no-parse/depth-128","out":{"err":"the agent's review does not parse"}}
 {"id":"parses/brackets-in-strings","out":{"ok":"{\"summary\":\"s\",\"findings\":[{\"id\":\"f1\",\"kind\":\"security\",\"title\":\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"\\\\\\\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\",\"unsure\":\"\\\\[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]}]}"}}
 {"id":"parses/duplicate-key","out":{"ok":"{\"summary\":\"second\",\"findings\":[]}"}}
+{"id":"no-parse/lone-surrogate-behind-a-duplicate","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/lone-surrogate-in-an-unknown-duplicate","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/lone-low-surrogate-nested-duplicate","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/lone-surrogate-proto-duplicate","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/high-surrogate-then-not-low","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/high-surrogate-then-a-character","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/high-surrogate-then-an-escape","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/number-overflow-unknown-key","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/negative-overflow-unknown-key","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/overflow-behind-a-duplicate","out":{"err":"the agent's review does not parse"}}
+{"id":"no-parse/long-integer-overflow","out":{"err":"the agent's review does not parse"}}
+{"id":"parses/long-integer-in-range","out":{"ok":"{\"summary\":\"s\",\"findings\":[]}"}}
+{"id":"parses/underflow-unknown-key","out":{"ok":"{\"summary\":\"s\",\"findings\":[]}"}}
+{"id":"parses/duplicate-key-keeps-the-last","out":{"ok":"{\"summary\":\"b\",\"findings\":[]}"}}
 {"id":"kept/no-title-dropped","out":{"ok":"{\"summary\":\"s\",\"findings\":[{\"id\":\"f1\",\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\",\"unsure\":\"\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]},{\"id\":\"f2\",\"kind\":\"security\",\"title\":\"﻿\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":70,\"lean\":\"fine\",\"finding\":\"f\",\"unsure\":\"\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]}]}"}}
 {"id":"kept/confidence-capped","out":{"ok":"{\"summary\":\"s\",\"findings\":[{\"id\":\"f1\",\"kind\":\"security\",\"title\":\"t\",\"file\":\"src/a.ts\",\"line\":3,\"confidence\":100,\"lean\":\"fine\",\"finding\":\"f\",\"unsure\":\"\",\"checked\":[],\"would_clear\":\"\",\"suggestion\":\"\",\"needs_human\":false,\"code\":[],\"related\":[],\"also_at\":[]}]}"}}
 {"id":"no-parse/confidence-256","out":{"err":"the agent's review does not parse"}}

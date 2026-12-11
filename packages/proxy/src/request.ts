@@ -1,7 +1,8 @@
 // A job's request to the model proxy, decided: answered here, refused, or forwarded as exactly the
 // bytes checked. In order:
 // 1. the route, by its prefix: Claude Code's `/anthropic`, Codex's `/openai`; any other path, or a
-//    route the recordings never showed, 404 as the Rust's (`forwards_only_the_model_apis`);
+//    route the recordings never showed, 404 as the Rust's (`forwards_only_the_model_apis`); a
+//    query never seen on a route that was, refused as any other part of the shape;
 //    Claude Code's `HEAD /anthropic/api/hello` answered here;
 // 2. the grant: the route's API must be the one the granted model is spoken through, and its
 //    provider must serve it with the credential (a ChatGPT plan only for OpenAI's Responses API);
@@ -103,18 +104,24 @@ export const decide = (
     refusal: undefined,
   });
   if (api === undefined) return notFound("messages");
+  const refusing =
+    (route: string) =>
+    (status: number, at: string, why: string): Decided => ({
+      _tag: "Refused",
+      status,
+      body: errorBody(
+        api,
+        "invalid_request_error",
+        `MergeLoop's model proxy refused this request: ${at}: ${why}. It sends only what ${PINNED[api]} was recorded sending.`,
+      ),
+      refusal: { kind: "proxy-refused", route, at, why, cli: PINNED[api] },
+    });
   const found = checkRoute(shapes, request.method, request.path);
-  if ("unseen" in found) return notFound(api);
-  const refuse = (status: number, at: string, why: string): Decided => ({
-    _tag: "Refused",
-    status,
-    body: errorBody(
-      api,
-      "invalid_request_error",
-      `MergeLoop's model proxy refused this request: ${at}: ${why}. It sends only what ${PINNED[api]} was recorded sending.`,
-    ),
-    refusal: { kind: "proxy-refused", route: found.route, at, why, cli: PINNED[api] },
-  });
+  if ("unseen" in found)
+    return found.on === undefined
+      ? notFound(api)
+      : refusing(found.on)(400, found.unseen.at, found.unseen.why);
+  const refuse = refusing(found.route);
   const h = checkHeaders(request.headers, found.shape);
   if (h !== undefined) return refuse(400, h.at, h.why);
   if (found.route === "HEAD /anthropic/api/hello") {

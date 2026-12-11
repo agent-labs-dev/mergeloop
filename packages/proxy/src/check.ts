@@ -105,17 +105,23 @@ export const checkHeaders = (
   return undefined;
 };
 
-/** The route's shape, or what was never seen of a request to `method` `path`. */
+/**
+ * The route's shape, or what was never seen of a request to `method` `path`: the route itself, or
+ * its query `on` a route that was seen.
+ */
 export const checkRoute = (
   shapes: Shapes,
   method: string,
   path: string,
-): { readonly route: string; readonly shape: RouteShape } | { readonly unseen: Unseen } => {
+):
+  | { readonly route: string; readonly shape: RouteShape }
+  | { readonly unseen: Unseen; readonly on: string | undefined } => {
   const { route, query } = routeOf(method, path);
   const shape = Object.hasOwn(shapes, route) ? shapes[route] : undefined;
-  if (shape === undefined) return { unseen: { at: `route ${route}`, why: "a route never seen" } };
+  if (shape === undefined)
+    return { unseen: { at: `route ${route}`, why: "a route never seen" }, on: undefined };
   if (!shape.queries.includes(query))
-    return { unseen: { at: `query ${shown(query)}`, why: "a query never seen" } };
+    return { unseen: { at: `query ${shown(query)}`, why: "a query never seen" }, on: route };
   return { route, shape };
 };
 

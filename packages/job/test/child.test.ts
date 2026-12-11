@@ -200,6 +200,56 @@ describe("run", () => {
     expect(ended).toMatchObject({ _tag: "Cut", why: "timeout" });
   });
 
+  // What a writer had written before its group was killed is no sign of anything outside it,
+  // however much: up to a full pipe, and what Node had read but not yet handed on.
+  it("leaves nothing of a writer cut for its output and killed with its group", async () => {
+    const lefts: Array<string> = [];
+    for (let i = 0; i < 40; i++) {
+      const ended = await Child.run({
+        file: "sh",
+        args: ["-c", "exec yes"],
+        cwd: tmpdir(),
+        env: { PATH: process.env.PATH ?? "" },
+        budget: Budget.of("sh", { bytes: 1024 * 1024, entries: 0, ms: 30_000 }),
+        stdout: () => undefined,
+        stderr: () => undefined,
+      });
+      expect(ended).toMatchObject({ _tag: "Cut", why: "output" });
+      if (ended._tag === "Cut") lefts.push(ended.left);
+    }
+    expect(lefts.filter((l) => l !== "none")).toEqual([]);
+  }, 120_000);
+
+  // Its pipe, a Unix socket, grown to the most its send buffer may be, and full as it is cut: all
+  // of that was written before the kill, so none of it says anything outside its group writes.
+  it.skipIf(process.platform !== "linux")(
+    "leaves nothing of a writer whose pipe was full, at the most it may hold, as it was cut",
+    async () => {
+      const started = performance.now();
+      let first = true;
+      const ended = await Child.run({
+        file: "perl",
+        args: [
+          "-MSocket",
+          "-e",
+          'open(my $s, ">&=", 1) or die; setsockopt($s, SOL_SOCKET, SO_SNDBUF, 1 << 30) or die; my $b = "x" x 4096; syswrite($s, $b) while 1',
+        ],
+        cwd: tmpdir(),
+        env: { PATH: process.env.PATH ?? "" },
+        budget: Budget.of("perl", { bytes: 64 * 1024 * 1024, entries: 0, ms: 300 }),
+        // Holds the job program past its time, while the writer fills its pipe.
+        stdout: () => {
+          while (first && performance.now() - started < 1_000);
+          first = false;
+        },
+        stderr: () => undefined,
+      });
+      expect(ended).toMatchObject({ _tag: "Cut", why: "timeout", left: "none" });
+      // More than a pipe's default holds came once it was cut.
+      if (ended._tag === "Cut") expect(ended.read - ended.before).toBeGreaterThan(256 * 1024);
+    },
+  );
+
   it("stops its group once, whatever asks it to: its exit and its close", async () => {
     const sent: Array<string | number | undefined> = [];
     const kill = process.kill;

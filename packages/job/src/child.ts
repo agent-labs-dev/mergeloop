@@ -16,6 +16,7 @@
 // still run; or a pipe that gives `DRAIN_MAX` once cut, or does not end within `GRACE_MS` once its
 // group is gone.
 import type { ChildProcess } from "node:child_process";
+import { readFileSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { keepable } from "@mergeloop/core";
 import * as Option from "effect/Option";
@@ -25,12 +26,28 @@ import * as Budget from "./budget.ts";
 /** How long, once its group is stopped, its output may take to close before it is cut. */
 export const GRACE_MS = 200;
 /**
- * What a pipe may give once the run is cut, before it is closed: well past what its killed group
- * can have left in it, the pipe's buffer (64 KiB) and a write it was in.
+ * The most its group can have left unread in a pipe as it is killed, as the kernel bounds it. Node
+ * gives a child a Unix socket for a pipe, which holds what its send buffer does, and its writer may
+ * grow that buffer: on Linux to twice `net.core.wmem_max`, with a write that ends past it by less
+ * than as much again; on macOS, below `kern.ipc.maxsockbuf`, 8 MiB unless set otherwise.
  */
-export const DRAIN_MAX = 192 * 1024;
+const leftInPipe = (): number => {
+  if (process.platform !== "linux") return 8 * 1024 * 1024;
+  let max = 212_992;
+  try {
+    max = Number(readFileSync("/proc/sys/net/core/wmem_max", "utf8").trim()) || max;
+  } catch {
+    // The kernel's default.
+  }
+  return 4 * max;
+};
 /** The most a read of a pipe takes: libuv's size for a stream's reads. */
 export const READ_MAX = 64 * 1024;
+/**
+ * What a pipe may give once the run is cut, before it is closed: past what its group, killed as it
+ * is cut, can have left in it, and a read Node made before the cut.
+ */
+export const DRAIN_MAX = leftInPipe() + READ_MAX;
 
 export interface Options {
   readonly file: string;

@@ -2,7 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
-import { InstanceDefaults } from "@mergeloop/handlers";
+import { InstanceDefaults, repoLanes } from "@mergeloop/handlers";
 import { Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
@@ -33,6 +33,7 @@ import {
   type Failure,
   handOver,
   keepEarlier,
+  lanesSaying,
   queueSwitchAtRuntime,
   type Ran,
   ranAlarm,
@@ -399,6 +400,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           ),
         /** What the door's messages left here. Read only; the dev route serves it. */
         door: () => devOnly(provideStore(store.transaction(view(alarms)))),
+        /** The repository's lanes as the queue's route shows them, under the name it asked by. */
+        lanes: (repo: string) =>
+          Option.match(RepoName.parse(repo), {
+            onNone: () => Effect.succeed([]),
+            onSome: (name) =>
+              provideStore(
+                store.transaction(
+                  Effect.gen(function* () {
+                    const lanes = yield* repoLanes(name);
+                    const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
+                    return lanesSaying(repo, lanes, failing);
+                  }),
+                ),
+              ),
+          }),
         alarm: () => Effect.asVoid(alarm),
         /** The store probe and the alarm's checks. Refused unless `mayProbe` allows it. */
         probe: () =>

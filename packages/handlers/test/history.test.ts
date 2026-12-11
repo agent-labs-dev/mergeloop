@@ -2,10 +2,11 @@
 // through the mounted API: `crates/web/src/lib.rs`, `api.rs`, `review_stats.rs`, and
 // `crates/billing/src/tests.rs` where a route shows what it tests. Where the Rust's test seeds
 // rows through its store, these seed the same rows through `Projection.apply`, or `Billing`.
-// A Rust test that also reaches a route left 501 here (`/api/w/1/lanes`) keeps its other halves.
+// A Rust test that also reaches a route left 501 here (`/api/w/1/events`) keeps its other halves.
 import { describe, it } from "@effect/vitest";
 import { QueueHandlers } from "@mergeloop/api/handlers";
 import { hash } from "@mergeloop/auth";
+import { RepoName } from "@mergeloop/core";
 import { Billing, History, Sessions, type Subscription, Workspaces } from "@mergeloop/workspace";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -15,7 +16,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect } from "vitest";
-import { Stripe } from "../src/index.ts";
+import { QueueLanes, Stripe } from "../src/index.ts";
 import { make as queuePort } from "../src/queue.ts";
 import { FakeStripe } from "./fakeStripe.ts";
 import { eventRow, exitRow, finding, known, project, reviewRow, summaryOf } from "./seed.ts";
@@ -113,7 +114,7 @@ describe("crates/web/src/lib.rs", () => {
     }),
   );
 
-  it.effect("a_user_reaches_only_the_repos_they_can_read (its history halves)", () => {
+  it.effect("a_user_reaches_only_the_repos_they_can_read (its history and lanes halves)", () => {
     const a = app();
     return a.run(
       Effect.gen(function* () {
@@ -154,6 +155,14 @@ describe("crates/web/src/lib.rs", () => {
         const [, reviewSecret] = yield* read("/api/w/1/history/review?days=30&repo=o/secret");
         expect(JSON.parse(reviewSecret).prs).toBe(0);
 
+        const [lanesStatus, lanes] = yield* read("/api/w/1/lanes");
+        expect(lanesStatus).toBe(200);
+        expect(reposIn(JSON.parse(lanes))).toEqual(["o/r", "o/r"]);
+        expect([(yield* read("/api/w/1/lanes?repo=o/secret"))[0]]).toEqual([404]);
+        expect([(yield* read("/api/w/1/lanes?repo=o/r"))[0]]).toEqual([200]);
+        // Only the readable repo's object was asked.
+        expect(a.lanes).toEqual([501, 501]);
+
         for (const [path, ofA] of [
           ["/api/w/1/events?repo=o/secret", "/api/w/1/events?repo=o/r"],
           // GitHub's repo names ignore case.
@@ -167,11 +176,82 @@ describe("crates/web/src/lib.rs", () => {
     );
   });
 
-  it.effect("a_user_reaches_only_their_workspaces (its events half)", () => {
+  it.effect("lists the lanes by repo, then trunk, as the Rust's store orders them", () => {
+    const a = app({ github: readsOther });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, 501, "o/r");
+        yield* known(1, 503, "o/other");
+        const lanes = yield* a.fetch(get("/api/w/1/lanes", COOKIE));
+        expect(lanes.status).toBe(200);
+        expect((JSON.parse(lanes.text) as Array<Json>).map((l) => [l.repo, l.trunk])).toEqual([
+          ["o/other", "main"],
+          ["o/other", "release"],
+          ["o/r", "main"],
+          ["o/r", "release"],
+        ]);
+      }),
+    );
+  });
+
+  // Not the Rust's, which read every lane from one database: each repo's lanes are its object's,
+  // so only the repos whose queue runs are asked (the workspace's own row says so), and one that
+  // cannot answer shows as that repo, said why, among the others.
+  it.effect("asks only the repos whose queue runs", () => {
+    const a = app({ github: readsOther });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, 501, "o/r");
+        yield* known(1, 503, "o/other");
+        yield* (yield* Workspaces).setEnabled(
+          1,
+          { repoId: 503, name: Option.getOrThrow(RepoName.parse("o/other")) },
+          Option.some(false),
+          T0,
+        );
+        const lanes = yield* a.fetch(get("/api/w/1/lanes", COOKIE));
+        expect(lanes.status).toBe(200);
+        expect(a.lanes).toEqual([501]);
+        expect(new Set((JSON.parse(lanes.text) as Array<Json>).map((l) => l.repo))).toEqual(
+          new Set(["o/r"]),
+        );
+      }),
+    );
+  });
+
+  it.effect("shows a repo whose object cannot answer as that repo, said why", () => {
+    const a = app({ github: readsOther, lanesDown: [503] });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, 501, "o/r");
+        yield* known(1, 503, "o/other");
+        const lanes = yield* a.fetch(get("/api/w/1/lanes", COOKIE));
+        expect(lanes.status).toBe(200);
+        expect(JSON.parse(lanes.text)).toEqual([
+          {
+            repo: "o/other",
+            trunk: "",
+            entries: [],
+            batch: null,
+            unavailable: "its queue could not be read",
+          },
+          { repo: "o/r", trunk: "main", entries: [], batch: null },
+          { repo: "o/r", trunk: "release", entries: [], batch: null },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("a_user_reaches_only_their_workspaces (its lanes and events halves)", () => {
     const a = app();
     return a.run(
       Effect.gen(function* () {
         yield* session("tok");
+        expect((yield* a.fetch(get("/api/w/1/lanes", COOKIE))).status).toBe(200);
+        expect((yield* a.fetch(get("/api/w/2/lanes", COOKIE))).status).toBe(404);
         // Past the checks, 501 here, as the Rust's 200.
         expect((yield* a.fetch(get("/api/w/1/events?repo=o/r", COOKIE))).status).toBe(501);
         expect((yield* a.fetch(get("/api/w/2/events?repo=o/r", COOKIE))).status).toBe(404);
@@ -1162,14 +1242,17 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.map(History, (h) =>
-          queuePort({
-            ...h,
-            exitStats: (...args) => {
-              reads++;
-              return h.exitStats(...args);
+        Effect.zipWith(History, QueueLanes, (h, lanes) =>
+          queuePort(
+            {
+              ...h,
+              exitStats: (...args) => {
+                reads++;
+                return h.exitStats(...args);
+              },
             },
-          }),
+            lanes,
+          ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
       const a = app({ github: reading(names), ports: { queue: counting } });
@@ -1220,14 +1303,17 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.map(History, (h) =>
-          queuePort({
-            ...h,
-            exitStats: (...args) => {
-              reads++;
-              return h.exitStats(...args);
+        Effect.zipWith(History, QueueLanes, (h, lanes) =>
+          queuePort(
+            {
+              ...h,
+              exitStats: (...args) => {
+                reads++;
+                return h.exitStats(...args);
+              },
             },
-          }),
+            lanes,
+          ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
       const a = app({ github: reading(["o/busy", "o/quiet"]), ports: { queue: counting } });

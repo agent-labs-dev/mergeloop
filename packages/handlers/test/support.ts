@@ -38,6 +38,8 @@ import {
   Owners,
   type Polled,
   ProviderFailed,
+  QueueLanes,
+  QueueLanesFailed,
   QueueLive,
   QueueWake,
   ReposLive,
@@ -319,6 +321,8 @@ export interface AppOptions extends Options {
     never,
     AuthConfig | Vault | HttpClient.HttpClient | Limiter | InstallationTokens
   >;
+  /** The repos whose objects cannot answer for their lanes, by id. */
+  readonly lanesDown?: ReadonlyArray<number>;
 }
 
 /** The store calls a request's handlers made, by service and method. */
@@ -390,6 +394,8 @@ export const app = (options: AppOptions = {}) => {
   const woken: Array<string> = [];
   /** The handlers' calls to the stores, in order. */
   const store: Array<string> = [];
+  /** The repos whose objects were asked for their lanes, by id. */
+  const lanes: Array<number> = [];
   const own = GROUPS.map(
     (g) => options.ports?.[g] ?? (LIVE[g] as unknown as Layer.Layer<never, never, never>),
   ).reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
@@ -435,6 +441,27 @@ export const app = (options: AppOptions = {}) => {
       Layer.provideMerge(options.access ?? GitHubAccess.layer),
       // A port that builds its own `GitHubAccess` finds the world's kept tokens too.
       Layer.provideMerge(installationTokens),
+    ),
+    Layer.succeed(
+      QueueLanes,
+      QueueLanes.of({
+        ofRepo: (repoId, name) =>
+          Effect.suspend(() => {
+            lanes.push(repoId);
+            if (options.lanesDown?.includes(repoId)) {
+              return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
+            }
+            // Out of order, as no store would answer them: the route orders them.
+            return Effect.succeed(
+              ["release", "main"].map((trunk) => ({
+                repo: name.toString(),
+                trunk,
+                entries: [],
+                batch: null,
+              })),
+            );
+          }),
+      }),
     ),
     Layer.succeed(
       QueueWake,
@@ -497,6 +524,7 @@ export const app = (options: AppOptions = {}) => {
     providers,
     vaultCalls,
     cut,
+    lanes,
   };
 };
 

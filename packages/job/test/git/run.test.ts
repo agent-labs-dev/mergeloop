@@ -11,6 +11,7 @@ import * as Group from "../../src/agent/group.ts";
 import * as Budget from "../../src/budget.ts";
 import * as Child from "../../src/child.ts";
 import * as Git from "../../src/git/run.ts";
+import { runs as alive } from "../runs.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "git-run-"));
 
@@ -20,15 +21,6 @@ const fakeGit = (script: string) => {
   writeFileSync(join(bin, "git"), `#!/bin/sh\n${script}\n`);
   chmodSync(join(bin, "git"), 0o755);
   return { PATH: `${bin}:${process.env.PATH}`, HOME: dir() };
-};
-
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 const failure = async (p: Promise<unknown>) => {

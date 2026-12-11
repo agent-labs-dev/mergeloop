@@ -237,7 +237,7 @@ export const stream = (
     } catch (e) {
       // Nothing started: the transcript opened for it is closed before the run fails.
       if (fd !== undefined) closeSync(fd);
-      reject(new Error(`spawn ${name}: ${(e as Error).message}`));
+      reject(new Error(`spawn ${name}: ${osError(e as NodeJS.ErrnoException)}`));
       return;
     }
     const out: Writable =
@@ -501,9 +501,8 @@ export const stream = (
         if (status !== undefined) ended();
       }),
     );
-    child.on(
-      "exit",
-      guard("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+    void started.exited.then(
+      guard("exit", ({ code, signal }: Group.Exit) => {
         exited = true;
         status = statusOf(code, signal);
         if (child.stdout.readableEnded) return ended();

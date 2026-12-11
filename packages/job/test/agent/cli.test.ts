@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cli from "../../src/agent/cli.ts";
+import { runs as alive } from "../runs.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "cli-test-"));
 const sh = (script: string): Cli.Spawn => ({
@@ -52,15 +53,6 @@ const holdThreadPool = (): (() => Promise<void>) => {
     await done;
     closeSync(fd);
   };
-};
-
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 describe("stream", () => {

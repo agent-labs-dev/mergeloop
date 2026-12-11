@@ -2,7 +2,7 @@
 // public repos. Ported from `BillingStore` in `crates/store/src/billing.rs`. Times are unix
 // milliseconds here, seconds in Postgres.
 
-import { type StoreError, wrap } from "@mergeloop/store/errors";
+import { StoreError, wrap } from "@mergeloop/store/errors";
 import { naturals, option } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -25,6 +25,17 @@ export interface Subscription {
   readonly quantity: number;
   readonly trialEnd: Option.Option<number>;
 }
+
+/** The longest key a fair-use count may name. */
+export const MAX_KEY = 200;
+
+/** A key as a count names it: visible ASCII, at most `MAX_KEY` characters. */
+const plainKey = (key: string) =>
+  /^[\x21-\x7e]{1,200}$/.test(key)
+    ? Effect.void
+    : Effect.fail(
+        new StoreError({ message: "a fair-use key is visible ASCII, at most 200 characters" }),
+      );
 
 /** `pr` for a PR that joined a queue, `job` for a job. */
 export type FairUse = "pr" | "job";
@@ -130,6 +141,22 @@ export class Billing extends Context.Service<
       kind: FairUse,
       at: number,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * Counts one use of `kind` named `key` at `at`, unless that key is counted already: one
+     * statement. Whether it counted now.
+     */
+    readonly countOnce: (
+      installationId: number,
+      kind: FairUse,
+      key: string,
+      at: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Takes back the use of `kind` named `key`: one statement. Whether there was one. */
+    readonly uncount: (
+      installationId: number,
+      kind: FairUse,
+      key: string,
+    ) => Effect.Effect<boolean, StoreError>;
     /** How many of `kind` the workspace recorded since `since`, inclusive. */
     readonly fairUseSince: (
       installationId: number,
@@ -305,6 +332,24 @@ export class Billing extends Context.Service<
             Effect.asVoid,
             wrap("unrecord fair use"),
           ),
+        countOnce: (installationId, kind, key, at) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, at });
+            yield* plainKey(key);
+            const rows = yield* sql<{ one: number }>`INSERT OR IGNORE INTO fair_use
+              (installation_id, kind, at, key) VALUES (${installationId}, ${kind}, ${at}, ${key})
+              RETURNING 1 AS one`;
+            return rows.length === 1;
+          }).pipe(wrap("count fair use once")),
+        uncount: (installationId, kind, key) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId });
+            yield* plainKey(key);
+            const rows = yield* sql<{ one: number }>`DELETE FROM fair_use
+              WHERE installation_id = ${installationId} AND kind = ${kind} AND key = ${key}
+              RETURNING 1 AS one`;
+            return rows.length === 1;
+          }).pipe(wrap("uncount fair use")),
         fairUseSince: (installationId, kind, since) =>
           sql<{ n: number }>`SELECT count(*) AS n FROM fair_use
             WHERE installation_id = ${installationId} AND kind = ${kind} AND at >= ${since}`.pipe(

@@ -436,6 +436,16 @@ export const STRIPE_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+/**
+ * A fair-use count that names what it counts (a job's start, a PR's joining), so a start replayed
+ * after a crash, or a step retried, is counted once: one row per workspace, kind and key. Rows
+ * without a key, as the Rust wrote them, count beside them.
+ */
+export const FAIR_USE_KEYS_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE fair_use ADD COLUMN key TEXT",
+  "CREATE UNIQUE INDEX fair_use_by_key ON fair_use (installation_id, kind, key) WHERE key IS NOT NULL",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -447,6 +457,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "7_stripe": STRIPE_DDL,
   "8_session_user": SESSION_USER_DDL,
   "9_sign_ins": SIGN_INS_DDL,
+  "10_fair_use_keys": FAIR_USE_KEYS_DDL,
 };
 
 /**

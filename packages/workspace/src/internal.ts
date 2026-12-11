@@ -94,7 +94,7 @@ export const TABLES = {
     trial_end: 0,
   },
   seats: { installation_id: 0, login: 256, added_at: 0 },
-  fair_use: { installation_id: 0, kind: 8, at: 0 },
+  fair_use: { installation_id: 0, kind: 8, at: 0, key: 200 },
   redeliveries: {
     guid: 256,
     delivery_id: 0,

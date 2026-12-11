@@ -11,6 +11,7 @@ import { type Json, parse } from "../src/json.ts";
 import { messagesUsage, reserve, responsesUsage, settle } from "../src/meter.ts";
 import { leaks as leaksIn } from "../src/reduce.ts";
 import { type Call, type Ledger, MAX_LINE, type Outcome, relay } from "../src/relay.ts";
+import { MAX_NAMES } from "../src/scan.ts";
 import { type Captured, capture, concat, drain, str, text, unkind, until } from "./upstream.ts";
 
 const KEY = "sk-ant-api03-Q7vX2mN9pL4kR8tY6wE1zA5sD3fG0hJ";
@@ -1452,5 +1453,81 @@ describe("the model ran only once output is sent (review 3, R4)", () => {
       ),
     );
     expect(b.state.outcomes).toEqual(["model-response"]);
+  });
+});
+
+describe("the model ran only once the CLI has its output (review 4, F4)", () => {
+  const start =
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}\n\n';
+  const hello =
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n';
+  // Whatever stops the stream right after the output, in the same chunk: a line of no stream,
+  // data that does not read as JSON, an event past its bound, a credential.
+  const stops = [
+    "GARBAGE_NOT_SSE_LINE\n",
+    'event: content_block_delta\ndata: {"_":0,"_":1}\n\n',
+    `: ${"x".repeat(MAX_LINE)}\n`,
+    `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${KEY}"}}\n\n`,
+  ];
+
+  it("says model-response exactly when the CLI got output, a stop in the same chunk or not", async () => {
+    for (const [i, stop] of stops.entries())
+      for (const chunk of [1 << 30, 7]) {
+        const { state, ledger } = record();
+        const bytes = text(start + hello + stop);
+        const res = await relay(
+          call("messages", anthropic, ledger),
+          unkind({ status: 200, headers: {}, bytes }, { chunk }).response,
+        );
+        const got = await drain(res);
+        const saw = str(got.bytes).includes('"text":"hello"');
+        expect([i, chunk, got.ended, saw, state.outcomes]).toEqual([
+          i,
+          chunk,
+          "error",
+          saw,
+          [saw ? "model-response" : "other"],
+        ]);
+        // Whole events read before the stop are each checked, and go first.
+        expect([i, chunk, saw]).toEqual([i, chunk, true]);
+      }
+  });
+});
+
+describe("what is scanned, and what is not sent (review 4, F1)", () => {
+  it("stops a stream that names more property names than are looked at", async () => {
+    const names = Array.from({ length: MAX_NAMES + 1 }, (_, i) => `"n${i}":"v"`).join(",");
+    const bytes = text(
+      `event: ping\ndata: {"type":"ping",${names}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`,
+    );
+    const { ledger } = record();
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      unkind({ status: 200, headers: {}, bytes }).response,
+    );
+    expect((await drain(res)).ended).toBe("error");
+    const fewer = Array.from({ length: MAX_NAMES - 2 }, (_, i) => `"n${i}":"v"`).join(",");
+    const ok = text(
+      `event: ping\ndata: {"type":"ping",${fewer}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`,
+    );
+    const res2 = await relay(
+      call("messages", anthropic, record().ledger),
+      unkind({ status: 200, headers: {}, bytes: ok }).response,
+    );
+    expect((await drain(res2)).ended).toBe("close");
+  });
+
+  it("gives a refused credential's answer no time to wait", async () => {
+    for (const status of [401, 403, 429]) {
+      const upstream = new Response("{}", {
+        status,
+        headers: { "retry-after": "30", "retry-after-ms": "30000" },
+      });
+      const res = await relay(call("messages", anthropic, record().ledger), upstream);
+      await drain(res);
+      expect([status, res.headers.get("retry-after"), res.headers.get("retry-after-ms")]).toEqual(
+        status === 429 ? [status, "30", "30000"] : [status, null, null],
+      );
+    }
   });
 });

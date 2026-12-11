@@ -4,7 +4,8 @@
 // - a 2xx answer is read as the stream every forwarded request asks for (`stream: true` is all a
 //   recording showed), as the event-stream format defines it: whole events, their data's lines
 //   joined, every line of an event counted against one bound (`MAX_LINE`). Each event goes through
-//   byte for byte once it is whole; a line of no field is no stream, and the call is cut. An error
+//   byte for byte once it is whole; a line of no field is no stream, and the call is cut, as it is
+//   for an event whose data does not read as JSON (`json.ts`), which is not sent. An error
 //   frame is written here (`reduce.ts`). Before an event is sent, `scan.ts` checks that it does not
 //   complete a credential or token in what the CLI will read: a second line, whose limits it states;
 // - any other answer is the provider's error, written here, and settled at nothing.
@@ -22,7 +23,8 @@
 // | What the proxy saw                                                    | The record says     |
 // |-----------------------------------------------------------------------|---------------------|
 // | model output sent to the CLI: the first event past the opening, sent  | model response      |
-// |   whole (a held usage event counts once it is released)               |   (before it goes)  |
+// |   whole (a held usage event counts once it is released), and handed   |   (before it goes)  |
+// |   over: events read before a stop go first, the stop after them      |                     |
 // | a 401, 402, 403, 429 or 5xx                                           | refusal             |
 // | any other non-2xx                                                     | neither             |
 // | before any output: an error frame naming a refusal                    | refusal             |
@@ -225,7 +227,12 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
   };
   const written = async (status: number, raw: Uint8Array | undefined) => {
     headers.set("content-type", "application/json");
-    if (status === 401 || status === 403) headers.set("x-should-retry", "false");
+    if (status === 401 || status === 403) {
+      // Never retried: no time to wait either.
+      headers.set("x-should-retry", "false");
+      headers.delete("retry-after");
+      headers.delete("retry-after-ms");
+    }
     // Only an error status carries a body: any other (a 204, a 304) is answered as a 502.
     const shown = status >= 400 && status <= 599 ? status : 502;
     return new Response(reduceError(call.api, shown, raw, secrets, call.grant.model), {
@@ -265,11 +272,16 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
     data: [],
   };
   let holding = false;
+  /** Model output waiting in `out` to be sent: told the record as it is sent, not before. */
+  let unsent = false;
+  /** A stop found after output that is still to be sent: done at the next read, once it is. */
+  let stopping: { readonly byProvider: boolean } | undefined;
   const held: Array<Uint8Array> = [];
   let heldSize = 0;
   const usages: Array<Json> = [];
   let closed = false;
-  // The model ran once its output is sent to the CLI: told the record before the CLI can read it.
+  // The model ran once its output is sent to the CLI: told the record before the CLI can read it,
+  // and only when the bytes are handed over (`emit`), never for output a later stop keeps back.
   const first = async () => {
     if (output) return;
     output = true;
@@ -280,8 +292,13 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
     new ReadableStream<Uint8Array>({
       async pull(controller) {
         const out: Array<Uint8Array> = [];
-        const emit = () => {
-          if (out.length > 0 && !closed) controller.enqueue(concat(out.splice(0)));
+        const emit = async () => {
+          if (out.length === 0 || closed) return;
+          // Told before the CLI can read it. A CLI that hangs up while it is told gets nothing, and
+          // the record says the model ran: its own hang-up, no refund either way.
+          if (unsent) await first();
+          unsent = false;
+          if (!closed) controller.enqueue(concat(out.splice(0)));
         };
         const keep = (bytes: Uint8Array) => {
           heldSize += bytes.length;
@@ -296,6 +313,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
         ) => {
           const data = dataLines.join("\n");
           const v = dataLines.length === 0 ? undefined : value(data);
+          // Data that does not read as JSON is not looked at less: it is not sent at all.
+          if (dataLines.length > 0 && v === undefined) throw new Stop();
           const type = name ?? (isObj(v) && typeof v.type === "string" ? v.type : undefined);
           // An event with no type goes nowhere: no CLI acts on it.
           if (type === undefined) return;
@@ -306,7 +325,7 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             return void (holding ? keep : (b: Uint8Array) => out.push(b))(encoder.encode(frame));
           }
           // Checked before it is sent: with what came before, it must not complete a secret.
-          if (scan.holds(decoder.decode(raw), v)) throw new Stop();
+          if (scan.holds(decoder.decode(raw), v === undefined ? undefined : data)) throw new Stop();
           if (type === "message_start")
             start = isObj(v) && isObj(v.message) ? v.message.usage : undefined;
           if (USAGE[call.api].has(type)) {
@@ -316,16 +335,16 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           if (holding) {
             keep(raw);
             if (!SETTLED[call.api].has(type)) return;
-            emit();
+            await emit();
             holding = false;
             // The usage reaches the CLI only once its settle has committed; it is output then.
             if (!(await end(cost(call, start, usages)))) throw new Stop();
-            await first();
             out.push(...held.splice(0));
+            unsent = true;
             heldSize = 0;
             return;
           }
-          if (!OPENING[call.api].has(type)) await first();
+          if (!OPENING[call.api].has(type)) unsent = true;
           out.push(raw);
         };
         const onLine = async (line: Uint8Array) => {
@@ -353,6 +372,7 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           if (how === "close") controller.close();
           else controller.error(new Error("the provider's stream was cut"));
         };
+        if (stopping !== undefined) return stop("error", stopping.byProvider);
         try {
           while (out.length === 0 && !closed) {
             const { done, value: chunk } = await reader.read();
@@ -372,13 +392,21 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             if (restSize > MAX_LINE) throw new Stop();
             if (tail.length > 0) rest.push(tail.slice());
           }
-          emit();
+          await emit();
         } catch (e) {
           call.abort();
           await reader.cancel().catch(() => {});
           // A cut for this proxy's own limits is neither the model's answer nor a refusal; a
           // broken read or no stream is the provider's.
-          await stop("error", e instanceof Stop ? e.byProvider : true);
+          const byProvider = e instanceof Stop ? e.byProvider : true;
+          // Whole events read before the stop, each checked, go first; the stop follows at the next
+          // read, once the CLI has them, so the record says the model ran only if the CLI got it.
+          if (out.length > 0 && !closed) {
+            stopping = { byProvider };
+            await emit();
+            return;
+          }
+          await stop("error", byProvider);
         }
       },
       async cancel() {

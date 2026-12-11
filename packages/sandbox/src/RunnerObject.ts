@@ -50,9 +50,9 @@ export interface World {
   /**
    * Runs `command`, and gives what it learned as the machine's event. A command that failed
    * gives none: the machine asks again on its own schedule. Each is bounded in time by its port:
-   * nothing cuts a command short once it runs.
+   * nothing cuts a command short once it runs. `job`: the record it was found current against.
    */
-  readonly run: (command: Action) => Effect.Effect<R.Event | undefined>;
+  readonly run: (command: Action, job: R.Job | undefined) => Effect.Effect<R.Event | undefined>;
 }
 
 /** The machine the object runs: `runner.ts`'s, unless a test gives another. */
@@ -141,12 +141,14 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
           Effect.gen(function* () {
             const [first] = yield* storage.owed;
             if (first === undefined) return undefined;
-            if (machine.current(yield* storage.job, first.command)) {
+            const job = yield* storage.job;
+            if (machine.current(job, first.command)) {
               // Every send recorded before it is made, in the transaction that finds it current:
               // one run again after an eviction is told apart from the first.
               const record = machine.sent(first.command);
-              if (record !== undefined) yield* stepIn(record);
-              return first;
+              if (record === undefined) return { ...first, job };
+              yield* stepIn(record);
+              return { ...first, job: yield* storage.job };
             }
             yield* storage.strike(first.id);
             return "late" as const;
@@ -154,7 +156,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         );
         if (next === undefined) return;
         if (next === "late") continue;
-        const answered = yield* world.run(next.command);
+        const answered = yield* world.run(next.command, next.job);
         if (next.command._tag === "Purge") {
           // Deleted only while no attempt has begun since the purge was owed.
           yield* storage.transaction(

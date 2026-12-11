@@ -1,0 +1,567 @@
+// The runner's object as the outside reaches it, over fakes of its ports: each call becomes a
+// machine event or is dropped, each command runs on its port, the mailbox stores in this object,
+// and the slots are answered while a start waits on them.
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Semaphore from "effect/Semaphore";
+import { TestClock } from "effect/testing";
+import * as JR from "../src/JobRunner.ts";
+import type * as J from "../src/job.ts";
+import type * as M from "../src/mailbox.ts";
+import type * as O from "../src/RunnerObject.ts";
+import * as R from "../src/runner.ts";
+
+const request = (more: Partial<J.Request> = {}): J.Request => ({
+  requesterTag: "queue",
+  installationId: 7,
+  repoId: 42,
+  requesterId: "w1",
+  prNumber: 5,
+  expectedHead: "head0",
+  task: "review",
+  agent: true,
+  publishMode: "move",
+  ...more,
+});
+
+const pr: J.Pr = {
+  number: 5,
+  baseRepoId: 42,
+  baseFullName: "o/r",
+  headSha: "head0",
+  headRepoId: 42,
+  headFullName: "o/r",
+  headRef: "feat",
+  maintainerCanModify: true,
+};
+
+/** Storage in memory: the runner's record and outbox, the mailbox's box, and the spec. */
+const memory = () => {
+  const s = {
+    job: undefined as R.Job | undefined,
+    owed: [] as Array<O.Owed>,
+    nextId: 1,
+    last: 0,
+    alarm: null as number | null,
+    box: undefined as M.Box | undefined,
+    spec: undefined as string | undefined,
+  };
+  const lock = Semaphore.makeUnsafe(1);
+  const op = <A>(f: () => A) => Effect.andThen(Effect.yieldNow, Effect.sync(f));
+  const storage: JR.Storage = {
+    job: op(() => s.job),
+    putJob: (job) =>
+      op(() => {
+        s.job = job;
+      }),
+    owed: op(() => [...s.owed]),
+    owe: (cs) =>
+      op(() => {
+        for (const command of cs) s.owed.push({ id: s.nextId++, command });
+      }),
+    strike: (id) =>
+      op(() => {
+        s.owed = s.owed.filter((o) => o.id !== id);
+      }),
+    lastAttempt: op(() => s.last),
+    setLastAttempt: (n) =>
+      op(() => {
+        s.last = n;
+      }),
+    purge: op(() => {
+      s.job = undefined;
+      s.owed = [];
+      s.box = undefined;
+      s.spec = undefined;
+    }),
+    spec: op(() => s.spec),
+    putSpec: (spec) =>
+      op(() => {
+        s.spec = spec;
+      }),
+    forgetSpec: op(() => {
+      s.spec = undefined;
+    }),
+    box: op(() => s.box),
+    putBox: (box) =>
+      op(() => {
+        s.box = box;
+      }),
+    transaction: (effect) => Semaphore.withPermit(lock, effect),
+  };
+  const alarm: O.Alarm = {
+    get: op(() => s.alarm),
+    set: (at) =>
+      op(() => {
+        s.alarm = at;
+      }),
+    delete: op(() => {
+      s.alarm = null;
+    }),
+  };
+  return { s, storage, alarm };
+};
+
+/** Fakes of every port, each call logged by its name. */
+const fakes = (more: Partial<JR.Ports> = {}) => {
+  const log: Array<string> = [];
+  const running = new Map<string, { timeoutMs: number }>();
+  const note = <A>(name: string, a: A) =>
+    Effect.sync(() => {
+      log.push(name);
+      return a;
+    });
+  const ports: JR.Ports = {
+    containers: {
+      start: (c) =>
+        Effect.sync(() => {
+          log.push(`start ${c.container} ${c.attempt}/${c.run} ${c.inactivityTimeoutMs}`);
+          running.set(`${c.attempt}/${c.run}`, { timeoutMs: c.inactivityTimeoutMs });
+          return true;
+        }),
+      stop: (attempt, run) =>
+        Effect.sync(() => {
+          log.push(`stop ${attempt}/${run}`);
+          running.delete(`${attempt}/${run}`);
+        }),
+      status: (attempt, run, timeoutMs) =>
+        Effect.sync(() => {
+          log.push(`status ${attempt}/${run}${timeoutMs === undefined ? "" : ` ${timeoutMs}`}`);
+          return running.has(`${attempt}/${run}`);
+        }),
+      destroy: (attempt) =>
+        Effect.sync(() => {
+          log.push(`destroy ${attempt}`);
+          for (const k of running.keys()) if (k.startsWith(`${attempt}/`)) running.delete(k);
+        }),
+    },
+    slots: {
+      acquire: (attempt) => note(`acquire ${attempt}`, "acquired" as const),
+      release: (attempt) => note(`release ${attempt}`, undefined),
+    },
+    github: {
+      readPr: () => note("readPr", pr),
+      updateBranch: (i) =>
+        note(`update ${i.ref} ${i.expectedOld}->${i.newSha}`, "updated" as const),
+      branchSha: () => note("branchSha", undefined),
+    },
+    revoke: (attempt) => note(`revoke ${attempt}`, undefined),
+    deliver: (attempt, result) =>
+      note(`deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`, true),
+    purgeOutput: note("purgeOutput", undefined),
+    specOf: (job) => `spec of ${job.attempt}`,
+    check: (_job, parts) =>
+      note(`check ${parts.map((p) => p.name).join(",")}`, { _tag: "Output", output: "out" }),
+    parts: {
+      put: (key, _body, length) => note(`put ${M_key(key)} ${length}`, { sha256: "s" }),
+      delete: (key) => note(`delete ${M_key(key)}`, undefined),
+    },
+    ...more,
+  };
+  return { log, running, ports };
+};
+const M_key = (k: M.PartKey) => `${k.attempt}/${k.run}/${k.name}/${k.seq}`;
+
+const body: M.Body = { cancel: Effect.void };
+
+const runOf = (job: R.Job | undefined) =>
+  job !== undefined && "run" in job.phase ? (job.phase.run as number) : 0;
+
+describe("the runner's object, from outside", () => {
+  it.effect("makes every call an event of a machine that issues nothing, and does nothing", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const idle: O.Machine = {
+        step: (job) => ({ job, effects: [] }),
+        nextAlarm: R.nextAlarm,
+        current: () => true,
+        sent: R.sent,
+      };
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports, idle);
+      const caller = { attempt: 1, run: 1 };
+      yield* runner.start(request());
+      yield* runner.cancel("d");
+      yield* runner.ack(1);
+      yield* runner.prepared(1, 1, { _tag: "Conflict" });
+      yield* runner.publisherFetched(1, 1);
+      yield* runner.published(1, 1, { _tag: "Rejected", reason: "r" });
+      expect((yield* runner.spec(caller))._tag).toBe("Refused");
+      expect((yield* runner.upload(caller, "result.json", 2, body))._tag).toBe("Refused");
+      expect((yield* runner.done(caller))._tag).toBe("Refused");
+      expect(yield* runner.confirm({ key: "k", attempt: 1, ceiling: 0 })).toBe("stopped");
+      yield* runner.alarm;
+      expect(f.log).toEqual([]);
+      expect(m.s).toMatchObject({ job: undefined, owed: [], alarm: null, box: undefined });
+    }),
+  );
+
+  it.effect("runs a review: its container, its spec once, its files stored here, its result", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      expect(yield* runner.start(request())).toEqual({ _tag: "Accepted", acceptedAt: 0 });
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      const spec = yield* runner.spec(caller);
+      expect(spec).toMatchObject({ _tag: "Spec", body: "spec of 1" });
+      expect(yield* runner.spec(caller)).toMatchObject({ _tag: "Refused", status: 410 });
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:working" });
+      // Another run, or another attempt, is not this job's running container.
+      expect(yield* runner.spec({ attempt: 1, run: 9 })).toMatchObject({ status: 404 });
+      yield* runner.upload(caller, "result.json", 2, body);
+      yield* runner.upload(caller, "review.json", 3, body);
+      yield* runner.done(caller);
+      expect(f.log).toEqual([
+        "acquire 1",
+        "readPr",
+        `start jobbox 1/1 ${R.JOB_CEILING_MS}`,
+        "put 1/1/result.json/0 2",
+        "put 1/1/review.json/1 3",
+        "check result.json,review.json",
+        "stop 1/1",
+        `status 1/1 ${R.JOB_CEILING_MS}`,
+        "revoke 1",
+        "release 1",
+        "deliver 1 out",
+      ]);
+      yield* runner.ack(1);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Delivered" });
+      // A week on, the job's stored output is deleted with its record.
+      yield* TestClock.adjust(R.PURGE_AFTER_MS);
+      yield* runner.alarm;
+      expect(f.log.slice(-3)).toEqual(["revoke 1", "release 1", "purgeOutput"]);
+      expect(yield* runner.status).toBeUndefined();
+    }),
+  );
+
+  it.effect("delivers the files' refusal, and publishes nothing", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes({
+        check: () =>
+          Effect.succeed({
+            _tag: "Failure",
+            failure: "Invalid",
+            reason: "result.json: no outcome",
+          }),
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request({ task: "fix" }));
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      yield* runner.spec(caller);
+      yield* runner.done(caller);
+      expect(f.log.filter((l) => l.startsWith("start") || l.startsWith("deliver"))).toEqual([
+        `start jobbox 1/1 ${R.JOB_CEILING_MS}`,
+        "deliver 1 Invalid",
+      ]);
+    }),
+  );
+
+  it.effect("rebases through the Publisher's reports, then moves the branch itself", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request({ task: "rebase" }));
+      yield* runner.publisherFetched(1, 1);
+      yield* runner.prepared(1, 1, { _tag: "Clean", created: "new0" });
+      expect(f.log).toEqual([
+        "acquire 1",
+        "readPr",
+        `start publisher 1/1 ${R.JOB_CEILING_MS}`,
+        "stop 1/1",
+        `status 1/1 ${R.JOB_CEILING_MS}`,
+        "update refs/heads/feat head0->new0",
+        "revoke 1",
+        "release 1",
+        "deliver 1 new0",
+      ]);
+    }),
+  );
+
+  it.effect("takes the Publisher's word that it has its spec only in a Publisher's phase", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request({ task: "fix" }));
+      yield* runner.publisherFetched(1, 1);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+      // A fix's result is published by the Publisher, whose word counts in its phase.
+      const caller = { attempt: 1, run: 1 };
+      yield* runner.spec(caller);
+      yield* runner.done(caller);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Publishing:booting" });
+      yield* runner.publisherFetched(1, 2);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Publishing:working" });
+    }),
+  );
+
+  it.effect("keeps a spec for the JobBox alone: a Publisher's start stores none", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const runner = yield* JR.make(m.storage, m.alarm, fakes().ports);
+      yield* runner.start(request({ task: "rebase" }));
+      expect([yield* runner.status, m.s.spec]).toEqual([
+        { attempt: 1, state: "Preparing:booting" },
+        undefined,
+      ]);
+    }),
+  );
+
+  it.effect("takes a container it cannot tell about as nothing learned, not as stopped", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        containers: { ...f.ports.containers, status: () => Effect.succeed(undefined) },
+      });
+      yield* runner.start(request());
+      yield* runner.spec({ attempt: 1, run: 1 });
+      yield* TestClock.adjust(R.TICK_MS);
+      yield* runner.alarm;
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:working" });
+    }),
+  );
+
+  it.effect("waits for the slots that did not answer, and refuses nothing for them", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        slots: { ...f.ports.slots, acquire: () => Effect.succeed(undefined) },
+      });
+      expect(yield* runner.start(request())).toEqual({
+        _tag: "Refused",
+        reason: "Accepting",
+      });
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Accepting" });
+    }),
+  );
+
+  it.effect("digests every field of the request", () =>
+    Effect.gen(function* () {
+      const base = yield* JR.digestOf(request());
+      const changed: Array<Partial<J.Request>> = [
+        { requesterTag: "other" },
+        { installationId: 8 },
+        { repoId: 43 },
+        { requesterId: "w2" },
+        { prNumber: 6 },
+        { expectedHead: "head1" },
+        { task: "fix" },
+        { agent: false },
+        { publishMode: "createOnly" },
+      ];
+      for (const more of changed)
+        expect(yield* JR.digestOf(request(more)), JSON.stringify(more)).not.toBe(base);
+    }),
+  );
+
+  it.effect("tells the requester a container the platform refused was not started", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        containers: { ...f.ports.containers, start: () => Effect.succeed(false) },
+      });
+      yield* runner.start(request());
+      expect(f.log.filter((l) => l.startsWith("deliver"))).toEqual(["deliver 1 NotStarted"]);
+    }),
+  );
+
+  it.effect("refuses a start GitHub did not answer about, keeping nothing", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        github: { ...f.ports.github, readPr: () => Effect.succeed(undefined) },
+      });
+      expect(yield* runner.start(request())).toEqual({
+        _tag: "Refused",
+        reason: "GitHubUnavailable",
+      });
+      expect(f.log).toEqual(["acquire 1", "revoke 1", "release 1"]);
+      expect(m.s.job).toBe(undefined);
+    }),
+  );
+
+  it.effect("answers the slots' confirm while its own start waits on them", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const asked: Array<string> = [];
+      let runner: Effect.Success<ReturnType<typeof JR.make>> | undefined;
+      const r = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        slots: {
+          ...f.ports.slots,
+          // The slots ask after an earlier attempt, and this one, before they grant the lease.
+          acquire: () =>
+            Effect.gen(function* () {
+              const it = runner as NonNullable<typeof runner>;
+              asked.push(yield* it.confirm({ key: "k", attempt: 0, ceiling: 0 }));
+              asked.push(yield* it.confirm({ key: "k", attempt: 1, ceiling: 0 }));
+              return "acquired" as const;
+            }),
+        },
+      });
+      runner = r;
+      expect(yield* r.start(request())).toEqual({ _tag: "Accepted", acceptedAt: 0 });
+      expect(asked).toEqual(["stopped", "stopped"]);
+      // Once its container runs, it says so, touching nothing.
+      f.log.length = 0;
+      expect(yield* r.confirm({ key: "k", attempt: 1, ceiling: 0 })).toBe("running");
+      expect(f.log).toEqual(["status 1/1"]);
+    }),
+  );
+
+  it.effect("refuses a start the slots have no room for", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        slots: { ...f.ports.slots, acquire: () => Effect.succeed("full" as const) },
+      });
+      expect(yield* runner.start(request())).toEqual({ _tag: "Refused", reason: "AtCapacity" });
+    }),
+  );
+
+  it.effect("reads the branch again after a failed update, on the next tick", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        github: { ...f.ports.github, updateBranch: () => Effect.succeed("refused" as const) },
+      });
+      yield* runner.start(request({ task: "rebase" }));
+      yield* runner.publisherFetched(1, 1);
+      yield* runner.prepared(1, 1, { _tag: "Clean", created: "new0" });
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Moving:waiting" });
+    }),
+  );
+
+  it.effect("takes an update GitHub did not answer as nothing learned: it may still land", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        github: { ...f.ports.github, updateBranch: () => Effect.succeed(undefined) },
+      });
+      yield* runner.start(request({ task: "rebase" }));
+      yield* runner.publisherFetched(1, 1);
+      yield* runner.prepared(1, 1, { _tag: "Clean", created: "new0" });
+      expect(m.s.job).toMatchObject({
+        // The shell recorded the send: GitHub's silence leaves it unanswered.
+        phase: { _tag: "Moving", awaiting: "updating", unanswered: [1] },
+      });
+    }),
+  );
+
+  it.effect("past the move's deadline tries no update; the last read at the old head is told", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        github: {
+          ...f.ports.github,
+          updateBranch: () => Effect.succeed("refused" as const),
+          branchSha: () => Effect.succeed("head0"),
+        },
+      });
+      yield* runner.start(request({ task: "rebase" }));
+      yield* runner.publisherFetched(1, 1);
+      yield* runner.prepared(1, 1, { _tag: "Clean", created: "new0" });
+      yield* TestClock.adjust(R.MOVE_MS);
+      yield* runner.alarm;
+      expect(f.log.at(-1)).toBe("deliver 1 MoveFailed");
+    }),
+  );
+
+  it.effect("gives up on a delivery that fails past a day, at once", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const begun = yield* Deferred.make<void>();
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        deliver: () =>
+          Deferred.succeed(begun, undefined).pipe(
+            Effect.andThen(Effect.sleep(R.NOTIFY_FOR_MS + 1)),
+            Effect.as(false),
+          ),
+      });
+      yield* runner.start(request());
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      yield* runner.spec(caller);
+      const done = yield* Effect.forkChild(runner.done(caller));
+      // The result is taken, and its delivery begun, before the day passes.
+      yield* Deferred.await(begun);
+      yield* TestClock.adjust(R.NOTIFY_FOR_MS + 1);
+      yield* Fiber.join(done);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Undeliverable" });
+    }),
+  );
+
+  it.effect("confirms an earlier attempt stopped, and a run it cannot tell about running", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      let known = true;
+      const runner = yield* JR.make(m.storage, m.alarm, {
+        ...f.ports,
+        containers: {
+          ...f.ports.containers,
+          status: (a, r, t) =>
+            known ? f.ports.containers.status(a, r, t) : Effect.succeed(undefined),
+        },
+      });
+      yield* runner.start(request());
+      expect(yield* runner.confirm({ key: "k", attempt: 0, ceiling: 0 })).toBe("stopped");
+      known = false;
+      expect(yield* runner.confirm({ key: "k", attempt: 1, ceiling: 0 })).toBe("running");
+    }),
+  );
+
+  it.effect("past the lease's ceiling, destroys the containers before reading its storage", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      let broken = false;
+      const storage: JR.Storage = {
+        ...m.storage,
+        job: Effect.suspend(() => (broken ? Effect.die("broken") : m.storage.job)),
+      };
+      const runner = yield* JR.make(storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      f.log.length = 0;
+      const lease = { key: "k", attempt: 1, ceiling: 1_000 };
+      // Within its ceiling, a reconcile only confirms.
+      expect(yield* runner.reconcile(lease)).toBe("running");
+      expect(f.log).toEqual(["status 1/1"]);
+      // At its ceiling, still within it.
+      yield* TestClock.adjust(1_000);
+      expect(yield* runner.reconcile(lease)).toBe("running");
+      f.log.length = 0;
+      yield* TestClock.adjust(1);
+      broken = true;
+      // Past it, with its storage broken, it still stops what it runs.
+      expect((yield* Effect.exit(runner.reconcile(lease)))._tag).toBe("Failure");
+      expect(f.log).toEqual(["destroy 1"]);
+      expect(f.running.size).toBe(0);
+      yield* runner.destroy({ ...lease, attempt: 2 });
+      expect(f.log).toEqual(["destroy 1", "destroy 2"]);
+    }),
+  );
+});

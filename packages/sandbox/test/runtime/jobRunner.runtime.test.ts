@@ -1,0 +1,308 @@
+// The job runner's Durable Object in local workerd (`Runner.ts`: `JobRunnerObject.activate` with
+// fake ports, on a clock the test moves). What only the runtime shows: its rows outlive an
+// eviction at every port call, its alarm runs it, a part streams into its rows, a call is
+// answered while a command waits, and both of the machine's rules hold in the object: an answer
+// is evidence of the moment it was asked, and a deadline is judged by when an event arrives.
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Test from "@alchemy.run/test/Vitest";
+import { expect } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as HttpBody from "effect/http/HttpBody";
+import * as HttpClient from "effect/http/HttpClient";
+import type * as J from "../../src/job.ts";
+import type * as M from "../../src/mailbox.ts";
+import * as R from "../../src/runner.ts";
+import type { World } from "./Runner.ts";
+import Stack from "./stack.ts";
+
+const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
+  providers: Cloudflare.providers(),
+  dev: true,
+});
+const stack = beforeAll(deploy(Stack), { timeout: 300_000 });
+afterAll(destroy(Stack));
+
+const sleep = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout(r, ms)));
+
+const request = (more: Partial<J.Request> = {}): J.Request => ({
+  requesterTag: "queue",
+  installationId: 7,
+  repoId: 42,
+  requesterId: "w1",
+  prNumber: 5,
+  expectedHead: "head0",
+  task: "review",
+  agent: true,
+  publishMode: "move",
+  ...more,
+});
+const first = { attempt: 1, run: 1 };
+
+/** The test runner `name`: its calls, which fail on anything but a 200, and its upload. */
+const runner = (name: string) =>
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    const attempt = <A>(call: string, ...args: Array<unknown>) =>
+      Effect.gen(function* () {
+        const res = yield* HttpClient.post(`${url}/runner/${name}/${call}`, {
+          body: HttpBody.text(JSON.stringify(args), "application/json"),
+        });
+        const text = yield* res.text;
+        if (res.status !== 200) return yield* Effect.fail(`${call}: ${text}`);
+        return JSON.parse(text) as A;
+      });
+    const call = <A>(c: string, ...args: Array<unknown>) =>
+      Effect.mapError(attempt<A>(c, ...args), (e) => new Error(String(e))).pipe(Effect.orDie);
+    /** Asked again, as a caller would, while the object was evicted under it. */
+    const again = <A>(c: string, ...args: Array<unknown>) =>
+      attempt<A>(c, ...args).pipe(
+        Effect.tapError(() => sleep(200)),
+        Effect.retry({ times: 40 }),
+        Effect.mapError((e) => new Error(String(e))),
+        Effect.orDie,
+      );
+    const upload = (file: string, bytes: Uint8Array) =>
+      Effect.gen(function* () {
+        const res = yield* HttpClient.put(`${url}/runner/${name}/upload/1/1/${file}`, {
+          body: HttpBody.uint8Array(bytes, "application/octet-stream"),
+        });
+        return JSON.parse(yield* res.text) as M.Answer;
+      }).pipe(Effect.orDie);
+    const state = Effect.map(call<{ state: R.State } | null>("status"), (s) => s?.state);
+    /** Polls the state until it is one of `want`, or `ms` pass. */
+    const reaches = (want: ReadonlyArray<R.State | undefined>, ms = 20_000) =>
+      Effect.gen(function* () {
+        const until = Date.now() + ms;
+        let s = yield* state;
+        while (!want.includes(s) && Date.now() < until) {
+          yield* sleep(100);
+          s = yield* state.pipe(Effect.catchDefect(() => Effect.succeed(s)));
+        }
+        return s;
+      });
+    const world = call<World>("world");
+    const logged = (line: string, ms = 20_000) =>
+      Effect.gen(function* () {
+        const until = Date.now() + ms;
+        while (!(yield* world).log.includes(line) && Date.now() < until) yield* sleep(50);
+        return (yield* world).log.includes(line);
+      });
+    return { call, again, upload, state, reaches, world, logged };
+  });
+
+const sha256 = (bytes: Uint8Array) =>
+  Effect.promise(async () =>
+    [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join(""),
+  );
+
+/** A review from start to its result taken, as the JobBox and the requester drive it. */
+const review = (r: Effect.Success<ReturnType<typeof runner>>) =>
+  Effect.gen(function* () {
+    // Told "Accepting", the requester asks again, as it does.
+    let reply = yield* r.again<R.Reply>("start", request());
+    for (let i = 0; i < 100 && reply._tag === "Refused" && reply.reason === "Accepting"; i++) {
+      yield* sleep(100);
+      reply = yield* r.again<R.Reply>("start", request());
+    }
+    expect(reply, JSON.stringify(reply)).toMatchObject({ _tag: "Accepted" });
+    yield* r.again("spec", first);
+    yield* r.again("done", first);
+    expect(yield* r.reaches(["Notifying"])).toBe("Notifying");
+    yield* r.again("ack", 1);
+    return yield* r.reaches(["Delivered"]);
+  });
+
+test(
+  "a review's whole life, its part streamed into the object's rows chunk by chunk",
+  Effect.gen(function* () {
+    const r = yield* runner("life");
+    expect(yield* r.call("start", request())).toMatchObject({ _tag: "Accepted" });
+    expect(yield* r.call("spec", first)).toMatchObject({ _tag: "Spec", body: "spec of 1" });
+    expect(yield* r.state).toBe("Running:working");
+    const bytes = crypto.getRandomValues(new Uint8Array(65_536));
+    const big = new Uint8Array(3 * 1024 * 1024 + 5);
+    for (let at = 0; at < big.length; at += bytes.length)
+      big.set(bytes.subarray(0, big.length - at), at);
+    const stored = yield* r.upload("result.json", big.subarray(0, 1_000));
+    expect(stored).toMatchObject({ _tag: "Stored" });
+    const bundle = yield* r.upload("result.bundle", big);
+    const sha = yield* sha256(big);
+    expect(bundle).toMatchObject({ _tag: "Stored", part: { length: big.length, sha256: sha } });
+    expect(yield* r.call("part", { ...first, name: "result.bundle", seq: 1 })).toEqual({
+      length: big.length,
+      sha256: sha,
+    });
+    expect(yield* r.call("done", first)).toMatchObject({ _tag: "Done" });
+    expect((yield* r.world).log.slice(-5)).toEqual([
+      "stop 1/1",
+      "status 1/1",
+      "revoke 1",
+      "release 1",
+      `deliver 1 ${(stored as { part: M.Part }).part.sha256},${sha}`,
+    ]);
+    yield* r.call("ack", 1);
+    expect(yield* r.state).toBe("Delivered");
+    // A week on, the alarm deletes the record and the parts' bytes.
+    yield* r.call("warp", R.PURGE_AFTER_MS, true);
+    expect(yield* r.reaches([undefined])).toBeUndefined();
+    expect(yield* r.call("part", { ...first, name: "result.bundle", seq: 1 })).toBeNull();
+    // The count of attempts outlives the purge: the next start is attempt 2.
+    yield* r.call("start", request());
+    expect(yield* r.call("status")).toMatchObject({ attempt: 2 });
+  }),
+);
+
+test(
+  "evicted at each port call, it runs again what it owed and ends as it would have",
+  Effect.gen(function* () {
+    const whole = yield* runner("whole");
+    expect(yield* review(whole)).toBe("Delivered");
+    const calls = (yield* whole.world).calls;
+    expect(calls).toBeGreaterThanOrEqual(8);
+    for (let at = 1; at <= calls; at++) {
+      const r = yield* runner(`evicted-${at}`);
+      yield* r.call("setWorld", { evictAt: at });
+      expect(yield* review(r), `evicted at call ${at}`).toBe("Delivered");
+      const w = yield* r.world;
+      expect(w.evictAt, `evicted at call ${at}`).toBeNull();
+      expect(w.up, `evicted at call ${at}: a container left up`).toEqual([]);
+      expect(w.log, `evicted at call ${at}: one run`).not.toContain("start jobbox 1/2");
+      expect(w.log.filter((l) => l === "release 1").length).toBeGreaterThan(0);
+    }
+  }),
+  { timeout: 600_000 },
+);
+
+test(
+  "the alarm runs it, in the object's clock: a run past its deadline is ended",
+  Effect.gen(function* () {
+    const r = yield* runner("alarm");
+    yield* r.call("start", request());
+    yield* r.call("spec", first);
+    yield* r.call("warp", R.RUN_MS, true);
+    expect(yield* r.reaches(["Notifying"])).toBe("Notifying");
+    expect((yield* r.call<R.Job>("job")).phase).toMatchObject({
+      result: { failure: "DeadlineExceeded" },
+    });
+    expect((yield* r.world).up).toEqual([]);
+  }),
+);
+
+test(
+  "a part that breaks off, or runs past its length, keeps no chunk and its stream is cancelled",
+  Effect.gen(function* () {
+    const r = yield* runner("broken-part");
+    // Two chunks and more written before the body breaks off.
+    const broke = yield* r.call<{ failed: string; left: boolean }>(
+      "brokenPart",
+      "breaks",
+      2.5 * 1024 * 1024,
+    );
+    expect(broke.failed).toContain("the body broke off");
+    expect(broke.left).toBe(false);
+    const longer = yield* r.call<{ failed: string; left: boolean; cancelled: boolean }>(
+      "brokenPart",
+      "longer",
+      2.5 * 1024 * 1024,
+    );
+    expect(longer).toMatchObject({ left: false, cancelled: true });
+    expect(longer.failed).toContain("longer than its length");
+  }),
+);
+
+test(
+  "a transaction that fails partway keeps none of its writes",
+  Effect.gen(function* () {
+    const r = yield* runner("transaction");
+    expect(yield* r.call("failedTransaction")).toBeNull();
+  }),
+);
+
+test(
+  "an answer is evidence of the moment it was asked: one asked before the run was up releases nothing",
+  Effect.gen(function* () {
+    const r = yield* runner("late-answer");
+    yield* r.call("setWorld", { upOnStart: false, hold: ["status"] });
+    yield* r.call("start", request());
+    // The tick's check finds the run not up yet, and its answer is held.
+    yield* r.call("warp", R.TICK_MS, true);
+    expect(yield* r.logged("status 1/1")).toBe(true);
+    // Meanwhile the run comes up and fetches its spec.
+    yield* r.call("setWorld", { up: ["1/1"] });
+    expect(yield* r.call("spec", first)).toMatchObject({ _tag: "Spec" });
+    expect(yield* r.state).toBe("Running:working");
+    // The earlier answer, "not running", arrives now.
+    yield* r.call("setWorld", { hold: [] });
+    yield* sleep(1_000);
+    expect(yield* r.state).toBe("Running:working");
+    const log = (yield* r.world).log;
+    expect(log.filter((l) => /^(revoke|release|deliver)/.test(l))).toEqual([]);
+  }),
+);
+
+test(
+  "an answer is evidence of the moment it was asked: while booting, none says stopped",
+  Effect.gen(function* () {
+    const r = yield* runner("late-answer-booting");
+    yield* r.call("setWorld", { upOnStart: false, hold: ["status"] });
+    yield* r.call("start", request());
+    yield* r.call("warp", R.TICK_MS, true);
+    expect(yield* r.logged("status 1/1")).toBe(true);
+    // The run comes up after its check looked; then the job is cancelled.
+    yield* r.call("setWorld", { up: ["1/1"] });
+    yield* r.call("cancel", (yield* r.call<R.Job>("job")).digest);
+    expect(yield* r.state).toBe("Stopping");
+    yield* r.call("setWorld", { hold: [] });
+    expect(yield* r.reaches(["Notifying"])).toBe("Notifying");
+    // Told only once the run was stopped, by a check asked after the stop.
+    const log = (yield* r.world).log;
+    expect(log.indexOf("stop 1/1")).toBeGreaterThan(-1);
+    expect(log.indexOf("revoke 1")).toBeGreaterThan(log.indexOf("stop 1/1"));
+    expect((yield* r.world).up).toEqual([]);
+  }),
+);
+
+test(
+  "a deadline is judged by when an event arrives, not by whether the alarm ran first",
+  Effect.gen(function* () {
+    // The Publisher's report, past its deadline, before any alarm ran: overdue, not taken.
+    const p = yield* runner("late-report");
+    yield* p.call("start", request({ task: "rebase" }));
+    yield* p.call("publisherFetched", 1, 1);
+    yield* p.call("warp", R.PREPARE_MS, false);
+    yield* p.call("prepared", 1, 1, { _tag: "Clean", created: "new0" });
+    expect(yield* p.reaches(["Notifying"])).toBe("Notifying");
+    expect((yield* p.call<R.Job>("job")).phase).toMatchObject({
+      result: { failure: "DeadlineExceeded" },
+    });
+    expect((yield* p.world).log.some((l) => l.startsWith("update"))).toBe(false);
+    // The JobBox's done, past the run's deadline: it no longer speaks; the alarm then ends it.
+    const j = yield* runner("late-done");
+    yield* j.call("start", request());
+    yield* j.call("spec", first);
+    yield* j.call("warp", R.RUN_MS, false);
+    expect(yield* j.call("done", first)).toMatchObject({ _tag: "Refused", status: 404 });
+    expect((yield* j.call<R.Job>("job")).phase).not.toHaveProperty("ending");
+    yield* j.call("warp", 0, true);
+    expect(yield* j.reaches(["Notifying"])).toBe("Notifying");
+    expect((yield* j.call<R.Job>("job")).phase).toMatchObject({
+      result: { failure: "DeadlineExceeded" },
+    });
+  }),
+);
+
+test(
+  "answers the slots' confirm while its start waits on the lease",
+  Effect.gen(function* () {
+    const r = yield* runner("confirm");
+    yield* r.call("setWorld", { hold: ["acquire"] });
+    const start = yield* Effect.forkChild(r.call<R.Reply>("start", request()));
+    expect(yield* r.logged("acquire 1")).toBe(true);
+    expect(yield* r.call("confirm", { key: "k", attempt: 1, ceiling: 0 })).toBe("stopped");
+    yield* r.call("setWorld", { hold: [] });
+    expect(yield* Fiber.join(start)).toMatchObject({ _tag: "Accepted" });
+  }),
+);

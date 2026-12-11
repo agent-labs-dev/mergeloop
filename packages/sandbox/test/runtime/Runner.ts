@@ -1,0 +1,305 @@
+// The job runner's Durable Object as the runtime tests drive it: `JobRunnerObject.activate` with
+// fake ports, on a clock the test moves. The fake world is kept in the object's own SQLite, so it
+// outlives an eviction: which containers run, which ports hold their answer until released, the
+// port call at which the object is evicted, the branch, and every port call made. Test only.
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import type * as cf from "@cloudflare/workers-types";
+import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
+import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
+import type * as JR from "../../src/JobRunner.ts";
+import * as JO from "../../src/JobRunnerObject.ts";
+import * as Rows from "../../src/JobRunnerRows.ts";
+import type * as J from "../../src/job.ts";
+import type * as M from "../../src/mailbox.ts";
+import type * as R from "../../src/runner.ts";
+
+export interface World {
+  /** How far the object's clock is ahead of the platform's. */
+  readonly ahead: number;
+  /** Runs that are up: `attempt/run`. A start brings its run up only when `upOnStart`. */
+  readonly up: ReadonlyArray<string>;
+  readonly upOnStart: boolean;
+  /** Ports whose calls wait, once they have looked at the world, until released. */
+  readonly hold: ReadonlyArray<string>;
+  /** The port call, counted from 1, at which the object is evicted; then it is cleared. */
+  readonly evictAt: number | null;
+  readonly calls: number;
+  readonly log: ReadonlyArray<string>;
+  readonly branch: string;
+}
+
+const WORLD: World = {
+  ahead: 0,
+  up: [],
+  upOnStart: true,
+  hold: [],
+  evictAt: null,
+  calls: 0,
+  log: [],
+  branch: "head0",
+};
+
+const pr: J.Pr = {
+  number: 5,
+  baseRepoId: 42,
+  baseFullName: "o/r",
+  headSha: "head0",
+  headRepoId: 42,
+  headFullName: "o/r",
+  headRef: "feat",
+  maintainerCanModify: true,
+};
+
+type Runner = Effect.Success<ReturnType<typeof JO.activate>>;
+type Lease = JR.Lease;
+
+export interface RunnerShape {
+  readonly start: (request: J.Request) => Effect.Effect<R.Reply>;
+  readonly status: () => Effect.Effect<{ attempt: number; state: R.State } | undefined>;
+  readonly job: () => Effect.Effect<R.Job | undefined>;
+  readonly cancel: (digest: string) => Effect.Effect<void>;
+  readonly ack: (attempt: number) => Effect.Effect<void>;
+  readonly publisherFetched: (attempt: number, run: number) => Effect.Effect<void>;
+  readonly prepared: (attempt: number, run: number, r: R.PrepareReport) => Effect.Effect<void>;
+  readonly spec: (caller: M.Caller) => Effect.Effect<M.Answer>;
+  readonly upload: (
+    caller: M.Caller,
+    name: string,
+    length: number,
+    stream: ReadableStream<Uint8Array>,
+  ) => Effect.Effect<M.Answer>;
+  readonly done: (caller: M.Caller) => Effect.Effect<M.Answer>;
+  readonly confirm: (lease: Lease) => Effect.Effect<"stopped" | "running">;
+  /** A stored part's length and SHA-256, or nothing. */
+  readonly part: (key: M.PartKey) => Effect.Effect<{ length: number; sha256: string } | null>;
+  readonly world: () => Effect.Effect<World>;
+  readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
+  /**
+   * Moves the object's clock on by `ms`. The platform keeps the alarm in its own time, so with
+   * `fire` the alarm is moved to now and runs at once; without, it runs when that time comes.
+   */
+  readonly warp: (ms: number, fire: boolean) => Effect.Effect<void>;
+  readonly evict: () => Effect.Effect<void>;
+  /**
+   * Stores a part straight into the rows from a stream of `bytes` that then breaks off, or that
+   * runs one byte past its length: whether it failed, whether any chunk is left, and whether the
+   * stream was cancelled.
+   */
+  readonly brokenPart: (
+    how: "breaks" | "longer",
+    bytes: number,
+  ) => Effect.Effect<{ failed: string | null; left: boolean; cancelled: boolean }>;
+  /** A transaction that writes the spec, then dies: what the spec is after. */
+  readonly failedTransaction: () => Effect.Effect<string | null>;
+  readonly alarm: (info?: {
+    readonly retryCount: number;
+  }) => Effect.Effect<void, never, RuntimeContext>;
+}
+
+const hex = (b: ArrayBuffer) =>
+  [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
+  "TestJobRunner",
+  Effect.gen(function* () {
+    const state = yield* Cloudflare.DurableObjectState;
+    return Effect.gen(function* () {
+      const native = state.raw as unknown as cf.DurableObjectState;
+      const context = yield* Layer.buildWithScope(
+        SqliteClient.layer({ storage: native.storage }),
+        Scope.makeUnsafe(),
+      );
+      const db = <A, E>(e: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+        Effect.provide(e, context).pipe(Effect.orDie);
+      yield* db(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) => sql`CREATE TABLE IF NOT EXISTS fake_world (id INTEGER PRIMARY KEY, world TEXT)`,
+        ),
+      );
+      const load = db(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.map(
+            sql<{ world: string }>`SELECT world FROM fake_world WHERE id = 0`,
+            (rows): World => (rows[0] === undefined ? WORLD : JSON.parse(rows[0].world)),
+          ),
+        ),
+      );
+      const save = (w: World) =>
+        db(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`INSERT INTO fake_world (id, world) VALUES (0, ${JSON.stringify(w)})
+              ON CONFLICT (id) DO UPDATE SET world = excluded.world`,
+          ),
+        ).pipe(Effect.as(w));
+      const change = (f: (w: World) => World) => Effect.flatMap(load, (w) => save(f(w)));
+
+      // The object's clock: the platform's, moved on by the world's `ahead`.
+      let ahead = (yield* load).ahead;
+      const base = yield* Clock.Clock;
+      const now = () => base.currentTimeMillisUnsafe() + ahead;
+      const nanos = () => base.currentTimeNanosUnsafe() + BigInt(ahead) * 1_000_000n;
+      const clock: Clock.Clock = {
+        currentTimeMillisUnsafe: now,
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanosUnsafe: nanos,
+        currentTimeNanos: Effect.sync(nanos),
+        monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: Effect.suspend(() => base.monotonicTimeNanos),
+        sleep: (d) => base.sleep(d),
+      };
+      const timed = <A, E, Rq>(e: Effect.Effect<A, E, Rq>) =>
+        Effect.provideService(e, Clock.Clock, clock);
+
+      /**
+       * A port call: logged and counted; the object evicted at the world's `evictAt`; `answer`
+       * read from the world when asked, then held while the port is held.
+       */
+      const port = <A>(name: string, line: string, answer: (w: World) => A) =>
+        Effect.gen(function* () {
+          const w = yield* change((w) => ({ ...w, calls: w.calls + 1, log: [...w.log, line] }));
+          if (w.evictAt === w.calls) {
+            yield* save({ ...w, evictAt: null });
+            // Written through before the eviction, which drops what is not.
+            yield* Effect.promise(() => native.storage.sync());
+            (native as unknown as { abort: (r: string) => void }).abort("evicted at a port call");
+          }
+          const a = answer(w);
+          while ((yield* load).hold.includes(name)) yield* Effect.sleep(20);
+          return a;
+        });
+      const up = (a: number, r: number) => `${a}/${r}`;
+
+      const ports: JO.Ports = {
+        containers: {
+          start: (c) =>
+            Effect.as(
+              Effect.andThen(
+                port("start", `start ${c.container} ${up(c.attempt, c.run)}`, () => true),
+                change((w) => (w.upOnStart ? { ...w, up: [...w.up, up(c.attempt, c.run)] } : w)),
+              ),
+              true,
+            ),
+          stop: (a, r) =>
+            Effect.andThen(
+              port("stop", `stop ${up(a, r)}`, () => undefined),
+              change((w) => ({ ...w, up: w.up.filter((x) => x !== up(a, r)) })),
+            ).pipe(Effect.asVoid),
+          status: (a, r) => port("status", `status ${up(a, r)}`, (w) => w.up.includes(up(a, r))),
+          destroy: (a) =>
+            Effect.andThen(
+              port("destroy", `destroy ${a}`, () => undefined),
+              change((w) => ({ ...w, up: w.up.filter((x) => !x.startsWith(`${a}/`)) })),
+            ).pipe(Effect.asVoid),
+        },
+        slots: {
+          acquire: (a) => port("acquire", `acquire ${a}`, () => "acquired" as const),
+          release: (a) => Effect.asVoid(port("release", `release ${a}`, () => undefined)),
+        },
+        github: {
+          readPr: () => port("readPr", "readPr", () => pr),
+          updateBranch: (i) =>
+            Effect.tap(
+              port("update", `update ${i.expectedOld}->${i.newSha}`, (w) => w.branch),
+              (b) =>
+                b === i.expectedOld ? change((w) => ({ ...w, branch: i.newSha })) : Effect.void,
+            ).pipe(Effect.map((b) => (b === i.expectedOld ? "updated" : "refused"))),
+          branchSha: () => port("read", "read", (w) => w.branch),
+        },
+        revoke: (a) => Effect.asVoid(port("revoke", `revoke ${a}`, () => undefined)),
+        deliver: (a, result) =>
+          port(
+            "deliver",
+            `deliver ${a} ${result._tag === "Output" ? result.output : result.failure}`,
+            () => true,
+          ),
+        specOf: (job) => `spec of ${job.attempt}`,
+        check: (_job, parts) =>
+          Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),
+      };
+
+      const runner: Runner = yield* timed(JO.activate(state, ports));
+      // A second view of the same rows, to fail a transaction partway.
+      const rows = yield* Effect.provide(Rows.make, context);
+
+      return {
+        start: (request) => timed(runner.start(request)),
+        status: () => timed(runner.status),
+        job: () => timed(runner.job),
+        cancel: (digest) => timed(runner.cancel(digest)),
+        ack: (attempt) => timed(runner.ack(attempt)),
+        publisherFetched: (a, r) => timed(runner.publisherFetched(a, r)),
+        prepared: (a, r, report) => timed(runner.prepared(a, r, report)),
+        spec: (c) => timed(runner.spec(c)),
+        upload: (c, name, length, stream) => timed(runner.uploadStream(c, name, length, stream)),
+        done: (c) => timed(runner.done(c)),
+        confirm: (lease) => timed(runner.confirm(lease)),
+        part: (key) =>
+          Effect.gen(function* () {
+            const bytes = yield* runner.read(key);
+            if (bytes === undefined) return null;
+            const sha = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", bytes));
+            return { length: bytes.length, sha256: hex(sha) };
+          }),
+        world: () => load,
+        setWorld: (patch) => change((w) => ({ ...w, ...patch })),
+        warp: (ms, fire) =>
+          Effect.gen(function* () {
+            ahead += ms;
+            yield* change((w) => ({ ...w, ahead }));
+            if (fire) yield* Effect.promise(() => native.storage.setAlarm(Date.now()));
+          }),
+        brokenPart: (how, bytes) =>
+          Effect.gen(function* () {
+            let sent = 0;
+            let cancelled = false;
+            const stream = new ReadableStream<Uint8Array>({
+              pull: (c) => {
+                if (sent >= bytes) {
+                  if (how === "breaks") c.error(new Error("the client went away"));
+                  else c.enqueue(new Uint8Array(1));
+                  return;
+                }
+                const n = Math.min(64 * 1024, bytes - sent);
+                sent += n;
+                c.enqueue(new Uint8Array(n));
+              },
+              cancel: () => {
+                cancelled = true;
+              },
+            });
+            const key = { attempt: 9, run: 9, name: "result.bundle" as const, seq: 0 };
+            const length = how === "breaks" ? bytes + 1 : bytes;
+            const exit = yield* Effect.exit(rows.parts.put(key, Rows.streamBody(stream), length));
+            return {
+              failed: Exit.isFailure(exit)
+                ? ((Cause.squash(exit.cause) as { reason?: string }).reason ?? "a defect")
+                : null,
+              left: (yield* rows.read(key)) !== undefined,
+              cancelled,
+            };
+          }),
+        failedTransaction: () =>
+          Effect.gen(function* () {
+            yield* Effect.exit(
+              rows.storage.transaction(
+                Effect.andThen(rows.storage.putSpec("written, then lost"), Effect.die("crash")),
+              ),
+            );
+            return (yield* rows.storage.spec) ?? null;
+          }),
+        evict: () =>
+          Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
+        alarm: () => timed(runner.alarm),
+      } satisfies RunnerShape;
+    }).pipe(Effect.orDie);
+  }),
+) {}

@@ -119,11 +119,11 @@ export class PartFailed extends Data.TaggedError("PartFailed")<{ readonly reason
  * that made the reservation, so no store outlives that instance: once the object is activated
  * again, nothing the last instance reserved can still be writing.
  */
-export interface Parts {
+export interface Parts<B extends Body = Body> {
   /** Stores exactly `length` bytes of `body`; any other count fails and keeps nothing. */
   readonly put: (
     key: PartKey,
-    body: Body,
+    body: B,
     length: number,
   ) => Effect.Effect<{ readonly sha256: string }, PartFailed>;
   /** Deletes the part, if it is there. */
@@ -153,7 +153,7 @@ const same = (a: Caller, b: Caller) => a.attempt === b.attempt && a.run === b.ru
  * deletion that fails leaves the record, and its bytes counted, for the next: at the next
  * activation, after an upload ends abandoned, or at done.
  */
-export const make = (storage: Storage, parts: Parts) =>
+export const make = <B extends Body = Body>(storage: Storage, parts: Parts<B>) =>
   Effect.gen(function* () {
     /** The parts this instance is storing: not to be deleted until their store returns. */
     const writing = new Set<string>();
@@ -333,7 +333,7 @@ export const make = (storage: Storage, parts: Parts) =>
       c: Caller,
       name: string,
       length: number | undefined,
-      body: Body,
+      body: B,
     ): Effect.Effect<Answer> =>
       Effect.uninterruptibleMask((restore) =>
         stored(c, name, length, body, restore).pipe(
@@ -347,7 +347,7 @@ export const make = (storage: Storage, parts: Parts) =>
       c: Caller,
       name: string,
       length: number | undefined,
-      body: Body,
+      body: B,
       restore: <A, E, R>(e: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
     ): Effect.Effect<Answer> =>
       Effect.gen(function* () {

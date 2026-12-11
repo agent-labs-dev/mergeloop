@@ -148,7 +148,9 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
               const record = machine.sent(first.command);
               if (record === undefined) return { ...first, job };
               yield* stepIn(record);
-              return { ...first, job: yield* storage.job };
+              // The record may have moved the job on: sent only while still the job's.
+              const recorded = yield* storage.job;
+              if (machine.current(recorded, first.command)) return { ...first, job: recorded };
             }
             yield* storage.strike(first.id);
             return "late" as const;

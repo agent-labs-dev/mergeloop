@@ -805,6 +805,105 @@ describe("step, rule by rule", () => {
     });
   });
 
+  describe("a start sent and not yet answered may still bring its run up", () => {
+    // Booting, its start sent and unanswered; then cancelled.
+    const sent = () => {
+      const booting = drive({}, ...accepted).job as R.Job;
+      const one = R.step(booting, { _tag: "StartSent", ...id(booting) }, 1).job as R.Job;
+      return R.step(one, ev.cancel(one), 2);
+    };
+    const checkOf = (effects: ReadonlyArray<R.Command>) =>
+      effects.find((c) => c._tag === "CheckContainer") as Extract<
+        R.Command,
+        { _tag: "CheckContainer" }
+      >;
+    const stopped = (c: { attempt: number; run: number; check: number }): R.Event => ({
+      _tag: "ContainerStatus",
+      attempt: c.attempt,
+      run: c.run,
+      check: c.check,
+      running: false,
+    });
+
+    it("stops it, destroys every run of the attempt, and believes only a check after that", () => {
+      const s = sent();
+      expect(tags(s.effects)).toEqual(["StopContainer", "CheckContainer", "DestroyRuns"]);
+      const j = s.job as R.Job;
+      // Before the destroy answered, no "stopped" is believed.
+      expect(R.step(j, stopped(checkOf(s.effects)), 3).job).toBe(j);
+      const d = R.step(j, { _tag: "RunsDestroyed", ...id(j) }, 3).job as R.Job;
+      // A check asked before the destroy answered proves nothing either.
+      expect(R.step(d, stopped(checkOf(s.effects)), 4).job).toBe(d);
+      const later = R.step(d, ev.alarm(), R.STOP_TICK_MS);
+      expect(tags(later.effects)).toEqual(["StopContainer", "CheckContainer"]);
+      expect(
+        R.step(later.job, stopped(checkOf(later.effects)), R.STOP_TICK_MS).job?.phase,
+      ).toMatchObject({
+        _tag: "Notifying",
+        result: { failure: "Cancelled" },
+      });
+    });
+
+    it("a start answered after the spec's fetch makes a check asked before it prove nothing", () => {
+      // Two sends while booting; one brings the run up, and it fetches its spec.
+      const booting = drive({}, ...accepted).job as R.Job;
+      const one = R.step(booting, { _tag: "StartSent", ...id(booting) }, 1).job as R.Job;
+      const two = R.step(one, { _tag: "StartSent", ...id(one) }, 1).job as R.Job;
+      const working = R.step(two, ev.fetched(two), 1).job as R.Job;
+      // The run dies; a check asked then finds it stopped, its answer slow.
+      const ticked = R.step(working, ev.alarm(), R.TICK_MS);
+      const asked = checkOf(ticked.effects);
+      // The other send brings it up again; both starts answer.
+      let j = ticked.job as R.Job;
+      for (let i = 0; i < 2; i++)
+        j = R.step(j, { _tag: "ContainerStarted", ...id(j) }, R.TICK_MS + 1).job as R.Job;
+      expect(j.phase).toMatchObject({ starts: 0 });
+      // The slow answer, from before it came up again, proves nothing.
+      expect(R.step(j, stopped(asked), R.TICK_MS + 2).job).toBe(j);
+    });
+
+    it("counts a send recorded past the boot deadline, then ends the boot", () => {
+      const booting = drive({}, ...accepted).job as R.Job;
+      const late = R.step(booting, { _tag: "StartSent", ...id(booting) }, R.BOOT_MS);
+      expect(late.job?.phase).toMatchObject({ _tag: "Stopping", starts: 1 });
+      expect(tags(late.effects)).toEqual(["StopContainer", "CheckContainer", "DestroyRuns"]);
+    });
+
+    it("a run with its result asks again on each tick for the destroy, until it answers", () => {
+      const booting = drive({}, ...accepted).job as R.Job;
+      const sent = R.step(booting, { _tag: "StartSent", ...id(booting) }, 1).job as R.Job;
+      const one = R.step(sent, ev.fetched(sent), 1).job as R.Job;
+      const done = R.step(one, ev.done()(one), 2);
+      expect(tags(done.effects)).toEqual(["StopContainer", "CheckContainer", "DestroyRuns"]);
+      const tick = R.step(done.job, ev.alarm(), R.STOP_TICK_MS);
+      expect(tags(tick.effects)).toEqual(["StopContainer", "CheckContainer", "DestroyRuns"]);
+      const d = R.step(
+        tick.job,
+        { _tag: "RunsDestroyed", ...id(tick.job as R.Job) },
+        R.STOP_TICK_MS,
+      ).job;
+      expect(tags(R.step(d, ev.alarm(), 2 * R.STOP_TICK_MS).effects)).toEqual([
+        "StopContainer",
+        "CheckContainer",
+      ]);
+    });
+
+    it("once every start answered, a check after the last answer is believed, with no destroy", () => {
+      const s = sent();
+      const j = R.step(s.job, { _tag: "NotStarted", ...id(s.job as R.Job) }, 3).job as R.Job;
+      const later = R.step(j, ev.alarm(), R.STOP_TICK_MS);
+      expect(tags(later.effects)).toEqual(["StopContainer", "CheckContainer"]);
+      expect(
+        R.step(later.job, stopped(checkOf(later.effects)), R.STOP_TICK_MS).job?.phase,
+      ).toMatchObject({
+        _tag: "Notifying",
+      });
+      // Started: a check asked before that answer proves nothing.
+      const up = R.step(s.job, { _tag: "ContainerStarted", ...id(s.job as R.Job) }, 3).job as R.Job;
+      expect(R.step(up, stopped(checkOf(s.effects)), 4).job).toBe(up);
+    });
+  });
+
   it("a command is the job's to run only while it names the current attempt and run", () => {
     const running = drive({}, ...accepted).job as R.Job;
     const startCmd: R.Command = {
@@ -953,6 +1052,9 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   Published: ev.created,
   ContainerStatus: ev.status(false),
   UpdateSent: ev.sent,
+  StartSent: (j) => ({ _tag: "StartSent", ...id(j) }),
+  ContainerStarted: (j) => ({ _tag: "ContainerStarted", ...id(j) }),
+  RunsDestroyed: (j) => ({ _tag: "RunsDestroyed", ...id(j) }),
   BranchUpdated: ev.updated,
   BranchUpdateFailed: ev.updateFailed,
   BranchRead: ev.read("head0"),
@@ -960,7 +1062,15 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   DeliveryFailed: ev.deliveryFailed,
 };
 
+/** A start's answer, or its record, changes no state: only what is believed of the run. */
+const answers = (state: string, more: Record<string, string> = {}) => ({
+  ContainerStarted: `${state} []`,
+  NotStarted: `${state} []`,
+  ...more,
+});
 const box = (name: string) => ({
+  StartSent: `${name}:booting []`,
+  ContainerStarted: `${name}:booting []`,
   NotStarted: "Stopping [StopContainer CheckContainer]",
   SpecFetched: `${name}:working []`,
   ContainerStatus: `${name}:booting []`,
@@ -983,37 +1093,44 @@ const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = 
   },
   "Running:booting": { ...box("Running"), Cancel: STOP },
   "Running:working": {
+    ...answers("Running:working"),
     Done: "Running:ending [StopContainer CheckContainer]",
     ContainerStatus: TOLD,
     Alarm: "Running:working [CheckContainer]",
     Cancel: STOP,
   },
   "Running:ending": {
+    ...answers("Running:ending", { RunsDestroyed: "Running:ending []" }),
     ContainerStatus: "Publishing:booting [StartContainer]",
     Alarm: "Running:ending [StopContainer CheckContainer]",
   },
   "Preparing:booting": { ...box("Preparing"), Cancel: STOP },
   "Preparing:working": {
+    ...answers("Preparing:working"),
     Prepared: "Preparing:ending [StopContainer CheckContainer]",
     ContainerStatus: TOLD,
     Alarm: "Preparing:working [CheckContainer]",
     Cancel: STOP,
   },
   "Preparing:ending": {
+    ...answers("Preparing:ending", { RunsDestroyed: "Preparing:ending []" }),
     ContainerStatus: "Moving:updating [UpdateBranch]",
     Alarm: "Preparing:ending [StopContainer CheckContainer]",
   },
   "Publishing:booting": box("Publishing"),
   "Publishing:working": {
+    ...answers("Publishing:working"),
     Published: "Publishing:ending [StopContainer CheckContainer]",
     ContainerStatus: TOLD,
     Alarm: "Publishing:working [CheckContainer]",
   },
   "Publishing:ending": {
+    ...answers("Publishing:ending", { RunsDestroyed: "Publishing:ending []" }),
     ContainerStatus: "Moving:updating [UpdateBranch]",
     Alarm: "Publishing:ending [StopContainer CheckContainer]",
   },
   "Preparing:conflict": {
+    ...answers("Preparing:conflict", { RunsDestroyed: "Preparing:conflict []" }),
     ContainerStatus: "Running:booting [StartContainer]",
     Alarm: "Preparing:conflict [StopContainer CheckContainer]",
     Cancel: STOP,
@@ -1041,7 +1158,11 @@ const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = 
     BranchRead: TOLD,
     Alarm: "Moving:confirming [ReadBranch]",
   },
-  Stopping: { ContainerStatus: TOLD, Alarm: STOP },
+  Stopping: {
+    ...answers("Stopping", { RunsDestroyed: "Stopping []" }),
+    ContainerStatus: TOLD,
+    Alarm: STOP,
+  },
   Notifying: { Ack: "Delivered []", DeliveryFailed: "Notifying []", Alarm: "Notifying []" },
   Delivered: { Alarm: "Delivered []" },
   Undeliverable: { Alarm: "Undeliverable []" },
@@ -1700,6 +1821,146 @@ describe("the runner over interleavings", () => {
       if (toldFailed && ours) fail("told the move failed, and its update landed");
     }
     for (const what of ["moved", "MoveFailed", "MoveUnknown", "HeadMoved", "replayed"])
+      expect(reached.get(what) ?? 0, what).toBeGreaterThan(0);
+  });
+
+  it("a container: told only once no start of it can still bring it up", () => {
+    const reached = new Map<string, number>();
+    const saw = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
+    for (let seed = 1; seed <= 300; seed++) {
+      const next = random(seed);
+      const pick = <T>(xs: ReadonlyArray<T>): T => xs[Math.floor(next() * xs.length)] as T;
+      const begun = drive({ task: "review" }, ev.lease, ev.pr());
+      let job = begun.job as R.Job | undefined;
+      let now = begun.now;
+      const pending: Array<R.Command> = begun.last.filter((c) => c._tag !== "Reply");
+      const held: Array<R.Event> = [];
+      /** Runs of the attempt that are up. */
+      const up = new Set<number>();
+      /** Executions of starts: each brings its run up, or is refused, at any later time, or never. */
+      let starting: Array<Extract<R.Command, { _tag: "StartContainer" }>> = [];
+      const issued: Array<Extract<R.Command, { _tag: "StartContainer" }>> = [];
+      let told = false;
+      const log: Array<string> = [];
+      const fail = (why: string) => {
+        throw new Error(`seed ${seed}: ${why}\n${log.slice(-40).join("\n")}`);
+      };
+      const feed = (e: R.Event) => {
+        const o = R.step(job, e, now);
+        log.push(
+          `${now} ${JSON.stringify(e)} -> ${o.job ? R.stateOf(o.job) : "none"} [${tags(o.effects)}]`,
+        );
+        const was = job?.phase._tag;
+        job = o.job;
+        pending.push(...o.effects.filter((c) => c._tag !== "Reply"));
+        if (job?.phase._tag === "Notifying" && was !== "Notifying") {
+          if (up.size > 0) fail("told with a run of the attempt up");
+          told = true;
+          const result = (job.phase as Extract<R.Phase, { _tag: "Notifying" }>).result;
+          saw(`told ${result._tag === "Output" ? "output" : result.failure}`);
+        }
+      };
+      /** An answer comes now, later, or never. */
+      const answer = (e: R.Event) => {
+        const r = next();
+        if (r < 0.6) feed(e);
+        else if (r < 0.85) held.push(e);
+        else saw("answer lost");
+      };
+      const run = (c: R.Command) => {
+        if (job === undefined || !R.current(job, c)) return;
+        if (c._tag === "StartContainer") {
+          if (issued.includes(c)) saw("start sent again");
+          else issued.push(c);
+          // As the shell sends it: the send recorded first, a second as much as the first; then
+          // sent only while still the job's.
+          feed(R.sent(c) as R.Event);
+          if (R.current(job, c)) starting.push(c);
+          else saw("recorded, then not sent");
+        } else if (c._tag === "StopContainer") up.delete(c.run);
+        else if (c._tag === "CheckContainer")
+          answer({
+            _tag: "ContainerStatus",
+            attempt: c.attempt,
+            run: c.run,
+            check: c.check,
+            running: up.has(c.run),
+          });
+        else if (c._tag === "DestroyRuns") {
+          // Every run of the attempt, and any start of them in flight: none comes up after.
+          up.clear();
+          starting = [];
+          saw("destroyed");
+          answer({ _tag: "RunsDestroyed", attempt: c.attempt, run: c.run });
+        }
+      };
+      const land = (i: number) => {
+        const [c] = starting.splice(i, 1);
+        if (c === undefined) return;
+        if (next() < 0.7) {
+          up.add(c.run);
+          if (told) fail("a run came up after the job told");
+          answer({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
+        } else answer({ _tag: "NotStarted", attempt: c.attempt, run: c.run });
+      };
+      for (let step = 0; step < 300 && job !== undefined && !told; step++) {
+        const op = pick([
+          "run",
+          "run",
+          "run",
+          "land",
+          "replay",
+          "late",
+          "alarm",
+          "time",
+          "say",
+          "die",
+          "cancel",
+        ]);
+        const p = job.phase;
+        if (op === "run" && pending.length > 0) run(pending.shift() as R.Command);
+        else if (op === "land" && starting.length > 0) land(Math.floor(next() * starting.length));
+        else if (op === "replay" && issued.length > 0) run(pick(issued));
+        else if (op === "late" && held.length > 0)
+          feed(held.splice(Math.floor(next() * held.length), 1)[0] as R.Event);
+        else if (op === "alarm") {
+          now = R.nextAlarm(job, now);
+          feed({ _tag: "Alarm" });
+        } else if (op === "time") now += pick([1_000, R.TICK_MS, 3 * MIN]);
+        else if (op === "say" && p._tag === "Running" && up.has(p.run))
+          feed(
+            p.fetched
+              ? {
+                  _tag: "Done",
+                  attempt: job.attempt,
+                  run: p.run,
+                  result: { _tag: "Output", output: "o" },
+                }
+              : { _tag: "SpecFetched", attempt: job.attempt, run: p.run },
+          );
+        else if (op === "die" && up.size > 0) up.clear();
+        else if (op === "cancel") feed({ _tag: "Cancel", digest: job.digest });
+      }
+      // From here every command runs and every answer comes: the job ends.
+      for (let step = 0; step < 600 && job !== undefined && !told; step++) {
+        if (pending.length > 0) run(pending.shift() as R.Command);
+        else if (held.length > 0) feed(held.shift() as R.Event);
+        else {
+          now = R.nextAlarm(job, now);
+          feed({ _tag: "Alarm" });
+        }
+      }
+      if (!told) fail(`never told: ${job ? R.stateOf(job) : "none"}`);
+      // Whatever start is left lands now, after the job told, or never.
+      while (starting.length > 0) land(0);
+    }
+    for (const what of [
+      "start sent again",
+      "answer lost",
+      "destroyed",
+      "told Cancelled",
+      "told output",
+    ])
       expect(reached.get(what) ?? 0, what).toBeGreaterThan(0);
   });
 });

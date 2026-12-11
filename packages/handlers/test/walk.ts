@@ -62,6 +62,9 @@ import {
 /** The vault calls a caller's check makes: none, its session's token is opened apart. */
 const CALLER_VAULT = 0;
 
+/** The vault call the owner rule makes: the caller's own GitHub token opened, to ask GitHub with. */
+const OWNER_VAULT = 1;
+
 /** A route's rule: the status each kind of caller gets, and what else its answer must show. */
 interface Rule {
   /** As `crates/web/src` states it, for the report. */
@@ -1203,10 +1206,10 @@ export const onProviders = (step: Step): Array<string> => {
 export const PROVIDER_MOST: Readonly<
   Record<string, { readonly provider: number; readonly vault: number }>
 > = {
-  "settings.setApiKey": { provider: 1, vault: 5 + CALLER_VAULT },
-  "settings.startChatgptLogin": { provider: 1, vault: 5 + CALLER_VAULT },
+  "settings.setApiKey": { provider: 1, vault: 5 + CALLER_VAULT + OWNER_VAULT },
+  "settings.startChatgptLogin": { provider: 1, vault: 5 + CALLER_VAULT + OWNER_VAULT },
   // The sign-in's read, its write, a second look and write if the row was re-sealed, the view.
-  "settings.pollChatgptLogin": { provider: 2, vault: 8 + CALLER_VAULT },
+  "settings.pollChatgptLogin": { provider: 2, vault: 8 + CALLER_VAULT + OWNER_VAULT },
 };
 
 /**

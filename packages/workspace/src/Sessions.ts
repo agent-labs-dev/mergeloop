@@ -27,6 +27,8 @@ export type SessionKind =
       readonly login: string;
       readonly avatarUrl: string;
       readonly installations: ReadonlyArray<number>;
+      /** Their GitHub user id, as GitHub gave it at sign-in; none for a session made before it. */
+      readonly userId?: number | undefined;
     }
   /** Unlocked with the setup token, before the GitHub App exists. */
   | { readonly _tag: "Setup" };
@@ -105,6 +107,7 @@ type SessionRow = {
   login: string | null;
   avatar_url: string | null;
   installations: string;
+  user_id: number | null;
   expires_at: number;
   checked_at: number;
   github_nonce: unknown;
@@ -147,6 +150,7 @@ const session = (row: SessionRow): Effect.Effect<Session, StoreError> =>
             installations: yield* decodeInstallations(row.installations).pipe(
               Effect.mapError((cause) => new StoreError({ message: "bad installations", cause })),
             ),
+            ...(row.user_id === null ? {} : { userId: row.user_id }),
           }
         : { _tag: "Setup" };
     const github =
@@ -190,6 +194,7 @@ const sessionRecord = (tokenHash: string, s: Session) => {
     login,
     avatar_url: avatar,
     installations,
+    user_id: s.kind._tag === "User" ? (s.kind.userId ?? null) : null,
     github_nonce: Option.getOrNull(Option.map(s.github, (g) => g.nonce)),
     github_ciphertext: Option.getOrNull(Option.map(s.github, (g) => g.ciphertext)),
   };
@@ -322,16 +327,18 @@ export class Sessions extends Context.Service<
             yield* checked(tokenHash, s);
             const [kind, login, avatar, installations] = kindColumns(s.kind);
             const [nonce, ciphertext] = github(s);
+            const userId = s.kind._tag === "User" ? (s.kind.userId ?? null) : null;
+            if (userId !== null) yield* naturals({ userId });
             yield* sql`INSERT INTO sessions (token_hash, kind, login, avatar_url, installations,
-                expires_at, checked_at, github_nonce, github_ciphertext)
+                user_id, expires_at, checked_at, github_nonce, github_ciphertext)
               VALUES (${tokenHash}, ${kind}, ${login}, ${avatar}, ${installations},
-                ${s.expiresAt}, ${s.checkedAt}, ${nonce}, ${ciphertext})`;
+                ${userId}, ${s.expiresAt}, ${s.checkedAt}, ${nonce}, ${ciphertext})`;
           }).pipe(wrap("create session")),
         session: (tokenHash, now) =>
           Effect.gen(function* () {
             yield* naturals({ now });
             const rows = yield* sql<SessionRow>`SELECT kind, login, avatar_url, installations,
-                expires_at, checked_at, github_nonce, github_ciphertext
+                user_id, expires_at, checked_at, github_nonce, github_ciphertext
               FROM sessions WHERE token_hash = ${tokenHash} AND expires_at > ${now}`;
             return rows[0] === undefined ? Option.none() : Option.some(yield* session(rows[0]));
           }).pipe(wrap("read session")),
@@ -408,9 +415,13 @@ export class Sessions extends Context.Service<
             const installations =
               s.kind._tag === "User" ? JSON.stringify(s.kind.installations) : "[]";
             const [nonce, ciphertext] = github(s);
+            // A session gains its user's id once; one it has is never taken away.
+            const userId = s.kind._tag === "User" ? (s.kind.userId ?? null) : null;
+            if (userId !== null) yield* naturals({ userId });
             yield* sql`UPDATE sessions SET installations = ${installations},
                 expires_at = ${s.expiresAt}, checked_at = ${s.checkedAt},
-                github_nonce = ${nonce}, github_ciphertext = ${ciphertext}
+                github_nonce = ${nonce}, github_ciphertext = ${ciphertext},
+                user_id = COALESCE(${userId}, user_id)
               WHERE token_hash = ${tokenHash}`;
           }).pipe(wrap("update session")),
 

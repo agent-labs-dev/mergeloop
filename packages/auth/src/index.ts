@@ -50,5 +50,5 @@ export { nameOf, validChallenge, validName } from "./oauth.ts";
 export { hosted, loopback, redirectAllowed } from "./redirects.ts";
 export { type Readable, readableContains, Seen } from "./Seen.ts";
 export { checkDue, type Deadline, deadline, stillValid } from "./sessions.ts";
-export { installDestination } from "./signIn.ts";
+export { installDestination, TOO_MANY_INSTALLATIONS } from "./signIn.ts";
 export { SessionView } from "./views.ts";

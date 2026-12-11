@@ -2,8 +2,9 @@
 // every one (`ownerFixtures.test.ts`).
 import { type ApiError, Forbidden, Unauthorized } from "@mergeloop/api/errors";
 import { SettingsHandlers } from "@mergeloop/api/handlers";
-import { CurrentCaller } from "@mergeloop/auth";
+import { AuthConfig, CurrentCaller } from "@mergeloop/auth";
 import { User } from "@mergeloop/github";
+import type { Vault } from "@mergeloop/vault";
 import { Settings } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,23 +14,45 @@ import { authError, workspace } from "../../src/common.ts";
 import {
   ACCOUNT_ONLY,
   type CallerToken,
+  countWrites,
   decide,
   GitHubAccess,
+  Limiter,
   OWNER_ONLY,
   Owners,
   SettingsLive,
   SSO_REQUIRED,
+  type Target,
 } from "../../src/index.ts";
-import type { Installation } from "../../src/repoGitHub.ts";
 import { upstreamFailed } from "../../src/upstream.ts";
 
-type Rule = (i: Installation, token: CallerToken) => Effect.Effect<void, ApiError>;
+type Rule = (i: Target, token: CallerToken) => Effect.Effect<void, ApiError, CurrentCaller>;
 
-/** `Owners` with `rule` deciding. */
-const ruled = (rule: Rule): Layer.Layer<Owners, never, GitHubAccess> =>
+/** The count as `Owners.layer` takes it. */
+const realCount = Effect.gen(function* () {
+  return countWrites(yield* Limiter, (yield* AuthConfig).publicUrl);
+});
+
+/** `Owners` with `rule` deciding, each write counted as the real one counts it. */
+const ruled = (
+  rule: Rule,
+): Layer.Layer<Owners, never, GitHubAccess | Limiter | AuthConfig | Vault> =>
   Layer.effect(
     Owners,
-    Effect.map(GitHubAccess, (access) => Owners.with(access, rule)),
+    Effect.gen(function* () {
+      const access = yield* GitHubAccess;
+      return Owners.with(access.http, rule, yield* realCount);
+    }),
+  );
+
+/** The installation as the caller's own token lists it: GitHub failing, or not listed, failing. */
+const listed = (i: Target, token: CallerToken) =>
+  Effect.flatMap(token, (t) => User.installationOfUser(i.http, t, i.id)).pipe(
+    Effect.flatMap((o) =>
+      o._tag === "Found"
+        ? Effect.succeed(o.access)
+        : Effect.fail(new User.GitHubForbidden({ status: 404, body: "" })),
+    ),
   );
 
 const failed = (detail: string) =>
@@ -40,7 +63,7 @@ const onFailures =
   (onFailure: () => Effect.Effect<void, ApiError>, installationToo = true): Rule =>
   (i, token) =>
     Effect.gen(function* () {
-      const access = yield* Effect.result(User.installationAccess(i.http, i.jwt, i.id));
+      const access = yield* Effect.result(listed(i, token));
       if (access._tag === "Failure") {
         return yield* installationToo ? onFailure() : failed("installation");
       }
@@ -74,19 +97,19 @@ const onFailures =
     });
 
 /** The installation, or the rule's 502. */
-const installation = (i: Installation) =>
-  User.installationAccess(i.http, i.jwt, i.id).pipe(Effect.catch(() => failed("installation")));
+const installation = (i: Target, token: CallerToken) =>
+  listed(i, token).pipe(Effect.catch(() => failed("installation")));
 
 /** Whoever the session lets see the workspace writes: the rule read from the session. */
 export const fromTheSession: Layer.Layer<Owners, never, GitHubAccess> = Layer.succeed(
   Owners,
-  Owners.of({ write: workspace }),
+  Owners.of({ write: (raw) => workspace(raw) }),
 );
 
 /** On a personal account, the caller's login compared with the account's, not their ids. */
 export const loginNotId = ruled((i, token) =>
   Effect.gen(function* () {
-    const access = yield* installation(i);
+    const access = yield* installation(i, token);
     if (access.accountType !== "User") return yield* decide(i, token);
     const me = yield* User.user(i.http, yield* token).pipe(Effect.catch(() => failed("user")));
     if (me.login !== access.accountLogin) return yield* new Forbidden({ message: ACCOUNT_ONLY });
@@ -96,7 +119,7 @@ export const loginNotId = ruled((i, token) =>
 /** An admin's membership taken whether it is active or still an invitation. */
 export const pendingAccepted = ruled((i, token) =>
   Effect.gen(function* () {
-    const access = yield* installation(i);
+    const access = yield* installation(i, token);
     if (access.accountType === "User" || !access.members) return yield* decide(i, token);
     const m = yield* User.orgMembership(i.http, yield* token, {
       login: access.accountLogin,
@@ -111,7 +134,7 @@ export const pendingAccepted = ruled((i, token) =>
 /** A personal account's rule waiting on the organization permission it can never get (F1). */
 export const personalWaitsOnApproval = ruled((i, token) =>
   Effect.gen(function* () {
-    const access = yield* installation(i);
+    const access = yield* installation(i, token);
     if (!access.members) return;
     return yield* decide(i, token);
   }),
@@ -120,7 +143,7 @@ export const personalWaitsOnApproval = ruled((i, token) =>
 /** The organization asked about always `o`, not the login GitHub gives now. */
 export const orgByAnOldName = ruled((i, token) =>
   Effect.gen(function* () {
-    const access = yield* installation(i);
+    const access = yield* installation(i, token);
     if (access.accountType === "User" || !access.members) return yield* decide(i, token);
     const m = yield* User.orgMembership(i.http, yield* token, {
       login: "o",
@@ -146,7 +169,7 @@ export const cachesTheUserId = (() => {
   const ids = new Map<string, number>();
   return ruled((i, token) =>
     Effect.gen(function* () {
-      const access = yield* installation(i);
+      const access = yield* installation(i, token);
       if (access.accountType !== "User") return yield* decide(i, token);
       const t = yield* token;
       let me = ids.get(Redacted.value(t));
@@ -170,7 +193,7 @@ export const cachesTheUserId = (() => {
 export const opensTheTokenFirst = ruled((i, token) =>
   Effect.gen(function* () {
     const t = yield* token;
-    const access = yield* installation(i);
+    const access = yield* installation(i, token);
     if (access.accountType !== "User") return yield* decide(i, Effect.succeed(t));
     const me = yield* User.userId(i.http, t).pipe(
       Effect.catch(
@@ -196,7 +219,7 @@ export const alwaysInstallationOne: Layer.Layer<Owners, never, GitHubAccess> = L
           const id = yield* workspace(raw);
           const caller = yield* CurrentCaller;
           const token = Effect.catch(caller.githubToken, authError);
-          yield* access.withInstallation(1, (i) => decide(i, token));
+          yield* decide({ id: 1, http: access.http }, token);
           return id;
         }),
     }),
@@ -214,28 +237,36 @@ export const failureIsOwner = ruled(onFailures(() => Effect.void));
 /** The installation's read failing taken as "not approved": the rule before. */
 export const failureIsUnapproved = ruled((i, token) =>
   Effect.gen(function* () {
-    const ok = yield* Effect.result(User.installationAccess(i.http, i.jwt, i.id));
+    const ok = yield* Effect.result(listed(i, token));
     if (ok._tag === "Failure") return;
     return yield* decide(i, token);
   }),
 );
 
 /** Approval read from a stored row (a setting a past request kept), not from GitHub now. */
-export const approvalFromARow: Layer.Layer<Owners, never, GitHubAccess | Settings> = Layer.effect(
+export const approvalFromARow: Layer.Layer<
+  Owners,
+  never,
+  GitHubAccess | Settings | Limiter | AuthConfig | Vault
+> = Layer.effect(
   Owners,
   Effect.gen(function* () {
     const access = yield* GitHubAccess;
     const settings = yield* Settings;
-    return Owners.with(access, (i, token) =>
-      Effect.gen(function* () {
-        // The row a past request kept its answer in: here the build settings' row, which the
-        // walk's workspace has none of, so it reads "not approved" whatever GitHub says now.
-        const kept = yield* settings
-          .get(i.id, "build")
-          .pipe(Effect.catch(() => Effect.succeed(Option.none())));
-        if (Option.isNone(kept)) return;
-        return yield* decide(i, token);
-      }),
+    const count = yield* realCount;
+    return Owners.with(
+      access.http,
+      (i, token) =>
+        Effect.gen(function* () {
+          // The row a past request kept its answer in: here the build settings' row, which the
+          // walk's workspace has none of, so it reads "not approved" whatever GitHub says now.
+          const kept = yield* settings
+            .get(i.id, "build")
+            .pipe(Effect.catch(() => Effect.succeed(Option.none())));
+          if (Option.isNone(kept)) return;
+          return yield* decide(i, token);
+        }),
+      count,
     );
   }),
 );
@@ -255,14 +286,14 @@ export const ruleAfterTheWrite = Layer.effect(
     const lenient = (yield* SettingsHandlers.pipe(
       Effect.provide(
         SettingsLive.pipe(
-          Layer.provide(Layer.succeed(Owners, Owners.of({ write: workspace }))),
+          Layer.provide(Layer.succeed(Owners, Owners.of({ write: (raw) => workspace(raw) }))),
         ) as unknown as Layer.Layer<SettingsHandlers>,
       ),
     )) as unknown as Record<string, Handler>;
     const after =
       (h: Handler): Handler =>
       (r) =>
-        Effect.tap(h(r), () => owners.write(r.params.id));
+        Effect.tap(h(r), () => owners.write(r.params.id, "settings.setApiKey"));
     return {
       ...lenient,
       setApiKey: after(lenient.setApiKey as Handler),

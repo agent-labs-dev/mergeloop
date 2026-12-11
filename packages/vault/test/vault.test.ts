@@ -8,7 +8,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import { parseMasterKeys, seal } from "../src/crypto.ts";
+import { keyedDigest, parseMasterKeys, seal } from "../src/crypto.ts";
 import {
   ANTHROPIC_API_KEY,
   CHATGPT_LOGIN,
@@ -931,6 +931,23 @@ describe("Vault.open multi-key metadata and rotateSweep termination", () => {
         yield* vault.set(Scope.instance, GITHUB_APP, '{"app_id":1}');
         expect(readValue(yield* vault.get(Scope.instance, GITHUB_APP))).toBe('{"app_id":1}');
       }).pipe(Effect.provide(layer));
+    }),
+  );
+});
+
+describe("keyedDigest", () => {
+  it.effect("is the current key's, the first in the ring: a rotation moves every name", () =>
+    Effect.gen(function* () {
+      const [current] = yield* parseMasterKeys(Redacted.make(NEW));
+      const [old] = yield* parseMasterKeys(Redacted.make(KEY));
+      if (current === undefined || old === undefined) throw new Error("no key");
+      const { layer } = vaultWith(`${NEW},${KEY}`);
+      const d = yield* Effect.provide(
+        Effect.flatMap(Vault, (v) => v.keyedDigest("label", "ghp_token")),
+        layer,
+      );
+      expect(d).toBe(yield* keyedDigest(current, "label", "ghp_token"));
+      expect(d).not.toBe(yield* keyedDigest(old, "label", "ghp_token"));
     }),
   );
 });

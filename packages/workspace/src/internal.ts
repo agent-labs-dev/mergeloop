@@ -54,6 +54,7 @@ export const TABLES = {
     checking_until: 0,
     github_nonce: 64,
     github_ciphertext: 64 * 1024,
+    user_id: 0,
   },
   login_codes: {
     code_hash: 128,

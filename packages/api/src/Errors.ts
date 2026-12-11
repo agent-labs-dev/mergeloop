@@ -71,8 +71,12 @@ export class PayloadTooLarge extends make("PayloadTooLarge", 413) {}
 export class UnsupportedMediaType extends make("UnsupportedMediaType", 415) {}
 /** 422: a JSON body of the wrong shape. */
 export class Unprocessable extends make("Unprocessable", 422) {}
-/** 429. */
-export class TooManyRequests extends make("TooManyRequests", 429) {}
+/** 429. With `retryAfterSecs`, how long until the caller may ask again, in `Retry-After`. */
+export class TooManyRequests extends Data.TaggedError("TooManyRequests")<{
+  readonly message: string;
+  readonly retryAfterSecs?: number | undefined;
+}> {}
+statusOf.TooManyRequests = 429;
 /** 500: says only `internal error`; `message` is for the log. */
 export class Internal extends make("Internal", 500) {}
 /**
@@ -187,7 +191,7 @@ export const toResponse = (e: ApiError): HttpServerResponse.HttpServerResponse =
     status: statusOfError(e),
     // Whole seconds, at least 1: `wait.as_secs().max(1)`.
     headers:
-      e._tag === "Unavailable" && e.retryAfterSecs !== undefined
+      (e._tag === "Unavailable" || e._tag === "TooManyRequests") && e.retryAfterSecs !== undefined
         ? { "retry-after": String(Math.max(1, Math.floor(e.retryAfterSecs))) }
         : {},
   });

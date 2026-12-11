@@ -22,6 +22,7 @@ import {
   deriveKeyId,
   hintOf,
   importMasterKey,
+  keyedDigest,
   NONCE_BYTES,
   open,
   parseMasterKeys,
@@ -240,7 +241,8 @@ describe("Public surface, cryptography primitives, and key configuration", () =>
     return Effect.gen(function* () {
       const keys = yield* parseMasterKeys(Redacted.make(`${NEW}, ${KEY}`));
       expect(keys.length).toBe(2);
-      expect(importSpy).toHaveBeenCalledTimes(2);
+      // Two a key: its AES-256-GCM key, and the HMAC key derived from it for `keyedDigest`.
+      expect(importSpy).toHaveBeenCalledTimes(4);
       for (const call of importSpy.mock.calls) {
         // 4th argument to crypto.subtle.importKey is `extractable`: must be false.
         expect(call[3]).toBe(false);
@@ -508,6 +510,34 @@ describe("Public surface, cryptography primitives, and key configuration", () =>
       );
       checkNoLeak(
         yield* Effect.exit(seal(k1[0], Scope.installation(7), "api-key", `${plainSentinel}\uD800`)),
+      );
+    }),
+  );
+});
+
+describe("keyedDigest", () => {
+  it.effect("a name only the master key's holder can make: stable, keyed, labelled, 32 hex", () =>
+    Effect.gen(function* () {
+      const [a] = yield* parseMasterKeys(Redacted.make(KEY));
+      const [b] = yield* parseMasterKeys(Redacted.make(NEW));
+      if (a === undefined || b === undefined) throw new Error("no key");
+      const d = yield* keyedDigest(a, "label", "ghp_token");
+      expect(d).toMatch(/^[0-9a-f]{32}$/);
+      expect(yield* keyedDigest(a, "label", "ghp_token")).toBe(d);
+      // Another key, another label, other data: another name.
+      expect(yield* keyedDigest(b, "label", "ghp_token")).not.toBe(d);
+      expect(yield* keyedDigest(a, "other", "ghp_token")).not.toBe(d);
+      expect(yield* keyedDigest(a, "label", "ghp_tokem")).not.toBe(d);
+      // Where the label ends is part of what is signed: "ab" then "c" is not "a" then "bc".
+      expect(yield* keyedDigest(a, "ab", "c")).not.toBe(yield* keyedDigest(a, "a", "bc"));
+      // Not the data's bare SHA-256, which anyone holding the data could make.
+      const bare = new Uint8Array(
+        yield* Effect.promise(() =>
+          crypto.subtle.digest("SHA-256", new TextEncoder().encode("ghp_token")),
+        ),
+      );
+      expect(d).not.toBe(
+        [...bare.slice(0, 16)].map((x) => x.toString(16).padStart(2, "0")).join(""),
       );
     }),
   );

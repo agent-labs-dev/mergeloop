@@ -127,7 +127,10 @@ describe("5. polling is bounded: one ask a poll, expiry first", () => {
         for (let i = 0; i < 3; i++) expect((yield* a.fetch(poll())).status).toBe(200);
         expect(a.providers?.sent.length).toBe(3);
         expect(
-          a.vaultCalls.slice(from).filter((c) => !c.startsWith("get") && !c.startsWith("status")),
+          // "open" is the owner rule reading the caller's own token to ask GitHub; it writes nothing.
+          a.vaultCalls
+            .slice(from)
+            .filter((c) => !c.startsWith("get") && !c.startsWith("status") && c !== "open"),
         ).toEqual([]);
       }),
     );

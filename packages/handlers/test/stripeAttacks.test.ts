@@ -13,7 +13,7 @@ import { TestClock } from "effect/testing";
 import { expect } from "vitest";
 import { Stripe, syncSeats } from "../src/index.ts";
 import { CONFIG, FakeStripe, PRICE } from "./fakeStripe.ts";
-import { app, req, session, T0, T0_SECS } from "./support.ts";
+import { app, req, session, T0, T0_SECS, userToken } from "./support.ts";
 import { passingTime } from "./walk.ts";
 
 const COOKIE = { cookie: "mp_session=tok" };
@@ -24,7 +24,12 @@ type App = ReturnType<typeof app>;
 /** Workspace 1, `acme`, its user signed in for two days, with `seats`. */
 const workspace = (seats: ReadonlyArray<string> = ["ada"]) =>
   Effect.gen(function* () {
-    yield* session("tok", { checkedAt: T0 + 72 * HOUR, expiresAt: T0 + 72 * HOUR });
+    // A GitHub token that outlasts the test: the owner rule asks GitHub with it.
+    yield* session("tok", {
+      checkedAt: T0 + 72 * HOUR,
+      expiresAt: T0 + 72 * HOUR,
+      github: userToken("ghu_tok", null),
+    });
     yield* (yield* Workspaces).saveWorkspaces(
       [{ installationId: 1, account: "acme", accountType: "Organization", avatarUrl: "" }],
       T0,

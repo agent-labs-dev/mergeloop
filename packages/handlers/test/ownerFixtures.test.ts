@@ -201,18 +201,19 @@ describe("the owner rule got subtly wrong", () => {
           yield* breaches("deleteApiKey", ["userForbidden"], { owners: opensTheTokenFirst }),
           "userForbidden: answered 403",
         );
-        // A session holding no GitHub token, on an organization not yet approved: as before.
+        // A session holding no GitHub token, even on an organization not yet approved: the rule
+        // asks every question with the caller's own token, so it has none to ask with.
         const write = (owners: AppOptions["owners"]) => {
           const a = app({ github: githubAs("unapprovedMember"), ...(owners ? { owners } : {}) });
           return a.run(
             Effect.gen(function* () {
               yield* session(COOKIE, { github: null });
-              return (yield* a.fetch(remove(1))).status;
+              const r = yield* a.fetch(remove(1));
+              return [r.status, r.text];
             }),
           );
         };
-        expect(yield* write(undefined)).toBe(200);
-        expect(yield* write(opensTheTokenFirst)).toBe(401);
+        expect(yield* write(undefined)).toEqual([401, "Sign in again first."]);
       }),
     LONG,
   );
@@ -270,8 +271,18 @@ const remove = (id: number) =>
 
 /** Two organizations that approved: the caller owns `o` (1) and is a member of `o2` (2). */
 const twoWorkspaces = (call: Call): Scripted => {
-  if (call.method === "GET" && call.path === "/app/installations/2") {
-    return [200, "", JSON.stringify(installationJson(2, { members: "read", login: "o2" }))];
+  if (call.method === "GET" && call.path === "/user/installations?per_page=100&page=1") {
+    return [
+      200,
+      "",
+      JSON.stringify({
+        total_count: 2,
+        installations: [
+          installationJson(1, { members: "read" }),
+          installationJson(2, { members: "read", login: "o2" }),
+        ],
+      }),
+    ];
   }
   if (call.method === "GET" && call.path === "/user/memberships/orgs/o2") {
     return [

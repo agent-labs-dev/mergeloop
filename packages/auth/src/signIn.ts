@@ -37,6 +37,12 @@ import { clientCookie, clientOfCookie, type McpClient, mcpRedirect } from "./mcp
 import { createSession, saveWorkspaces } from "./sessions.ts";
 import { bounce, failed } from "./setup.ts";
 
+/**
+ * What a user is told whom GitHub lists more of the App's installations to than MergeLoop reads
+ * (`MAX_INSTALLATION_PAGES` pages): at sign-in, and at a write the owner rule decides.
+ */
+export const TOO_MANY_INSTALLATIONS = `GitHub lists more than ${User.MAX_INSTALLATION_PAGES * 100} installations of MergeLoop's GitHub App to you, more than MergeLoop reads: ask an owner of one of your organizations to remove the App where it is not used.`;
+
 /** Where GitHub sends the user back. */
 export const callbackUrl = (d: Deps): string => `${d.config.publicUrl}/auth/callback`;
 
@@ -200,7 +206,8 @@ const verified = (
     ).pipe(Effect.mapError(internal));
     const user = yield* User.user(d.http, userToken.accessToken).pipe(Effect.mapError(internal));
     const installations = yield* User.installations(d.http, userToken.accessToken).pipe(
-      Effect.mapError(internal),
+      Effect.catchTag("TooManyInstallations", () => bounce(TOO_MANY_INSTALLATIONS)),
+      Effect.mapError((e) => (e._tag === "AuthRefused" ? e : internal(e))),
     );
     yield* saveWorkspaces(d, installations, now);
     yield* Effect.logInfo("signed in").pipe(
@@ -214,6 +221,7 @@ const verified = (
         login: user.login,
         avatarUrl: user.avatarUrl,
         installations: installations.map((i) => i.id),
+        ...(user.id === undefined ? {} : { userId: user.id }),
       },
       Option.some(userToken),
       USER_SESSION,

@@ -1,5 +1,6 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { Auth } from "@mergeloop/auth";
+import { Limiter } from "@mergeloop/handlers";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -20,6 +21,7 @@ it("keeps setup session cookies Secure for an accepted production HTTPS URL", as
   const services = handlerServices({
     publicUrl,
     secretKey: Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
+    limiter: Limiter.memory(),
   }).pipe(
     Layer.provideMerge(stores),
     Layer.provide(

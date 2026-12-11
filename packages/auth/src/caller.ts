@@ -54,6 +54,8 @@ const userCall =
 export interface SignedIn {
   /** Their GitHub login. */
   readonly login: string;
+  /** Their GitHub user id, from sign-in; none for a session made before sessions kept it. */
+  readonly userId: number | undefined;
   readonly installations: ReadonlyArray<number>;
   /** The workspace, if the user can access it: 404 `no such workspace` if not. */
   readonly workspace: (installationId: number) => Effect.Effect<number, AuthRefused>;
@@ -83,6 +85,7 @@ export const makeSignedIn = (d: Deps, s: SignedInSession): SignedIn => {
   });
   return {
     login: s.login,
+    userId: s.userId,
     installations: s.installations,
     workspace,
     githubToken,

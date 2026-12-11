@@ -91,17 +91,23 @@ describe("fromRoute", () => {
     expect(at("18446744073709551616")).toEqual(
       Exit.fail({ _tag: "Status", status: 503, text: "t" }),
     );
-    expect(at("+30")).toEqual(Exit.fail({ _tag: "Limited", secs: 30, text: "t" }));
-    expect(at(" 0 ")).toEqual(Exit.fail({ _tag: "Limited", secs: 0, text: "t" }));
+    expect(at("+30")).toEqual(Exit.fail({ _tag: "Limited", status: 503, secs: 30, text: "t" }));
+    expect(at(" 0 ")).toEqual(Exit.fail({ _tag: "Limited", status: 503, secs: 0, text: "t" }));
   });
 
-  it("onlyA503WithRetryAfterIsARateLimit", () => {
+  it("a503OrA429WithRetryAfterIsARateLimit", () => {
     const answer = (status: number) =>
       Effect.runSyncExit(
         fromRoute({ status, text: "slow down", refusal: undefined, retryAfter: " 30 " }),
       );
-    expect(answer(429)).toEqual(Exit.fail({ _tag: "Status", status: 429, text: "slow down" }));
-    expect(answer(503)).toEqual(Exit.fail({ _tag: "Limited", secs: 30, text: "slow down" }));
+    // A 429 is MergeLoop's own limit, which the Rust has not: its `Retry-After` rides along too.
+    expect(answer(429)).toEqual(
+      Exit.fail({ _tag: "Limited", status: 429, secs: 30, text: "slow down" }),
+    );
+    expect(answer(503)).toEqual(
+      Exit.fail({ _tag: "Limited", status: 503, secs: 30, text: "slow down" }),
+    );
+    expect(answer(500)).toEqual(Exit.fail({ _tag: "Status", status: 500, text: "slow down" }));
     expect(
       Effect.runSyncExit(
         fromRoute({ status: 503, text: "down", refusal: undefined, retryAfter: "soon" }),

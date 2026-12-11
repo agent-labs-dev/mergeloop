@@ -399,6 +399,14 @@ export const PUSHES_DDL: ReadonlyArray<string> = [
 ];
 
 /**
+ * A user session's GitHub user id, as GitHub gave it at sign-in: who the user is, whatever their
+ * login is now. Null for a session made before it, until its next hourly check gains it.
+ */
+export const SESSION_USER_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE sessions ADD COLUMN user_id INTEGER",
+];
+
+/**
  * What billing keeps of Stripe that Stripe cannot be asked for at once (`StripeLedger`): each
  * workspace's Stripe customer, once made, and the one seat sync's hold and where it got to.
  */
@@ -424,6 +432,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "5_redelivery_runs": REDELIVERY_RUNS_DDL,
   "6_pushed_commits": PUSHES_DDL,
   "7_stripe": STRIPE_DDL,
+  "8_session_user": SESSION_USER_DDL,
 };
 
 /**

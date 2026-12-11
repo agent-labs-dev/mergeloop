@@ -86,7 +86,7 @@ const unplacedOf = (table: ReadonlyArray<Row>): Array<string> => {
       (r.path.startsWith("/api/w/") && r.effect !== "reads");
     if (!changes) continue;
     const placed = [
-      (WRITES as ReadonlyArray<string>).includes(r.key),
+      r.key in WRITES,
       r.key in NOT_PORTED,
       r.key in NEAR_MISSES,
       r.key in ONE_REPO,
@@ -142,12 +142,12 @@ describe("the owner rule's list", () => {
   });
 
   it("every route of WRITES is a route, in a group ported here, and walked", () => {
-    for (const key of WRITES) {
+    for (const key of Object.keys(WRITES)) {
       const r = rows.find((x) => x.key === key);
       expect(r, key).toBeDefined();
       expect((GROUPS as ReadonlyArray<string>).includes(key.split(".")[0] ?? ""), key).toBe(true);
     }
-    expect(OWNER_ROUTES.length).toBe(WRITES.length);
+    expect(OWNER_ROUTES.length).toBe(Object.keys(WRITES).length);
   });
 
   it("a route not ported stays out of this package's groups: ported, it joins WRITES", () => {
@@ -180,7 +180,7 @@ describe("GitHub decides at each write", () => {
     const a = app({
       github: (call) => {
         calls.push(call);
-        if (call.path === "/app/installations/1") n++;
+        if (call.path === "/user/installations?per_page=100&page=1") n++;
         return githubAs(kinds[Math.min(n, kinds.length) - 1] ?? "owner")(call);
       },
     });
@@ -197,9 +197,9 @@ describe("GitHub decides at each write", () => {
         expect([second.status, second.text]).toEqual([403, OWNER_ONLY]);
         // Each write asked both questions: nothing kept from the first.
         expect(calls.filter(isOwnerRead).map((c) => c.path)).toEqual([
-          "/app/installations/1",
+          "/user/installations?per_page=100&page=1",
           "/user/memberships/orgs/o",
-          "/app/installations/1",
+          "/user/installations?per_page=100&page=1",
           "/user/memberships/orgs/o",
         ]);
       }),

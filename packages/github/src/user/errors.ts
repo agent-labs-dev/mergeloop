@@ -28,3 +28,19 @@ export class GitHubForbidden extends Schema.TaggedError<GitHubForbidden>()("GitH
 
 /** How a call with a user's token fails. */
 export type UserError = GitHubError | GitHubRevoked | GitHubForbidden;
+
+/**
+ * The most pages of the user's installations (`GET /user/installations`, 100 a page) any read of
+ * them takes: sign-in, the hourly check, and the owner rule alike, so a user one can read the
+ * others can. 1,000 installations of this App within one user's reach.
+ */
+export const MAX_INSTALLATION_PAGES = 10;
+
+/**
+ * GitHub lists more of the App's installations to the user than `MAX_INSTALLATION_PAGES` pages
+ * hold: said as soon as a page's `total_count` shows it, and never read further.
+ */
+export class TooManyInstallations extends Schema.TaggedError<TooManyInstallations>()(
+  "TooManyInstallations",
+  {},
+) {}

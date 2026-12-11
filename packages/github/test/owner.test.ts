@@ -355,3 +355,115 @@ describe("every name the client puts in a URL", () => {
     }),
   );
 });
+
+describe("the installation, as the user's own token lists it", () => {
+  /** A listing of `total` installations, ids from 1, served 100 a page as GitHub pages them. */
+  const listing = (total: number, members = true, headers = "") => {
+    const fake = answeredBy((call) => {
+      const page = Number(new URL(call.url).searchParams.get("page"));
+      const from = (page - 1) * 100 + 1;
+      const rows = [];
+      for (let id = from; id < from + 100 && id <= total; id++) {
+        rows.push(installation({ id, permissions: members ? { members: "read" } : {} }));
+      }
+      return [200, headers, JSON.stringify({ total_count: total, installations: rows })];
+    });
+    return fake;
+  };
+  /** One page, answered as `answer`. */
+  const one = (answer: Scripted) => answeredBy(() => answer);
+  const find = (fake: ReturnType<typeof listing>, id: number) =>
+    Effect.flatMap(Effect.provide(HttpClient.HttpClient, fake.http), (c) =>
+      Effect.result(User.installationOfUser(c, TOKEN, id)),
+    );
+  const failedAs = (r: Result.Result<User.Listed, unknown>) =>
+    Result.isFailure(r) ? (r.failure as { _tag: string })._tag : r.success._tag;
+
+  it.effect("found on a later page: each page read until it is, and no further", () =>
+    Effect.gen(function* () {
+      const fake = listing(250);
+      const r = yield* find(fake, 201);
+      expect(Result.isSuccess(r) && r.success._tag === "Found" && r.success.access.id).toBe(201);
+      expect(fake.calls.map((c) => c.path)).toEqual([
+        "/user/installations?per_page=100&page=1",
+        "/user/installations?per_page=100&page=2",
+        "/user/installations?per_page=100&page=3",
+      ]);
+      expect(fake.calls.every((c) => c.headers.authorization === "Bearer ghu_x")).toBe(true);
+    }),
+  );
+
+  it.effect("listed nowhere: NotListed once every page counted is read; never another", () =>
+    Effect.gen(function* () {
+      const fake = listing(150);
+      expect(failedAs(yield* find(fake, 9999))).toBe("NotListed");
+      expect(fake.calls.length).toBe(2);
+      const r1 = yield* find(listing(3, false), 2);
+      expect(
+        Result.isSuccess(r1) && r1.success._tag === "Found" && r1.success.access,
+      ).toMatchObject({ id: 2, members: false });
+    }),
+  );
+
+  it.effect(
+    "past MAX_INSTALLATION_PAGES pages, as the first page counts: one request, no more",
+    () =>
+      Effect.gen(function* () {
+        const fake = listing(100 * User.MAX_INSTALLATION_PAGES + 1);
+        expect(failedAs(yield* find(fake, 5))).toBe("TooManyInstallations");
+        expect(fake.calls.length).toBe(1);
+        // At the bound exactly, read to its end.
+        const full = listing(100 * User.MAX_INSTALLATION_PAGES);
+        expect(failedAs(yield* find(full, 9999))).toBe("NotListed");
+        expect(full.calls.length).toBe(User.MAX_INSTALLATION_PAGES);
+      }),
+  );
+
+  it.effect("a list without its count, or short of it, fails: never read as not listed", () =>
+    Effect.gen(function* () {
+      expect(failedAs(yield* find(one(ok({ installations: [] })), 1))).toBe("GitHubFailed");
+      expect(failedAs(yield* find(one(ok({ total_count: 0 })), 1))).toBe("GitHubFailed");
+      // GitHub counts 150, and its first page holds 3.
+      const short = one(
+        ok({ total_count: 150, installations: [2, 3, 4].map((id) => installation({ id })) }),
+      );
+      expect(failedAs(yield* find(short, 1))).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("SAML's partial results, and it not listed: SsoPartial, never not listed", () =>
+    Effect.gen(function* () {
+      const partial = listing(2, true, "x-github-sso: partial-results; organizations=99\r\n");
+      expect(failedAs(yield* find(partial, 9999))).toBe("SsoPartial");
+      // Listed despite them: found.
+      expect(failedAs(yield* find(partial, 2))).toBe("Found");
+    }),
+  );
+
+  it.effect("a row GitHub would not send fails: another id, a members value, an account", () =>
+    Effect.gen(function* () {
+      for (const row of [
+        installation({ permissions: { members: "admin" } }),
+        installation({ permissions: { members: true } }),
+        installation({ account: { login: "o", id: 7001, type: "Bot" } }),
+        installation({ account: { login: "", id: 7001, type: "Organization" } }),
+        // A login no path segment can hold.
+        installation({ account: { login: "o\ud800", id: 7001, type: "Organization" } }),
+        installation({ account: { login: "o", id: 0, type: "Organization" } }),
+        installation({ permissions: null }),
+      ]) {
+        const r = yield* find(one(ok({ total_count: 1, installations: [row] })), 1);
+        expect([JSON.stringify(row), failedAs(r)]).toEqual([JSON.stringify(row), "GitHubFailed"]);
+      }
+    }),
+  );
+
+  it.effect("a 401 is the token gone; a plain 403 GitHub refusing, never not listed", () =>
+    Effect.gen(function* () {
+      expect(failedAs(yield* find(one([401, "", "{}"]), 1))).toBe("GitHubRevoked");
+      expect(failedAs(yield* find(one([403, "", '{"message":"Forbidden"}']), 1))).toBe(
+        "GitHubForbidden",
+      );
+    }),
+  );
+});

@@ -5,7 +5,7 @@
 
 import { ApiErrors, Body, BodyLimit, bodyText } from "@mergeloop/api/errors";
 import { type GroupName, notImplemented, PORTS, ToolCall } from "@mergeloop/api/handlers";
-import { RoutesApi } from "@mergeloop/api/routes";
+import { RoutesApi, V1Budget } from "@mergeloop/api/routes";
 import { CallerMiddleware } from "@mergeloop/auth";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -129,6 +129,12 @@ export const app = (options: AppOptions = {}) => {
     Body.layer,
     BodyLimit.layer,
     CallerMiddleware.layer,
+    // `/api/v1`'s allowance is the handlers' (`@mergeloop/handlers`' `v1.ts`); MCP reaches no
+    // `/api/v1` route, so here it counts nothing.
+    Layer.succeed(
+      V1Budget,
+      V1Budget.of((httpEffect) => httpEffect),
+    ),
   );
   const routes = HttpApiBuilder.layer(RoutesApi).pipe(
     Layer.provide(serving({ version: "0.1.0" })),

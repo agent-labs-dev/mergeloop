@@ -17,7 +17,13 @@ import { GitHubFailed } from "../errors.ts";
 import { MAX_REST_PAGES } from "../http/paging.ts";
 import { githubRequest, isSuccess, jsonOf, type Sent, sendText } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
-import { GitHubForbidden, GitHubRevoked, type UserError } from "./errors.ts";
+import {
+  GitHubForbidden,
+  GitHubRevoked,
+  MAX_INSTALLATION_PAGES,
+  TooManyInstallations,
+  type UserError,
+} from "./errors.ts";
 import { withUserTimeout } from "./timeout.ts";
 
 /** A REST list's page size. */
@@ -51,6 +57,8 @@ const ok = (path: string, sent: Sent<J.Json>): Effect.Effect<J.Json, GitHubFaile
 export interface GitHubUser {
   readonly login: string;
   readonly avatarUrl: string;
+  /** GitHub's id of the user, which no rename changes; none where GitHub gave none. */
+  readonly id: number | undefined;
 }
 
 /** The token's user. `GitHubForbidden` for a token of no user, as an App's installation token. */
@@ -65,7 +73,7 @@ export const user = (
     if (login === undefined || avatarUrl === undefined) {
       return yield* new GitHubFailed({ reason: "GET /user: no login or avatar_url" });
     }
-    return { login, avatarUrl };
+    return { login, avatarUrl, id: J.u64(J.at(body, "id")) };
   });
 
 /** An installation of the App that the user can access: a workspace. */
@@ -82,30 +90,31 @@ export interface UserInstallation {
  * the list's `total_count` says, where it says: a list of exactly a page's multiple ends without
  * asking for the empty page after it, which would be one past `MAX_REST_PAGES` at the most.
  */
-export const pages = (
+export const pages = <E = GitHubFailed>(
   client: HttpClient.HttpClient,
   token: Redacted.Redacted<string>,
   path: string,
   key: string,
-): Effect.Effect<Array<J.Json>, UserError> =>
+  bound: { readonly pages: number; readonly past: () => E } = {
+    pages: MAX_REST_PAGES,
+    past: () =>
+      new GitHubFailed({
+        reason: `GET ${path}: more than ${MAX_REST_PAGES} pages of ${key}`,
+      }) as E,
+  },
+): Effect.Effect<Array<J.Json>, UserError | E> =>
   Effect.gen(function* () {
     const all: Array<J.Json> = [];
     for (let page = 1; ; page++) {
-      if (page > MAX_REST_PAGES) {
-        return yield* new GitHubFailed({
-          reason: `GET ${path}: more than ${MAX_REST_PAGES} pages of ${key}`,
-        });
-      }
+      if (page > bound.pages) return yield* Effect.fail(bound.past());
       const url = `${path}?per_page=${PER_PAGE}&page=${page}`;
       const body = yield* ok(url, yield* get(client, token, url));
       const batch = J.arr(J.at(body, key)) ?? [];
       all.push(...batch);
       const total = J.u64(J.at(body, "total_count"));
       // More than one read takes, said by the first page: no more pages are asked for.
-      if (total !== undefined && total > MAX_REST_PAGES * PER_PAGE) {
-        return yield* new GitHubFailed({
-          reason: `GET ${path}: more than ${MAX_REST_PAGES} pages of ${key}`,
-        });
+      if (total !== undefined && total > bound.pages * PER_PAGE) {
+        return yield* Effect.fail(bound.past());
       }
       if (batch.length < PER_PAGE || (total !== undefined && all.length >= total)) return all;
     }
@@ -115,21 +124,26 @@ export const pages = (
 export const installations = (
   client: HttpClient.HttpClient,
   token: Redacted.Redacted<string>,
-): Effect.Effect<Array<UserInstallation>, UserError> =>
-  Effect.map(pages(client, token, "/user/installations", "installations"), (items) =>
-    items.flatMap((i): Array<UserInstallation> => {
-      const id = J.u64(J.at(i, "id"));
-      const account = J.str(J.at(i, "account", "login"));
-      if (id === undefined || account === undefined) return [];
-      return [
-        {
-          id,
-          account,
-          accountType: J.str(J.at(i, "account", "type")) ?? "User",
-          avatarUrl: J.str(J.at(i, "account", "avatar_url")) ?? "",
-        },
-      ];
+): Effect.Effect<Array<UserInstallation>, UserError | TooManyInstallations> =>
+  Effect.map(
+    pages(client, token, "/user/installations", "installations", {
+      pages: MAX_INSTALLATION_PAGES,
+      past: () => new TooManyInstallations(),
     }),
+    (items) =>
+      items.flatMap((i): Array<UserInstallation> => {
+        const id = J.u64(J.at(i, "id"));
+        const account = J.str(J.at(i, "account", "login"));
+        if (id === undefined || account === undefined) return [];
+        return [
+          {
+            id,
+            account,
+            accountType: J.str(J.at(i, "account", "type")) ?? "User",
+            avatarUrl: J.str(J.at(i, "account", "avatar_url")) ?? "",
+          },
+        ];
+      }),
   );
 
 /**

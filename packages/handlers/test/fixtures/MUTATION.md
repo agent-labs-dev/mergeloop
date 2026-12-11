@@ -1115,3 +1115,131 @@ is killed by a non-JSON body in `aRefusalQuotingRateLimitIsNoRateLimit`. The con
 | F06 | github: http/rateLimit.ts | GitHub's messages in one case                          | test/transport.test.ts > transport > everyShapeGitHubSendsARateLimitInIsOne                                                                          |
 | F07 | github: http/transport.ts | a 3xx without a location taken                         | test/transport.test.ts > transport > everyThreeHundredFailsWhereRedirectsAreRefused                                                                  |
 | C00 | handlers: owners.ts       | control                                                | control: survives                                                                                                                                    |
+
+## The limiter: the owner rule's writes and `/api/v1`
+
+`/tmp/rate-limit-author/mutate.py`: each mutant alone, `vitest run --bail 1` over `limiter`, `limits`,
+`ownerWalk`, `ownerRoutes` and `ownerFixtures`, then the server's owner-rule tests; the first failing
+test named, the source restored.
+
+16 mutants and a control: 15 killed at once; L15 survived, `x-ratelimit-limit` dropped, as `/api/v1`
+answered only refusals and the header went only on the route's own answers. The header now goes on
+every answer, as the Rust's, and a test holds it: killed on the rerun. The control survived. Six wrong
+uses of the limiter are kept as fixtures (`fixtures/limitPorts.ts`), each rejected by `limits.test.ts`.
+
+| ID  | File                 | Mutant                                | Killed by                                                                                                                             |
+| --- | -------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| L01 | handlers: owners.ts  | counted after GitHub                  | test/limits.test.ts > the limiter used subtly wrong > counted after GitHub is asked: a caller past the bound still spends the App's   |
+| L02 | handlers: owners.ts  | not counted                           | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L03 | handlers: owners.ts  | no workspace count                    | test/limits.test.ts > the owner rule's writes, counted > a workspace's thirtieth write a minute is its last, whoever makes them       |
+| L04 | handlers: owners.ts  | no caller count                       | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L05 | handlers: owners.ts  | the limiter down lets a write through | test/limits.test.ts > the limiter used subtly wrong > the limiter's fault a 500: it is 503, nothing done                              |
+| L06 | handlers: owners.ts  | a 429 with no Retry-After             | test/limits.test.ts > the owner rule's writes, counted > a caller's tenth write a minute is their last; another's are their own       |
+| L07 | handlers: Limiter.ts | every user one key                    | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L08 | handlers: Limiter.ts | a token in a key                      | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L09 | handlers: Limiter.ts | one fewer than the allowance          | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a window at a time, on the clock                          |
+| L10 | handlers: Limiter.ts | a window that never turns             | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a window at a time, on the clock                          |
+| L11 | handlers: Limiter.ts | a binding waited on forever           | test/limiter.test.ts > the limiter > on bindings: a binding failing, or slower than TAKE_MS, is LimiterDown                           |
+| L12 | handlers: Limiter.ts | deployments count together            | test/limiter.test.ts > the limiter > a key is who the caller's check found, never a token, within the deployment                      |
+| L13 | handlers: v1.ts      | v1 fails closed                       | test/limits.test.ts > /api/v1, past its bound > the limiter down: served as it would be, never a 500                                  |
+| L14 | handlers: v1.ts      | v1's 429 without Retry-After          | test/limits.test.ts > /api/v1, past its bound > each kind of caller: counted after the caller's check, 429 as the Rust's              |
+| L15 | handlers: v1.ts      | v1's limit unsaid                     | **survived** first; test/limits.test.ts > /api/v1, past its bound > within the bound: the route's own answer, with the allowance said |
+| L16 | handlers: v1.ts      | v1 one key for all                    | test/limits.test.ts > /api/v1, past its bound > one caller's calls spend none of another's                                            |
+| C00 | handlers: owners.ts  | control                               | control: survives                                                                                                                     |
+
+## The limiter, round 2: the limiter's own failure, a refused caller, one person one caller
+
+`/tmp/rate-limit-author-r2/mutate.py`: each mutant alone, `vitest run --bail 1` over `limiter`,
+`limits`, github's `owner`, `ownerRoutes` and `ownerFixtures`, `ownerWalk`, the server's owner-rule
+and `rateLimits` tests, mcp's `units`, then workspace's `sessions`; the first failing test named, the
+source restored.
+
+25 mutants and a control. 19 were killed at once, and P02 and P17 did not apply as written: their lines
+had been reformatted. Four survived, and each is answered:
+
+- P11, a checkout uncounted: the walk read each route's cost from `WRITES`, so it agreed with any
+  change to it. The walk now holds its own table of costs.
+- P19, only the first page of `/user/installations` read: nothing tested the paging. Three tests now
+  do: found on a later page, listed nowhere, and past `MAX_INSTALLATION_PAGES`.
+- P23, a session's user id not read back: a session test now keeps one.
+- P15, the owner count keying a token by the token itself: equivalent, as a write needs a sign-in
+  and a token alone never reaches the count. The count no longer takes a digest, and the mutant is
+  retired.
+
+P02, rewritten for the reformatted line, made a binding that interrupts itself the limiter down
+rather than an interruption, and it survived. That was the better behaviour: an interruption from
+outside never reaches `catchCause`, which a scratch test confirmed. The code now does the same, and a
+test holds it. P02 is now the old code's shape, and that test kills it. The control survived.
+
+| ID  | File                   | Mutant                                                 | Killed by                                                                                                                                                        |
+| --- | ---------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P01 | handlers: Limiter.ts   | no suspend: a thrown binding                           | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                            |
+| P02 | handlers: Limiter.ts   | a binding interrupting itself passed through, not down | the code's former shape, which **survived**: now the code; test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does |
+| P03 | handlers: Limiter.ts   | any success value taken                                | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                            |
+| P04 | handlers: Limiter.ts   | a hang said as a failure                               | test/limiter.test.ts > the limiter > on bindings: a hang past TAKE_MS is the limiter down, timed out                                                             |
+| P05 | handlers: Limiter.ts   | the user id ignored                                    | test/limiter.test.ts > the limiter > a key: a user by their GitHub id, else their login in lower case; a token by a keyed digest                                 |
+| P06 | handlers: Limiter.ts   | a login's case counts                                  | test/limiter.test.ts > the limiter > a key: a user by their GitHub id, else their login in lower case; a token by a keyed digest                                 |
+| P07 | handlers: Limiter.ts   | the path dropped from the scope                        | test/limiter.test.ts > the limiter > a key within its deployment: the whole public URL, so two paths of one host count apart                                     |
+| P08 | handlers: Limiter.ts   | a second's window                                      | test/limiter.test.ts > the limiter > in memory: each key its own allowance, a whole window at a time                                                             |
+| P09 | handlers: owners.ts    | a poll counted as a write                              | test/limits.test.ts > the owner rule's writes, counted as WRITES says > a sign-in polled every five seconds for a minute, then cancelled: never refused          |
+| P10 | handlers: owners.ts    | removing a key counted                                 | test/limits.test.ts > the owner rule's writes, counted as WRITES says > a caller's tenth counted write a minute is their last; another's are their own           |
+| P11 | handlers: owners.ts    | a checkout uncounted                                   | **survived** first; test/ownerWalk.test.ts > the owner rule, walked > billing.checkout: as each kind, as the rule says                                           |
+| P12 | handlers: owners.ts    | counted before the rule                                | test/limits.test.ts > the owner rule's writes, counted as WRITES says > members refused over and over leave the owner every write                                |
+| P13 | handlers: owners.ts    | an unlisted installation written                       | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                       |
+| P14 | handlers: owners.ts    | a poll told it is a write                              | test/limits.test.ts > the owner rule's writes, counted as WRITES says > polls past one a second are refused, as polls                                            |
+| P15 | handlers: owners.ts    | the token itself a key                                 | **survived**, equivalent: a write is a signed-in caller's, so the token's digest was never reached. The count now takes no digest; mutant retired                |
+| P16 | handlers: v1.ts        | v1: the token itself a key                             | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| P17 | handlers: v1.ts        | v1: a malformed call without the header                | test/limits.test.ts > /api/v1, past its bound > a call of the wrong shape is counted, and says the allowance like any other                                      |
+| P18 | handlers: v1.ts        | v1: unscoped                                           | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| P19 | github: user/owner.ts  | only the first page read                               | **survived** first; test/owner.test.ts > the installation, as the user's own token lists it > found on a later page: each page read until it is, and no further  |
+| P20 | github: user/owner.ts  | the first installation taken                           | test/ownerFixtures.test.ts > the owner rule got subtly wrong > the rule asked of installation 1 whatever the request names: a member of 2 writes                 |
+| P21 | server: RateLimits.ts  | namespaces one a host                                  | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two deployments other namespaces: two hosts, two paths of one                                 |
+| P22 | server: RateLimits.ts  | every binding the writes' limit                        | test/rateLimits.test.ts > the Worker's rate-limit bindings > declares one a policy, its allowance the policy's, its namespace the deployment's                   |
+| P23 | workspace: Sessions.ts | a session's user id not read                           | **survived** first; test/sessions.test.ts > Sessions > aUsersGitHubIdIsKeptWithTheirSession                                                                      |
+| P24 | mcp: Call.ts           | MCP drops a 429's Retry-After                          | test/units.test.ts > fromRoute > a503OrA429WithRetryAfterIsARateLimit                                                                                            |
+| P25 | vault: crypto.ts       | a keyed digest that is the data                        | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
+| C00 | handlers: owners.ts    | control                                                | control: survives                                                                                                                                                |
+
+## The limiter, round 3: one person from the day it ships, the rule's reads bounded
+
+`~/.t3/scratch/rate-limit-author-r3/mutate440.py`: the review's eleven survivors (MA), then mine of
+what this round changed (N). Each alone, `vitest run --bail 1` over github's `owner` and `user`,
+the vault, workspace's `sessions`, auth's `userId`, `recheck`, `caller` and `signIn`, the
+server's `rateLimits`, handlers' `limiter`, `limits`, `ownerSource`, `ownerFixtures` and
+`ownerRoutes`, then the owner walk; the first failing test named, the source restored.
+
+All 22 mutants were killed and the control survived. The review's survivors were answered
+first by tests:
+
+- the session's id at sign-in, at a check, and gained at a check (MA7, MA8);
+- the listing's rows validated through the read the rule calls (MA2a, MA2b);
+- a page without its count (MA1), and a plain 403 on the listing (MA3), in the walk;
+- `/api/v1`'s internal error logged (MA4);
+- the keyed digest's separator and current key (MA5, MA6);
+- namespaces by origin alone, and never 0 (MA10, MA11).
+
+| ID   | File                   | Mutant                                        | Killed by                                                                                                                                                   |
+| ---- | ---------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| MA1  | github: user/owner.ts  | a page without its count read                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| MA2a | github: user/owner.ts  | any members value taken                       | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                     |
+| MA2b | github: user/owner.ts  | an account id of 0 taken                      | test/owner.test.ts > the installation, as the App reads it > an answer GitHub would not send fails: another id, a members value, a type                     |
+| MA3  | handlers: owners.ts    | a plain 403 on the listing read as not listed | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| MA4  | handlers: v1.ts        | v1's internal error unlogged                  | test/limits.test.ts > /api/v1, an internal error > is logged with its reason, and answered 500 with the allowance said                                      |
+| MA5  | vault: crypto.ts       | label and data run together                   | test/crypto.test.ts > keyedDigest > a name only the master key's holder can make: stable, keyed, labelled, 32 hex                                           |
+| MA6  | vault: Vault.ts        | the oldest key's digest                       | test/vault.test.ts > keyedDigest > is the current key's, the first in the ring: a rotation moves every name                                                 |
+| MA7  | auth: signIn.ts        | sign-in keeps no id                           | test/userId.test.ts > a session's GitHub user id > sign-in keeps the id GitHub gave                                                                         |
+| MA8  | auth: sessions.ts      | the check drops the id                        | test/userId.test.ts > a session's GitHub user id > a session made before sessions kept it gains it at its next check                                        |
+| MA10 | server: RateLimits.ts  | namespaces blind to the origin                | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two hosts on one path other namespaces, and every id a positive integer                  |
+| MA11 | server: RateLimits.ts  | a namespace of 0                              | test/rateLimits.test.ts > the Worker's rate-limit bindings > gives two hosts on one path other namespaces, and every id a positive integer                  |
+| N01  | github: user/owner.ts  | past the bound read on                        | test/owner.test.ts > the installation, as the user's own token lists it > past MAX_INSTALLATION_PAGES pages, as the first page counts: one request, no more |
+| N02  | github: user/owner.ts  | SAML's partial results ignored                | test/owner.test.ts > the installation, as the user's own token lists it > SAML's partial results, and it not listed: SsoPartial, never not listed           |
+| N03  | github: user/owner.ts  | a short list read as the end                  | test/owner.test.ts > the installation, as the user's own token lists it > a list without its count, or short of it, fails: never read as not listed         |
+| N04  | handlers: owners.ts    | partial results as not listed                 | test/ownerWalk.test.ts > the owner rule, walked > settings.setRepoDefaults: as each kind, as the rule says                                                  |
+| N05  | handlers: owners.ts    | no deadline to speak of                       | test/ownerSource.test.ts > the rule's reads within RULE_DEADLINE_MS > pages each slower than nothing, together past 30 seconds: 502, nothing written        |
+| N06  | handlers: owners.ts    | no token, GitHub asked anyway                 | test/ownerFixtures.test.ts > the owner rule got subtly wrong > the token opened first and /user's 403 a refusal                                             |
+| N07  | auth: sessions.ts      | a session made before gains no id             | test/userId.test.ts > a session's GitHub user id > a session made before sessions kept it gains it at its next check                                        |
+| N08  | workspace: Sessions.ts | the store keeps no id gained                  | test/sessions.test.ts > Sessions > aUsersGitHubIdIsKeptWithTheirSession                                                                                     |
+| N09  | github: user/asUser.ts | sign-in's bound not the rule's                | test/userId.test.ts > the bound on a user's installations > past it at sign-in: told so, in words, and no session made                                      |
+| N10  | auth: signIn.ts        | past the bound at sign-in: internal           | test/userId.test.ts > the bound on a user's installations > past it at sign-in: told so, in words, and no session made                                      |
+| N11  | handlers: Limiter.ts   | the policy left out of a binding's key        | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                       |
+| C00  | github: user/owner.ts  | control                                       | control: survives                                                                                                                                           |

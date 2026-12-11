@@ -21,7 +21,7 @@ import type { TestClock } from "effect/testing";
 import { expect } from "vitest";
 import { ModelProviders } from "../src/index.ts";
 import { headersOf, TOKENS } from "./routes.ts";
-import { type AppOptions, app, DEVICE, req, SECRETS, session, T0 } from "./support.ts";
+import { type AppOptions, app, DEVICE, req, SECRETS, session, T0, userToken } from "./support.ts";
 
 const ISO_T0 = new Date(T0).toISOString();
 const HOUR = 60 * 60 * 1000;
@@ -593,7 +593,11 @@ describe("one clock a request", () => {
         expect(Option.map(stored, (k) => k.updatedAt)).toEqual(Option.some(ISO_T0));
         // The next request reads the clock afresh.
         const later = HOUR_LATER;
-        yield* session(later, { checkedAt: T0 + HOUR, expiresAt: T0 + 2 * HOUR });
+        yield* session(later, {
+          checkedAt: T0 + HOUR,
+          expiresAt: T0 + 2 * HOUR,
+          github: userToken(`ghu_${later}`, null),
+        });
         const again = yield* a.fetch(
           req("PUT", "/api/w/1/settings/api-keys/openai", {
             headers: { cookie: `mp_session=${later}`, "content-type": "application/json" },

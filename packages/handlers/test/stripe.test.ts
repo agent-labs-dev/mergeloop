@@ -34,7 +34,7 @@ import { make } from "../src/Stripe.ts";
 import { scrub, send, withBudget } from "../src/StripeHttp.ts";
 import { at, parseValue, subscriptionPath, verifySignature } from "../src/StripeWire.ts";
 import { CONFIG, FakeStripe, KEY, type Sub, WEBHOOK_SECRET } from "./fakeStripe.ts";
-import { type AppOptions, app, req, session, T0, T0_SECS, toolCall } from "./support.ts";
+import { type AppOptions, app, req, session, T0, T0_SECS, toolCall, userToken } from "./support.ts";
 import { passingTime } from "./walk.ts";
 
 const COOKIE = { cookie: "mp_session=tok" };
@@ -48,7 +48,12 @@ const workspace = (
   sub?: { readonly status: string; readonly id?: string; readonly quantity?: number },
 ) =>
   Effect.gen(function* () {
-    yield* session("tok", { checkedAt: T0 + 3 * DAY, expiresAt: T0 + 3 * DAY });
+    // A GitHub token that outlasts the test: the owner rule asks GitHub with it.
+    yield* session("tok", {
+      checkedAt: T0 + 3 * DAY,
+      expiresAt: T0 + 3 * DAY,
+      github: userToken("ghu_tok", null),
+    });
     yield* (yield* Workspaces).saveWorkspaces(
       [{ installationId: 1, account: "acme", accountType: "Organization", avatarUrl: "" }],
       T0,

@@ -153,7 +153,7 @@ export const ReviewSettingsLive: Layer.Layer<
           }),
         setReviewSettings: ({ params, payload }) =>
           Effect.gen(function* () {
-            const id = yield* owners.write(params.id);
+            const id = yield* owners.write(params.id, "reviewSettings.setReviewSettings");
             const now = yield* Clock.currentTimeMillis;
             const was = yield* saved(d, id).pipe(Effect.mapError(storeFailed));
             const settings = settingsFrom(payload, was);

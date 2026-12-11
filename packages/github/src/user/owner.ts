@@ -1,9 +1,12 @@
 // Who owns an installation's account, as GitHub says it now: the reads the owner rule of a
 // workspace-wide write makes. None is in the Rust, which lets any member write.
 //
-// - `installationAccess`, as the App: `GET /app/installations/{id}`. Its account (id, login,
-//   type) and whether the installation has granted the App `members` (read or write), which only
-//   an organization's owners can grant, and only the App's owner can take away.
+// - `installationOfUser`, as the user: `GET /user/installations`, the App's installations the
+//   user can reach, each with its account (id, login, type) and whether the installation has
+//   granted the App `members` (read or write), which only an organization's owners can grant, and
+//   only the App's owner can take away.
+// - `installationAccess`, as the App: `GET /app/installations/{id}`, the same installation read
+//   with the App's credential instead: the rule's other source, one switch away.
 // - `userId`, as the user: `GET /user`, the token's user's id.
 // - `orgMembership`, as the user: `GET /user/memberships/orgs/{org}`, the user's own membership,
 //   which a user token can read only where the installation granted `members`. 404 is none.
@@ -26,7 +29,13 @@ import { type GitHubError, GitHubFailed } from "../errors.ts";
 import { segment } from "../http/paths.ts";
 import { githubRequest, isSuccess, type Sent, sendText } from "../http/transport.ts";
 import * as J from "../wire/json.ts";
-import { GitHubForbidden, GitHubRevoked, type UserError } from "./errors.ts";
+import {
+  GitHubForbidden,
+  GitHubRevoked,
+  MAX_INSTALLATION_PAGES,
+  TooManyInstallations,
+  type UserError,
+} from "./errors.ts";
 import { withUserTimeout } from "./timeout.ts";
 
 /** The most of an answer these reads hold: each is a small object, a few KiB. */
@@ -47,15 +56,112 @@ const ask = (
   client: HttpClient.HttpClient,
   credential: Effect.Effect<Redacted.Redacted<string>>,
   path: string,
+  maxBytes = OWNER_BYTES,
 ): Effect.Effect<Sent<string>, GitHubError> => {
   const what = `GET ${path}`;
   return sendText(
     client,
     what,
     Effect.map(credential, (t) => githubRequest("GET", path, t)),
-    { retries: false, redirects: false, maxBytes: OWNER_BYTES },
+    { retries: false, redirects: false, maxBytes },
   ).pipe(withUserTimeout(what));
 };
+
+/** `row` read as an installation of id `id` as GitHub sends one, else `undefined`. */
+const accessOf = (row: J.Json, id: number): InstallationAccess | undefined => {
+  const answered = J.u64(J.at(row, "id"));
+  const accountId = J.u64(J.at(row, "account", "id"));
+  const accountLogin = J.str(J.at(row, "account", "login"));
+  const accountType = J.str(J.at(row, "account", "type"));
+  const permissions = J.obj(J.at(row, "permissions"));
+  // `J.at` reads an explicit `null` as a missing key: whether `members` is listed is asked of the
+  // object itself. Listed, it is one of GitHub's two levels, or the answer does not read.
+  const listed = permissions !== undefined && Object.hasOwn(permissions, "members");
+  const members = listed ? permissions.members : undefined;
+  if (
+    answered !== id ||
+    accountId === undefined ||
+    accountId === 0 ||
+    accountLogin === undefined ||
+    segment(accountLogin) === undefined ||
+    (accountType !== "Organization" && accountType !== "User") ||
+    permissions === undefined ||
+    (listed && members !== "read" && members !== "write")
+  ) {
+    return undefined;
+  }
+  return { id, accountId, accountLogin, accountType, members: listed };
+};
+
+/** A page of the user's installations: 100, at most `PAGE_BYTES` (each is about 2 KiB). */
+const PER_PAGE = 100;
+export const PAGE_BYTES = 1024 * 1024;
+
+/** What the user's own listing of the App's installations says of one of them. */
+export type Listed =
+  /** Listed, with its account and permissions as GitHub sends them. */
+  | { readonly _tag: "Found"; readonly access: InstallationAccess }
+  /** The whole list read, every page GitHub's `total_count` promised, and it not in it. */
+  | { readonly _tag: "NotListed" }
+  /**
+   * Not in it, and GitHub said the list leaves out organizations whose SAML single sign-on the
+   * token is not authorized for (`X-GitHub-SSO: partial-results`): it may be one of those.
+   */
+  | { readonly _tag: "SsoPartial" };
+
+/**
+ * Installation `id` as the user's own token lists it (`GET /user/installations`, the App's
+ * installations the user can reach), with its account and permissions. Each page one request on
+ * the user's own rate limit, sent once, never redirected; paged until it is found or every page
+ * `total_count` promised is read. More than `MAX_INSTALLATION_PAGES` pages, as the first page's
+ * count shows: `TooManyInstallations`, asking no further. A page without its count, or short of
+ * it before the end, is GitHub failing, never "not listed". A 401 is the token gone; a 403
+ * GitHub refusing; anything unreadable, GitHub failing.
+ */
+export const installationOfUser = (
+  client: HttpClient.HttpClient,
+  token: Redacted.Redacted<string>,
+  id: number,
+): Effect.Effect<Listed, UserError | TooManyInstallations> =>
+  Effect.gen(function* () {
+    let seen = 0;
+    let partial = false;
+    for (let page = 1; ; page++) {
+      const path = `/user/installations?per_page=${PER_PAGE}&page=${page}`;
+      const what = `GET ${path}`;
+      const sent = yield* ask(client, Effect.succeed(token), path, PAGE_BYTES);
+      if (!isSuccess(sent.status)) return yield* refusal(what, sent);
+      const sso = (sent.headers["x-github-sso"] ?? "").trim().toLowerCase();
+      if (sso.startsWith("partial-results")) partial = true;
+      const body = yield* json(what, sent);
+      const rows = J.arr(J.at(body, "installations"));
+      const total = J.u64(J.at(body, "total_count"));
+      if (rows === undefined || total === undefined) {
+        return yield* new GitHubFailed({
+          reason: `${what}: no installations as GitHub lists them`,
+        });
+      }
+      if (total > MAX_INSTALLATION_PAGES * PER_PAGE) return yield* new TooManyInstallations();
+      const row = rows.find((r) => J.u64(J.at(r, "id")) === id);
+      if (row !== undefined) {
+        const access = accessOf(row, id);
+        if (access === undefined) {
+          return yield* new GitHubFailed({
+            reason: `${what}: not an installation as GitHub sends one`,
+          });
+        }
+        return { _tag: "Found", access } as const;
+      }
+      seen += rows.length;
+      if (seen >= total) return partial ? { _tag: "SsoPartial" } : { _tag: "NotListed" };
+      // Short of the count GitHub gave, and no more on this page: a list cut short.
+      if (rows.length < PER_PAGE || page >= MAX_INSTALLATION_PAGES) {
+        return yield* new GitHubFailed({
+          reason: `GET /user/installations: ${seen} of the ${total} GitHub counted`,
+        });
+      }
+    }
+  });
 
 /** The answer's body as JSON, or failing: `null` for none GitHub sends. */
 const json = (what: string, sent: Sent<string>): Effect.Effect<J.Json, GitHubFailed> =>
@@ -64,7 +170,10 @@ const json = (what: string, sent: Sent<string>): Effect.Effect<J.Json, GitHubFai
     catch: () => new GitHubFailed({ reason: `${what}: ${sent.status}, not JSON` }),
   });
 
-/** The installation as the App reads it now, with `jwt` its JWT. Anything unreadable fails. */
+/**
+ * The installation as the App reads it now, with `jwt` its JWT: the owner rule's other source of
+ * approval (`Approval` in `@mergeloop/handlers`' `owners.ts`). Anything unreadable fails.
+ */
 export const installationAccess = (
   client: HttpClient.HttpClient,
   jwt: Effect.Effect<Redacted.Redacted<string>>,
@@ -77,31 +186,13 @@ export const installationAccess = (
     if (!isSuccess(sent.status)) {
       return yield* new GitHubFailed({ reason: `${what}: ${sent.status}` });
     }
-    const body = yield* json(what, sent);
-    const answered = J.u64(J.at(body, "id"));
-    const accountId = J.u64(J.at(body, "account", "id"));
-    const accountLogin = J.str(J.at(body, "account", "login"));
-    const accountType = J.str(J.at(body, "account", "type"));
-    const permissions = J.obj(J.at(body, "permissions"));
-    // `J.at` reads an explicit `null` as a missing key: whether `members` is listed is asked of
-    // the object itself. Listed, it is one of GitHub's two levels, or the answer does not read.
-    const listed = permissions !== undefined && Object.hasOwn(permissions, "members");
-    const members = listed ? permissions.members : undefined;
-    if (
-      answered !== id ||
-      accountId === undefined ||
-      accountId === 0 ||
-      accountLogin === undefined ||
-      segment(accountLogin) === undefined ||
-      (accountType !== "Organization" && accountType !== "User") ||
-      permissions === undefined ||
-      (listed && members !== "read" && members !== "write")
-    ) {
+    const access = accessOf(yield* json(what, sent), id);
+    if (access === undefined) {
       return yield* new GitHubFailed({
         reason: `${what}: not an installation as GitHub sends one`,
       });
     }
-    return { id, accountId, accountLogin, accountType, members: listed };
+    return access;
   });
 
 /** A user call's refusal: 401 the token gone; 403 `GitHubForbidden`; anything else failing. */

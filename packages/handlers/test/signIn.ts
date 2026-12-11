@@ -270,7 +270,12 @@ export const signInTests = (
           yield* seed;
           const from = a.vaultCalls.length;
           expect((yield* a.fetch(poll())).status).toBe(200);
-          expect(a.vaultCalls.slice(from)).toEqual([`get ${CHATGPT_DEVICE_LOGIN}`, ...VIEW_READS]);
+          expect(a.vaultCalls.slice(from)).toEqual([
+            // The owner rule opens the caller's GitHub token, to ask GitHub with.
+            "open",
+            `get ${CHATGPT_DEVICE_LOGIN}`,
+            ...VIEW_READS,
+          ]);
         }),
       );
     });
@@ -293,7 +298,11 @@ export const signInTests = (
           yield* Fiber.join(gone);
           expect(atOnce).toBe(true);
           // Nothing past the sign-in's read: no view for a client gone.
-          expect(a.vaultCalls.slice(from)).toEqual([`get ${CHATGPT_DEVICE_LOGIN}`]);
+          expect(a.vaultCalls.slice(from)).toEqual([
+            // The owner rule opens the caller's GitHub token, to ask GitHub with.
+            "open",
+            `get ${CHATGPT_DEVICE_LOGIN}`,
+          ]);
         }),
       );
     });
@@ -595,7 +604,11 @@ export const signInTests = (
           const polled = yield* a.fetch(poll());
           expect([polled.status, polled.text]).toEqual([422, "the code expired: sign in again"]);
           expect(a.providers?.sent.length).toBe(0);
-          expect(a.vaultCalls.slice(from)).toEqual([`get ${CHATGPT_DEVICE_LOGIN}`]);
+          expect(a.vaultCalls.slice(from)).toEqual([
+            // The owner rule opens the caller's GitHub token, to ask GitHub with.
+            "open",
+            `get ${CHATGPT_DEVICE_LOGIN}`,
+          ]);
           expect(yield* keptCode).toEqual(Option.some(DEVICE.user_code));
         }),
       );

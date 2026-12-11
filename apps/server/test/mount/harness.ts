@@ -6,7 +6,7 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import type { WebhooksHandlers } from "@mergeloop/api/handlers";
 import { rereads } from "@mergeloop/discovery";
-import { type BillingServices, fixedAt } from "@mergeloop/handlers";
+import { type BillingServices, fixedAt, Limiter } from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { type DoorMessageEncoded, type Rereads, sign, WebhookSecret } from "@mergeloop/webhooks";
@@ -312,7 +312,11 @@ export const makeWorld = async (options: Options = {}) => {
   ).pipe(
     Layer.provideMerge(
       Layer.mergeAll(
-        handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
+        handlerServices({
+          publicUrl: "https://mergeloop.test",
+          secretKey: Redacted.make(KEY),
+          limiter: Limiter.memory(),
+        }),
         queues,
       ),
     ),

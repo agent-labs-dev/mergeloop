@@ -164,6 +164,8 @@ export const session = (
   token: string,
   options: {
     readonly login?: string;
+    /** The user's GitHub id, as sign-in keeps it; none, as a session made before it was kept. */
+    readonly userId?: number;
     readonly installations?: ReadonlyArray<number>;
     readonly github?: User.UserToken | null;
     readonly checkedAt?: number;
@@ -191,6 +193,7 @@ export const session = (
         login: options.login ?? "ada",
         avatarUrl: "",
         installations: options.installations ?? [1],
+        ...(options.userId === undefined ? {} : { userId: options.userId }),
       },
       expiresAt: options.expiresAt ?? T0 + 10 * MIN,
       checkedAt: options.checkedAt ?? T0,

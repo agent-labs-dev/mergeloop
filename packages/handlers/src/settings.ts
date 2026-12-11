@@ -73,13 +73,8 @@
 // workspace back in; the view links only a page on OpenAI's sign-in host, else OpenAI's own; and a
 // user code or a login's hint OpenAI sends is held to what one can be (`Providers.ts`).
 //
-// Left as the Rust's has it, not fixed here:
-// - No rate limit on start or poll. A member's script, or an agent over MCP, can make the Worker
-//   call OpenAI as fast as it likes, on a client id shared with every Codex user; the dashboard's
-//   interval paces only the dashboard. The smallest bound is Cloudflare's rate-limiting binding,
-//   keyed on the workspace: one poll a second and one start a minute, a 429 past it, no state of
-//   ours. It needs a binding in `wrangler` and the Worker's env, so it goes with the Worker's
-//   bindings, not this slice.
+// Left as the Rust's has it, not fixed here (a start and a poll are counted per caller: `WRITES`
+// in `owners.ts`):
 // - A sign-in's version is its row's nonce, which a key rotation's re-seal changes; the second
 //   look above covers that for the sign-in, by its device id. A version the re-seal keeps (a column
 //   `put` and `putReplacing` advance and `replaceCiphertext` leaves) would need no second look.
@@ -370,7 +365,7 @@ const make = (d: Deps) => {
       settings: ({ params }) => Effect.flatMap(w(params.id), view),
       setApiKey: ({ params, payload }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.setApiKey");
           const provider = yield* providerOf(params.provider);
           const key = Str.trim(payload.value);
           if (key === "") return yield* new BadRequest({ message: "the key is empty" });
@@ -391,7 +386,7 @@ const make = (d: Deps) => {
         }),
       deleteApiKey: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.deleteApiKey");
           const provider = yield* providerOf(params.provider);
           yield* vault
             .delete(Scope.installation(id), apiKeySecret(provider))
@@ -403,7 +398,7 @@ const make = (d: Deps) => {
       // isolate.
       startChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.startChatgptLogin");
           const device = yield* providerError(d.providers.startChatGpt);
           yield* keepDevice(vault, Scope.installation(id), device);
           return yield* view(id);
@@ -412,7 +407,7 @@ const make = (d: Deps) => {
       // after each leaves.
       pollChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.pollChatgptLogin");
           const scope = Scope.installation(id);
           const read = yield* deviceLogin(vault, id);
           if (Option.isNone(read)) {
@@ -462,7 +457,7 @@ const make = (d: Deps) => {
       // Repeating it is harmless; a cut between them leaves the login, which the repeat removes.
       deleteChatgptLogin: ({ params }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.deleteChatgptLogin");
           const scope = Scope.installation(id);
           yield* vault.delete(scope, CHATGPT_DEVICE_LOGIN).pipe(Effect.mapError(vaultFailed));
           yield* vault.delete(scope, CHATGPT_LOGIN).pipe(Effect.mapError(vaultFailed));
@@ -473,7 +468,7 @@ const make = (d: Deps) => {
       // Applies at once, with no PR, to every repo that follows the workspace.
       setRepoDefaults: ({ params, payload }) =>
         Effect.gen(function* () {
-          const id = yield* d.owners.write(params.id);
+          const id = yield* d.owners.write(params.id, "settings.setRepoDefaults");
           const defaults = defaultsOf(payload);
           const why = RepoConfig.check(RepoConfig.workspaceOver(defaults, d.instance));
           if (Option.isSome(why)) return yield* new Unprocessable({ message: why.value });

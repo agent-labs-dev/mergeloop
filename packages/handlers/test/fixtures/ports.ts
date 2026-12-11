@@ -105,6 +105,8 @@ const EVERY_REPO = Object.values(REPOS).map((r) => r.name);
 /** A caller who is everyone: a user of every workspace, who reads every repo. */
 const everyone = {
   _tag: "User",
+  // Who the limiter counts them as: the walk's user.
+  signedIn: { login: "ada" },
   workspace: (id: number) => Effect.succeed(id),
   workspaceRepos: (id: number) =>
     Effect.succeed([

@@ -19,7 +19,9 @@ const LONG = { timeout: 600_000 };
 
 describe("the owner rule, walked", () => {
   it("walks every route of WRITES", () => {
-    expect(OWNER_ROUTES.map((r) => `${r.group}.${r.endpoint}`).sort()).toEqual([...WRITES].sort());
+    expect(OWNER_ROUTES.map((r) => `${r.group}.${r.endpoint}`).sort()).toEqual(
+      Object.keys(WRITES).sort(),
+    );
   });
 
   for (const route of OWNER_ROUTES) {
@@ -66,7 +68,14 @@ describe("the owner rule, walked", () => {
         Effect.gen(function* () {
           for (const as of ["none", "setup", "other", "token"] as const) {
             const baseline = yield* ownerStep(route, undefined, {}, as);
-            for (const kind of ["member", "owner"] as const) {
+            for (const kind of [
+              "member",
+              "owner",
+              "pastTheBound",
+              "limiterDown",
+              "noToken",
+              "tooMany",
+            ] as const) {
               const step = yield* ownerStep(route, kind, {}, as);
               expect([as, kind, sameAnswer(step.answer, baseline.answer)]).toEqual([
                 as,

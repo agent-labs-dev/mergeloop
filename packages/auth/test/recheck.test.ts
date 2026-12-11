@@ -321,10 +321,12 @@ describe("the budget's bounds", () => {
     );
   });
 
-  it.effect("aUserOfFiftyPagesOfInstallationsCompletesPastTheHold", () => {
+  it.effect("aUserOfTheMostPagesOfInstallationsCompletesPastTheHold", () => {
     // The review's: a user whose installations take longer to read than the hold lasts. The
     // reads spend nothing: they finish, at the page cap, the hold long gone.
-    const PAGES = 50;
+    const PAGES = User.MAX_INSTALLATION_PAGES;
+    // Each page's wait: together longer than the hold.
+    const STEP = Math.ceil(CHECK_HOLD / PAGES) + 1_000;
     const begun = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
     const release = Array.from({ length: PAGES + 1 }, () => Deferred.makeUnsafe<void>());
     const pageOf = (url: string) => Number(new URL(url).searchParams.get("page"));
@@ -341,6 +343,7 @@ describe("the budget's bounds", () => {
         const p = pageOf(call.url);
         const n = p < PAGES ? 100 : 7;
         return ok({
+          total_count: (PAGES - 1) * 100 + 7,
           installations: Array.from({ length: n }, (_, i) => ({
             id: p * 1000 + i,
             account: { login: `a${p}-${i}` },
@@ -353,18 +356,19 @@ describe("the budget's bounds", () => {
         yield* session("tok", {
           checkedAt: T0 - RECHECK,
           github: userToken("ghu_x", T0_SECS + 8 * 3600),
+          userId: 4200,
         });
         const first = yield* Effect.forkChild(caller);
         for (let p = 1; p <= PAGES; p++) {
           yield* Deferred.await(begun[p] as Deferred.Deferred<void>);
-          yield* TestClock.adjust(10_000);
+          yield* TestClock.adjust(STEP);
           yield* Deferred.succeed(release[p] as Deferred.Deferred<void>, undefined);
         }
         const c = yield* Fiber.join(first);
-        expect(c._tag === "User" && c.signedIn.installations.length).toBe(49 * 100 + 7);
-        const s = Option.getOrThrow(yield* stored("tok", T0 + PAGES * 10_000));
+        expect(c._tag === "User" && c.signedIn.installations.length).toBe((PAGES - 1) * 100 + 7);
+        const s = Option.getOrThrow(yield* stored("tok", T0 + PAGES * STEP));
         expect(s.checkedAt).toBe(T0);
-        expect(PAGES * 10_000).toBeGreaterThan(CHECK_HOLD);
+        expect(PAGES * STEP).toBeGreaterThan(CHECK_HOLD);
       }),
     );
   });

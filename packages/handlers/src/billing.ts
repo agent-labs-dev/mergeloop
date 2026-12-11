@@ -477,7 +477,7 @@ export const make = (d: Deps, owners: OwnersShape) =>
         Effect.gen(function* () {
           yield* workspace(params.id);
           const stripe = yield* on(d);
-          const id = yield* owners.write(params.id);
+          const id = yield* owners.write(params.id, "billing.checkout");
           return yield* Effect.gen(function* () {
             const name = yield* account(d, id);
             const [stored, seats] = yield* Effect.all([
@@ -536,7 +536,7 @@ export const make = (d: Deps, owners: OwnersShape) =>
         Effect.gen(function* () {
           yield* workspace(params.id);
           const stripe = yield* on(d);
-          const id = yield* owners.write(params.id);
+          const id = yield* owners.write(params.id, "billing.portal");
           return yield* Effect.gen(function* () {
             const name = yield* account(d, id);
             // The workspace's customer, whether or not a subscription is stored yet: one a checkout
@@ -553,7 +553,7 @@ export const make = (d: Deps, owners: OwnersShape) =>
         Effect.gen(function* () {
           yield* workspace(params.id);
           yield* on(d);
-          const id = yield* owners.write(params.id);
+          const id = yield* owners.write(params.id, "billing.freeSeat");
           const freed = yield* d.billing
             .removeSeat(id, params.login)
             .pipe(Effect.mapError(storeFailed));

@@ -14,6 +14,7 @@ import { loadMasterKeys } from "./config.ts";
 import {
   constantTimeEqualStrings,
   hintOf,
+  keyedDigest,
   type MasterKeyRing,
   type Opened,
   open,
@@ -98,6 +99,12 @@ export interface RotateSweepResult {
 export interface VaultShape {
   /** Non-secret `keyId` of the current (first) master key used for new writes. */
   readonly currentKeyId: string;
+
+  /**
+   * A name for `data` under `label` that only this deployment can compute: an HMAC under a key
+   * derived from the current master key, 32 hex digits. A key rotation changes every name.
+   */
+  readonly keyedDigest: (label: string, data: string) => Effect.Effect<string, VaultCryptoError>;
 
   /** Encrypts and stores a secret, computing `hint` from its last 4 Unicode scalar values. */
   readonly set: (
@@ -277,6 +284,7 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
 
   return Vault.of({
     currentKeyId: currentKey.id,
+    keyedDigest: (label, data) => keyedDigest(currentKey, label, data),
 
     set: (scope, name, value) =>
       Effect.flatMap(plainHint(name, value), (hint) => setWithHint(scope, name, value, hint)),

@@ -2,7 +2,7 @@ import { createHmac } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
-import { ModelProviders, Owners } from "@mergeloop/handlers";
+import { Limiter, ModelProviders, Owners, type Write } from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
@@ -11,6 +11,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -63,7 +64,11 @@ const serve = (
   const services = webhookServices.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
-        handlerServices({ publicUrl: "https://mergeloop.test", secretKey: Redacted.make(KEY) }),
+        handlerServices({
+          publicUrl: "https://mergeloop.test",
+          secretKey: Redacted.make(KEY),
+          limiter: Limiter.memory(),
+        }),
         options.workspaces ?? Workspaces.layerMemory(3),
         options.queues ?? RepoQueues.layerMemory,
       ),
@@ -227,6 +232,7 @@ describe("the secrets", () => {
     const services = handlerServices({
       publicUrl: "https://mergeloop.test",
       secretKey: Redacted.make("not-a-key"),
+      limiter: Limiter.memory(),
     }).pipe(Layer.provideMerge(Layer.fresh(stores)));
     const exit = await Effect.runPromiseExit(Layer.build(services).pipe(Effect.scoped));
     expect(exit._tag).toBe("Failure");
@@ -385,6 +391,7 @@ describe("the Worker's wiring", () => {
               handlerServices({
                 publicUrl: "https://mergeloop.test",
                 secretKey: Redacted.make(KEY),
+                limiter: Limiter.memory(),
               }).pipe(Layer.provideMerge(Layer.fresh(stores))),
             ),
             (context) => Effect.succeed(Context.get(context, ModelProviders)),
@@ -570,28 +577,80 @@ describe("dev routes", () => {
 });
 
 describe("the owner rule", () => {
-  it("is wired: a workspace-wide write asks GitHub's App, which a deployment without one has not", async () => {
-    // A signed-in user of workspace 1, as the caller's check would find them.
-    const caller = {
-      _tag: "User",
-      workspace: (id: number) => Effect.succeed(id),
-      user: Effect.die("unused"),
-      githubToken: Effect.succeed(Redacted.make("ghu_x")),
-    } as unknown as Caller;
-    const services = handlerServices({
-      publicUrl: "https://mergeloop.test",
-      secretKey: Redacted.make(KEY),
-    }).pipe(Layer.provideMerge(Layer.fresh(stores)));
-    const exit = await Effect.runPromiseExit(
+  // A signed-in user of workspace 1, as the caller's check would find them.
+  const caller = {
+    _tag: "User",
+    signedIn: { login: "ada", userId: 7001 },
+    workspace: (id: number) => Effect.succeed(id),
+    user: Effect.die("unused"),
+    githubToken: Effect.succeed(Redacted.make("ghu_x")),
+  } as unknown as Caller;
+
+  /** GitHub as the caller meets it: installation 1 on `o`, which approved; `role` theirs. */
+  const github = (role: "admin" | "member") =>
+    Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              request.url.includes("/user/installations")
+                ? JSON.stringify({
+                    total_count: 1,
+                    installations: [
+                      {
+                        id: 1,
+                        account: { login: "o", id: 9001, type: "Organization" },
+                        permissions: { metadata: "read", members: "read" },
+                      },
+                    ],
+                  })
+                : request.url.includes("/user/memberships/orgs/o")
+                  ? JSON.stringify({ state: "active", role })
+                  : "{}",
+              { status: request.url.includes("api.github.com/user") ? 200 : 404 },
+            ),
+          ),
+        ),
+      ),
+    );
+
+  const write = (limiter: Layer.Layer<Limiter>, role: "admin" | "member", route: Write) =>
+    Effect.runPromiseExit(
       Effect.gen(function* () {
         const owners = yield* Owners;
-        return yield* owners.write(1).pipe(Effect.provideService(CurrentCaller, caller));
-      }).pipe(Effect.provide(services), Effect.scoped),
+        return yield* owners.write(1, route).pipe(Effect.provideService(CurrentCaller, caller));
+      }).pipe(
+        Effect.provide(
+          handlerServices({
+            publicUrl: "https://mergeloop.test",
+            secretKey: Redacted.make(KEY),
+            limiter,
+            http: github(role),
+          }).pipe(Layer.provideMerge(Layer.fresh(stores))),
+        ),
+        Effect.scoped,
+      ),
     );
-    // The rule needs the App to ask GitHub; with none stored it refuses before any request. A
-    // rule wired as a no-op would answer the workspace.
-    expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain(
-      "No GitHub App yet.",
+
+  it("is wired: a member of an organization that approved is refused, an owner writes", async () => {
+    const member = await write(Limiter.memory(), "member", "settings.deleteApiKey");
+    // A rule wired as a no-op would answer the workspace.
+    expect(Exit.isFailure(member) && String(Cause.squash(member.cause))).toContain("Only an owner");
+    expect(await write(Limiter.memory(), "admin", "settings.deleteApiKey")).toEqual(
+      Exit.succeed(1),
     );
+  });
+
+  it("counts a write with the limiter the Worker passes: past it, 429", async () => {
+    const spent = Layer.succeed(
+      Limiter,
+      Limiter.of({ take: (policy) => Effect.succeed(policy !== "writes") }),
+    );
+    const exit = await write(spent, "admin", "settings.setApiKey");
+    expect(Exit.isFailure(exit) && String(Cause.squash(exit.cause))).toContain("too many changes");
+    // A write that calls nothing shared is not counted.
+    expect(await write(spent, "admin", "settings.deleteApiKey")).toEqual(Exit.succeed(1));
   });
 });

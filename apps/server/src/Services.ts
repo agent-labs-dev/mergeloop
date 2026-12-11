@@ -11,6 +11,7 @@ import {
   FAIR_USE_PRS,
   GitHubAccess,
   InstanceDefaults,
+  type Limiter,
   ModelProviders,
   Owners,
   PRICE_USD,
@@ -24,7 +25,7 @@ import * as Cause from "effect/Cause";
 import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, type HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Redacted from "effect/Redacted";
@@ -60,6 +61,13 @@ export interface HandlerOptions {
   readonly publicUrl: string;
   /** `MERGELOOP_SECRET_KEY`: the vault's master keys. */
   readonly secretKey: Redacted.Redacted<string>;
+  /**
+   * The limiter (`@mergeloop/handlers`' `Limiter`): the Worker's rate-limit bindings. Required, so
+   * no deployment counts in one isolate's memory by default.
+   */
+  readonly limiter: Layer.Layer<Limiter>;
+  /** How GitHub and the rest are reached: the Worker's `fetch`, or a test's fake. */
+  readonly http?: Layer.Layer<HttpClient.HttpClient>;
 }
 
 /**
@@ -73,7 +81,7 @@ export const handlerServices = (options: HandlerOptions) =>
     InstanceDefaults.layerConfig,
     ModelProviders.layer,
     // Who may change a workspace: GitHub, asked at each write, through the App's access.
-    Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer)),
+    Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer), Layer.provideMerge(options.limiter)),
     QueueWake.notPorted,
     // Billing is on where Stripe's bindings are set, Stripe called over `fetch`; else off.
     Stripe.layerConfig,
@@ -91,7 +99,7 @@ export const handlerServices = (options: HandlerOptions) =>
               : AuthConfig.make({ publicUrl: options.publicUrl });
           }),
         ).pipe(Layer.provide(Stripe.layerConfig)),
-        FetchHttpClient.layer,
+        options.http ?? FetchHttpClient.layer,
         // A key that does not parse stops the Worker, as an unset one does. The vault's
         // messages describe the key's shape, never its bytes.
         Layer.catchCause(Vault.layerFromKeys(options.secretKey), (cause) =>

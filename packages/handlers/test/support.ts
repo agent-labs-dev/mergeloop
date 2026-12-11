@@ -3,9 +3,10 @@
 // and 501 for the rest. Over auth's test world: the stores on SQLite in memory, the vault with a
 // test key, GitHub faked, the clock at `T0`, every log line kept.
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
-import { RoutesApi } from "@mergeloop/api/routes";
-import { type Caller, CurrentCaller } from "@mergeloop/auth";
+import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
+import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
+import type { Vault } from "@mergeloop/vault";
 import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -29,6 +30,7 @@ import {
   Guards,
   InstanceDefaults,
   type KeyCheck,
+  Limiter,
   ModelProviders,
   mounted,
   OAuthLive,
@@ -250,9 +252,9 @@ export const github = (call: Call): Scripted => {
     case "GET /user":
       return live ? ok({ login: call.token.slice(4), avatar_url: "" }) : [401, "", "{}"];
     case "GET /user/installations?per_page=100&page=1":
-      return ok({
-        installations: [{ id: 1, account: { login: "o", type: "Organization", avatar_url: "" } }],
-      });
+      // As GitHub lists them to a user: each with its account and its permissions, no `members`
+      // granted, so the rule before the owner rule.
+      return ok({ total_count: 2, installations: [installationJson(1), installationJson(2)] });
     default:
       return [404, "", "{}"];
   }
@@ -301,7 +303,15 @@ export interface AppOptions extends Options {
   /** GitHub's repo, made by the test, to read back or cut. */
   readonly repo?: FakeGitHub;
   /** The owner rule: by default `Owners.layer`, GitHub deciding; a fixture's wrong one. */
-  readonly owners?: Layer.Layer<Owners, never, GitHubAccess | Settings>;
+  readonly owners?: Layer.Layer<
+    Owners,
+    never,
+    GitHubAccess | Settings | Limiter | AuthConfig | Vault
+  >;
+  /** `/api/v1`'s allowance: by default `V1BudgetLive`; a fixture's wrong one. */
+  readonly v1Budget?: Layer.Layer<V1Budget, never, Limiter | AuthConfig | Vault>;
+  /** The limiter: by default exact windows in memory on the world's clock. */
+  readonly limiter?: Layer.Layer<Limiter>;
   /** How the handlers reach GitHub: by default `GitHubAccess.layer` over the fake. */
   readonly access?: Layer.Layer<GitHubAccess, never, never>;
 }
@@ -411,7 +421,10 @@ export const app = (options: AppOptions = {}) => {
       Workspaces,
       Effect.map(Workspaces, (s) => counted(s, "workspaces", store)),
     ),
-    (options.owners ?? Owners.layer).pipe(Layer.provideMerge(options.access ?? GitHubAccess.layer)),
+    (options.owners ?? Owners.layer).pipe(
+      Layer.provideMerge(options.access ?? GitHubAccess.layer),
+      Layer.provideMerge(options.limiter ?? Limiter.memory()),
+    ),
     Layer.succeed(
       QueueWake,
       QueueWake.of({
@@ -423,7 +436,7 @@ export const app = (options: AppOptions = {}) => {
     ),
   );
   const routes = Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(
-    Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others))),
+    Layer.provide(mounted("0.1.0", Layer.mergeAll(own, others), options.v1Budget)),
     Layer.provide(services),
     Layer.provide(platform),
   );

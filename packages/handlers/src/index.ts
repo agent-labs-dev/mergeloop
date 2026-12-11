@@ -81,6 +81,10 @@
 //    502, and nothing is written. Not in the Rust. `test/ownerRoutes.test.ts` fails a write route
 //    of the table placed in no list; the owner walk (`test/ownerWalk.ts`) runs each as every kind
 //    of caller the rule tells apart.
+// 15. What callers share is limited per caller (`Limiter.ts`): the owner rule's writes that call
+//    a shared service, 10 a minute, and a sign-in's polls, 60, counted after the rule
+//    (`owners.ts`' `WRITES`); `/api/v1`, 84 a caller a minute (`v1.ts`). On a deployment,
+//    Cloudflare's rate-limit bindings count them, per location.
 //
 // What stays 501: `pull_status`, which reads a repo's queue; the queue's `lanes`, `open_pulls` and
 // `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
@@ -193,20 +197,45 @@ export {
   WEBHOOK_WRITES,
 } from "./billing.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
+export {
+  type Allowance,
+  type BindingCall,
+  callerKey,
+  Limiter,
+  LimiterDown,
+  type LimiterShape,
+  POLICIES,
+  type Policy,
+  scoped,
+  TAKE_MS,
+  TOKEN_KEY_LABEL,
+} from "./Limiter.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export { CookieOrigin, CROSS_SITE, crossSite, Guards, NoStore, PRIVATE } from "./Origin.ts";
 export { OAuthLive } from "./oauth.ts";
 export {
   ACCOUNT_ONLY,
+  type Approval,
+  asTheApp,
   type CallerToken,
+  type Count,
+  countWrites,
   decide,
+  decideWith,
+  LIMITER_DOWN,
   OWNER_ONLY,
   OWNER_STEP,
   Owners,
   type OwnersShape,
+  POLLS_LIMITED,
+  RULE_DEADLINE_MS,
   SSO_REQUIRED,
+  type Target,
+  theCallersListing,
   WRITES,
+  WRITES_LIMITED,
+  type Write,
 } from "./owners.ts";
 export {
   type ChatGptLogin,
@@ -238,6 +267,7 @@ export {
 } from "./Stripe.ts";
 export { ATTEMPTS, budgetSpent, StripeBudget, withBudget } from "./StripeHttp.ts";
 export { providerView, SettingsLive } from "./settings.ts";
+export { V1_LIMITED, V1BudgetLive } from "./v1.ts";
 export { stripeRoute, WebhooksLive } from "./webhooks.ts";
 
 /** The groups this package serves, by their name in `RoutesApi`. */

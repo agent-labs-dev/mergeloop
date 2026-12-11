@@ -50,6 +50,34 @@ describe("Sessions", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  it.effect("aUsersGitHubIdIsKeptWithTheirSession", () =>
+    Effect.gen(function* () {
+      const s = yield* Sessions;
+      const now = 10_000_000;
+      const user = (userId?: number): Session => ({
+        kind: {
+          _tag: "User",
+          login: "Ada",
+          avatarUrl: "a",
+          installations: [1],
+          ...(userId === undefined ? {} : { userId }),
+        },
+        expiresAt: now + 60_000,
+        checkedAt: now,
+        github: Option.none(),
+      });
+      yield* s.create("with", user(7001));
+      yield* s.create("without", user());
+      expect(yield* s.session("with", now)).toEqual(Option.some(user(7001)));
+      expect(yield* s.session("without", now)).toEqual(Option.some(user()));
+      // An update gains the id; one with none keeps the id the session has.
+      yield* s.update("without", user(7001));
+      expect(yield* s.session("without", now)).toEqual(Option.some(user(7001)));
+      yield* s.update("with", user());
+      expect(yield* s.session("with", now)).toEqual(Option.some(user(7001)));
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aLoginCodeWorksOnceAndTakesItsSessionWhenItExpires", () =>
     Effect.gen(function* () {
       const s = yield* Sessions;

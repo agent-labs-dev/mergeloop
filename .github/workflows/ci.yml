@@ -75,6 +75,7 @@ jobs:
           pnpm check
           pnpm test
           pnpm --filter @mergeloop/server test:dev
+          pnpm --filter @mergeloop/sandbox test:runtime
 
   # The queue's sweeps (`packages/queue/test/sweeps`): each crash-safety scenario cut at every call
   # and commit, and the bounded search over a fork's sequences. A job of their own beside `ts`, so

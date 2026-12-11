@@ -177,16 +177,55 @@ const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-/** A line's text, without its ending. */
-const content = (line: Uint8Array): string => decoder.decode(line).replace(/\r?\n$/, "");
+/**
+ * One line of the stream, as this proxy reads it and as any reader of the event-stream format
+ * would: or none, when the two could read it differently, and then it is not sent. A line ends at
+ * a line feed, with a carriage return before it or not; a carriage return anywhere else would end a
+ * line for another reader and not for this one. A field is `event`, `data`, `id` or `retry`, its
+ * name followed by a colon (a bare name is a field to another reader); its value is what follows,
+ * less one space. A comment begins with a colon; a blank line ends an event.
+ */
+type Line =
+  | { readonly kind: "blank" }
+  | { readonly kind: "comment" }
+  | {
+      readonly kind: "field";
+      readonly name: "event" | "data" | "id" | "retry";
+      readonly value: string;
+    };
+const readLine = (line: Uint8Array): Line | undefined => {
+  const text = decoder.decode(line).replace(/\r?\n$/, "");
+  if (text.includes("\r")) return undefined;
+  if (text === "") return { kind: "blank" };
+  if (text.startsWith(":")) return { kind: "comment" };
+  const m = /^(event|data|id|retry):( ?)(.*)$/s.exec(text);
+  if (m === null) return undefined;
+  return { kind: "field", name: m[1] as "event" | "data" | "id" | "retry", value: m[3] as string };
+};
 
-/** An SSE field's value: `name:` then one optional space. */
-const field = (text: string, name: string): string | undefined =>
-  text.startsWith(`${name}:`) ? text.slice(name.length + 1).replace(/^ /, "") : undefined;
+/**
+ * What kind of event it is: its `event:` name and its data's `type`, which the CLIs read (Claude
+ * Code the one, Codex the other). Every provider names both alike; an event naming two kinds is
+ * none, and is not sent (`Mismatch`). Neither named: it goes nowhere.
+ */
+const MISMATCH = Symbol("an event of two kinds");
 
-/** Whether a line is one a stream has: a field, a comment, or the blank that ends an event. */
-const streamLine = (text: string): boolean =>
-  text === "" || text.startsWith(":") || /^(event|data|id|retry)(:|$)/.test(text);
+/**
+ * Which content block an event's data belongs to, as a CLI joins a tool's partial input: its kind,
+ * and its block's `index` (Messages) or its item's `item_id` (Responses).
+ */
+const blockOf = (type: string, v: Json | undefined): string => {
+  const at = (k: string) => (isObj(v) && v[k] !== undefined ? JSON.stringify(v[k]) : "");
+  return `${type}\u0000${at("index")}\u0000${at("item_id")}`;
+};
+const kindOf = (
+  name: string | undefined,
+  v: Json | undefined,
+): string | undefined | typeof MISMATCH => {
+  const typed = isObj(v) && typeof v.type === "string" ? v.type : undefined;
+  if (name !== undefined && typed !== undefined && name !== typed) return MISMATCH;
+  return name ?? typed;
+};
 
 /** Why a stream was stopped: it is cut, and the CLI's stream errors. */
 class Stop extends Error {
@@ -315,7 +354,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           const v = dataLines.length === 0 ? undefined : value(data);
           // Data that does not read as JSON is not looked at less: it is not sent at all.
           if (dataLines.length > 0 && v === undefined) throw new Stop();
-          const type = name ?? (isObj(v) && typeof v.type === "string" ? v.type : undefined);
+          const type = kindOf(name, v);
+          if (type === MISMATCH) throw new Stop();
           // An event with no type goes nowhere: no CLI acts on it.
           if (type === undefined) return;
           if (ERRORS[call.api].has(type)) {
@@ -325,7 +365,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             return void (holding ? keep : (b: Uint8Array) => out.push(b))(encoder.encode(frame));
           }
           // Checked before it is sent: with what came before, it must not complete a secret.
-          if (scan.holds(decoder.decode(raw), v === undefined ? undefined : data)) throw new Stop();
+          if (scan.holds(decoder.decode(raw), v === undefined ? undefined : data, blockOf(type, v)))
+            throw new Stop();
           if (type === "message_start")
             start = isObj(v) && isObj(v.message) ? v.message.usage : undefined;
           if (USAGE[call.api].has(type)) {
@@ -348,16 +389,15 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           out.push(raw);
         };
         const onLine = async (line: Uint8Array) => {
-          const text = content(line);
-          if (!streamLine(text)) throw new Stop(true);
+          const read = readLine(line);
+          if (read === undefined) throw new Stop(true);
           event.size += line.length;
           if (event.size > MAX_LINE) throw new Stop();
           event.lines.push(line);
-          if (text !== "") {
-            const name = field(text, "event");
-            if (name !== undefined) event.name = name;
-            const data = field(text, "data");
-            if (data !== undefined) event.data.push(data);
+          if (read.kind === "comment") return;
+          if (read.kind === "field") {
+            if (read.name === "event") event.name = read.value;
+            if (read.name === "data") event.data.push(read.value);
             return;
           }
           const done = event;

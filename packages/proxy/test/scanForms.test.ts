@@ -158,7 +158,8 @@ const CARRIERS: ReadonlyArray<Carrier> = [
     name: "an event's name",
     api: "messages",
     whole: true,
-    event: (p, refused) => `event: ${p}\ndata: ${refused ? "{" : `{"type":"x"}`}`,
+    // Its data names the same kind, as every provider's does.
+    event: (p, refused) => `event: ${p}\ndata: ${refused ? "{" : `{"type":${JSON.stringify(p)}}`}`,
   },
 ];
 

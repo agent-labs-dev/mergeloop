@@ -1531,3 +1531,92 @@ describe("what is scanned, and what is not sent (review 4, F1)", () => {
     }
   });
 });
+
+describe("a stop after only the opening, in the same chunk (review 5, M20)", () => {
+  it("is the provider's when it was no stream, and this proxy's when it was its own limit", async () => {
+    const start =
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}\n\n';
+    for (const [stop, outcome] of [
+      ["GARBAGE_NOT_SSE_LINE\n", "refusal"],
+      ['event: content_block_delta\ndata: {"_":0,"_":1}\n\n', "other"],
+    ] as const) {
+      const { state, ledger } = record();
+      const bytes = text(start + stop);
+      const res = await relay(
+        call("messages", anthropic, ledger),
+        unkind({ status: 200, headers: {}, bytes }, { chunk: 1 << 30 }).response,
+      );
+      await drain(res);
+      expect([stop.slice(0, 8), state.outcomes]).toEqual([stop.slice(0, 8), [outcome]]);
+    }
+  });
+});
+
+describe("an event naming two kinds is not sent (review 5, G8)", () => {
+  it("whether its name or its data's type is the error, the provider's words never reach the CLI", async () => {
+    const RAW = "PLANTED0provider0words";
+    const cases: ReadonlyArray<readonly [Api, string, string]> = [
+      [
+        "responses",
+        "response.in_progress",
+        `{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"${RAW}"}}}`,
+      ],
+      [
+        "responses",
+        "response.failed",
+        `{"type":"response.in_progress","response":{"status":"failed","error":{"code":"server_error","message":"${RAW}"}}}`,
+      ],
+      ["messages", "ping", `{"type":"error","error":{"type":"api_error","message":"${RAW}"}}`],
+      ["messages", "error", `{"type":"ping","error":{"type":"api_error","message":"${RAW}"}}`],
+    ];
+    for (const [api, name, data] of cases) {
+      const bytes = text(`event: ${name}\ndata: ${data}\n\n`);
+      const res = await relay(
+        call(api, api === "messages" ? anthropic : openai, record().ledger),
+        unkind({ status: 200, headers: {}, bytes }).response,
+      );
+      const got = await drain(res);
+      expect([name, got.ended, str(got.bytes).includes(RAW)]).toEqual([name, "error", false]);
+    }
+  });
+});
+
+describe("a tool's input is read as its CLI joins it: per block (review 5, G2)", () => {
+  const ended = async (api: Api, events: ReadonlyArray<string>) => {
+    const bytes = text(`${events.map((e) => `data: ${e}`).join("\n\n")}\n\n`);
+    const res = await relay(
+      call(api, api === "messages" ? anthropic : openai, record().ledger),
+      unkind({ status: 200, headers: {}, bytes }).response,
+    );
+    return (await drain(res)).ended;
+  };
+  const half = 20;
+
+  it("two Responses items' arguments, interleaved: a secret in one is whole", async () => {
+    const args = (item: string, delta: string) =>
+      JSON.stringify({ type: "response.function_call_arguments.delta", item_id: item, delta });
+    expect(
+      await ended("responses", [
+        args("fc_1", `{"x":"${KEY.slice(0, half)}`),
+        args("fc_2", '{"y":"'),
+        args("fc_1", `${KEY.slice(half)}"}`),
+      ]),
+    ).toBe("error");
+  });
+
+  it("a Messages block's input with a ping between its pieces: a secret in it is whole", async () => {
+    const input = (p: string) =>
+      JSON.stringify({
+        type: "content_block_delta",
+        index: 0,
+        delta: { type: "input_json_delta", partial_json: p },
+      });
+    expect(
+      await ended("messages", [
+        input(`{"x":"${KEY.slice(0, half)}`),
+        JSON.stringify({ type: "ping", index: 0, delta: { partial_json: "~" } }),
+        input(`${KEY.slice(half)}"}`),
+      ]),
+    ).toBe("error");
+  });
+});

@@ -19,6 +19,7 @@
     "@effect/vitest": "4.2.1",
     "@mergeloop/job": "workspace:*",
     "@types/node": "^24.19.4",
+    "eventsource-parser": "3.0.6",
     "vitest": "^5.1.2"
   }
 }

@@ -117,6 +117,9 @@ const probing = (report: ProbeReport) =>
       probe: Effect.succeed(report),
       deliver: () => Effect.die("unused"),
       door: () => Effect.die("unused"),
+      start: () => Effect.die("unused"),
+      startCursor: Effect.die("unused"),
+      setStartCursor: () => Effect.die("unused"),
     }),
   );
 
@@ -267,6 +270,22 @@ describe("the Worker's wiring", () => {
     if (Result.isFailure(dev)) throw new Error(String(dev.failure));
     expect(dev.success.MERGELOOP_DEV_ROUTES).toBe("true");
     expect("MERGELOOP_SETUP_TOKEN" in dev.success).toBe(false);
+  });
+
+  it("binds the queues' switch off on a deploy unless its deployer set it to true, and on in a dev stack", () => {
+    const deploy = {
+      MERGELOOP_PUBLIC_URL: "https://mergeloop.ai",
+      MERGELOOP_SECRET_KEY: KEY,
+    };
+    const queue = (dev: boolean, env: Record<string, string>) => {
+      const b = run(bindingsForStack(dev), env);
+      if (Result.isFailure(b)) throw new Error(String(b.failure));
+      return b.success.MERGELOOP_QUEUE;
+    };
+    expect(queue(false, deploy)).toBe("false");
+    expect(queue(false, { ...deploy, MERGELOOP_QUEUE: "yes" })).toBe("false");
+    expect(queue(false, { ...deploy, MERGELOOP_QUEUE: "true" })).toBe("true");
+    expect(queue(true, {})).toBe("true");
   });
 
   it("reads its bindings running with dev as the plan bound it: a dev stack's pass, a deploy's are held", () => {

@@ -1,0 +1,253 @@
+// What a repository's object does with its queue (`Hosted.ts`): a delivery's facts handed over as
+// GitHub said them, the switch, and the alarm.
+import { describe, expect, it } from "@effect/vitest";
+import { RepoName } from "@mergeloop/core";
+import { type Queue, StepFailed } from "@mergeloop/queue";
+import type { DoorMessage } from "@mergeloop/webhooks";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
+import { devRoutesAtRuntime } from "../src/DevRoutes.ts";
+import {
+  ALARM_FLOOR_MS,
+  ALARM_WALL_MS,
+  alarmAfter,
+  alarmFor,
+  type Failing,
+  handOver,
+  keepEarlier,
+  queueSwitchAtRuntime,
+  RETRY_FIRST_MS,
+  RETRY_MAX_MS,
+  ranAlarm,
+} from "../src/Hosted.ts";
+
+/** A queue that records what it is asked, `fail` naming the calls that fail. */
+const recording = (fail: ReadonlyArray<string> = [], next = Option.some(5_000)) => {
+  const calls: Array<ReadonlyArray<unknown>> = [];
+  const record =
+    (name: string) =>
+    (...args: ReadonlyArray<unknown>) =>
+      Effect.suspend(() => {
+        calls.push([name, ...args]);
+        if (fail.includes(`${name}Hangs`)) return Effect.never;
+        // A step the queue recorded fails with its wakeup's key; one before any wakeup, with none.
+        if (fail.includes(`${name}Keyed`))
+          return Effect.fail(new StepFailed({ key: "tick:release", error: "502" }));
+        if (fail.includes(`${name}Unkeyed`))
+          return Effect.fail(new StepFailed({ key: "", error: "store" }));
+        return fail.includes(name) ? Effect.die(new Error(name)) : Effect.void;
+      });
+  const queue = {
+    labeled: record("labeled"),
+    unlabeled: record("unlabeled"),
+    labelChanged: record("labelChanged"),
+    wake: record("wake")(),
+    runDue: Effect.map(record("runDue")(), () => []),
+    nextAlarm: fail.includes("nextAlarm") ? Effect.die(new Error("store")) : Effect.succeed(next),
+  } as unknown as Queue["Service"];
+  return { calls, queue };
+};
+
+const message = (over: Partial<DoorMessage>): DoorMessage => ({
+  delivery: "d",
+  repoId: 42,
+  repo: Option.getOrThrow(RepoName.parse("o/r")),
+  installationId: 7,
+  changes: [],
+  pushed: Option.none(),
+  labeled: Option.none(),
+  forkLabeled: Option.none(),
+  unlabeled: Option.none(),
+  labelChanged: [],
+  ...over,
+});
+
+describe("a delivery handed to the queue", () => {
+  it.effect("carriesEachFactAsGitHubSaidItThenWakes", () =>
+    Effect.gen(function* () {
+      const { calls, queue } = recording();
+      yield* handOver(
+        queue,
+        message({
+          forkLabeled: Option.some({ number: 3, label: "mp", head: "h", at: Option.some(10) }),
+          unlabeled: Option.some({ number: 4, label: "mp", at: Option.some(20) }),
+          labelChanged: ["old", "mp"],
+        } as Partial<DoorMessage>),
+      );
+      expect(calls).toEqual([
+        ["labeled", 3, "mp", "h", 10],
+        ["unlabeled", 4, "mp", 20],
+        ["labelChanged", ["old", "mp"]],
+        ["wake"],
+      ]);
+    }),
+  );
+
+  it.effect("handsOverNoFactWithoutItsTime", () =>
+    Effect.gen(function* () {
+      const { calls, queue } = recording();
+      yield* handOver(
+        queue,
+        message({
+          forkLabeled: Option.some({ number: 3, label: "mp", head: "h", at: Option.none() }),
+          unlabeled: Option.some({ number: 4, label: "mp", at: Option.none() }),
+        } as Partial<DoorMessage>),
+      );
+      expect(calls).toEqual([["wake"]]);
+    }),
+  );
+});
+
+describe("the switch", () => {
+  const read = (env: Record<string, string>) =>
+    Effect.all([queueSwitchAtRuntime, devRoutesAtRuntime]).pipe(
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+    );
+
+  // As the plan binds it: exactly `true`, or off. Never a crash on what an operator typed.
+  it.effect("isOnForExactlyTrueAndOffForAnythingElse", () =>
+    Effect.gen(function* () {
+      expect(yield* read({ MERGELOOP_QUEUE: "true", MERGELOOP_DEV_ROUTES: "true" })).toEqual([
+        true,
+        true,
+      ]);
+      expect(yield* read({})).toEqual([false, false]);
+      for (const v of ["1", "yes", "on", "y", "TRUE", "True", " true ", "garbage", ""]) {
+        expect(yield* read({ MERGELOOP_QUEUE: v, MERGELOOP_DEV_ROUTES: v }), v).toEqual([
+          false,
+          false,
+        ]);
+      }
+    }),
+  );
+});
+
+describe("the alarm after one ran", () => {
+  const NOW = 1_000_000;
+  const failing = (count: number, since = NOW - 5) =>
+    Option.some({ since, count, failure: "no-app" as const });
+  const ran = (next: Option.Option<number>) => ({ kind: "ran" as const, steps: [], next });
+
+  it("isTheQueuesNextWakeupNoSoonerThanTheFloor", () => {
+    expect(alarmAfter(NOW, ran(Option.some(NOW + 30_000)), Option.none())).toEqual({
+      at: NOW + 30_000,
+      failing: Option.none(),
+    });
+    // A wakeup due already, a budget spent with more to do: the next alarm, but never at once.
+    for (const next of [NOW - 50_000, NOW, NOW + 1]) {
+      expect(alarmAfter(NOW, ran(Option.some(next)), Option.none()).at).toBe(NOW + ALARM_FLOOR_MS);
+    }
+    expect(alarmAfter(NOW, ran(Option.none()), Option.none()).at).toBe(null);
+  });
+
+  it("backsOffOnEachFailureInARowUpToItsBoundAndSaysSo", () => {
+    let state = Option.none<Failing>();
+    const ats: Array<number | null> = [];
+    for (let i = 0; i < 8; i++) {
+      const failure = i === 7 ? "app-key" : "no-app";
+      const next = alarmAfter(NOW, { kind: "failed", failure, detail: `d${i}` }, state);
+      ats.push(next.at === null ? null : next.at - NOW);
+      state = next.failing;
+    }
+    expect(ats).toEqual([
+      RETRY_FIRST_MS,
+      RETRY_FIRST_MS * 2,
+      RETRY_FIRST_MS * 4,
+      RETRY_FIRST_MS * 8,
+      RETRY_FIRST_MS * 16,
+      RETRY_MAX_MS,
+      RETRY_MAX_MS,
+      RETRY_MAX_MS,
+    ]);
+    expect(state).toEqual(Option.some({ since: NOW, count: 8, failure: "app-key" }));
+  });
+
+  it("forgetsTheFailuresOnceOneRuns", () => {
+    expect(alarmAfter(NOW, ran(Option.none()), failing(4)).failing).toEqual(Option.none());
+  });
+
+  // The switch off, the repo off: its queue does not run, so nothing of it is failing.
+  it("setsNoneWhenThereIsNothingToRunAndForgetsTheFailures", () => {
+    expect(alarmAfter(NOW, { kind: "idle", why: "off" }, failing(4))).toEqual({
+      at: null,
+      failing: Option.none(),
+    });
+  });
+
+  it("keepsAnEarlierAlarmADeliverySetMeanwhile", () => {
+    expect(keepEarlier(NOW + 60_000, NOW + 2_000)).toBe(NOW + 2_000);
+    expect(keepEarlier(NOW + 60_000, null)).toBe(NOW + 60_000);
+    expect(keepEarlier(NOW + 60_000, NOW + 90_000)).toBe(NOW + 60_000);
+    expect(keepEarlier(null, NOW + 2_000)).toBe(NOW + 2_000);
+    expect(keepEarlier(null, null)).toBe(null);
+  });
+
+  it("holdsNoAlarmForADeliveryWithTheSwitchOff", () => {
+    expect(alarmFor(false, Option.some(5_000), null)).toBe(null);
+    expect(alarmFor(true, Option.some(5_000), null)).toBe(5_000);
+    expect(alarmFor(true, Option.some(5_000), 3_000)).toBe(3_000);
+    expect(alarmFor(true, Option.none(), null)).toBe(null);
+  });
+});
+
+describe("what an alarm ran", () => {
+  const at = (ms: number) => TestClock.setTime(ms);
+
+  it.effect("runsWhatIsDueThenAsksWhenNext", () =>
+    Effect.gen(function* () {
+      const { calls, queue } = recording();
+      expect(yield* ranAlarm(queue)).toEqual({ kind: "ran", steps: [], next: Option.some(5_000) });
+      expect(calls).toEqual([["runDue"]]);
+    }),
+  );
+
+  // Only what the queue did not handle fails: a defect, a failure before any wakeup was taken.
+  it.effect("isAFailureWhenAStepDiesOrFailsBeforeAnyWakeup", () =>
+    Effect.gen(function* () {
+      yield* at(10_000);
+      const died = recording(["runDue"], Option.some(60_000));
+      expect(yield* ranAlarm(died.queue)).toMatchObject({ kind: "failed", failure: "unrecorded" });
+      const unkeyed = recording(["runDueUnkeyed"], Option.some(70_000));
+      expect(yield* ranAlarm(unkeyed.queue)).toMatchObject({
+        kind: "failed",
+        failure: "unrecorded",
+      });
+    }),
+  );
+
+  // The reviewer's: a rate limit of one second, and one trunk failing beside a healthy wakeup
+  // due now, are the queue's own: recorded, the wakeup set again. Never a backoff.
+  it.effect("isNoFailureWhenTheQueueRecordedTheStepsFailure", () =>
+    Effect.gen(function* () {
+      yield* at(10_000);
+      for (const next of [10_000 + 1_000, 10_000, 70_000]) {
+        const keyed = recording(["runDueKeyed"], Option.some(next));
+        expect(yield* ranAlarm(keyed.queue)).toEqual({
+          kind: "ran",
+          steps: [],
+          next: Option.some(next),
+        });
+      }
+    }),
+  );
+
+  it.effect("isAFailureWhenTheQueueCannotSayWhenNext", () =>
+    Effect.gen(function* () {
+      const { queue } = recording(["nextAlarm"]);
+      expect(yield* ranAlarm(queue)).toMatchObject({ kind: "failed", failure: "unreadable" });
+    }),
+  );
+
+  it.effect("stopsAtItsWallClockBound", () =>
+    Effect.gen(function* () {
+      const { queue } = recording(["runDueHangs"], Option.some(0));
+      const fiber = yield* Effect.forkChild(ranAlarm(queue));
+      yield* TestClock.adjust(ALARM_WALL_MS + 1);
+      const ran = yield* Fiber.join(fiber);
+      expect(ran).toMatchObject({ kind: "failed", failure: "slow" });
+    }),
+  );
+});

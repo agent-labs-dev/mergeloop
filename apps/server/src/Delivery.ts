@@ -3,7 +3,9 @@
 // GitHub's id; it marks each change in `ReadCache`, keeps the facts in `Heard` for the queue's
 // loop to take, and wakes, all in one transaction (`deliver`).
 //
-// - A fork PR's head when labeled goes to `label_heads`, the facts the queue acts on to `Heard`.
+// - The facts the queue acts on go to `Heard`; a fork's labelling, every unlabelling and a label
+//   renamed or deleted are handed to the queue (`hand`, `Hosted.handOver`) in the same
+//   transaction, so a delivery is applied whole or not at all. The queue alone writes its pins.
 // - Applying a message twice changes nothing more: `Heard` records the delivery in the same
 //   transaction, and a delivery it has applied is skipped whole. A message without a delivery id
 //   is applied again: its marks only make the queue read once more, its facts are set, not added.
@@ -34,6 +36,9 @@ import { nextAlarm, QUEUE_KEY, TICK_AFTER_MS, WOKE_AT } from "./QueueStore.ts";
  */
 export const REPO_ID = "door.repo_id";
 export const INSTALLATION = "door.installation";
+
+/** The repository's name as the latest delivery named it, `owner/name`: what its queue acts on. */
+export const REPO_NAME = "door.repo";
 
 /** What the object did with a message. */
 export type Applied =
@@ -79,14 +84,9 @@ export const applyMessage = <R>(message: DoorMessage, now: number, alarm: DoorAl
     if (Option.isNone(repoId)) yield* store.setMeta(REPO_ID, String(message.repoId));
     // Information only: the installation the latest delivery named.
     yield* store.setMeta(INSTALLATION, String(message.installationId));
+    yield* store.setMeta(REPO_NAME, `${message.repo.owner}/${message.repo.name}`);
     for (const change of message.changes) yield* cache.githubChanged(change, now);
     yield* heard.keep(message.delivery, factsOf(message), now);
-    // The head a fork PR had when the label went on: where the Rust keeps it, `label_heads`,
-    // where no other fact can evict it, as the queue cannot read it back from GitHub.
-    if (Option.isSome(message.forkLabeled)) {
-      const f = message.forkLabeled.value;
-      yield* store.setLabelHead(f.number, f.label, f.head);
-    }
     yield* store.setMeta(WOKE_AT, String(now));
     // The wake: an alarm for the queue that holds the object, and none where none does, which
     // would only fire and find nothing to do.
@@ -102,12 +102,15 @@ const decode = Schema.decodeUnknownEffect(DoorMessageSchema);
 
 /**
  * The object's `deliver`: the message, as it crossed the RPC, decoded and applied in one
- * transaction at the time read once here. A refusal is logged.
+ * transaction at the time read once here, handed to the queue (`hand`) in it, and the queue's
+ * alarm set (`rearm`) in it, for a delivery applied before as well. A refusal is logged.
  */
-export const deliver = <R>(
+export const deliver = <R, R2, R3>(
   store: Store.RepoStore["Service"],
   alarm: DoorAlarm<R>,
   encoded: unknown,
+  hand: (message: DoorMessage) => Effect.Effect<void, Store.StoreError, R2>,
+  rearm: Effect.Effect<void, Store.StoreError, R3>,
 ) =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
@@ -115,7 +118,15 @@ export const deliver = <R>(
       decode(encoded),
       (cause) => new Store.StoreError({ message: "a door message that does not decode", cause }),
     );
-    const applied = yield* store.transaction(applyMessage(message, now, alarm));
+    const applied = yield* store.transaction(
+      Effect.gen(function* () {
+        const outcome = yield* applyMessage(message, now, alarm);
+        if (outcome.outcome === "applied") yield* hand(message);
+        // Applied now or before: the queue's alarm is set with the facts, or found set.
+        if (outcome.outcome !== "refused") yield* rearm;
+        return outcome;
+      }),
+    );
     if (applied.outcome === "refused") {
       yield* Effect.logWarning("a delivery for another repository refused").pipe(
         Effect.annotateLogs({

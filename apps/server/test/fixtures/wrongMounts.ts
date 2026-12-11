@@ -12,7 +12,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { applyMessage } from "../../src/Delivery.ts";
 import { Background, Drain, logged, WebhooksLive } from "../../src/Webhooks.ts";
-import { type Apply, applyInTransaction } from "../mount/harness.ts";
+import type { Apply } from "../mount/harness.ts";
 
 /** Answers 204 to every delivery, and delivers nothing. */
 export const answersWithoutDelivering = Layer.succeed(
@@ -44,11 +44,13 @@ export const asksAfterResponse = WebhooksLive.pipe(
   ),
 );
 
-/** Applies a message in the object with no transaction around it. */
+/** Applies a message in the object, and hands it to the queue, with no transaction around it. */
 export const appliesOutsideATransaction: Apply = (obj, encoded) =>
   Effect.gen(function* () {
     const message = yield* Schema.decodeUnknownEffect(DoorMessage)(encoded);
-    return yield* applyMessage(message, yield* Clock.currentTimeMillis, obj.alarm);
+    const applied = yield* applyMessage(message, yield* Clock.currentTimeMillis, obj.alarm);
+    if (applied.outcome === "applied") obj.handed.push(message);
+    return applied;
   }).pipe(Effect.provide(obj.context));
 
 /** Clears a fact by its PR, kind and label, whatever generation was read. */
@@ -70,17 +72,6 @@ export const clearIgnoringGeneration = Layer.effect(
     });
   }),
 ).pipe(Layer.provide(Heard.layer));
-
-/** Keeps a fork PR's labeled head among the facts' one cap: pushes and labels evict it. */
-export const forkHeadsUnderOneCap: Apply = (obj, encoded) =>
-  Effect.gen(function* () {
-    const applied = yield* applyInTransaction(obj, encoded);
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql`DELETE FROM label_heads WHERE rowid IN (SELECT rowid FROM label_heads
-      ORDER BY rowid LIMIT max(0, (SELECT count(*) FROM label_heads)
-        + (SELECT count(*) FROM heard_facts) - 1000))`;
-    return applied;
-  }).pipe(Effect.provide(obj.context));
 
 /**
  * Hands what outlives the response the request, as `waitUntil` does when given the caller's

@@ -53,6 +53,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { failingGitHub } from "./GitHubMethods.ts";
 
 /** The repository an object holds, as the door's messages named it. */
 export interface Held {
@@ -74,6 +75,8 @@ const decodeCredentials = Schema.decodeUnknownOption(Schema.fromJsonString(User.
 
 /** Why the queue cannot reach GitHub for its repo now: it does nothing, says so, tries again. */
 export class GitHubUnavailable extends Data.TaggedError("GitHubUnavailable")<{
+  /** Which of the alarm's failures it is (`Hosted.FAILURES`). */
+  readonly failure: "no-app" | "app-unreadable" | "app-key";
   readonly reason: string;
 }> {}
 
@@ -88,12 +91,20 @@ export const readApp: Effect.Effect<AppNow, GitHubUnavailable, Vault> = Effect.g
   const vault = yield* Vault;
   const stored = yield* Effect.mapError(
     vault.get(Scope.instance, GITHUB_APP),
-    (e) => new GitHubUnavailable({ reason: `could not read the GitHub App: ${e.message}` }),
+    (e) =>
+      new GitHubUnavailable({
+        failure: "app-unreadable",
+        reason: `could not read the GitHub App: ${e.message}`,
+      }),
   );
-  if (Option.isNone(stored)) return yield* new GitHubUnavailable({ reason: "no GitHub App yet" });
+  if (Option.isNone(stored))
+    return yield* new GitHubUnavailable({ failure: "no-app", reason: "no GitHub App yet" });
   const creds = decodeCredentials(Redacted.value(stored.value.value));
   if (Option.isNone(creds)) {
-    return yield* new GitHubUnavailable({ reason: "the GitHub App's record does not decode" });
+    return yield* new GitHubUnavailable({
+      failure: "app-unreadable",
+      reason: "the GitHub App's record does not decode",
+    });
   }
   const webhookSecret = Option.exists(creds.value.webhookSecret, (w) => Redacted.value(w) !== "");
   return { creds: creds.value, webhookSecret };
@@ -111,7 +122,12 @@ export const appGitHub = (app: AppNow, installationId: number) =>
       ),
     ).pipe(
       Effect.catchCause(() =>
-        Effect.fail(new GitHubUnavailable({ reason: "the GitHub App's key does not import" })),
+        Effect.fail(
+          new GitHubUnavailable({
+            failure: "app-key",
+            reason: "the GitHub App's key does not import",
+          }),
+        ),
       ),
     );
     return Context.get(context, GitHub);
@@ -227,3 +243,40 @@ export const queueEnv = (held: Held, given: Given) =>
       );
     }),
   );
+
+/**
+ * The world of the queue a delivery hands its facts to (`Hosted.handOver`): those calls write the
+ * object's store and nothing else. Every seam that could act refuses, so a step run on it, which
+ * none is, could never pass a gate or reach GitHub.
+ */
+export const doorEnv = Layer.mergeAll(
+  Layer.succeed(GitHub, failingGitHub(0, "the door makes no call to GitHub")),
+  Layer.succeed(
+    Workspace,
+    Workspace.of({
+      inherited: Effect.fail(new StoreError({ message: "the door reads no settings" })),
+    }),
+  ),
+  Layer.succeed(
+    ReviewGate,
+    ReviewGate.of({
+      hold: () => Effect.fail(new NotPorted({ feature: "review", where: "the door" })),
+    }),
+  ),
+  Layer.succeed(
+    Billing,
+    Billing.of({
+      gate: () => Effect.fail(new NotPorted({ feature: "billing", where: "the door" })),
+      queued: () => Effect.void,
+      jobStarted: () => Effect.void,
+      jobEnded: () => Effect.void,
+    }),
+  ),
+  RepoStatus.off,
+  Analytics.off,
+  Prep.off,
+  Flakes.off,
+  Builders.off,
+  noSandbox,
+  QueueConfig.layer(),
+);

@@ -229,3 +229,42 @@ describe("one job's bodies never make another job wait (R5)", () => {
     }
   });
 });
+
+describe("what a body may ask for, and ageing at the job's bound exactly (review 4, F7)", () => {
+  it("refuses a size that is no whole number of bytes", async () => {
+    const bodies = new Bodies(24, 12);
+    for (const n of [-5, Number.NaN, 1.5, Number.POSITIVE_INFINITY])
+      await expect(bodies.acquire("a", n)).rejects.toThrow();
+    expect(bodies.used).toBe(0);
+    const zero = await bodies.acquire("a", 0);
+    zero.release();
+    expect(bodies.used).toBe(0);
+  });
+
+  it("an aged waiter that fits its own job's bound exactly, kept out by the isolate, stops everyone", async () => {
+    let now = 0;
+    const bodies = new Bodies(24, 12, () => now);
+    // Jobs A and B hold 16; job C holds 4 and waits for 8 more: 12, its bound exactly, past the
+    // isolate's 24.
+    const a = await bodies.acquire("a", 10);
+    const b = await bodies.acquire("b", 6);
+    const c = await bodies.acquire("c", 4);
+    let cWaiter = false;
+    void bodies.acquire("c", 8).then(() => {
+      cWaiter = true;
+    });
+    now = AGED_MS;
+    // Only the isolate keeps C's waiter out: it holds back a small call of job D's that would fit.
+    let d = false;
+    void bodies.acquire("d", 1).then(() => {
+      d = true;
+    });
+    await settled();
+    expect([cWaiter, d]).toEqual([false, false]);
+    a.release();
+    await settled();
+    expect([cWaiter, d]).toEqual([true, true]);
+    b.release();
+    c.release();
+  });
+});

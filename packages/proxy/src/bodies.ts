@@ -52,6 +52,8 @@ export class Bodies {
   /** Room for `n` bytes of `job`'s, when there is some, or until `signal` aborts. */
   acquire(job: string, n: number, signal?: AbortSignal): Promise<Hold> {
     return new Promise((resolve, reject) => {
+      // A size is a whole number of bytes: anything else could take room back, or never fit.
+      if (!Number.isSafeInteger(n) || n < 0) return reject(new Error("not a size"));
       if (n > this.perJob || n > this.max) return reject(new Error("a body no bound can hold"));
       if (signal?.aborted === true) return reject(new Error("the body was given up"));
       const entry: Waiting = {

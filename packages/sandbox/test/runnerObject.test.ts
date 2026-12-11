@@ -77,9 +77,13 @@ const memory = () => {
           s.job = job;
         }),
       owed: op(() => [...s.owed]),
-      owe: (cs) =>
+      owe: (cs, at) =>
         op(() => {
-          for (const command of cs) s.owed.push({ id: s.nextId++, command });
+          for (const command of cs) s.owed.push({ id: s.nextId++, command, at, tries: 0 });
+        }),
+      retry: (id, at) =>
+        op(() => {
+          s.owed = s.owed.map((o) => (o.id === id ? { ...o, at, tries: o.tries + 1 } : o));
         }),
       strike: (id) =>
         op(() => {
@@ -90,10 +94,10 @@ const memory = () => {
         op(() => {
           s.last = n;
         }),
-      purge: op(() => {
-        s.job = undefined;
-        s.owed = [];
-      }),
+      purge: (attempt) =>
+        op(() => {
+          if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
+        }),
       transaction: (effect) =>
         Semaphore.withPermit(
           lock,
@@ -240,9 +244,9 @@ describe("the runner's object", () => {
       }
       expect(m.s.job?.phase._tag).toBe("Delivered");
       expect(m.s.owed).toEqual([]);
-      // The purge, a week on, deletes all but the last attempt's number.
+      // The purge, a week on, is the object's own: it deletes all but the last attempt's number.
       yield* fire(m, obj);
-      expect(ran.at(-1)?.command._tag).toBe("Purge");
+      expect(ran.map((r) => r.command._tag)).not.toContain("Purge");
       expect(m.s).toMatchObject({ job: undefined, owed: [], last: 1, alarm: null });
       // A start after it is a later attempt.
       yield* obj.start(request(), "d1");
@@ -312,6 +316,7 @@ describe("the runner's object", () => {
         release = r;
       });
       let holding = false;
+      let inFlight = false;
       const {
         storage,
         alarm,
@@ -319,8 +324,13 @@ describe("the runner's object", () => {
       } = m.build((c, s) =>
         holding && c._tag === "CheckContainer"
           ? Effect.andThen(
-              Effect.promise(() => held),
-              Effect.succeed(undefined),
+              Effect.sync(() => {
+                inFlight = true;
+              }),
+              Effect.andThen(
+                Effect.promise(() => held),
+                Effect.succeed(undefined),
+              ),
             )
           : world(ran)(c, s),
       );
@@ -332,7 +342,7 @@ describe("the runner's object", () => {
       holding = true;
       // The tick's check hangs; its caller gives up on it.
       const tick = yield* Effect.forkChild(fire(m, obj));
-      yield* Effect.yieldNow;
+      while (!inFlight) yield* Effect.yieldNow;
       // Done is stored at once, and what it owes left to the drain in flight.
       yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
       expect(m.s.job?.phase).toMatchObject({ ending: { _tag: "Output" } });
@@ -360,8 +370,13 @@ describe("the runner's object", () => {
       const obj = yield* O.serve(storage, alarm, w);
       yield* obj.start(request(), "d1");
       ran.length = 0;
-      m.s.owed.push({ id: 99, command: { _tag: "ReadPr", attempt: 1 } });
-      m.s.owed.push({ id: 100, command: { _tag: "AcquireLease", attempt: 0, acceptedAt: 0 } });
+      m.s.owed.push({ id: 99, command: { _tag: "ReadPr", attempt: 1 }, at: 0, tries: 0 });
+      m.s.owed.push({
+        id: 100,
+        command: { _tag: "AcquireLease", attempt: 0, acceptedAt: 0 },
+        at: 0,
+        tries: 0,
+      });
       yield* fire(m, obj);
       expect(ran.map((r) => r.command._tag)).toEqual(["CheckContainer"]);
       expect(m.s.owed).toEqual([]);
@@ -456,36 +471,23 @@ describe("the runner's object", () => {
     }),
   );
 
-  it.effect("deletes nothing at a purge once another attempt has begun", () =>
+  it.effect("a purge of an attempt deletes nothing of a later one, nor what is owed", () =>
     Effect.gen(function* () {
       const m = memory();
-      let obj: Effect.Success<ReturnType<typeof O.serve>> | undefined;
-      let restarted: Fiber.Fiber<R.Reply> | undefined;
-      const {
-        storage,
-        alarm,
-        world: w,
-      } = m.build((c, s) =>
-        c._tag === "Purge"
-          ? Effect.gen(function* () {
-              // A start lands while the purge is deleting the job's files.
-              restarted = yield* Effect.forkDetach(
-                (obj as NonNullable<typeof obj>).start(request(), "d2"),
-              );
-              while (s.job === undefined) yield* Effect.yieldNow;
-              return undefined;
-            })
-          : world([])(c, s),
-      );
-      obj = yield* O.serve(storage, alarm, w);
-      yield* life(m, obj);
-      yield* fire(m, obj);
-      expect(yield* Fiber.join(restarted as Fiber.Fiber<R.Reply>)).toEqual({
-        _tag: "Accepted",
-        acceptedAt: 7 * 24 * 60 * 60_000,
-      });
+      const { storage, alarm, world: w } = m.build(world([]));
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* obj.start(request(), "d1");
+      // Attempt 2's record, with what it owes, and attempt 1's purge owed after it.
+      m.s.job = { ...(m.s.job as R.Job), attempt: 2 };
+      m.s.last = 2;
+      const revoke = { _tag: "Revoke", attempt: 2 } as const;
+      m.s.owed = [
+        { id: 50, command: revoke, at: Number.MAX_SAFE_INTEGER, tries: 1 },
+        { id: 51, command: { _tag: "Purge", attempt: 1 }, at: 0, tries: 0 },
+      ];
+      yield* obj.event({ _tag: "Cancel", digest: "other" });
       expect(m.s.job?.attempt).toBe(2);
-      expect(m.s.last).toBe(2);
+      expect(m.s.owed.map((o) => o.command)).toEqual([revoke]);
     }),
   );
 
@@ -514,13 +516,17 @@ describe("the runner's object", () => {
           m.crashAt(Number.POSITIVE_INFINITY);
           const again = m.build(world(ran));
           const obj = yield* O.serve(again.storage, again.alarm, again.world);
-          // Activation runs nothing: it sets the alarm, due now if anything is owed.
+          // Activation runs nothing: it sets the alarm, for the first owed to be tried.
           expect(ran.length, `crash ${k}`).toBe(before);
-          // What is owed runs at once: the alarm is due now.
-          if (owed.length > 0)
-            expect(m.s.alarm, `crash ${k}`).toBeLessThanOrEqual(
-              yield* Effect.clockWith((c) => c.currentTimeMillis),
-            );
+          if (owed.length > 0) {
+            const first = Math.min(...m.s.owed.map((o) => o.at));
+            expect(m.s.alarm, `crash ${k}`).not.toBeNull();
+            expect(m.s.alarm as number, `crash ${k}`).toBeLessThanOrEqual(first);
+            // By the time the last is due, every one is.
+            const last = Math.max(...m.s.owed.map((o) => o.at));
+            const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+            if (last > now) yield* TestClock.adjust(last - now);
+          }
           m.s.alarm = null;
           yield* Effect.exit(obj.alarm.pipe(Effect.andThen(Effect.void)));
           // What ran first is what was owed, in order, less what was no longer the job's.
@@ -548,5 +554,139 @@ describe("the runner's object", () => {
         // Every operation of the life was one to crash at.
         expect(crashes).toBe(total);
       }),
+  );
+
+  // Owed work is always woken: whatever is evicted, an alarm is set for what is owed.
+  it.effect("keeps the alarm, once the record is gone, for what is still owed", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      // The PR cannot be read: the record goes, and its Revoke and ReleaseLease are owed. Neither
+      // answers, as when the object is evicted while they run.
+      const {
+        storage,
+        alarm,
+        world: w,
+      } = m.build((c, s) =>
+        c._tag === "ReadPr"
+          ? Effect.succeed({ _tag: "GitHubUnavailable", attempt: c.attempt })
+          : c._tag === "Revoke" || c._tag === "ReleaseLease"
+            ? Effect.die("evicted while it ran")
+            : world([])(c, s),
+      );
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* obj.start(request(), "d1");
+      expect(m.s.job).toBeUndefined();
+      expect(m.s.owed.map((o) => o.command._tag)).toEqual(["Revoke", "ReleaseLease"]);
+      expect(m.s.alarm).not.toBeNull();
+      expect(m.s.alarm as number).toBeLessThanOrEqual(Math.min(...m.s.owed.map((o) => o.at)));
+    }),
+  );
+
+  it.effect("sets the alarm for what is owed before the machine's own next, days on", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      let failing = false;
+      const {
+        storage,
+        alarm,
+        world: w,
+      } = m.build((c, s) =>
+        failing && c._tag === "Revoke" ? Effect.die("no answer") : world([])(c, s),
+      );
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* life(m, obj);
+      for (let i = 0; i < 10 && phaseOf(m) !== "Delivered"; i++) yield* fire(m, obj);
+      expect(m.s.job?.phase._tag).toBe("Delivered");
+      // A week on, the purge: the record goes with a Revoke that does not answer.
+      failing = true;
+      yield* fire(m, obj);
+      expect(m.s.owed.map((o) => o.command._tag)).toEqual(["Revoke"]);
+      const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+      expect(m.s.alarm).toBe(now + O.retryAfter(0));
+    }),
+  );
+
+  // One command never stops another.
+  it.effect("runs what is owed behind a command that does not answer, and tries it again", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const ran: Parameters<typeof world>[0] = [];
+      let revokes = 0;
+      const {
+        storage,
+        alarm,
+        world: w,
+      } = m.build((c, s) =>
+        c._tag === "Revoke"
+          ? Effect.andThen(
+              Effect.sync(() => revokes++),
+              Effect.die("no answer"),
+            )
+          : world(ran)(c, s),
+      );
+      const obj = yield* O.serve(storage, alarm, w);
+      const job = yield* Effect.andThen(obj.start(request(), "d1"), storage.job);
+      const run = runOf(job);
+      yield* obj.event({ _tag: "SpecFetched", attempt: 1, run });
+      yield* obj.event({ _tag: "Done", attempt: 1, run, output: "{}" });
+      yield* fire(m, obj);
+      // Behind the Revoke that never answers, the release and the delivery ran.
+      expect(ran.map((r) => r.command._tag)).toContain("ReleaseLease");
+      expect(ran.map((r) => r.command._tag)).toContain("Deliver");
+      expect(m.s.owed.map((o) => o.command._tag)).toEqual(["Revoke"]);
+      // And it is tried again, at its retry, on the alarm, each time later.
+      const tries = revokes;
+      const at = m.s.owed[0]?.at as number;
+      expect(m.s.alarm as number).toBeLessThanOrEqual(at);
+      for (let i = 0; i < 10 && revokes === tries; i++) yield* fire(m, obj);
+      expect(revokes).toBe(tries + 1);
+      // Each retry further off than the last.
+      const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+      const row = m.s.owed[0] as O.Owed;
+      expect(row.tries).toBeGreaterThanOrEqual(2);
+      expect(row.at).toBe(now + O.retryAfter(row.tries - 1));
+      expect(O.retryAfter(row.tries - 1)).toBeGreaterThan(O.retryAfter(0));
+      expect(m.s.alarm as number).toBeLessThanOrEqual(m.s.owed[0]?.at as number);
+    }),
+  );
+
+  it.effect("on the alarm, steps the machine before it runs what is owed", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const ran: Parameters<typeof world>[0] = [];
+      const { storage, alarm, world: w } = m.build(world(ran));
+      // Rebuilt with an update owed and the move's deadline past: the machine stops trying.
+      const intent = { ref: "feat", expectedOld: "head0", newSha: "new" };
+      m.s.job = {
+        request: request(),
+        digest: "d1",
+        attempt: 1,
+        acceptedAt: 0,
+        runs: 2,
+        checks: 0,
+        phase: {
+          _tag: "Moving",
+          intent,
+          deadline: R.MOVE_MS,
+          awaiting: "updating",
+          reads: 0,
+          updates: 1,
+          unanswered: [],
+        },
+      };
+      m.s.last = 1;
+      m.s.owed = [
+        {
+          id: 1,
+          command: { _tag: "UpdateBranch", attempt: 1, intent, update: 1 },
+          at: 0,
+          tries: 0,
+        },
+      ];
+      yield* TestClock.adjust(R.MOVE_MS);
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* fire(m, obj);
+      expect(ran.map((r) => r.command._tag)).not.toContain("UpdateBranch");
+    }),
   );
 });

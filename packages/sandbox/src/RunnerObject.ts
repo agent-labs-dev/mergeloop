@@ -1,9 +1,17 @@
 // The runner's object, as logic over its ports: its storage, its alarm and the world its commands
-// act on. It does only what the machine (`runner.ts`) says. Every event goes through `decide`: one
+// act on. It does only what the machine (`runner.ts`) says. Every event goes through `stepIn`: one
 // transaction reads the record, steps the machine, and stores the next record, the commands it
 // owes and the alarm, before anything is answered or run. Each owed command is checked as current
 // against the record read just before it runs, then run, then struck in the transaction that
 // takes its answer as the next event. A rebuild re-issues what is owed, and nothing else.
+//
+// What it holds to, whatever is evicted between any two of its steps:
+// - owed work is always woken: while anything is owed, the alarm is set no later than when the
+//   first of it is next to be tried, in the transaction that owes it or picks it to run;
+// - one command never stops another: each is tried when it is due, a failed one again on its own
+//   schedule, and the alarm steps the machine before it runs what is owed;
+// - a purge is judged by the attempt it names, in the transaction that deletes: it deletes that
+//   attempt's record and files, never a later one's, and never what is owed.
 //
 // No lock is held while a command runs, so the object answers other calls meanwhile: the slots'
 // `confirm`, asked while a start waits on its lease, among them.
@@ -16,7 +24,17 @@ import * as R from "./runner.ts";
 export interface Owed {
   readonly id: number;
   readonly command: Action;
+  /**
+   * When the alarm tries it, if nothing has first: its first retry once owed, which the object
+   * runs at once; once picked to run, its next.
+   */
+  readonly at: number;
+  /** How many times it was picked to run. */
+  readonly tries: number;
 }
+
+/** When a command picked to run is tried again, if it has not answered by then. */
+export const retryAfter = (tries: number) => R.STOP_TICK_MS * 2 ** Math.min(tries, 6);
 
 /** A command that acts on the world: every one but the reply to a start. */
 export type Action = Exclude<R.Command, { readonly _tag: "Reply" }>;
@@ -26,14 +44,19 @@ export interface Storage {
   readonly putJob: (job: R.Job | undefined) => Effect.Effect<void>;
   /** In the order owed. */
   readonly owed: Effect.Effect<ReadonlyArray<Owed>>;
-  /** Records `commands` as owed, each with an id after every id used before. */
-  readonly owe: (commands: ReadonlyArray<Action>) => Effect.Effect<void>;
+  /** Records `commands` as owed at `at`, each with an id after every id used before. */
+  readonly owe: (commands: ReadonlyArray<Action>, at: number) => Effect.Effect<void>;
+  /** Picks the command to run: tried once more, and next at `at`. */
+  readonly retry: (id: number, at: number) => Effect.Effect<void>;
   readonly strike: (id: number) => Effect.Effect<void>;
   /** The last attempt begun, kept apart from the record, so no attempt is numbered twice. */
   readonly lastAttempt: Effect.Effect<number>;
   readonly setLastAttempt: (attempt: number) => Effect.Effect<void>;
-  /** Deletes everything but the last attempt's number. */
-  readonly purge: Effect.Effect<void>;
+  /**
+   * Deletes the record if it is of `attempt` or an earlier one, and what that attempt stored;
+   * never what is owed, nor the last attempt's number.
+   */
+  readonly purge: (attempt: number) => Effect.Effect<void>;
   /** Runs its effect alone, and all of it or none. */
   readonly transaction: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
@@ -48,11 +71,12 @@ export interface Alarm {
 /** What the commands act on. */
 export interface World {
   /**
-   * Runs `command`, and gives what it learned as the machine's event. A command that failed
-   * gives none: the machine asks again on its own schedule. Each is bounded in time by its port:
-   * nothing cuts a command short once it runs.
+   * Runs `command`, and gives what it learned as the machine's event, or nothing when it learned
+   * nothing. One that fails, or dies, did not answer: it is tried again on its own schedule. Each
+   * is bounded in time by its port: nothing cuts a command short once it runs. Never runs a
+   * purge: the object does that itself.
    */
-  readonly run: (command: Action) => Effect.Effect<R.Event | undefined>;
+  readonly run: (command: Action) => Effect.Effect<R.Event | undefined, unknown>;
 }
 
 /** The machine the object runs: `runner.ts`'s, unless a test gives another. */
@@ -99,14 +123,20 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     });
 
     /**
-     * Sets the alarm to the machine's next for `job`, which is never before now. An alarm already
-     * due is left to fire, since moving it would put it back.
+     * Sets the alarm to the first of the machine's next for `job` and when what is owed is next to
+     * be tried: never later, nor deleted while anything is owed. An alarm already due is left to
+     * fire, since moving it would put it back.
      */
     const schedule = (job: R.Job | undefined, now: number) =>
       Effect.gen(function* () {
         const set = yield* alarm.get;
         if (set !== null && set <= now) return;
-        const want = job === undefined ? null : machine.nextAlarm(job, now);
+        const owed = yield* storage.owed;
+        const times = [
+          ...(job === undefined ? [] : [machine.nextAlarm(job, now)]),
+          ...owed.map((o) => Math.max(now, o.at)),
+        ];
+        const want = times.length === 0 ? null : Math.min(...times);
         if (want === null) {
           if (set !== null) yield* alarm.delete;
         } else if (want !== set) yield* alarm.set(want);
@@ -120,7 +150,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         const next = machine.step(job, e, now);
         if (next.job !== job) yield* storage.putJob(next.job);
         const owed = next.effects.filter((c): c is Action => !isReply(c));
-        if (owed.length > 0) yield* storage.owe(owed);
+        if (owed.length > 0) yield* storage.owe(owed, now + retryAfter(0));
         yield* schedule(next.job, now);
         return next.effects.filter(isReply).map((c) => c.reply);
       });
@@ -134,44 +164,62 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
 
     const attemptOf = (e: R.Event) => ("attempt" in e ? e.attempt : undefined);
 
-    /** Runs what is owed, in order, each only while it is still the job's. */
+    /**
+     * Runs what is owed and due, in the order owed, each only while it is still the job's. One
+     * picked to run is given its retry, and the alarm set for it, before it runs: if it never
+     * answers, it is tried again then, and what is owed behind it meanwhile.
+     */
     const owedRun = Effect.gen(function* () {
       for (;;) {
         const next = yield* storage.transaction(
           Effect.gen(function* () {
-            const [first] = yield* storage.owed;
+            const now = yield* Clock.currentTimeMillis;
+            // Due: never tried, or past its retry.
+            const first = (yield* storage.owed).find((o) => o.tries === 0 || o.at <= now);
             if (first === undefined) return undefined;
-            if (machine.current(yield* storage.job, first.command)) {
+            const job = yield* storage.job;
+            const c = first.command;
+            if (c._tag === "Purge") {
+              yield* storage.purge(c.attempt);
+              yield* storage.strike(first.id);
+              yield* schedule(yield* storage.job, now);
+              return "done" as const;
+            }
+            if (machine.current(job, c)) {
               // Every send recorded before it is made, in the transaction that finds it current:
               // one run again after an eviction is told apart from the first.
-              const record = machine.sent(first.command);
+              const record = machine.sent(c);
               if (record !== undefined) yield* stepIn(record);
-              return first;
+              // The record may have moved the job on: sent only while still the job's.
+              const recorded = yield* storage.job;
+              if (machine.current(recorded, c)) {
+                yield* storage.retry(first.id, now + retryAfter(first.tries));
+                yield* schedule(recorded, now);
+                return first;
+              }
             }
             yield* storage.strike(first.id);
-            return "late" as const;
+            yield* schedule(yield* storage.job, now);
+            return "done" as const;
           }),
         );
         if (next === undefined) return;
-        if (next === "late") continue;
-        const answered = yield* world.run(next.command);
-        if (next.command._tag === "Purge") {
-          // Deleted only while no attempt has begun since the purge was owed.
-          yield* storage.transaction(
-            Effect.gen(function* () {
-              yield* storage.strike(next.id);
-              if ((yield* storage.job) === undefined) yield* storage.purge;
-            }),
-          );
-          continue;
-        }
+        if (next === "done") continue;
+        const answered = yield* Effect.exit(world.run(next.command));
+        // Not answered: left owed, to be tried at its retry.
+        if (answered._tag === "Failure") continue;
         const replies = yield* storage.transaction(
           Effect.gen(function* () {
             yield* storage.strike(next.id);
-            return answered === undefined ? [] : yield* stepIn(answered);
+            const now = yield* Clock.currentTimeMillis;
+            if (answered.value === undefined) {
+              yield* schedule(yield* storage.job, now);
+              return [];
+            }
+            return yield* stepIn(answered.value);
           }),
         );
-        if (answered !== undefined) yield* answer(attemptOf(answered), replies);
+        if (answered.value !== undefined) yield* answer(attemptOf(answered.value), replies);
       }
     });
 
@@ -213,17 +261,13 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         return (yield* Deferred.isDone(d)) ? yield* Deferred.await(d) : UNANSWERED;
       });
 
-    /** The alarm: what is owed, then the machine's tick and what it owes. */
-    const tick = Effect.andThen(drain, event({ _tag: "Alarm" }));
+    /** The alarm: the machine's tick first, whatever is owed, then what is owed and due. */
+    const tick = event({ _tag: "Alarm" });
 
-    // A rebuilt object owes what its last instance did not finish: the alarm, due now, runs it.
+    // A rebuilt object owes what its last instance did not finish: each at its time, on the alarm.
     yield* storage.transaction(
       Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        const job = yield* storage.job;
-        const set = yield* alarm.get;
-        if ((yield* storage.owed).length === 0) yield* schedule(job, now);
-        else if (set === null || set > now) yield* alarm.set(now);
+        yield* schedule(yield* storage.job, yield* Clock.currentTimeMillis);
       }),
     );
 

@@ -2,8 +2,8 @@
 // `crates/resolver/src/cli.rs`. Node has hazards the Rust has not, each handled here:
 // - output is streamed, never buffered whole: a line past `LINE_MAX` is cut, stderr keeps only
 //   its last `STDERR_MAX`, and the CLI's output waits while the transcript is behind;
-// - what it prints is read to `OUTPUT_MAX` bytes, past which the run fails: the transcript holds
-//   no more than was read, and one newline after a last line that had none;
+// - what it prints is read to `OUTPUT_MAX` bytes, and the transcript written to `OUTPUT_MAX` bytes
+//   as they are encoded, whatever the bytes it printed were: past either, the run fails;
 // - the CLI runs in a process group of its own, which is stopped however the run ends, so
 //   nothing it started outlives it or holds its output open past `DRAIN_MS`.
 import { type ChildProcessByStdio, spawn } from "node:child_process";
@@ -335,12 +335,24 @@ export const stream = (
     };
 
     // While the transcript is behind, the CLI's output waits: one listener, however many writes.
-    const write = (text: string) => {
+    /**
+     * Writes `text` to the transcript, counted in the bytes it is written as: a byte the CLI
+     * printed that is not UTF-8 is written as three. Past `OUTPUT_MAX`, the run fails, and it is
+     * not written. False then.
+     */
+    let written = 0;
+    const write = (text: string): boolean => {
       try {
         at("transcript write");
       } catch (e) {
         throw failed("transcript write", e);
       }
+      const n = Buffer.byteLength(text, "utf8");
+      if (written + n > OUTPUT_MAX) {
+        past();
+        return false;
+      }
+      written += n;
       if (!out.write(text) && !paused) {
         paused = true;
         child.stdout.pause();
@@ -352,6 +364,7 @@ export const stream = (
           }),
         );
       }
+      return true;
     };
     out.on(
       "error",
@@ -362,7 +375,7 @@ export const stream = (
     );
 
     const line = (text: string) => {
-      write(`${text}\n`);
+      if (!write(`${text}\n`)) return;
       let event: unknown;
       try {
         event = JSON.parse(text);
@@ -386,15 +399,17 @@ export const stream = (
         finish(new Error(`spawn ${name}: ${osError(e)}`)),
       ),
     );
+    const past = () =>
+      finish({
+        _tag: "Failed",
+        why: `${name} printed more than ${OUTPUT_MAX / (1024 * 1024)} MiB`,
+      });
     /** Counts what a pipe gave: past `OUTPUT_MAX`, the run fails, and the chunk is not taken. */
     let printed = 0;
     const over = (chunk: Buffer) => {
       printed += chunk.length;
       if (printed <= OUTPUT_MAX) return false;
-      finish({
-        _tag: "Failed",
-        why: `${name} printed more than ${OUTPUT_MAX / (1024 * 1024)} MiB`,
-      });
+      past();
       return true;
     };
     const errText = new StringDecoder("utf8");

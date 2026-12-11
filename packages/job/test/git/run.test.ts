@@ -1,7 +1,7 @@
 // The one way the job program runs git: as `crates/git` runs it, with a bound on how long and on
 // how much it says. Against real repositories built here, and a fake `git` that shows what it
 // was given.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -175,6 +175,22 @@ describe("git, as the job program runs it", () => {
     expect(exact.stdout.toString()).toBe("abcd");
   });
 
+  it("says nothing is left of a git cut at its bound that floods its own pipes, once its group is gone", async () => {
+    for (const script of ["yes 0123456789abcdef", "head -c 8000000 /dev/zero; sleep 30"]) {
+      const e = await failure(
+        Git.run({ cwd: dir(), args: ["log"], outputMax: 16 }, fakeGit(script)),
+      );
+      expect([e.reason, e.left], script).toEqual(["output", "none"]);
+    }
+  });
+
+  it("counts what it says on stderr against the same bound", async () => {
+    const e = await failure(
+      Git.run({ cwd: dir(), args: ["log"], outputMax: 4096 }, fakeGit("yes 0123456789abcdef >&2")),
+    );
+    expect(e.reason).toBe("output");
+  });
+
   it("fails as such when it cannot start", async () => {
     const e = await failure(Git.run({ cwd: join(dir(), "missing"), args: ["status"] }));
     expect(e.reason).toBe("spawn");
@@ -211,7 +227,8 @@ const escaped = (pidFile: string) => {
     pid,
     [Symbol.dispose]: () => {
       try {
-        process.kill(pid, "SIGKILL");
+        // Its session: it, and what it forked.
+        process.kill(-pid, "SIGKILL");
       } catch {
         // Gone already.
       }
@@ -269,13 +286,88 @@ describe("a bound is a bound, whatever git started does", () => {
         if (answered) after++;
         return true;
       },
-      stderr: () => {},
+      stderr: () => true,
     });
     answered = true;
     using _ = escaped(pidFile);
     expect(ended).toMatchObject({ _tag: "Cut", why: "timeout", left: "held" });
     await new Promise((done) => setTimeout(done, 400));
     expect(after).toBe(0);
+  });
+
+  it("once cut, calls no callback and reads a stated bound, though what it started floods both pipes", async () => {
+    for (const why of ["output", "timeout"] as const) {
+      const pidFile = join(dir(), "pid");
+      // Escaped into a session of its own, two processes write 64 KiB at a time, one to each pipe,
+      // as fast as they can, until their pipe is gone.
+      const flood = `perl -MPOSIX -e 'POSIX::setsid(); my $b = "x" x 65536; my $err = fork(); open(my $f, ">", "${pidFile}.tmp"); print $f $$; close $f; rename("${pidFile}.tmp", "${pidFile}") if $err; while (1) { syswrite($err ? STDOUT : STDERR, $b) or exit }' & while [ ! -e ${pidFile} ]; do sleep 0.01; done; ${why === "output" ? "exit 0" : "sleep 30"}`;
+      let taken = 0;
+      const take = (chunk: Buffer) => {
+        taken += chunk.length;
+        // The output bound: the first chunk past 1 MiB says stop.
+        return why !== "output" || taken <= 1024 * 1024;
+      };
+      const ended = await Child.run({
+        file: "sh",
+        args: ["-c", flood],
+        cwd: dir(),
+        env: { PATH: process.env.PATH ?? "" },
+        timeoutMs: why === "output" ? 30_000 : 300,
+        stdout: take,
+        stderr: take,
+      });
+      using _ = escaped(pidFile);
+      if (ended._tag !== "Cut") throw new Error("not cut");
+      expect(ended).toMatchObject({ why, left: "held" });
+      // Every byte read before the cut was taken, and none after: no callback once cut.
+      expect(taken, why).toBe(ended.before);
+      // Two pipes, each giving at most 2 * (DRAIN_MAX + READ_MAX) once cut.
+      expect(ended.read - ended.before, why).toBeLessThanOrEqual(
+        4 * (Child.DRAIN_MAX + Child.READ_MAX),
+      );
+    }
+  });
+
+  it("holds the end of a stream of 4-byte characters whole, wherever its window starts", () => {
+    for (let suffix = 0; suffix < 4; suffix++) {
+      const text = `${"\u{1F600}".repeat(3_000)}${"a".repeat(suffix)}`;
+      const h = Child.held(Git.STDERR_KEPT);
+      h.add(Buffer.from(text, "utf8"));
+      const kept = h.text();
+      expect(kept.startsWith("\uFFFD"), `suffix ${suffix}`).toBe(false);
+      expect(text.endsWith(kept), `suffix ${suffix}`).toBe(true);
+      expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(Git.STDERR_KEPT);
+      expect(Buffer.byteLength(kept)).toBeGreaterThan(Git.STDERR_KEPT - 4);
+    }
+  });
+
+  it("leaves no timer behind once it has answered: its process exits at once", () => {
+    // A process of its own runs it, so the measure is when that process can exit.
+    const probe = join(dir(), "probe.ts");
+    const child = new URL("../../src/child.ts", import.meta.url).pathname;
+    writeFileSync(
+      probe,
+      `import * as Child from ${JSON.stringify(child)};
+const t0 = performance.now();
+const ended = await Child.run({ file: "sh", args: ["-c", "sleep 30"], cwd: "/tmp", env: { PATH: process.env.PATH ?? "" }, timeoutMs: 100, stdout: () => true, stderr: () => true });
+const at = performance.now() - t0;
+process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: performance.now() - t0 - at })));`,
+    );
+    const got = JSON.parse(execFileSync(process.execPath, [probe], { encoding: "utf8" }));
+    expect(got.tag).toBe("Cut");
+    expect(got.after).toBeLessThan(Child.GRACE_MS / 2);
+  });
+
+  it("a group that is still there stays counted for the way out", async () => {
+    const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
+    const group = { pid: child.pid as number };
+    Group.track(group);
+    Group.untrack(group);
+    Group.stopAll();
+    await new Promise((done) => child.once("exit", done));
+    expect(child.signalCode).toBe("SIGKILL");
+    Group.untrack(group);
+    expect(Group.running().has(group)).toBe(false);
   });
 
   it("says nothing is left when its group took all it started", async () => {

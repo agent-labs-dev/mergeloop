@@ -155,6 +155,8 @@ export interface Given {
   readonly webhooks: boolean;
   /** Whether the deployment bills: `billingOn`. */
   readonly billing: boolean;
+  /** A dev stack's test's sandbox; by default none (`noSandbox`). */
+  readonly sandbox?: Sandbox["Service"];
 }
 
 /**
@@ -238,7 +240,7 @@ export const queueEnv = (held: Held, given: Given) =>
         Prep.off,
         Flakes.off,
         Builders.off,
-        noSandbox,
+        given.sandbox === undefined ? noSandbox : Layer.succeed(Sandbox, given.sandbox),
         QueueConfig.layer({ webhooks: given.webhooks }),
       );
     }),

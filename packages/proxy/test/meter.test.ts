@@ -61,6 +61,17 @@ const value = (body: string): Json => {
   if ("error" in p) throw new Error(p.error.why);
   return p.value;
 };
+/** `v` with no `cache_control` at any depth. */
+const without = (v: Json): Json =>
+  Array.isArray(v)
+    ? v.map((x) => without(x as Json))
+    : v !== null && typeof v === "object"
+      ? Object.fromEntries(
+          Object.entries(v)
+            .filter(([k]) => k !== "cache_control")
+            .map(([k, x]) => [k, without(x as Json)]),
+        )
+      : v;
 const usage = (u: Partial<Price.Usage>): Price.Usage => ({
   input: 0,
   cacheRead: 0,
@@ -97,6 +108,74 @@ describe("the reservation", () => {
       }
     }
     expect(checked).toBeGreaterThan(50);
+  });
+
+  it("covers what the usage reader gives for the same request, however the stream names its writes", () => {
+    let checked = 0;
+    const kinds = new Set<string>();
+    for (const run of runs) {
+      const g = grant(run.mode, run.model);
+      if (apiOf(g.provider, g.model) !== "messages") continue;
+      for (const r of run.requests) {
+        if (r.method !== "POST") continue;
+        const body = value(r.body);
+        const bytes = new TextEncoder().encode(r.body).length;
+        // The request as recorded, and asking for no write, for the short TTL only, for the long.
+        const plain = without(body);
+        const asks: ReadonlyArray<Json> = [
+          body,
+          plain,
+          { ...(plain as object), system: [{ type: "text", text: "s", cache_control: {} }] },
+          {
+            ...(plain as object),
+            system: [{ type: "text", text: "s", cache_control: { ttl: "1h" } }],
+          },
+        ];
+        for (const ask of asks) {
+          const res = reserve("messages", g, ask, bytes);
+          kinds.add(res.writes);
+          const all = res.inputTokens;
+          const half = Math.floor(all / 2);
+          const ttl =
+            res.writes === "long" ? "ephemeral_1h_input_tokens" : "ephemeral_5m_input_tokens";
+          // Every input token written where a write was asked for: named by no TTL, by the
+          // one asked for, half named, and named only in a later event.
+          const streams: ReadonlyArray<readonly [Json, ...Array<Json>]> =
+            res.writes === "none"
+              ? [[{ input_tokens: all }, { output_tokens: res.outputTokens }]]
+              : [
+                  [{ cache_creation_input_tokens: all }, { output_tokens: res.outputTokens }],
+                  [
+                    { cache_creation_input_tokens: all, cache_creation: { [ttl]: all } },
+                    { output_tokens: res.outputTokens },
+                  ],
+                  [
+                    { cache_creation_input_tokens: all, cache_creation: { [ttl]: half } },
+                    { output_tokens: res.outputTokens },
+                  ],
+                  [
+                    { cache_creation_input_tokens: half, cache_creation: { [ttl]: half } },
+                    { cache_creation_input_tokens: all, output_tokens: res.outputTokens },
+                  ],
+                  [
+                    { input_tokens: half, cache_creation_input_tokens: all - half },
+                    { output_tokens: res.outputTokens },
+                  ],
+                ];
+          for (const [start, ...deltas] of streams) {
+            const read = messagesUsage(res.writes, start, ...deltas);
+            expect(
+              read.input + read.cacheWrite + read.cacheWriteLong,
+              "no token named is read as fewer",
+            ).toBe(all);
+            expect(settle(g, read)).toBeLessThanOrEqual(res.amount + 1e-12);
+            checked++;
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(50);
+    expect([...kinds].sort()).toEqual(["long", "none", "short"]);
   });
 
   it("counts in dollars where the model is priced and billed per token, else in weighted tokens", () => {
@@ -283,26 +362,32 @@ describe("the settle", () => {
       cache_creation: { ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 20 },
       output_tokens: 1,
     };
-    expect(messagesUsage(start, { output_tokens: 77 })).toEqual(
+    expect(messagesUsage("long", start, { output_tokens: 77 })).toEqual(
       usage({ input: 10, cacheRead: 400, cacheWrite: 10, cacheWriteLong: 20, output: 77 }),
     );
-    // A write the API does not split is priced as the dearer, long one.
-    expect(
-      messagesUsage({ input_tokens: 1, cache_creation_input_tokens: 30 }, { output_tokens: 2 }),
-    ).toEqual(usage({ input: 1, cacheWriteLong: 30, output: 2 }));
-    // Counts are cumulative: a later, higher one is read, and a later zero lowers nothing.
-    expect(messagesUsage(start, { input_tokens: 12, output_tokens: 3 }).input).toBe(12);
-    expect(messagesUsage(start, { input_tokens: 0, output_tokens: 3 }).input).toBe(10);
-    expect(
-      messagesUsage(start, { cache_creation_input_tokens: 0, output_tokens: 3 }).cacheWriteLong,
-    ).toBe(20);
-    // Several deltas: the last, highest count.
-    expect(messagesUsage(start, { output_tokens: 1 }, { output_tokens: 50_000 }).output).toBe(
-      50_000,
-    );
-    // Only the short writes split out: the rest of the writes are the long ones.
+    // A write the API does not split, on a request that asked for the long TTL: the long one.
     expect(
       messagesUsage(
+        "long",
+        { input_tokens: 1, cache_creation_input_tokens: 30 },
+        { output_tokens: 2 },
+      ),
+    ).toEqual(usage({ input: 1, cacheWriteLong: 30, output: 2 }));
+    // Counts are cumulative: a later, higher one is read, and a later zero lowers nothing.
+    expect(messagesUsage("long", start, { input_tokens: 12, output_tokens: 3 }).input).toBe(12);
+    expect(messagesUsage("long", start, { input_tokens: 0, output_tokens: 3 }).input).toBe(10);
+    expect(
+      messagesUsage("long", start, { cache_creation_input_tokens: 0, output_tokens: 3 })
+        .cacheWriteLong,
+    ).toBe(20);
+    // Several deltas: the last, highest count.
+    expect(
+      messagesUsage("long", start, { output_tokens: 1 }, { output_tokens: 50_000 }).output,
+    ).toBe(50_000);
+    // Only the short writes split out: the rest, on such a request, are the long ones.
+    expect(
+      messagesUsage(
+        "long",
         {
           input_tokens: 1,
           cache_creation_input_tokens: 30,

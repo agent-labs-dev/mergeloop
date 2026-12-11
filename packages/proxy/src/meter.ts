@@ -15,6 +15,8 @@
 // - the long-context tier, for input and output alike, only where the input can pass the model's
 //   threshold.
 // The settle prices what the provider reports at that request's own tier (`Price.requestCostUsd`).
+// What it reports without a price to it (a Messages cache write named by no TTL) is read at the
+// dearest price the reservation covered (`messagesUsage`).
 import { Price } from "@mergeloop/core";
 import * as Option from "effect/Option";
 import type { Api, Grant } from "./grant.ts";
@@ -254,36 +256,34 @@ export const settle = (grant: Grant, usage: Price.Usage): number =>
  * counts are cumulative, so each is the highest any event named: a later, higher count is read,
  * and a later zero lowers nothing (whether the API ever sends one is a live check; this reading
  * cannot read less). Undefined fields count none.
+ *
+ * A write the stream names by its TTL is priced as named. A write it does not name is priced at
+ * the dearest TTL the request asked for, `writes` as its reservation read it: the short one where
+ * the request asked only for that, else the long one. So the reservation covers these too.
  */
-export const messagesUsage = (start: Json, ...deltas: ReadonlyArray<Json>): Price.Usage => {
+export const messagesUsage = (
+  writes: Reservation["writes"],
+  start: Json,
+  ...deltas: ReadonlyArray<Json>
+): Price.Usage => {
   const n = (o: Json, k: string): number | undefined => {
     if (!isObj(o)) return undefined;
     const v = o[k];
     return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
   };
   const all = [start, ...deltas];
-  const most = (counts: ReadonlyArray<number | undefined>) =>
-    counts.reduce<number | undefined>(
-      (m, c) => (c === undefined ? m : Math.max(m ?? 0, c)),
-      undefined,
-    );
-  const pick = (k: string) => most(all.map((o) => n(o, k))) ?? 0;
+  const pick = (k: string, of: (o: Json) => Json = (o) => o) =>
+    all.reduce<number>((m, o) => Math.max(m, n(of(o), k) ?? 0), 0);
   const creation = (o: Json) =>
     isObj(o) && isObj(o.cache_creation as Json) ? (o.cache_creation as Json) : null;
-  const byTtl = (k: string) => most(all.map((o) => n(creation(o), k)));
-  const written = pick("cache_creation_input_tokens");
-  const long = byTtl("ephemeral_1h_input_tokens");
-  const short = byTtl("ephemeral_5m_input_tokens");
-  // Without the split, every write is priced as the dearer, long one.
-  const cacheWriteLong = Math.min(
-    written,
-    long ?? (short === undefined ? written : Math.max(0, written - short)),
-  );
+  const short = pick("ephemeral_5m_input_tokens", creation);
+  const long = pick("ephemeral_1h_input_tokens", creation);
+  const unnamed = Math.max(0, pick("cache_creation_input_tokens") - short - long);
   return {
     input: pick("input_tokens"),
     cacheRead: pick("cache_read_input_tokens"),
-    cacheWrite: Math.max(0, written - cacheWriteLong),
-    cacheWriteLong,
+    cacheWrite: short + (writes === "short" ? unnamed : 0),
+    cacheWriteLong: long + (writes === "short" ? 0 : unnamed),
     output: pick("output_tokens"),
   };
 };

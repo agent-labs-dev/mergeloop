@@ -148,22 +148,8 @@ export const duration = (ms: number): string =>
 const statusOf = (code: number | null, signal: NodeJS.Signals | null): string =>
   signal !== null ? `signal: ${constants.signals[signal]} (${signal})` : `exit status: ${code}`;
 
-/** Every group a run still has, which `stopAll` kills. */
-const running = new Set<Group.Group>();
-
-/**
- * Kills every group a run still has, at once and without waiting: the job program's last act on
- * SIGTERM, so nothing a CLI started outlives it.
- */
-export const stopAll = (): void => {
-  for (const g of running) {
-    try {
-      process.kill(-g.pid, "SIGKILL");
-    } catch {
-      // Gone already.
-    }
-  }
-};
+/** Kills every group the job program still has: `Group.stopAll`. */
+export const stopAll = Group.stopAll;
 
 /** What the C library says of each error a spawn may meet: the same on Linux and macOS. */
 const STRERROR: Readonly<Record<string, string>> = {
@@ -253,7 +239,7 @@ export const stream = (
         ? createWriteStream(transcript, { fd: fd as number })
         : transcript;
     const group = Group.ledBy(child.pid ?? 0);
-    if (Option.isSome(group)) running.add(group.value);
+    if (Option.isSome(group)) Group.track(group.value);
     let stderr = "";
     let pending = "";
     let overlong = false;
@@ -316,7 +302,7 @@ export const stream = (
         try {
           if (Option.isSome(group)) {
             await Group.stop(group.value);
-            running.delete(group.value);
+            Group.untrack(group.value);
           }
         } catch (e) {
           fault("the cut", e);

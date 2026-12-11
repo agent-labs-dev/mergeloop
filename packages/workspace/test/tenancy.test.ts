@@ -171,6 +171,27 @@ describe("tenancy", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  // The repo's object knows only its id: the installation and name it acts as are the live row's,
+  // through a rename and a transfer.
+  it.effect("aReposLiveRowByItsIdFollowsARenameAndATransfer", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      expect(yield* w.liveRepo(R)).toEqual(Option.none());
+      yield* w.setHasConfig(A, { repoId: R, name: name("a/r") }, true, T0);
+      expect(Option.map(yield* w.liveRepo(R), (s) => [s.installationId, `${s.repo}`])).toEqual(
+        Option.some([A, "a/r"]),
+      );
+      yield* w.rename(A, { repoId: R, name: name("a/s") }, T0 + 1);
+      expect(Option.map(yield* w.liveRepo(R), (s) => `${s.repo}`)).toEqual(Option.some("a/s"));
+      yield* w.setHasConfig(B, { repoId: R, name: name("b/s") }, true, T0 + 2);
+      expect(Option.map(yield* w.liveRepo(R), (s) => [s.installationId, `${s.repo}`])).toEqual(
+        Option.some([B, "b/s"]),
+      );
+      yield* w.forget(B, R, T0 + 3);
+      expect(yield* w.liveRepo(R)).toEqual(Option.none());
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aRepoBackInItsOldInstallationHasItsOldSettings", () =>
     Effect.gen(function* () {
       const w = yield* Workspaces;

@@ -116,7 +116,12 @@ export const CASES: ReadonlyArray<Case> = [...fixtureCases, ...rowCases];
 export interface Expected {
   readonly status: number;
   /** The object, and its view, or none. */
-  readonly door: Option.Option<{ readonly name: string; readonly view: DoorView }>;
+  readonly door: Option.Option<{
+    readonly name: string;
+    readonly view: DoorView;
+    /** What the door handed the queue: each message's fork labelling, unlabelling, names. */
+    readonly handed: ReadonlyArray<unknown>;
+  }>;
   readonly asks: ReadonlyArray<readonly [number, number]>;
 }
 
@@ -174,9 +179,6 @@ export const expected = (c: Case, delivery: string): Expected => {
         Option.map(d.labeled, (l) => ({ kind: "labeled" as const, pr: l.number, label: l.label })),
       ),
     ].map((fact, i) => ({ fact, gen: i + 1, delivery, heardAt: T0 }));
-    const forkHeads = Option.toArray(
-      Option.map(d.forkLabeled, (f) => [f.number, f.label, f.head] as const),
-    );
     return {
       // The repository id, and nothing else, written out rather than by `objectName`.
       name: `repo:${d.target.repoId}`,
@@ -188,8 +190,10 @@ export const expected = (c: Case, delivery: string): Expected => {
         alarmAt: null,
         marks: marksOf(d.changes),
         facts,
-        forkHeads,
+        // The queue's pins, which the door no longer writes: it hands the queue what it heard.
+        forkHeads: [],
       } satisfies DoorView,
+      handed: [[d.forkLabeled, d.unlabeled, d.labelChanged]],
     };
   });
   return { status: 204, door, asks };
@@ -209,6 +213,12 @@ const check = async (world: World, c: Case, want: Expected, status: number) => {
   if (Option.isSome(want.door)) {
     const view = await world.doorOf(want.door.value.name);
     if (!same(view, want.door.value.view)) say("object", view, want.door.value.view);
+    const handed = (world.objects.get(want.door.value.name)?.handed ?? []).map((m) => [
+      m.forkLabeled,
+      m.unlabeled,
+      m.labelChanged,
+    ]);
+    if (!same(handed, want.door.value.handed)) say("handed", handed, want.door.value.handed);
   }
   const asks = await world.asks();
   if (!same(asks, want.asks)) say("asks", asks, want.asks);
@@ -314,8 +324,8 @@ const prDelivery = (action: string, pr: number, head = "4e", headRepo = "o/r") =
 
 /**
  * What the queue takes of the facts, across deliveries: a fact heard again after the queue read
- * it survives the queue's clear (a label put on again, a head that went A, B, A), and a fork PR's
- * head when labeled survives a thousand and one pushes and labels of other PRs.
+ * it survives the queue's clear (a label put on again, a head that went A, B, A). A fork PR's head
+ * when labeled is the queue's pin, handed over in the delivery's transaction: no fact evicts it.
  */
 export const factsWalk = async (world: World) => {
   const breaches: Array<string> = [];
@@ -354,17 +364,5 @@ export const factsWalk = async (world: World) => {
     breaches.push("a head that went A, B, A after the read was cleared");
   }
 
-  await world.reset();
-  await world.post("pull_request", prDelivery("labeled", 7, "f0", "fork/r"), { delivery: "f" });
-  for (let i = 1; i <= 1001; i++) {
-    await world.post("pull_request", prDelivery("synchronize", 100 + i, "h"), {
-      delivery: `p-${i}`,
-    });
-    await world.post("pull_request", prDelivery("labeled", 100 + i), { delivery: `q-${i}` });
-  }
-  const heads = (await world.doorOf("repo:42"))?.forkHeads ?? [];
-  if (!heads.some(([pr, , head]) => pr === 7 && head === "f0")) {
-    breaches.push("a fork PR's head when labeled was dropped for facts the queue can read back");
-  }
   return breaches;
 };

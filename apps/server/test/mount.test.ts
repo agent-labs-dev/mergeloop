@@ -7,6 +7,7 @@ import { MAX_BODY_BYTES } from "@mergeloop/webhooks";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { TICK_AFTER_MS } from "../src/QueueStore.ts";
@@ -17,7 +18,6 @@ import {
   asksAfterResponse,
   clearIgnoringGeneration,
   drainBeforeAsks,
-  forkHeadsUnderOneCap,
 } from "./fixtures/wrongMounts.ts";
 import { makeWorld, type Options, T0, type World } from "./mount/harness.ts";
 import {
@@ -75,13 +75,6 @@ describe("the facts walk", () => {
     expect(breaches).toEqual([
       "a label put on again after the read was cleared",
       "a head that went A, B, A after the read was cleared",
-    ]);
-  }, 120_000);
-
-  it("rejects a store whose pushes and labels evict a fork's head", async () => {
-    const breaches = await withWorld({ apply: forkHeadsUnderOneCap }, factsWalk);
-    expect(breaches).toEqual([
-      "a fork PR's head when labeled was dropped for facts the queue can read back",
     ]);
   }, 120_000);
 });
@@ -198,10 +191,10 @@ describe("a delivery its object refuses", () => {
     }));
 });
 
-describe("the door's view", () => {
-  it("lists fork heads by PR, then label", () =>
+describe("what the door hands the queue", () => {
+  it("each fork labelling, with the time GitHub wrote the PR, in the delivery's transaction", () =>
     withWorld({}, async (w) => {
-      const fork = (pr: number, label: string) =>
+      const fork = (pr: number, label: string, updatedAt?: string) =>
         new TextEncoder().encode(
           JSON.stringify({
             action: "labeled",
@@ -210,19 +203,23 @@ describe("the door's view", () => {
             pull_request: {
               number: pr,
               state: "open",
+              ...(updatedAt === undefined ? {} : { updated_at: updatedAt }),
               head: { sha: `h${pr}`, repo: { full_name: "f/r" } },
             },
             label: { name: label },
           }),
         );
-      await w.post("pull_request", fork(9, "b"), { delivery: "1" });
+      await w.post("pull_request", fork(9, "b", "2026-12-02T15:49:56Z"), { delivery: "1" });
       await w.post("pull_request", fork(3, "z"), { delivery: "2" });
-      await w.post("pull_request", fork(9, "a"), { delivery: "3" });
-      expect((await w.doorOf("repo:42"))?.forkHeads).toEqual([
-        [3, "z", "h3"],
-        [9, "a", "h9"],
-        [9, "b", "h9"],
+      // Delivered again: applied once, handed over once.
+      await w.post("pull_request", fork(9, "b", "2026-12-02T15:49:56Z"), { delivery: "1" });
+      const handed = w.objects.get("repo:42")?.handed ?? [];
+      expect(handed.map((m) => Option.getOrNull(m.forkLabeled))).toEqual([
+        { number: 9, label: "b", head: "h9", at: Option.some(Date.parse("2026-12-02T15:49:56Z")) },
+        { number: 3, label: "z", head: "h3", at: Option.none() },
       ]);
+      // The door writes no pin of its own: they are the queue's.
+      expect((await w.doorOf("repo:42"))?.forkHeads).toEqual([]);
     }));
 });
 
@@ -559,6 +556,7 @@ describe("nothing a delivery leaves expires", () => {
       );
       expect(keys.map((k) => k.key)).toEqual([
         "door.installation",
+        "door.repo",
         "door.repo_id",
         "queue.woke_at",
       ]);

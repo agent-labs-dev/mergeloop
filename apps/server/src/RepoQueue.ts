@@ -1,11 +1,52 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
+import { RepoName } from "@mergeloop/core";
+import { type GitHub, RequestCount } from "@mergeloop/github";
+import { InstanceDefaults } from "@mergeloop/handlers";
+import { Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
+import { Vault } from "@mergeloop/vault";
+import { isOn, Workspaces } from "@mergeloop/workspace";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import { FetchHttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { deliver, view } from "./Delivery.ts";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
+import { Database } from "./Database.ts";
+import { deliver, REPO_ID, view } from "./Delivery.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import {
+  alarmAfter,
+  alarmFor,
+  detail,
+  FAILING_AFTER,
+  FAILURES,
+  type Failing,
+  type Failure,
+  handOver,
+  keepEarlier,
+  queueSwitchAtRuntime,
+  type Ran,
+  ranAlarm,
+} from "./Hosted.ts";
+import { publicUrlAtRuntime } from "./PublicUrl.ts";
+import {
+  type AppNow,
+  appGitHub,
+  billingOn,
+  doorEnv,
+  queueEnv,
+  readApp,
+  webhooksOn,
+} from "./QueueEnv.ts";
 import {
   alarmChecks,
   buildStore,
@@ -16,6 +57,8 @@ import {
   TICKS,
   WOKE_AT,
 } from "./QueueStore.ts";
+import { secretKeyAtRuntime } from "./Secrets.ts";
+import { storesOn } from "./Services.ts";
 
 export { nextAlarm, TICK_AFTER_MS } from "./QueueStore.ts";
 
@@ -24,53 +67,256 @@ export interface RepoQueueState {
   readonly wokeAt: number | null;
   readonly alarmAt: number | null;
   readonly ticks: number;
+  /** Its alarms keep failing: since when, how many in a row, the last reason. */
+  readonly failing: Failing | null;
 }
+
+/** What a start found: the switch off, another repo's object, an alarm set already, or none. */
+export type Started = "off" | "refused" | "armed" | "started";
 
 /** The name of the object the store probe runs in: no repo's, as a `RepoKey` holds slashes. */
 export const PROBE_OBJECT = "mergeloop-store-probe";
 
+/** The repo's failures in a row, as the alarm keeps them in `meta`. */
+export const FAILING = "queue.failing";
+
+/** At most the HTTP requests to GitHub one alarm sends, each a subrequest the platform counts. */
+export const GITHUB_REQUESTS_PER_ALARM = 900;
+
+/** The object the start run keeps its place in: no repo's, as a `RepoKey` holds slashes. */
+export const START_OBJECT = "mergeloop-start-run";
+
+/** Where the start run stopped, in its own object's `meta`. */
+const START_CURSOR = "start.cursor";
+
+/** The repo the door's queue is built for: it runs no step, so acts on no repo by its name. */
+const UNNAMED = Option.getOrThrow(RepoName.parse("mergeloop/door"));
+
+const decodeFailing = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      since: Schema.Number,
+      count: Schema.Number,
+      failure: Schema.Literals(Object.keys(FAILURES) as Array<Failure>),
+    }),
+  ),
+);
+
 /**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
  * through `@mergeloop/store`, addressed by GitHub's id of the repository (`RepoQueues`). It applies
- * the webhooks' door messages (`deliver`, `Delivery.ts`); for the rest, it only records wakes and
- * counts alarm ticks.
+ * the webhooks' door messages (`deliver`, `Delivery.ts`), handing their facts to the repo's queue
+ * (`@mergeloop/queue`, `Hosted.ts`) and setting its alarm, in one transaction; its alarm runs the
+ * queue where the deployment's switch lets it (`MERGELOOP_QUEUE`).
+ *
+ * The object knows its repository by GitHub's id alone (`REPO_ID`, from the first delivery or
+ * start). Each alarm builds the queue afresh: the installation and name from the workspace's live
+ * row of that id (`Workspaces.liveRepo`), which follows renames and transfers; the App from the
+ * vault, read then. One it cannot read, no step runs: the alarm says why, and backs off.
  */
 export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
   "RepoQueue",
   Effect.gen(function* () {
     const state = yield* Cloudflare.DurableObjectState;
+    const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
+    const sql = yield* SQL.D1(d1);
     // Runs on activation, inside the object's `blockConcurrencyWhile`: no call is served before
     // the database is migrated. A migration that fails fails every call.
     return Effect.gen(function* () {
       const queueStore = yield* buildStore(state);
       const { store, alarms, context } = queueStore;
+      const on = yield* queueSwitchAtRuntime;
+      const publicUrl = yield* publicUrlAtRuntime;
+      const dev = yield* devRoutesAtRuntime;
+      // What the queue's world reads besides the object: the workspace's stores on D1, the vault,
+      // the deployment's repo defaults, and `fetch` for GitHub.
+      const world = Layer.mergeAll(
+        Vault.layerFromKeys(yield* secretKeyAtRuntime),
+        InstanceDefaults.layerConfig,
+        FetchHttpClient.layer,
+      ).pipe(Layer.provideMerge(storesOn(sql)));
+      // One alarm at a time, whichever runs it.
+      const alarmLock = yield* Semaphore.make(1);
+
+      /** A queue over the object's store in `env`, for `use` alone: nothing of it is kept. */
+      const withQueue = <A, E, R>(
+        repo: RepoName,
+        env: Layer.Layer<Exclude<QueueEnv, Store.RepoStore | Store.QueueStore>, unknown>,
+        use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>,
+      ) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const built = yield* Layer.build(
+              Queue.layer(repo).pipe(
+                Layer.provide(env),
+                Layer.provide(Layer.succeedContext(context)),
+              ),
+            ).pipe(Effect.orDie);
+            return yield* use(Context.get(built, Queue));
+          }),
+        );
+      const withDoorQueue = <A, E, R>(use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>) =>
+        withQueue(UNNAMED, doorEnv, use);
+
+      /** The App's client as last built, kept while App and installation stay, for its tokens. */
+      let client:
+        | {
+            readonly key: string;
+            readonly github: GitHub["Service"];
+            readonly scope: Scope.Closeable;
+          }
+        | undefined;
+      const gitHubFor = (app: AppNow, installationId: number) =>
+        Effect.gen(function* () {
+          const key = `${installationId}:${app.creds.id}:${app.creds.pem}`;
+          if (client?.key === key) return client.github;
+          const scope = Scope.makeUnsafe();
+          const github = yield* Scope.provide(appGitHub(app, installationId), scope).pipe(
+            Effect.tapError(() => Scope.close(scope, Exit.void)),
+          );
+          if (client !== undefined) yield* Scope.close(client.scope, Exit.void);
+          client = { key, github, scope };
+          return github;
+        });
+
+      /** What one alarm runs: the switch, the repository, its queue's due steps. */
+      const runAlarm = Effect.gen(function* () {
+        yield* store.transaction(
+          Effect.gen(function* () {
+            if (Option.isNone(yield* store.meta(QUEUE_KEY))) return;
+            const ticks = Option.getOrElse(number(yield* store.meta(TICKS)), () => 0);
+            // Counted for the dev routes only, at least once.
+            yield* store.setMeta(TICKS, String(ticks + 1));
+          }),
+        );
+        if (!on) return { kind: "idle", why: "the switch is off" } as const;
+        const repoId = number(yield* store.meta(REPO_ID));
+        if (Option.isNone(repoId)) return { kind: "idle", why: "it holds no repository" } as const;
+        const record = yield* (yield* Workspaces).liveRepo(repoId.value);
+        if (Option.isNone(record)) {
+          return { kind: "idle", why: "no workspace has its repository" } as const;
+        }
+        if (!isOn(record.value)) return { kind: "idle", why: "its queue is off" } as const;
+        const held = {
+          repo: record.value.repo,
+          repoId: repoId.value,
+          installationId: record.value.installationId,
+        };
+        const app = yield* Effect.result(readApp);
+        if (Result.isFailure(app)) {
+          return {
+            kind: "failed",
+            failure: app.failure.failure,
+            detail: app.failure.reason,
+          } as const;
+        }
+        const github = yield* Effect.result(gitHubFor(app.success, held.installationId));
+        if (Result.isFailure(github)) {
+          return {
+            kind: "failed",
+            failure: github.failure.failure,
+            detail: github.failure.reason,
+          } as const;
+        }
+        const given = {
+          github: github.success,
+          webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
+          billing: yield* billingOn,
+        };
+        return yield* withQueue(held.repo, queueEnv(held, given).pipe(Layer.provide(world)), (q) =>
+          ranAlarm(q).pipe(
+            Effect.provideService(RequestCount, { count: 0, limit: GITHUB_REQUESTS_PER_ALARM }),
+          ),
+        );
+      }).pipe(Effect.provide(world));
+
+      /**
+       * The platform's alarm: what it ran, then the next alarm, set in one transaction with what
+       * the repo's failures say. Whatever happened, the next is no sooner than `alarmAfter` allows.
+       */
+      const alarm = Semaphore.withPermit(
+        alarmLock,
+        Effect.gen(function* () {
+          const exit = yield* Effect.exit(runAlarm);
+          // What failed outside the steps: the workspace's records, read first, or a defect.
+          const ran: Ran = Exit.isSuccess(exit)
+            ? exit.value
+            : {
+                kind: "failed",
+                failure: Option.exists(
+                  Cause.findErrorOption(exit.cause),
+                  (e) => (e as { _tag?: unknown })._tag === "StoreError",
+                )
+                  ? "store"
+                  : "unrecorded",
+                detail: detail(exit.cause),
+              };
+          const now = yield* Clock.currentTimeMillis;
+          const failing = yield* store.transaction(
+            Effect.gen(function* () {
+              const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
+              const next = alarmAfter(now, ran, was);
+              if (Option.isSome(next.failing)) {
+                yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
+              } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
+              // A pending alarm at or before now is this one's own: only a later one stands.
+              const pending = yield* alarms.get;
+              const at = keepEarlier(next.at, pending !== null && pending > now ? pending : null);
+              if (at !== null && at !== pending) yield* alarms.set(at);
+              return next.failing;
+            }),
+          );
+          if (ran.kind === "failed" && Option.isSome(failing)) {
+            const log = failing.value.count >= FAILING_AFTER ? Effect.logError : Effect.logWarning;
+            yield* log(
+              failing.value.count >= FAILING_AFTER
+                ? "a repo's queue keeps failing"
+                : "a repo's queue alarm failed",
+            ).pipe(
+              Effect.annotateLogs({
+                ...failing.value,
+                detail: ran.detail,
+              }),
+            );
+          }
+          return ran;
+        }),
+      );
+
       const number = (o: Option.Option<string>) => Option.map(o, Number);
       const read = (key: string) =>
         Effect.gen(function* () {
           const wokeAt = number(yield* store.meta(WOKE_AT));
           const ticks = number(yield* store.meta(TICKS));
+          const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
           return {
             key: Option.getOrElse(yield* store.meta(QUEUE_KEY), () => key),
             wokeAt: Option.getOrNull(wokeAt),
             ticks: Option.getOrElse(ticks, () => 0),
+            failing: Option.getOrNull(failing),
           };
         });
+      /** Refused on a deployment: what only the dev routes ask. */
+      const devOnly = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        dev ? effect : Effect.fail(new Store.StoreError({ message: "the dev routes are off" }));
 
       return {
         // One transaction each: the rows and the alarm commit together or not at all, and no
         // other call lands between them (it closes the input gate), so the state returned is
         // the state stored.
         wake: (key: string) =>
-          store.transaction(
-            Effect.gen(function* () {
-              const now = yield* Clock.currentTimeMillis;
-              yield* store.setMeta(QUEUE_KEY, key);
-              yield* store.setMeta(WOKE_AT, String(now));
-              const pending = yield* alarms.get;
-              const alarmAt = nextAlarm(pending, now + TICK_AFTER_MS);
-              if (alarmAt !== pending) yield* alarms.set(alarmAt);
-              return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
-            }),
+          devOnly(
+            store.transaction(
+              Effect.gen(function* () {
+                const now = yield* Clock.currentTimeMillis;
+                yield* store.setMeta(QUEUE_KEY, key);
+                yield* store.setMeta(WOKE_AT, String(now));
+                const pending = yield* alarms.get;
+                const alarmAt = nextAlarm(pending, now + TICK_AFTER_MS);
+                if (alarmAt !== pending) yield* alarms.set(alarmAt);
+                return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
+              }),
+            ),
           ),
         status: (key: string) =>
           store.transaction(
@@ -79,21 +325,81 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               return { ...(yield* read(key)), alarmAt } satisfies RepoQueueState;
             }),
           ),
-        /** A webhook delivery's message, as `QueueDoor` sends it: `Delivery.deliver`. */
-        deliver: (message: unknown) => provideStore(deliver(store, alarms, message)),
-        /** What the door's messages left here. Read only; the dev route serves it. */
-        door: () => provideStore(store.transaction(view(alarms))),
-        alarm: () =>
+        /**
+         * A webhook delivery's message, as `QueueDoor` sends it: `Delivery.deliver`. Its facts and
+         * the alarm they call for commit together; a delivery applied already sets the alarm too,
+         * so one a crash cut short between the two is whole once GitHub sends it again.
+         */
+        deliver: (message: unknown) =>
+          withDoorQueue((queue) =>
+            provideStore(
+              deliver(
+                store,
+                alarms,
+                message,
+                (m) => handOver(queue, m),
+                Effect.gen(function* () {
+                  const next = yield* queue.nextAlarm;
+                  const pending = yield* alarms.get;
+                  const at = alarmFor(on, next, pending);
+                  if (at !== null && at !== pending) yield* alarms.set(at);
+                }),
+              ),
+            ),
+          ).pipe(
+            Effect.tapCause((cause) =>
+              Effect.logError(`a delivery failed in its object: ${Cause.pretty(cause)}`),
+            ),
+          ),
+        /**
+         * The queue of repository `repoId` starts, the switch on, if it has no alarm yet: at
+         * cutover, what was recorded while the switch was off, or a repo no delivery reached.
+         */
+        start: (repoId: number, delayMs: number) =>
+          on
+            ? withDoorQueue((queue) =>
+                store.transaction(
+                  Effect.gen(function* () {
+                    const held = yield* store.meta(REPO_ID);
+                    if (Option.isSome(held) && held.value !== String(repoId)) {
+                      return "refused" satisfies Started;
+                    }
+                    if (Option.isNone(held)) yield* store.setMeta(REPO_ID, String(repoId));
+                    const pending = yield* alarms.get;
+                    if (pending !== null) return "armed" satisfies Started;
+                    if (Option.isNone(yield* queue.nextAlarm)) yield* queue.wake;
+                    const now = yield* Clock.currentTimeMillis;
+                    yield* alarms.set(now + Math.max(0, delayMs));
+                    return "started" satisfies Started;
+                  }),
+                ),
+              )
+            : Effect.succeed("off" satisfies Started),
+        /**
+         * Where the start run stopped, kept in an object of its own (`START_OBJECT`): refused by a
+         * repo's object, which a delivery or a start named.
+         */
+        startCursor: () =>
           store.transaction(
             Effect.gen(function* () {
-              if (Option.isNone(yield* store.meta(QUEUE_KEY))) return;
-              const ticks = Option.getOrElse(number(yield* store.meta(TICKS)), () => 0);
-              // Cloudflare delivers an alarm at least once: a crash between this commit and the
-              // alarm's acknowledgement counts a tick twice. Fine for this skeleton; real queue
-              // work must be idempotent instead (an effect key), never a bare counter.
-              yield* store.setMeta(TICKS, String(ticks + 1));
+              if (Option.isSome(yield* store.meta(REPO_ID))) {
+                return yield* new Store.StoreError({ message: "a repo's object keeps no cursor" });
+              }
+              return Option.getOrNull(yield* store.meta(START_CURSOR));
             }),
           ),
+        setStartCursor: (cursor: string) =>
+          store.transaction(
+            Effect.gen(function* () {
+              if (Option.isSome(yield* store.meta(REPO_ID))) {
+                return yield* new Store.StoreError({ message: "a repo's object keeps no cursor" });
+              }
+              yield* store.setMeta(START_CURSOR, cursor);
+            }),
+          ),
+        /** What the door's messages left here. Read only; the dev route serves it. */
+        door: () => devOnly(provideStore(store.transaction(view(alarms)))),
+        alarm: () => Effect.asVoid(alarm),
         /** The store probe and the alarm's checks. Refused unless `mayProbe` allows it. */
         probe: () =>
           Effect.gen(function* () {
@@ -111,5 +417,5 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         return Effect.provide(effect, context);
       }
     }).pipe(Effect.orDie);
-  }),
+  }).pipe(Effect.provide(Cloudflare.D1.QueryDatabaseBinding)),
 ) {}

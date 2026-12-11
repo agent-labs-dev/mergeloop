@@ -17,6 +17,8 @@
 //   the App's credentials 1: 156.
 // - sweep: its `RUN_BUDGET` 100 to GitHub, 48 to D1, its hold and release 2, the webhook secret
 //   and the App's credentials 2: 152.
+// - start: `START_BUDGET` 400 to the repos' objects, its cursor's object 2, and a page or two
+//   of D1.
 // - a delivery: the secret 1, its object 1, its asks 1 (`MAX_ASKS` a statement; a delivery asks
 //   for one), then the drain after it, 501: 504. At most one such drain runs in an isolate at a
 //   time, and none for a delivery its object had applied already.
@@ -33,7 +35,7 @@ import { App, Hooks, Installations, User } from "@mergeloop/github";
 import { syncSeats } from "@mergeloop/handlers";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { sweep } from "@mergeloop/webhooks";
-import { Redeliveries } from "@mergeloop/workspace";
+import { Redeliveries, type RepoCursor, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import type * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -43,6 +45,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { queueSwitchAtRuntime } from "./Hosted.ts";
+import { RepoQueues } from "./RepoQueues.ts";
 
 /** A run could not start as the App: its credentials did not read, or its key did not import. */
 export class AppUnavailable extends Data.TaggedError("AppUnavailable")<{
@@ -190,6 +194,85 @@ export const once = <R>(
     ),
   );
 
+/** At most the repos' objects one start run asks: each a subrequest. */
+export const START_BUDGET = 400;
+/** At most the repos of one installation a run asks: each first alarm mints that App a token. */
+export const START_PER_INSTALLATION = 100;
+/** How often the start run comes: its cron's interval. */
+export const START_EVERY_MS = 10 * 60_000;
+/** How far apart one installation's first alarms come: its starts spread over the interval. */
+export const START_SPACING_MS = START_EVERY_MS / START_PER_INSTALLATION;
+
+/** A place in `reposOn`'s order, as the start run keeps it: none before the first repo. */
+const encodeCursor = (c: RepoCursor) => JSON.stringify([c.installationId, c.name]);
+const decodeCursor = (s: string): Option.Option<RepoCursor> => {
+  if (s === "") return Option.none();
+  const [installationId, name] = JSON.parse(s) as [number, string];
+  return Option.some({ installationId, name });
+};
+
+/**
+ * The queues of the repos that are on, started where one has no alarm (`RepoQueues.start`): at
+ * cutover, what deliveries recorded while the switch was off, and a repo no delivery reached, as
+ * one whose PRs the Rust had queued; after it, a repo whose alarm was lost. With the switch off,
+ * nothing.
+ *
+ * A run reads on from where the last stopped (`startCursor`), in `reposOn`'s order, by
+ * installation then name, and asks at most `START_BUDGET` objects, and at most
+ * `START_PER_INSTALLATION` of one installation: there it stops, for the next run to go on. Each
+ * of one installation's first alarms comes `START_SPACING_MS` after the one before, so an
+ * installation's App mints at most ten tokens a minute for them, far under GitHub's secondary
+ * limits. Past the last repo, the next run starts again from the first.
+ */
+export const startQueues = Effect.gen(function* () {
+  if (!(yield* queueSwitchAtRuntime)) return { off: true } as const;
+  const workspaces = yield* Workspaces;
+  const queues = yield* RepoQueues;
+  let after = decodeCursor(yield* queues.startCursor);
+  const asked: Array<readonly [number, number]> = [];
+  const perInstallation = new Map<number, number>();
+  let full = false;
+  while (!full && asked.length < START_BUDGET) {
+    const page = yield* workspaces.reposOn(START_BUDGET, after);
+    for (const r of page.rows) {
+      const n = perInstallation.get(r.installationId) ?? 0;
+      if (asked.length >= START_BUDGET || n >= START_PER_INSTALLATION) {
+        full = true;
+        break;
+      }
+      perInstallation.set(r.installationId, n + 1);
+      asked.push([r.repoId, n * START_SPACING_MS]);
+      after = Option.some({ installationId: r.installationId, name: r.repo.toString() });
+    }
+    if (Option.isNone(page.next)) {
+      // The end of the list: the next run starts again from the first repo.
+      if (!full) after = Option.none();
+      break;
+    }
+  }
+  const counts = { started: 0, armed: 0, refused: 0, off: 0, failed: 0 };
+  yield* Effect.forEach(
+    asked,
+    ([id, delayMs]) =>
+      queues.start(id, delayMs).pipe(
+        Effect.match({
+          onFailure: () => void counts.failed++,
+          onSuccess: (started) => void counts[started]++,
+        }),
+      ),
+    { concurrency: 8, discard: true },
+  );
+  yield* queues.setStartCursor(Option.match(after, { onNone: () => "", onSome: encodeCursor }));
+  return { asked: asked.length, installations: perInstallation.size, ...counts };
+});
+
+/** The start run: every ten minutes, at minute 3 of each ten. */
+export const START = {
+  cron: "3-59/10 * * * *",
+  limit: Duration.minutes(5),
+  run: startQueues,
+};
+
 /** A run on a schedule: its name in the log, its cron, its limit, and the run. */
 export interface Scheduled<R> {
   readonly name: string;
@@ -219,6 +302,7 @@ export const CRONS = [
   { name: "sweep", ...SWEEP },
   { name: "seats", ...SEATS },
   { name: "prune", ...PRUNE },
+  { name: "start", ...START },
 ] as const;
 
 /**

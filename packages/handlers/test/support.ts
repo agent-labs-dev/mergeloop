@@ -7,10 +7,10 @@ import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
 import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
-import type * as Context from "effect/Context";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpClient, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -32,6 +32,7 @@ import {
   ModelProviders,
   mounted,
   OAuthLive,
+  type Polled,
   ProviderFailed,
   QueueLive,
   QueueWake,
@@ -43,6 +44,7 @@ import {
   WebhooksLive,
 } from "../src/index.ts";
 import { FakeGitHub, type RepoSeed } from "./fakeGitHub.ts";
+import { FakeProviders } from "./fakeProviders.ts";
 import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
 export {
@@ -102,6 +104,12 @@ export const LOGIN: ChatGptLogin = {
   hint: "ada@example.com",
 };
 
+/** The grant the fake's sign-in gives once its code is entered. */
+export const GRANT = {
+  code: Redacted.make("ac_PLANTED0service0code0z4"),
+  verifier: Redacted.make("cv_PLANTED0service0verifier0z5"),
+};
+
 /** What the fake provider says, and what it was asked. */
 export interface ProviderScript {
   /** Each key's answer: `valid`, `invalid: why`, or a failure. Default: valid. */
@@ -110,6 +118,7 @@ export interface ProviderScript {
   whileChecking?: () => Effect.Effect<void>;
   start?: () => DeviceLogin | { failed: string };
   poll?: () => "pending" | "done" | { failed: string };
+  exchange?: () => "done" | { failed: string };
 }
 
 export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
@@ -138,15 +147,29 @@ export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
           : Effect.succeed(said);
       }),
       pollChatGpt: () =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<Polled, ProviderFailed> => {
           asked.push("poll");
           const said = script.poll?.() ?? "done";
-          if (said === "pending") return Effect.succeed(Option.none());
-          if (said === "done") return Effect.succeed(Option.some(LOGIN));
+          if (said === "pending")
+            return Effect.succeed({ _tag: "Pending" as const, limited: false });
+          if (said === "done") return Effect.succeed({ _tag: "Entered" as const, grant: GRANT });
           return Effect.fail(new ProviderFailed({ message: said.failed }));
+        }),
+      exchangeChatGpt: () =>
+        Effect.suspend((): Effect.Effect<ChatGptLogin, ProviderFailed> => {
+          asked.push("exchange");
+          const said = script.exchange?.() ?? "done";
+          return said === "done"
+            ? Effect.succeed(LOGIN)
+            : Effect.fail(new ProviderFailed({ message: said.failed }));
         }),
     }),
   );
+
+/** The client `realProviders` calls the providers through: for a fixture that calls them itself. */
+export class ProviderHttp extends Context.Service<ProviderHttp, HttpClient.HttpClient>()(
+  "test/ProviderHttp",
+) {}
 
 /**
  * GitHub, as the Rust tests assume it: `ghp_y`, the walk's token and every session's `ghu_` token
@@ -213,6 +236,11 @@ export interface AppOptions extends Options {
   ) => Context.Service.Shape<typeof Settings>;
   /** The providers, instead of the scripted fake: `ModelProviders.notPorted`, say. */
   readonly modelProviders?: Layer.Layer<ModelProviders>;
+  /**
+   * The real providers, `ModelProviders.layer`, over `FakeProviders` set up so: what the walk
+   * runs. Unset, the scripted fake of the service, as the tests before the port had it.
+   */
+  readonly realProviders?: ConstructorParameters<typeof FakeProviders>[0];
   /** Stripe: by default the Worker's, `Stripe.notPorted`; `Stripe.off`, or a fake. */
   readonly stripe?: Layer.Layer<Stripe>;
   /** The repo `o/r` on GitHub, as it starts: by default, no config file, no skill, no PR. */
@@ -255,7 +283,32 @@ export interface Answer {
 export const app = (options: AppOptions = {}) => {
   const repo = options.repo ?? new FakeGitHub(options.seed);
   const otherwise = options.github ?? github;
-  const w = world({ ...options, github: (call) => repo.serve(call, otherwise) });
+  /** Every call to the vault, by method and secret, in order. */
+  const vaultCalls: Array<string> = [];
+  /** The vault call, counted in `vaultCalls`, at which the Worker stops before making it. */
+  const cut: { vaultAt: number | undefined } = { vaultAt: undefined };
+  const w = world({
+    ...options,
+    github: (call) => repo.serve(call, otherwise),
+    vault: (v) => {
+      const inner = options.vault?.(v) ?? v;
+      return Object.fromEntries(
+        Object.entries(inner).map(([k, f]) => [
+          k,
+          typeof f === "function"
+            ? (...args: Array<unknown>) =>
+                Effect.suspend(() => {
+                  if (cut.vaultAt === vaultCalls.length) {
+                    return Effect.die(new Error("the Worker stopped"));
+                  }
+                  vaultCalls.push(`${k} ${typeof args[1] === "string" ? args[1] : ""}`.trim());
+                  return (f as (...a: Array<unknown>) => Effect.Effect<unknown>)(...args);
+                })
+            : f,
+        ]),
+      ) as typeof inner;
+    },
+  });
   const asked: Array<string> = [];
   /** The PRs the handlers told the queue were relabeled, as `installation repo #n`. */
   const woken: Array<string> = [];
@@ -269,9 +322,22 @@ export const app = (options: AppOptions = {}) => {
     .map((n) => notImplemented(n) as Layer.Layer<never>)
     .reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
   const wrapSettings = options.settings ?? ((s) => s);
+  const providers =
+    options.realProviders === undefined ? undefined : new FakeProviders(options.realProviders);
+  const modelProviders =
+    options.modelProviders ??
+    (providers === undefined
+      ? fakeProviders(options.providers ?? {}, asked)
+      : ModelProviders.layer.pipe(
+          Layer.provide(Layer.succeed(HttpClient.HttpClient, providers.client)),
+        ));
   const services = Layer.mergeAll(
     InstanceDefaults.layer(INSTANCE),
-    options.modelProviders ?? fakeProviders(options.providers ?? {}, asked),
+    modelProviders,
+    Layer.succeed(
+      ProviderHttp,
+      providers?.client ?? HttpClient.make(() => Effect.die("no client")),
+    ),
     options.stripe ?? Stripe.notPorted,
     Layer.effect(
       Settings,
@@ -331,7 +397,7 @@ export const app = (options: AppOptions = {}) => {
         self,
       ),
     );
-  return { ...w, run, asked, fetch, repo, woken, store };
+  return { ...w, run, asked, fetch, repo, woken, store, providers, vaultCalls, cut };
 };
 
 /** A request to the app at `path`. */

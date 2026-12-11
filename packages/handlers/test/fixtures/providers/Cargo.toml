@@ -1,0 +1,20 @@
+# Answers, with the Rust's own code, what MergeLoop sends a model provider and makes of its
+# answer: `check_api_key` (`src/keys.rs`, copied by `extract.ts`) and `ChatGptAuth`'s `start` and
+# `poll`, for each case of `cases.ts`. Not part of the repo's workspace. `regenerate.sh` runs it.
+# Its `Cargo.lock` starts from the workspace's, so reqwest and serde are the versions the Rust
+# runs on.
+[package]
+name = "providers-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mergepatrol-core = { path = "../../../../../crates/core" }
+mergepatrol-resolver = { path = "../../../../../crates/resolver" }
+anyhow = "=1.0.104"
+reqwest = { version = "=0.13.5", features = ["form", "json"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "time", "macros"] }

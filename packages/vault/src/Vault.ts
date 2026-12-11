@@ -54,6 +54,11 @@ export interface SecretRead {
   /** Whether the current (first) master key in the ring opened this row. */
   readonly isCurrent: boolean;
   /**
+   * The row as read, for `deleteIf` and `setWithHintReplacing`: a write since, a re-seal among
+   * them, makes it stale.
+   */
+  readonly version: Uint8Array;
+  /**
    * Present ONLY when the stored row had `keyId === null` or a `keyId` not naming the configured
    * key that opened it. Never present for rows already labelled with any configured key (moving
    * rows between configured keys is `rotateSweep`'s job alone).
@@ -167,6 +172,26 @@ export interface VaultShape {
   ) => Effect.Effect<boolean, SecretRowsError>;
 
   readonly delete: (scope: Scope, name: string) => Effect.Effect<void, SecretRowsError>;
+
+  /** Deletes the secret only while it is the one read as `version`: `true` iff deleted. */
+  readonly deleteIf: (
+    scope: Scope,
+    name: string,
+    version: Uint8Array,
+  ) => Effect.Effect<boolean, SecretRowsError>;
+
+  /**
+   * As `setWithHint`, and deletes the secret `replaced.name` of the same scope, in one atomic
+   * write, only while that one is the one read as `replaced.version`; else nothing changes.
+   * `true` iff it wrote.
+   */
+  readonly setWithHintReplacing: (
+    scope: Scope,
+    name: string,
+    value: string | Redacted.Redacted<string>,
+    hint: string,
+    replaced: { readonly name: string; readonly version: Uint8Array },
+  ) => Effect.Effect<boolean, VaultCryptoError | SecretRowsError>;
 
   /**
    * Re-seals up to `limit` rows in the `secrets` table not yet sealed under the current master key
@@ -321,6 +346,7 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
           value: opened.value,
           keyId: opened.keyId,
           isCurrent: opened.isCurrent,
+          version: new Uint8Array(row.nonce),
           reseal,
         });
       }),
@@ -340,6 +366,13 @@ const makeVault = (keys: MasterKeyRing, rows: SecretRowsShape): VaultShape => {
       }),
 
     delete: (scope, name) => rows.delete(scope, name),
+
+    deleteIf: (scope, name, version) => rows.deleteIf(scope, name, version),
+
+    setWithHintReplacing: (scope, name, value, hint, replaced) =>
+      Effect.flatMap(sealedRow(scope, name, value, hint), (row) =>
+        rows.putReplacing(row, { name: replaced.name, expectedNonce: replaced.version }),
+      ),
 
     rotateSweep: (limit, after) =>
       Effect.gen(function* () {

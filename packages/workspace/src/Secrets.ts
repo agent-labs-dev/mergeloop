@@ -118,6 +118,37 @@ export const layer = Layer.effect(
             Effect.mapError(fail("delete secret")),
           );
         }),
+      // One statement, on the nonce read: of two racers, or a write since, one deletes.
+      deleteIf: (scope, name, expectedNonce) =>
+        Effect.gen(function* () {
+          const key = yield* keyOf(scope);
+          const rows = yield* sql<{ name: string }>`DELETE FROM secrets
+            WHERE scope = ${key} AND name = ${name} AND nonce = ${expectedNonce}
+            RETURNING name`.pipe(Effect.mapError(fail("delete secret if unchanged")));
+          return rows.length === 1;
+        }),
+      // One statement: the row read becomes the row written, so of two racers, or a write since,
+      // one changes it. With the two names one, a compare-and-swap of that row; with them two,
+      // `OR REPLACE` removes a row of the written name first, so it is written over.
+      putReplacing: (row, replaced) =>
+        Effect.gen(function* () {
+          const key = yield* keyOf(row.scope);
+          const now = yield* Clock.currentTimeMillis;
+          yield* recordFits("secrets", {
+            scope: key,
+            name: row.name,
+            nonce: row.nonce,
+            ciphertext: row.ciphertext,
+            hint: row.hint,
+            key_id: row.keyId,
+          }).pipe(Effect.mapError(fail("secret too large")));
+          const rows = yield* sql<{ name: string }>`UPDATE OR REPLACE secrets
+            SET name = ${row.name}, nonce = ${row.nonce}, ciphertext = ${row.ciphertext},
+              hint = ${row.hint}, key_id = ${row.keyId}, updated_at = ${now}
+            WHERE scope = ${key} AND name = ${replaced.name} AND nonce = ${replaced.expectedNonce}
+            RETURNING name`.pipe(Effect.mapError(fail("save secret in place of another")));
+          return rows.length === 1;
+        }),
       // A compare-and-swap on the nonce, which every seal draws afresh. The row keeps its hint
       // and `updated_at`; its size is checked with its hint at the hint's cap. A row too large
       // fails: `false` is only "another write changed it".

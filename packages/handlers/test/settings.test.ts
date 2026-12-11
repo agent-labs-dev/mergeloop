@@ -82,6 +82,16 @@ const world = (options: AppOptions = {}) => {
         Effect.sync(() => writes.push(`delete ${n}`)),
         v.delete(s, n),
       ),
+    deleteIf: (s, n, version) =>
+      Effect.andThen(
+        Effect.sync(() => writes.push(`delete ${n} as read`)),
+        v.deleteIf(s, n, version),
+      ),
+    setWithHintReplacing: (s, n, x, h, replaced) =>
+      Effect.andThen(
+        Effect.sync(() => writes.push(`set ${n} in place of ${replaced.name}`)),
+        v.setWithHintReplacing(s, n, x, h, replaced),
+      ),
   });
   const a = app({
     vault: options.vault ? (v) => countVault(options.vault?.(v) ?? v) : countVault,
@@ -193,7 +203,7 @@ describe("the settings refusals, as the Rust's", () => {
   );
 
   it.effect(
-    "a poll with no sign-in under way is 409; a poll OpenAI refuses ends the sign-in, 422",
+    "a poll with no sign-in under way is 409; a poll OpenAI refuses ends the sign-in, kept as expired, 422",
     () => {
       const { a, writes, run } = world({
         providers: { poll: () => ({ failed: "the code expired" }) },
@@ -208,8 +218,13 @@ describe("the settings refusals, as the Rust's", () => {
           yield* call(a, "POST", "/api/w/1/settings/chatgpt");
           const refused = yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll");
           expect([refused.status, refused.text]).toEqual([422, "the code expired"]);
-          expect(writes).toEqual([`set ${CHATGPT_DEVICE_LOGIN}`, `delete ${CHATGPT_DEVICE_LOGIN}`]);
-          expect(yield* status(1, CHATGPT_DEVICE_LOGIN)).toEqual(Option.none());
+          expect(writes).toEqual([
+            `set ${CHATGPT_DEVICE_LOGIN}`,
+            `set ${CHATGPT_DEVICE_LOGIN} in place of ${CHATGPT_DEVICE_LOGIN}`,
+          ]);
+          expect(Option.isSome(yield* status(1, CHATGPT_DEVICE_LOGIN))).toBe(true);
+          const view = yield* call(a, "GET", "/api/w/1/settings");
+          expect(JSON.parse(view.text).chatgpt.sign_in).toBeNull();
         }),
       );
     },
@@ -469,52 +484,56 @@ describe("a write is one store call, repeatable", () => {
     },
   );
 
-  it.effect("the two writes of a poll and of a removal, as their handlers say", () => {
+  it.effect("the one write of a poll and the two of a removal, as their handlers say", () => {
     const { a, writes, run } = world();
     return run(
       Effect.gen(function* () {
         yield* call(a, "POST", "/api/w/1/settings/chatgpt");
         writes.length = 0;
         expect((yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll")).status).toBe(200);
-        expect(writes).toEqual([`set ${CHATGPT_LOGIN}`, `delete ${CHATGPT_DEVICE_LOGIN}`]);
+        expect(writes).toEqual([`set ${CHATGPT_LOGIN} in place of ${CHATGPT_DEVICE_LOGIN}`]);
         writes.length = 0;
         const removed = yield* call(a, "DELETE", "/api/w/1/settings/chatgpt");
-        expect(writes).toEqual([`delete ${CHATGPT_LOGIN}`, `delete ${CHATGPT_DEVICE_LOGIN}`]);
+        expect(writes).toEqual([`delete ${CHATGPT_DEVICE_LOGIN}`, `delete ${CHATGPT_LOGIN}`]);
         expect((yield* call(a, "DELETE", "/api/w/1/settings/chatgpt")).text).toBe(removed.text);
       }),
     );
   });
 
-  it.effect("a poll cut between its writes keeps the login; the next poll ends the sign-in", () => {
-    let cut = true;
-    let polls = 0;
-    const { a, run } = world({
-      // OpenAI gives the login once; the used code is refused after.
-      providers: { poll: () => (++polls === 1 ? "done" : { failed: "the code was used" }) },
-      vault: (v) => ({
-        ...v,
-        delete: (s, n) =>
-          n === CHATGPT_DEVICE_LOGIN && cut
-            ? // The request ends here, its first write done: as a cut Worker leaves it.
-              Effect.fail(new SecretRowsError({ message: "cut", cause: "cut" }))
-            : v.delete(s, n),
-      }),
-    });
-    return run(
-      Effect.gen(function* () {
-        yield* call(a, "POST", "/api/w/1/settings/chatgpt");
-        expect((yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll")).status).toBe(500);
-        expect(Option.isSome(yield* status(1, CHATGPT_LOGIN))).toBe(true);
-        expect(Option.isSome(yield* status(1, CHATGPT_DEVICE_LOGIN))).toBe(true);
-        cut = false;
-        const next = yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll");
-        expect([next.status, next.text]).toEqual([422, "the code was used"]);
-        const view = JSON.parse((yield* call(a, "GET", "/api/w/1/settings")).text).chatgpt;
-        expect(view.sign_in).toBeNull();
-        expect(view.login.hint).toBe("ada@example.com");
-      }),
-    );
-  });
+  it.effect(
+    "a poll whose one write fails stores nothing; the next poll's spent code ends it",
+    () => {
+      let cut = true;
+      let exchanges = 0;
+      const { a, run } = world({
+        // OpenAI gives the login once; the used code is refused after.
+        providers: {
+          exchange: () => (++exchanges === 1 ? "done" : { failed: "the code was used" }),
+        },
+        vault: (v) => ({
+          ...v,
+          setWithHintReplacing: (s, n, x, h, replaced) =>
+            cut
+              ? // The request ends here, the tokens issued: as a cut Worker leaves it.
+                Effect.fail(new SecretRowsError({ message: "cut", cause: "cut" }))
+              : v.setWithHintReplacing(s, n, x, h, replaced),
+        }),
+      });
+      return run(
+        Effect.gen(function* () {
+          yield* call(a, "POST", "/api/w/1/settings/chatgpt");
+          expect((yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll")).status).toBe(500);
+          expect(yield* status(1, CHATGPT_LOGIN)).toEqual(Option.none());
+          expect(Option.isSome(yield* status(1, CHATGPT_DEVICE_LOGIN))).toBe(true);
+          cut = false;
+          const next = yield* call(a, "POST", "/api/w/1/settings/chatgpt/poll");
+          expect([next.status, next.text]).toEqual([422, "the code was used"]);
+          const view = JSON.parse((yield* call(a, "GET", "/api/w/1/settings")).text).chatgpt;
+          expect(view).toEqual({ login: null, sign_in: null });
+        }),
+      );
+    },
+  );
 });
 
 describe("the providers, not ported", () => {

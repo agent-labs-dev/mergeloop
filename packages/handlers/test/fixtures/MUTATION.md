@@ -518,3 +518,249 @@ which the check guarantees are the same.
 | I11 | handlers: repoGitHub.ts   | GitHub's word in the 409                 | guards: a push GitHub refuses ... not in its words; walk                                           |
 | I12 | handlers: repoSettings.ts | the skill's step named as the settings'  | walk: "settings.updateRepo/skillFails"                                                             |
 | I13 | handlers: repos.ts        | the asked name written                   | **survived**; repos: set_repo writes a renamed repo's row under the name GitHub gives it now       |
+
+## The model providers: the key check and ChatGPT's device sign-in
+
+`/tmp/providers-author/mutate.py`: each mutant alone, `vitest run --bail 1` over
+`providers.test.ts`, `providerRoutes.test.ts`, `walk.test.ts`, `fixtures.test.ts`,
+`settings.test.ts` and `rust.test.ts`, the first failing test named, the source restored.
+
+61 mutants: 58 killed, 2 equivalent (below), 1 control. The first run left 11 survivors besides
+the control. Each was a missing test until shown otherwise, and nine got one and were killed on the
+rerun: P24, W15, W16 and W17 (new Rust fixture cases), W1, W2 and W7 (`providers.test.ts`), S3
+(`beforeAnswer` on the fake: another tab's login lands before this tab's exchange is refused), and
+S4 (a poll at the very second the code expires, still within the interval). S4 first looked
+equivalent, since the provider checks expiry too, but a pending poll two seconds before expiry puts
+the next ask past it, and the mutant answered the view there. Two mutants were redone before the
+rerun: P27's pattern had stopped matching, and S9's first form was a syntax error, so its kill
+proved nothing; it is now `Effect.interruptible(`.
+
+| ID  | File            | Mutant                                       | Killed by                                                                                                               |
+| --- | --------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| P1  | Providers.ts    | Anthropic's check without ?limit=1           | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| P2  | Providers.ts    | another anthropic-version                    | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| P3  | Providers.ts    | OpenAI's key as x-api-key                    | providers: 1. the same requests as the Rust's > check openai: taken                                                     |
+| P4  | Providers.ts    | only 200 takes a key                         | providers: 1. the same requests as the Rust's > check anthropic: taken, any body                                        |
+| P5  | Providers.ts    | a 403 is no refusal                          | providers: 1. the same requests as the Rust's > check anthropic: refused 403                                            |
+| P6  | Providers.ts    | the key's message not cut                    | providers: 1. the same requests as the Rust's > check openai: refused, the message echoing the key                      |
+| P7  | Providers.ts    | another word for no message                  | providers: 1. the same requests as the Rust's > check anthropic: refused, no JSON                                       |
+| P8  | Providers.ts    | any key sent                                 | providers: 3. the provider down is not the provider saying no > a 401 and a 403 are the provider saying no; a key no …  |
+| P9  | Providers.ts    | another default interval                     | providers: 1. the same requests as the Rust's > start: no interval                                                      |
+| P10 | Providers.ts    | the interval not trimmed                     | providers: 1. the same requests as the Rust's > start: usercode, padded interval                                        |
+| P11 | Providers.ts    | both codes taken                             | providers: 1. the same requests as the Rust's > start: both codes                                                       |
+| P12 | Providers.ts    | a code a second shorter                      | providers: 1. the same requests as the Rust's > start: a code                                                           |
+| P13 | Providers.ts    | expired a second late                        | providers: 5. polling is bounded and honest about time > an expired sign-in is told so, and nothing is asked            |
+| P14 | Providers.ts    | a 404 not pending                            | providers: 1. the same requests as the Rust's > poll: pending 404                                                       |
+| P15 | Providers.ts    | a 429 no slow-down                           | providers: 1. the same requests as the Rust's > poll: limited 429                                                       |
+| P16 | Providers.ts    | the code's 5xx ends the sign-in              | providers: 4. a poll says whether OpenAI decided anything > the code's poll down: transient { modes: [Object] }         |
+| P17 | Providers.ts    | the exchange's 429 ends the sign-in          | providers: 4. a poll says whether OpenAI decided anything > the exchange limited: transient { signIn: 'entered', …(1) } |
+| P18 | Providers.ts    | another redirect_uri                         | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P19 | Providers.ts    | the exchange's code not cut                  | providers: 1. the same requests as the Rust's > poll: token refused, echoing the grant                                  |
+| P20 | Providers.ts    | the account from the access token first      | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P21 | Providers.ts    | no email as empty                            | providers: 1. the same requests as the Rust's > poll: done, no ID token                                                 |
+| P22 | Providers.ts    | the hint the account                         | providers: 1. the same requests as the Rust's > poll: done                                                              |
+| P23 | Providers.ts    | padding not stripped                         | providers: 1. the same requests as the Rust's > poll: access token's payload padded                                     |
+| P24 | Providers.ts    | a refresh token of another type let through  | providers: 1. the same requests as the Rust's > poll: refresh token not a string                                        |
+| P25 | Providers.ts    | a timeout not said                           | providers: 3. the provider down is not the provider saying no > no answer in 15 seconds: a failure, never `Invalid`     |
+| P26 | Providers.ts    | a bad ID token passed over                   | providers: 1. the same requests as the Rust's > poll: id token not a JWT                                                |
+| P27 | Providers.ts    | unreached is a refusal                       | providers: 4. a poll says whether OpenAI decided anything > the code's poll lost: transient { modes: [Object] }         |
+| W1  | providerWire.ts | no host check                                | providers: 9. only the hosts it must > a request off the list dies before the client sees it                            |
+| W2  | providerWire.ts | fetch follows redirects                      | providers: 9. only the hosts it must > fetch is told never to follow a redirect                                         |
+| W3  | providerWire.ts | trace headers sent                           | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| W4  | providerWire.ts | headers in spans                             | providers: 2. a key or token never leaves > no span holds a key, a device's id or a token, whatever headers tracing a…  |
+| W5  | providerWire.ts | a 30s timeout                                | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| W6  | providerWire.ts | no cap on the body                           | providers: 3. the provider down is not the provider saying no > a body past the cap reads as one that does not parse    |
+| W7  | providerWire.ts | a body not UTF-8 read anyway                 | providers: 3. the provider down is not the provider saying no > a body not UTF-8 reads as one that does not parse       |
+| W8  | providerWire.ts | JSON keys unsorted                           | **equivalent** (below)                                                                                                  |
+| W9  | providerWire.ts | no accept header                             | providers: 1. the same requests as the Rust's > check anthropic: taken                                                  |
+| W10 | providerWire.ts | an unknown status unnamed                    | providers: 1. the same requests as the Rust's > check anthropic: 599                                                    |
+| W11 | providerWire.ts | runs of 7 cut                                | providers: 2. a key or token never leaves > a cut leaves no six characters of a secret, and keeps the message within …  |
+| W12 | providerWire.ts | the message not cut to length                | providers: 2. a key or token never leaves > a cut leaves no six characters of a secret, and keeps the message within …  |
+| W13 | providerWire.ts | no plus in a u64                             | providers: 1. the same requests as the Rust's > start: interval with a plus                                             |
+| W14 | providerWire.ts | no u64 bound                                 | providers: 1. the same requests as the Rust's > start: interval past u64                                                |
+| W15 | providerWire.ts | base64 not canonical                         | providers: 1. the same requests as the Rust's > poll: access token's last symbol with bits past its bytes               |
+| W16 | providerWire.ts | JavaScript's trim                            | providers: 1. the same requests as the Rust's > start: interval after a next-line                                       |
+| W17 | providerWire.ts | as_u64 by value                              | providers: 1. the same requests as the Rust's > poll: expiry written as a fraction                                      |
+| W18 | providerWire.ts | base64 of any alphabet                       | providers: 1. the same requests as the Rust's > poll: access token's payload not base64                                 |
+| W19 | providerWire.ts | a missing field not null                     | **equivalent** (below)                                                                                                  |
+| S1  | settings.ts     | no finished check first                      | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S2  | settings.ts     | a login of the very start not finished       | providerRoutes: 4. the routes that call a provider, cut between any two calls > leave, once sent again, one login or …  |
+| S3  | settings.ts     | no finished check after a refusal            | providerRoutes: 4. two tabs, a client gone > the exchange refused once another tab stored the login: this tab is told…  |
+| S4  | settings.ts     | expired a second late                        | providerRoutes: 5. expiry before the interval > asked at the very second the code expires, within the interval: expired |
+| S5  | settings.ts     | no interval                                  | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S6  | settings.ts     | pending keeps no next ask                    | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S7  | settings.ts     | slow-down keeps the interval                 | providerRoutes: 5. the interval, on the request's one clock > slowed down: the next ask waits the longer interval       |
+| S8  | settings.ts     | down ends the sign-in                        | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S9  | settings.ts     | a client gone stops the exchange             | providerRoutes: 4. two tabs, a client gone > a client gone during the exchange: the tokens OpenAI issued are still st…  |
+| S10 | settings.ts     | the sign-in removed before the login written | settings: a write is one store call, repeatable > the two writes of a poll and of a removal, as their handlers say      |
+| S11 | settings.ts     | the finished sign-in kept                    | settings: a write is one store call, repeatable > the two writes of a poll and of a removal, as their handlers say      |
+| S12 | settings.ts     | an expired sign-in kept                      | walk: the walk > every route answers each kind of caller as the Rust's rule says                                        |
+| S13 | settings.ts     | the interval a second long                   | providerRoutes: 5. the interval, on the request's one clock > pending, then asked again only once the interval has pa…  |
+| S14 | settings.ts     | slow-down's next ask at the old interval     | providerRoutes: 5. the interval, on the request's one clock > slowed down: the next ask waits the longer interval       |
+| C0  | settings.ts     | control: a no-op                             | control: survives by construction                                                                                       |
+
+Equivalent:
+
+- W8 (`withJson` sends keys in the order given, not sorted): both callers build their bodies with
+  keys already in order (`client_id`; `device_auth_id`, `user_code`), so every byte sent is the
+  same. The sort stays because serde_json without `preserve_order` sorts, and a new body must too.
+- W19 (`at` without its early `return null` for an absent key): the next step's object check
+  returns `null` for `undefined`, and the last step's `cur ?? null` does, so every path gives
+  `null` either way.
+
+## The model providers, round 2: a sign-in finished by its own code, written over what it read
+
+41 mutants (`/tmp/providers-author-r2/mutate2.py`), each alone, against the handlers suites that
+guard the change (`providers`, `signIn`, `settings`, `providerRoutes`, `rust`, `walk`, `fixtures`),
+and the vault's and the workspace's suites for the vault's two new writes. 36 killed at once, 4
+survived, and the control C0 survived by construction.
+
+| id  | file            | mutant                                          | killed by                                                                                            |
+| --- | --------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| R1  | providerWire.ts | any scheme on the list                          | providers: 9. only the hosts it must > plain http is off the list                                    |
+| R2  | providerWire.ts | a user in the URL let through                   | providers: 9. only the hosts it must > a user alone is off the list                                  |
+| R3  | providerWire.ts | a password in the URL let through               | providers: 9. only the hosts it must > a password alone is off the list (added)                      |
+| R4  | providerWire.ts | any port                                        | providers: 9. only the hosts it must > another port is off the list                                  |
+| R5  | providerWire.ts | a trailing dot let through                      | providers: 9. only the hosts it must > a trailing dot is off the list                                |
+| R6  | providerWire.ts | a malformed URL throws                          | providers: 9. only the hosts it must > not a URL is off the list                                     |
+| R7  | providerWire.ts | a span of each request                          | providers: 1. the same requests as the Rust's > check anthropic: taken                               |
+| R8  | providerWire.ts | a byte-order mark dropped                       | providers: 1. the same requests as the Rust's > start: a byte-order mark before the answer           |
+| R9  | providerWire.ts | an interval past 2^53 - 1 read                  | providers: 1. the same requests as the Rust's > start: interval u64's most                           |
+| R10 | providerWire.ts | any code passed on                              | providers: 1. the same requests as the Rust's > poll: token refused, echoing the grant               |
+| R11 | providerWire.ts | no code passed on                               | providers: 1. the same requests as the Rust's > check anthropic: refused, as Anthropic answers       |
+| R12 | Providers.ts    | an expiry past 2^53 - 1 read                    | providers: 1. the same requests as the Rust's > poll: expiry 2^53                                    |
+| R13 | Providers.ts    | base64 of a lone symbol's length                | providers: 1. the same requests as the Rust's > poll: access token's payload a lone symbol long      |
+| R14 | Providers.ts    | no key length cap                               | providers: 3. > a key no provider issues is refused unsent                                           |
+| R15 | Providers.ts    | control characters in a key                     | providers: 3. > a key no provider issues is refused unsent                                           |
+| R16 | Providers.ts    | Anthropic's error type not read                 | providers: 1. the same requests as the Rust's > check anthropic: refused, as Anthropic answers       |
+| R17 | Providers.ts    | no interval floor                               | providers: 1. the same requests as the Rust's > start: interval zero                                 |
+| R18 | Providers.ts    | no interval ceiling                             | providers: 1. the same requests as the Rust's > start: interval 61                                   |
+| R19 | Providers.ts    | a 429 to the poll ends the sign-in              | providers: 1. the same requests as the Rust's > poll: limited 429                                    |
+| R20 | Providers.ts    | the exchange's 429 ends the sign-in             | providers: 4. a poll says whether OpenAI decided anything > the exchange limited: transient          |
+| R21 | Providers.ts    | an id token not a string let through            | providers: 1. the same requests as the Rust's > poll: id token not a string                          |
+| R22 | Providers.ts    | a request off the list transient                | **removed** (below)                                                                                  |
+| R23 | settings.ts     | the poll removes whatever sign-in is there      | settings: the settings refusals, as the Rust's > a poll OpenAI refuses ends the sign-in              |
+| R24 | settings.ts     | the login written whatever is there             | signIn: a poll changes or removes only the sign-in it read > exchanged while another tab signed out  |
+| R25 | settings.ts     | a client gone does not stop the first ask       | signIn: a client gone stops all but the exchange and its write > gone while OpenAI has yet to answer |
+| R26 | settings.ts     | a client gone stops the exchange                | providerRoutes: 4. two tabs, a client gone > a client gone during the exchange                       |
+| R27 | settings.ts     | any stored page linked                          | signIn: what a stored sign-in says > a page off OpenAI's sign-in is not linked                       |
+| R28 | settings.ts     | a lookalike host linked                         | signIn: what a stored sign-in says > a page off OpenAI's sign-in is not linked                       |
+| R29 | settings.ts     | the device's id as its hint                     | signIn: what a stored sign-in says > a started sign-in's hint is its code                            |
+| R30 | settings.ts     | the parse error quoting the row                 | **equivalent** (below)                                                                               |
+| R31 | settings.ts     | a sign-in gone by the write: answered as stored | signIn: a poll changes or removes only the sign-in it read > exchanged while another tab signed out  |
+| R32 | settings.ts     | no log of a login added                         | signIn: what a stored sign-in says > a login stored is logged, without its tokens                    |
+| R33 | settings.ts     | expired a second late                           | **removed** (below)                                                                                  |
+| R34 | settings.ts     | OpenAI down ends the sign-in                    | fixtures: the caller walk, with auth's port swapped > rejects a port that does nothing               |
+| R35 | vault memory    | deleteIf of any nonce                           | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R36 | vault memory    | putReplacing of any nonce                       | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R37 | vault memory    | putReplacing keeps the replaced                 | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on the secret as read    |
+| R38 | Secrets.ts (D1) | deleteIf of any nonce                           | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| R39 | Secrets.ts (D1) | putReplacing writes over any nonce              | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| R40 | Secrets.ts (D1) | putReplacing deletes any nonce                  | workspace: SecretRows on the workspace database > deleteIfAndPutReplacingActOnlyOnTheRowRead         |
+| C0  | settings.ts     | control: a no-op                                | control: survives by construction                                                                    |
+
+Survivors:
+
+- R3: the off-list cases had a user and a password, and a user alone, but no password alone. Added.
+- R22: every request is to a fixed host on the list, so no route can meet `send`'s refusal of one
+  off it, and whether `unreached` called it transient was untestable through a route. The special
+  case is removed; `send`'s refusal stays, tested on its own (R1-R6).
+- R33: `pollChatgptLogin` checked expiry, and so does `pollChatGpt` before it asks, as the Rust's
+  `poll` does; the route's check, which the Rust lacks, could not differ in what a route did. It is
+  removed: past expiry, the provider fails unasked, and the route removes the sign-in read, 422.
+- R30 (the review's M37): Effect 4.2.1's `SchemaError` quotes no input, not for JSON that does
+  not parse, a key missing, nor a value of the wrong type; even `JSON.stringify` of the error holds
+  none of it (probed with a planted device id in seven row shapes). The test now plants two shapes,
+  cut short and short of a field, and stays as a tripwire for an Effect that starts quoting.
+
+Wrong implementations, each wrong in one rule this round changed, in `fixtures/ports.ts` and run
+by `fixtures.test.ts` against the sign-in tests of the rule they break:
+
+- `forgetsWhateverIsThere` (`deleteIf` as a plain delete): fails "denied, while another tab
+  started a sign-in: the new one is kept".
+- `signsInWhateverIsThere` (`setWithHintReplacing` as a write and a delete): fails "the code
+  exchanged while another tab signed out" and "the code exchanged while another tab started
+  again".
+- `holdsTheWholePoll` (the first ask uninterruptible too): fails "gone while OpenAI has yet to
+  answer whether the code was entered: stops at once".
+- `storesLoginTwice`, from round 1, now also fails the walk (8 vault calls, past 6).
+
+The review's wrong implementations:
+
+- W2 (redacts the raw key, not its URL-encoded form): no redaction is left to get wrong, since no
+  provider text is passed on. Its analog, the provider's message passed on with the raw key cut
+  out, fails 20 providers tests, among them "a provider that echoes the key, in any case or
+  encoding: none of it is passed on".
+- W8 (a trailing-dot host accepted): R5, killed by "a trailing dot is off the list".
+
+## The model providers, round 3: one meaning for a write in place, and no login lost to a race
+
+39 mutants of this round's change (`/tmp/providers-author-r3/mutate3.py`), each alone, against
+the vault's suite, the workspace's `secretWrites` and `secrets`, and the handlers' sign-in, key and
+route suites, quick ones first with `--bail 1`. All 39 killed; the control C0 survived.
+
+| id  | file            | mutant                                   | killed by                                                                         |
+| --- | --------------- | ---------------------------------------- | --------------------------------------------------------------------------------- |
+| V1  | SecretRows.ts   | memory deleteIf: any scope               | secretWrites: in memory: deleteIf, a scope no row can have                        |
+| V2  | SecretRows.ts   | memory putReplacing: no size check       | secretWrites: in memory: putReplacing, a hint a byte past its cap                 |
+| V3  | SecretRows.ts   | memory: no hint cap                      | secretWrites: in memory: putReplacing, a hint a byte past its cap                 |
+| V4  | SecretRows.ts   | memory putReplacing: any scope           | secretWrites: in memory: putReplacing, a scope no row can have                    |
+| V5  | SecretRows.ts   | memory putReplacing: the replaced kept   | vault: Writes of what was read > deleteIf and setWithHintReplacing act only on …  |
+| V6  | SecretRows.ts   | memory: no row limit                     | secretWrites: in memory: putReplacing, a row past the row limit                   |
+| D1  | Secrets.ts (D1) | putReplacing: any workspace's row        | secrets: deleteIfAndPutReplacingActOnlyOnTheRowRead                               |
+| D2  | Secrets.ts (D1) | `UPDATE` without `OR REPLACE`            | secretWrites: on the workspace database: putReplacing another name, over a row …  |
+| D3  | Secrets.ts (D1) | putReplacing: updated_at not moved       | secretWrites: on the workspace database: putReplacing another name, … as read     |
+| D4  | Secrets.ts (D1) | putReplacing: the hint not written       | secretWrites: on the workspace database: putReplacing another name, … as read     |
+| D5  | Secrets.ts (D1) | putReplacing: no size check              | secretWrites: on the workspace database: putReplacing, a hint a byte past its cap |
+| D6  | Secrets.ts (D1) | deleteIf: any name                       | secretWrites: on the workspace database: deleteIf, another name of that version   |
+| D7  | Secrets.ts (D1) | putReplacing: any version                | secrets: deleteIfAndPutReplacingActOnlyOnTheRowRead                               |
+| H1  | providerWire.ts | a URL the parser tidies let through      | providers: 9. > an empty user is off the list                                     |
+| H2  | Providers.ts    | any user code kept                       | signInBounds: longer than any code: 502, nothing kept                             |
+| H3  | Providers.ts    | an empty user code kept                  | signInBounds: empty: 502, nothing kept                                            |
+| H4  | Providers.ts    | a 65-character user code kept            | signInBounds: longer than any code: 502, nothing kept                             |
+| H5  | Providers.ts    | a space in a user code                   | signInBounds: with a space: 502, nothing kept                                     |
+| H6  | Providers.ts    | a control or format character in a hint  | signInBounds: an email with a NUL                                                 |
+| H7  | Providers.ts    | a hint not well-formed                   | signInBounds: an email with a lone surrogate                                      |
+| H8  | Providers.ts    | a 255-character hint                     | signInBounds: an email of 255 characters                                          |
+| H9  | Providers.ts    | an empty hint                            | signInBounds: an empty email                                                      |
+| H10 | Providers.ts    | the hint as claimed                      | signInBounds: an email past the hint's cap                                        |
+| H11 | Providers.ts    | a key one past the cap sent              | providers: 3. > a key no provider issues is refused unsent                        |
+| H12 | Providers.ts    | a long key blamed on the provider        | providers: 3. > a key no provider issues is refused unsent                        |
+| H13 | settings.ts     | a key no provider was asked about stored | providerRoutes: 3. a key no provider could have issued is refused as ours         |
+| H14 | Providers.ts    | a 429 not told                           | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| H15 | settings.ts     | a 429 asks no longer wait                | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| S1  | settings.ts     | an expired sign-in shown                 | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S2  | settings.ts     | shown in its last second                 | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S3  | settings.ts     | a refusal leaves the sign-in under way   | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S4  | settings.ts     | a refusal removes the sign-in            | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S5  | settings.ts     | no second look                           | signIn: another tab refused the spent code before this tab wrote                  |
+| S6  | settings.ts     | the second look writes over any sign-in  | signIn: the code exchanged while another tab started again                        |
+| S7  | settings.ts     | an expired sign-in written again         | signIn: the code expired: 422, nothing asked or written                           |
+| S8  | settings.ts     | ended a second late                      | settings: a poll OpenAI refuses ends the sign-in, kept as expired, 422            |
+| S9  | settings.ts     | sign-out deletes the login first         | settings: the one write of a poll and the two of a removal                        |
+| S10 | settings.ts     | every not-yet asks a longer wait         | signIn: a 429 to a poll > not yet without a 429: the interval as given            |
+| S11 | settings.ts     | the longer wait dropped                  | signIn: a 429 to a poll > the answer's interval is longer than the one given      |
+| C0  | settings.ts     | control: a no-op                         | control: survives by construction                                                 |
+
+The re-check's survivors, written again as it wrote them and run against the tests added for them:
+all killed. V02 (memory `deleteIf` true for no row) and V05 (memory `putReplacing` writing with no
+row replaced) by `secretWrites`'s "no row there" and "the replaced not there"; V08 (a read's
+version the row's own bytes) by vault's "a read's version is its own"; V11 (the hint dropped) by
+`secretWrites`'s "setWithHintReplacing over both implementations"; W02, W03 and W05 by the
+allowlist tables in providers ("the error codes passed on, each of them"); W08 by "an interval at
+the most a number holds exactly". Its D07, D02, D11 and D06 were of the batch `putReplacing` this
+round replaced; the same rules on the one statement are D1, D6, D3 and D5 above.
+
+Wrong implementations, each wrong in one rule this round made, in `fixtures/ports.ts`, run by
+`fixtures.test.ts` against every sign-in test: those named must fail, and every other passes.
+
+- `forgetsOnRefusal` (a refusal removes the sign-in it read, as the Rust's): fails "another tab
+  refused the spent code before this tab wrote" and "OpenAI said no: 422, the sign-in kept".
+- `looksOnce` (a write that finds the row changed gives up): fails "another tab refused the spent
+  code before this tab wrote" and "the sign-in re-sealed during the exchange".
+- `noSlowerOn429` (a 429 is not yet, nothing more): fails "the answer's interval is longer".
+
+Round 2's `forgetsWhateverIsThere` is gone: the poll no longer calls `deleteIf`, so it changed
+nothing. `signsInWhateverIsThere` now also fails four tests of this round's rules, named there.
+`storesLoginTwice` is caught by the cut walk; the walk's count no longer flags it, as a poll may
+now make 8 vault calls.

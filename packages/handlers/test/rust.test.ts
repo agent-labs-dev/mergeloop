@@ -535,6 +535,8 @@ describe("crates/web/src/lib.rs", () => {
         expect(started.login).toBeNull();
         // The user has yet to enter the code.
         expect(settings(yield* call("POST", "/poll")).sign_in.user_code).toBe("ABCD-1234");
+        // OpenAI is asked again no sooner than its interval: the Rust's dashboard waits it out.
+        yield* TestClock.adjust("5 seconds");
         const done = settings(yield* call("POST", "/poll"));
         expect(done.sign_in).toBeNull();
         expect(done.login.hint).toBe("ada@example.com");

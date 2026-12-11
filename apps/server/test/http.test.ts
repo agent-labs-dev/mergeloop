@@ -351,22 +351,37 @@ describe("the Worker's wiring", () => {
     });
   });
 
-  it("binds the model providers as not ported: each call is 501", async () => {
-    const providers = await Effect.runPromise(
-      Effect.scoped(
-        Effect.flatMap(
-          Layer.build(
-            handlerServices({
-              publicUrl: "https://mergeloop.test",
-              secretKey: Redacted.make(KEY),
-            }).pipe(Layer.provideMerge(Layer.fresh(stores))),
+  it("binds the model providers through fetch: nothing is called until a route asks", async () => {
+    const sent: Array<string> = [];
+    const real = globalThis.fetch;
+    // No request leaves the test: every one is kept and answered here.
+    globalThis.fetch = (async (input: Request | string | URL) => {
+      sent.push(input instanceof Request ? input.url : String(input));
+      return new Response(JSON.stringify({ device_auth_id: "d", user_code: "U" }), {
+        status: 200,
+      });
+    }) as typeof fetch;
+    try {
+      const providers = await Effect.runPromise(
+        Effect.scoped(
+          Effect.flatMap(
+            Layer.build(
+              handlerServices({
+                publicUrl: "https://mergeloop.test",
+                secretKey: Redacted.make(KEY),
+              }).pipe(Layer.provideMerge(Layer.fresh(stores))),
+            ),
+            (context) => Effect.succeed(Context.get(context, ModelProviders)),
           ),
-          (context) => Effect.succeed(Context.get(context, ModelProviders)),
         ),
-      ),
-    );
-    const failed = await Effect.runPromise(Effect.flip(providers.startChatGpt));
-    expect(failed._tag).toBe("NotImplemented");
+      );
+      expect(sent).toEqual([]);
+      const device = await Effect.runPromise(providers.startChatGpt);
+      expect(device.user_code).toBe("U");
+      expect(sent).toEqual(["https://auth.openai.com/api/accounts/deviceauth/usercode"]);
+    } finally {
+      globalThis.fetch = real;
+    }
   });
 });
 

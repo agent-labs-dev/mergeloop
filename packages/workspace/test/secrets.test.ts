@@ -175,6 +175,64 @@ describe("SecretRows on the workspace database", () => {
     }).pipe(Effect.provide(Rows)),
   );
 
+  it.effect("deleteIfAndPutReplacingActOnlyOnTheRowRead", () =>
+    Effect.gen(function* () {
+      const rows = yield* SecretRows;
+      const row = (name: string, n: number) => ({
+        scope: W,
+        name,
+        nonce: Uint8Array.of(n),
+        ciphertext: Uint8Array.of(n),
+        hint: `h${n}`,
+        keyId: "k",
+      });
+      yield* rows.put(row("device", 1));
+      // A delete of another nonce leaves the row; of its own, removes it, once.
+      expect(yield* rows.deleteIf(W, "device", Uint8Array.of(2))).toBe(false);
+      expect(Option.isSome(yield* rows.get(W, "device"))).toBe(true);
+      expect(yield* rows.deleteIf(W, "device", Uint8Array.of(1))).toBe(true);
+      expect(yield* rows.deleteIf(W, "device", Uint8Array.of(1))).toBe(false);
+      // In place of a row since replaced, or gone: nothing written, nothing deleted.
+      yield* rows.put(row("device", 3));
+      expect(
+        yield* rows.putReplacing(row("login", 5), {
+          name: "device",
+          expectedNonce: Uint8Array.of(1),
+        }),
+      ).toBe(false);
+      expect(Option.isNone(yield* rows.get(W, "login"))).toBe(true);
+      expect(Option.isSome(yield* rows.get(W, "device"))).toBe(true);
+      // In place of the row read: the login written, over one there, and the device gone.
+      yield* rows.put(row("login", 4));
+      expect(
+        yield* rows.putReplacing(row("login", 5), {
+          name: "device",
+          expectedNonce: Uint8Array.of(3),
+        }),
+      ).toBe(true);
+      expect(Option.getOrThrow(yield* rows.get(W, "login")).hint).toBe("h5");
+      expect(Option.isNone(yield* rows.get(W, "device"))).toBe(true);
+      expect(
+        yield* rows.putReplacing(row("login", 6), {
+          name: "device",
+          expectedNonce: Uint8Array.of(3),
+        }),
+      ).toBe(false);
+      expect(Option.getOrThrow(yield* rows.get(W, "login")).hint).toBe("h5");
+      // Another workspace's row of that name is not the one read.
+      const other = Scope.installation(8);
+      yield* rows.put({ ...row("device", 7), scope: other });
+      expect(
+        yield* rows.putReplacing(row("login", 8), {
+          name: "device",
+          expectedNonce: Uint8Array.of(7),
+        }),
+      ).toBe(false);
+      expect(yield* rows.deleteIf(W, "device", Uint8Array.of(7))).toBe(false);
+      expect(Option.isSome(yield* rows.get(other, "device"))).toBe(true);
+    }).pipe(Effect.provide(Rows)),
+  );
+
   it.effect("putIfAbsentWritesOnlyWhenNoRowIsThere", () =>
     Effect.gen(function* () {
       const rows = yield* SecretRows;

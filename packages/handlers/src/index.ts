@@ -29,6 +29,7 @@
 // 5. A write is one store call, so a Worker cut between two awaits leaves no half-write. Two
 //    routes write twice, where the vault holds one secret per call: `poll_chatgpt_login` and
 //    `delete_chatgpt_login`, each saying at the write what a cut leaves; both are repeatable.
+//    The routes that call a model provider list their calls and cuts in `settings.ts`.
 // 6. No handler reads `Date.now()`: the time is Effect's `Clock`, which `oneClock` fixes at the
 //    request's first read, so the caller's middleware (`callerOnOneClock`), the flow, the handler
 //    and the stores agree on it.
@@ -66,8 +67,8 @@
 //    caller cannot read, not even how many. Each repo route runs within a budget of requests to
 //    GitHub; each module states its worst.
 //
-// What stays 501: `pull_status`, which reads a repo's queue; under `ModelProviders.notPorted`, the routes that call out to a model provider; under
-// `Stripe.notPorted`, the billing routes that call Stripe; the queue's `lanes`, `open_pulls` and
+// What stays 501: `pull_status`, which reads a repo's queue; under `Stripe.notPorted`, the
+// billing routes that call Stripe; the queue's `lanes`, `open_pulls` and
 // `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
 // here: its entries are built into the Rust's binary from `content/changelog/`, which the
 // Worker's build does not bundle yet.
@@ -170,8 +171,11 @@ export { OAuthLive } from "./oauth.ts";
 export {
   type ChatGptLogin,
   DeviceLogin,
+  type Grant,
+  HOSTS,
   type KeyCheck,
   ModelProviders,
+  type Polled,
   ProviderFailed,
 } from "./Providers.ts";
 export { HISTORY_PAGE, llmStats, QueueLive } from "./queue.ts";

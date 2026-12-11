@@ -268,7 +268,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           billing: yield* billingOn,
           ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
         };
-        return yield* withQueue(held.repo, queueEnv(held, given).pipe(Layer.provide(world)), (q) =>
+        // The review gate reads and writes the object's own reviews, beside the queue's rows.
+        const env = queueEnv(held, given).pipe(
+          Layer.provide(world),
+          Layer.provide(Layer.succeedContext(context)),
+        );
+        return yield* withQueue(held.repo, env, (q) =>
           ranAlarm(q).pipe(
             Effect.provideService(RequestCount, { count: 0, limit: GITHUB_REQUESTS_PER_ALARM }),
           ),

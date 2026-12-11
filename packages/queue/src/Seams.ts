@@ -1,0 +1,223 @@
+// What the loop reads from `Ctx` (`crates/mergepatrol/src/queue.rs`) besides GitHub, the store
+// and the sandbox. The settings it inherits and the status it reports are real. The rest are the
+// smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
+import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
+import type { StoreError } from "@mergeloop/store";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import type * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
+/**
+ * A path of the Rust loop this slice has not ported: a step that reaches one fails with this,
+ * rather than doing nothing. `feature` names what is missing, as `batches` or `fixes`.
+ */
+export class NotPorted extends Schema.TaggedError<NotPorted>()("NotPorted", {
+  feature: Schema.String,
+  where: Schema.String,
+}) {
+  override get message(): string {
+    return `not ported yet: ${this.feature} (${this.where})`;
+  }
+}
+
+/** How the queue runs: Rust's `Config`, as far as the loop reads it. */
+export class QueueConfig extends Context.Service<
+  QueueConfig,
+  {
+    /** How long between two ticks with nothing to tell of a change: Rust's `config.poll`. */
+    readonly poll: Duration.Duration;
+    /** How long a sandbox job may run before it counts as failed. */
+    readonly jobTimeout: Duration.Duration;
+    /**
+     * What one alarm does at most: steps, and GitHub calls, a Worker invocation's subrequests
+     * being about 1,000. What is left stays due, for the next alarm at once.
+     */
+    readonly stepBudget: number;
+    readonly callBudget: number;
+    /** The GitHub writes one alarm makes at most, across all its deliveries. The rest stay due. */
+    readonly writeBudget: number;
+    /**
+     * Whether GitHub delivers webhooks to this MergeLoop, as Rust's `webhooks` reads it: with a
+     * secret, and to https. Without, no fork PR is queued, runs or merges.
+     */
+    readonly webhooks: boolean;
+  }
+>()("@mergeloop/queue/QueueConfig") {
+  static readonly layer = (config: Partial<QueueConfig["Service"]> = {}) =>
+    Layer.succeed(
+      QueueConfig,
+      QueueConfig.of({
+        poll: config.poll ?? Duration.minutes(1),
+        jobTimeout: config.jobTimeout ?? Duration.minutes(40),
+        stepBudget: config.stepBudget ?? 64,
+        callBudget: config.callBudget ?? 800,
+        writeBudget: config.writeBudget ?? 50,
+        webhooks: config.webhooks ?? false,
+      }),
+    );
+}
+
+/** The repo's settings before its config file: Rust's `store.inherited(installation, repo_defaults)`. */
+export class Workspace extends Context.Service<
+  Workspace,
+  {
+    /** The instance's defaults with the workspace's over them. */
+    readonly inherited: Effect.Effect<RepoConfig.RepoSettings, StoreError>;
+  }
+>()("@mergeloop/queue/Workspace") {
+  static readonly layer = (settings: RepoConfig.RepoSettings) =>
+    Layer.succeed(Workspace, Workspace.of({ inherited: Effect.succeed(settings) }));
+}
+
+/**
+ * What the dashboard shows of the repo before any PR is queued. Written at once, not through the
+ * step's commit, as the Rust's `set_config_error` is: it is the config file's state as last read,
+ * idempotent and outside the queue's state, so a step that fails after it or runs again leaves it
+ * true. It is cleared before the snapshot is read, so a read that fails after leaves no stale error.
+ */
+export class RepoStatus extends Context.Service<
+  RepoStatus,
+  {
+    /** Why the config file does not parse, or `None` once it does: Rust's `set_config_error`. */
+    readonly setConfigError: (error: Option.Option<string>) => Effect.Effect<void, StoreError>;
+  }
+>()("@mergeloop/queue/RepoStatus") {
+  /** Nothing to show it on. */
+  static readonly off = Layer.succeed(
+    RepoStatus,
+    RepoStatus.of({ setConfigError: () => Effect.void }),
+  );
+}
+
+/** The plan's limits on a hosted MergeLoop: Rust's `ctx.billing`. */
+export class Billing extends Context.Service<
+  Billing,
+  {
+    /** Why every PR of the repo is held, with the comment that says so: Rust's `Billing::gate`. */
+    readonly gate: (
+      isPrivate: boolean,
+    ) => Effect.Effect<Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>>;
+    /** A PR by `authors` joined the queue: Rust's `Billing::queued`. */
+    readonly queued: (isPrivate: boolean, authors: ReadonlyArray<string>) => Effect.Effect<void>;
+  }
+>()("@mergeloop/queue/Billing") {
+  /** Self-hosted, `billing: None`: nothing is held or counted. */
+  static readonly off = Layer.succeed(
+    Billing,
+    Billing.of({ gate: () => Effect.succeedNone, queued: () => Effect.void }),
+  );
+}
+
+/** Rust's `ctx.analytics`: queue events and exits counted for the product's analytics. */
+export class Analytics extends Context.Service<
+  Analytics,
+  {
+    readonly queueEvent: (pr: PrNumber, kind: string) => Effect.Effect<void>;
+    readonly queueExit: (
+      pr: PrNumber,
+      outcome: string,
+      reason: Option.Option<string>,
+    ) => Effect.Effect<void>;
+  }
+>()("@mergeloop/queue/Analytics") {
+  /** No analytics key: nothing is sent. */
+  static readonly off = Layer.succeed(
+    Analytics,
+    Analytics.of({ queueEvent: () => Effect.void, queueExit: () => Effect.void }),
+  );
+}
+
+/**
+ * The agent's review, the queue's first gate: Rust's `review_hold` and `pass_review` with the
+ * repo's `ReviewSettings`.
+ */
+export class ReviewGate extends Context.Service<
+  ReviewGate,
+  {
+    /** What the review holds the unit for, each layer with its head and unresolved threads. */
+    readonly hold: (
+      stacked: boolean,
+      heads: ReadonlyArray<readonly [PrNumber, string, number]>,
+    ) => Effect.Effect<Option.Option<Hold.Hold>>;
+  }
+>()("@mergeloop/queue/ReviewGate") {
+  /** `review.enabled = false`: no review holds a PR, and MergeLoop approves none. */
+  static readonly off = Layer.succeed(
+    ReviewGate,
+    ReviewGate.of({ hold: () => Effect.succeedNone }),
+  );
+}
+
+/** Getting a PR ready off the lane: Rust's `ctx.prep` and `prep::hold`. */
+export class Prep extends Context.Service<
+  Prep,
+  {
+    /** Why the unit waits off the lane, starting what it needs. */
+    readonly hold: (number: PrNumber, head: string) => Effect.Effect<Option.Option<Hold.Hold>>;
+    /** Whether the unit's agent work is for prep to do, not for its job in the lane. */
+    readonly takesAgentWork: (number: PrNumber, head: string) => Effect.Effect<boolean>;
+  }
+>()("@mergeloop/queue/Prep") {
+  /** `config.prep = false`: nothing waits off the lane, and the lane's job runs the agent. */
+  static readonly off = Layer.succeed(
+    Prep,
+    Prep.of({ hold: () => Effect.succeedNone, takesAgentWork: () => Effect.succeed(false) }),
+  );
+}
+
+/** The failed jobs the queue ran again, for the comment a PR merges with: Rust's `ctx.flakes`. */
+export class Flakes extends Context.Service<
+  Flakes,
+  {
+    /** What passing showed of the PR's flaky jobs, for its merge comment. */
+    readonly notes: (number: PrNumber) => Effect.Effect<Option.Option<string>>;
+  }
+>()("@mergeloop/queue/Flakes") {
+  /** No job ran again: no notes. */
+  static readonly off = Layer.succeed(Flakes, Flakes.of({ notes: () => Effect.succeedNone }));
+}
+
+/** The developer behind a PR the build lane opened: Rust's `Builders`. */
+export class Builders extends Context.Service<
+  Builders,
+  {
+    /** The PR's summary, as its builder's if the build lane opened it. */
+    readonly summary: (number: PrNumber, summary: Lane.PrSummary) => Effect.Effect<Lane.PrSummary>;
+  }
+>()("@mergeloop/queue/Builders") {
+  /** No build lane: each summary as GitHub has it. */
+  static readonly off = Layer.succeed(
+    Builders,
+    Builders.of({ summary: (_, summary) => Effect.succeed(summary) }),
+  );
+}
+
+/** The seams whose feature this slice leaves off, as the Rust runs with it off. */
+export const FeaturesOff = Layer.mergeAll(
+  RepoStatus.off,
+  Billing.off,
+  Analytics.off,
+  ReviewGate.off,
+  Prep.off,
+  Flakes.off,
+  Builders.off,
+);
+
+/** The instance's defaults, as the Rust's tests set `Config.repo_defaults`. */
+export const defaultSettings = (label = RepoConfig.DEFAULT_LABEL): RepoConfig.RepoSettings => ({
+  label,
+  batch_size: 1,
+  agent: {
+    provider: "anthropic",
+    model: "m",
+    effort: "medium",
+    overrides: RepoConfig.NO_MODEL_OVERRIDES,
+  },
+  verify: [],
+  fix_ci: RepoConfig.FIX_CI_DEFAULT,
+  branches: [],
+  review: ReviewSettings.NO_OVERRIDES,
+});

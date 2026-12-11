@@ -1,0 +1,27 @@
+{
+  "name": "@mergeloop/queue",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:sweeps": "SWEEPS=1 vitest run"
+  },
+  "dependencies": {
+    "@mergeloop/core": "workspace:*",
+    "@mergeloop/github": "workspace:*",
+    "@mergeloop/store": "workspace:*",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@effect/sql-sqlite-node": "4.2.1",
+    "@effect/vitest": "4.2.1",
+    "@types/node": "^24.19.4",
+    "vitest": "^5.1.2"
+  }
+}

@@ -144,6 +144,7 @@ const TABLE: ReadonlyArray<
   // 1 per 100 jobs.
   ["failedJobs", (gh) => gh.failedJobs(repo(), 3, ["gate"]), 1],
   ["mergedAs", (gh) => gh.mergedAs(repo(), 7, "h"), 1],
+  ["mergeState", (gh) => gh.mergeState(repo(), 7), 1],
   ["commitTree", (gh) => gh.commitTree(repo(), "c"), 1],
   ["prBody", (gh) => gh.prBody(repo(), 7), 1],
   ["unresolvedThreads", (gh) => gh.unresolvedThreads(repo(), 7), 1],

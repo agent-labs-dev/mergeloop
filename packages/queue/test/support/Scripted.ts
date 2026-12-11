@@ -1,0 +1,178 @@
+// A sandbox that publishes `<branch>-r<n>` onto the trunk, as a job would, or fails as told: the
+// Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
+// branch changes land as it starts; its result comes back `delay` later, through the driver.
+import type { Job } from "@mergeloop/core";
+import type { JobResult, SandboxJob } from "@mergeloop/queue";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import type { Fake } from "./FakeGitHub.ts";
+
+/** What a job reports, and after how long. */
+export interface Scripting {
+  readonly result: JobResult;
+  readonly after?: Duration.Duration;
+}
+
+export interface Completion {
+  readonly id: string;
+  readonly at: number;
+  readonly result: JobResult;
+}
+
+const event = (e: Job.Event): JobResult => ({ kind: "event", event: e });
+
+export class Scripted {
+  rebases = 0;
+  fail: string | undefined;
+  /** The model provider will not run the rebase's agent. */
+  unavailable: string | undefined;
+  readonly fixes: Array<Array<string>> = [];
+  /** Each head a job published, and the head it published it from. */
+  readonly publishedFrom = new Map<string, string>();
+  fixWorks = true;
+  fixFails: string | undefined;
+  fixGivesUp: string | undefined;
+  fixRetitles = false;
+  recheckPasses = false;
+  /** CI skips the recheck's commit, which changes nothing. */
+  recheckSkipped = false;
+  /** These PRs conflict with the trunk, which GitHub has yet to say. */
+  conflictsOn: Array<number> = [];
+  /** A PR rebased once sits on the trunk: a later rebase leaves it as it is. */
+  rebasesOnce = false;
+  /** How long each job runs. */
+  delay: Duration.Duration = Duration.zero;
+  /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
+  custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
+
+  /** The ids started, each once: a replayed start attaches to the job. */
+  readonly started: Array<string> = [];
+  completions: Array<Completion> = [];
+
+  constructor(readonly gh: Fake) {}
+
+  /** Counts one rebase, for `rebasesOnce` to leave the next as it is. */
+  rebasedAlready(): void {
+    this.rebases += 1;
+  }
+
+  start(job: SandboxJob): Effect.Effect<void> {
+    const self = this;
+    return Effect.gen(function* () {
+      self.gh.log.push(["sandbox.start", job.number, job.id]);
+      if (self.started.includes(job.id)) return;
+      self.started.push(job.id);
+      const now = yield* Clock.currentTimeMillis;
+      const scripted =
+        self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      const after = Duration.toMillis(scripted.after ?? self.delay);
+      self.completions.push({ id: job.id, at: now + after, result: scripted.result });
+    });
+  }
+
+  private run(job: SandboxJob): JobResult {
+    switch (job.task) {
+      case "rebase":
+        return this.rebase(job, job.conflicts);
+      case "fix":
+        return this.fix(job, job.layer, job.head);
+      case "recheck":
+        return this.recheck(job, job.layer, job.head);
+    }
+  }
+
+  rebase(job: SandboxJob, conflicts: "resolve" | "leave"): JobResult {
+    const s = this.gh.state;
+    this.rebases += 1;
+    const n = this.rebases;
+    const layers = job.layers.map((l) => l.number);
+    if (n > 5) throw new Error(`rebased #${job.number} ${n} times: the job is looping`);
+    if (this.fail !== undefined) {
+      return event({ kind: "RebaseFailed", reason: this.fail, heads: this.gh.fetched(layers) });
+    }
+    if (this.unavailable !== undefined) {
+      return { kind: "error", reason: this.unavailable, agentUnavailable: this.unavailable };
+    }
+    const [only] = job.layers;
+    const fork = !job.stacked && only !== undefined && only.isCrossRepository;
+    // Rust's `rebase_and_publish`: a fork's author may have pushed since the queue checked its pin.
+    if (fork && s.head(only.number) !== only.headRefOid) return event({ kind: "HeadMoved" });
+    if (fork && this.conflictsOn.includes(job.number)) {
+      return event({
+        kind: "RebaseFailed",
+        reason: `a conflict. MergeLoop runs no agent on a PR from a fork, so rebase it onto \`${job.trunk}\` yourself`,
+        heads: this.gh.fetched(layers),
+      });
+    }
+    // Rust's `publish_to_fork`: GitHub refuses the push unless the author allows edits. The script
+    // publishes a fork on the trunk as the Rust's fake does: only one behind needs the push.
+    if (
+      fork &&
+      s.behind.includes(only.headRefOid) &&
+      !(s.prs.get(only.number)?.maintainerCanModify ?? false)
+    ) {
+      return {
+        kind: "error",
+        reason: "publishing to the fork failed: permission denied",
+        agentUnavailable: null,
+      };
+    }
+    if (this.conflictsOn.includes(job.number)) {
+      return conflicts === "resolve"
+        ? event({
+            kind: "RebaseFailed",
+            reason: "the agent could not resolve it",
+            heads: this.gh.fetched(layers),
+          })
+        : event({ kind: "RebaseConflict" });
+    }
+    const topLayer = job.layers[job.layers.length - 1];
+    if (topLayer === undefined) throw new Error("a job without a layer");
+    if (this.rebasesOnce && n > 1) {
+      return event({ kind: "Rebased", head: s.head(topLayer.number), base: s.trunkOf(job.trunk) });
+    }
+    let head = "";
+    for (const pr of job.layers) {
+      head = `${pr.headRefName}-r${n}`;
+      this.publishedFrom.set(head, pr.headRefOid);
+      s.push(pr.number, head);
+      // Rust's `publish_to_fork` waits for the pull ref to show its push.
+      if (fork) s.stalePullRefs.delete(pr.number);
+    }
+    return event({ kind: "Rebased", head, base: s.trunkOf(job.trunk) });
+  }
+
+  recheck(job: SandboxJob, layer: number, head: string): JobResult {
+    const s = this.gh.state;
+    const top = `${head}-c`;
+    const pr = job.layers[layer];
+    if (pr === undefined) throw new Error(`no layer ${layer}`);
+    s.push(pr.number, top);
+    if (this.recheckPasses) s.checksOn.set(top, new Map([["ci", "Passed"]]));
+    else if (this.recheckSkipped) s.checksOn.set(top, new Map());
+    return event({ kind: "Fixed", head: top });
+  }
+
+  fix(job: SandboxJob, layer: number, head: string): JobResult {
+    const failures = job.task === "fix" ? job.failures : [];
+    this.fixes.push(failures.map((f) => f.name));
+    const n = this.fixes.length;
+    if (this.fixFails !== undefined) return event({ kind: "FixFailed", reason: this.fixFails });
+    if (this.fixGivesUp !== undefined) return event({ kind: "FixGaveUp", reason: this.fixGivesUp });
+    if (this.fixRetitles) return event({ kind: "Retitled" });
+    const s = this.gh.state;
+    const fixed = `${head}-f${n}`;
+    const pr = job.layers[layer];
+    if (pr === undefined) throw new Error(`no layer ${layer}`);
+    s.push(pr.number, fixed);
+    if (this.fixWorks) s.checksOn.set(fixed, new Map([["ci", "Passed"]]));
+    // The layers above go onto the fix.
+    let top = fixed;
+    for (const above of job.layers.slice(layer + 1)) {
+      top = `${s.head(above.number)}-s${n}`;
+      s.push(above.number, top);
+    }
+    return event({ kind: "Fixed", head: top });
+  }
+}

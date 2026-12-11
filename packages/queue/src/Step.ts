@@ -1,0 +1,404 @@
+// What one step writes, held until it commits. A step reads GitHub and the store, decides, and
+// commits everything it decided in one transaction: the lanes, the runs, the jobs, the events and
+// exits, the GitHub writes to make, the next wakeups, and its failures. Nothing a step writes to
+// the database goes around it. GitHub is never awaited inside the transaction, as a Durable
+// Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
+// its own writes before they commit.
+import { Lane, type PrNumber } from "@mergeloop/core";
+import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { limitUntil, metaNumber } from "./Meta.ts";
+import type { Op } from "./Outbox.ts";
+import { Analytics } from "./Seams.ts";
+
+type Logged =
+  | {
+      readonly kind: "event";
+      readonly pr: PrNumber;
+      readonly event: string;
+      readonly message: string;
+    }
+  | {
+      readonly kind: "exit";
+      readonly trunk: string;
+      readonly pr: PrNumber;
+      readonly outcome: string;
+      readonly detail: string;
+      readonly head: Option.Option<string>;
+      readonly summary: Lane.PrSummary;
+      readonly reason: Option.Option<string>;
+    };
+
+type JobWrite =
+  | {
+      readonly kind: "add";
+      readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
+    }
+  | { readonly kind: "started"; readonly id: string }
+  | { readonly kind: "finish"; readonly id: string; readonly result: unknown };
+
+const encodeLane = Schema.encodeSync(Lane.Lane);
+
+/** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
+export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
+  JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
+
+export class Pending {
+  private readonly lanes = new Map<string, Lane.Lane | null>();
+  private readonly runs = new Map<string, unknown>();
+  private readonly log: Array<Logged> = [];
+  /** Each head written under a label, with when, or `None` where one is cleared, in order. */
+  private readonly labelHeads: Array<
+    readonly [PrNumber, string, Option.Option<readonly [string, Option.Option<number>]>]
+  > = [];
+  private readonly ops: Array<Op> = [];
+  private readonly merges: Array<readonly [PrNumber, number]> = [];
+  private readonly waits: Array<
+    | { readonly kind: "start"; readonly pr: PrNumber; readonly since: number }
+    | { readonly kind: "end"; readonly pr: PrNumber }
+    | { readonly kind: "keep"; readonly labeled: ReadonlyArray<PrNumber> }
+  > = [];
+  private mergesBefore: Option.Option<number> = Option.none();
+  private limit = 0;
+  private stickyBefore: Option.Option<number> = Option.none();
+  private readonly arms: Array<readonly [string, number]> = [];
+  private readonly jobs: Array<JobWrite> = [];
+  private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
+  private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
+  private readonly metas: Array<readonly [string, string]> = [];
+  /** The meta key and value the wakeup is taken only at: none came since the step read it. */
+  private consumeAt: Option.Option<readonly [string, number]> = Option.none();
+  private pruneBefore: Option.Option<number> = Option.none();
+
+  constructor(
+    /** What the effect keys of its events start with: the same for a replay of the step. */
+    readonly key: string,
+    readonly now: number,
+  ) {}
+
+  // Reads, through what the step wrote.
+
+  readonly loadLane = (trunk: string): Effect.Effect<Lane.Lane, StoreError, RepoStore> => {
+    const own = this.lanes.get(trunk);
+    if (own !== undefined) return Effect.succeed(own ?? Lane.emptyLane);
+    return Effect.flatMap(RepoStore, (s) => s.loadLane(trunk));
+  };
+
+  /** The repo's lanes, one per trunk, by trunk. */
+  get allLanes(): Effect.Effect<
+    ReadonlyArray<readonly [string, Lane.Lane]>,
+    StoreError,
+    RepoStore
+  > {
+    const own = this.lanes;
+    return Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const saved = new Map((yield* store.lanes).map((l) => [l.trunk, l.lane] as const));
+      for (const [trunk, lane] of own) {
+        if (lane === null) saved.delete(trunk);
+        else saved.set(trunk, lane);
+      }
+      return [...saved].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    });
+  }
+
+  readonly run = (trunk: string): Effect.Effect<Option.Option<unknown>, StoreError, QueueStore> => {
+    if (this.runs.has(trunk)) return Effect.succeed(Option.fromNullishOr(this.runs.get(trunk)));
+    return Effect.flatMap(QueueStore, (q) => q.run(trunk));
+  };
+
+  /** Since when the queue has waited for fork PR `pr`'s pin, with the step's own writes. */
+  readonly forkWait = (
+    pr: PrNumber,
+  ): Effect.Effect<Option.Option<number>, StoreError, QueueStore> => {
+    const waits = this.waits;
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.forkWait(pr)),
+      (stored) => {
+        let since = stored;
+        for (const w of waits) {
+          if (w.kind === "start" && w.pr === pr && Option.isNone(since))
+            since = Option.some(w.since);
+          else if (w.kind === "end" && w.pr === pr) since = Option.none();
+          else if (w.kind === "keep" && !w.labeled.includes(pr)) since = Option.none();
+        }
+        return since;
+      },
+    );
+  };
+
+  /** The job `id` as the store has it: the step's own job writes are not read back. */
+  readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
+    Effect.flatMap(QueueStore, (q) => q.job(id));
+
+  /** Rust's `has_left`, with the step's own events and exits after the store's. */
+  readonly hasLeft = (pr: PrNumber): Effect.Effect<boolean, StoreError, RepoStore> => {
+    const log = this.log;
+    return Effect.gen(function* () {
+      const store = yield* RepoStore;
+      let left = yield* store.hasLeft(pr);
+      let joined = Option.isSome(yield* store.lastEnqueued(pr));
+      for (const l of log) {
+        if (l.pr !== pr) continue;
+        if (l.kind === "event" && l.event === "enqueued") {
+          joined = true;
+          left = false;
+        } else if (l.kind === "exit" && joined) {
+          left = true;
+        }
+      }
+      return left;
+    });
+  };
+
+  /** PR `pr`'s head under `label` and when that labelling was, with the step's own writes. */
+  readonly labelling = (
+    pr: PrNumber,
+    label: string,
+  ): Effect.Effect<
+    Option.Option<{ readonly head: string; readonly at: Option.Option<number> }>,
+    StoreError,
+    RepoStore
+  > => {
+    const own = this.labelHeads.findLast(([n, l]) => n === pr && l === label);
+    if (own !== undefined) {
+      return Effect.succeed(Option.map(own[2], ([head, at]) => ({ head, at })));
+    }
+    return Effect.flatMap(RepoStore, (s) => s.labelling(pr, label));
+  };
+
+  readonly labelHead = (
+    pr: PrNumber,
+    label: string,
+  ): Effect.Effect<Option.Option<string>, StoreError, RepoStore> => {
+    const own = this.labelHeads.findLast(([n, l]) => n === pr && l === label);
+    if (own !== undefined) return Effect.succeed(Option.map(own[2], ([head]) => head));
+    return Effect.flatMap(RepoStore, (s) => s.labelHead(pr, label));
+  };
+
+  // Writes, made as the step commits.
+
+  saveLane(trunk: string, lane: Lane.Lane): void {
+    this.lanes.set(trunk, lane);
+  }
+  deleteLane(trunk: string): void {
+    this.lanes.set(trunk, null);
+  }
+  saveRun(trunk: string, run: unknown): void {
+    this.runs.set(trunk, run);
+  }
+  deleteRun(trunk: string): void {
+    this.runs.set(trunk, null);
+  }
+  /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
+  consumeOnlyAt(key: string, value: number): void {
+    this.consumeAt = Option.some([key, value]);
+  }
+
+  record(pr: PrNumber, event: string, message: string): void {
+    this.log.push({ kind: "event", pr, event, message });
+  }
+  /** The exit itself; its event is `record`ed before it, as the Rust's `exit` logs it. */
+  exit(exit: Omit<Extract<Logged, { kind: "exit" }>, "kind">): void {
+    this.log.push({ kind: "exit", ...exit });
+  }
+  /** `head` under `label`, of a labelling at `labelledAt`: none for a retry mark. */
+  setLabelHead(pr: PrNumber, label: string, head: string, labelledAt?: number): void {
+    this.labelHeads.push([pr, label, Option.some([head, Option.fromUndefinedOr(labelledAt)])]);
+  }
+  clearLabelHead(pr: PrNumber, label: string): void {
+    this.labelHeads.push([pr, label, Option.none()]);
+  }
+  /** A GitHub write no step reads back, to make once this commits, after its PR's earlier ones. */
+  write(op: Op): void {
+    this.ops.push(op);
+  }
+  /** The queue waits for fork PR `pr`'s pin from `since`, unless it waits already. */
+  startForkWait(pr: PrNumber, since: number): void {
+    this.waits.push({ kind: "start", pr, since });
+  }
+  endForkWait(pr: PrNumber): void {
+    this.waits.push({ kind: "end", pr });
+  }
+  /** Ends the waits of the PRs no longer labeled: a new label waits afresh. */
+  keepForkWaits(labeled: ReadonlyArray<PrNumber>): void {
+    this.waits.push({ kind: "keep", labeled });
+  }
+  /** The queue merged `pr`: no read takes it in a lane before `until`. */
+  rememberMerged(pr: PrNumber, until: number): void {
+    this.merges.push([pr, until]);
+  }
+  /** Forgets the merges remembered until before `now`. */
+  forgetMerged(now: number): void {
+    this.mergesBefore = Option.some(now);
+  }
+  /** GitHub's rate limit is used up until `until`: committed with what the step decided. */
+  limitUntil(until: number): void {
+    this.limit = Math.max(this.limit, until);
+  }
+  /** Wakes `key` at `at`, or sooner if something set it sooner. */
+  arm(key: string, at: number): void {
+    this.arms.push([key, at]);
+  }
+  addJob(job: Parameters<QueueStore["Service"]["addJob"]>[0]): void {
+    this.jobs.push({ kind: "add", job });
+  }
+  jobStarted(id: string): void {
+    this.jobs.push({ kind: "started", id });
+  }
+  /** The job `id` ends with `result`, which any later report of the job cannot replace. */
+  finishJob(id: string, result: unknown): void {
+    this.jobs.push({ kind: "finish", id, result });
+  }
+  /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
+  noteFailing(trunk: string, pr: PrNumber): void {
+    this.failing.push([trunk, pr, true]);
+  }
+  clearFailing(trunk: string, pr: PrNumber): void {
+    this.failing.push([trunk, pr, false]);
+  }
+  /** Fork PR `pr` spends `n` of the queue: `QueueStore.spendFork`. */
+  spendFork(pr: PrNumber, labelled: Option.Option<number>, n: number): void {
+    this.spends.push([pr, labelled, n]);
+  }
+  setMeta(key: string, value: string): void {
+    this.metas.push([key, value]);
+  }
+  /** Deletes finished jobs and failures older than `before`. */
+  prune(before: number): void {
+    this.pruneBefore = Option.some(before);
+  }
+  /** Lets go the status comment ids of PRs that left the queue before `before`. */
+  pruneStickyComments(before: number): void {
+    this.stickyBefore = Option.some(before);
+  }
+
+  /** Takes in all that `other` holds, as if this had written it: a part that succeeded. */
+  absorb(other: Pending): void {
+    for (const [trunk, lane] of other.lanes) this.lanes.set(trunk, lane);
+    for (const [trunk, run] of other.runs) this.runs.set(trunk, run);
+    this.log.push(...other.log);
+    this.labelHeads.push(...other.labelHeads);
+    this.ops.push(...other.ops);
+    this.merges.push(...other.merges);
+    this.waits.push(...other.waits);
+    this.limit = Math.max(this.limit, other.limit);
+    this.arms.push(...other.arms);
+    this.jobs.push(...other.jobs);
+    this.failing.push(...other.failing);
+    this.spends.push(...other.spends);
+    this.metas.push(...other.metas);
+    const later = (a: Option.Option<number>, b: Option.Option<number>) =>
+      Option.isNone(b)
+        ? a
+        : Option.some(
+            Math.max(
+              Option.getOrElse(a, () => 0),
+              b.value,
+            ),
+          );
+    this.mergesBefore = later(this.mergesBefore, other.mergesBefore);
+    this.pruneBefore = later(this.pruneBefore, other.pruneBefore);
+    this.stickyBefore = later(this.stickyBefore, other.stickyBefore);
+  }
+
+  /**
+   * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
+   * `consumed`, then tells analytics.
+   */
+  commit(
+    consumed: Option.Option<readonly [string, number]>,
+  ): Effect.Effect<void, StoreError, RepoStore | QueueStore | Analytics> {
+    const self = this;
+    return Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const q = yield* QueueStore;
+      const analytics = yield* Analytics;
+      yield* store.transaction(
+        Effect.gen(function* () {
+          const unchanged = yield* Option.match(self.consumeAt, {
+            onNone: () => Effect.succeed(true),
+            onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
+          });
+          if (Option.isSome(consumed) && unchanged) yield* q.consume(...consumed.value);
+          for (const [trunk, lane] of self.lanes) {
+            if (lane === null) yield* store.deleteLane(trunk);
+            else yield* store.saveLane(trunk, lane);
+          }
+          for (const [trunk, run] of self.runs) {
+            if (run === null) yield* q.deleteRun(trunk);
+            else yield* q.saveRun(trunk, run);
+          }
+          for (const j of self.jobs) {
+            switch (j.kind) {
+              case "add":
+                yield* q.addJob(j.job);
+                break;
+              case "started":
+                yield* q.jobStarted(j.id);
+                break;
+              case "finish":
+                yield* q.finishJob(j.id, j.result, self.now);
+                break;
+            }
+          }
+          let i = 0;
+          for (const l of self.log) {
+            if (l.kind === "event") {
+              yield* store.record(l.pr, l.event, l.message, self.now, `${self.key}:${i++}`);
+            } else {
+              yield* store.recordExit(
+                l.trunk,
+                l.pr,
+                l.outcome,
+                l.detail,
+                l.head,
+                l.summary,
+                self.now,
+              );
+            }
+          }
+          for (const [pr, label, head] of self.labelHeads) {
+            yield* Option.match(head, {
+              onNone: () => store.clearLabelHead(pr, label),
+              onSome: ([sha, at]) => store.setLabelHead(pr, label, sha, Option.getOrUndefined(at)),
+            });
+          }
+          // A status comment shows its last write only: one GitHub refused gives way to the next.
+          for (const op of self.ops) {
+            yield* q.enqueue({ pr: op.pr, op, replaces: "comment" }, self.now);
+          }
+          for (const w of self.waits) {
+            if (w.kind === "start") yield* q.startForkWait(w.pr, w.since);
+            else if (w.kind === "end") yield* q.endForkWait(w.pr);
+            else yield* q.keepForkWaits(w.labeled);
+          }
+          for (const [pr, until] of self.merges) yield* q.rememberMerged(pr, until);
+          if (Option.isSome(self.mergesBefore)) yield* q.forgetMerged(self.mergesBefore.value);
+          if (self.limit > 0) yield* limitUntil(self.limit);
+          for (const [key, at] of self.arms) yield* q.armBy(key, at);
+          // The writes go out after the commit; their wakeup sees them out if that is cut short.
+          if (self.ops.length > 0) yield* q.armBy("outbox", self.now);
+          for (const [trunk, pr, on] of self.failing) {
+            if (on) yield* q.noteFailing(trunk, pr, self.now);
+            else yield* q.clearFailing(trunk, pr);
+          }
+          for (const [pr, labelled, n] of self.spends) yield* q.spendFork(pr, labelled, n);
+          for (const [key, value] of self.metas) yield* store.setMeta(key, value);
+          if (Option.isSome(self.pruneBefore)) {
+            yield* q.pruneJobs(self.pruneBefore.value);
+            yield* q.pruneFailing(self.pruneBefore.value);
+          }
+          if (Option.isSome(self.stickyBefore))
+            yield* q.pruneStickyComments(self.stickyBefore.value);
+        }),
+      );
+      for (const l of self.log) {
+        if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
+        else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
+      }
+    });
+  }
+}

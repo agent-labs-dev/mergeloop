@@ -8,7 +8,7 @@ import * as Q from "../graphql/queries.ts";
 import type { Api } from "../http/Api.ts";
 import { Cursors } from "../http/paging.ts";
 import { refPath } from "../http/paths.ts";
-import type { PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
+import type { MergeState, PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
 import { commitsOf, diffIdOf } from "../wire/compare.ts";
 import { arr, at, bool, isNull, type Json, obj, str, u64, WireError } from "../wire/json.ts";
 import { fromNode, fromParts } from "../wire/pullRequestNode.ts";
@@ -383,6 +383,19 @@ export const mergedAs = (
     at(pr, "merged") === true && at(pr, "head", "sha") === head
       ? Option.fromUndefinedOr(str(at(pr, "merge_commit_sha")))
       : Option.none(),
+  );
+
+/** Whether the PR merged, as REST's pull says it, and the head it shows: never asked of a head. */
+export const mergeState = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+): Effect.Effect<MergeState, GitHubError> =>
+  Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}/pulls/${number}`), (pr) =>
+    Effect.all({
+      merged: required(bool(at(pr, "merged")), "pull merged"),
+      head: required(str(at(pr, "head", "sha")), "pull head"),
+    }),
   );
 
 /** The tree of commit `sha`. */

@@ -127,3 +127,51 @@ test(
     yield* call("reset");
   }),
 );
+
+// What the job objects rely on besides: each a fact of the runtime, pinned so a change of it shows.
+test(
+  "inside the alarm handler no alarm is set, so the handler's own schedule is what is left",
+  Effect.gen(function* () {
+    const call = yield* probe("inside");
+    yield* call("reset");
+    yield* call("arm", Date.now() + 100, 0);
+    const fired = yield* firedAfter(call, 1, 5_000);
+    expect(fired.map((f) => f.alarmInside)).toEqual([null]);
+    yield* call("reset");
+  }),
+);
+
+test(
+  "deleting the alarm in a transaction that fails leaves it set",
+  Effect.gen(function* () {
+    const call = yield* probe("delete-rollback");
+    yield* call("reset");
+    const at = Date.now() + 3_600_000;
+    expect(yield* call("deleteInFailedTransaction", at)).toEqual({ alarm: at });
+    yield* call("reset");
+  }),
+);
+
+test(
+  "an AUTOINCREMENT id is never taken again, though every row is deleted and the object evicted",
+  Effect.gen(function* () {
+    const call = yield* probe("autoincrement");
+    const first = yield* call<{ id: number }>("autoincrement");
+    yield* Effect.exit(call("evict"));
+    const second = yield* call<{ id: number }>("autoincrement");
+    expect(second.id).toBeGreaterThan(first.id);
+  }),
+);
+
+test(
+  "a write the object answered after is there once it is evicted",
+  Effect.gen(function* () {
+    const call = yield* probe("answered");
+    yield* call("reset");
+    const value = String(Date.now());
+    yield* call("write", "answered", value);
+    yield* Effect.exit(call("evict"));
+    expect((yield* call<{ value: string | null }>("read", "answered")).value).toBe(value);
+    yield* call("reset");
+  }),
+);

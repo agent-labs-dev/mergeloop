@@ -16,6 +16,8 @@ import * as SqlClient from "effect/sql/SqlClient";
 export interface Fired {
   readonly at: number;
   readonly retryCount: number;
+  /** What `getAlarm` answered inside the handler, before it set any. */
+  readonly alarmInside: number | null;
 }
 
 export interface ProbeShape {
@@ -38,6 +40,14 @@ export interface ProbeShape {
     ms: number,
     fail: boolean,
   ) => Effect.Effect<{ readonly began: number; readonly ended: number }>;
+  /** Sets the alarm to `at`, then deletes it in a transaction that fails: what is set after. */
+  readonly deleteInFailedTransaction: (
+    at: number,
+  ) => Effect.Effect<{ readonly alarm: number | null }>;
+  /** Inserts a row into an AUTOINCREMENT table and deletes every row: the id it took. */
+  readonly autoincrement: () => Effect.Effect<{ readonly id: number }>;
+  /** Writes `value` under `key`, and answers only once it has. */
+  readonly write: (key: string, value: string) => Effect.Effect<void>;
   /** A row, and when it was read. */
   readonly read: (
     key: string,
@@ -86,6 +96,7 @@ export default class RuntimeProbe extends Cloudflare.DurableObject<RuntimeProbe>
         Effect.gen(function* () {
           const sql = yield* SqlClient.SqlClient;
           yield* sql`CREATE TABLE IF NOT EXISTS probe (key TEXT PRIMARY KEY, value TEXT NOT NULL)`;
+          yield* sql`CREATE TABLE IF NOT EXISTS probe_seq (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`;
           const n = Number((yield* get("activations")) ?? "0") + 1;
           yield* put("activations", String(n));
           return n;
@@ -142,15 +153,40 @@ export default class RuntimeProbe extends Cloudflare.DurableObject<RuntimeProbe>
             );
             return { began, ended: Date.now() };
           }),
+        deleteInFailedTransaction: (at) =>
+          Effect.gen(function* () {
+            yield* setAlarm(at);
+            yield* db(
+              transaction(Effect.andThen(deleteAlarm, Effect.fail("roll back"))).pipe(
+                Effect.ignore,
+              ),
+            );
+            return { alarm: yield* getAlarm };
+          }),
+        autoincrement: () =>
+          db(
+            Effect.gen(function* () {
+              const sql = yield* SqlClient.SqlClient;
+              yield* sql`INSERT INTO probe_seq (v) VALUES ('x')`;
+              const rows = yield* sql<{ id: number }>`SELECT max(id) AS id FROM probe_seq`;
+              yield* sql`DELETE FROM probe_seq`;
+              return { id: Number(rows[0]?.id) };
+            }),
+          ),
+        write: (key, value) => db(put(key, value)),
         read: (key) => Effect.map(db(get(key)), (value) => ({ value, at: Date.now() })),
         alarm: (info) =>
           db(
             Effect.gen(function* () {
               const fired = JSON.parse((yield* get("fired")) ?? "[]") as Array<Fired>;
               const at = Date.now();
+              const alarmInside = yield* getAlarm;
               yield* put(
                 "fired",
-                JSON.stringify([...fired, { at, retryCount: info?.retryCount ?? 0 }]),
+                JSON.stringify([
+                  ...fired,
+                  { at, retryCount: info?.retryCount ?? 0, alarmInside: alarmInside ?? null },
+                ]),
               );
               const again = Number((yield* get("again")) ?? "0");
               if (again > 0) {

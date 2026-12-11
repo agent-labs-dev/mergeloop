@@ -88,6 +88,21 @@ describe("a command", () => {
     expect(most).toBeLessThan(4 * 1024 * 1024);
   }, 60_000);
 
+  it("is cut off past the bytes its budget reads, and fails saying so", async () => {
+    const started = performance.now();
+    const ran = await Command.run(dir(), "yes; touch never", 30_000, 1024 * 1024);
+    expect(ran).toEqual({
+      passed: false,
+      timedOut: false,
+      notRun: false,
+      tail: "`yes; touch never` printed more than 1048576 bytes",
+      left: "none",
+    });
+    expect(performance.now() - started).toBeLessThan(5_000);
+    // Far more than any command's suite prints, and more than the 200 MiB above.
+    expect(Command.VERIFY_OUTPUT_MAX).toBe(1024 * 1024 * 1024);
+  });
+
   it("is cut off at its timeout, with what it started, and says so", async () => {
     const d = dir();
     const started = performance.now();

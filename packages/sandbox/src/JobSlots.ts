@@ -80,12 +80,18 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
 
     /**
      * Frees the lease of `attempt`, once its containers are confirmed stopped. A release from
-     * another attempt, earlier or late, frees nothing. Idempotent.
+     * another attempt, earlier or late, frees nothing. One with no lease yet still marks its attempt
+     * released, so an acquire of it still on its way takes nothing. Idempotent.
      */
     const release = (key: string, attempt: number) =>
       storage.transaction(
         Effect.gen(function* () {
-          if ((yield* storage.all).get(key)?.attempt !== attempt) return false;
+          const held = (yield* storage.all).get(key);
+          if (held !== undefined && held.attempt > attempt) return false;
+          if (held?.attempt !== attempt) {
+            yield* released(key, attempt);
+            return false;
+          }
           yield* free(key, attempt);
           return true;
         }),
@@ -95,6 +101,13 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
     const free = (key: string, attempt: number) =>
       Effect.gen(function* () {
         yield* storage.remove(key);
+        yield* released(key, attempt);
+      });
+
+    /** Remembers `attempt` released, unless a later one of the key has been seen. */
+    const released = (key: string, attempt: number) =>
+      Effect.gen(function* () {
+        if (attempt < ((yield* storage.seen).get(key)?.attempt ?? 0)) return;
         yield* storage.see(key, { attempt, released: true, at: yield* Clock.currentTimeMillis });
       });
 

@@ -35,6 +35,7 @@ const fakeAlarm = () => {
       ),
     delete: Effect.sync(() => {
       alarm.at = null;
+      alarm.writes++;
     }),
   };
   return alarm;
@@ -556,6 +557,16 @@ describe("the slots' object under traffic", () => {
       expect((yield* slots.acquire(req("a", 0)))._tag).toBe("Held");
       expect(yield* slots.release("a", 9)).toBe(false);
       expect(alarm.writes).toBe(writes);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("deletes no alarm that is not set", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const slots = yield* SlotsObject.serve(rows, fakeRunner().runner, alarm);
+      yield* slots.reconcile;
+      expect(alarm.writes).toBe(0);
     }).pipe(Effect.provide(Db)),
   );
 

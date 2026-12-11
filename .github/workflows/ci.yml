@@ -75,6 +75,7 @@ jobs:
           pnpm check
           pnpm test
           pnpm --filter @mergeloop/server test:dev
+          pnpm --filter @mergeloop/sandbox test:runtime
 
   # A verdict belongs to one head, and a required check to one head's sha, so a push that changes
   # nothing the suite reads would run it again for the same answer. A queued PR's head moves without

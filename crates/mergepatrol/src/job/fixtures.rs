@@ -1,0 +1,66 @@
+//! Test only: reads the agent answers of `packages/job/test/fixtures/replies.inputs.jsonl` with
+//! `parse_review`, and holds what it makes of them to `replies.rust.jsonl`, the copy the
+//! TypeScript port is tested against. A change fails here until the copy is regenerated:
+//! `packages/job/test/fixtures/regenerate.sh`.
+
+use std::path::{Path, PathBuf};
+
+use mergepatrol_resolver::Outcome;
+use serde_json::{Value, json};
+
+use super::parse_review;
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/job/test/fixtures")
+}
+
+fn outcome(v: &Value) -> Outcome {
+    if v == "resolved" {
+        return Outcome::Resolved;
+    }
+    let (tag, why) = v
+        .as_object()
+        .and_then(|o| o.iter().next())
+        .expect("an outcome");
+    let why = why.as_str().expect("why").to_owned();
+    match tag.as_str() {
+        "gave_up" => Outcome::GaveUp(why),
+        "failed" => Outcome::Failed(why),
+        "over_turns" => Outcome::OverTurns(why),
+        "timed_out" => Outcome::TimedOut(why),
+        "unavailable" => Outcome::Unavailable(why),
+        other => panic!("no outcome {other}"),
+    }
+}
+
+/// The review as JSON, or the error as it reads.
+fn read(e: &Value) -> Value {
+    let text = e["text"].as_str().expect("text");
+    match parse_review(&outcome(&e["outcome"]), text) {
+        Ok(review) => json!({ "ok": serde_json::to_string(&review).expect("json") }),
+        Err(why) => json!({ "err": why.to_string() }),
+    }
+}
+
+#[test]
+fn the_reply_fixtures_are_what_parse_review_reads() {
+    let inputs = std::fs::read_to_string(dir().join("replies.inputs.jsonl")).expect("inputs");
+    let read: String = inputs
+        .lines()
+        .map(|line| {
+            let e: Value = serde_json::from_str(line).expect("an input");
+            format!("{}\n", json!({ "id": e["id"], "out": read(&e) }))
+        })
+        .collect();
+    let path = dir().join("replies.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &read).expect("write the fixtures");
+        return;
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        kept == read,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

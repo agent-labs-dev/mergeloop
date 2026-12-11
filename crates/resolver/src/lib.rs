@@ -10,6 +10,8 @@ mod chatgpt;
 mod claude;
 mod cli;
 mod codex;
+#[cfg(test)]
+mod fixtures;
 mod group;
 mod keys;
 mod local;

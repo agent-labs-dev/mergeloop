@@ -1415,6 +1415,9 @@ impl Job<'_> {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

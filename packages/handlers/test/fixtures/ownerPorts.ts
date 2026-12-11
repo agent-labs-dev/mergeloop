@@ -54,7 +54,10 @@ const onFailures =
       }
       if (!access.success.members) return;
       const m = yield* Effect.result(
-        User.orgMembership(i.http, yield* token, access.success.accountLogin),
+        User.orgMembership(i.http, yield* token, {
+          login: access.success.accountLogin,
+          id: access.success.accountId,
+        }),
       );
       if (m._tag === "Failure") {
         if (m.failure._tag === "GitHubRevoked") {
@@ -95,9 +98,10 @@ export const pendingAccepted = ruled((i, token) =>
   Effect.gen(function* () {
     const access = yield* installation(i);
     if (access.accountType === "User" || !access.members) return yield* decide(i, token);
-    const m = yield* User.orgMembership(i.http, yield* token, access.accountLogin).pipe(
-      Effect.catch(() => failed("membership")),
-    );
+    const m = yield* User.orgMembership(i.http, yield* token, {
+      login: access.accountLogin,
+      id: access.accountId,
+    }).pipe(Effect.catch(() => failed("membership")));
     if (!(m._tag === "Member" && m.role === "admin")) {
       return yield* new Forbidden({ message: OWNER_ONLY });
     }
@@ -118,9 +122,10 @@ export const orgByAnOldName = ruled((i, token) =>
   Effect.gen(function* () {
     const access = yield* installation(i);
     if (access.accountType === "User" || !access.members) return yield* decide(i, token);
-    const m = yield* User.orgMembership(i.http, yield* token, "o").pipe(
-      Effect.catch(() => failed("membership")),
-    );
+    const m = yield* User.orgMembership(i.http, yield* token, {
+      login: "o",
+      id: access.accountId,
+    }).pipe(Effect.catch(() => failed("membership")));
     if (!(m._tag === "Member" && m.state === "active" && m.role === "admin")) {
       return yield* new Forbidden({ message: OWNER_ONLY });
     }

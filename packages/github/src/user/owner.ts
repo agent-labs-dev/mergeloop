@@ -8,6 +8,12 @@
 // - `orgMembership`, as the user: `GET /user/memberships/orgs/{org}`, the user's own membership,
 //   which a user token can read only where the installation granted `members`. 404 is none.
 //
+// A login is only where to ask: a renamed account's old login may be another's by the next read.
+// Every answer is tied to the installation's account by id, in the answer itself: the
+// installation by the id asked for; the membership by its `organization.id`, the account's; the
+// user by the id the owner rule compares with the account's. An id that differs, or does not read
+// as one, fails.
+//
 // Each is one request (`ask`) to GitHub's API, carrying the credential: sent once, its answer at
 // most `OWNER_BYTES` and within `USER_CALL_TIMEOUT_MS`. Any 3xx fails it, and `fetch` is told to
 // follow none (`redirect: "manual"`), so the answer read is the one that request got: there is no
@@ -143,16 +149,17 @@ export type MembershipAnswer =
   | { readonly _tag: "SsoRequired" };
 
 /**
- * The token's user's membership of `org`, a login GitHub gave, as one path segment. A 403 that is
+ * The token's user's membership of organization `org`: asked at its login, a login GitHub gave,
+ * as one path segment; read only where the answer's `organization.id` is `org.id`. A 403 that is
  * no rate limit (the transport fails those) and no SAML refusal fails `GitHubForbidden`.
  */
 export const orgMembership = (
   client: HttpClient.HttpClient,
   token: Redacted.Redacted<string>,
-  org: string,
+  org: { readonly login: string; readonly id: number },
 ): Effect.Effect<MembershipAnswer, UserError> =>
   Effect.gen(function* () {
-    const name = segment(org);
+    const name = segment(org.login);
     if (name === undefined) {
       return yield* new GitHubFailed({ reason: "an organization no path can name" });
     }
@@ -168,8 +175,15 @@ export const orgMembership = (
     const body = yield* json(what, sent);
     const state = J.str(J.at(body, "state"));
     const role = J.str(J.at(body, "role"));
+    const orgId = J.u64(J.at(body, "organization", "id"));
     if ((state !== "active" && state !== "pending") || !isRole(role)) {
       return yield* new GitHubFailed({ reason: `${what}: no membership as GitHub sends one` });
+    }
+    // The login now another organization's, or no organization named: not this one's membership.
+    if (orgId !== org.id) {
+      return yield* new GitHubFailed({
+        reason: `${what}: the membership of organization ${orgId ?? "none"}, not ${org.id}`,
+      });
     }
     return { _tag: "Member", state, role } as const;
   });

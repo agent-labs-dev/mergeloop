@@ -10,6 +10,7 @@ import { ACCOUNT_ONLY, OWNER_ONLY, OWNER_STEP, SSO_REQUIRED, WRITES } from "../s
 import { fromTheSession } from "./fixtures/ownerPorts.ts";
 import { type Kind, ROUTES, type Route, WALK_SEED } from "./routes.ts";
 import {
+  ACCOUNT_IDS,
   type Answer,
   type AppOptions,
   app,
@@ -57,7 +58,17 @@ interface Scenario {
   readonly questions: 1 | 2;
 }
 
-const said = (state: string, role: string) => ok({ state, role, organization: { login: "o" } });
+/** Organization `o`, `o2`, ... as `installationJson` names installation 1, 2, ...'s account. */
+const orgNamed = (login: string) => ({
+  login,
+  id: login === "o" ? ACCOUNT_IDS[1] : 7000 + Number(login.slice(1)),
+});
+/** The membership GitHub names, of installation 1's organization (`ACCOUNT_IDS`) unless said. */
+const said = (
+  state: string,
+  role: string,
+  organization: { login: string; id: number } = { login: "o", id: ACCOUNT_IDS[1] },
+) => ok({ state, role, organization });
 const approvedOrg = (login = "o") => ok(installationJson(1, { members: "read", login }));
 const unapprovedOrg = (login = "o") => ok(installationJson(1, { login }));
 const personal = (login: string, accountId: number) =>
@@ -104,7 +115,7 @@ export const SCENARIOS = {
     [
       200,
       "x-github-sso: required; url=https://github.com/orgs/o/sso\r\n",
-      JSON.stringify({ state: "active", role: "admin" }),
+      JSON.stringify({ state: "active", role: "admin", organization: { login: "o", id: 7001 } }),
     ],
     "allowed",
   ),
@@ -245,7 +256,7 @@ export const githubAs =
       return sc.org !== undefined && call.path === `/user/memberships/orgs/${sc.org.login}`
         ? sc.org.answer
         : // Any other organization: the caller is one of its members, never an owner.
-          said("active", "member");
+          said("active", "member", orgNamed(call.path.split("/").at(-1) ?? ""));
     }
     if (call.path === "/user" && sc.user !== undefined) return sc.user;
     return otherwise(call);

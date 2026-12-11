@@ -29,6 +29,10 @@ const over = <A, E>(answer: Scripted, f: (client: HttpClient.HttpClient) => Effe
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
 
+/** The installation's organization, as the membership names it. */
+const ORG = { login: "o", id: 7001 } as const;
+const ofOrg = { organization: { login: "o", id: 7001 } };
+
 describe("the installation, as the App reads it", () => {
   it.effect("members read or write is approved; none listed is not", () =>
     Effect.gen(function* () {
@@ -101,7 +105,7 @@ describe("the caller, as their own token reads them", () => {
   it.effect("a membership: active or pending, with its role; 404 none; any other state fails", () =>
     Effect.gen(function* () {
       const said = (state: string, role = "admin") =>
-        over(ok({ state, role }), (c) => User.orgMembership(c, TOKEN, "o"));
+        over(ok({ state, role, ...ofOrg }), (c) => User.orgMembership(c, TOKEN, ORG));
       expect(yield* said("active")).toEqual(
         Result.succeed({ _tag: "Member", state: "active", role: "admin" }),
       );
@@ -109,12 +113,32 @@ describe("the caller, as their own token reads them", () => {
         Result.succeed({ _tag: "Member", state: "pending", role: "admin" }),
       );
       expect(Result.isFailure(yield* said("invited"))).toBe(true);
+      // Another organization's membership at this login, or none named: not this one's.
+      for (const organization of [
+        { login: "o", id: 7999 },
+        { login: "o" },
+        { login: "o", id: null },
+        { login: "o", id: "7001" },
+        { login: "o", id: 7001.5 },
+        { login: "o", id: [7001] },
+        null,
+        "o",
+      ]) {
+        const r = yield* over(ok({ state: "active", role: "admin", organization }), (c) =>
+          User.orgMembership(c, TOKEN, ORG),
+        );
+        expect(Result.isFailure(r), JSON.stringify(organization)).toBe(true);
+      }
+      const bare = yield* over(ok({ state: "active", role: "admin" }), (c) =>
+        User.orgMembership(c, TOKEN, ORG),
+      );
+      expect(Result.isFailure(bare)).toBe(true);
       for (const role of ["member", "billing_manager"]) {
         expect(yield* said("active", role)).toEqual(
           Result.succeed({ _tag: "Member", state: "active", role }),
         );
       }
-      const none = yield* over([404, "", "{}"], (c) => User.orgMembership(c, TOKEN, "o"));
+      const none = yield* over([404, "", "{}"], (c) => User.orgMembership(c, TOKEN, ORG));
       expect(none).toEqual(Result.succeed({ _tag: "None" }));
       for (const answer of [
         [500, "", JSON.stringify({ state: "active", role: "admin" })],
@@ -126,7 +150,7 @@ describe("the caller, as their own token reads them", () => {
         ok({ state: "active", role: "" }),
         [200, "", "not json"],
       ] as const) {
-        const failing = yield* over(answer as Scripted, (c) => User.orgMembership(c, TOKEN, "o"));
+        const failing = yield* over(answer as Scripted, (c) => User.orgMembership(c, TOKEN, ORG));
         expect(Result.isFailure(failing), JSON.stringify(answer)).toBe(true);
       }
     }),
@@ -138,7 +162,7 @@ describe("each read is GitHub's own answer, one request, of a bounded size", () 
   const reads: ReadonlyArray<readonly [string, Read]> = [
     ["installationAccess", (c) => User.installationAccess(c, JWT, 1)],
     ["userId", (c) => User.userId(c, TOKEN)],
-    ["orgMembership", (c) => User.orgMembership(c, TOKEN, "o")],
+    ["orgMembership", (c) => User.orgMembership(c, TOKEN, ORG)],
   ];
 
   it.effect("a redirect, on GitHub's host or off it, fails: not followed", () =>
@@ -211,11 +235,11 @@ describe("each read is GitHub's own answer, one request, of a bounded size", () 
           "x-github-sso: required; url=https://github.com/orgs/o/sso\r\n",
           '{"message":"SAML"}',
         ],
-        (c) => User.orgMembership(c, TOKEN, "o"),
+        (c) => User.orgMembership(c, TOKEN, ORG),
       );
       expect(sso).toEqual(Result.succeed({ _tag: "SsoRequired" }));
       const other = yield* over([403, "", '{"message":"Forbidden"}'], (c) =>
-        User.orgMembership(c, TOKEN, "o"),
+        User.orgMembership(c, TOKEN, ORG),
       );
       expect(Result.isFailure(other) && other.failure._tag).toBe("GitHubForbidden");
     }),
@@ -226,11 +250,11 @@ describe("each read is GitHub's own answer, one request, of a bounded size", () 
       const asked: Array<string> = [];
       const fake = answeredBy((call) => {
         asked.push(call.path);
-        return ok({ state: "active", role: "admin" });
+        return ok({ state: "active", role: "admin", ...ofOrg });
       });
       const client = yield* Effect.provide(HttpClient.HttpClient, fake.http);
       for (const org of ["acme_corp", "a.b", "o/../x", "o?x=1", "o#x"]) {
-        yield* User.orgMembership(client, TOKEN, org);
+        yield* User.orgMembership(client, TOKEN, { login: org, id: 7001 });
       }
       expect(asked).toEqual([
         "/user/memberships/orgs/acme_corp",
@@ -240,7 +264,7 @@ describe("each read is GitHub's own answer, one request, of a bounded size", () 
         "/user/memberships/orgs/o%23x",
       ]);
       for (const org of ["", ".", ".."]) {
-        const r = yield* Effect.result(User.orgMembership(client, TOKEN, org));
+        const r = yield* Effect.result(User.orgMembership(client, TOKEN, { login: org, id: 7001 }));
         expect([org, Result.isFailure(r)]).toEqual([org, true]);
       }
       expect(asked.length).toBe(5);
@@ -278,7 +302,7 @@ describe("the round's re-check", () => {
     Effect.gen(function* () {
       const ask = (answer: Scripted) =>
         Effect.map(
-          over(answer, (c) => User.orgMembership(c, TOKEN, "o")),
+          over(answer, (c) => User.orgMembership(c, TOKEN, ORG)),
           (r) => (Result.isSuccess(r) ? r.success._tag : r.failure._tag),
         );
       expect(yield* ask([403, "x-github-sso: Required; url=https://x\r\n", "{}"])).toBe(
@@ -291,7 +315,7 @@ describe("the round's re-check", () => {
         yield* ask([
           200,
           "x-github-sso: required; url=https://x\r\n",
-          JSON.stringify({ state: "active", role: "admin" }),
+          JSON.stringify({ state: "active", role: "admin", ...ofOrg }),
         ]),
       ).toBe("Member");
     }),
@@ -301,7 +325,7 @@ describe("the round's re-check", () => {
     Effect.gen(function* () {
       const lone = "o\ud800";
       const membership = yield* over(ok({ state: "active", role: "admin" }), (c) =>
-        User.orgMembership(c, TOKEN, lone),
+        User.orgMembership(c, TOKEN, { login: lone, id: 7001 }),
       );
       expect(Result.isFailure(membership) && membership.failure._tag).toBe("GitHubFailed");
       const installed = yield* over(

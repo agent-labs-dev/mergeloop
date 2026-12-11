@@ -13,9 +13,11 @@
 //    account's, by id; anyone else, as a collaborator on its repos, is refused 403 `ACCOUNT_ONLY`.
 //    It needs no permission of the App's, so it waits on none.
 // 4. On an organization that approved: the caller's own membership, with their own token
-//    (`GET /user/memberships/orgs/{org}`, the login GitHub gave at 2). An owner is `active` and
-//    `admin`; pending, a member, a billing manager or none (404) is refused, 403 `OWNER_ONLY`.
-//    SAML enforced and the token not authorized for it (a 403 with `X-GitHub-SSO`): 403
+//    (`GET /user/memberships/orgs/{org}`, the login GitHub gave at 2, only where to ask: the
+//    answer reads only if its `organization.id` is the account's id from 2, as a renamed
+//    organization's old login may be another's by then). An owner is `active` and `admin`;
+//    pending, a member, a billing manager or none (404) is refused, 403 `OWNER_ONLY`. SAML
+//    enforced and the token not authorized for it (a 403 with `X-GitHub-SSO`): 403
 //    `SSO_REQUIRED`, which tells an owner what to do. On one that has not approved: the rule
 //    before this one, anyone signed in who sees the workspace writes (a member, or an outside
 //    collaborator on one of the repos MergeLoop is on there), as before. Only an organization's
@@ -128,9 +130,10 @@ export const decide = (i: Installation, token: CallerToken): Effect.Effect<void,
       return;
     }
     if (!access.members) return;
-    const said = yield* User.orgMembership(i.http, yield* token, access.accountLogin).pipe(
-      asCaller(() => unknown("the membership question: forbidden")),
-    );
+    const said = yield* User.orgMembership(i.http, yield* token, {
+      login: access.accountLogin,
+      id: access.accountId,
+    }).pipe(asCaller(() => unknown("the membership question: forbidden")));
     if (said._tag === "SsoRequired") return yield* new Forbidden({ message: SSO_REQUIRED });
     if (!(said._tag === "Member" && said.state === "active" && said.role === "admin")) {
       return yield* new Forbidden({ message: OWNER_ONLY });

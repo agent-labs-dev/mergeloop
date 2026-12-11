@@ -274,7 +274,11 @@ const twoWorkspaces = (call: Call): Scripted => {
     return [200, "", JSON.stringify(installationJson(2, { members: "read", login: "o2" }))];
   }
   if (call.method === "GET" && call.path === "/user/memberships/orgs/o2") {
-    return [200, "", JSON.stringify({ state: "active", role: "member" })];
+    return [
+      200,
+      "",
+      JSON.stringify({ state: "active", role: "member", organization: { login: "o2", id: 7002 } }),
+    ];
   }
   return githubAs("owner")(call);
 };

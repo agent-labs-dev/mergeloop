@@ -497,6 +497,10 @@ describe("what a CLI inherits", () => {
     expect(IMAGE_ENV.filter((name) => !listed.has(name))).toEqual([]);
   });
 
+  it("no proxy: the sandbox's egress is the platform's intercept, which no variable routes", () => {
+    expect(IMAGE_ENV.filter((name) => /PROXY/i.test(name))).toEqual([]);
+  });
+
   it("git's identity, dates and prompt, the XDG homes, and the package managers' homes", () => {
     const wanted = [
       "GIT_AUTHOR_NAME",

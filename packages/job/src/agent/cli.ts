@@ -66,6 +66,8 @@ export const bypassProxy = (
  *
  * and it can never hold a secret: no token, no URL (a proxy URL may carry a password), no git
  * config (`GIT_CONFIG_*` can set a header). Whatever else the job program holds stays with it.
+ * No proxy variable is needed: the job's sandbox reaches the outside through the platform's
+ * intercept of its HTTP(S) requests by host, which no variable routes.
  */
 export const INHERITED = [
   // A process's basics.

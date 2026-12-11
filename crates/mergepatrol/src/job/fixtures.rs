@@ -64,3 +64,39 @@ fn the_reply_fixtures_are_what_parse_review_reads() {
         path.display()
     );
 }
+
+/// What `run_command` keeps of each command of `packages/job/test/fixtures/commands.json`, held to
+/// `commands.rust.jsonl`, the copy the TypeScript port is tested against.
+#[tokio::test]
+async fn the_command_fixtures_are_what_run_command_keeps() {
+    let commands: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(dir().join("commands.json")).expect("commands"),
+    )
+    .expect("json");
+    let mut kept = String::new();
+    for cmd in commands {
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let ran = super::run_command(tmp.path(), &cmd).await.expect("ran");
+        kept.push_str(&format!(
+            "{}\n",
+            json!({
+                "cmd": cmd,
+                "passed": ran.passed,
+                "timed_out": ran.timed_out,
+                "not_run": ran.not_run,
+                "tail": ran.tail,
+            })
+        ));
+    }
+    let path = dir().join("commands.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &kept).expect("write the fixtures");
+        return;
+    }
+    let was = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        was == kept,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

@@ -2,31 +2,35 @@
 //
 // What the answer is decides how it goes, never how a header spells it:
 // - a 2xx answer is read as the stream every forwarded request asks for (`stream: true` is all a
-//   recording showed). Its lines go through byte for byte, a line at a time, while each is a field
-//   of a stream; anything else (a JSON body, a line of no field) is no stream, and the call is cut
-//   with an error written here. An error frame in it is written here (`reduce.ts`). A line that
-//   holds a whole secret, in any form, stops the stream there: no provider writes one;
+//   recording showed), as the event-stream format defines it: whole events, their data's lines
+//   joined, every line of an event counted against one bound (`MAX_LINE`). Each event goes through
+//   byte for byte once it is whole; a line of no field is no stream, and the call is cut. An error
+//   frame is written here (`reduce.ts`). Before an event is sent, `scan.ts` checks that it does not
+//   complete a credential or token in what the CLI will read: a second line, whose limits it states;
 // - any other answer is the provider's error, written here, and settled at nothing.
 //
 // The usage is held: Messages' `message_delta` events, cumulative, are held with everything after
 // them until `message_stop`, then settled at their last counts; a Responses `response.completed`
 // or `response.incomplete` is held until settled. The CLI gets them only once the settle commits.
-// Whatever ends the call before (the CLI hanging up or never reading, the connection breaking, a
-// line past `MAX_LINE`, no stream, no usable usage, the job ending) leaves the reservation in
+// Whatever ends the call before (the CLI hanging up or never reading, the connection breaking, an
+// event past `MAX_LINE`, no stream, no usable usage, the job ending) leaves the reservation in
 // place, marked cut, and aborts the upstream call. A Worker evicted mid-call never gets here, and
 // the reservation stands all the same.
 //
 // What the call was, for the refund (§5.3), is told the record once, before the CLI can act on it:
 //
-// | What the proxy saw                                              | The record says   |
-// |-----------------------------------------------------------------|-------------------|
-// | model output (any event but the stream's opening, or an error)  | model response, before that output is sent |
-// | a 401, 402, 403, 429 or 5xx                                     | refusal           |
-// | any other non-2xx                                               | neither           |
-// | before any output: an error frame naming a refusal              | refusal           |
-// | before any output: another error frame                          | neither           |
-// | before any output: the stream broken, empty, ended, or no stream | refusal          |
-// | before any output: the CLI hanging up, or the job ending        | neither           |
+// | What the proxy saw                                                    | The record says     |
+// |-----------------------------------------------------------------------|---------------------|
+// | model output sent to the CLI: the first event past the opening, sent  | model response      |
+// |   whole (a held usage event counts once it is released)               |   (before it goes)  |
+// | a 401, 402, 403, 429 or 5xx                                           | refusal             |
+// | any other non-2xx                                                     | neither             |
+// | before any output: an error frame naming a refusal                    | refusal             |
+// | before any output: another error frame                                | neither             |
+// | before any output: the stream broken, empty, ended, or no stream      | refusal             |
+// | before any output: the CLI hanging up, or the job ending              | neither             |
+// | before any output: a cut for this proxy's own limits (an event or a   | neither             |
+// |   hold past `MAX_LINE`, a secret, a settle that failed)               |                     |
 //
 // Every write to the record is awaited, and the caller hands each to the platform's own keeping
 // (the Worker's `waitUntil`) so none is lost when the response ends.
@@ -35,7 +39,6 @@ import type { Api, Grant } from "./grant.ts";
 import { type Json, parse } from "./json.ts";
 import { messagesUsage, responsesUsage, settle } from "./meter.ts";
 import {
-  holdsSecret,
   MAX_ERROR,
   reduceError,
   reduceFrame,
@@ -43,8 +46,9 @@ import {
   refusingStatus,
   responseHeaders,
 } from "./reduce.ts";
+import { SecretScan } from "./scan.ts";
 
-/** The longest line a stream may send, and the most of a stream held at once. */
+/** The most one event may be, every line of it counted, and the most of a stream held at once. */
 export const MAX_LINE = 1024 * 1024;
 
 /** What a generation request was, for the refund: answered by the model, refused, or neither. */
@@ -192,17 +196,6 @@ class Stop extends Error {
   }
 }
 
-/** Every string a JSON value holds, by the name of the field it is under (`""` in an array). */
-function* strings(v: Json, key = ""): Generator<[string, string]> {
-  if (typeof v === "string") yield [key, v];
-  else if (Array.isArray(v)) for (const x of v) yield* strings(x as Json);
-  else if (v !== null && typeof v === "object")
-    for (const [k, x] of Object.entries(v)) yield* strings(x as Json, k);
-}
-
-/** The most field names whose text is followed across a stream. */
-const FIELDS = 64;
-
 /** The provider's answer to `call`, as the CLI gets it. */
 export const relay = async (call: Call, upstream: Response): Promise<Response> => {
   const secrets = secretsOf(call.grant, call.token);
@@ -255,48 +248,28 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
 
   headers.set("content-type", "text/event-stream");
   const reader = upstream.body.getReader();
+  const scan = new SecretScan(secrets);
   let start: Json | undefined;
   let output = false;
   let refused = false;
   /** What the call was, had it ended now, by its own end or the provider's (else the CLI's). */
   const outcome = (byProvider: boolean): Outcome =>
     output ? "model-response" : refused || (byProvider && !call.endedByJob()) ? "refusal" : "other";
-  // The line being read; the event being read (its kind once known, what of it is kept); and,
-  // once the usage began, everything held until it is settled.
+  // The line being read; the event being read, every line of it counted against one bound; and,
+  // once the usage began, every event held until it is settled.
   let rest: Array<Uint8Array> = [];
   let restSize = 0;
-  type Kind = "pass" | "start" | "usage" | "error";
-  let event: {
-    kind: Kind | undefined;
-    type: string;
-    lines: Array<Uint8Array>;
-    data: Array<string>;
-    /** Whether it is model output: any event but the stream's opening. */
-    output: boolean;
-  } = { kind: undefined, type: "", lines: [], data: [], output: false };
+  let event: { lines: Array<Uint8Array>; size: number; name?: string; data: Array<string> } = {
+    lines: [],
+    size: 0,
+    data: [],
+  };
   let holding = false;
   const held: Array<Uint8Array> = [];
   let heldSize = 0;
   const usages: Array<Json> = [];
   let closed = false;
-  // What the CLI will decode, followed across lines and events: for each field, the end of the
-  // text sent under it (a model's text comes in pieces), long enough to hold any secret's form.
-  const tail = 3 * Math.max(0, ...secrets.map((x) => x.length)) + 8;
-  const followed = new Map<string, string>();
-  const scan = (text: string) => {
-    if (holdsSecret(text, secrets)) throw new Stop();
-    const data = field(text, "data");
-    const v = data === undefined ? undefined : value(data);
-    if (v === undefined) return;
-    for (const [k, piece] of strings(v)) {
-      const joined = (followed.get(k) ?? "") + piece;
-      if (holdsSecret(joined, secrets)) throw new Stop();
-      followed.delete(k);
-      followed.set(k, joined.slice(-tail));
-      if (followed.size > FIELDS) followed.delete(followed.keys().next().value as string);
-    }
-  };
-  // The first output is told the record before the CLI can read it.
+  // The model ran once its output is sent to the CLI: told the record before the CLI can read it.
   const first = async () => {
     if (output) return;
     output = true;
@@ -310,86 +283,67 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
         const emit = () => {
           if (out.length > 0 && !closed) controller.enqueue(concat(out.splice(0)));
         };
-        const keep = (line: Uint8Array) => {
-          heldSize += line.length;
+        const keep = (bytes: Uint8Array) => {
+          heldSize += bytes.length;
           if (heldSize > MAX_LINE) throw new Stop();
-          held.push(line);
+          held.push(bytes);
         };
-        const put = (bytes: Uint8Array) => (holding ? keep(bytes) : out.push(bytes));
-        // A line sent as it came: never one that, with what was sent before it, holds a whole
-        // secret. The first line of model output's data is told the record before it goes.
-        const send = async (line: Uint8Array, output: boolean) => {
-          const text = content(line);
-          scan(text);
-          if (output && field(text, "data") !== undefined) await first();
-          put(line);
+        /** A whole event, as the event-stream format reads it: its name, its data's lines joined. */
+        const onEvent = async (
+          raw: Uint8Array,
+          name: string | undefined,
+          dataLines: Array<string>,
+        ) => {
+          const data = dataLines.join("\n");
+          const v = dataLines.length === 0 ? undefined : value(data);
+          const type = name ?? (isObj(v) && typeof v.type === "string" ? v.type : undefined);
+          // An event with no type goes nowhere: no CLI acts on it.
+          if (type === undefined) return;
+          if (ERRORS[call.api].has(type)) {
+            if (!output) refused ||= v !== undefined && refusingFrame(v);
+            if (!output) await tell(refused ? "refusal" : "other");
+            const frame = `event: ${type}\ndata: ${reduceFrame(call.api, type, v, secrets, call.grant.model)}\n\n`;
+            return void (holding ? keep : (b: Uint8Array) => out.push(b))(encoder.encode(frame));
+          }
+          // Checked before it is sent: with what came before, it must not complete a secret.
+          if (scan.holds(decoder.decode(raw), v)) throw new Stop();
+          if (type === "message_start")
+            start = isObj(v) && isObj(v.message) ? v.message.usage : undefined;
+          if (USAGE[call.api].has(type)) {
+            holding = true;
+            usages.push(v ?? null);
+          }
+          if (holding) {
+            keep(raw);
+            if (!SETTLED[call.api].has(type)) return;
+            emit();
+            holding = false;
+            // The usage reaches the CLI only once its settle has committed; it is output then.
+            if (!(await end(cost(call, start, usages)))) throw new Stop();
+            await first();
+            out.push(...held.splice(0));
+            heldSize = 0;
+            return;
+          }
+          if (!OPENING[call.api].has(type)) await first();
+          out.push(raw);
         };
         const onLine = async (line: Uint8Array) => {
           const text = content(line);
           if (!streamLine(text)) throw new Stop(true);
-          if (text === "") {
-            const { kind, type, lines, output } = event;
-            const data = event.data.join("\n");
-            event = { kind: undefined, type: "", lines: [], data: [], output: false };
-            // An event with no type, or none ended, goes nowhere: no CLI acts on it.
-            if (kind === undefined) return;
-            if (kind === "error") {
-              const v = value(data);
-              if (!output) refused ||= v !== undefined && refusingFrame(v);
-              if (!output) await tell(refused ? "refusal" : "other");
-              put(
-                encoder.encode(
-                  `event: ${type}\ndata: ${reduceFrame(call.api, type, v, secrets, call.grant.model)}\n\n`,
-                ),
-              );
-              return;
-            }
-            if (kind === "start") {
-              const v = value(data);
-              start = isObj(v) && isObj(v.message) ? v.message.usage : undefined;
-            }
-            if (kind === "usage") usages.push(value(data) ?? null);
-            for (const l of lines) await send(l, output);
-            await send(line, output);
-            if (SETTLED[call.api].has(type) && holding) {
-              emit();
-              holding = false;
-              const settled = await end(cost(call, start, usages));
-              // The usage reaches the CLI only once its settle has committed.
-              if (!settled) throw new Stop();
-              out.push(...held.splice(0));
-              heldSize = 0;
-            }
-            return;
-          }
-          const data = field(text, "data");
-          if (data !== undefined) {
-            event.data.push(data);
-            if (event.data.reduce((n, d) => n + d.length, 0) > MAX_LINE) throw new Stop();
-          }
-          if (event.kind !== undefined) {
-            if (event.kind === "error") return;
-            return send(line, event.output);
-          }
+          event.size += line.length;
+          if (event.size > MAX_LINE) throw new Stop();
           event.lines.push(line);
-          const named = field(text, "event");
-          const v = named === undefined && data !== undefined ? value(data) : undefined;
-          const type = named ?? (isObj(v) && typeof v.type === "string" ? v.type : undefined);
-          if (type === undefined) return;
-          event.type = type;
-          if (ERRORS[call.api].has(type)) {
-            event.kind = "error";
-            event.lines = [];
+          if (text !== "") {
+            const name = field(text, "event");
+            if (name !== undefined) event.name = name;
+            const data = field(text, "data");
+            if (data !== undefined) event.data.push(data);
             return;
           }
-          event.output = !OPENING[call.api].has(type);
-          event.kind = USAGE[call.api].has(type)
-            ? "usage"
-            : type === "message_start"
-              ? "start"
-              : "pass";
-          if (event.kind === "usage") holding = true;
-          for (const l of event.lines.splice(0)) await send(l, event.output);
+          const done = event;
+          event = { lines: [], size: 0, data: [] };
+          await onEvent(concat(done.lines), done.name, done.data);
         };
         const stop = async (how: "close" | "error", byProvider: boolean) => {
           await end(undefined);
@@ -402,14 +356,12 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
         try {
           while (out.length === 0 && !closed) {
             const { done, value: chunk } = await reader.read();
-            // Whatever of an event or line is left unended is dropped: no CLI acts on it.
             // A line left unended is no stream's; an event left unended is dropped.
             if (done) return rest.length > 0 ? stop("error", true) : stop("close", true);
             let from = 0;
             for (let nl = chunk.indexOf(10); nl !== -1; nl = chunk.indexOf(10, from)) {
               const piece = chunk.subarray(from, nl + 1);
               from = nl + 1;
-              if (restSize + piece.length > MAX_LINE + 2) throw new Stop();
               const line = rest.length === 0 ? piece : concat([...rest, piece]);
               rest = [];
               restSize = 0;

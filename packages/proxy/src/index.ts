@@ -6,4 +6,5 @@ export * from "./meter.ts";
 export * from "./reduce.ts";
 export * from "./relay.ts";
 export * from "./request.ts";
+export * from "./scan.ts";
 export * from "./shape.ts";

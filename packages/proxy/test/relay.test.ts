@@ -176,12 +176,11 @@ const finalEnd = (api: Api, c: Captured): number => {
 
 /** Where the first model output's first line ends in `c`: from there the model has answered. */
 const outputAt = (api: Api, c: Captured): number => {
-  // The model's output is on its way once the first output event's data line is sent.
+  // The model's output is on its way once the first output event is sent, whole.
   const name =
     api === "messages" ? "event: content_block_start\n" : "event: response.output_item.added\n";
   const s = str(c.bytes);
-  const data = s.indexOf("\n", s.indexOf(name) + name.length);
-  return new TextEncoder().encode(s.slice(0, data + 1)).length;
+  return new TextEncoder().encode(s.slice(0, s.indexOf("\n\n", s.indexOf(name)) + 2)).length;
 };
 
 describe("a clean stream", () => {
@@ -1255,5 +1254,200 @@ describe("the refund, each row from both sides (review 2, N4, N5)", () => {
       );
       expect(state.outcomes).toEqual(["refusal"]);
     }
+  });
+});
+
+/** The model text a CLI decodes from `bytes`: each event's data lines joined, every text field, and its tool input parsed. */
+const cliText = (bytes: Uint8Array): string => {
+  const out: Array<string> = [];
+  let partial = "";
+  for (const block of str(bytes).split("\n\n")) {
+    const data = block
+      .split("\n")
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).replace(/^ /, ""))
+      .join("\n");
+    if (data === "") continue;
+    let v: unknown;
+    try {
+      v = JSON.parse(data);
+    } catch {
+      out.push(data);
+      continue;
+    }
+    const walk = (x: unknown, k = ""): void => {
+      if (typeof x === "string") {
+        if (k === "partial_json") partial += x;
+        else out.push(x);
+      } else if (Array.isArray(x)) for (const y of x) walk(y);
+      else if (x !== null && typeof x === "object")
+        for (const [kk, y] of Object.entries(x)) walk(y, kk);
+    };
+    walk(v);
+  }
+  let parsed = "";
+  try {
+    parsed = JSON.stringify(JSON.parse(partial));
+    parsed =
+      JSON.parse(partial) && Object.values(JSON.parse(partial) as Record<string, string>).join("");
+  } catch {
+    parsed = partial;
+  }
+  return out.join("") + parsed;
+};
+
+/** A Messages stream whose deltas are `blocks`, each an event's raw data line(s). */
+const stream = (blocks: ReadonlyArray<string>): Uint8Array => {
+  const s = str(messagesText.bytes);
+  const at = s.indexOf("event: content_block_delta\n");
+  const end = s.indexOf("\n\n", at) + 2;
+  return text(s.slice(0, at) + blocks.map((b) => `${b}\n\n`).join("") + s.slice(end));
+};
+const delta = (key: string, piece: string) =>
+  `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: key === "partial_json" ? "input_json_delta" : key === "thinking" ? "thinking_delta" : "text_delta", [key]: piece } })}`;
+
+describe("the secret scan, built once (review 3, R1)", () => {
+  const stopped = async (bytes: Uint8Array) => {
+    const { state, ledger } = record();
+    const { bytes: got, ended } = await drain(
+      await relay(
+        call("messages", anthropic, ledger),
+        unkind({ ...messagesText, bytes }, { chunk: 7 }).response,
+      ),
+    );
+    return { ended, whole: cliText(got).includes(KEY), log: state.log };
+  };
+
+  it("catches the reviewer's four: multi-line data, past many fields, across two fields, inside an escape", async () => {
+    const half = 20;
+    const cases = [
+      // An event's data over two lines, the key's first letter escaped.
+      `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,\ndata: "delta":{"type":"text_delta","text":"see \\u0073${KEY.slice(1)}"}}`,
+      // Past sixty-four other fields in between.
+      [
+        delta("text", KEY.slice(0, half)),
+        `event: ping\ndata: ${JSON.stringify(Object.fromEntries(Array.from({ length: 70 }, (_, i) => [`f${i}`, 1])))}`,
+        delta("text", KEY.slice(half)),
+      ].join("\n\n"),
+      // Its halves in two fields.
+      [delta("thinking", KEY.slice(0, half)), delta("text", KEY.slice(half))].join("\n\n"),
+      // Split inside an escape, in a tool's partial input.
+      [delta("partial_json", '{"k":"\\u00'), delta("partial_json", `73${KEY.slice(1)}"}`)].join(
+        "\n\n",
+      ),
+    ];
+    for (const c of cases) {
+      const r = await stopped(stream([c]));
+      expect([c.slice(0, 60), r.ended, r.whole]).toEqual([c.slice(0, 60), "error", false]);
+    }
+  });
+
+  it("never lets a secret reach the CLI whole, however it is split across events, fields and escapes", async () => {
+    let seed = 7;
+    const random = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    const escaped = (s: string, style: number) =>
+      style === 0
+        ? s
+        : [...s]
+            .map((c) =>
+              random(3) === 0 ? `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}` : c,
+            )
+            .join("");
+    for (let cut = 1; cut < KEY.length; cut++) {
+      const pieces = [KEY.slice(0, cut), KEY.slice(cut)];
+      if (random(2) === 0 && cut > 2)
+        pieces.splice(0, 1, KEY.slice(0, cut - 1), KEY.slice(cut - 1, cut));
+      const field = ["text", "thinking"][random(2)] as string;
+      const blocks = pieces.map((p, i) => {
+        const style = random(2);
+        const data = JSON.stringify({
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", [i % 2 === 0 ? field : "text"]: "§" },
+        });
+        const line = `event: content_block_delta\ndata: ${data.replace('"§"', `"${escaped(p, style)}"`)}`;
+        // Sometimes the data over two lines.
+        return random(3) === 0 ? line.replace(',"delta":', ',\ndata: "delta":') : line;
+      });
+      const r = await stopped(stream(blocks));
+      expect([cut, r.whole]).toEqual([cut, false]);
+      expect([cut, r.ended]).toEqual([cut, "error"]);
+    }
+  }, 60_000);
+
+  it("states its limit: a secret interleaved with other text is not one it can see", async () => {
+    const interleaved = [...KEY].join(" ");
+    const r = await stopped(stream([delta("text", interleaved)]));
+    expect(r.ended).toBe("close");
+  });
+});
+
+describe("one bounded event (review 3, R3)", () => {
+  it("lines before an event's name count toward its bound: comments past MAX_LINE stop the stream", async () => {
+    const comments = Array.from({ length: 40 }, () => `: ${"x".repeat(100_000)}`).join("\n");
+    const s = text(`${comments}\nevent: ping\ndata: {"type":"ping"}\n\n`);
+    const { state, ledger } = record();
+    const up = unkind({ ...messagesText, bytes: s }, { chunk: 65_536 });
+    const { ended } = await drain(await relay(call("messages", anthropic, ledger), up.response));
+    expect(ended).toBe("error");
+    expect(up.seen.pulled).toBeLessThan(MAX_LINE + 2 * 65_536);
+    expect(state.outcomes).toEqual(["other"]);
+  });
+});
+
+describe("the model ran only once output is sent (review 3, R4)", () => {
+  // A stream whose first event past the opening is the usage, which is held.
+  const usageFirst = (c: Captured, from: string) => {
+    const s = str(c.bytes);
+    const open = s.slice(0, s.indexOf("\n\n") + 2);
+    return text(open + s.slice(s.indexOf(from)));
+  };
+
+  it("a held usage event is not output: a settle that fails after it is neither", async () => {
+    for (const [api, grant, c, from] of [
+      ["messages", anthropic, messagesText, "event: message_delta"],
+      ["responses", openai, responsesText, "event: response.completed"],
+    ] as const) {
+      const outcomes: Array<Outcome> = [];
+      const ledger: Ledger = {
+        settle: () => Promise.reject(new Error("record unavailable")),
+        cut: async () => {},
+        answered: async (o) => {
+          outcomes.push(o);
+        },
+      };
+      const { bytes } = await drain(
+        await relay(
+          call(api, grant, ledger),
+          unkind({ ...c, bytes: usageFirst(c, from) }).response,
+        ),
+      );
+      expect([api, str(bytes).includes(from)]).toEqual([api, false]);
+      expect([api, outcomes]).toEqual([api, ["other"]]);
+    }
+  });
+
+  it("a stream that drops while its usage is held is the provider's failure; released, the model ran", async () => {
+    const held = usageFirst(messagesText, "event: message_delta");
+    const dropped = text(str(held).slice(0, str(held).indexOf("event: message_stop")));
+    const a = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, a.ledger),
+        unkind({ ...messagesText, bytes: dropped }).response,
+      ),
+    );
+    expect(a.state.outcomes).toEqual(["refusal"]);
+    const b = record();
+    await drain(
+      await relay(
+        call("messages", anthropic, b.ledger),
+        unkind({ ...messagesText, bytes: held }).response,
+      ),
+    );
+    expect(b.state.outcomes).toEqual(["model-response"]);
   });
 });

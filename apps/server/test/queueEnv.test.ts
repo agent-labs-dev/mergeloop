@@ -6,7 +6,7 @@ import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type RepoConfig, RepoName, ReviewSettings } from "@mergeloop/core";
-import { GitHub } from "@mergeloop/github";
+import { GitHub, GitHubFailed, RequestCount } from "@mergeloop/github";
 import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
 import {
   Analytics,
@@ -26,6 +26,7 @@ import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Settings, Workspaces } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -403,4 +404,47 @@ describe("a GitHub that fails every call", () => {
       ),
     ),
   );
+});
+
+// The platform counts HTTP requests, not the queue's calls: a page, a retry or a token mint is
+// one more. The object caps an alarm's requests with `RequestCount`, which the GitHub client
+// reads at each request from the calling fiber (`@mergeloop/github`'s `countOne`): it must reach
+// through the queue to the calls its steps make.
+describe("an alarm's cap on requests to GitHub", () => {
+  it.effect("reachesEveryCallTheQueueMakes", () => {
+    const seen: Array<number | undefined> = [];
+    const counting = {
+      ...failingGitHub(7, "after the count"),
+      configFile: () =>
+        RequestCount.use((c) => {
+          seen.push(c.limit);
+          return Effect.fail(new GitHubFailed({ reason: "after the count" }));
+        }),
+    } as unknown as GitHub["Service"];
+    return Effect.gen(function* () {
+      const queue = yield* Layer.build(
+        Queue.layer(held.repo).pipe(
+          Layer.provide(
+            queueEnv(held, { github: counting, webhooks: false, billing: false }).pipe(
+              Layer.provide(around()),
+            ),
+          ),
+          Layer.provideMerge(
+            Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+              Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+            ),
+          ),
+        ),
+      ).pipe(Effect.map((ctx) => Context.get(ctx, Queue)));
+      yield* queue.wake;
+      for (let i = 0; i < 3; i++) {
+        yield* Effect.exit(
+          queue.runDue.pipe(Effect.provideService(RequestCount, { count: 0, limit: 7 })),
+        );
+        yield* TestClock.adjust("2 minutes");
+      }
+      expect(seen.length).toBeGreaterThan(0);
+      expect(new Set(seen)).toEqual(new Set([7]));
+    }).pipe(Effect.scoped);
+  });
 });

@@ -9,7 +9,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type { Applied, DoorView } from "./Delivery.ts";
 import type RepoQueue from "./RepoQueue.ts";
-import { nextAlarm, PROBE_OBJECT, type RepoQueueState, TICK_AFTER_MS } from "./RepoQueue.ts";
+import {
+  nextAlarm,
+  PROBE_OBJECT,
+  type RepoQueueState,
+  START_OBJECT,
+  type Started,
+  TICK_AFTER_MS,
+} from "./RepoQueue.ts";
 
 /** A repo's queue actor could not be reached or failed to answer: worth a retry. */
 export class QueueUnavailable extends Data.TaggedError("QueueUnavailable")<{
@@ -67,6 +74,14 @@ export class RepoQueues extends Context.Service<
     ) => Effect.Effect<Applied, QueueUnavailable>;
     /** What the door's messages left in the repository's object. */
     readonly door: (repoId: number) => Effect.Effect<DoorView, QueueUnavailable>;
+    /**
+     * Starts the repository's queue, the switch on, if it has no alarm yet, its first alarm
+     * `delayMs` on (`RepoQueue.start`).
+     */
+    readonly start: (repoId: number, delayMs: number) => Effect.Effect<Started, QueueUnavailable>;
+    /** Where the start run stopped (`START_OBJECT`): `""` to start from the first repo. */
+    readonly startCursor: Effect.Effect<string, QueueUnavailable>;
+    readonly setStartCursor: (cursor: string) => Effect.Effect<void, QueueUnavailable>;
   }
 >()("@mergeloop/server/RepoQueues") {
   /** One Durable Object per repository, named by `nameOf` its id. */
@@ -82,6 +97,17 @@ export class RepoQueues extends Context.Service<
         deliver: (repoId, message) =>
           onRepo(repoId)((name) => queues.getByName(name).deliver(message)),
         door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
+        startCursor: Effect.suspend(() =>
+          rpc(START_OBJECT)(() => queues.getByName(START_OBJECT).startCursor()),
+        ).pipe(Effect.map((c) => (c as string | null) ?? "")),
+        setStartCursor: (cursor) =>
+          Effect.suspend(() =>
+            rpc(START_OBJECT)(() => queues.getByName(START_OBJECT).setStartCursor(cursor)),
+          ),
+        start: (repoId, delayMs) =>
+          onRepo(repoId)((name) => queues.getByName(name).start(repoId, delayMs)).pipe(
+            Effect.map((started) => started as Started),
+          ),
       }),
     );
 
@@ -96,6 +122,7 @@ export class RepoQueues extends Context.Service<
             wokeAt: null,
             alarmAt: null,
             ticks: 0,
+            failing: null,
           },
       );
     return RepoQueues.of({
@@ -117,6 +144,13 @@ export class RepoQueues extends Context.Service<
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
       door: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
+      start: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
+      startCursor: Effect.fail(
+        new QueueUnavailable({ key: START_OBJECT, cause: "no SQLite in memory" }),
+      ),
+      setStartCursor: () =>
+        Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "no SQLite in memory" })),
     });
   });
 
@@ -130,6 +164,9 @@ export class RepoQueues extends Context.Service<
       deliver: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      start: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      startCursor: Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),
+      setStartCursor: () => Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),
     }),
   );
 }

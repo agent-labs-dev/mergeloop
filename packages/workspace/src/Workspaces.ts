@@ -167,6 +167,11 @@ export class Workspaces extends Context.Service<
       installationId: number,
       repoId: number,
     ) => Effect.Effect<Option.Option<RepoState>, StoreError>;
+    /**
+     * The live repo of GitHub's id `repoId`, in whichever installation has it: a transfer retires
+     * the other's row, so there is one at most. What a repo's object acts as.
+     */
+    readonly liveRepo: (repoId: number) => Effect.Effect<Option.Option<RepoState>, StoreError>;
     /** What a webhook needs: the id of the live repo GitHub calls `name` in the installation. */
     readonly repoId: (
       installationId: number,
@@ -432,6 +437,16 @@ export class Workspaces extends Context.Service<
               AND gone_at IS NULL`.pipe(
             Effect.map((rows) => (rows[0] === undefined ? Option.none() : repoState(rows[0]))),
             wrap("read repo"),
+          ),
+        liveRepo: (repoId) =>
+          sql<RepoRow>`SELECT ${sql.literal(COLUMNS)} FROM repos
+            WHERE repo_id = ${repoId} AND gone_at IS NULL LIMIT 2`.pipe(
+            wrap("read repo"),
+            Effect.flatMap((rows) =>
+              rows.length > 1
+                ? Effect.fail(new StoreError({ message: `repo ${repoId} is live twice` }))
+                : Effect.succeed(rows[0] === undefined ? Option.none() : repoState(rows[0])),
+            ),
           ),
         repoId: (installationId, name) =>
           sql<{ repo_id: number }>`SELECT repo_id FROM repos

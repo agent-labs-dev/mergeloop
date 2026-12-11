@@ -9,7 +9,13 @@ import { rereads } from "@mergeloop/discovery";
 import { type BillingServices, fixedAt, Limiter } from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { type DoorMessageEncoded, type Rereads, sign, WebhookSecret } from "@mergeloop/webhooks";
+import {
+  type DoorMessage,
+  type DoorMessageEncoded,
+  type Rereads,
+  sign,
+  WebhookSecret,
+} from "@mergeloop/webhooks";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as Clock from "effect/Clock";
@@ -47,13 +53,21 @@ export interface Obj {
   >;
   readonly store: Store.RepoStore["Service"];
   readonly alarm: DoorAlarm<never>;
+  /** What the door handed to the queue, in order. */
+  readonly handed: Array<DoorMessage>;
 }
 
 /** How an object applies a message: `deliver`, or a wrong way a fixture gives. */
 export type Apply = (obj: Obj, message: unknown) => Effect.Effect<unknown, unknown>;
 
 export const applyInTransaction: Apply = (obj, message) =>
-  deliver(obj.store, obj.alarm, message).pipe(Effect.provide(obj.context));
+  deliver(
+    obj.store,
+    obj.alarm,
+    message,
+    (m) => Effect.sync(() => void obj.handed.push(m)),
+    Effect.void,
+  ).pipe(Effect.provide(obj.context));
 
 /** What a world saw. */
 export interface Seen {
@@ -185,7 +199,7 @@ export const makeWorld = async (options: Options = {}) => {
             ON CONFLICT (id) DO UPDATE SET at = excluded.at`),
         ),
     };
-    return { context, store, alarm } satisfies Obj;
+    return { context, store, alarm, handed: [] } satisfies Obj;
   }).pipe(Effect.orDie);
 
   const objectOf = (name: string) =>
@@ -211,6 +225,9 @@ export const makeWorld = async (options: Options = {}) => {
       wake: () => Effect.die("unused"),
       status: () => Effect.die("unused"),
       probe: Effect.die("unused"),
+      start: () => Effect.die("unused"),
+      startCursor: Effect.die("unused"),
+      setStartCursor: () => Effect.die("unused"),
       deliver: (repoId, message) => {
         const name = options.nameOf?.(repoId, message) ?? `repo:${repoId}`;
         if (options.hang) {

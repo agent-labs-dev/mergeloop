@@ -37,8 +37,15 @@
 //   poll instead, and merges nothing, until the setting is 1.
 //
 // Known gaps, as the Rust's, each shown by a test:
+// - A rejected merge whose ejection labels GitHub refuses polls the ended merge until the pending
+//   bound, then runs the job again, half an hour on; the Rust ran it again at the next tick
+//   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - An ejection tried again does not see a push since its first try: the Rust's next tick ran the
+//   job again on the new head (`loopEdgeCases.test.ts`, a `fails` test). Its first try may not see one,
+//   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
+//   tell itself from the first without state.
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses

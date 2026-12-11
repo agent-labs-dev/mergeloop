@@ -47,7 +47,20 @@ export const checksFor = async (
   events: Array<JobEvent>,
 ): Promise<Verify> => {
   if (spec.verify.length > 0) return { _tag: "Configured", commands: spec.verify };
-  const ci = await checksFromCi(dir);
+  let ci: Array<string>;
+  try {
+    ci = await checksFromCi(dir);
+  } catch (e) {
+    if (!(e instanceof Budget.Spent)) throw e;
+    // As the Rust gets none from a workflow it cannot read: they are the agent's hints, never a
+    // reason to fail a job. Its owner is told which bound, and what to do.
+    event(
+      events,
+      "verify",
+      `the repo sets no verify commands, and its CI's checks were not read: .github/workflows ${PAST[e.bound]}. Set verify to name the checks to run.`,
+    );
+    return { _tag: "None" };
+  }
   if (ci.length === 0) return { _tag: "None" };
   event(events, "verify", `the repo sets no verify commands: ${ci.length} from its CI`);
   return { _tag: "Ci", commands: ci };
@@ -61,9 +74,16 @@ export const READ_CHUNK = 64 * 1024;
 /**
  * What reading the CI's workflows is one step of, with its budget: the bytes of every name listed
  * and every workflow read, in all; the entries listed, whatever each turns out to be; and its time.
- * Past any, the job fails.
+ * Past any, the agent gets no checks from CI, and the job says why.
  */
 export const CI_READ: Budget.Bounds = { bytes: 16 * 1024 * 1024, entries: 1_000, ms: 10_000 };
+
+/** What a repo past each of `CI_READ`'s bounds has done, as its owner is told. */
+const PAST: Record<Budget.Bound, string> = {
+  bytes: `holds past ${CI_READ.bytes / (1024 * 1024)} MiB of workflows`,
+  entries: `holds past ${CI_READ.entries} entries`,
+  time: `took past ${CI_READ.ms / 1_000}s to read`,
+};
 
 /**
  * `path` opened for reading if it is a regular file (a link to one followed, as the Rust's
@@ -126,16 +146,20 @@ async function* entries(at: string): AsyncIterable<string> {
 
 /**
  * The commands the repo's own workflows run for a pull request, read from the checkout, one
- * workflow at a time: only the commands are kept. All of it is one step, held to `within`: each
- * entry `list` gives is counted as it is listed, and its name spent, before it is kept or opened.
+ * workflow at a time by `verify`: only the commands are kept. All of it is one step, held to
+ * `within`: each entry `list` gives is counted as it is listed, and its name spent, before it is
+ * kept or opened; only a workflow's name is opened. The budget is checked after the last work, so
+ * nothing worked out past a bound is given.
  */
 export const checksFromCi = async (
   dir: string,
   list: (at: string) => AsyncIterable<string> | Iterable<string> = entries,
   within: Budget.Budget = Budget.of("reading the CI's workflows", CI_READ),
+  verify: (files: ReadonlyArray<readonly [string, string]>) => Array<string> = Ci.verifyFromCi,
 ): Promise<Array<string>> => {
   const at = join(dir, ".github/workflows");
   const names: Array<Buffer> = [];
+  Budget.check(within);
   try {
     for await (const name of list(at)) {
       Budget.entry(within);
@@ -153,15 +177,20 @@ export const checksFromCi = async (
   const commands: Array<string> = [];
   for (const bytes of names) {
     const name = bytes.toString();
+    // What `Ci.verifyFromCi` would take no command from is not read: as the Rust's result.
+    if (!name.endsWith(".yml") && !name.endsWith(".yaml")) continue;
     const text = await readWorkflow(join(at, name), within);
     if (text === undefined) continue;
+    const found = verify([[name, text]]);
+    Budget.check(within);
     // As `Ci.verifyFromCi` takes them all at once: each command once, at most `Ci.MAX`.
-    for (const command of Ci.verifyFromCi([[name, text]])) {
+    for (const command of found) {
       if (commands.includes(command)) continue;
       commands.push(command);
       if (commands.length === Ci.MAX) return commands;
     }
   }
+  Budget.check(within);
   return commands;
 };
 

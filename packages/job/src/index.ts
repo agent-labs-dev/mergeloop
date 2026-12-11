@@ -1,3 +1,4 @@
+export * as Handed from "./handed.ts";
 export * as Markers from "./markers.ts";
 export * as Prompts from "./prompts.ts";
 export * as Question from "./question.ts";

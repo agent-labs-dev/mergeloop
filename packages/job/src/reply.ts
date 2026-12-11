@@ -6,6 +6,8 @@ import { ReviewOutput } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Json from "./json.ts";
+import { ANY, type Shape } from "./json.ts";
 import { bounded, MAX_MARKER_VALUE } from "./markers.ts";
 
 /** How an agent's run ended. */
@@ -22,7 +24,7 @@ export type ReviewError =
 
 /** The most findings a review keeps, so its summary fits GitHub. */
 export const FINDINGS_MAX = 25;
-/** serde_json's: a reply nested deeper does not parse. */
+/** serde_json's: a reply nested deeper, where the Rust reads a value, does not parse. */
 export const DEPTH_MAX = 127;
 /** The most of any one string a review keeps: 16 KiB, in bytes of UTF-8. */
 export const STRING_MAX = MAX_MARKER_VALUE;
@@ -35,93 +37,32 @@ export const VOTES_MAX = 9;
 const NOT_JSON = "the agent's review is not JSON";
 const NO_PARSE = "the agent's review does not parse";
 
-const HEX4 = /^[0-9a-fA-F]{4}$/;
-const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-
 /**
- * Whether serde_json would lex `json`: it reads every token before any is dropped or converted,
- * which JSON.parse does first. So, over the text itself, in one pass: no lone surrogate in any
- * string, escaped or raw, key or value, kept or overwritten by a later duplicate key; no number
- * outside a double's range; no nesting past `DEPTH_MAX`. What is not JSON at all is left to
- * JSON.parse.
+ * `json` as the Rust reads a reply, by the reader of everything a job hands back: into a
+ * `serde_json::Value` first, so a key given twice keeps the last, and every number must be in a
+ * double's range; then into the type, so a number with a fraction or an exponent, or `-0`, is a
+ * float. `shape` refuses fields given twice where a caller reads as a struct does. Each string is
+ * made keepable and cut to `STRING_MAX`, and no more of it is held.
  */
-const lexes = (json: string): boolean => {
-  if (!json.isWellFormed()) return false;
-  let depth = 0;
-  for (let i = 0; i < json.length; i++) {
-    const c = json[i] as string;
-    if (c === '"') {
-      // An escaped high surrogate must be followed at once by an escaped low one.
-      let high = false;
-      for (i++; i < json.length && json[i] !== '"'; i++) {
-        if (json[i] !== "\\") {
-          if (high) return false;
-          continue;
-        }
-        const e = json[++i];
-        if (e !== "u") {
-          if (high) return false;
-          continue;
-        }
-        const hex = json.slice(i + 1, i + 5);
-        if (!HEX4.test(hex)) return false;
-        i += 4;
-        const u = Number.parseInt(hex, 16);
-        const isHigh = u >= 0xd800 && u < 0xdc00;
-        const isLow = u >= 0xdc00 && u < 0xe000;
-        if (high !== isLow) return false;
-        high = isHigh;
-      }
-      if (high) return false;
-    } else if (c === "-" || (c >= "0" && c <= "9")) {
-      NUMBER.lastIndex = i;
-      const token = NUMBER.exec(json)?.[0];
-      if (token === undefined || !Number.isFinite(Number(token))) return false;
-      i += token.length - 1;
-    } else if (c === "{" || c === "[") {
-      if (++depth > DEPTH_MAX) return false;
-    } else if (c === "}" || c === "]") depth--;
-  }
-  return true;
-};
-
-/** A number serde reads as a float, which no field of a review takes. */
-const FLOAT = Symbol("float");
-
 /** Why a span holds no value: it is not JSON, or it is JSON that serde_json refuses. */
 type NoValue = "not JSON" | "refused";
 
-/**
- * `json`, nested no deeper than `DEPTH_MAX`, as serde_json reads it, each string made keepable
- * and cut to `STRING_MAX`: what it would not lex is refused, and a number with a fraction or an
- * exponent, or `-0`, is a float. Only what JSON.parse calls a syntax error is not JSON.
- */
-const parse = (json: string): Result.Result<unknown, NoValue> => {
-  const lexed = lexes(json);
-  let value: unknown;
-  try {
-    value = JSON.parse(json, (_key, v, context?: { source?: string }) => {
-      if (typeof v === "string") return bounded(v);
-      const source = context?.source;
-      if (typeof v === "number" && source !== undefined && /[.eE]|^-0$/.test(source)) {
-        return FLOAT;
-      }
-      return v;
-    });
-  } catch (e) {
-    return Result.fail(e instanceof SyntaxError ? "not JSON" : "refused");
-  }
-  return lexed ? Result.succeed(value) : Result.fail("refused");
+export const parse = (json: string, shape: Shape = ANY): Result.Result<unknown, NoValue> => {
+  const read = Json.read(
+    json,
+    { depth: DEPTH_MAX, finite: true, kept: { bytes: STRING_MAX, keep: bounded } },
+    shape,
+  );
+  if (Result.isSuccess(read)) return Result.succeed(read.success);
+  return Result.fail(read.failure._tag === "NotJson" ? "not JSON" : "refused");
 };
 
 /**
  * Where the brackets that open at `start` close, read past strings: `end` just past the close,
- * or -1 when they never do. `reached` is how far it read, and `deep` whether they nest past
- * `DEPTH_MAX` on the way.
+ * or -1 when they never do. `reached` is how far it read.
  */
-const closing = (s: string, start: number): { end: number; reached: number; deep: boolean } => {
+const closing = (s: string, start: number): { end: number; reached: number } => {
   let depth = 0;
-  let deep = false;
   let inString = false;
   for (let i = start; i < s.length; i++) {
     const c = s[i];
@@ -129,36 +70,29 @@ const closing = (s: string, start: number): { end: number; reached: number; deep
       if (c === "\\") i++;
       else if (c === '"') inString = false;
     } else if (c === '"') inString = true;
-    else if (c === "{" || c === "[") {
-      if (++depth > DEPTH_MAX) deep = true;
-    } else if ((c === "}" || c === "]") && --depth === 0) {
-      return { end: i + 1, reached: i + 1, deep };
-    }
+    else if (c === "{" || c === "[") depth++;
+    else if ((c === "}" || c === "]") && --depth === 0) return { end: i + 1, reached: i + 1 };
   }
-  return { end: -1, reached: s.length, deep };
+  return { end: -1, reached: s.length };
 };
 
 /**
  * The one review among the outermost JSON objects in `text`, wherever prose puts braces around
  * it: none when there is none, or more than one. A well-formed object ends where its brackets
  * close, so each `{` is tried there. A span that is not JSON is prose, and is tried again from
- * the next `{`; an object serde_json refuses is passed over whole, so nothing inside it is read
- * in its place, and one nested past `DEPTH_MAX` is refused unread, whatever else it holds. Lexing and parsing a span cost no more than finding its close, which is what is counted: past
- * `4 × length` characters, it gives up, so a hostile answer cannot make it quadratic.
+ * the next `{`; an object serde_json refuses, nested past `DEPTH_MAX` among them, is passed over
+ * whole, so nothing inside it is read in its place. Reading a span costs no more than finding
+ * its close, which is what is counted: past `4 × length` characters, it gives up, so a hostile
+ * answer cannot make it quadratic.
  */
-const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> => {
+const theOne = <A>(schema: Schema.Decoder<A>, text: string, shape: Shape): Option.Option<A> => {
   let budget = 4 * text.length + 4_096;
   const found: Array<A> = [];
   for (let i = text.indexOf("{"); i >= 0 && found.length < 2; ) {
     if (budget <= 0) return Option.none();
-    const { end, reached, deep } = closing(text, i);
+    const { end, reached } = closing(text, i);
     budget -= reached - i;
-    const value =
-      end < 0
-        ? Result.fail<NoValue>("not JSON")
-        : deep
-          ? Result.fail<NoValue>("refused")
-          : parse(text.slice(i, end));
+    const value = end < 0 ? Result.fail<NoValue>("not JSON") : parse(text.slice(i, end), shape);
     if (Result.isFailure(value)) {
       i = text.indexOf("{", value.failure === "refused" ? end : i + 1);
       continue;
@@ -180,10 +114,11 @@ export const replyJson = <A>(
   schema: Schema.Decoder<A>,
   outcome: Outcome,
   text: string,
+  shape: Shape = ANY,
 ): Result.Result<A, string> => {
   if (outcome._tag === "GaveUp") return Result.fail(`the agent gave up: ${outcome.why}`);
   if (outcome._tag !== "Resolved") return Result.fail(`the agent failed: ${outcome.why}`);
-  return Option.match(theOne(schema, text), {
+  return Option.match(theOne(schema, text, shape), {
     onSome: (a) => Result.succeed(a),
     // The Rust's error: had its reading, from the first `{` to the last, decoded, the search
     // would have found that object.

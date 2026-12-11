@@ -1,0 +1,264 @@
+// The job program's run: `crates/mergepatrol/src/job.rs`'s `run_to` and `run`, for a rebase.
+// It fetches the job's repository, checks the PR's head and the trunk are still there, brings the
+// head up to date as the spec asks, and writes the result, and the bundle of what it made, as
+// `packages/protocol` defines them. A failure is the job's result, never the program's.
+//
+// The agent's resolution of a conflict is the next layer's: here a conflict ends the job as the
+// Rust's does when it is left for later, or when no agent can be given it.
+import {
+  type FileHandle,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Ci, Provider, Trailers } from "@mergeloop/core";
+import {
+  BUNDLE_FILE,
+  type JobEvent,
+  type JobOutcome,
+  type JobSpec,
+  RESULT_FILE,
+} from "@mergeloop/protocol";
+import * as Option from "effect/Option";
+import * as Arg from "./git/arg.ts";
+import * as Git from "./git/git.ts";
+import type { Verify } from "./verify.ts";
+
+/** How a rebase's failure starts when it stopped at a conflict, as `leave_conflicts` asks. */
+export const LEFT_CONFLICT = "it conflicts";
+
+/** Where the rebase stopped: replaying a commit, or merging the base in. */
+export type Stopped =
+  | { readonly _tag: "Replay"; readonly commitMessage: string }
+  | { readonly _tag: "Merge" };
+
+const event = (events: Array<JobEvent>, kind: string, message: string) => {
+  console.error(`${kind}: ${message}`);
+  events.push({ kind, message });
+};
+
+/**
+ * The checks the agent runs: the repo's verify commands, or, for a repo that sets none, the
+ * commands its own CI runs for a pull request, read from the checkout. MergeLoop runs only the
+ * configured ones itself.
+ */
+export const checksFor = async (
+  spec: JobSpec,
+  dir: string,
+  events: Array<JobEvent>,
+): Promise<Verify> => {
+  if (spec.verify.length > 0) return { _tag: "Configured", commands: spec.verify };
+  const ci = await checksFromCi(dir);
+  if (ci.length === 0) return { _tag: "None" };
+  event(events, "verify", `the repo sets no verify commands: ${ci.length} from its CI`);
+  return { _tag: "Ci", commands: ci };
+};
+
+/** The most of a workflow read: one past it is not read at all. */
+export const WORKFLOW_MAX = 1024 * 1024;
+
+/**
+ * A workflow's text, as the Rust reads it: a regular file (a link to one followed, as `is_file`
+ * does), and all of it UTF-8. Never a pipe it would wait on or a device it would read for ever.
+ * Differs from the Rust on purpose: a file past `WORKFLOW_MAX` bytes is not read.
+ */
+const readWorkflow = async (path: string): Promise<string | undefined> => {
+  let file: FileHandle;
+  try {
+    // Nothing else runs in the job's checkout while it reads, so what `stat` saw is what opens.
+    if (!(await stat(path)).isFile()) return undefined;
+    file = await open(path);
+  } catch {
+    return undefined;
+  }
+  try {
+    const bytes = Buffer.alloc(WORKFLOW_MAX + 1);
+    // A regular file gives all it has, up to what is asked, in one read.
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    return bytesRead > WORKFLOW_MAX ? undefined : Git.utf8(bytes.subarray(0, bytesRead));
+  } catch {
+    return undefined;
+  } finally {
+    await file.close();
+  }
+};
+
+/**
+ * The commands the repo's own workflows run for a pull request, read from the checkout. `list`
+ * names what is in a directory, in whatever order.
+ */
+export const checksFromCi = async (
+  dir: string,
+  list: (at: string) => Promise<ReadonlyArray<string>> = (at) => readdir(at),
+): Promise<Array<string>> => {
+  const at = join(dir, ".github/workflows");
+  let names: ReadonlyArray<string>;
+  try {
+    names = await list(at);
+  } catch {
+    return [];
+  }
+  const files: Array<readonly [string, string]> = [];
+  for (const name of names) {
+    const text = await readWorkflow(join(at, name));
+    if (text !== undefined) files.push([name, text]);
+  }
+  // The workflows in a fixed order, so a review of the same head sees the same commands: by the
+  // bytes of their names, as the Rust's `str` orders them.
+  files.sort((a, b) => Buffer.compare(Buffer.from(a[0]), Buffer.from(b[0])));
+  return [...Ci.verifyFromCi(files)];
+};
+
+/** A job at work: its spec, in its checkout `dir`, with the checks its agent runs. */
+interface Job {
+  readonly spec: JobSpec;
+  readonly dir: string;
+  readonly out: string;
+  readonly checks: Verify;
+  readonly events: Array<JobEvent>;
+}
+
+/**
+ * Has the agent resolve the conflict in `files`, and gives the trailer of the commit it resolved,
+ * which names the agent. Without one to give it, as the Rust: a conflict left for later, or a job
+ * with no key.
+ */
+const resolve = async (
+  job: Job,
+  files: ReadonlyArray<string>,
+  _stopped: Stopped,
+): Promise<string> => {
+  const { spec, events } = job;
+  event(events, "conflict", files.join(", "));
+  if (spec.leave_conflicts) throw new Error(`${LEFT_CONFLICT} in ${files.join(", ")}`);
+  if (Option.isNone(spec.resolver.api)) {
+    const credential = Provider.credential(spec.resolver.provider);
+    throw new Error(
+      Option.match(spec.resolver.settings_url, {
+        onSome: (url) =>
+          `it conflicts in ${files.join(", ")}, and the workspace has no ${credential} for an agent to resolve that: add one in the dashboard's settings, ${url}`,
+        onNone: () =>
+          `it conflicts in ${files.join(", ")}, and the job has no ${credential} for an agent to resolve that`,
+      }),
+    );
+  }
+  throw new Error("the agent that resolves a conflict is not part of this job program yet");
+};
+
+/** Merges `trunk_sha` into the PR's head, with the agent on its conflicts, once. */
+const mergeIn = async (job: Job) => {
+  const { spec, dir, events } = job;
+  const base = Option.getOrElse(spec.base_ref, () => spec.trunk);
+  const branch = spec.head_ref.startsWith("refs/heads/")
+    ? spec.head_ref.slice("refs/heads/".length)
+    : undefined;
+  const message =
+    branch === undefined
+      ? `Merge ${base}\n\n${Trailers.UPDATED_BY}`
+      : `Merge ${base} into ${branch}\n\n${Trailers.UPDATED_BY}`;
+  const files = await Git.merge(dir, spec.trunk_sha, message);
+  if (files.length === 0) {
+    event(events, "base-merged", spec.trunk_sha);
+    return;
+  }
+  await Git.commitMerge(dir, message, await resolve(job, files, { _tag: "Merge" }));
+};
+
+/** Replays the PR's commits from `step`, with the agent on each that conflicts. */
+const replay = async (job: Job, first: Git.RebaseStep) => {
+  let step = first;
+  while (step._tag === "Conflict") {
+    const commitMessage = await Git.commitMessage(job.dir, step.commit);
+    const trailer = await resolve(job, step.files, { _tag: "Replay", commitMessage });
+    step = await Git.continueResolution(job.dir, trailer);
+  }
+};
+
+/**
+ * Brings the PR up to date with `trunk_sha`, as `spec.update` asks: replays its commits, or
+ * merges the base in. A branch that keeps up by merging already resolves what a replay would
+ * conflict in again, commit by commit.
+ */
+const update = async (job: Job) => {
+  const { spec, dir, events } = job;
+  const merge =
+    spec.update === "merge" ||
+    (spec.update === "either" && (await Git.hasMerges(dir, spec.trunk_sha, spec.head_sha)));
+  if (merge) return mergeIn(job);
+  const step = await Git.rebase(dir, spec.trunk_sha, Option.getOrUndefined(spec.upstream));
+  if (
+    step._tag === "Conflict" &&
+    spec.update === "either" &&
+    (await Git.mergesCleanly(dir, spec.trunk_sha, spec.head_sha))
+  ) {
+    await Git.rebaseAbort(dir);
+    event(events, "merging-base", "the rebase conflicts and a merge does not: merging");
+    return mergeIn(job);
+  }
+  return replay(job, step);
+};
+
+/** The job, in its checkout `dir`: what it leaves the runner goes in `out`. */
+export const run = async (spec: JobSpec, dir: string, out: string, events: Array<JobEvent>) => {
+  // What it must refuse is refused before anything is done: no checkout, no connection.
+  // The gate adds the fetch's credential; a job given one of its own holds what it never should.
+  if (spec.token !== "")
+    throw new Error("the job was given a token: the gate adds the fetch's credential");
+  if (spec.task.type !== "rebase")
+    throw new Error(`a ${spec.task.type} job is not part of this job program yet`);
+  const refspecs = [
+    Git.refspec(`refs/heads/${spec.trunk}`, `refs/remotes/origin/${spec.trunk}`),
+    Git.refspec(spec.head_ref, "refs/mergepatrol/head"),
+    ...Option.match(spec.base_ref, {
+      onNone: () => [],
+      onSome: (b) => [Git.refspec(`refs/heads/${b}`, "refs/mergepatrol/base")],
+    }),
+  ];
+  for (const v of [spec.clone_url, spec.head_sha, spec.trunk_sha, ...Option.toArray(spec.upstream)])
+    Arg.operand(v);
+  await Git.init(dir, spec.clone_url);
+  await Git.fetch(dir, refspecs);
+  for (const sha of [spec.head_sha, spec.trunk_sha]) {
+    try {
+      await Git.revParse(dir, `${sha}^{commit}`);
+    } catch {
+      throw new Error(`${sha} is gone from GitHub: the branch moved`);
+    }
+  }
+  await Git.checkoutDetached(dir, spec.head_sha);
+  const job: Job = { spec, dir, out, checks: await checksFor(spec, dir, events), events };
+  await update(job);
+  if (
+    (await Git.revParse(dir, "HEAD^{tree}")) ===
+    (await Git.revParse(dir, `${spec.trunk_sha}^{tree}`))
+  )
+    throw new Error(`nothing is left to merge: its changes are already on ${spec.trunk}`);
+  // The bundle holds the commits on top of what the runner already has.
+  const head = await Git.revParse(dir, "HEAD");
+  await Git.createBundle(dir, join(out, BUNDLE_FILE), head, spec.trunk_sha);
+  event(events, "rebased", head);
+};
+
+/** Runs the job and writes its result to `out`, however it ends. */
+export const runTo = async (spec: JobSpec, out: string) => {
+  await mkdir(out, { recursive: true });
+  // A checkout of its own, made here: never one an earlier run, or another at once, left.
+  const dir = await mkdtemp(join(tmpdir(), "mergepatrol-job-"));
+  const events: Array<JobEvent> = [];
+  let outcome: JobOutcome;
+  try {
+    await run(spec, dir, out, events);
+    outcome = { type: "done" };
+  } catch (e) {
+    outcome = { type: "failed", reason: e instanceof Error ? e.message : String(e) };
+  }
+  await rm(dir, { recursive: true, force: true });
+  // As serde_json writes it, pretty.
+  await writeFile(join(out, RESULT_FILE), JSON.stringify({ outcome, events }, null, 2));
+};

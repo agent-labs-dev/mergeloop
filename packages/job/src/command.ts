@@ -45,6 +45,17 @@ const lines = (text: string): Array<string> => {
 export const tailOf = (text: string): string =>
   Child.lastBytes(lines(text).slice(-TAIL_LINES).join("\n"), TAIL_BYTES);
 
+/** `bytes` in the largest unit it is a whole number of. */
+export const size = (bytes: number): string => {
+  for (const [unit, n] of [
+    ["GiB", 1 << 30],
+    ["MiB", 1 << 20],
+    ["KiB", 1 << 10],
+  ] as const)
+    if (bytes >= n && bytes % n === 0) return `${bytes / n} ${unit}`;
+  return `${bytes} bytes`;
+};
+
 export const run = async (
   dir: string,
   cmd: string,
@@ -71,7 +82,7 @@ export const run = async (
       tail:
         ended.why === "timeout"
           ? `\`${cmd}\` timed out after ${timeoutMs / 1_000}s`
-          : `\`${cmd}\` printed more than ${outputMax} bytes`,
+          : `\`${cmd}\` printed more than ${size(outputMax)}`,
       left: ended.left,
     };
   return {

@@ -118,6 +118,7 @@ const probing = (report: ProbeReport) =>
       deliver: () => Effect.die("unused"),
       door: () => Effect.die("unused"),
       lanes: () => Effect.die("unused"),
+      dev: () => Effect.die("unused") as never,
       start: () => Effect.die("unused"),
       startCursor: Effect.die("unused"),
       setStartCursor: () => Effect.die("unused"),

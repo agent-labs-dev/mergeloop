@@ -62,6 +62,27 @@ const onRepo =
       ? rpc(nameOf(repoId))(() => call(nameOf(repoId)))
       : Effect.fail(new QueueUnavailable({ key: String(repoId), cause: "not a repository id" }));
 
+/** What a dev stack's test does to one object; each refused on a deployment. */
+export interface DevDriver {
+  readonly set: (
+    queue: "on" | "off",
+    sandbox: "on" | "none",
+  ) => Effect.Effect<void, QueueUnavailable>;
+  readonly advance: (ms: number) => Effect.Effect<void, QueueUnavailable>;
+  /** What ran, and which activation of the object ran it. */
+  readonly alarm: Effect.Effect<
+    { readonly outcome: string; readonly ran: ReadonlyArray<string>; readonly activation: string },
+    QueueUnavailable
+  >;
+  readonly jobFinished: (id: string, result: unknown) => Effect.Effect<void, QueueUnavailable>;
+  readonly evict: Effect.Effect<void, QueueUnavailable>;
+}
+
+const noDev = (repoId: number): DevDriver => {
+  const no = Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no dev driver" }));
+  return { set: () => no, advance: () => no, alarm: no, jobFinished: () => no, evict: no };
+};
+
 /** Each repository's object, by GitHub's id of the repository. */
 export class RepoQueues extends Context.Service<
   RepoQueues,
@@ -77,6 +98,8 @@ export class RepoQueues extends Context.Service<
     ) => Effect.Effect<Applied, QueueUnavailable>;
     /** What the door's messages left in the repository's object. */
     readonly door: (repoId: number) => Effect.Effect<DoorView, QueueUnavailable>;
+    /** A dev stack's test drives the repository's object by hand (`RepoQueue`'s dev RPCs). */
+    readonly dev: (repoId: number) => DevDriver;
     /** The repository's lanes, as the queue's route shows them (`repoLanes`). */
     readonly lanes: (
       repoId: number,
@@ -107,6 +130,17 @@ export class RepoQueues extends Context.Service<
         door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
         lanes: (repoId, repo) =>
           onRepo(repoId)((name) => queues.getByName(name).lanes(repo.toString())),
+        dev: (repoId) => {
+          const on = onRepo(repoId);
+          return {
+            set: (queue, sandbox) => on((name) => queues.getByName(name).devSet(queue, sandbox)),
+            advance: (ms) => on((name) => queues.getByName(name).devAdvance(ms)),
+            alarm: on((name) => queues.getByName(name).devAlarm()),
+            jobFinished: (id, result) =>
+              on((name) => queues.getByName(name).devJobFinished(id, result)),
+            evict: on((name) => queues.getByName(name).devEvict()),
+          };
+        },
         startCursor: Effect.suspend(() =>
           rpc(START_OBJECT)(() => queues.getByName(START_OBJECT).startCursor()),
         ).pipe(Effect.map((c) => (c as string | null) ?? "")),
@@ -156,6 +190,7 @@ export class RepoQueues extends Context.Service<
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
       // No object, so no lane.
       lanes: () => Effect.succeed([]),
+      dev: noDev,
       start: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
       startCursor: Effect.fail(
@@ -177,6 +212,7 @@ export class RepoQueues extends Context.Service<
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       lanes: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      dev: noDev,
       start: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       startCursor: Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),
       setStartCursor: () => Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),

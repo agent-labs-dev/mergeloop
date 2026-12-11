@@ -49,24 +49,30 @@ export const forward = (url: string, call: Omit<WireCall, "args"> & { readonly a
   });
 
 /** `GitHub`, every call forwarded to the test's fake. */
-export const forwardedGitHub = (url: string, installationId: number) =>
+export const forwardedGitHub = (url: string, installationId: number, repoId?: number) =>
   Effect.map(Effect.context<HttpClient.HttpClient>(), (context) => {
     const service: Record<string, unknown> = { installationId };
     for (const method of GITHUB_METHODS) {
       service[method] = (...args: ReadonlyArray<unknown>) =>
-        forward(url, { seam: "github", method, args }).pipe(Effect.provide(context));
+        forward(url, { seam: "github", method, args, repoId }).pipe(Effect.provide(context));
     }
     return GitHub.of(service as unknown as GitHub["Service"]);
   });
 
 /** `Sandbox`, every start forwarded to the test's scripted sandbox. */
-export const forwardedSandbox = (url: string) =>
+export const forwardedSandbox = (url: string, repoId?: number) =>
   Effect.map(Effect.context<HttpClient.HttpClient>(), (context) =>
     Sandbox.of({
       start: (job) =>
-        forward(url, { seam: "sandbox", method: "start", args: [job] }).pipe(
+        forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(
           Effect.asVoid,
           Effect.provide(context),
         ) as Effect.Effect<void, SandboxError | NotPorted>,
     }),
   );
+
+/** The test's fakes an object answers to: only on a dev stack, never on a deployment. */
+export const seamsFor = (dev: boolean) =>
+  Effect.gen(function* () {
+    return dev ? yield* devSeamsAtRuntime : Option.none<string>();
+  });

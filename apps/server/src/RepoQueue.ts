@@ -3,7 +3,7 @@ import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
 import { InstanceDefaults, repoLanes } from "@mergeloop/handlers";
-import { Queue, type QueueEnv } from "@mergeloop/queue";
+import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import { Vault } from "@mergeloop/vault";
@@ -23,6 +23,8 @@ import * as Semaphore from "effect/Semaphore";
 import { Database } from "./Database.ts";
 import { deliver, REPO_ID, view } from "./Delivery.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import { forwardedGitHub, forwardedSandbox, seamsFor } from "./DevSeams.ts";
+import { decode } from "./DevWire.ts";
 import {
   alarmAfter,
   alarmFor,
@@ -51,6 +53,9 @@ import {
 import {
   alarmChecks,
   buildStore,
+  DEV_QUEUE,
+  DEV_SANDBOX,
+  DEV_SKEW,
   mayProbe,
   nextAlarm,
   QUEUE_KEY,
@@ -124,11 +129,39 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     // Runs on activation, inside the object's `blockConcurrencyWhile`: no call is served before
     // the database is migrated. A migration that fails fails every call.
     return Effect.gen(function* () {
+      const number = (o: Option.Option<string>) => Option.map(o, Number);
       const queueStore = yield* buildStore(state);
       const { store, alarms, context } = queueStore;
       const on = yield* queueSwitchAtRuntime;
       const publicUrl = yield* publicUrlAtRuntime;
       const dev = yield* devRoutesAtRuntime;
+      // A dev stack's test may run the queue against its fakes, with the clock it advances; a
+      // deployment never reads either (`DevSeams.ts`).
+      const seams = yield* seamsFor(dev);
+      let skew = Option.isSome(seams)
+        ? Option.getOrElse(number(yield* store.meta(DEV_SKEW)), () => 0)
+        : 0;
+      const real = yield* Clock.Clock;
+      const now = () => real.currentTimeMillisUnsafe() + skew;
+      const clock: Clock.Clock = {
+        currentTimeMillisUnsafe: now,
+        currentTimeMillis: Effect.sync(now),
+        currentTimeNanosUnsafe: () => BigInt(now()) * 1_000_000n,
+        currentTimeNanos: Effect.sync(() => BigInt(now()) * 1_000_000n),
+        monotonicTimeNanosUnsafe: () => real.monotonicTimeNanosUnsafe(),
+        monotonicTimeNanos: real.monotonicTimeNanos,
+        sleep: (duration) => real.sleep(duration),
+      };
+      /** On a dev stack's test's clock, where it has one; elsewhere, as it is. */
+      const timed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+        Option.isSome(seams) ? Effect.provideService(effect, Clock.Clock, clock) : effect;
+      /** This activation, told apart from the next: a dev test sees an eviction by it. */
+      const activation = crypto.randomUUID();
+      /** The switch, which a dev stack's test may turn off for this object alone. */
+      const switchOn = Effect.map(
+        store.meta(DEV_QUEUE),
+        (o) => on && !(Option.isSome(seams) && Option.contains(o, "off")),
+      );
       // What the queue's world reads besides the object: the workspace's stores on D1, the vault,
       // the deployment's repo defaults, and `fetch` for GitHub.
       const world = Layer.mergeAll(
@@ -155,7 +188,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             ).pipe(Effect.orDie);
             return yield* use(Context.get(built, Queue));
           }),
-        );
+        ).pipe(timed);
       const withDoorQueue = <A, E, R>(use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>) =>
         withQueue(UNNAMED, doorEnv, use);
 
@@ -190,7 +223,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             yield* store.setMeta(TICKS, String(ticks + 1));
           }),
         );
-        if (!on) return { kind: "idle", why: "the switch is off" } as const;
+        if (!(yield* switchOn)) return { kind: "idle", why: "the switch is off" } as const;
         const repoId = number(yield* store.meta(REPO_ID));
         if (Option.isNone(repoId)) return { kind: "idle", why: "it holds no repository" } as const;
         const record = yield* (yield* Workspaces).liveRepo(repoId.value);
@@ -219,10 +252,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             detail: github.failure.reason,
           } as const;
         }
+        // A dev stack's test answers GitHub's calls and the sandbox's from its fakes, once the
+        // App has read and its key imported as a deployment's would.
+        const fakes = Option.isSome(seams)
+          ? {
+              github: yield* forwardedGitHub(seams.value, held.installationId, held.repoId),
+              sandbox: Option.contains(yield* store.meta(DEV_SANDBOX), "none")
+                ? undefined
+                : yield* forwardedSandbox(seams.value, held.repoId),
+            }
+          : undefined;
         const given = {
-          github: github.success,
+          github: fakes?.github ?? github.success,
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
           billing: yield* billingOn,
+          ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
         };
         return yield* withQueue(held.repo, queueEnv(held, given).pipe(Layer.provide(world)), (q) =>
           ranAlarm(q).pipe(
@@ -281,10 +325,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             );
           }
           return ran;
-        }),
+        }).pipe(timed),
       );
 
-      const number = (o: Option.Option<string>) => Option.map(o, Number);
       const read = (key: string) =>
         Effect.gen(function* () {
           const wokeAt = number(yield* store.meta(WOKE_AT));
@@ -342,7 +385,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 Effect.gen(function* () {
                   const next = yield* queue.nextAlarm;
                   const pending = yield* alarms.get;
-                  const at = alarmFor(on, next, pending);
+                  const at = alarmFor(yield* switchOn, next, pending);
                   if (at !== null && at !== pending) yield* alarms.set(at);
                 }),
               ),
@@ -357,25 +400,27 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
          * cutover, what was recorded while the switch was off, or a repo no delivery reached.
          */
         start: (repoId: number, delayMs: number) =>
-          on
-            ? withDoorQueue((queue) =>
-                store.transaction(
-                  Effect.gen(function* () {
-                    const held = yield* store.meta(REPO_ID);
-                    if (Option.isSome(held) && held.value !== String(repoId)) {
-                      return "refused" satisfies Started;
-                    }
-                    if (Option.isNone(held)) yield* store.setMeta(REPO_ID, String(repoId));
-                    const pending = yield* alarms.get;
-                    if (pending !== null) return "armed" satisfies Started;
-                    if (Option.isNone(yield* queue.nextAlarm)) yield* queue.wake;
-                    const now = yield* Clock.currentTimeMillis;
-                    yield* alarms.set(now + Math.max(0, delayMs));
-                    return "started" satisfies Started;
-                  }),
-                ),
-              )
-            : Effect.succeed("off" satisfies Started),
+          Effect.flatMap(switchOn, (running) =>
+            running
+              ? withDoorQueue((queue) =>
+                  store.transaction(
+                    Effect.gen(function* () {
+                      const held = yield* store.meta(REPO_ID);
+                      if (Option.isSome(held) && held.value !== String(repoId)) {
+                        return "refused" satisfies Started;
+                      }
+                      if (Option.isNone(held)) yield* store.setMeta(REPO_ID, String(repoId));
+                      const pending = yield* alarms.get;
+                      if (pending !== null) return "armed" satisfies Started;
+                      if (Option.isNone(yield* queue.nextAlarm)) yield* queue.wake;
+                      const now = yield* Clock.currentTimeMillis;
+                      yield* alarms.set(now + Math.max(0, delayMs));
+                      return "started" satisfies Started;
+                    }),
+                  ),
+                )
+              : Effect.succeed("off" satisfies Started),
+          ),
         /**
          * Where the start run stopped, kept in an object of its own (`START_OBJECT`): refused by a
          * repo's object, which a delivery or a start named.
@@ -416,6 +461,60 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               ),
           }),
         alarm: () => Effect.asVoid(alarm),
+        // A dev stack's test drives the object by hand: each refused elsewhere.
+        /** Turns this object's queue off, or its sandbox, for a test. */
+        devSet: (queue: "on" | "off", sandbox: "on" | "none") =>
+          seamsOnly(
+            store.transaction(
+              Effect.gen(function* () {
+                yield* store.setMeta(DEV_QUEUE, queue);
+                yield* store.setMeta(DEV_SANDBOX, sandbox);
+              }),
+            ),
+          ),
+        /** Moves the queue's clock on by `ms`. */
+        devAdvance: (ms: number) =>
+          seamsOnly(
+            Effect.gen(function* () {
+              skew += ms;
+              yield* store.setMeta(DEV_SKEW, String(skew));
+            }),
+          ),
+        /** The platform's alarm, run now: the same handler, whatever the alarm's time. */
+        devAlarm: () =>
+          seamsOnly(
+            Effect.map(alarm, (ran) => ({
+              outcome: ran.kind,
+              ran: ran.kind === "ran" ? ran.steps : [],
+              activation,
+            })),
+          ),
+        /** A job's result, as the sandbox would report it (`DevWire`-encoded). */
+        devJobFinished: (id: string, result: unknown) =>
+          seamsOnly(
+            withDoorQueue((queue) =>
+              Effect.gen(function* () {
+                yield* queue.jobFinished(id, decode(result) as JobResult);
+                const next = yield* queue.nextAlarm;
+                yield* store.transaction(
+                  Effect.gen(function* () {
+                    const pending = yield* alarms.get;
+                    const at = alarmFor(yield* switchOn, next, pending);
+                    if (at !== null && at !== pending) yield* alarms.set(at);
+                  }),
+                );
+              }),
+            ),
+          ),
+        /** Drops the object's memory, as an eviction does: its storage stays. */
+        devEvict: () =>
+          seamsOnly(
+            Effect.sync(() => {
+              (state.raw as unknown as { abort: (reason: string) => void }).abort(
+                "evicted by the dev route",
+              );
+            }),
+          ),
         /** The store probe and the alarm's checks. Refused unless `mayProbe` allows it. */
         probe: () =>
           Effect.gen(function* () {
@@ -428,6 +527,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             return { ...report, checks: [...report.checks, ...alarm] } satisfies ProbeReport;
           }),
       };
+
+      function seamsOnly<A, E, R>(effect: Effect.Effect<A, E, R>) {
+        return Option.isSome(seams)
+          ? effect
+          : Effect.fail(new Store.StoreError({ message: "only a dev stack's test drives it" }));
+      }
 
       function provideStore<A, E, R>(effect: Effect.Effect<A, E, R>) {
         return Effect.provide(effect, context);

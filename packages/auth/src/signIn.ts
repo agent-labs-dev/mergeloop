@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import { addressKey, spend } from "./appBudget.ts";
 import { secureCookies } from "./config.ts";
 import { ask } from "./consent.ts";
 import {
@@ -46,6 +47,42 @@ export const TOO_MANY_INSTALLATIONS = `GitHub lists more than ${User.MAX_INSTALL
 /** Where GitHub sends the user back. */
 export const callbackUrl = (d: Deps): string => `${d.config.publicUrl}/auth/callback`;
 
+/** What one network address is told past its minute's sign-ins. */
+export const SIGN_INS_LIMITED =
+  "Too many sign-ins from your network this minute: try again in a minute.";
+
+/** The label of a sign-in state's keyed digest. */
+const STATE_LABEL = "sign-in-state-v1";
+
+/**
+ * A sign-in's state, as this server starts one: when it expires, a random part, and a digest of
+ * both and the deployment's public URL that only this deployment can make, so another sharing its
+ * key cannot take it. `~` parts it: base64url never holds one.
+ */
+const signedState = (d: Deps, now: number): Effect.Effect<string, AuthError> =>
+  Effect.gen(function* () {
+    const body = `${now + LOGIN_FLOW}~${randomToken(24)}`;
+    const mac = yield* d.vault
+      .keyedDigest(STATE_LABEL, `${d.config.publicUrl}|${body}`)
+      .pipe(Effect.mapError(internal));
+    return `${body}~${mac}`;
+  });
+
+/** When `state` expires, if this server started it and it has not: else `undefined`. */
+const liveState = (d: Deps, state: string, now: number): Effect.Effect<number | undefined> =>
+  Effect.gen(function* () {
+    const parts = state.split("~");
+    if (parts.length !== 3) return undefined;
+    const [expires, nonce, mac] = parts as [string, string, string];
+    const at = /^[0-9]{1,15}$/.test(expires) ? Number(expires) : undefined;
+    if (at === undefined || at <= now) return undefined;
+    const ours = yield* Effect.result(
+      d.vault.keyedDigest(STATE_LABEL, `${d.config.publicUrl}|${expires}~${nonce}`),
+    );
+    if (Result.isFailure(ours)) return undefined;
+    return (yield* secretsEqual(ours.success, mac)) ? at : undefined;
+  });
+
 /**
  * To GitHub. The cookies say where the sign-in goes back to: the browser, or an MCP client. A
  * sign-in for one clears another's left over from before.
@@ -60,7 +97,9 @@ export const startLogin = (
     const creds = yield* Effect.result(appCredentials(d));
     if (Result.isFailure(creds)) return yield* failed(creds.failure, now);
     if (Option.isNone(creds.success)) return redirect("/");
-    const state = randomToken(24);
+    const signed = yield* Effect.result(signedState(d, now));
+    if (Result.isFailure(signed)) return yield* failed(signed.failure, now);
+    const state = signed.success;
     const { verifier, challenge } = yield* pkce;
     const url = User.authorizeUrl(creds.success.value, callbackUrl(d), state, challenge);
     const secure = secureCookies(d.config.publicUrl);
@@ -193,6 +232,23 @@ const verified = (
     }
     const code = q.code;
     if (code === undefined) return yield* bounce("GitHub sign-in failed");
+    // A state this server started, and live: else no trade.
+    const state = q.state ?? "";
+    const expires = yield* liveState(d, state, now);
+    if (expires === undefined) return yield* bounce("this sign-in link expired: try again");
+    // A trade spends the App's OAuth allowance every sign-in and refresh shares: one network
+    // address's sign-ins a minute are counted, as Cloudflare saw the request come.
+    yield* spend(
+      d.budget,
+      addressKey(d.budget, headers["cf-connecting-ip"]),
+      "signIns",
+      SIGN_INS_LIMITED,
+    );
+    // Once a sign-in: its callback sent again trades nothing.
+    const first = yield* Effect.flatMap(hash(state), (h) =>
+      d.sessions.useSignIn(h, expires, now).pipe(Effect.mapError(internal)),
+    );
+    if (!first) return yield* bounce("this sign-in was finished already: try again");
     const creds = yield* appCredentials(d);
     if (Option.isNone(creds)) return yield* bounce("no GitHub App yet");
     const nowSecs = Math.floor(now / 1000);
@@ -269,6 +325,11 @@ const finishSignIn = (
     const clear = [OAUTH_COOKIE, INSTALL_COOKIE, MCP_COOKIE].map((n) => clearCookie(n, secure));
     if (Result.isSuccess(outcome)) {
       return redirect(outcome.success.to, [...outcome.success.set, ...clear]);
+    }
+    // Past the network's minute (429), or the limiter down (503): said with when to come back.
+    // Nothing was traded, so the sign-in may finish then, and its cookies stay.
+    if (outcome.failure._tag === "AuthRefused" && outcome.failure.retryAfterSecs !== undefined) {
+      return yield* refusalReply(outcome.failure, now);
     }
     if (Option.isSome(made)) {
       const ended = yield* Effect.result(

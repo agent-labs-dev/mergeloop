@@ -199,14 +199,18 @@ export {
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
 export {
   type Allowance,
+  APP_LIMITED,
+  APP_LIMITER_DOWN,
   type BindingCall,
   callerKey,
   Limiter,
   LimiterDown,
   type LimiterShape,
+  LOOKUPS_LIMITED,
   POLICIES,
   type Policy,
   scoped,
+  spendApp,
   TAKE_MS,
   TOKEN_KEY_LABEL,
 } from "./Limiter.ts";
@@ -248,7 +252,7 @@ export {
   ProviderFailed,
 } from "./Providers.ts";
 export { HISTORY_PAGE, llmStats, QueueLive } from "./queue.ts";
-export { GitHubAccess, QueueWake } from "./repoGitHub.ts";
+export { appKeyOf, GitHubAccess, QueueWake } from "./repoGitHub.ts";
 export { BUDGETS } from "./repoSettings.ts";
 export { REPO_PAGE, REPO_PAGES, REPOS_BUDGET, ReposLive } from "./repos.ts";
 export { HISTORY_DAYS, history, ReviewSettingsLive, settingsFrom } from "./reviewSettings.ts";

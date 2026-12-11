@@ -10,8 +10,10 @@ import { HttpClient } from "effect/http";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import type { AppBudget } from "./appBudget.ts";
 import { AuthConfig, SetupToken } from "./config.ts";
 import { AuthInternal, type AuthLimited, internal } from "./errors.ts";
+import { Limiter } from "./Limiter.ts";
 import { Seen } from "./Seen.ts";
 
 export interface Deps {
@@ -22,6 +24,8 @@ export interface Deps {
   readonly config: Context.Service.Shape<typeof AuthConfig>;
   readonly setupToken: Context.Service.Shape<typeof SetupToken>;
   readonly http: HttpClient.HttpClient;
+  /** The App's credential, spent for a caller (`appBudget.ts`). */
+  readonly budget: AppBudget;
 }
 
 export type Services =
@@ -31,16 +35,26 @@ export type Services =
   | Seen
   | AuthConfig
   | SetupToken
+  | Limiter
   | HttpClient.HttpClient;
 
-export const deps: Effect.Effect<Deps, never, Services> = Effect.all({
-  sessions: Sessions,
-  workspaces: Workspaces,
-  vault: Vault,
-  seen: Seen,
-  config: AuthConfig,
-  setupToken: SetupToken,
-  http: HttpClient.HttpClient,
+export const deps: Effect.Effect<Deps, never, Services> = Effect.gen(function* () {
+  const vault = yield* Vault;
+  const config = yield* AuthConfig;
+  return {
+    sessions: yield* Sessions,
+    workspaces: yield* Workspaces,
+    vault,
+    seen: yield* Seen,
+    config,
+    setupToken: yield* SetupToken,
+    http: yield* HttpClient.HttpClient,
+    budget: {
+      limiter: yield* Limiter,
+      publicUrl: config.publicUrl,
+      keyedDigest: vault.keyedDigest,
+    },
+  };
 });
 
 const decodeCredentials = Schema.decodeUnknownEffect(

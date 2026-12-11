@@ -95,7 +95,7 @@ export interface Run<R> {
 export const DRAIN = {
   cron: "*/2 * * * *",
   limit: Duration.minutes(10),
-  run: asApp(drain.pipe(Effect.provide(Installations.layer))),
+  run: asApp(drain.pipe(Effect.provide(Installations.layer, { local: true }))),
 };
 
 /**
@@ -105,7 +105,7 @@ export const DRAIN = {
 export const SCAN = {
   cron: "17 * * * *",
   limit: Duration.minutes(10),
-  run: asApp(scan.pipe(Effect.provide(Installations.layer))),
+  run: asApp(scan.pipe(Effect.provide(Installations.layer, { local: true }))),
 };
 
 /**
@@ -146,7 +146,7 @@ export const SWEEP_ONCE = Effect.gen(function* () {
 export const SWEEP = {
   cron: "*/5 * * * *",
   limit: Duration.minutes(4),
-  run: asApp(SWEEP_ONCE.pipe(Effect.provide(Hooks.layer))),
+  run: asApp(SWEEP_ONCE.pipe(Effect.provide(Hooks.layer, { local: true }))),
 };
 
 /** The drain after a delivery: within the 30 seconds workerd keeps `waitUntil` work after it. */
@@ -161,7 +161,7 @@ export const HOLD_AFTER_DELIVERY_MS = 30_000;
 
 /** The drain after a delivery, holding the run for `HOLD_AFTER_DELIVERY_MS`. */
 export const DRAIN_AFTER_DELIVERY = asApp(
-  drainHolding(HOLD_AFTER_DELIVERY_MS).pipe(Effect.provide(Installations.layer)),
+  drainHolding(HOLD_AFTER_DELIVERY_MS).pipe(Effect.provide(Installations.layer, { local: true })),
 );
 
 /**

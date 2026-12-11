@@ -19,6 +19,9 @@ export const BINDINGS: Readonly<Record<Policy, string>> = {
   writes: "LIMIT_WRITES",
   polls: "LIMIT_POLLS",
   v1: "LIMIT_V1",
+  app: "LIMIT_APP",
+  lookups: "LIMIT_LOOKUPS",
+  signIns: "LIMIT_SIGN_INS",
 };
 
 /**

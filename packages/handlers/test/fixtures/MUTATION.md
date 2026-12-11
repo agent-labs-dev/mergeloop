@@ -1200,6 +1200,47 @@ test holds it. P02 is now the old code's shape, and that test kills it. The cont
 | P25 | vault: crypto.ts       | a keyed digest that is the data                        | test/limits.test.ts > /api/v1, past its bound > a token is keyed by a digest only the deployment can make, never by itself                                       |
 | C00 | handlers: owners.ts    | control                                                | control: survives                                                                                                                                                |
 
+## The App's credential, spent with care: a bound per caller, a token kept
+
+`/tmp/claude-501/app-budget/mutate.py`: each mutant alone, `vitest run --bail 1` over github's
+`installationTokens` and `auth`, the api tests, handlers' `limiter`, `appBudget` (the bounds, and the
+repeating walk of the repo routes), auth's `caller`, then the server's `rateLimits` and `http`; the
+first failing test named, the source restored.
+
+18 mutants and a control. 15 were killed at once, and three survived, each answered by a test:
+
+- A09, the App named by its id alone, so a rotated key keeps its tokens: nothing tested how
+  `GitHubAccess` names the App. A self-hosted world now replaces the vault's App key and must mint
+  anew.
+- A16, one count for every caller: the "another stranger" check used a token GitHub refuses, so it
+  never reached the count. It now uses a token GitHub takes, and must be asked.
+- A17, `lookups` as loose as `app`: the stranger test read its bound from `POLICIES`, and the
+  allowance table's test was not among the suites. Both now say ten.
+
+The control survived.
+
+| ID  | File                    | Mutant                           | Killed by                                                                                                                                                                  |
+| --- | ----------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A01 | github: auth/Tokens.ts  | renewed only at expiry           | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A02 | github: auth/Tokens.ts  | a 404 not remembered             | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A03 | github: auth/Tokens.ts  | one token for every installation | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A04 | github: auth/Tokens.ts  | tokens kept across Apps          | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A05 | github: auth/Tokens.ts  | no cap                           | test/installationTokens.test.ts > an installation's tokens, kept > holds at most its cap of installations: the oldest goes first                                           |
+| A06 | github: auth/Tokens.ts  | a token minted per request       | test/installationTokens.test.ts > an installation's tokens, kept > the cache holds every property                                                                          |
+| A07 | handlers: repoGitHub.ts | withInstallation not counted     | test/appBudget.test.ts > the App's credential, bounded per caller > a workspace's repo config read again and again: one token, then 429, the App not asked                 |
+| A08 | handlers: repoGitHub.ts | counted after the App is asked   | test/appBudget.test.ts > the App's credential, bounded per caller > a workspace's repo config read again and again: one token, then 429, the App not asked                 |
+| A09 | handlers: repoGitHub.ts | the App named by its id alone    | **survived** first; test/appBudget.test.ts > the App's credential, bounded per caller > the App's key replaced: none of the old key's tokens used                          |
+| A10 | auth: caller.ts         | lookups not counted              | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A11 | auth: caller.ts         | repoAdminNow not counted         | test/appBudget.test.ts > the App's credential, bounded per caller > a repo turned on again and again by its admin: the App asked 30 times a minute                         |
+| A12 | auth: caller.ts         | a lookup counted after it        | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A13 | auth: appBudget.ts      | the limiter down lets it through | test/appBudget.test.ts > the App's credential, bounded per caller > the limiter down: 503, Retry-After 10, the App not asked                                               |
+| A14 | auth: appBudget.ts      | a lookup told it is an app call  | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A15 | auth: appBudget.ts      | a 429 without Retry-After        | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| A16 | auth: appBudget.ts      | one count for every caller       | **survived** first; test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute |
+| A17 | auth: Limiter.ts        | a stranger as loose as a member  | **survived** first; test/limiter.test.ts > the limiter > the allowances: writes that call a shared service, a sign-in's polls, v1 at the Rust's rate, the App's credential |
+| A18 | api: Errors.ts          | auth's 429 loses its Retry-After | test/appBudget.test.ts > the App's credential, bounded per caller > a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute                     |
+| C00 | github: auth/Tokens.ts  | control                          | control: survives                                                                                                                                                          |
+
 ## The limiter, round 3: one person from the day it ships, the rule's reads bounded
 
 `~/.t3/scratch/rate-limit-author-r3/mutate440.py`: the review's eleven survivors (MA), then mine of
@@ -1243,3 +1284,84 @@ first by tests:
 | N10  | auth: signIn.ts        | past the bound at sign-in: internal           | test/userId.test.ts > the bound on a user's installations > past it at sign-in: told so, in words, and no session made                                      |
 | N11  | handlers: Limiter.ts   | the policy left out of a binding's key        | test/limiter.test.ts > the limiter > on bindings: the documented answer counts, and nothing else does                                                       |
 | C00  | github: user/owner.ts  | control                                       | control: survives                                                                                                                                           |
+
+## The App's credential, round 2: a sign-in's trade, the App kept, only GitHub's 404 remembered
+
+`~/.t3/scratch/rate-limit-author-r3/mutate473.py`: the review's survivors (MB) and wrong
+implementations, then mine of what this round changed (R). The wrong implementations are W1
+(MB9 with MB10), W2 (MB4) and W3 (MB6). Each alone, `vitest run --bail 1` over github's
+`installationTokens` and `auth`, workspace's `sessions`, auth's `signInBound`, `signIn`, `caller` and
+`consent`, the server's `rateLimits`, handlers' `limiter`, then `appBudget`; the first failing test
+named, the source restored.
+
+19 mutants and a control. 17 were killed at once. R08 (an expired state taken) was answered by a
+test; R13 (sign-ins loosely bounded) was killed once the allowance table's test ran unfiltered.
+
+R04 survives. With it, the per-request `Installations` builds its own token store on each
+request, yet the test that reads an installation's repositories three times sees one mint. The
+`Api` built on the first request is reused, so the stores built later are never asked for a
+token. I did not find why. The change passes the kept tokens to `Installations` explicitly,
+so it does not depend on that reuse. The control survived.
+
+| ID   | File                                   | Mutant                                          | Killed by                                                                                                                                                                            |
+| ---- | -------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| MB3  | github: auth/Tokens.ts                 | a stale refusal forgets the new token           | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > a token refused after it was replaced: the new one is kept                                    |
+| MB4  | github: auth/Tokens.ts                 | any mint failure remembered as gone             | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > only GitHub's 404 is remembered: a 500, a 429 or a 403 is asked again                         |
+| MB6  | auth: caller.ts                        | a lookup charged when the installation is known | test/appBudget.test.ts > the App's credential, each use counted once and only where it is spent > a repo the caller's check already knows asks the App nothing, and spends no lookup |
+| MB8  | auth: caller.ts                        | the app allowance spent before the admin check  | test/appBudget.test.ts > the App's credential, bounded per caller > a repo turned on again and again by its admin: the App asked 30 times a minute                                   |
+| MB9  | auth: appBudget.ts                     | a key unscoped                                  | test/signInBound.test.ts > an address, as a key > a digest only the deployment can make, within it; never the address itself                                                         |
+| MB10 | auth: appBudget.ts                     | a token itself a key                            | test/appBudget.test.ts > the App's credential, each use counted once and only where it is spent > a key is the deployment's and the caller's, never a token as sent                  |
+| R01  | github: auth/Tokens.ts                 | the first kept evicted, not the least used      | test/installationTokens.test.ts > an installation's tokens, kept: what is used stays > past its cap, the least recently used goes, not the first kept                                |
+| R02  | github: auth/Tokens.ts                 | the App made every request                      | test/installationTokens.test.ts > the App, kept > made once for its key; another key, another App, its tokens apart                                                                  |
+| R03  | handlers: repoGitHub.ts                | the key itself a name                           | test/appBudget.test.ts > the name the App's tokens are kept under > a digest of the App's id and key: never the key, another for another key                                         |
+| R04  | github: installations/Installations.ts | the installations' reads mint their own         | **survived**: see below                                                                                                                                                              |
+| R05  | auth: signIn.ts                        | sign-ins uncounted                              | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R06  | auth: signIn.ts                        | a sign-in traded again                          | test/signInBound.test.ts > a sign-in's trade with GitHub > once a sign-in: its callback sent again trades nothing                                                                    |
+| R07  | auth: signIn.ts                        | any state taken                                 | test/signInBound.test.ts > a sign-in's trade with GitHub > a state this server did not start trades nothing, however the cookie matches                                              |
+| R08  | auth: signIn.ts                        | an expired state taken                          | **survived** first; test/signInBound.test.ts > a sign-in's trade with GitHub > a sign-in past its ten minutes trades nothing                                                         |
+| R09  | auth: appBudget.ts                     | an address itself a key                         | test/signInBound.test.ts > an address, as a key > a digest only the deployment can make, within it; never the address itself                                                         |
+| R10  | auth: http.ts                          | auth's refusal without Retry-After              | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R11  | auth: signIn.ts                        | a limited sign-in redirected                    | test/signInBound.test.ts > a sign-in's trade with GitHub > an address's sign-ins a minute, bounded; another address's are its own                                                    |
+| R12  | workspace: Sessions.ts                 | a used sign-in used again                       | test/sessions.test.ts > Sessions > aSignInIsUsedOnceWhileItLastsAndItsMarkIsSweptAfter                                                                                               |
+| R13  | auth: Limiter.ts                       | sign-ins loosely bounded                        | **survived** first; test/limiter.test.ts > the limiter > the allowances: writes that call a shared service, a sign-in's polls, v1 at the Rust's rate, the App's credential           |
+| C00  | github: auth/Tokens.ts                 | control                                         | control: survives                                                                                                                                                                    |
+
+## The App's credential, round 3: one network one caller, each installation its own clients
+
+`~/.t3/scratch/rate-limit-author-r3/mutate473r4.py`: mutants of the closure check's three fixes,
+and R04 again. Each alone, `vitest run --bail 1` over auth's `network` and `signInBound`,
+workspace's `sessions` and `migrations`, github's `installationTokens`, handlers' `appBudget`
+(the bounds, the kept tokens, the limiter down, each installation's token), then the server's
+unit tests; the first failing test named, the source restored.
+
+R04, which survived last round, is corrected here. Last round's section said the `Api` built on
+the first request was reused for reasons not found; the closure check found them. Effect reuses a
+layer an enclosing `provide` built: `withInstallation`'s clients had built `Api.layer` for
+installation `id`'s token, so `Installations` took that `Api` for every installation, and its
+`tokens` option was never read. A call for installation 2 from installation 1's scope carried
+installation 1's token. Both builds are now `local` to their call. With that, R04 is killed by
+the test that reads three times and mints once.
+
+12 mutants and a control. 11 were killed at once. Q11 (`withInstallation`'s clients taken from
+an enclosing scope) survived until the nested call's test also called through those clients.
+The control survived. Not run, as equivalent in the code as it stands:
+
+- `local` on the App's builds (`withInstallation`, `caller.installationNow`): each builds a new
+  layer value, so nothing is reused;
+- `local` on the crons' `Installations` and `Hooks`: nothing encloses them that builds either.
+
+| ID  | File                                   | Mutant                                        | Killed by                                                                                                                                                                           |
+| --- | -------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Q01 | auth: network.ts                       | an IPv6 address counted whole                 | test/network.test.ts > networkOf > an IPv6 address is its /64: any interface of one network is one caller                                                                           |
+| Q02 | auth: network.ts                       | a mapped IPv4 address counted as IPv6         | test/network.test.ts > networkOf > an IPv4 address carried in IPv6 is that IPv4 address                                                                                             |
+| Q03 | auth: network.ts                       | a zone kept                                   | test/network.test.ts > networkOf > an IPv6 address is its /64: any interface of one network is one caller                                                                           |
+| Q04 | auth: network.ts                       | `::` standing for nothing                     | test/network.test.ts > networkOf > anything else is no address                                                                                                                      |
+| Q05 | auth: network.ts                       | an octet with a leading zero taken            | test/network.test.ts > networkOf > anything else is no address                                                                                                                      |
+| Q06 | auth: appBudget.ts                     | the address, not its network                  | test/signInBound.test.ts > one network, one count > an IPv6 network's addresses are one caller: its eleventh sign-in a minute waits                                                 |
+| Q07 | auth: signIn.ts                        | the limiter down redirected                   | test/signInBound.test.ts > the limiter down at sign-in > 503 with Retry-After 10, nothing traded, the sign-in's cookies kept                                                        |
+| Q08 | auth: signIn.ts                        | a state any deployment with the key takes     | test/signInBound.test.ts > a sign-in state, the deployment's own > a state another deployment signed, with the same key, trades nothing here                                        |
+| Q09 | workspace: Migrations.ts               | sign-ins pruned by a scan                     | test/sessions.test.ts > Sessions > signInsArePrunedByTheirExpiryIndexSixteenAUse                                                                                                    |
+| Q10 | github: installations/Installations.ts | an installation's Api from an enclosing scope | test/appBudget.test.ts > a call for an installation carries that installation's token > from one installation's scope, another's call carries the other's token                     |
+| Q11 | handlers: repoGitHub.ts                | clients from an enclosing scope               | **survived** first; test/appBudget.test.ts > a call for an installation carries that installation's token > from one installation's scope, another's call carries the other's token |
+| R04 | github: installations/Installations.ts | the installations' reads mint their own       | **survived** last round; test/appBudget.test.ts > the App's reads of its installations > take the kept token: one mint across requests, not one a request                           |
+| C00 | auth: network.ts                       | control                                       | control: survives                                                                                                                                                                   |

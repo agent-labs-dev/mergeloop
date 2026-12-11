@@ -6,6 +6,7 @@ import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
 import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
+import { InstallationTokens } from "@mergeloop/github";
 import type { Vault } from "@mergeloop/vault";
 import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
@@ -313,7 +314,11 @@ export interface AppOptions extends Options {
   /** The limiter: by default exact windows in memory on the world's clock. */
   readonly limiter?: Layer.Layer<Limiter>;
   /** How the handlers reach GitHub: by default `GitHubAccess.layer` over the fake. */
-  readonly access?: Layer.Layer<GitHubAccess, never, never>;
+  readonly access?: Layer.Layer<
+    GitHubAccess,
+    never,
+    AuthConfig | Vault | HttpClient.HttpClient | Limiter | InstallationTokens
+  >;
 }
 
 /** The store calls a request's handlers made, by service and method. */
@@ -353,8 +358,13 @@ export const app = (options: AppOptions = {}) => {
   const vaultCalls: Array<string> = [];
   /** The vault call, counted in `vaultCalls`, at which the Worker stops before making it. */
   const cut: { vaultAt: number | undefined } = { vaultAt: undefined };
+  // One limiter for the world: the caller's checks and the routes count on the same.
+  const limiter = options.limiter ?? Limiter.memory();
+  // One isolate's installation tokens, kept across the world's requests.
+  const installationTokens = InstallationTokens.memory();
   const w = world({
     ...options,
+    limiter,
     github: (call) => repo.serve(call, otherwise),
     vault: (v) => {
       const inner = options.vault?.(v) ?? v;
@@ -423,7 +433,8 @@ export const app = (options: AppOptions = {}) => {
     ),
     (options.owners ?? Owners.layer).pipe(
       Layer.provideMerge(options.access ?? GitHubAccess.layer),
-      Layer.provideMerge(options.limiter ?? Limiter.memory()),
+      // A port that builds its own `GitHubAccess` finds the world's kept tokens too.
+      Layer.provideMerge(installationTokens),
     ),
     Layer.succeed(
       QueueWake,

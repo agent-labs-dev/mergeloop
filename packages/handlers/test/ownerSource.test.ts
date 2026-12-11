@@ -2,6 +2,7 @@
 // switched in one place; and every read within `RULE_DEADLINE_MS`.
 import { describe, expect, it } from "@effect/vitest";
 import { AuthConfig } from "@mergeloop/auth";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -92,9 +93,16 @@ describe("the rule's reads within RULE_DEADLINE_MS", () => {
               installations: Array.from({ length: 100 }, (_, i) => installationJson(100 + i)),
             })
           : ok({ total_count: 150, installations: [installationJson(1, { members: "read" })] });
+      // When the rule's first read began, on the test's clock.
+      let firstRead: number | undefined;
       const a = app({
         before: (_, url) =>
-          url.includes("/user/installations?") ? Effect.sleep("20 seconds") : Effect.void,
+          url.includes("/user/installations?")
+            ? Effect.flatMap(Clock.currentTimeMillis, (now) => {
+                firstRead ??= now;
+                return Effect.sleep("20 seconds");
+              })
+            : Effect.void,
         github: (call) => {
           const m = /^\/user\/installations\?per_page=100&page=(\d+)$/.exec(call.path);
           return m === null ? githubAs("owner")(call) : page(Number(m[1]));
@@ -112,9 +120,13 @@ describe("the rule's reads within RULE_DEADLINE_MS", () => {
             yield* TestClock.adjust("1 second");
             waited++;
           }
-          // At the deadline, counted from when the rule began, a step after the clock first moved.
-          expect(waited).toBeGreaterThanOrEqual(RULE_DEADLINE_MS / 1000);
-          expect(waited).toBeLessThanOrEqual(RULE_DEADLINE_MS / 1000 + 1);
+          // Answered at the deadline, counted from the rule's first read: within the second the
+          // clock stepped past it, never before it, never at the pages' own 40 seconds.
+          const answeredAt = yield* Clock.currentTimeMillis;
+          const took = answeredAt - (firstRead ?? answeredAt);
+          expect(took).toBeGreaterThanOrEqual(RULE_DEADLINE_MS);
+          expect(took).toBeLessThanOrEqual(RULE_DEADLINE_MS + 1_000);
+          expect(waited).toBeLessThan(60);
           const answer = yield* Fiber.join(fiber);
           expect([answer.status, answer.text]).toEqual([
             502,

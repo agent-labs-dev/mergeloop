@@ -78,6 +78,36 @@ describe("Sessions", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  it.effect("aSignInIsUsedOnceWhileItLastsAndItsMarkIsSweptAfter", () =>
+    Effect.gen(function* () {
+      const s = yield* Sessions;
+      expect(yield* s.useSignIn("a", 200, 100)).toBe(true);
+      expect(yield* s.useSignIn("a", 200, 150)).toBe(false);
+      expect(yield* s.useSignIn("b", 300, 150)).toBe(true);
+      // Past its expiry, the next use of any sign-in sweeps its mark away.
+      yield* s.useSignIn("c", 900, 250);
+      expect(
+        (yield* exec("SELECT state_hash FROM sign_ins ORDER BY state_hash")).map(
+          (r) => r.state_hash,
+        ),
+      ).toEqual(["b", "c"]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("signInsArePrunedByTheirExpiryIndexSixteenAUse", () =>
+    Effect.gen(function* () {
+      const s = yield* Sessions;
+      for (let i = 0; i < 40; i++) yield* s.useSignIn(`old${i}`, 100 + i, 50);
+      yield* s.useSignIn("new", 900, 500);
+      // One use: sixteen expired marks swept, the new one kept.
+      expect((yield* exec("SELECT count(*) AS n FROM sign_ins"))[0]?.n).toBe(40 - 16 + 1);
+      const plan = yield* exec(
+        "EXPLAIN QUERY PLAN SELECT rowid FROM sign_ins WHERE expires_at <= 500 LIMIT 16",
+      );
+      expect(JSON.stringify(plan)).toContain("sign_ins_expires_at");
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("aLoginCodeWorksOnceAndTakesItsSessionWhenItExpires", () =>
     Effect.gen(function* () {
       const s = yield* Sessions;

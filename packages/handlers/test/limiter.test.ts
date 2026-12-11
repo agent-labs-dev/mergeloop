@@ -34,12 +34,17 @@ const taken = (call: BindingCall) =>
   });
 
 describe("the limiter", () => {
-  it("the allowances: writes that call a shared service, a sign-in's polls, and v1 at the Rust's rate", () => {
+  it("the allowances: writes that call a shared service, a sign-in's polls, v1 at the Rust's rate, the App's credential", () => {
     expect(POLICIES).toEqual({
       writes: { limit: 10, periodSecs: 60 },
       polls: { limit: 60, periodSecs: 60 },
       v1: { limit: 84, periodSecs: 60 },
+      app: { limit: 30, periodSecs: 60 },
+      lookups: { limit: 10, periodSecs: 60 },
+      signIns: { limit: 10, periodSecs: 60 },
     });
+    // A caller who has shown no right yet is bounded most tightly.
+    expect(POLICIES.lookups.limit).toBeLessThan(POLICIES.app.limit);
     // 84 a minute is at least the Rust's 5,000 an hour.
     expect(POLICIES.v1.limit * 60).toBeGreaterThanOrEqual(5000);
   });

@@ -407,6 +407,19 @@ export const SESSION_USER_DDL: ReadonlyArray<string> = [
 ];
 
 /**
+ * The sign-ins whose code was traded with GitHub, by a hash of their state, until the state
+ * expires: a sign-in trades once, however often its callback is sent. Read by its hash, pruned by
+ * its expiry: each has its index.
+ */
+export const SIGN_INS_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE sign_ins (
+    state_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX sign_ins_expires_at ON sign_ins (expires_at)",
+];
+
+/**
  * What billing keeps of Stripe that Stripe cannot be asked for at once (`StripeLedger`): each
  * workspace's Stripe customer, once made, and the one seat sync's hold and where it got to.
  */
@@ -433,6 +446,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "6_pushed_commits": PUSHES_DDL,
   "7_stripe": STRIPE_DDL,
   "8_session_user": SESSION_USER_DDL,
+  "9_sign_ins": SIGN_INS_DDL,
 };
 
 /**

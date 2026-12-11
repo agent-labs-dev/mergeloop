@@ -119,8 +119,8 @@ export const refused = (refusal: Refusal, message: string): Forbidden | Conflict
     ? new Forbidden({ message, refusal })
     : new Conflict({ message, refusal });
 
-/** A refusal with a status: `ApiError::Status`. */
-export const withStatus = (status: number, message: string): ApiError => {
+/** A refusal with a status: `ApiError::Status`; a 429's or a 503's `Retry-After` with it. */
+export const withStatus = (status: number, message: string, retryAfterSecs?: number): ApiError => {
   switch (status) {
     case 400:
       return new BadRequest({ message });
@@ -141,13 +141,17 @@ export const withStatus = (status: number, message: string): ApiError => {
     case 422:
       return new Unprocessable({ message });
     case 429:
-      return new TooManyRequests({ message });
+      return new TooManyRequests(
+        retryAfterSecs === undefined ? { message } : { message, retryAfterSecs },
+      );
     case 501:
       return new NotImplemented({ message });
     case 502:
       return new BadGateway({ message });
     case 503:
-      return new Unavailable({ message });
+      return new Unavailable(
+        retryAfterSecs === undefined ? { message } : { message, retryAfterSecs },
+      );
     default:
       return new Internal({ message });
   }
@@ -160,7 +164,7 @@ export const withStatus = (status: number, message: string): ApiError => {
 export const fromAuth = (e: AuthError, nowMs: number): Effect.Effect<ApiError> => {
   switch (e._tag) {
     case "AuthRefused":
-      return Effect.succeed(withStatus(e.status, e.message));
+      return Effect.succeed(withStatus(e.status, e.message, e.retryAfterSecs));
     case "AuthInternal":
       return Effect.succeed(new Internal({ message: e.reason }));
     case "AuthLimited":

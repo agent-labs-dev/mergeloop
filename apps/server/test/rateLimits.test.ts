@@ -33,7 +33,7 @@ describe("the Worker's rate-limit bindings", () => {
     const url = "https://mergeloop.example";
     const bound = await planned(url);
     const expected = await Promise.all(
-      (["writes", "polls", "v1"] as const).map(async (policy) => ({
+      (["writes", "polls", "v1", "app", "lookups", "signIns"] as const).map(async (policy) => ({
         name: BINDINGS[policy],
         data: {
           bindings: [
@@ -48,9 +48,9 @@ describe("the Worker's rate-limit bindings", () => {
       })),
     );
     expect(bound).toEqual(expected);
-    // Three namespaces, each its own.
+    // Six namespaces, each its own.
     const ids = expected.map((e) => e.data.bindings[0]?.namespaceId);
-    expect(new Set(ids).size).toBe(3);
+    expect(new Set(ids).size).toBe(6);
   });
 
   it("gives two deployments other namespaces: two hosts, two paths of one", async () => {

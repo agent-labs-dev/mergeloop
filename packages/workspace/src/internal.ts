@@ -64,6 +64,7 @@ export const TABLES = {
     token_ciphertext: 4096,
     expires_at: 0,
   },
+  sign_ins: { state_hash: 128, expires_at: 0 },
   consents: {
     request_hash: 128,
     browser_hash: 128,

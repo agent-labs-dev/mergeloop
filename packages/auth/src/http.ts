@@ -135,7 +135,14 @@ export const refusalReply = (e: AuthError, nowMs: number): Effect.Effect<Reply> 
 const replyOf = (e: AuthError, nowMs: number): Reply => {
   switch (e._tag) {
     case "AuthRefused":
-      return text(e.status, e.message);
+      return e.retryAfterSecs === undefined
+        ? text(e.status, e.message)
+        : {
+            _tag: "Text",
+            status: e.status,
+            body: e.message,
+            headers: { "retry-after": String(Math.max(1, Math.floor(e.retryAfterSecs))) },
+          };
     case "AuthLimited": {
       const now = utcOf(nowMs);
       return {

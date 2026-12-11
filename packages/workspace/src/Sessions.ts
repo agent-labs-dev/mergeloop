@@ -81,6 +81,9 @@ export interface Swept {
   readonly remaining: number;
 }
 
+/** How many expired sign-ins one `useSignIn` deletes as it goes: more than it ever adds. */
+export const SIGN_IN_SWEEP = 16;
+
 /** How far a sweep counts what is still due. */
 export const REMAINING_CAP = 10_000;
 
@@ -243,6 +246,16 @@ export class Sessions extends Context.Service<
      * hold stays until it runs out.
      */
     readonly update: (tokenHash: string, session: Session) => Effect.Effect<void, StoreError>;
+
+    /**
+     * Marks the sign-in of `stateHash` as traded, until `expiresAt`: `true` the first time,
+     * `false` ever after while it lasts. Sweeps a few expired marks as it goes.
+     */
+    readonly useSignIn: (
+      stateHash: string,
+      expiresAt: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
 
     readonly createLoginCode: (
       codeHash: string,
@@ -424,6 +437,20 @@ export class Sessions extends Context.Service<
                 user_id = COALESCE(${userId}, user_id)
               WHERE token_hash = ${tokenHash}`;
           }).pipe(wrap("update session")),
+
+        useSignIn: (stateHash, expiresAt, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ expiresAt, now });
+            yield* recordFits("sign_ins", { state_hash: stateHash });
+            const [, inserted] = yield* batch.run([
+              sql`DELETE FROM sign_ins WHERE rowid IN
+                (SELECT rowid FROM sign_ins WHERE expires_at <= ${now} LIMIT ${SIGN_IN_SWEEP})`,
+              sql<{ n: number }>`INSERT INTO sign_ins (state_hash, expires_at)
+                VALUES (${stateHash}, ${expiresAt})
+                ON CONFLICT (state_hash) DO NOTHING RETURNING 1 AS n`,
+            ]);
+            return (inserted as ReadonlyArray<unknown>).length > 0;
+          }).pipe(wrap("use a sign-in")),
 
         createLoginCode: (codeHash, code) =>
           Effect.gen(function* () {

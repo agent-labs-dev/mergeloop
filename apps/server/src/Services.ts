@@ -6,6 +6,7 @@
 import type { D1Client } from "@effect/sql-d1/D1Client";
 import * as D1 from "@effect/sql-d1/D1Client";
 import { Auth, AuthConfig, Seen, SetupToken } from "@mergeloop/auth";
+import { InstallationTokens } from "@mergeloop/github";
 import {
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
@@ -62,7 +63,7 @@ export interface HandlerOptions {
   /** `MERGELOOP_SECRET_KEY`: the vault's master keys. */
   readonly secretKey: Redacted.Redacted<string>;
   /**
-   * The limiter (`@mergeloop/handlers`' `Limiter`): the Worker's rate-limit bindings. Required, so
+   * The limiter (`@mergeloop/auth`'s `Limiter`): the Worker's rate-limit bindings. Required, so
    * no deployment counts in one isolate's memory by default.
    */
   readonly limiter: Layer.Layer<Limiter>;
@@ -81,7 +82,7 @@ export const handlerServices = (options: HandlerOptions) =>
     InstanceDefaults.layerConfig,
     ModelProviders.layer,
     // Who may change a workspace: GitHub, asked at each write, through the App's access.
-    Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer), Layer.provideMerge(options.limiter)),
+    Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer)),
     QueueWake.notPorted,
     // Billing is on where Stripe's bindings are set, Stripe called over `fetch`; else off.
     Stripe.layerConfig,
@@ -89,6 +90,10 @@ export const handlerServices = (options: HandlerOptions) =>
     Layer.provideMerge(
       Layer.mergeAll(
         Seen.layerMemory,
+        // One limiter for the caller's checks and the routes alike.
+        options.limiter,
+        // The isolate's installation tokens: minted once an hour each, not once a request.
+        InstallationTokens.memory(),
         SetupToken.layerConfig,
         // The session names the plan exactly where billing is on, as the Rust's.
         Layer.unwrap(

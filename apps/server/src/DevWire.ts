@@ -106,6 +106,8 @@ export interface WireCall {
   readonly seam: "github" | "sandbox";
   readonly method: string;
   readonly args: unknown;
+  /** The repository whose object calls: each test's fakes answer their own repository's. */
+  readonly repoId?: number;
 }
 
 /** Its answer: a value, an error of the seam's, or a defect's message. */

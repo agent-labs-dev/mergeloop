@@ -48,6 +48,30 @@ describe("SlotRows", () => {
     }).pipe(Effect.provide(Db)),
   );
 
+  it.effect("replaces every column of a lease put again", () =>
+    Effect.gen(function* () {
+      const rows = yield* migrated;
+      yield* rows.put(lease("a"));
+      yield* rows.put({ ...lease("a", 3, 2), installationId: 9 });
+      expect((yield* rows.all).get("a")).toEqual({ ...lease("a", 3, 2), installationId: 9 });
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("keeps when the last round began, and nothing before the first", () =>
+    Effect.gen(function* () {
+      const rows = yield* migrated;
+      expect(yield* rows.lastRound).toBeNull();
+      yield* rows.roundBegan(5);
+      yield* rows.roundBegan(9);
+      expect(yield* rows.lastRound).toBe(9);
+      const failed = yield* Effect.exit(
+        rows.transaction(Effect.andThen(rows.roundBegan(20), Effect.fail("no"))),
+      );
+      expect(failed._tag).toBe("Failure");
+      expect(yield* rows.lastRound).toBe(9);
+    }).pipe(Effect.provide(Db)),
+  );
+
   it.effect("migrates once: a second migration of the same database changes nothing", () =>
     Effect.gen(function* () {
       const rows = yield* migrated;
@@ -127,7 +151,12 @@ describe("SlotRows", () => {
       const sql = yield* SqlClient.SqlClient;
       const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`;
-      expect(tables.map((t) => t.name)).toEqual(["slot_leases", "slot_migrations", "slot_seen"]);
+      expect(tables.map((t) => t.name)).toEqual([
+        "slot_leases",
+        "slot_meta",
+        "slot_migrations",
+        "slot_seen",
+      ]);
     }).pipe(Effect.provide(Layer.fresh(Db))),
   );
 });

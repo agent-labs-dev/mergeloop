@@ -5,6 +5,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -18,11 +19,13 @@ const Db = SqliteClient.layer({ filename: ":memory:" });
 const MIN = 60_000;
 
 const fakeAlarm = () => {
-  const alarm: SlotsObject.Alarm & { at: number | null } = {
+  const alarm: SlotsObject.Alarm & { at: number | null; writes: number } = {
     at: null,
+    writes: 0,
     set: (at: number) =>
       Effect.sync(() => {
         alarm.at = at;
+        alarm.writes++;
       }),
     delete: Effect.sync(() => {
       alarm.at = null;
@@ -52,53 +55,101 @@ const req = (key: string, acceptedAt: number, attempt = 1) => ({
 });
 
 /** What the alarm should be, from what storage holds now. */
-const wanted = (rows: JobSlots.Storage) =>
+const wanted = (rows: SlotsObject.Storage) =>
   Effect.gen(function* () {
-    return SlotsObject.nextAlarm(yield* rows.all, yield* rows.seen, yield* Clock.currentTimeMillis);
+    return SlotsObject.nextAlarm(yield* rows.all, yield* rows.seen, yield* rows.lastRound);
   });
+
+/** Storage in memory with the object's record of its rounds. */
+const withRounds = (rows: JobSlots.Storage): SlotsObject.Storage => {
+  let last: number | null = null;
+  return {
+    ...rows,
+    lastRound: Effect.sync(() => last),
+    roundBegan: (at) =>
+      Effect.sync(() => {
+        last = at;
+      }),
+  };
+};
 
 describe("nextAlarm", () => {
   const l = (key: string, acceptedAt: number) => Slots.leaseOf(req(key, acceptedAt));
+  const a = l("a", 0);
+  const b = l("b", 5 * MIN);
 
-  it("is the next lease's expiry, or when an attempt seen may be forgotten; none for nothing", () => {
-    expect(SlotsObject.nextAlarm(new Map(), new Map(), 0)).toBeNull();
-    const a = l("a", 0);
-    const b = l("b", 5 * MIN);
+  it("is the earliest thing due: a lease's expiry, or when an attempt seen may be forgotten", () => {
+    expect(SlotsObject.nextAlarm(new Map(), new Map(), null)).toBeNull();
+    const seenA = new Map([["a", { attempt: 1, released: false, at: 0 }]]);
     expect(
       SlotsObject.nextAlarm(
         new Map([
           ["a", a],
           ["b", b],
         ]),
-        new Map([["a", { attempt: 1, released: false, at: 0 }]]),
-        0,
+        seenA,
+        null,
       ),
     ).toBe(a.expiresAt);
-    expect(
-      SlotsObject.nextAlarm(
-        new Map([["b", b]]),
-        new Map([["a", { attempt: 1, released: true, at: 3 }]]),
-        0,
-      ),
-    ).toBe(3 + Slots.SEEN_FOR_MS);
+    const seenGone = new Map([["a", { attempt: 1, released: true, at: 3 }]]);
+    expect(SlotsObject.nextAlarm(new Map([["b", b]]), seenGone, null)).toBe(3 + Slots.SEEN_FOR_MS);
   });
 
-  it("asks again RETRY_MS on for anything already due", () => {
-    const a = l("a", 0);
+  it("is what was due at the last round RETRY_MS after it, and what came due since at its own time", () => {
+    const leases = new Map([
+      ["a", a],
+      ["b", b],
+    ]);
+    // A round after a's expiry asked about it; b came due since.
+    expect(SlotsObject.nextAlarm(leases, new Map(), a.expiresAt)).toBe(b.expiresAt);
     expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt)).toBe(
       a.expiresAt + SlotsObject.RETRY_MS,
     );
-    expect(
-      SlotsObject.nextAlarm(
-        new Map(),
-        new Map([["k", { attempt: 1, released: true, at: 0 }]]),
-        Slots.SEEN_FOR_MS,
-      ),
-    ).toBe(Slots.SEEN_FOR_MS + SlotsObject.RETRY_MS);
+    // A round before a was due: a is due at its own time, though that time has passed.
+    expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt - 1)).toBe(
+      a.expiresAt,
+    );
+    const forget = new Map([["k", { attempt: 1, released: true, at: 0 }]]);
+    expect(SlotsObject.nextAlarm(new Map(), forget, Slots.SEEN_FOR_MS)).toBe(
+      Slots.SEEN_FOR_MS + SlotsObject.RETRY_MS,
+    );
   });
 });
 
 describe("the slots' object", () => {
+  it.effect("keeps a due alarm where it is through unrelated calls", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const slots = yield* SlotsObject.serve(rows, fakeRunner().runner, alarm);
+      yield* slots.acquire(req("due", 0));
+      const due = Slots.leaseOf(req("due", 0)).expiresAt;
+      expect(alarm.at).toBe(due);
+      yield* TestClock.setTime(due + 1);
+      yield* slots.acquire(req("other", due + 1));
+      yield* slots.release("other", 1);
+      expect(alarm.at).toBe(due);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("answers a call it committed even when setting the alarm after it fails", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      let broken = false;
+      const slots = yield* SlotsObject.serve(rows, fakeRunner().runner, {
+        set: (at) => (broken ? Effect.die("the alarm is down") : alarm.set(at)),
+        delete: broken ? Effect.die("the alarm is down") : alarm.delete,
+      });
+      broken = true;
+      const got = yield* Effect.exit(slots.acquire(req("k", 0)));
+      expect(got._tag === "Success" && got.value._tag).toBe("Acquired");
+      expect((yield* rows.all).has("k")).toBe(true);
+      const freed = yield* Effect.exit(slots.release("k", 1));
+      expect(freed._tag === "Success" && freed.value).toBe(true);
+    }).pipe(Effect.provide(Db)),
+  );
+
   it.effect("built over rows it left, sets its alarm from them", () =>
     Effect.gen(function* () {
       const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
@@ -156,7 +207,7 @@ describe("the slots' object", () => {
   it.effect("calls at once leave the alarm on what the rows need, not on what one call read", () =>
     Effect.gen(function* () {
       // Storage that yields between its reads and writes, as the object's interleaved calls do.
-      const rows = JobSlots.memoryStorage();
+      const rows = withRounds(JobSlots.memoryStorage());
       const alarm = fakeAlarm();
       // And whose alarm writes take uneven time, as storage calls do.
       let writes = 0;
@@ -240,15 +291,156 @@ describe("the slots' object", () => {
           // After a call, the alarm is what the rows need; after time alone, an alarm now past
           // fires at once, so it is never later than they need.
           const want = yield* wanted(rows);
-          const right =
-            op === "time"
-              ? (alarm.at === null) === (want === null) && (alarm.at ?? 0) <= (want ?? 0)
-              : alarm.at === want;
-          if (!right)
+          // The alarm reads no clock: after any step, time alone included, it is what the rows need.
+          if (alarm.at !== want)
             throw new Error(`seed ${seed} step ${step} ${op}: alarm ${alarm.at}, wanted ${want}`);
         }
         expect(rebuilds).toBeGreaterThan(0);
       }
+    }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("the slots' object under traffic", () => {
+  it.effect("asks about a due lease at its time, whatever calls come between", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const fake = fakeRunner();
+      fake.state.answer = "running";
+      const slots = yield* SlotsObject.serve(rows, fake.runner, alarm);
+      yield* slots.acquire(req("held", 0));
+      const due = Slots.leaseOf(req("held", 0)).expiresAt;
+      // An acquire and a release every nine minutes, from just before the lease is due.
+      for (let t = due - MIN, n = 0; t < due + 4 * SlotsObject.RETRY_MS; t += 9 * MIN, n++) {
+        yield* TestClock.setTime(t);
+        // The platform runs the alarm once its time has come.
+        if (alarm.at !== null && alarm.at <= t) yield* slots.alarm;
+        yield* slots.acquire(req(`other${n}`, t));
+        yield* slots.release(`other${n}`, 1);
+      }
+      // Asked once it came due, and again about each RETRY_MS after it, as the traffic allows:
+      // never pushed back by it.
+      expect(fake.state.asked.filter((a) => a === "held#1").length).toBeGreaterThanOrEqual(3);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect(
+    "under any stream of calls, asks about every due lease within RETRY_MS of its time or its last asking",
+    () =>
+      Effect.gen(function* () {
+        for (let seed = 1; seed <= 30; seed++) {
+          // A database of its own for each seed.
+          yield* Effect.gen(function* () {
+            let s = seed;
+            const next = () => {
+              s = (s * 48_271) % 2_147_483_647;
+              return s / 2_147_483_647;
+            };
+            const pick = <T>(xs: ReadonlyArray<T>): T => xs[Math.floor(next() * xs.length)] as T;
+            const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+            const alarm = fakeAlarm();
+            const asked = new Map<string, number>();
+            let answer: "stopped" | "running" = "running";
+            const reply = (lease: JobSlots.LeaseId) =>
+              Effect.gen(function* () {
+                asked.set(`${lease.key}#${lease.attempt}`, yield* Clock.currentTimeMillis);
+                return answer;
+              });
+            const runner: JobSlots.Runner = {
+              confirm: reply,
+              reconcile: reply,
+              destroy: () => Effect.void,
+            };
+            let slots = yield* SlotsObject.serve(rows, runner, alarm);
+            const attempts = new Map<string, number>();
+            for (let step = 0; step < 80; step++) {
+              const now = yield* Clock.currentTimeMillis;
+              // The platform runs the alarm once its time has come; the round may itself come due.
+              for (let k = 0; k < 3 && alarm.at !== null && alarm.at <= now; k++)
+                yield* slots.alarm;
+              const at = `seed ${seed}, step ${step}`;
+              for (const lease of (yield* rows.all).values()) {
+                if (lease.expiresAt > now) continue;
+                const last = asked.get(`${lease.key}#${lease.attempt}`);
+                expect(last, `${at}: ${lease.key} never asked`).toBeDefined();
+                expect(now - (last as number), `${at}: ${lease.key} last asked`).toBeLessThan(
+                  SlotsObject.RETRY_MS,
+                );
+              }
+              expect(alarm.at === null || alarm.at > now, `${at}: alarm due and not run`).toBe(
+                true,
+              );
+              const key = pick(["a", "b", "c", "d"]);
+              answer = pick(["stopped", "running", "running"]);
+              const op = pick(["acquire", "acquire", "release", "time", "time", "rebuild"]);
+              if (op === "acquire") {
+                const attempt = (attempts.get(key) ?? 0) + 1;
+                attempts.set(key, attempt);
+                yield* slots.acquire(req(key, now, attempt));
+              } else if (op === "release") yield* slots.release(key, attempts.get(key) ?? 1);
+              else if (op === "time") yield* TestClock.adjust(pick([1, 4, 9, 30, 120]) * MIN);
+              else slots = yield* SlotsObject.serve(rows, runner, alarm);
+            }
+          }).pipe(Effect.provide(Db));
+        }
+      }),
+    120_000,
+  );
+
+  it.effect("counts a lease that came due while a round ran as not yet asked", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const slow = yield* Deferred.make<void>();
+      const runner: JobSlots.Runner = {
+        confirm: () => Effect.succeed("running"),
+        reconcile: () => Effect.as(Deferred.await(slow), "running" as const),
+        destroy: () => Effect.void,
+      };
+      const slots = yield* SlotsObject.serve(rows, runner, alarm);
+      yield* slots.acquire(req("first", 0));
+      yield* TestClock.setTime(30_000);
+      yield* slots.acquire(req("second", 30_000));
+      const first = Slots.leaseOf(req("first", 0)).expiresAt;
+      const second = Slots.leaseOf(req("second", 30_000)).expiresAt;
+      yield* TestClock.setTime(first);
+      const round = yield* Effect.forkChild(slots.alarm);
+      for (let i = 0; i < 40; i++) yield* Effect.yieldNow;
+      // The round asks about the first; the second comes due while it waits.
+      yield* TestClock.setTime(second + 1);
+      yield* Deferred.succeed(slow, undefined);
+      yield* Fiber.join(round);
+      expect(alarm.at).toBe(second);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("writes no alarm for a call that changed nothing", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const slots = yield* SlotsObject.serve(rows, fakeRunner().runner, alarm);
+      yield* slots.acquire(req("a", 0));
+      const writes = alarm.writes;
+      expect((yield* slots.acquire(req("a", 0)))._tag).toBe("Held");
+      expect(yield* slots.release("a", 9)).toBe(false);
+      expect(alarm.writes).toBe(writes);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("the cron's round sets the alarm as the object's own does", () =>
+    Effect.gen(function* () {
+      const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
+      const alarm = fakeAlarm();
+      const fake = fakeRunner();
+      fake.state.answer = "running";
+      const slots = yield* SlotsObject.serve(rows, fake.runner, alarm);
+      yield* slots.acquire(req("a", 0));
+      const due = Slots.leaseOf(req("a", 0)).expiresAt;
+      yield* TestClock.setTime(due);
+      expect((yield* slots.reconcile).kept).toEqual(["a"]);
+      expect(alarm.at).toBe(due + SlotsObject.RETRY_MS);
+      expect(yield* rows.lastRound).toBe(due);
     }).pipe(Effect.provide(Db)),
   );
 });

@@ -32,7 +32,10 @@ export class JobSlotsObject extends Cloudflare.DurableObject<JobSlotsObject, Job
  * The object over its own SQLite and alarm, given the runners' namespace. On activation, inside
  * the object's `blockConcurrencyWhile`, it migrates its tables and sets its alarm from its rows
  * before it serves a call. The SQLite client is given the whole native storage, so a transaction
- * is the storage's own, and an alarm set inside one commits with the rows.
+ * is the storage's own. The alarm is set inside one, meant to commit or roll back with the rows;
+ * that the runtime does so for an alarm set through the storage, not the transaction's handle, is
+ * not shown here. Should it not, the next call, round, activation or the Worker's cron corrects
+ * the alarm.
  */
 export const implementation = <R>(runners: Effect.Effect<SlotsObject.RunnerNamespace, never, R>) =>
   JobSlotsObject.make(

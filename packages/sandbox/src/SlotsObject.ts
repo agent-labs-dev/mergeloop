@@ -1,7 +1,8 @@
 // The job slots' object as its Durable Object runs it: the logic (`JobSlots.ts`) over its rows,
 // with its alarm kept on the next time it has something to do, and the runners reached through
 // their namespace. The alarm is the object's own schedule; the Worker's cron also calls
-// `reconcile`, so an alarm lost between a write and its rescheduling only delays a round.
+// `reconcile`, so an alarm lost between a write and its rescheduling delays a round by at most
+// the cron's period.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as JobSlots from "./JobSlots.ts";
@@ -10,14 +11,26 @@ import * as Slots from "./slots.ts";
 /** How long after a round the object asks again about what that round left due: the cron's. */
 export const RETRY_MS = 10 * 60_000;
 
+/** The object's storage: the slots' rows, and when its last reconcile round began. */
+export interface Storage extends JobSlots.Storage {
+  readonly lastRound: Effect.Effect<number | null>;
+  readonly roundBegan: (at: number) => Effect.Effect<void>;
+}
+
 /**
  * When the object next has something to do: a lease's expiry, or the time an attempt seen with no
- * lease may be forgotten. Whatever is due already is asked again `RETRY_MS` on. None for nothing.
+ * lease may be forgotten, each at its own time, a time already past included, which fires at once.
+ * What was due when the last round began was asked about then: it is next due `RETRY_MS` after.
+ * Never read from the clock, so a call that changes nothing leaves the alarm where it was.
  */
-export const nextAlarm = (leases: Slots.Leases, seen: Slots.Seens, now: number): number | null => {
+export const nextAlarm = (
+  leases: Slots.Leases,
+  seen: Slots.Seens,
+  lastRound: number | null,
+): number | null => {
   let next: number | null = null;
   const at = (due: number) => {
-    const when = due > now ? due : now + RETRY_MS;
+    const when = lastRound !== null && due <= lastRound ? lastRound + RETRY_MS : due;
     if (next === null || when < next) next = when;
   };
   for (const l of leases.values()) at(l.expiresAt);
@@ -25,7 +38,7 @@ export const nextAlarm = (leases: Slots.Leases, seen: Slots.Seens, now: number):
   return next;
 };
 
-/** The object's alarm. Called only inside a storage transaction, so it commits with the rows. */
+/** The object's alarm. Set only inside a storage transaction, meant to commit with the rows. */
 export interface Alarm {
   readonly set: (at: number) => Effect.Effect<void>;
   readonly delete: Effect.Effect<void>;
@@ -34,34 +47,43 @@ export interface Alarm {
 /**
  * The object's calls over its rows, its runners and its alarm. Built on every activation, it
  * first sets the alarm from what the rows need, so an object rebuilt at any point keeps its
- * schedule; then every call sets it again once it is done.
+ * schedule. A call that changed the rows sets it again; a round records when it began, with the
+ * alarm, in one transaction. Once a call has committed, failing to set the alarm does not fail
+ * it: the next call, round, activation or the Worker's cron sets it.
  */
 export const serve = (
-  storage: JobSlots.Storage,
+  storage: Storage,
   runner: JobSlots.Runner,
   alarm: Alarm,
   limits = Slots.LIMITS,
 ) =>
   Effect.gen(function* () {
     const slots = yield* JobSlots.make(storage, runner, limits);
-    const reschedule = storage.transaction(
-      Effect.gen(function* () {
-        const want = nextAlarm(
-          yield* storage.all,
-          yield* storage.seen,
-          yield* Clock.currentTimeMillis,
-        );
-        yield* want === null ? alarm.delete : alarm.set(want);
-      }),
-    );
-    const then = <A>(call: Effect.Effect<A>) => Effect.tap(call, () => reschedule);
-    yield* reschedule;
+    const reschedule = (began?: number) =>
+      storage.transaction(
+        Effect.gen(function* () {
+          if (began !== undefined) yield* storage.roundBegan(began);
+          const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
+          yield* want === null ? alarm.delete : alarm.set(want);
+        }),
+      );
+    const after = (began?: number) => Effect.catchCause(reschedule(began), () => Effect.void);
+    yield* reschedule();
+    const round = Effect.gen(function* () {
+      const began = yield* Clock.currentTimeMillis;
+      const report = yield* slots.reconcile;
+      yield* after(began);
+      return report;
+    });
     return {
-      acquire: (req: Slots.AcquireRequest) => then(slots.acquire(req)),
-      release: (key: string, attempt: number) => then(slots.release(key, attempt)),
-      reconcile: then(slots.reconcile),
-      /** The object's alarm: a reconcile round, which also forgets attempts seen long enough. */
-      alarm: then(slots.reconcile),
+      acquire: (req: Slots.AcquireRequest) =>
+        Effect.tap(slots.acquire(req), (got) => (got._tag === "Acquired" ? after() : Effect.void)),
+      release: (key: string, attempt: number) =>
+        Effect.tap(slots.release(key, attempt), (freed) => (freed ? after() : Effect.void)),
+      /** A round for the Worker's cron. */
+      reconcile: round,
+      /** The object's alarm: a round, which also forgets attempts seen long enough. */
+      alarm: round,
     };
   });
 

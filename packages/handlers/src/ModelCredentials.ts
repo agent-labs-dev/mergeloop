@@ -15,7 +15,9 @@
 // serves it), and the writer reads the login again once it holds it, since another may have just
 // renewed it. The renewed login is written only over the login it renewed (the vault's
 // compare-and-swap): a login signed in again, or removed, while the renewal was on its way stays
-// as the user left it. The Rust wrote over it.
+// as the user left it. The Rust wrote over it. A row the vault only sealed again (its keys
+// rotating) still holds the login renewed, known by the refresh token just spent, and is written
+// over.
 import { Provider } from "@mergeloop/core";
 import { apiKeySecret, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
 import * as Clock from "effect/Clock";
@@ -34,6 +36,13 @@ export const FRESH_FOR_SECS = 2 * 60 * 60;
 
 /** How long after a renewal the login is not renewed again, whatever its token says. */
 export const RENEWAL_COOLDOWN_SECS = 10 * 60;
+
+/**
+ * How many times one renewal writes again over a row the vault sealed again under it. The vault
+ * seals a row again once for each change of its keys, so more than one in a renewal is already
+ * two changes of keys within it.
+ */
+export const RESEALS = 4;
 
 /** A job's credential for its provider. Secret values are `Redacted`. */
 export type ModelCredential =
@@ -160,19 +169,31 @@ export class ModelCredentials extends Context.Service<
                         ...(yield* decodeLogin(Redacted.value(renewed.json))),
                         renewed_at: at,
                       };
-                      const wrote = yield* vault
-                        .setWithHintReplacing(
-                          scope,
-                          CHATGPT_LOGIN,
-                          JSON.stringify(login),
-                          renewed.hint,
-                          {
-                            name: CHATGPT_LOGIN,
-                            version: now.value.version,
-                          },
+                      // A write that finds another row is not yet the user's doing: the vault
+                      // seals a row again when its keys rotate, which changes the row and not
+                      // the login. While the stored login still holds the refresh token just
+                      // spent, it is the one renewed, and the write is made over it as it now is.
+                      let over = now.value;
+                      for (let seal = 0; seal <= RESEALS; seal++) {
+                        const wrote = yield* vault
+                          .setWithHintReplacing(
+                            scope,
+                            CHATGPT_LOGIN,
+                            JSON.stringify(login),
+                            renewed.hint,
+                            { name: CHATGPT_LOGIN, version: over.version },
+                          )
+                          .pipe(Effect.retry({ times: 3 }));
+                        if (wrote) return { login, wrote };
+                        const stored = yield* read(scope);
+                        if (
+                          Option.isNone(stored) ||
+                          stored.value.login.refresh_token !== now.value.login.refresh_token
                         )
-                        .pipe(Effect.retry({ times: 3 }));
-                      return { login, wrote };
+                          break;
+                        over = stored.value;
+                      }
+                      return { login, wrote: false };
                     }),
                   );
                   if (result.wrote) {

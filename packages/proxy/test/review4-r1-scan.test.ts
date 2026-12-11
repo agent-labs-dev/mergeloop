@@ -25,7 +25,15 @@ const mkCall = (api: "messages" | "responses", grant: Grant): Call => {
     cut: async () => {},
     answered: async () => {},
   };
-  return { api, grant, token: TOKEN, ledger, abort: () => {}, endedByJob: () => false };
+  return {
+    api,
+    grant,
+    token: TOKEN,
+    ledger,
+    abort: () => {},
+    endedByJob: () => false,
+    writes: "none",
+  };
 };
 
 const messagesStream = (blocks: ReadonlyArray<string>) =>

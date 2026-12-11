@@ -193,6 +193,27 @@ const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
  * or its transcript could not be written; otherwise how it ended. Either way, only once its whole
  * group is stopped.
  */
+/** The points in a run where anything it calls back may throw. */
+export type Point =
+  | "stdout"
+  | "stderr"
+  | "stdout end"
+  | "exit"
+  | "spawn error"
+  | "transcript write"
+  | "transcript error"
+  | "transcript drain"
+  | "timeout"
+  | "drain wait"
+  | "event handler"
+  | "the cut";
+
+/**
+ * A fault a test throws at a named point, given how many times that point was reached in the run
+ * and whether its CLI has exited. Nothing in production sets it.
+ */
+export const faults: { at?: (point: Point, n: number, exited: boolean) => void } = {};
+
 export const stream = (
   spawned: Spawn,
   name: string,
@@ -244,48 +265,108 @@ export const stream = (
 
     /** The transcript's first failure, whenever it comes: the run is not over until it is written. */
     let unwritten: Error | undefined;
+    let exited = false;
+    const reached = new Map<Point, number>();
+    /** A point reached: where a test's fault is thrown. */
+    const at = (point: Point) => {
+      const n = (reached.get(point) ?? 0) + 1;
+      reached.set(point, n);
+      faults.at?.(point, n, exited);
+    };
+    const failed = (point: Point, e: unknown) =>
+      new Error(`${name}: ${point} failed: ${e instanceof Error ? e.message : String(e)}`);
+    /**
+     * Every callback the run is given or sets up runs through this: whatever it throws fails the
+     * run, through `finish`, naming where. Nothing escapes as an uncaught exception, and nothing
+     * runs once the run has settled.
+     */
+    const guard =
+      <A extends Array<unknown>>(point: Point, f: (...a: A) => void) =>
+      (...a: A) => {
+        // Once the run has settled, nothing of it runs: a wait it began may still end.
+        if (settled) return;
+        try {
+          at(point);
+          f(...a);
+        } catch (e) {
+          finish(failed(point, e));
+        }
+      };
+    /**
+     * Ends the run once: its group stopped, then its transcript written, flushed and closed, then
+     * the promise settled, whatever throws on the way: a step that throws is said, and the rest
+     * still run.
+     */
     const finish = (ended: Ended | Error) => {
       if (settled) return;
       settled = true;
+      let first = ended;
+      const fault = (point: Point, e: unknown) => {
+        if (!(first instanceof Error)) first = failed(point, e);
+      };
       for (const t of timers) clearTimeout(t);
+      try {
+        at("the cut");
+      } catch (e) {
+        fault("the cut", e);
+      }
       child.stdout.destroy();
       child.stderr.destroy();
       void (async () => {
-        if (Option.isSome(group)) {
-          await Group.stop(group.value);
-          running.delete(group.value);
+        try {
+          if (Option.isSome(group)) {
+            await Group.stop(group.value);
+            running.delete(group.value);
+          }
+        } catch (e) {
+          fault("the cut", e);
         }
-        // Written, flushed and closed before the run says how it ended. A failure on the way
-        // reaches `out.on("error")` first.
-        if (!out.destroyed && !out.writableEnded) out.end();
-        await new Promise<void>((done) =>
-          finished(out, (e) => {
-            unwritten ??= e ?? undefined;
-            done();
-          }),
-        );
-        if (ended instanceof Error) reject(ended);
+        try {
+          // Written, flushed and closed before the run says how it ended. A failure on the way
+          // reaches `out.on("error")` first.
+          if (!out.destroyed && !out.writableEnded) out.end();
+          await new Promise<void>((done) =>
+            finished(out, (e) => {
+              unwritten ??= e ?? undefined;
+              done();
+            }),
+          );
+        } catch (e) {
+          unwritten ??= e instanceof Error ? e : new Error(String(e));
+        }
+        if (first instanceof Error) reject(first);
         else if (unwritten !== undefined)
           reject(new Error(`write the transcript: ${unwritten.message}`));
-        else resolve(ended);
+        else resolve(first);
       })();
     };
 
     // While the transcript is behind, the CLI's output waits: one listener, however many writes.
     const write = (text: string) => {
+      try {
+        at("transcript write");
+      } catch (e) {
+        throw failed("transcript write", e);
+      }
       if (!out.write(text) && !paused) {
         paused = true;
         child.stdout.pause();
-        out.once("drain", () => {
-          paused = false;
-          if (!settled) child.stdout.resume();
-        });
+        out.once(
+          "drain",
+          guard("transcript drain", () => {
+            paused = false;
+            if (!settled) child.stdout.resume();
+          }),
+        );
       }
     };
-    out.on("error", (e) => {
-      unwritten ??= e;
-      finish(new Error(`write the transcript: ${e.message}`));
-    });
+    out.on(
+      "error",
+      guard("transcript error", (e: Error) => {
+        unwritten ??= e;
+        finish(new Error(`write the transcript: ${e.message}`));
+      }),
+    );
 
     const line = (text: string) => {
       write(`${text}\n`);
@@ -295,37 +376,55 @@ export const stream = (
       } catch {
         return;
       }
-      const stop = onEvent(event);
+      let stop: string | undefined;
+      try {
+        at("event handler");
+        stop = onEvent(event);
+      } catch (e) {
+        finish(failed("event handler", e));
+        return;
+      }
       if (stop !== undefined) finish({ _tag: "OverTurns", why: stop });
     };
 
-    child.on("error", (e) => finish(new Error(`spawn ${name}: ${osError(e)}`)));
+    child.on(
+      "error",
+      guard("spawn error", (e: NodeJS.ErrnoException) =>
+        finish(new Error(`spawn ${name}: ${osError(e)}`)),
+      ),
+    );
     child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderr = (stderr + chunk).slice(-STDERR_MAX);
-    });
+    child.stderr.on(
+      "data",
+      guard("stderr", (chunk: string) => {
+        stderr = (stderr + chunk).slice(-STDERR_MAX);
+      }),
+    );
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      let rest = chunk;
-      while (!settled) {
-        const nl = rest.indexOf("\n");
-        const part = nl < 0 ? rest : rest.slice(0, nl);
-        if (!overlong) {
-          pending += part;
-          if (pending.length > LINE_MAX) {
-            // Kept cut in the transcript, and not read as an event.
-            write(`${pending.slice(0, LINE_MAX)}\n`);
-            pending = "";
-            overlong = true;
+    child.stdout.on(
+      "data",
+      guard("stdout", (chunk: string) => {
+        let rest = chunk;
+        while (!settled) {
+          const nl = rest.indexOf("\n");
+          const part = nl < 0 ? rest : rest.slice(0, nl);
+          if (!overlong) {
+            pending += part;
+            if (pending.length > LINE_MAX) {
+              // Kept cut in the transcript, and not read as an event.
+              write(`${pending.slice(0, LINE_MAX)}\n`);
+              pending = "";
+              overlong = true;
+            }
           }
+          if (nl < 0) return;
+          if (!overlong) line(pending);
+          pending = "";
+          overlong = false;
+          rest = rest.slice(nl + 1);
         }
-        if (nl < 0) return;
-        if (!overlong) line(pending);
-        pending = "";
-        overlong = false;
-        rest = rest.slice(nl + 1);
-      }
-    });
+      }),
+    );
     // Its output is read: what is left of stderr is read for the drain too, then it ends.
     const ended = () => {
       if (ending || settled) return;
@@ -338,27 +437,38 @@ export const stream = (
             new Promise<void>((done) => child.stderr.once("end", done)),
             sleep(DRAIN_MS),
           ]);
-      void stderrDone.then(() => {
-        if (status !== undefined) finish({ _tag: "Exited", status, stderr });
-      });
+      void stderrDone.then(
+        guard("drain wait", () => {
+          if (status !== undefined) finish({ _tag: "Exited", status, stderr });
+        }),
+      );
     };
-    child.stdout.on("end", () => {
-      if (status === undefined) {
-        // Output closed before the CLI exited: its exit tells the rest.
-        child.once("exit", () => ended());
-        return;
-      }
-      ended();
-    });
-    child.on("exit", (code, signal) => {
-      status = statusOf(code, signal);
-      if (child.stdout.readableEnded) return ended();
-      // What it left running may hold its output open: read on for the drain, then stop.
-      timers.push(setTimeout(ended, DRAIN_MS));
-    });
+    child.stdout.on(
+      "end",
+      guard("stdout end", () => {
+        if (status === undefined) {
+          // Output closed before the CLI exited: its exit tells the rest.
+          child.once("exit", guard("exit", ended));
+          return;
+        }
+        ended();
+      }),
+    );
+    child.on(
+      "exit",
+      guard("exit", (code: number | null, signal: NodeJS.Signals | null) => {
+        exited = true;
+        status = statusOf(code, signal);
+        if (child.stdout.readableEnded) return ended();
+        // What it left running may hold its output open: read on for the drain, then stop.
+        timers.push(setTimeout(guard("drain wait", ended), DRAIN_MS));
+      }),
+    );
     timers.push(
       setTimeout(
-        () => finish({ _tag: "TimedOut", why: `${name} did not finish in ${duration(timeoutMs)}` }),
+        guard("timeout", () =>
+          finish({ _tag: "TimedOut", why: `${name} did not finish in ${duration(timeoutMs)}` }),
+        ),
         timeoutMs,
       ),
     );

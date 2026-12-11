@@ -33,15 +33,19 @@ export const exists = (
   }
 };
 
-/** Kills every process of the group and waits until none is left, for at most `STOP_WAIT_MS`. */
+/**
+ * Kills every process of the group and waits until none is left, for at most `STOP_WAIT_MS`: again
+ * each time it looks, as a process the group forked while the kill landed may have escaped it.
+ */
 export const stop = async (g: Group): Promise<void> => {
-  try {
-    process.kill(-g.pid, "SIGKILL");
-  } catch {
-    // None is left that it may kill, which `exists` then tells.
-  }
   const deadline = performance.now() + STOP_WAIT_MS;
-  while (exists(g) && performance.now() < deadline) {
+  for (;;) {
+    try {
+      process.kill(-g.pid, "SIGKILL");
+    } catch {
+      // None is left that it may kill, which `exists` then tells.
+    }
+    if (!exists(g) || performance.now() >= deadline) return;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 };

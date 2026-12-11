@@ -175,6 +175,68 @@ describe("a stack's rules", () => {
     );
   });
 
+  // a fork PR alone is not a fork stack: forks are not ported, and it is not ejected.
+  it.effect("aForkPrAloneIsNotEjectedAsAForkStack", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.pr(1).isCrossRepository = true;
+      }),
+    ).withForksLabeled();
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tryTick();
+        // It joins at its head and runs, as a fork PR does: no ejection, no failed label.
+        expect((yield* run.exits()).filter(([, kind]) => kind === "ejected")).toEqual([]);
+        expect(run.labels(1)).not.toContain(FAILED);
+        expect(run.gh.state.comments.some(([, body]) => body.includes("from a fork"))).toBe(false);
+      }),
+    );
+  });
+
+  // the sync while a job runs keeps a queued stack that gained a fork layer, for the tick.
+  it.effect("aQueuedStackThatGainsAForkLayerWhileAJobRunsIsEjectedNotDequeued", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(5);
+        s.checksOn.set("pr-5-r1", new Map([["ci", "Pending"]]));
+        held(s);
+      }),
+    );
+    run.at(30_000, (s) => stackOn(s, true));
+    run.at(10 * MIN, (s) => {
+      s.checksOn.set("pr-5-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(() => run.merged().length > 0, 2_000);
+        for (const n of [1, 2]) {
+          expect((yield* exits(run)).filter(([m]) => m === n)).toEqual([[n, "ejected"]]);
+        }
+      }),
+    );
+  });
+
+  // A fork layer's ejection comment is the last word on it.
+  it.effect("aForkLayerAddedToAQueuedStackKeepsItsEjectionComment", () => {
+    const run = Run.new(new Fake(held));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        stackOn(run.gh.state, true);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        for (const n of [1, 2, 3]) {
+          expect(run.commentsOn(n).at(-1)).toMatch(/^Stacks with a PR from a fork/);
+        }
+      }),
+    );
+  });
+
   // a layer that leaves a stack and stays queued on its own is not told it left.
   it.effect("aLayerUnstackedThatStaysQueuedIsNotToldItLeft", () => {
     const run = Run.new(
@@ -194,6 +256,35 @@ describe("a stack's rules", () => {
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.commentsOn(2).some((c) => c.startsWith("Left the queue"))).toBe(false);
+      }),
+    );
+  });
+
+  // a layer that leaves one stack for a fork stack keeps the fork stack's ejection comment.
+  it.effect("aLayerMovedFromAStackToAForkStackKeepsItsEjectionComment", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10, [1, 2, 3], [1, 2, 3]);
+        s.pr(1).isDraft = true;
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        const s = run.gh.state;
+        // #3 moves to stack 20, on top of a fork PR.
+        s.stacks.set(10, [1, 2]);
+        s.addPr(4);
+        s.pr(4).labels = [];
+        s.pr(4).isCrossRepository = true;
+        s.pr(4).stack = Option.some({ number: 20, baseRefName: "main" });
+        s.pr(3).stack = Option.some({ number: 20, baseRefName: "main" });
+        s.pr(3).baseRefName = "pr-4";
+        s.stacks.set(20, [4, 3]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.commentsOn(3).at(-1)).toMatch(/^Stacks with a PR from a fork/);
       }),
     );
   });
@@ -272,6 +363,32 @@ describe("a stack's rules", () => {
         expect(yield* run.exits()).toEqual([
           [1, "merged", "PR 1"],
           [2, "merged", "PR 2"],
+        ]);
+      }),
+    );
+  });
+
+  // A queued stack whose fork-layer ejection GitHub refuses keeps its place for the next tick.
+  it.effect("aQueuedStackWhoseForkLayerEjectionIsRefusedKeepsItsEntry", () => {
+    const run = Run.new(new Fake(held));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        stackOn(run.gh.state, true);
+        run.gh.state.failNext = ["addLabel"];
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect((yield* run.lane()).map(([n]) => n)).toEqual([10]);
+        expect(yield* exits(run)).toEqual([]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        // #3 leaves twice, as the Rust's does.
+        expect(yield* exits(run)).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+          [3, "ejected"],
+          [3, "dequeued"],
         ]);
       }),
     );

@@ -193,6 +193,71 @@ describe("a stack's edge cases", () => {
     );
   });
 
+  // Fork stack `eject` in `syncLane` does not catch `LabelsRefused` -> fails the whole
+  // trunk and blocks PR #3 on `main`!
+  it.effect("aForkStackWhoseEjectionIsRefusedHoldsNoOtherPr", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(3);
+        s.addStack(10, [1, 2], [1]);
+        s.pr(2).isCrossRepository = true;
+        s.failNext = ["addLabel"];
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        expect(Result.isSuccess(yield* run.tryTick())).toBe(true);
+        expect(run.merged()).toEqual([3]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(yield* exits(run)).toEqual([
+          [3, "merged"],
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+      }),
+    );
+  });
+
+  // Fork stack `[1 (labeled), 2 (fork, unlabeled)]`: `eject` calls redundant
+  // `removeLabel(2, TRIGGER)`. If that fails 502 after `removeLabel(1, TRIGGER)` succeeded,
+  // `tickLane` rolls back `p`, and next tick sees no trigger anywhere -> BOTH layers permanently
+  // orphaned with `[FAILED]`, ZERO exits, ZERO comments!
+  it.effect("aForkStackEjectionTakesTheTriggerOnlyOffTheLayerCarryingIt", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10, [1, 2], [1]);
+        s.pr(2).isCrossRepository = true;
+      }),
+    );
+    let failedOnce = false;
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        // Fail the redundant removeLabel on unlabeled layer #2 once!
+        if (name === "removeLabel" && args[1] === 2 && !failedOnce) {
+          failedOnce = true;
+          run.gh.state.failNext.push("removeLabel");
+        }
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.settle();
+        // The trigger comes off only the layer that carries it: #2 is never asked.
+        expect(failedOnce).toBe(false);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.labels(2)).toEqual([FAILED]);
+        expect(yield* exits(run)).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+        for (const n of [1, 2])
+          expect(run.commentsOn(n).at(-1)).toMatch(/^Stacks with a PR from a fork/);
+      }),
+    );
+  });
+
   // A stack ejection refused half-way is still that ejection, and with its retry mark kept is
   // queued again on a green push.
   it.effect("aHalfEjectedStackIsQueuedAgainOnAGreenPush", () => {
@@ -576,6 +641,35 @@ describe("a stack's edge cases", () => {
         // other, and off each layer as it merged: never off a label a person had just put back.
         const removals = run.gh.writes("removeLabel").filter(([, l]) => l === TRIGGER);
         expect(removals.map(([n]) => n)).toEqual([2, 3, 1, 2, 3]);
+      }),
+    );
+  });
+
+  // As the Rust's: a fork layer stacked on a queued stack leaves twice in its history.
+  it.effect("aForkLayerAddedToAQueuedStackHasTwoExits", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10, [1, 2], [1, 2]);
+        s.pr(1).isDraft = true;
+      }),
+    );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.tick();
+        const s = run.gh.state;
+        s.addPr(3);
+        s.pr(3).labels = [];
+        s.pr(3).baseRefName = "pr-2";
+        s.pr(3).stack = Option.some({ number: 10, baseRefName: "main" });
+        s.pr(3).isCrossRepository = true;
+        s.stacks.get(10)?.push(3);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect((yield* exits(run)).filter(([n]) => n === 3)).toEqual([
+          [3, "ejected"],
+          [3, "dequeued"],
+        ]);
       }),
     );
   });

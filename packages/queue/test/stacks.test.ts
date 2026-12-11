@@ -383,6 +383,36 @@ describe("a stack as one unit", () => {
     );
   });
 
+  // The fork stack the Rust's sync ejects is ejected by the next tick, which syncs the running
+  // trunk's other entries from the read that writes their labels; the sync during the job does not.
+  it.effect("aForkStackLabeledWhileAJobRunsIsEjectedByTheNextTick", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(5);
+        s.checksOn.set("pr-5-r1", new Map([["ci", "Pending"]]));
+      }),
+    );
+    run.at(MIN, (s) => {
+      s.addStack(10, [1, 2], [1]);
+      s.pr(2).isCrossRepository = true;
+    });
+    run.at(5 * MIN, (s) => {
+      s.checksOn.set("pr-5-r1", new Map([["ci", "Passed"]]));
+    });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10 * MIN);
+        expect(yield* exits(run)).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+          [5, "merged"],
+        ]);
+      }),
+    );
+  });
+
   it.effect("aStacksLayersLeaveWithTheirOwnTitles", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
     return against(

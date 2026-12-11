@@ -13,6 +13,7 @@ export * as CodeOwners from "./codeOwners.ts";
 export * from "./errors.ts";
 export * as Files from "./files.ts";
 export { LedgerFailed, NotMergeLoops, PushRefused, RepoFiles } from "./files.ts";
+export { type BranchMove, GitData, type GitTreeEntry } from "./GitData.ts";
 export { GitHub } from "./GitHub.ts";
 export {
   delivered,

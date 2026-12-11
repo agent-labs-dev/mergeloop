@@ -11,9 +11,10 @@
 // - RepoStatus: the config file's error on the repo's row (`Workspaces.setConfigError`), which
 //   the dashboard shows: the Rust's `set_config_error`.
 // - ReviewGate: on as the Rust's `read_repo` decides it (the workspace's saved settings, the
-//   repo's over them, on by default only with a key for the review's model). Not ported: where it
-//   is on, the unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`).
-//   Where it is off, nothing holds a PR, as the Rust's `review_hold` returns at once.
+//   repo's over them, on by default only with a key for the review's model), over the object's
+//   own reviews (`@mergeloop/review`). With no sandbox to run a review in, where it is on, the
+//   unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`). Where it is
+//   off, nothing holds a PR, as the Rust's `review_hold` returns at once.
 // - Billing: on where the deployment bills (Stripe's bindings set, `billingOn`): not ported, so
 //   each unit leaves once (`NotPorted`, `billing`). Off, nothing is held or counted, as a
 //   self-hosted Rust runs with `billing: None`.
@@ -42,9 +43,11 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
+import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { Settings, Workspaces } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -164,7 +167,7 @@ export interface Given {
  * over them; on by default, but where the workspace never chose and the repo does not say, only
  * with the workspace's key for the review's model.
  */
-const reviewOn = (installationId: number, repo: RepoConfig.RepoSettings) =>
+const reviewSettings = (installationId: number, repo: RepoConfig.RepoSettings) =>
   Effect.gen(function* () {
     const saved = yield* (yield* Settings).get(installationId, "review");
     const review = ReviewSettings.withOverrides(
@@ -172,13 +175,14 @@ const reviewOn = (installationId: number, repo: RepoConfig.RepoSettings) =>
       repo.review,
     );
     if (!review.enabled || Option.isSome(saved) || Option.isSome(repo.review.enabled)) {
-      return review.enabled;
+      return review;
     }
     const [provider] = RepoConfig.agentModel(repo.agent, "review");
-    return yield* Effect.mapError(
+    const keyed = yield* Effect.mapError(
       (yield* Vault).hasModelKey(Scope.installation(installationId), provider),
       (cause) => new StoreError({ message: "could not read the workspace's model key", cause }),
     );
+    return { ...review, enabled: keyed };
   });
 
 /** A store's failure as a reason, with what caused it, for the step's log. */
@@ -190,6 +194,16 @@ export const queueEnv = (held: Held, given: Given) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const context = yield* Effect.context<Settings | Vault>();
+      const review = yield* reviewGate({
+        repo: held.repo,
+        sandbox: given.sandbox !== undefined,
+        settingsOf: (repo) =>
+          reviewSettings(held.installationId, repo).pipe(
+            Effect.mapError((e) => new ReviewUnavailable({ reason: withCause(e) })),
+            Effect.provide(context),
+          ),
+        now: Clock.currentTimeMillis,
+      });
       const settings = yield* Settings;
       const workspaces = yield* Workspaces;
       const instance = yield* InstanceDefaults;
@@ -206,22 +220,7 @@ export const queueEnv = (held: Held, given: Given) =>
               workspaces.setConfigError(held.installationId, held.repoId, error),
           }),
         ),
-        Layer.succeed(
-          ReviewGate,
-          ReviewGate.of({
-            hold: (repo) =>
-              Effect.gen(function* () {
-                const on = yield* reviewOn(held.installationId, repo).pipe(
-                  Effect.mapError((e) => new ReviewUnavailable({ reason: withCause(e) })),
-                );
-                if (!on) return Option.none();
-                return yield* new NotPorted({
-                  feature: "review",
-                  where: "this deployment does not run the agent's review",
-                });
-              }).pipe(Effect.provide(context)),
-          }),
-        ),
+        Layer.succeed(ReviewGate, review),
         given.billing
           ? Layer.succeed(
               Billing,

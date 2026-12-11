@@ -105,12 +105,18 @@ const around = (w: World = {}) =>
     FetchHttpClient.layer,
   );
 
-const env = (w: World = {}, billing = false) =>
+/** The object's own stores, as `buildStore` makes them over its SQLite. */
+const objectStores = Store.layer.pipe(
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+const env = (w: World = {}, billing = false, sandbox?: Sandbox["Service"]) =>
   queueEnv(held, {
     github: failingGitHub(held.installationId, "no call expected"),
     webhooks: false,
     billing,
-  }).pipe(Layer.provide(around(w)));
+    ...(sandbox === undefined ? {} : { sandbox }),
+  }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
 /** A repo's settings, its review overrides as given. */
 const repoWith = (enabled: Option.Option<boolean>): RepoConfig.RepoSettings => ({
@@ -124,6 +130,9 @@ const reviewOf = (w: World, repo: RepoConfig.RepoSettings) =>
       (yield* ReviewGate).hold(repo, false, [[1 as never, "h", 0]], "main", NO_STEP, []),
     );
   }).pipe(Effect.provide(env(w)));
+
+/** A sandbox no test here starts a job on. */
+const aSandbox = Sandbox.of({ start: () => Effect.die("no job is started here") });
 
 /** A step that keeps nothing the gate writes. */
 const NO_STEP = {
@@ -171,7 +180,7 @@ describe("the queue's world in a repository's object", () => {
           webhooks: false,
           billing: false,
           sandbox,
-        }).pipe(Layer.provide(around())),
+        }).pipe(Layer.provide(around()), Layer.provide(objectStores)),
       ),
     );
   });
@@ -221,6 +230,93 @@ describe("the review gate", () => {
         if (expected === "refuses") expect(refused(r)).toBe(true);
         else expect(r).toEqual(Result.succeed(Option.none()));
       }),
+    );
+  }
+
+  // With a sandbox, a repo with the review on is held for the review the gate starts, in the
+  // object's own store once the step commits; it reads GitHub as the step does, each call the
+  // step's own, counted.
+  it.effect("holdsARepoWithTheReviewOnForItsReviewWhereThereIsASandbox", () =>
+    Effect.gen(function* () {
+      const rows: Array<Effect.Effect<void, Store.StoreError>> = [];
+      const calls: Array<string> = [];
+      const stepsGitHub = GitHub.of({
+        ...failingGitHub(held.installationId, "not the step's"),
+        diffId: () => Effect.sync(() => (calls.push("diffId"), Option.none())),
+      });
+      const held1 = yield* Effect.result(
+        (yield* ReviewGate)
+          .hold(
+            repoWith(Option.some(true)),
+            false,
+            [[1 as never, "h", 0]],
+            "main",
+            {
+              record: () => {},
+              writeRows: (w) => void rows.push(w),
+              afterCommit: () => {},
+              rowsPending: () => rows.length > 0,
+              decided: new Map(),
+            },
+            [],
+          )
+          .pipe(Effect.provideService(GitHub, stepsGitHub)),
+      );
+      expect(held1).toEqual(Result.succeed(Option.some({ kind: "reviewing" })));
+      expect(calls).toEqual(["diffId"]);
+      const store = yield* Store.ReviewStore;
+      expect(yield* store.latestReview(1 as never)).toEqual(Option.none());
+      for (const w of rows) yield* w;
+      const r = yield* store.latestReview(1 as never);
+      expect(Option.map(r, (x) => [x.headSha, x.status])).toEqual(Option.some(["h", "pending"]));
+    }).pipe(Effect.provide(env({}, false, aSandbox))),
+  );
+
+  // The settings the gate decides on keep every override: the workspace's saved ones, and the
+  // repo's on the model key's path. Threads left open hold only where resolving them is required.
+  for (const [name, w, repo] of [
+    [
+      "keepsTheWorkspacesSavedReviewSettings",
+      { review: { ...ReviewSettings.DEFAULT_SETTINGS, enabled: true, require_resolved: false } },
+      ReviewSettings.NO_OVERRIDES,
+    ],
+    [
+      "keepsTheReposOverridesOnTheModelKeysPath",
+      { modelKey: true },
+      { ...ReviewSettings.NO_OVERRIDES, require_resolved: Option.some(false) },
+    ],
+  ] as const) {
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        yield* store.startReview(1 as never, "h", Option.none(), Option.none(), 1);
+        const c = Option.getOrThrow(yield* store.claimReview(600_000, 2));
+        yield* store.finishReview(
+          c.id,
+          c.claim,
+          {
+            status: "approved",
+            error: Option.none(),
+            refused: false,
+            ranOut: Option.none(),
+            summary: "s",
+            findings: [],
+            asked: [],
+          },
+          3,
+        );
+        const answer = yield* (yield* ReviewGate)
+          .hold(
+            { ...defaultSettings(), review: repo },
+            false,
+            [[1 as never, "h", 2]],
+            "main",
+            NO_STEP,
+            [],
+          )
+          .pipe(Effect.provideService(GitHub, failingGitHub(held.installationId, "none")));
+        expect(answer).toEqual(Option.none());
+      }).pipe(Effect.provide(env(w, false, aSandbox))),
     );
   }
 

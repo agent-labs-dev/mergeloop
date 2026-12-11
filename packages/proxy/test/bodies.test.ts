@@ -75,3 +75,49 @@ describe("the bodies held", () => {
     await expect(bodies.acquire("a", 13)).rejects.toThrow();
   });
 });
+
+describe("ageing, against what keeps a waiter out (review 3, R5)", () => {
+  it("a waiter held back by its own job's bound never delays another job, however long it waits", async () => {
+    let now = 0;
+    const bodies = new Bodies(24, 12, () => now);
+    const a1 = await bodies.acquire("a", 8);
+    let a2 = false;
+    void bodies.acquire("a", 8).then(() => {
+      a2 = true;
+    });
+    now = AGED_MS * 10;
+    // Job B goes: the isolate has room, and only job A's own bound keeps its call out.
+    const b = await bodies.acquire("b", 8);
+    // Job A's smaller call does not pass its own aged one.
+    let a3 = false;
+    void bodies.acquire("a", 2).then(() => {
+      a3 = true;
+    });
+    await tick();
+    expect([a2, a3]).toEqual([false, false]);
+    a1.release();
+    await tick();
+    expect([a2, a3]).toEqual([true, true]);
+    b.release();
+  });
+
+  it("a waiter held back by the isolate's bound is passed by no one once aged", async () => {
+    let now = 0;
+    const bodies = new Bodies(12, 12, () => now);
+    const held = await bodies.acquire("a", 8);
+    let big = false;
+    void bodies.acquire("b", 8).then(() => {
+      big = true;
+    });
+    now = AGED_MS;
+    let small = false;
+    void bodies.acquire("c", 2).then(() => {
+      small = true;
+    });
+    await tick();
+    expect([big, small]).toEqual([false, false]);
+    held.release();
+    await tick();
+    expect([big, small]).toEqual([true, true]);
+  });
+});

@@ -55,6 +55,16 @@ export interface Access {
   readonly model: string;
 }
 
+/**
+ * A job's token: `job_` and 32 random bytes in base64url (47 characters). Never all digits, and
+ * longer than `SHORTEST_SECRET` (`reduce.ts`), so no digits slot of a built error can hold it.
+ */
+export const mintToken = (): string => {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  const b64 = btoa(String.fromCharCode(...bytes));
+  return `job_${b64.replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "")}`;
+};
+
 /** Whether `access` lets a call in at `now`. */
 export const live = (access: Access | undefined, now: number): access is Access =>
   access?.running === true && now < access.deadline;

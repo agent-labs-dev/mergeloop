@@ -37,6 +37,13 @@
 //   poll instead, and merges nothing, until the setting is 1.
 //
 // Known gaps, as the Rust's, each shown by a test:
+// - An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again each
+//   poll for as long as it refuses (`labels.test.ts`, gap 1). The Rust ran the job again each tick.
+// - So does a merge whose clean-up GitHub keeps refusing (`labels.test.ts`, gap 2).
+// - A re-queue GitHub keeps refusing is tried at every tick for as long as it refuses, and nobody
+//   is told (`labels.test.ts`, gap 3). The Rust failed the tick for every trunk.
+// - A re-queue half written, the trigger label on and the failed one not off, is queued with both
+//   until it merges (`labels.test.ts`).
 // - A rejected merge whose ejection labels GitHub refuses polls the ended merge until the pending
 //   bound, then runs the job again, half an hour on; the Rust ran it again at the next tick
 //   (`loopEdgeCases.test.ts`).

@@ -110,8 +110,8 @@ export class Run {
   builders: Builders["Service"] | undefined;
   /** Getting ready off the lane, off unless a test turns it on. */
   prep: Prep["Service"] | undefined;
-  /** The review gate, if a test sets one: off otherwise. */
-  review: ReviewGate["Service"] | undefined;
+  /** The review gate, what a test sets of it: off otherwise. */
+  review: Partial<ReviewGate["Service"]> | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -290,7 +290,9 @@ export class Run {
       QueueConfig.layer(this.config),
       this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
-      this.review === undefined ? ReviewGate.off : Layer.succeed(ReviewGate, this.review),
+      this.review === undefined
+        ? ReviewGate.off
+        : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review }),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       Flakes.off,
       this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),

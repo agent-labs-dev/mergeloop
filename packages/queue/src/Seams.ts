@@ -2,6 +2,7 @@
 // and the sandbox. The settings it inherits and the status it reports are real. The rest are the
 // smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
 import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
+import type { GitHub, GitHubRateLimited, PullRequest } from "@mergeloop/github";
 import type { StoreError } from "@mergeloop/store";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -198,21 +199,75 @@ export class Analytics extends Context.Service<
 }
 
 /**
- * The agent's review, the queue's first gate: Rust's `review_hold` and `pass_review`, with the
- * review settings the Rust's `read_repo` makes of the workspace's and the repo's `settings`.
+ * The review gate could not read the repo's reviews (its store down): the step fails for now and
+ * runs again at the next poll, as billing's `BillingUnavailable`. Nothing is held under a review
+ * it could not read, nothing merges, and the PR's failures do not count it.
+ */
+export class ReviewUnavailable extends Schema.TaggedError<ReviewUnavailable>()(
+  "ReviewUnavailable",
+  { reason: Schema.String },
+) {
+  override get message(): string {
+    return `the reviews could not be read: ${this.reason}`;
+  }
+}
+
+/**
+ * What a step lets the review gate write, all of it its own: committed with the step's own writes
+ * or not at all.
+ */
+export interface GateStep {
+  /** An event of the repo's, as the Rust's `record` writes it. */
+  readonly record: (pr: PrNumber, kind: string, message: string) => void;
+  /** A write of its reviews' rows, made inside the step's transaction. */
+  readonly writeRows: (write: Effect.Effect<void, StoreError>) => void;
+  /**
+   * A write on GitHub about PRs `prs`, made once the step has committed, and never for a step that
+   * failed, nor for a PR the step refused, ejected, let go or merged: what the step says to
+   * GitHub of a PR agrees with what it committed of it. One cut short after the commit is the
+   * gate's to make again at its next ask. GitHub's rate limit met there is kept, as the step's.
+   */
+  readonly afterCommit: (
+    prs: ReadonlyArray<PrNumber>,
+    write: Effect.Effect<void, GitHubRateLimited, GitHub>,
+  ) => void;
+  /** Whether the step holds rows of the gate's yet to commit: no merge is asked in it. */
+  readonly rowsPending: () => boolean;
+  /**
+   * What the gate decided earlier in this step, by its own key: a second ask of the same PR in
+   * one step sees it, and decides nothing again.
+   */
+  readonly decided: Map<string, unknown>;
+}
+
+/**
+ * The agent's review, the queue's first gate: the Rust's `review_hold` and `pass_review`, with the
+ * review settings the Rust's `read_repo` makes of the workspace's and the repo's `settings`. The
+ * gate wakes its own worker for a review it starts, once the step has committed it.
  */
 export class ReviewGate extends Context.Service<
   ReviewGate,
   {
     /**
-     * What the review holds the unit for, each layer with its head and unresolved threads.
-     * `NotPorted` where the review is on and the deployment cannot run it: the unit leaves once.
+     * What the review holds the unit for, each layer with its head and unresolved threads, bottom
+     * to top; the bottom layer's changes start at `trunk`. Where a review ran and nothing holds,
+     * the gate shows it on GitHub (the Rust's `pass_review`) for `layers`, the PRs as the step
+     * read them, from this same answer. It writes through `step`, and calls GitHub as the step
+     * does, each call counted. `NotPorted` where the review is on and the deployment cannot run
+     * it: the unit leaves once.
      */
     readonly hold: (
       settings: RepoConfig.RepoSettings,
       stacked: boolean,
       heads: ReadonlyArray<readonly [PrNumber, string, number]>,
-    ) => Effect.Effect<Option.Option<Hold.Hold>, NotPorted | StoreError>;
+      trunk: string,
+      step: GateStep,
+      layers: ReadonlyArray<PullRequest.PullRequest>,
+    ) => Effect.Effect<
+      Option.Option<Hold.Hold>,
+      NotPorted | ReviewUnavailable | GitHubRateLimited,
+      GitHub
+    >;
   }
 >()("@mergeloop/queue/ReviewGate") {
   /** `review.enabled = false`: no review holds a PR, and MergeLoop approves none. */

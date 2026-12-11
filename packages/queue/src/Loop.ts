@@ -232,6 +232,7 @@ import {
   QueueConfig,
   RepoStatus,
   ReviewGate,
+  type ReviewUnavailable,
   Workspace,
 } from "./Seams.ts";
 import { Pending, sameLane } from "./Step.ts";
@@ -336,7 +337,8 @@ export type LoopError =
   | JobFailed
   | ForkRefused
   | SandboxError
-  | BillingUnavailable;
+  | BillingUnavailable
+  | ReviewUnavailable;
 
 export type LoopEnv =
   | GitHub
@@ -377,6 +379,8 @@ export const describe = (e: LoopError): string => {
     case "ForkRefused":
       return e.reason;
     case "BillingUnavailable":
+      return e.message;
+    case "ReviewUnavailable":
       return e.message;
     case "SandboxError":
       return e.reason;
@@ -1605,10 +1609,15 @@ export const tickStep = (
         running ? syncRunning(repo, read, trunk, p) : tickLane(repo, read, trunk, p),
       );
       if (Result.isSuccess(ran)) {
-        yield* p.commit(Option.none());
+        const limited = yield* p.commit(Option.none());
         // PRs left to let go: the tick goes on with them at once. Armed by the tick's end, after
         // it takes the wakeup it ran for, which one armed now would be taken with.
         if (ran.success) next = now;
+        // GitHub's limit, met by what the step said after its commit, holds every trunk too.
+        if (Option.isSome(limited)) {
+          next = Math.max(now, limited.value);
+          break;
+        }
       } else {
         failures.push([trunk, ran.failure]);
         // GitHub's limit holds every trunk: the ones not yet visited go on once it lifts, and
@@ -1677,14 +1686,20 @@ const tickLane = (
     let us = unitsInto(read, trunk);
     const trunkSha = yield* laneTrunkSha(repo, read, trunk, us);
     let lane = laneFor(read, trunk);
+    // A unit whose merge a newer read than the tick's refused: the sync leaves it as it is, for
+    // the next tick's read, rather than act on the older.
+    const kept: Array<PrNumber> = [];
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
       if (resumed === "pending") return false;
+      // The review's rows commit with this step, and the next tick merges from them, at once.
+      if (resumed === "committing") return true;
       lane = yield* p.loadLane(trunk);
-      if (resumed) us = us.filter((u) => u.number !== merge.number);
+      if (resumed === true) us = us.filter((u) => u.number !== merge.number);
+      if (resumed === "screened") kept.push(merge.number);
     }
-    const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, [], p, true);
+    const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, kept, p, true);
     lane = synced;
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
@@ -1922,7 +1937,9 @@ const syncLane = (
               ? ([pr.number, t.headRefOid, t.unresolvedThreads] as const)
               : ([pr.number, pr.headRefOid, pr.unresolvedThreads] as const),
           );
-          const reviewed = yield* Effect.result(review.hold(settings, unit.stacked, heads));
+          const reviewed = yield* Effect.result(
+            review.hold(settings, unit.stacked, heads, trunk, p, unit.layers),
+          );
           if (Result.isFailure(reviewed)) {
             if (reviewed.failure._tag !== "NotPorted") return yield* reviewed.failure;
             yield* refuse(unit, reviewed.failure);
@@ -2159,6 +2176,8 @@ type Merging =
   | { readonly kind: "rejected"; readonly reason: string }
   /** `mayMerge` refused the ask: GitHub was not asked. */
   | { readonly kind: "screened"; readonly why: string }
+  /** The review's rows commit first: GitHub was not asked, and the intent stands. */
+  | { readonly kind: "committing" }
   | {
       readonly kind: "pending";
       readonly uuid: string;
@@ -2173,7 +2192,7 @@ const mergeAnswered = (
   isPrivate: boolean,
   lane: Lane.Lane,
   merge: Lane.PendingMerge,
-  outcome: PullRequest.MergeOutcome | { readonly kind: "screened"; readonly why: string },
+  outcome: Asked,
   method: string,
   retried: boolean,
   p: Pending,
@@ -2182,6 +2201,7 @@ const mergeAnswered = (
     switch (outcome.kind) {
       case "merged":
       case "screened":
+      case "committing":
         return outcome;
       case "pending":
         return { kind: "pending", uuid: outcome.uuid, method, retried };
@@ -2241,15 +2261,20 @@ const mayMerge = (
     if (firstTop === undefined) return Option.some("its top is not among its PRs");
     const head = yield* prHead(repo, firstTop);
     if (head !== merge.head) return Option.some("its head moved");
-    // The review gate, as the Rust's asks it before the merge.
+    // All that can refuse the merge but the approval the review gate gives: before the gate is
+    // asked, which writes on GitHub for a PR it lets through.
+    const before = yield* screenLayers(trunk, settings, entry, stacked, merge, first, p, false);
+    if (Option.isSome(before)) return before;
+    // Billing's refusal stops every merge; what it holds is for the waiting units, as the Rust's.
+    yield* (yield* Billing).gate(isPrivate);
+    // The review gate, as the Rust's asks it before the merge: before the last read.
     const reviewed = first.map(
       (l) => [l.number, l.number === merge.top ? head : l.headRefOid, l.unresolvedThreads] as const,
     );
-    const review = yield* (yield* ReviewGate).hold(settings, stacked, reviewed);
-    // Billing's refusal stops every merge; what it holds is for the waiting units, as the Rust's.
-    yield* (yield* Billing).gate(isPrivate);
+    const review = yield* (yield* ReviewGate).hold(settings, stacked, reviewed, trunk, p, first);
     if (Option.isSome(review))
       return Option.some(`a review holds it: ${Hold.display(review.value)}`);
+    // The last read, the last call before the merge: all of it again.
     const layers = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
     // What the review was asked of is what the last read shows: each layer's head and its review
     // threads. A change between the reads withholds the merge, and the next screening asks again.
@@ -2259,11 +2284,35 @@ const mayMerge = (
     if (asRead.join("\n") !== reviewed.join("\n")) {
       return Option.some("its review threads or heads changed as it was read");
     }
+    return yield* screenLayers(trunk, settings, entry, stacked, merge, layers, p, true);
+  });
+
+/**
+ * What of the PRs `layers`, as just read, refuses the merge of `merge`: each open, labeled and on
+ * no hold; the unit the shape it was (a PR not a stack's layer since, a stack's layers as
+ * recorded); into the trunk it was queued for; and a fork's pin standing. Before the review gate
+ * is asked (`approved` false), a PR waiting for a review GitHub requires is not refused: the
+ * gate's approval may be what it waits for.
+ */
+const screenLayers = (
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  entry: Lane.Entry | undefined,
+  stacked: boolean,
+  merge: Lane.PendingMerge,
+  layers: ReadonlyArray<PullRequest.PullRequest>,
+  p: Pending,
+  approved: boolean,
+): Effect.Effect<Option.Option<string>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
     for (const pr of layers) {
       if (!PullRequest.isOpen(pr)) return Option.some(`#${pr.number} is not open`);
       if (!PullRequest.hasLabel(pr, settings.label))
         return Option.some(`#${pr.number} is unlabeled`);
-      if (Option.isSome(PullRequest.holdReason(pr))) return Option.some(`#${pr.number} is on hold`);
+      const held = PullRequest.holdReason(pr);
+      if (Option.isSome(held) && (approved || held.value.kind !== "review_required")) {
+        return Option.some(`#${pr.number} is on hold`);
+      }
     }
     if (!stacked) {
       const [only] = layers;
@@ -2288,6 +2337,15 @@ const mayMerge = (
     return Option.map(refused, unpinnedWhy);
   });
 
+/**
+ * What an ask of a merge came to: GitHub's answer; `screened`, `mayMerge` refusing it; or
+ * `committing`, a review the step decided on rows yet to commit, which the next step merges from.
+ */
+type Asked =
+  | PullRequest.MergeOutcome
+  | { readonly kind: "screened"; readonly why: string }
+  | { readonly kind: "committing" };
+
 /** Every ask of a merge: `mayMerge`, then GitHub. */
 const askMerge = (
   repo: RepoName,
@@ -2298,14 +2356,17 @@ const askMerge = (
   merge: Lane.PendingMerge,
   method: string,
   p: Pending,
-): Effect.Effect<
-  PullRequest.MergeOutcome | { readonly kind: "screened"; readonly why: string },
-  LoopError,
-  LoopEnv
-> =>
+): Effect.Effect<Asked, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const refused = yield* mayMerge(repo, trunk, settings, isPrivate, lane, merge, p);
-    if (Option.isSome(refused)) return { kind: "screened", why: refused.value } as const;
+    if (Option.isSome(refused)) {
+      // Refused: nothing the step held for after its commit is said of its PRs.
+      p.drop(merge.prs);
+      return { kind: "screened", why: refused.value } as const;
+    }
+    // A review decided on rows yet to commit: the merge waits for them, and for what GitHub is
+    // shown of them, to the next step. A merge reads only what is committed.
+    if (p.rowsPending()) return { kind: "committing" } as const;
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   });
 
@@ -2332,7 +2393,7 @@ const resumeMerge = (
   us: ReadonlyArray<Unit>,
   merge: Lane.PendingMerge,
   p: Pending,
-): Effect.Effect<boolean | "pending", LoopError, LoopEnv> =>
+): Effect.Effect<boolean | "pending" | "committing" | "screened", LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     let lane = lane0;
@@ -2365,6 +2426,10 @@ const resumeMerge = (
           ),
         )
       : ({ kind: "screened", why: "the read shows it otherwise" } as const);
+    // The review's rows commit first: the intent stands, for the next tick.
+    if (first.kind === "committing") return "committing";
+    // What the screening read is newer than the tick's read: the sync leaves the unit as it is.
+    let screened = open && first.kind === "screened";
     if (first.kind !== "screened") {
       const outcome = yield* mergeAnswered(
         repo,
@@ -2383,6 +2448,8 @@ const resumeMerge = (
           Effect.succeed({ kind: "screened", why: "a gate refuses it" } as const),
         ),
       );
+      if (outcome.kind === "committing") return "committing";
+      if (outcome.kind === "screened") screened = true;
       if (outcome.kind === "pending") {
         const run: ResumeRun = {
           kind: "resume",
@@ -2428,7 +2495,7 @@ const resumeMerge = (
       p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
-    return Option.isSome(sha);
+    return Option.isSome(sha) || (screened ? "screened" : false);
   });
 
 // A lane's step: one pass of Rust's `run_job` loop.
@@ -3263,7 +3330,14 @@ const holdsBeforeMerge = (
     if (Option.isSome(held)) {
       return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: held.value }));
     }
-    const review = yield* (yield* ReviewGate).hold(c.settings, now.stacked, reviewed);
+    const review = yield* (yield* ReviewGate).hold(
+      c.settings,
+      now.stacked,
+      reviewed,
+      c.trunk,
+      c.p,
+      now.layers,
+    );
     if (Option.isSome(review)) {
       return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: review.value }));
     }
@@ -3424,6 +3498,10 @@ const mergeOutcome = (
     switch (answered.kind) {
       case "merged":
         return yield* finish(c, Option.none(), { kind: "merged", sha: answered.sha });
+      case "committing":
+        // The review's rows and what GitHub is shown of them first: the intent stands, and the
+        // next step asks again, at once, from what is committed.
+        return save(c, { waiting: { kind: "mergeAsk" } }, c.p.now);
       case "screened":
         // The PR changed between the job's screening and the ask: GitHub was not asked. The
         // intent goes, and the job's next step screens the PR again and acts on what it finds.
@@ -3820,6 +3898,11 @@ export const laneFailed = (
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
+    // Nor could the reviews: the same, as the Rust's review store and the queue's are one.
+    if (error._tag === "ReviewUnavailable") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
     if (run.kind === "resume") {
       // Its merge is asked for no more: it is polled again, until GitHub answers at
       // `MERGE_PENDING_FOR` that it has not landed. Then the run goes, the failure counts toward
@@ -3942,7 +4025,8 @@ export const wakeStep = (
       if (run?.kind !== "job") continue;
       const w = run.waiting;
       if (webhook && w.kind === "poll") p.arm(laneKey(trunk), p.now);
-      if (w.kind === "sandbox" && w.started) {
+      // A job reports whether or not its start's step committed: its result wakes the lane.
+      if (w.kind === "sandbox") {
         if (Option.exists(yield* q.job(w.id), (j) => Option.isSome(j.result))) {
           p.arm(laneKey(trunk), p.now);
         }

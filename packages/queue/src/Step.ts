@@ -5,7 +5,9 @@
 // Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
+import type { GitHub, GitHubRateLimited } from "@mergeloop/github";
 import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -70,6 +72,17 @@ export class Pending {
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
+  /** What the review gate writes of its reviews, made inside the step's transaction. */
+  private readonly writes: Array<Effect.Effect<void, StoreError>> = [];
+  /** What the review gate writes on GitHub about which PRs, once the step has committed. */
+  private readonly after: Array<{
+    readonly prs: ReadonlyArray<PrNumber>;
+    readonly write: Effect.Effect<void, GitHubRateLimited, GitHub>;
+  }> = [];
+  /** The PRs the step refused: nothing it held for after its commit is said of them. */
+  private readonly dropped = new Set<PrNumber>();
+  /** What the review gate decided in this step, by its own key. */
+  readonly decided = new Map<string, unknown>();
   private pruneBefore: Option.Option<number> = Option.none();
 
   constructor(
@@ -197,6 +210,29 @@ export class Pending {
     this.consumeAt = Option.some([key, value]);
   }
 
+  /** A write of the review gate's on GitHub about `prs`, made once this has committed. */
+  afterCommit(
+    prs: ReadonlyArray<PrNumber>,
+    write: Effect.Effect<void, GitHubRateLimited, GitHub>,
+  ): void {
+    this.after.push({ prs, write });
+  }
+
+  /** Whether the review gate has rows yet to commit with this. */
+  rowsPending(): boolean {
+    return this.writes.length > 0;
+  }
+
+  /** The step refused `prs`: nothing held for after its commit is said of them. */
+  drop(prs: ReadonlyArray<PrNumber>): void {
+    for (const pr of prs) this.dropped.add(pr);
+  }
+
+  /** A write of the review gate's own rows, made as this commits. */
+  writeRows(write: Effect.Effect<void, StoreError>): void {
+    this.writes.push(write);
+  }
+
   record(pr: PrNumber, event: string, message: string): void {
     this.log.push({ kind: "event", pr, event, message });
   }
@@ -290,6 +326,9 @@ export class Pending {
     this.failing.push(...other.failing);
     this.spends.push(...other.spends);
     this.metas.push(...other.metas);
+    this.writes.push(...other.writes);
+    this.after.push(...other.after);
+    for (const pr of other.dropped) this.dropped.add(pr);
     const later = (a: Option.Option<number>, b: Option.Option<number>) =>
       Option.isNone(b)
         ? a
@@ -310,7 +349,7 @@ export class Pending {
    */
   commit(
     consumed: Option.Option<readonly [string, number]>,
-  ): Effect.Effect<void, StoreError, RepoStore | QueueStore | Analytics> {
+  ): Effect.Effect<Option.Option<number>, StoreError, RepoStore | QueueStore | Analytics | GitHub> {
     const self = this;
     return Effect.gen(function* () {
       const store = yield* RepoStore;
@@ -323,6 +362,7 @@ export class Pending {
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
           });
           if (Option.isSome(consumed) && unchanged) yield* q.consume(...consumed.value);
+          for (const w of self.writes) yield* w;
           for (const [trunk, lane] of self.lanes) {
             if (lane === null) yield* store.deleteLane(trunk);
             else yield* store.saveLane(trunk, lane);
@@ -399,6 +439,20 @@ export class Pending {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
       }
+      // The review gate's writes on GitHub: only now, after what they show has committed, and
+      // none of a PR the step refused, or ended: ejected, let go or merged.
+      const ended = new Set<PrNumber>(self.dropped);
+      for (const l of self.log) if (l.kind === "exit") ended.add(l.pr);
+      for (const { prs, write } of self.after) {
+        if (prs.some((pr) => ended.has(pr))) continue;
+        const made = yield* Effect.result(write);
+        if (made._tag === "Failure") {
+          const until = DateTime.toEpochMillis(made.failure.until);
+          yield* store.transaction(limitUntil(until));
+          return Option.some(until);
+        }
+      }
+      return Option.none();
     });
   }
 }

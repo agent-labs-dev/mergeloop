@@ -5,8 +5,8 @@
 // trunk's tick for now: nothing held under a false reason, nothing merged, asked again at the poll.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
-import { BillingUnavailable, NotPorted, Queue } from "@mergeloop/queue";
-import { RepoStore, StoreError } from "@mergeloop/store";
+import { BillingUnavailable, NotPorted, Queue, ReviewUnavailable } from "@mergeloop/queue";
+import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -360,7 +360,7 @@ describe("a refusal, further", () => {
     let down = true;
     run.review = {
       hold: () =>
-        down ? Effect.fail(new StoreError({ message: "D1 is down" })) : Effect.succeedNone,
+        down ? Effect.fail(new ReviewUnavailable({ reason: "D1 is down" })) : Effect.succeedNone,
     };
     return against(
       run,

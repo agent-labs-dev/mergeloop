@@ -288,6 +288,12 @@ export interface BranchMerge {
  * What GitHub answered a merge. A refusal is an answer, not a failure: the queue ejects on it,
  * or tries again.
  */
+/** What REST's pull says of a PR's merge: GitHub's own `merged`, and the head it shows. */
+export interface MergeState {
+  readonly merged: boolean;
+  readonly head: string;
+}
+
 export type MergeOutcome =
   /** Merged, as `sha` on the base. */
   | { readonly kind: "merged"; readonly sha: string }

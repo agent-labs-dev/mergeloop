@@ -1032,6 +1032,8 @@ export class Fake {
           const outcome = answer(number, sha, uuid);
           return Effect.as(self.ranAfterMerge(), outcome);
         }),
+      mergeState: (_, number) =>
+        ok(() => ({ merged: s.mergeCommits.has(number), head: s.head(number) })),
       mergedAs: (_, number, head) =>
         ok(() => {
           const sha = s.mergeCommits.get(number);

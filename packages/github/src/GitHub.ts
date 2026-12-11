@@ -18,7 +18,13 @@ import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type { BranchRules, CheckListing, Checks, FailedJob, RerunOutcome } from "./checks.ts";
 import type { GitHubError } from "./errors.ts";
-import type { BranchMerge, MergeOutcome, PullRequest, RepoSnapshot } from "./pullRequest.ts";
+import type {
+  BranchMerge,
+  MergeOutcome,
+  MergeState,
+  PullRequest,
+  RepoSnapshot,
+} from "./pullRequest.ts";
 
 export class GitHub extends Context.Service<
   GitHub,
@@ -282,6 +288,18 @@ export class GitHub extends Context.Service<
       number: PrNumber,
       head: string,
     ) => Effect.Effect<Option.Option<string>, GitHubError>;
+    /**
+     * Whether the PR merged, as REST's pull says it: GitHub's `merged`, the one authority on a
+     * merge, with the head the pull shows. Never asked of a head: which head merged is the
+     * answer's to say, not a condition of it.
+     *
+     * Requests: 1.
+     * Retried: a read.
+     */
+    readonly mergeState: (
+      repo: RepoName,
+      number: PrNumber,
+    ) => Effect.Effect<MergeState, GitHubError>;
     /**
      * Creates `branch` at `sha`.
      *

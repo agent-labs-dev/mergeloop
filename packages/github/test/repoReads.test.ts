@@ -479,6 +479,33 @@ describe("repo reads", () => {
     }),
   );
 
+  // Not in the Rust suite: REST's `merged` answers, whatever head the pull shows; a pull without
+  // it fails, never "not merged".
+  it.effect("mergeStateTakesRestsMergedAndRecordsTheHead", () =>
+    Effect.gen(function* () {
+      const { effect, lines } = withGitHub(
+        [
+          [200, "", '{"merged":true,"head":{"sha":"new"},"merge_commit_sha":null}'],
+          [200, "", '{"merged":false,"head":{"sha":"old"},"merge_commit_sha":"m1"}'],
+          [200, "", '{"head":{"sha":"old"}}'],
+        ],
+        (gh) =>
+          Effect.gen(function* () {
+            expect(yield* gh.mergeState(repo(), 7)).toEqual({ merged: true, head: "new" });
+            expect(yield* gh.mergeState(repo(), 7)).toEqual({ merged: false, head: "old" });
+            const lacking = yield* Effect.flip(gh.mergeState(repo(), 7));
+            expect(lacking._tag).toBe("GitHubFailed");
+          }),
+      );
+      yield* effect;
+      expect(lines()).toEqual([
+        "GET /repos/o/r/pulls/7",
+        "GET /repos/o/r/pulls/7",
+        "GET /repos/o/r/pulls/7",
+      ]);
+    }),
+  );
+
   // Not in the Rust suite: the PR's files page by page, until one is under `dir`, or a short page.
   it.effect("changesUnderReadsPagesUntilItFindsOne", () =>
     Effect.gen(function* () {

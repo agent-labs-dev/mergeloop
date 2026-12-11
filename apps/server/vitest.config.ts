@@ -8,7 +8,7 @@ export default defineConfig({
         test: {
           name: "unit",
           include: ["test/**/*.test.ts"],
-          exclude: ["test/integ.test.ts", "test/memory.test.ts"],
+          exclude: ["test/integ.test.ts", "test/whole.test.ts", "test/memory.test.ts"],
         },
       },
       // What a delivery holds, measured after forced collections: in a process of its own.
@@ -27,7 +27,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "dev",
-          include: ["test/integ.test.ts"],
+          include: ["test/integ.test.ts", "test/whole.test.ts"],
           globalSetup: ["test/dev-setup.ts"],
           testTimeout: 120_000,
           hookTimeout: 300_000,

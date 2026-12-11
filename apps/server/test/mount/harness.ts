@@ -256,6 +256,7 @@ export const makeWorld = async (options: Options = {}) => {
           if (obj === undefined) return yield* Effect.die(`no object ${name}`);
           return yield* view(obj.alarm).pipe(Effect.provide(obj.context), Effect.orDie);
         }),
+      dev: () => Effect.die("unused") as never,
       lanes: (repoId, repo) => {
         const obj = objects.get(`repo:${repoId}`);
         return obj === undefined

@@ -37,9 +37,9 @@
 //   again; one session expired. Commonly: a first checkout makes its customer, reads its
 //   subscriptions, its open and its newest session, makes one, reads the open ones again, and
 //   reads its subscriptions again: 7 calls; a click sent again, its session open and alone, reads
-//   the subscriptions and the open sessions: 2. A refusal costs what it does: the reads before,
-//   the session asked for once. D1: the account, the subscription and seat count, the customer
-//   read and recorded, the subscription again: 6 statements.
+//   the subscriptions, the open sessions and the subscriptions again: 3. A refusal costs what it
+//   does: the reads before, the session asked for once. D1: the account, the subscription and
+//   seat count, the customer read and recorded, the subscription again: 6 statements.
 // - portal: 1 call: `PORTAL_CALLS` in `PORTAL_MS`. D1: the account, the subscription, the
 //   customer recorded where none is stored: 3.
 // - webhook: MergeLoop's product once an isolate, the event's subscription, then each of
@@ -76,6 +76,7 @@ import * as Option from "effect/Option";
 import { internal, workspace } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
 import {
+  type CheckoutSession,
   Stripe,
   type StripeApi,
   type StripeFailed,
@@ -372,57 +373,35 @@ const expireOpen = (stripe: StripeApi, id: string) =>
     () => Effect.void,
   );
 
-/** The session a checkout hands back, and whether it was one already open and alone. */
+/** The session a checkout may hand back, once no subscription bills (the caller's last look). */
 interface Opened {
   readonly url: string;
-  readonly session: Option.Option<string>;
-  /** It was open already, the customer's only one: nothing was made or expired. */
-  readonly found: boolean;
+  readonly session: string;
 }
 
-/**
- * After a session is made: the customer's open sessions read again, and the one made expired
- * unless it is the oldest open; the oldest is handed back. Each request that makes a session
- * reads after its make, and sessions never open again: of any two left open, the newer one's
- * maker saw the older open, and expired its own. However many checkouts run at once, and
- * whatever keys they sent, one session at most is left to pay. A make Stripe named no session
- * of is not known to expire: every open one but the oldest is, as at a round's start.
- * `None`: none is open any more (the oldest was paid or expired since): the caller reads again.
- */
-const keepOldest = (
-  stripe: StripeApi,
-  customer: string,
-  made: Option.Option<string>,
-): Effect.Effect<Option.Option<Opened>, ApiError | StripeFailed> =>
-  Effect.gen(function* () {
-    // Stripe lists the newest first: every reader sees the same oldest.
-    const open = yield* stripe.openSessionsOf(customer);
-    const oldest = open.at(-1);
-    const newer = open.filter((s) => s !== oldest);
-    const mine = Option.match(made, {
-      onNone: () => newer,
-      onSome: (id) => newer.filter((s) => s.id === id),
-    });
-    if (mine.length > EXPIRES) {
-      return yield* new BadGateway({
-        message: "/v1/checkout/sessions: more open than MergeLoop expires",
-      });
-    }
-    for (const s of mine) yield* expireOpen(stripe, s.id);
-    if (oldest?.url === undefined) return Option.none();
-    return Option.some({ url: oldest.url, session: Option.some(oldest.id), found: false });
-  });
+/** Another checkout of the customer's made a session beside this one's: both are expired. */
+export const TRY_AGAIN = "another checkout started at the same time: try again";
 
 /**
- * The one open session of the customer's for `form`: one already open for this very form, or one
- * made now, every other open one expired first. A session is made under a key of the customer's
- * newest session, of any status, and of the 500s Stripe kept under the keys before it
- * (`spentKey`): every request that read the same newest sends the same key, whatever else each
- * met, and makes one session between them: the second gets the first's back, a 409 while the
- * first still runs, or, for another form, Stripe's `idempotency_error`, and reads the sessions
- * again. Requests that read different newest sessions send different keys and each make one:
- * after its make, each keeps only the oldest open session (`keepOldest`) and hands that back.
- * Nothing of it is kept here: the next checkout reads Stripe again.
+ * The customer's one open session, for `form`: a request hands a session on only when a read it
+ * made after that session existed finds it the customer's only open session (`alone`). The
+ * caller then reads the subscriptions, and hands it out only if none bills. Nothing here relies
+ * on the order Stripe lists sessions in, or on when each was made:
+ *
+ * - Two sessions handed out, S and T, each by a read finding it alone: the later read found the
+ *   earlier one's session no longer open, so it was paid (and its subscription bills before the
+ *   later request reads the subscriptions, which refuses) or expired (no one pays it). One is paid
+ *   at most.
+ * - A request that finds any other open session after its make expires its own and reads again,
+ *   in its next round, or answers `TRY_AGAIN` after its last; two that each see the other both
+ *   do. Each round starts by expiring every open session but one of this form. So once every
+ *   request has answered, one session at most is open, if every expire Stripe was asked for was
+ *   done (else the request failed, and the session it left was never handed out).
+ *
+ * A session is made under a key of the customer's newest session, of any status, and of the 500s
+ * Stripe kept under the keys before it (`spentKey`): requests that read the same newest share one
+ * session, which saves a make; requests that read different ones each make one, and the rule above
+ * keeps one at most. Nothing of it is kept here: the next checkout reads Stripe again.
  */
 export const openSession = (
   stripe: StripeApi,
@@ -431,9 +410,19 @@ export const openSession = (
   mark: string,
 ): Effect.Effect<Opened, ApiError | StripeFailed> =>
   Effect.gen(function* () {
+    /** The one open session, if the customer has exactly one and it is of this form. */
+    const alone = (open: ReadonlyArray<CheckoutSession>) => {
+      const only = open.length === 1 ? open[0] : undefined;
+      return only?.form === mark && only.url !== undefined
+        ? Option.some({ url: only.url, session: only.id })
+        : Option.none();
+    };
     let spentKeys = 0;
     for (let round = 0; ; round++) {
+      const last = round + 1 >= CREATE_ROUNDS;
       const open = yield* stripe.openSessionsOf(customer);
+      const found = alone(open);
+      if (Option.isSome(found)) return found.value;
       const mine = open.find((s) => s.form === mark && s.url !== undefined);
       const others = open.filter((s) => s !== mine);
       if (others.length > EXPIRES) {
@@ -442,23 +431,30 @@ export const openSession = (
         });
       }
       for (const s of others) yield* expireOpen(stripe, s.id);
-      if (mine?.url !== undefined) {
-        return { url: mine.url, session: Option.some(mine.id), found: open.length === 1 };
+      // One of this form beside others now expired: the next round reads whether it is alone.
+      if (mine !== undefined) {
+        if (last) return yield* new BadGateway({ message: TRY_AGAIN });
+        continue;
       }
       const newest = yield* stripe.newestSessionOf(customer);
       const key = `mergeloop-checkout-${customer}-${Option.getOrElse(newest, () => "none")}-${spentKeys}`;
       const made = yield* Effect.result(stripe.createCheckout(form, key));
       if (made._tag === "Success") {
-        const kept = yield* keepOldest(stripe, customer, made.success.session);
+        const after = yield* stripe.openSessionsOf(customer);
+        const kept = alone(after);
         if (Option.isSome(kept)) return kept.value;
-        if (round + 1 >= CREATE_ROUNDS) {
-          return yield* new BadGateway({ message: "/v1/checkout/sessions: none stayed open" });
+        // Another's beside it (another request's, or this one's own sent twice where Stripe kept
+        // no key): this one's goes, whatever the order. None open: it was paid or expired since.
+        // Either way the next round reads again, and finds one alone or makes one.
+        if (after.length > 0 && Option.isSome(made.success.session)) {
+          yield* expireOpen(stripe, made.success.session.value);
         }
+        if (last) return yield* new BadGateway({ message: TRY_AGAIN });
         continue;
       }
       const e = made.failure;
       const again = (e.down && !e.spent) || e.type === "idempotency_error";
-      if (!again || round + 1 >= CREATE_ROUNDS) return yield* e;
+      if (!again || last) return yield* e;
       if (spentKey(e)) spentKeys++;
     }
   });
@@ -511,16 +507,14 @@ export const make = (d: Deps) =>
           const mark = yield* digestOf(base);
           const form: Form = [...base, [`metadata[${FORM_MARK}]`, mark]];
           const made = yield* openSession(stripe, customer, form, mark);
-          // A session made, or another expired: one completed meanwhile, of a session before this
-          // one, or of the Rust's, bills, by Stripe or by the store. Then this one goes.
-          if (!made.found) {
-            const now = yield* d.billing.subscription(id).pipe(Effect.mapError(storeFailed));
-            const after = (yield* ofCustomers).filter((s) => bills(s.subscription));
-            yield* twoBill(id, after);
-            if (after.length > 0 || (Option.isSome(now) && live(now.value))) {
-              if (Option.isSome(made.session)) yield* expireOpen(stripe, made.session.value);
-              return yield* new BadGateway({ message: "already subscribed" });
-            }
+          // Read after the session was found alone: one completed before, of another session or
+          // of the Rust's, bills by Stripe or by the store. Then this one goes, and no URL leaves.
+          const now = yield* d.billing.subscription(id).pipe(Effect.mapError(storeFailed));
+          const after = (yield* ofCustomers).filter((s) => bills(s.subscription));
+          yield* twoBill(id, after);
+          if (after.length > 0 || (Option.isSome(now) && live(now.value))) {
+            yield* expireOpen(stripe, made.session);
+            return yield* new BadGateway({ message: "already subscribed" });
           }
           yield* Effect.logInfo("checkout started").pipe(Effect.annotateLogs({ installation: id }));
           return { url: made.url };

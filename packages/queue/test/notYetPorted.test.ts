@@ -12,7 +12,15 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { laneKey } from "../src/Loop.ts";
-import { encodeJob, encodeReason, encodeSettings, type JobRun, type Waiting } from "../src/Run.ts";
+import {
+  encodeJob,
+  encodeMerge,
+  encodeReason,
+  encodeSettings,
+  type JobRun,
+  type ResumeRun,
+  type Waiting,
+} from "../src/Run.ts";
 import { defaultSettings } from "../src/Seams.ts";
 import { FAILED, Fake, type State } from "./support/FakeGitHub.ts";
 import { type Env, Run, seed } from "./support/Run.ts";
@@ -103,6 +111,25 @@ const runOf = (kind: Kind, waiting: Waiting): JobRun => {
     waiting,
   };
 };
+
+/** The merge of the unit a version that merges it asked for. */
+const mergeOf = (kind: Kind): Lane.PendingMerge => {
+  const [number] = entryOf(kind);
+  const prs = (kind === "stacks" ? [1, 2] : [1]) as Array<PrNumber>;
+  const top = prs[prs.length - 1] ?? number;
+  return { number, prs, top, head: `pr-${top}-v0` };
+};
+
+/** That merge, still pending on GitHub, as the run that polls it. */
+const pollOf = (kind: Kind): ResumeRun => ({
+  kind: "resume",
+  merge: encodeMerge(mergeOf(kind)),
+  uuid: "u",
+  method: "merge",
+  retried: false,
+  since: 0,
+  settings: encodeSettings(defaultSettings()),
+});
 
 /** The unit queued and its job in `main`'s lane, due now. */
 const running = (kind: Kind, waiting: Waiting) =>
@@ -218,6 +245,72 @@ describe("not yet ported", () => {
           );
         });
       }
+
+      // Unlabeled and merged on GitHub: resumed, its merge would be seen through, its labels
+      // and comments written. Merging, it would be polled.
+      it.effect("isRefusedAsAMergeToResumeNeverActedOn", () => {
+        const run = Run.new(
+          new Fake((s) => {
+            unitOf(kind, s, false);
+            for (const n of mergeOf(kind).prs) s.mergeCommits.set(n, `merge-${n}`);
+          }),
+        );
+        return against(
+          run,
+          Effect.gen(function* () {
+            const store = yield* RepoStore;
+            const lane = { ...laneWith(kind), merging: Option.some(mergeOf(kind)) };
+            yield* seed(store.transaction(store.saveLane("main", lane)));
+            yield* refusedThrice(run, kind);
+          }),
+        );
+      });
+
+      // A fork's entry the Rust saved has no heads: only GitHub says it is a fork, by the tick's
+      // read when the PR is labeled, else by a read of the PR itself.
+      for (const labeled of kind === "forks" ? [true, false] : []) {
+        it.effect(
+          `isRefusedAsAMergeToResumeOfAnEntryWithNoHeads_${labeled ? "labeled" : "unlabeled"}`,
+          () => {
+            const run = Run.new(
+              new Fake((s) => {
+                unitOf(kind, s, labeled);
+                s.mergeCommits.set(1, "merge-1");
+              }),
+            );
+            return against(
+              run,
+              Effect.gen(function* () {
+                const store = yield* RepoStore;
+                const [number, candidate] = entryOf(kind);
+                const [synced] = Lane.sync(Lane.emptyLane, [{ ...candidate, pin: Option.none() }]);
+                const lane = {
+                  ...Lane.activate(synced, number),
+                  merging: Option.some(mergeOf(kind)),
+                };
+                yield* seed(store.transaction(store.saveLane("main", lane)));
+                yield* refusedThrice(run, kind);
+              }),
+            );
+          },
+        );
+      }
+
+      it.effect("isRefusedAsAMergeToPollNeverActedOn", () => {
+        const run = Run.new(new Fake((s) => unitOf(kind, s, true)));
+        return against(
+          run,
+          Effect.gen(function* () {
+            const store = yield* RepoStore;
+            const q = yield* QueueStore;
+            const lane = { ...laneWith(kind), merging: Option.some(mergeOf(kind)) };
+            yield* seed(store.transaction(store.saveLane("main", lane)));
+            yield* seed(q.saveRun("main", pollOf(kind)));
+            yield* seed(q.armBy(laneKey("main"), 0));
+            yield* refusedThrice(run, kind);
+          }),
+        );
+      });
     });
   }
 });
@@ -292,6 +385,9 @@ const heldRun = (kind: Held): JobRun => {
       };
 };
 
+/** Its merge as a version that merges it asked for. */
+const heldMerge = (kind: Held): Lane.PendingMerge => mergeOf(kind === "forks" ? "forks" : "stacks");
+
 const saveLane = (lane: Lane.Lane) =>
   Effect.flatMap(RepoStore, (store) => seed(store.transaction(store.saveLane("main", lane))));
 
@@ -339,6 +435,75 @@ const PLACES: ReadonlyArray<readonly [string, Place]> = [
           yield* saveLane(heldEntry(kind, false));
           yield* seed(q.saveRun("main", heldRun(kind)));
           yield* seed(q.armBy(laneKey("main"), 0));
+        }),
+      acts: () => true,
+    },
+  ],
+  [
+    "aPendingMerge",
+    {
+      github: (kind, s) => heldOn(kind, s, true),
+      store: (kind) =>
+        saveLane({ ...heldEntry(kind, false), merging: Option.some(heldMerge(kind)) }),
+      acts: () => true,
+    },
+  ],
+  // Unlabeled and merged on GitHub, with no entry: its kind is only GitHub's to say.
+  [
+    "aPendingMergeWithNoEntry",
+    {
+      github: (kind, s) => {
+        heldOn(kind, s, false);
+        for (const n of heldMerge(kind).prs) s.mergeCommits.set(n, `merge-${n}`);
+      },
+      store: (kind) => saveLane({ ...Lane.emptyLane, merging: Option.some(heldMerge(kind)) }),
+      acts: () => true,
+    },
+  ],
+  // A stack of one PR: its merge names one PR, as a PR's would.
+  [
+    "aOneLayerStacksPendingMergeWithNoEntry",
+    {
+      github: (kind, s) => {
+        if (kind === "forks") s.addForkPr(1);
+        else s.addStack(10, [1], []);
+        if (kind === "forkStacks") s.pr(1).isCrossRepository = true;
+        s.pr(1).labels = [];
+        s.mergeCommits.set(1, "merge-1");
+      },
+      store: (kind) =>
+        saveLane({
+          ...Lane.emptyLane,
+          merging: Option.some({
+            number: (kind === "forks" ? 1 : 10) as PrNumber,
+            prs: [1 as PrNumber],
+            top: 1 as PrNumber,
+            head: "pr-1-v0",
+          }),
+        }),
+      acts: () => true,
+    },
+  ],
+  // A PR's merge, the PR since made a stack's layer.
+  [
+    "aPrsPendingMergeNowAStacksLayer",
+    {
+      github: (kind, s) => {
+        if (kind === "forks") s.addForkPr(1);
+        else s.addStack(10, [1], []);
+        if (kind === "forkStacks") s.pr(1).isCrossRepository = true;
+        s.pr(1).labels = [];
+        s.mergeCommits.set(1, "merge-1");
+      },
+      store: () =>
+        saveLane({
+          ...Lane.emptyLane,
+          merging: Option.some({
+            number: 1 as PrNumber,
+            prs: [1 as PrNumber],
+            top: 1 as PrNumber,
+            head: "pr-1-v0",
+          }),
         }),
       acts: () => true,
     },

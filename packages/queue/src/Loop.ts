@@ -27,7 +27,6 @@
 // Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
 // comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
 // (`laneFailed`):
-// - A job's merge, until rewrite/ts-queue-09-merge.
 // - Fixes: a PR whose required checks failed, with fixes left (`fix_ci`), gets a sandbox job whose
 //   agent commits a fix on its head; then its checks are waited for again.
 // - Reruns: GitHub Actions runs a failure's failed jobs once more before any fix.
@@ -36,6 +35,10 @@
 // - Batches: with `batch_size` over 1 on a trunk that does not require branches to be up to date,
 //   PRs are tested together on a batch branch. Here that trunk's tick fails (`NotPorted`) at every
 //   poll instead, and merges nothing, until the setting is 1.
+//
+// Known gaps, as the Rust's, each shown by a test:
+// - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
+//   `resume_merge` asks; GitHub answers it merged or refuses it.
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
@@ -47,7 +50,15 @@
 // screening for every ask of a merge; a merge only into the trunk it was queued for, the review
 // gate asked again before an ask again; the screening's read of the PRs the last request before the
 // merge.
-import { Hold, Job, Lane, type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
+import {
+  Closing,
+  Hold,
+  Job,
+  Lane,
+  type PrNumber,
+  RepoConfig,
+  type RepoName,
+} from "@mergeloop/core";
 import {
   Checks,
   GitHub,
@@ -65,13 +76,16 @@ import * as Schema from "effect/Schema";
 import { META, metaNumber } from "./Meta.ts";
 import {
   decodeJob,
+  decodeMerge,
   decodeReason,
   decodeSettings,
   encodeJob,
+  encodeMerge,
   encodeReason,
   encodeSettings,
   type JobRun,
   type LaneRun,
+  type ResumeRun,
   type UnitRef,
 } from "./Run.ts";
 import {
@@ -923,12 +937,16 @@ const tickLane = (
   p: Pending,
 ): Effect.Effect<boolean, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const us = unitsInto(read, trunk);
+    let us = unitsInto(read, trunk);
     const trunkSha = yield* laneTrunkSha(repo, read, trunk, us);
     let lane = laneFor(read, trunk);
     if (Option.isSome(lane.merging)) {
-      // rewrite/ts-queue-09-merge replaces this.
-      return yield* new NotPorted({ feature: "merges", where: "a merge to resume" });
+      const merge = lane.merging.value;
+      yield* handles(yield* mergeKind(repo, lane, merge, us), "a merge to resume");
+      const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
+      if (resumed === "pending") return false;
+      lane = yield* p.loadLane(trunk);
+      if (resumed) us = us.filter((u) => u.number !== merge.number);
     }
     const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, [], p, true);
     lane = synced;
@@ -1233,6 +1251,279 @@ const standing = (state: Lane.EntryState, gate: RepoRead["gate"]): Option.Option
   }
 };
 
+// Merging: Rust's `merge_method`, `merge_allowed`, `resume_merge`.
+
+const refusesMethod = (rejection: string): boolean =>
+  rejection.endsWith("not allowed on this repository");
+
+const mergeMethod = (
+  repo: RepoName,
+  trunk: string,
+  method: string,
+  methods: ReadonlyArray<string>,
+): Effect.Effect<string, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const rules = yield* (yield* GitHub).branchRules(repo, trunk);
+    return Checks.mergeMethod(
+      { ...rules, mergeMethods: rules.mergeMethods.filter((m) => methods.includes(m)) },
+      method,
+    );
+  });
+
+/**
+ * One answer of `merge_allowed`: a method GitHub refuses is chosen again from the repo as it is
+ * now, and the merge asked for once more with it. `pending` waits for `mergeStatus`.
+ */
+type Merging =
+  | { readonly kind: "merged"; readonly sha: string }
+  | { readonly kind: "rejected"; readonly reason: string }
+  /** `mayMerge` refused the ask: GitHub was not asked. */
+  | { readonly kind: "screened"; readonly why: string }
+  | {
+      readonly kind: "pending";
+      readonly uuid: string;
+      readonly method: string;
+      readonly retried: boolean;
+    };
+
+const mergeAnswered = (
+  repo: RepoName,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  lane: Lane.Lane,
+  merge: Lane.PendingMerge,
+  outcome: PullRequest.MergeOutcome | { readonly kind: "screened"; readonly why: string },
+  method: string,
+  retried: boolean,
+  p: Pending,
+): Effect.Effect<Merging, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    switch (outcome.kind) {
+      case "merged":
+      case "screened":
+        return outcome;
+      case "pending":
+        return { kind: "pending", uuid: outcome.uuid, method, retried };
+      case "rejected": {
+        if (retried || !refusesMethod(outcome.reason)) return outcome;
+        const gh = yield* GitHub;
+        // The merge marked the repo changed, so this reads its settings again.
+        const now = yield* gh.snapshot(repo, RepoConfig.labels(settings));
+        const again = yield* mergeMethod(repo, trunk, now.mergeMethod, now.mergeMethods);
+        if (again === method) return outcome;
+        const second = yield* askMerge(repo, trunk, settings, lane, merge, again, p);
+        return yield* mergeAnswered(repo, trunk, settings, lane, merge, second, again, true, p);
+      }
+    }
+  });
+
+/**
+ * The one screening of a merge: whether the unit of `merge` may be merged now at `merge.head`, as
+ * GitHub shows its PRs this moment. Each PR open, labeled and on no hold; the unit the shape it was
+ * (a PR not a stack's layer since, a stack's layers as recorded); its top at the head; and a
+ * fork's pin standing. `None` when it may; else why not. A stack with a PR from a fork reaching it
+ * is a defect: the sync ejects such a stack or sets it aside, and no merge of it is ever asked.
+ */
+const mayMerge = (
+  repo: RepoName,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  lane: Lane.Lane,
+  merge: Lane.PendingMerge,
+  _p: Pending,
+): Effect.Effect<Option.Option<string>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    // What takes more than the PRs' read goes first: the read that says each is open, labeled and
+    // on no hold, where it merges, and that a fork's pin stands is the last before the ask.
+    // A stack's entry keeps its layers; a PR's keeps none.
+    const entry = lane.entries.find((e) => e.number === merge.number);
+    const stacked = (entry?.layers.length ?? 0) > 0;
+    yield* handles(
+      { stacked: stacked || merge.prs.length > 1, fork: false },
+      "a merge's screening",
+    );
+    if (stacked) {
+      const now = yield* gh.stackLayers(repo, merge.number);
+      if (now.join() !== merge.prs.join()) return Option.some("its stack changed");
+    }
+    const first = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
+    yield* handles(
+      { stacked, fork: first.some((l) => l.isCrossRepository) },
+      "a merge's screening, as read",
+    );
+    const firstTop = first.find((l) => l.number === merge.top);
+    if (firstTop === undefined) return Option.some("its top is not among its PRs");
+    const head = yield* prHead(repo, firstTop);
+    if (head !== merge.head) return Option.some("its head moved");
+    // The review gate, as the Rust's asks it before the merge.
+    const reviewed = first.map(
+      (l) => [l.number, l.number === merge.top ? head : l.headRefOid, l.unresolvedThreads] as const,
+    );
+    const review = yield* (yield* ReviewGate).hold(stacked, reviewed);
+    if (Option.isSome(review))
+      return Option.some(`a review holds it: ${Hold.display(review.value)}`);
+    const layers = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
+    for (const pr of layers) {
+      if (!PullRequest.isOpen(pr)) return Option.some(`#${pr.number} is not open`);
+      if (!PullRequest.hasLabel(pr, settings.label))
+        return Option.some(`#${pr.number} is unlabeled`);
+      if (Option.isSome(PullRequest.holdReason(pr))) return Option.some(`#${pr.number} is on hold`);
+    }
+    if (!stacked) {
+      const [only] = layers;
+      if (layers.length !== 1 || only === undefined) return Option.some("it is not one PR now");
+      if (Option.isSome(only.stack))
+        return Option.some(`#${only.number} is a layer of a stack now`);
+    }
+    // Into the trunk it was queued, rebased and checked for.
+    const [bottom] = layers;
+    const into = bottom === undefined ? "" : PullRequest.mergesInto(bottom);
+    if (into !== trunk) return Option.some(`it merges into \`${into}\` now, not \`${trunk}\``);
+    const pr = layers.find((l) => l.number === merge.top);
+    if (pr === undefined) return Option.some("its top is not among its PRs");
+
+    return Option.none();
+  });
+
+/**
+ * The kind of unit a pending merge is of: a stack when it has more than one PR, its lane entry
+ * saved layers, or GitHub shows a PR of it in one; a fork as the tick's read `us` shows it, or as
+ * its PRs read now, the one request made before `handles` asks. An entry cannot say a unit is no fork: one saved before forks were
+ * pinned has no heads.
+ */
+const mergeKind = (
+  repo: RepoName,
+  lane: Lane.Lane,
+  merge: Lane.PendingMerge,
+  us: ReadonlyArray<Unit>,
+): Effect.Effect<Kind, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const entry = lane.entries.find((e) => e.number === merge.number);
+    const unit = us.find((u) => u.number === merge.number);
+    const stacked =
+      merge.prs.length > 1 ||
+      (entry !== undefined && entryKind(entry).stacked) ||
+      (unit?.stacked ?? false);
+    const saved = entry !== undefined && entryKind(entry).fork;
+    if (unit !== undefined) return { stacked, fork: saved || hasFork(unit) };
+    const gh = yield* GitHub;
+    const prs = yield* Effect.forEach(merge.prs, (n) => gh.pullRequest(repo, n));
+    return {
+      stacked: stacked || prs.some((pr) => Option.isSome(pr.stack)),
+      fork: saved || prs.some((pr) => pr.isCrossRepository),
+    };
+  });
+
+/** Every ask of a merge: `mayMerge`, then GitHub. */
+const askMerge = (
+  repo: RepoName,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  lane: Lane.Lane,
+  merge: Lane.PendingMerge,
+  method: string,
+  p: Pending,
+): Effect.Effect<
+  PullRequest.MergeOutcome | { readonly kind: "screened"; readonly why: string },
+  LoopError,
+  LoopEnv
+> =>
+  Effect.gen(function* () {
+    const refused = yield* mayMerge(repo, trunk, settings, lane, merge, p);
+    if (Option.isSome(refused)) return { kind: "screened", why: refused.value } as const;
+    return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
+  });
+
+/**
+ * Rust's `resume_merge`: the merge a failed job left in `lane.merging`. Whether it merged;
+ * `pending` while GitHub has yet to finish it, which a `resume` run waits for. `us` are this
+ * tick's read, made just before: the re-validation before the merge.
+ */
+const resumeMerge = (
+  repo: RepoName,
+  read: RepoRead,
+  trunk: string,
+  lane0: Lane.Lane,
+  us: ReadonlyArray<Unit>,
+  merge: Lane.PendingMerge,
+  p: Pending,
+): Effect.Effect<boolean | "pending", LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    let lane = lane0;
+    const open = us.some(
+      (u) =>
+        u.number === merge.number &&
+        top(u).number === merge.top &&
+        top(u).headRefOid === merge.head &&
+        unitPrs(u).join() === merge.prs.join() &&
+        Option.isNone(unitHold(u)),
+    );
+    let sha: Option.Option<string> = Option.none();
+    const method = open
+      ? yield* mergeMethod(repo, trunk, read.snap.mergeMethod, read.snap.mergeMethods)
+      : "";
+    const first = open
+      ? yield* askMerge(repo, trunk, read.settings, lane0, merge, method, p)
+      : ({ kind: "screened", why: "the read shows it otherwise" } as const);
+    if (first.kind !== "screened") {
+      const outcome = yield* mergeAnswered(
+        repo,
+        trunk,
+        read.settings,
+        lane0,
+        merge,
+        first,
+        method,
+        false,
+        p,
+      );
+      if (outcome.kind === "pending") {
+        const run: ResumeRun = {
+          kind: "resume",
+          merge: encodeMerge(merge),
+          uuid: outcome.uuid,
+          method: outcome.method,
+          retried: outcome.retried,
+          since: p.now,
+          settings: encodeSettings(read.settings),
+        };
+        p.saveRun(trunk, run);
+        p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
+        return "pending";
+      }
+      if (outcome.kind === "merged") sha = Option.some(outcome.sha);
+    } else {
+      // A stack can change while the job is down: each recorded layer is confirmed.
+      const mergedPrs: Array<PrNumber> = [];
+      let topSha: Option.Option<string> = Option.none();
+      for (const n of merge.prs) {
+        const current = yield* gh.pullRequest(repo, n);
+        const prSha = yield* gh.mergedAs(repo, n, current.headRefOid);
+        if (Option.isSome(prSha)) {
+          if (n === merge.top) topSha = prSha;
+          mergedPrs.push(n);
+        }
+      }
+      if (Option.isSome(topSha)) {
+        lane = Lane.remove({ ...lane, merging: Option.none() }, merge.number);
+        yield* merged(repo, p, read.summaries, trunk, read.settings, mergedPrs, topSha.value);
+        p.saveLane(trunk, lane);
+        p.clearFailing(trunk, merge.number);
+        return true;
+      }
+    }
+    lane = { ...lane, merging: Option.none() };
+    if (Option.isSome(sha)) {
+      lane = Lane.remove(lane, merge.number);
+      yield* merged(repo, p, read.summaries, trunk, read.settings, merge.prs, sha.value);
+      p.clearFailing(trunk, merge.number);
+    }
+    p.saveLane(trunk, lane);
+    return Option.isSome(sha);
+  });
+
 // A lane's step: one pass of Rust's `run_job` loop.
 
 type Outcome =
@@ -1328,10 +1619,7 @@ export const laneStep = (
     const found = yield* p.run(trunk);
     if (Option.isNone(found)) return "idle" as const;
     const run = found.value as LaneRun;
-    if (run.kind === "resume") {
-      // rewrite/ts-queue-09-merge replaces this.
-      return yield* new NotPorted({ feature: "merges", where: "a merge to resume" });
-    }
+    if (run.kind === "resume") return yield* resumeStep(repo, trunk, run, p);
     yield* handles(runKind(run), "a job's step");
     const c: Ctx = {
       repo,
@@ -1395,9 +1683,37 @@ export const laneStep = (
         return save(c, { waiting: { ...w, started: true } }, record.deadline);
       }
       case "mergeAsk":
-      case "mergeStatus":
-        // rewrite/ts-queue-09-merge replaces this.
-        return yield* new NotPorted({ feature: "merges", where: "a merge's step" });
+        return yield* mergeAsk(c);
+      case "mergeStatus": {
+        const phase = c.job.phase;
+        const merge = Option.getOrUndefined(c.lane.merging);
+        if (phase.kind !== "Merging" || merge === undefined) {
+          return yield* new QueueFailed({ reason: "a merge without its intent" });
+        }
+        if (p.now - w.since >= ms(MERGE_PENDING_FOR)) {
+          // It may have landed as the bound passed: that is a merge, not a failure.
+          const landed = yield* (yield* GitHub).mergedAs(repo, merge.top, merge.head);
+          if (Option.isSome(landed)) {
+            return yield* finish(c, Option.none(), { kind: "merged", sha: landed.value });
+          }
+          return yield* new MergeTimedOut({ top: merge.top });
+        }
+        const gh = yield* GitHub;
+        const outcome = yield* gh.mergeStatus(repo, merge.top, phase.head, w.uuid);
+        // A merge asked again, up to `MERGE_PENDING_FOR` after the first, is screened again.
+        const answered = yield* mergeAnswered(
+          repo,
+          trunk,
+          c.settings,
+          c.lane,
+          { ...merge, head: phase.head },
+          outcome,
+          w.method,
+          w.retried,
+          c.p,
+        );
+        return yield* mergeOutcome(c, answered, w.since);
+      }
       case "none":
       case "poll":
         return yield* iterate(c);
@@ -1496,8 +1812,7 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       case "AwaitingChecks":
         return yield* awaitingChecks(c, now, phase.base);
       case "Merging":
-        // rewrite/ts-queue-09-merge replaces this.
-        return yield* new NotPorted({ feature: "merges", where: "a job's merge" });
+        return yield* merging(c, now, phase.head);
       case "Fixing":
       case "Rerunning":
       case "Rechecking":
@@ -1920,6 +2235,195 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
     return more;
   });
 
+const merging = (c: Ctx, now: Unit, head: string): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const held = yield* holdsBeforeMerge(c, now);
+    if (Option.isSome(held)) return held.value;
+    yield* carryClosingIssues(c, now);
+    // Rust's `start_merge`: the intent is saved before GitHub is asked.
+    c.lane = {
+      ...c.lane,
+      merging: Option.some({ number: now.number, prs: unitPrs(now), top: top(now).number, head }),
+    };
+    c.p.saveLane(c.trunk, c.lane);
+    return save(c, { waiting: { kind: "mergeAsk" } }, c.p.now);
+  });
+
+/** What holds a merge: GitHub's own holds, then the review's. Rust's `Phase::Merging` checks. */
+const holdsBeforeMerge = (
+  c: Ctx,
+  now: Unit,
+): Effect.Effect<Option.Option<StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const reviewed = now.layers.map(
+      (pr, i) => [pr.number, c.run.heads[i] ?? "", pr.unresolvedThreads] as const,
+    );
+    const held = unitHold(now);
+    if (Option.isSome(held)) {
+      return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: held.value }));
+    }
+    const review = yield* (yield* ReviewGate).hold(now.stacked, reviewed);
+    if (Option.isSome(review)) {
+      return Option.some(yield* step(c, Option.some(now), { kind: "OnHold", hold: review.value }));
+    }
+    return Option.none();
+  });
+
+/**
+ * Rust's `carry_closing_issues`, before the merge's intent as the Rust's before `start_merge`:
+ * each layer's body names the issues its commits close, so the merge closes them. GitHub closes
+ * them only for what a body says as it merges. It never holds up the merge: a failure leaves the
+ * issues to close by hand. The body is read fresh, so an edit made while the PR waited stays.
+ */
+const carryClosingIssues = (c: Ctx, now: Unit): Effect.Effect<void, GitHubRateLimited, GitHub> =>
+  Effect.gen(function* () {
+    if (c.trunk !== c.run.snap.defaultBranch) return;
+    const gh = yield* GitHub;
+    for (const [i, pr] of now.layers.entries()) {
+      const tested = c.run.heads[i];
+      if (tested === undefined) break;
+      yield* Effect.gen(function* () {
+        const messages = yield* gh.commitMessages(c.repo, pr.number);
+        if ((yield* prHead(c.repo, pr)) !== tested) return;
+        const body = yield* gh.prBody(c.repo, pr.number);
+        const carried = Closing.bodyClosingCommitIssues(body, messages, c.repo.toString());
+        if (Option.isSome(carried)) yield* gh.setBody(c.repo, pr.number, carried.value);
+      }).pipe((carried) =>
+        bestEffort(carried, undefined, "could not name the issues its commits close"),
+      );
+    }
+  });
+
+/**
+ * Asks GitHub for the merge whose intent the last step committed, once the PR is seen again just
+ * before: a wait, as for a rate limit, may have let its label go, or a hold come.
+ */
+const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const phase = c.job.phase;
+    const merge = Option.getOrUndefined(c.lane.merging);
+    if (phase.kind !== "Merging" || merge === undefined) {
+      return yield* new QueueFailed({ reason: "a merge without its intent" });
+    }
+    const screened = yield* preMerge(c);
+    if (Result.isFailure(screened)) return screened.failure;
+    const method = yield* mergeMethod(
+      c.repo,
+      c.trunk,
+      c.run.snap.mergeMethod,
+      c.run.snap.mergeMethods,
+    );
+    const asked = { ...merge, head: phase.head };
+    const first = yield* askMerge(c.repo, c.trunk, c.settings, c.lane, asked, method, c.p);
+    const answered = yield* mergeAnswered(
+      c.repo,
+      c.trunk,
+      c.settings,
+      c.lane,
+      asked,
+      first,
+      method,
+      false,
+      c.p,
+    );
+    return yield* mergeOutcome(c, answered, c.p.now);
+  });
+
+/**
+ * What the job decides before it asks for its merge: the unit as GitHub shows it now (`screen`,
+ * which ends the job as the PR's state calls for), its branches where the tested heads are, and
+ * no hold. The unit, or the step that ended the job. The ask itself passes `mayMerge` too.
+ */
+const preMerge = (c: Ctx): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const screened = yield* screen(c);
+    if (Result.isFailure(screened)) return screened;
+    const now = screened.success;
+    // The head moved since the intent, as the refs show it, not the PR, which lags: no merge of
+    // what was not tested, and the job goes back to its rebase, as a head move does anywhere in
+    // it. The Rust asked GitHub, which refused, and ejected the PR: this differs on purpose.
+    const branch = yield* branchHeads(c.repo, now.layers);
+    if (branch.join("\n") !== c.run.heads.join("\n")) {
+      recordAll(c.p, unitPrs(now), "head-moved", "the PR branch was pushed to");
+      c.lane = { ...c.lane, merging: Option.none() };
+      c.p.saveLane(c.trunk, c.lane);
+      c.run = { ...c.run, heads: yield* branchHeads(c.repo, now.layers) };
+      return Result.fail(yield* step(c, Option.some(now), { kind: "HeadMoved" }));
+    }
+    const held = yield* holdsBeforeMerge(c, now);
+    if (Option.isSome(held)) return Result.fail(held.value);
+    return Result.succeed(now);
+  });
+
+const mergeOutcome = (
+  c: Ctx,
+  answered: Merging,
+  since: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    switch (answered.kind) {
+      case "merged":
+        return yield* finish(c, Option.none(), { kind: "merged", sha: answered.sha });
+      case "screened":
+        // The PR changed between the job's screening and the ask: GitHub was not asked. The
+        // intent goes, and the job's next step screens the PR again and acts on what it finds.
+        recordAll(
+          c.p,
+          c.run.unit.layers.map((l) => l.number),
+          "merge-withheld",
+          answered.why,
+        );
+        c.lane = { ...c.lane, merging: Option.none() };
+        c.p.saveLane(c.trunk, c.lane);
+        return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL));
+      case "pending":
+        return save(
+          c,
+          {
+            waiting: {
+              kind: "mergeStatus",
+              uuid: answered.uuid,
+              method: answered.method,
+              retried: answered.retried,
+              since,
+            },
+          },
+          c.p.now + ms(MERGE_STATUS_POLL),
+        );
+      case "rejected": {
+        const r = answered.reason;
+        const prs = c.run.unit.layers.map((l) => l.number);
+        c.lane = { ...c.lane, merging: Option.none() };
+        c.p.saveLane(c.trunk, c.lane);
+        const asIs = c.run.asIs;
+        c.run = { ...c.run, asIs: false };
+        // What GitHub refused was the head the rebase skipped.
+        if (asIs) {
+          recordAll(c.p, prs, "base-moved", r);
+          return yield* step(c, Option.none(), { kind: "BaseMoved" });
+        }
+        // A second run of the head's workflows, not listed when its checks passed, makes GitHub
+        // expect them again: it waits for it, a wait a webhook cuts short.
+        if (yield* checksRunning(c)) {
+          recordAll(c.p, prs, "checks-restarted", r);
+          return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
+        }
+        return yield* step(c, Option.none(), { kind: "MergeRejected", reason: r });
+      }
+    }
+  });
+
+/** Rust's `checks_running`. */
+const checksRunning = (c: Ctx): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const required = (yield* gh.branchRules(c.repo, c.trunk)).checks;
+    for (const head of c.run.heads) {
+      if (Checks.rerunning(yield* gh.checkListing(c.repo, head), required)) return true;
+    }
+    return false;
+  });
+
 /**
  * `job.step(event)`, and what the Rust's loop does with the transition. `after` is how long the
  * next pass waits: none, as the Rust loops on at once, but for a wait the Rust made before, which
@@ -2122,8 +2626,6 @@ const keepCheckListings = (
 /** What MergeLoop cannot yet do, for a feature this port has yet to bring. */
 const cannotYet = (feature: string): string => {
   switch (feature) {
-    case "merges":
-      return "merge a PR";
     case "fixes":
       return "fix a PR's failed checks with its agent";
     case "reruns":
@@ -2134,6 +2636,61 @@ const cannotYet = (feature: string): string => {
       return `do this (${feature})`;
   }
 };
+
+/** A `resume` run: the pending merge of `resume_merge`, polled until GitHub finishes it. */
+const resumeStep = (
+  repo: RepoName,
+  trunk: string,
+  run: ResumeRun,
+  p: Pending,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const settings = decodeSettings(run.settings);
+    const merge = decodeMerge(run.merge);
+    yield* handles(yield* mergeKind(repo, yield* p.loadLane(trunk), merge, []), "a merge's poll");
+    const bound = p.now - run.since >= ms(MERGE_PENDING_FOR);
+    // Past the bound it may have landed as the bound passed: that is a merge, not a failure.
+    const landed = bound ? yield* gh.mergedAs(repo, merge.top, merge.head) : Option.none();
+    if (bound && Option.isNone(landed)) {
+      return yield* new MergeTimedOut({ top: merge.top });
+    }
+    const answered = Option.isSome(landed)
+      ? ({ kind: "merged", sha: landed.value } as const)
+      : yield* mergeAnswered(
+          repo,
+          trunk,
+          settings,
+          yield* p.loadLane(trunk),
+          merge,
+          yield* gh.mergeStatus(repo, merge.top, merge.head, run.uuid),
+          run.method,
+          run.retried,
+          p,
+        );
+    if (answered.kind === "pending") {
+      p.saveRun(trunk, {
+        ...run,
+        uuid: answered.uuid,
+        method: answered.method,
+        retried: answered.retried,
+      });
+      p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
+      return "continue" as const;
+    }
+    let lane: Lane.Lane = { ...(yield* p.loadLane(trunk)), merging: Option.none() };
+    if (answered.kind === "merged") {
+      const summaries = new Map<PrNumber, Lane.PrSummary>();
+      yield* entrySummaries(lane.entries, summaries);
+      lane = Lane.remove(lane, merge.number);
+      yield* merged(repo, p, summaries, trunk, settings, merge.prs, answered.sha);
+      p.clearFailing(trunk, merge.number);
+    }
+    p.saveLane(trunk, lane);
+    p.deleteRun(trunk);
+    p.arm(TICK, p.now);
+    return "finished" as const;
+  });
 
 /**
  * What a failed lane step leaves, as the Rust's `tick_lane` does with a failed job: within
@@ -2158,9 +2715,27 @@ export const laneFailed = (
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
+    // A unit of a kind this layer does not handle: its run goes, nothing written to GitHub, and
+    // the tick refuses the unit again. A merge it left pending stays in the lane, never resumed.
+    if (error._tag === "NotPorted" && (error.feature === "stacks" || error.feature === "forks")) {
+      p.deleteRun(trunk);
+      p.arm(TICK, p.now + poll);
+      return true;
+    }
     if (run.kind === "resume") {
-      // rewrite/ts-queue-09-merge replaces this.
-      return yield* Effect.die(new Error("not ported yet: a merge to resume"));
+      // Its merge is asked for no more: it is polled again, until GitHub answers at
+      // `MERGE_PENDING_FOR` that it has not landed. Then the run goes, the failure counts toward
+      // the PR's ejection, and the lane's tick sees the merge through as Rust's `resume_merge`.
+      // Any other failure, a 502 at the bound among them, keeps the intent.
+      if (error._tag !== "MergeTimedOut") p.arm(laneKey(trunk), p.now + poll);
+      else {
+        p.noteFailing(trunk, decodeMerge(run.merge).number);
+        const lane = yield* p.loadLane(trunk);
+        p.saveLane(trunk, { ...lane, merging: Option.none() });
+        p.deleteRun(trunk);
+        p.arm(TICK, p.now + poll);
+      }
+      return true;
     }
     // An ejection GitHub failed is tried again as one at the next poll.
     if (run.waiting.kind === "eject" && error._tag !== "NotPorted") {
@@ -2174,21 +2749,41 @@ export const laneFailed = (
         agentUnavailable: null,
       } satisfies JobResult);
     }
-    // What this layer has yet to port ends the job at once; it is never run again as a failure
-    // of GitHub's would be. A unit of a kind it does not handle keeps what GitHub shows, nothing
-    // written, and the tick refuses it again. A step it has yet to port ejects the PR, saying so.
+    // A step this layer has yet to port ejects the PR at once, saying so: it is never run again
+    // as a failure of GitHub's would be.
     if (error._tag === "NotPorted") {
-      if (error.feature === "stacks" || error.feature === "forks") {
-        p.deleteRun(trunk);
-        p.arm(TICK, p.now + poll);
-        return true;
-      }
       const reason: Job.EjectReason = { kind: "NotPorted", what: cannotYet(error.feature) };
       p.saveRun(trunk, { ...run, waiting: { kind: "eject", reason: encodeReason(reason) } });
       p.arm(laneKey(trunk), p.now);
       return false;
     }
     const number = run.unit.number;
+    // A merge GitHub has pending is seen through by its uuid, never asked for again, until GitHub
+    // answers at `MERGE_PENDING_FOR` that it has not landed: then its intent goes, and the job
+    // fails as any other.
+    const lane = yield* p.loadLane(trunk);
+    const merge = Option.getOrUndefined(lane.merging);
+    if (
+      run.waiting.kind === "mergeStatus" &&
+      merge !== undefined &&
+      error._tag === "MergeTimedOut"
+    ) {
+      p.saveLane(trunk, { ...lane, merging: Option.none() });
+    } else if (run.waiting.kind === "mergeStatus" && merge !== undefined) {
+      const resume: ResumeRun = {
+        kind: "resume",
+        merge: encodeMerge(merge),
+        uuid: run.waiting.uuid,
+        method: run.waiting.method,
+        retried: run.waiting.retried,
+        since: run.waiting.since,
+        settings: run.settings,
+      };
+      p.noteFailing(trunk, number);
+      p.saveRun(trunk, resume);
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
     const since = Option.getOrElse(
       yield* (yield* QueueStore).failingSince(trunk, number),
       () => p.now,

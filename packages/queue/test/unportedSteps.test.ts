@@ -19,10 +19,20 @@ const ticks = (run: Run, n: number) =>
     }
   });
 
-/** The steps not yet ported here, each with how a PR comes to it and what its comment says. */
+/**
+ * The steps not yet ported here, each with how a PR comes to it and what its comment says. A
+ * recheck follows only a fix its agent gave up on, so none comes before fixes do.
+ */
 const STEPS: ReadonlyArray<[string, (s: State) => void, string]> = [
-  // rewrite/ts-queue-09-merge takes this out.
-  ["Merge", () => {}, "merge a PR"],
+  ["Fixes", (s) => s.checks.set("ci", "Failed"), "fix a PR's failed checks with its agent"],
+  [
+    "Reruns",
+    (s) => {
+      s.checks.set("ci", "Failed");
+      s.actions = true;
+    },
+    "run a PR's failed jobs again",
+  ],
 ];
 
 describe("a step not yet ported", () => {

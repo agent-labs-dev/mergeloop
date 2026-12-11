@@ -42,10 +42,10 @@ const NUMBER = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
  * Whether serde_json would lex `json`: it reads every token before any is dropped or converted,
  * which JSON.parse does first. So, over the text itself, in one pass: no lone surrogate in any
  * string, escaped or raw, key or value, kept or overwritten by a later duplicate key; no number
- * outside a double's range; no nesting past `DEPTH_MAX`, which is `"deep"`. What is not JSON at
- * all is left to JSON.parse.
+ * outside a double's range; no nesting past `DEPTH_MAX`. What is not JSON at all is left to
+ * JSON.parse.
  */
-const lexes = (json: string): boolean | "deep" => {
+const lexes = (json: string): boolean => {
   if (!json.isWellFormed()) return false;
   let depth = 0;
   for (let i = 0; i < json.length; i++) {
@@ -79,7 +79,7 @@ const lexes = (json: string): boolean | "deep" => {
       if (token === undefined || !Number.isFinite(Number(token))) return false;
       i += token.length - 1;
     } else if (c === "{" || c === "[") {
-      if (++depth > DEPTH_MAX) return "deep";
+      if (++depth > DEPTH_MAX) return false;
     } else if (c === "}" || c === "]") depth--;
   }
   return true;
@@ -92,13 +92,12 @@ const FLOAT = Symbol("float");
 type NoValue = "not JSON" | "refused";
 
 /**
- * `json` as serde_json reads it, each string made keepable and cut to `STRING_MAX`: what it
- * would not lex is refused, and a number with a fraction or an exponent, or `-0`, is a float.
- * Nesting past `DEPTH_MAX` is refused unread, so JSON.parse never meets it.
+ * `json`, nested no deeper than `DEPTH_MAX`, as serde_json reads it, each string made keepable
+ * and cut to `STRING_MAX`: what it would not lex is refused, and a number with a fraction or an
+ * exponent, or `-0`, is a float. Only what JSON.parse calls a syntax error is not JSON.
  */
 const parse = (json: string): Result.Result<unknown, NoValue> => {
   const lexed = lexes(json);
-  if (lexed === "deep") return Result.fail("refused");
   let value: unknown;
   try {
     value = JSON.parse(json, (_key, v, context?: { source?: string }) => {
@@ -109,18 +108,20 @@ const parse = (json: string): Result.Result<unknown, NoValue> => {
       }
       return v;
     });
-  } catch {
-    return Result.fail("not JSON");
+  } catch (e) {
+    return Result.fail(e instanceof SyntaxError ? "not JSON" : "refused");
   }
   return lexed ? Result.succeed(value) : Result.fail("refused");
 };
 
 /**
  * Where the brackets that open at `start` close, read past strings: `end` just past the close,
- * or -1 when they never do. `reached` is how far it read.
+ * or -1 when they never do. `reached` is how far it read, and `deep` whether they nest past
+ * `DEPTH_MAX` on the way.
  */
-const closing = (s: string, start: number): { end: number; reached: number } => {
+const closing = (s: string, start: number): { end: number; reached: number; deep: boolean } => {
   let depth = 0;
+  let deep = false;
   let inString = false;
   for (let i = start; i < s.length; i++) {
     const c = s[i];
@@ -128,10 +129,13 @@ const closing = (s: string, start: number): { end: number; reached: number } => 
       if (c === "\\") i++;
       else if (c === '"') inString = false;
     } else if (c === '"') inString = true;
-    else if (c === "{" || c === "[") depth++;
-    else if ((c === "}" || c === "]") && --depth === 0) return { end: i + 1, reached: i + 1 };
+    else if (c === "{" || c === "[") {
+      if (++depth > DEPTH_MAX) deep = true;
+    } else if ((c === "}" || c === "]") && --depth === 0) {
+      return { end: i + 1, reached: i + 1, deep };
+    }
   }
-  return { end: -1, reached: s.length };
+  return { end: -1, reached: s.length, deep };
 };
 
 /**
@@ -139,7 +143,7 @@ const closing = (s: string, start: number): { end: number; reached: number } => 
  * it: none when there is none, or more than one. A well-formed object ends where its brackets
  * close, so each `{` is tried there. A span that is not JSON is prose, and is tried again from
  * the next `{`; an object serde_json refuses is passed over whole, so nothing inside it is read
- * in its place. Lexing and parsing a span cost no more than finding its close, which is what is counted: past
+ * in its place, and one nested past `DEPTH_MAX` is refused unread, whatever else it holds. Lexing and parsing a span cost no more than finding its close, which is what is counted: past
  * `4 × length` characters, it gives up, so a hostile answer cannot make it quadratic.
  */
 const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> => {
@@ -147,9 +151,14 @@ const theOne = <A>(schema: Schema.Decoder<A>, text: string): Option.Option<A> =>
   const found: Array<A> = [];
   for (let i = text.indexOf("{"); i >= 0 && found.length < 2; ) {
     if (budget <= 0) return Option.none();
-    const { end, reached } = closing(text, i);
+    const { end, reached, deep } = closing(text, i);
     budget -= reached - i;
-    const value = end < 0 ? Result.fail<NoValue>("not JSON") : parse(text.slice(i, end));
+    const value =
+      end < 0
+        ? Result.fail<NoValue>("not JSON")
+        : deep
+          ? Result.fail<NoValue>("refused")
+          : parse(text.slice(i, end));
     if (Result.isFailure(value)) {
       i = text.indexOf("{", value.failure === "refused" ? end : i + 1);
       continue;

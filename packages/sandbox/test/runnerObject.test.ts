@@ -151,6 +151,10 @@ const world =
           return { _tag: "LeaseAcquired", attempt: c.attempt };
         case "ReadPr":
           return { _tag: "PrRead", attempt: c.attempt, pr };
+        case "StartContainer":
+          return { _tag: "ContainerStarted", attempt: c.attempt, run: c.run };
+        case "DestroyRuns":
+          return { _tag: "RunsDestroyed", attempt: c.attempt, run: c.run };
         case "CheckContainer":
           return {
             _tag: "ContainerStatus",
@@ -463,6 +467,35 @@ describe("the runner's object", () => {
       expect(m.s.job?.phase).toMatchObject({
         result: { _tag: "Failure", failure: "MoveUnknown" },
       });
+    }),
+  );
+
+  it.effect("sends no start the record of its sending made no longer the job's", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const ran: Parameters<typeof world>[0] = [];
+      // The first instance records the start and is evicted as it sends it.
+      const evicted = yield* Deferred.make<void>();
+      const first = m.build((c, s) =>
+        c._tag === "StartContainer"
+          ? Effect.andThen(Deferred.await(evicted), Effect.die("evicted"))
+          : world([])(c, s),
+      );
+      const one = yield* O.serve(first.storage, first.alarm, first.world);
+      yield* Effect.forkChild(one.start(request(), "d1"));
+      for (let i = 0; i < 80 && (m.s.job?.phase as { starts?: number })?.starts !== 1; i++)
+        yield* Effect.yieldNow;
+      expect(m.s.job?.phase).toMatchObject({ _tag: "Running", starts: 1 });
+      yield* Deferred.succeed(evicted, undefined);
+      // Rebuilt past the boot deadline, the start it still owes is recorded, and that ends the
+      // boot: it is not sent.
+      yield* TestClock.adjust(R.BOOT_MS);
+      const second = m.build(world(ran));
+      const two = yield* O.serve(second.storage, second.alarm, second.world);
+      yield* fire(m, two);
+      expect(ran.map((r) => r.command._tag)).not.toContain("StartContainer");
+      // Two sends recorded, one made: it destroys before it believes the run stopped.
+      expect(ran.map((r) => r.command._tag)).toContain("DestroyRuns");
     }),
   );
 

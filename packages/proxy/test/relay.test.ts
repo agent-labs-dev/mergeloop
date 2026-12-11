@@ -91,7 +91,8 @@ const call = (
   ledger: Ledger,
   abort = () => {},
   endedByJob = () => false,
-): Call => ({ api, grant, token: TOKEN, ledger, abort, endedByJob });
+  writes: Call["writes"] = "none",
+): Call => ({ api, grant, token: TOKEN, ledger, abort, endedByJob, writes });
 
 const json = (b: Uint8Array): Json => {
   const r = parse(b);
@@ -155,7 +156,7 @@ const expected = (api: Api, grant: Grant, c: Captured): number => {
   if (api === "messages") {
     const start = dataOf(c, "message_start") as { message: { usage: Json } };
     const delta = dataOf(c, "message_delta") as { usage: Json };
-    return settle(grant, messagesUsage(start.message.usage, delta.usage));
+    return settle(grant, messagesUsage("none", start.message.usage, delta.usage));
   }
   const done = dataOf(c, "response.completed") as { response: { usage: Json } };
   return settle(grant, responsesUsage(done.response.usage));
@@ -462,7 +463,7 @@ describe("a cut", () => {
       ),
     );
     expect(state.settled).toBe(
-      settle(anthropic, messagesUsage(start.message.usage, { output_tokens: 40 })),
+      settle(anthropic, messagesUsage("none", start.message.usage, { output_tokens: 40 })),
     );
   });
 
@@ -967,7 +968,7 @@ describe("the usage", () => {
     expect(state.settled).toBe(
       settle(
         anthropic,
-        messagesUsage(start.message.usage, { ...delta.usage, output_tokens: 50_000 }),
+        messagesUsage("none", start.message.usage, { ...delta.usage, output_tokens: 50_000 }),
       ),
     );
     state.commit();
@@ -1618,5 +1619,60 @@ describe("a tool's input is read as its CLI joins it: per block (review 5, G2)",
         input(`${KEY.slice(half)}"}`),
       ]),
     ).toBe("error");
+  });
+});
+
+describe("a cache write named by no TTL is priced as the call's own reservation read it", () => {
+  it("a short-TTL request whose stream names no TTL settles within its reservation", async () => {
+    const body = {
+      model: anthropic.model,
+      max_tokens: 1,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "x".repeat(10_000), cache_control: { type: "ephemeral" } },
+          ],
+        },
+      ],
+    };
+    const reservation = reserve(
+      "messages",
+      anthropic,
+      body as Json,
+      text(JSON.stringify(body)).length,
+    );
+    expect(reservation.writes).toBe("short");
+    // Every input token a cache write, its TTL named nowhere.
+    const start = {
+      input_tokens: 0,
+      cache_creation_input_tokens: reservation.inputTokens,
+      output_tokens: 0,
+    };
+    const stream = [
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: start } })}`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", usage: { output_tokens: reservation.outputTokens } })}`,
+      'event: message_stop\ndata: {"type":"message_stop"}',
+    ].join("\n\n");
+    const { state, ledger } = record(false, reservation.amount);
+    const res = await relay(
+      call(
+        "messages",
+        anthropic,
+        ledger,
+        () => {},
+        () => false,
+        reservation.writes,
+      ),
+      unkind({ status: 200, headers: {}, bytes: text(`${stream}\n\n`) }).response,
+    );
+    await drain(res);
+    expect(state.settled).toBeLessThanOrEqual(reservation.amount + 1e-12);
+    // At the long TTL's price it would not fit: which TTL is read is what this test shows.
+    const long = settle(
+      anthropic,
+      messagesUsage("long", start, { output_tokens: reservation.outputTokens }),
+    );
+    expect(long).toBeGreaterThan(reservation.amount);
   });
 });

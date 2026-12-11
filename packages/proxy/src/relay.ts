@@ -39,7 +39,7 @@
 import * as Redacted from "effect/Redacted";
 import type { Api, Grant } from "./grant.ts";
 import { type Json, parse } from "./json.ts";
-import { messagesUsage, responsesUsage, settle } from "./meter.ts";
+import { messagesUsage, type Reservation, responsesUsage, settle } from "./meter.ts";
 import {
   MAX_ERROR,
   reduceError,
@@ -76,6 +76,11 @@ export interface Call {
   readonly abort: () => void;
   /** Whether the proxy ended the call itself, for the job's end or its deadline. */
   readonly endedByJob: () => boolean;
+  /**
+   * The cache writes this call's reservation read from its request (`reserve`): what a cache write
+   * its stream names by no TTL is priced at (`messagesUsage`).
+   */
+  readonly writes: Reservation["writes"];
 }
 
 /** Everything that must never reach the CLI. */
@@ -124,7 +129,7 @@ const cost = (
     const output = deltas.some((d) => counts(d, "output_tokens"));
     const input = [start, ...deltas].some((d) => counts(d ?? null, "input_tokens"));
     return output && input
-      ? settle(call.grant, messagesUsage(start ?? null, ...deltas))
+      ? settle(call.grant, messagesUsage(call.writes, start ?? null, ...deltas))
       : undefined;
   }
   const final = usages.at(-1);

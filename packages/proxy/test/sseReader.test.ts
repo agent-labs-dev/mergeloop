@@ -23,7 +23,15 @@ const grant: Grant = {
 };
 const call = (api: Api): Call => {
   const ledger: Ledger = { settle: async () => {}, cut: async () => {}, answered: async () => {} };
-  return { api, grant, token: TOKEN, ledger, abort: () => {}, endedByJob: () => false };
+  return {
+    api,
+    grant,
+    token: TOKEN,
+    ledger,
+    abort: () => {},
+    endedByJob: () => false,
+    writes: "none",
+  };
 };
 
 const ENDINGS = { LF: "\n", CRLF: "\r\n", CR: "\r", "CR within a line": "\r" } as const;

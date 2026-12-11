@@ -28,6 +28,7 @@ const callOf = (api: Api): Call => {
     ledger,
     abort: () => {},
     endedByJob: () => false,
+    writes: "none",
   };
 };
 

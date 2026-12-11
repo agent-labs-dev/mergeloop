@@ -63,6 +63,40 @@ interface Recorded {
 }
 
 /**
+ * A step as the queue's `Pending` keeps the gate's writes: each filed under its PR, a later
+ * decision for the PR discarding what an earlier one filed. `take` hands over what stands.
+ */
+const fakeStep = () => {
+  const current = new Map<number, string>();
+  let rows: Array<{ pr: number; write: Effect.Effect<void, Store.StoreError> }> = [];
+  let events: Array<Recorded> = [];
+  const step = {
+    decide: (n: PrNumber, key: string) => {
+      if (current.get(n) === key) return false;
+      current.set(n, key);
+      rows = rows.filter((r) => r.pr !== n);
+      events = events.filter((e) => e.pr !== n);
+      return true;
+    },
+    record: (n: PrNumber, kind: string, message: string) =>
+      void events.push({ pr: n, kind, message }),
+    writeRows: (n: PrNumber, write: Effect.Effect<void, Store.StoreError>) =>
+      void rows.push({ pr: n, write }),
+    decided: new Map<string, unknown>(),
+  };
+  return {
+    step,
+    take: () => {
+      const made = { rows: rows.map((r) => r.write), events };
+      rows = [];
+      events = [];
+      return made;
+    },
+  };
+};
+type FakeStep = ReturnType<typeof fakeStep>;
+
+/**
  * The gate asked of `heads`, as a step would ask it: what it wrote is committed after it answers,
  * unless `commit` is false, as for a step that failed.
  */
@@ -73,13 +107,12 @@ const hold = (
     review?: ReviewSettings.ReviewSettings;
     trunk?: string;
     commit?: boolean;
-    /** The step's memo, shared by asks of one step. */
-    decided?: Map<string, unknown>;
+    /** The step, shared by asks of one step. */
+    decided?: FakeStep;
   } = {},
 ) =>
   Effect.gen(function* () {
-    const events: Array<Recorded> = [];
-    const writes: Array<Effect.Effect<void, Store.StoreError>> = [];
+    const fs = options.decided ?? fakeStep();
     const decided = yield* reviewHold({
       repo: REPO,
       trunk: options.trunk ?? "main",
@@ -87,14 +120,11 @@ const hold = (
       stacked: options.stacked ?? false,
       heads: heads.map(([n, h, u]) => [pr(n), h, u] as const),
       now: NOW,
-      step: {
-        record: (n, kind, message) => void events.push({ pr: n, kind, message }),
-        writeRows: (w) => void writes.push(w),
-        decided: options.decided ?? new Map(),
-      },
+      step: fs.step,
     });
-    if (options.commit ?? true) for (const w of writes) yield* w;
-    return { ...decided, events: options.commit === false ? [] : events, writes: writes.length };
+    const { rows, events } = fs.take();
+    if (options.commit ?? true) for (const w of rows) yield* w;
+    return { ...decided, events: options.commit === false ? [] : events, writes: rows.length };
   });
 
 const decodeJudged = Schema.decodeUnknownSync(Review.Judged);
@@ -737,7 +767,7 @@ describe("the review gate", () => {
       { diffIds: { "main..h2": "d1" }, calls },
       Effect.gen(function* () {
         yield* reviewed(1, "h1", "approved", Option.some("d1"));
-        const decided = new Map<string, unknown>();
+        const decided = fakeStep();
         const first = yield* hold([[1, "h2", 0]], { decided, commit: false });
         const second = yield* hold([[1, "h2", 0]], { decided, commit: false });
         expect(first.hold).toEqual(Option.none());
@@ -803,7 +833,7 @@ describe("the review gate", () => {
       {},
       Effect.gen(function* () {
         yield* reviewed(1, "h1", "approved");
-        const decided = new Map<string, unknown>();
+        const decided = fakeStep();
         const first = yield* hold([[1, "h1", 0]], { decided });
         const second = yield* hold([[1, "h2", 0]], { decided });
         expect(first.hold).toEqual(Option.none());
@@ -820,7 +850,7 @@ describe("the review gate", () => {
         yield* reviewed(1, "h1", "approved");
         yield* reviewed(1, "g1", "approved");
         yield* reviewed(2, "h0", "approved", Option.some("d2"));
-        const decided = new Map<string, unknown>();
+        const decided = fakeStep();
         const first = yield* hold(
           [
             [1, "h1", 0],
@@ -849,7 +879,7 @@ describe("the review gate", () => {
       {},
       Effect.gen(function* () {
         yield* reviewed(1, "h", "approved");
-        const decided = new Map<string, unknown>();
+        const decided = fakeStep();
         const first = yield* hold([[1, "h", 0]], { decided });
         const second = yield* hold([[2, "h", 0]], { decided });
         expect(first.hold).toEqual(Option.none());
@@ -890,6 +920,119 @@ describe("the review gate", () => {
         yield* reviewed(1, "a3", "changes");
         const d = yield* hold([[1, "a2", 0]]);
         expect([d.hold, d.started, d.writes, d.events]).toEqual([Option.none(), false, 0, []]);
+      }),
+    ),
+  );
+
+  // A stack's upper layer carried an approval in one ask of a step; the layer below moves before
+  // the next ask of that step, and the layer's changes are another diff now: the step commits the
+  // review that starts, and nothing of the carry it superseded. F5-519-1.
+  it.effect("commitsNothingOfACarryALaterAskOfTheStepSuperseded", () =>
+    run(
+      { diffIds: { "h1..h2": "d2", "g1..h2": "d-other" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(1, "g1", "approved");
+        yield* reviewed(2, "h0", "approved", Option.some("d2"));
+        const fs = fakeStep();
+        const ask = (below: string) =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: on,
+            stacked: true,
+            heads: [
+              [pr(1), below, 0],
+              [pr(2), "h2", 0],
+            ],
+            now: NOW,
+            step: fs.step,
+          });
+        expect((yield* ask("h1")).hold).toEqual(Option.none());
+        expect((yield* ask("g1")).hold).toEqual(
+          Option.some({ kind: "layer", number: 2, hold: { kind: "reviewing" } }),
+        );
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
+        expect([latest.headSha, latest.status, latest.diffId]).toEqual([
+          "h2",
+          "pending",
+          Option.some("d-other"),
+        ]);
+        expect(events.map((e) => e.kind)).not.toContain("review-carried");
+      }),
+    ),
+  );
+
+  // Back at a head whose own review asked for changes: it holds as that review does, and nothing
+  // is written, told or read of GitHub for it.
+  it.effect("holdsAHeadThePrCameBackToAsItsOwnReviewDoes", () => {
+    const calls: Array<string> = [];
+    return run(
+      { calls },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes");
+        yield* reviewed(1, "h2", "approved");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+        expect([d.started, d.writes, d.events]).toEqual([false, 0, []]);
+        expect(calls).toEqual([]);
+      }),
+    );
+  });
+
+  // Back at an approved head with approved commits under it: what was approved after is not
+  // read, nor told as "review-since"; no GitHub call is made for it.
+  it.effect("readsNothingOfGitHubForAHeadWithItsOwnReview", () => {
+    const calls: Array<string> = [];
+    return run(
+      {
+        calls,
+        diffIds: { "main..a2": "d2", "main..a1": "d1" },
+        commits: { "main..a1": ["c1", "a1"], "main..a2": ["c1", "a1", "a2"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a2", "approved", Option.some("d2"));
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "a2", 0]]);
+        expect([d.hold, d.started, d.writes, d.events]).toEqual([Option.none(), false, 0, []]);
+        expect(calls).toEqual([]);
+      }),
+    );
+  });
+
+  // The layer below moves and moves back within one step: the step commits the carry of the last
+  // decision, and nothing of the review the one between would have started.
+  it.effect("commitsTheDecisionAStepCameBackTo", () =>
+    run(
+      { diffIds: { "h1..h2": "d2", "g1..h2": "d-other" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(1, "g1", "approved");
+        yield* reviewed(2, "h0", "approved", Option.some("d2"));
+        const fs = fakeStep();
+        const ask = (below: string) =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: on,
+            stacked: true,
+            heads: [
+              [pr(1), below, 0],
+              [pr(2), "h2", 0],
+            ],
+            now: NOW,
+            step: fs.step,
+          });
+        yield* ask("h1");
+        yield* ask("g1");
+        expect((yield* ask("h1")).hold).toEqual(Option.none());
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
+        expect([latest.headSha, latest.status]).toEqual(["h2", "approved"]);
+        expect(events.filter((e) => e.pr === 2).map((e) => e.kind)).toEqual(["review-carried"]);
       }),
     ),
   );

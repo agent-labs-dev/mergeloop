@@ -1,0 +1,106 @@
+// A merge GitHub refuses for a required check it says it still expects, while the PR's heads are
+// those the job tested and the check reads passed on them: GitHub has yet to catch up with its own
+// checks, as after a rerun that passed. The job asks again, a bounded number of times for those
+// heads, counted; once the count is spent, or the read shows the check not passed, it ejects.
+// Differs from the Rust on purpose, which ejected at the first refusal.
+import { describe, expect, it } from "@effect/vitest";
+import { Loop, Queue } from "@mergeloop/queue";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import { Fake } from "./support/FakeGitHub.ts";
+import { type Env, Run } from "./support/Run.ts";
+
+const MIN = 60_000;
+const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
+
+/** A PR whose required check passes, and a GitHub that says it expects that check `times`. */
+const refusing = (times: number, check: "passed" | "failed" | "pushed" = "passed") => {
+  const run = Run.new(
+    new Fake((s) => {
+      s.required = ["ci"];
+      s.addPr(1);
+    }),
+  );
+  let refused = 0;
+  const merge = run.gh.mergeNow.bind(run.gh);
+  run.gh.mergeNow = (number, sha, method) => {
+    if (refused < times) {
+      refused += 1;
+      if (check === "failed") run.gh.state.checksOn.set(sha, new Map([["ci", "Failed"]]));
+      if (check === "pushed") {
+        // The author pushes as GitHub refuses: the heads are not those the job tested.
+        run.gh.state.push(1, "pr-1-author");
+        run.gh.state.checksOn.set("pr-1-author", new Map([["ci", "Passed"]]));
+      }
+      return { kind: "rejected", reason: 'Required status check "ci" is expected.' };
+    }
+    return merge(number, sha, method);
+  };
+  return { run, refused: () => refused };
+};
+
+const drive = (run: Run) =>
+  Effect.gen(function* () {
+    const start = yield* Clock.currentTimeMillis;
+    yield* Effect.flatMap(Queue, (q) => q.wake);
+    yield* run.alarms(
+      Effect.map(Clock.currentTimeMillis, (t) => t >= start + 30 * MIN),
+      2_000,
+    );
+  });
+
+describe("a merge refused for a required check that passed", () => {
+  // Differs from the Rust on purpose: the Rust ejected the PR at the first refusal.
+  it.effect("asksAgainAndMergesWhenTheCheckPassedOnTheSameHeads", () => {
+    const { run, refused } = refusing(Loop.CHECK_REFUSALS);
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* drive(run);
+        expect(refused()).toBe(Loop.CHECK_REFUSALS);
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        expect((yield* run.kinds(1)).filter((k) => k === "merge-refused")).toHaveLength(
+          Loop.CHECK_REFUSALS,
+        );
+      }),
+    );
+  });
+
+  it.effect("ejectsOnceTheCountForTheHeadsIsSpent", () => {
+    const { run, refused } = refusing(Loop.CHECK_REFUSALS + 5);
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* drive(run);
+        expect(refused()).toBe(Loop.CHECK_REFUSALS + 1);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toContain("ejected");
+      }),
+    );
+  });
+
+  it.effect("ejectsWhenTheReadShowsTheCheckNotPassed", () => {
+    const { run, refused } = refusing(1, "failed");
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* drive(run);
+        expect(refused()).toBe(1);
+        expect(yield* run.kinds(1)).not.toContain("merge-refused");
+      }),
+    );
+  });
+
+  it.effect("ejectsWhenTheHeadsAreNotThoseItTested", () => {
+    const { run, refused } = refusing(1, "pushed");
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* drive(run);
+        expect(refused()).toBe(1);
+        expect(yield* run.kinds(1)).not.toContain("merge-refused");
+      }),
+    );
+  });
+});

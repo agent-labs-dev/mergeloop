@@ -289,6 +289,19 @@ describe("the Worker's wiring", () => {
     expect(queue(true, {})).toBe("true");
   });
 
+  it("binds the test's fakes only into a dev stack, never a deploy, whatever its deployer set", () => {
+    const seams = (dev: boolean, env: Record<string, string>) => {
+      const b = run(bindingsForStack(dev), env);
+      if (Result.isFailure(b)) throw new Error(String(b.failure));
+      return b.success.MERGELOOP_DEV_SEAMS;
+    };
+    const given = { MERGELOOP_DEV_SEAMS: "http://127.0.0.1:9/" };
+    const deploy = { MERGELOOP_PUBLIC_URL: "https://mergeloop.ai", MERGELOOP_SECRET_KEY: KEY };
+    expect(seams(false, { ...deploy, ...given })).toBe("");
+    expect(seams(true, given)).toBe("http://127.0.0.1:9/");
+    expect(seams(true, {})).toBe("");
+  });
+
   it("reads its bindings running with dev as the plan bound it: a dev stack's pass, a deploy's are held", () => {
     const devStack = {
       MERGELOOP_DEV_ROUTES: "true",

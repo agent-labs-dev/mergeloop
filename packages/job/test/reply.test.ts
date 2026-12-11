@@ -8,6 +8,7 @@ import { ReviewOutput } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Json from "../src/json.ts";
 import * as Reply from "../src/reply.ts";
 
 const fixture = (name: string) =>
@@ -209,6 +210,47 @@ describe("parseReview", () => {
       '{"findings": [{"file": "a.gz", "line": 1, "finding": "reads \\u0000\\u001f"}]}',
     );
     expect(Result.getOrThrow(found).findings[0]?.finding).toBe("reads \uFFFD\u001f");
+  });
+});
+
+describe("what reads an agent's reply", () => {
+  // Following the data, not the source's text: every one of these is a reply the platform's
+  // parser takes (and so `JSON.parse` under any spelling, `Schema.fromJsonString`, a Response's
+  // `json()`), and serde_json does not. Each is refused only if the reply reaches nothing but the
+  // one reader.
+  const review = (finding: string, summary = '"s"') =>
+    `{"summary": ${summary}, "findings": [{"kind": "security", "title": "t", "confidence": 70, "lean": "fine", "finding": ${finding}}]}`;
+  it("refuses every reply that only the platform's parser takes", () => {
+    expect(Result.isSuccess(Reply.parseReview({ _tag: "Resolved" }, review('"f"')))).toBe(true);
+    for (const text of [
+      review('"f"', '"\\ud800"'),
+      review('"\\udc00"'),
+      review('"f", "extra": 1e400'),
+      review('"f", "extra": -1e400'),
+      review(`"f", "extra": 1${"0".repeat(400)}`),
+      review('"f"').replace('"confidence": 70', '"confidence": 70.0'),
+      review('"f"').replace('"confidence": 70', '"confidence": 7e1'),
+      review(`"f", "extra": ${"[".repeat(130)}${"]".repeat(130)}`),
+    ]) {
+      expect(() => JSON.parse(text), text.slice(0, 80)).not.toThrow();
+      expect(
+        Result.isFailure(Reply.parseReview({ _tag: "Resolved" }, text)),
+        text.slice(0, 120),
+      ).toBe(true);
+    }
+  });
+
+  it("refuses a field given twice where the shape it is given says a struct reads it", () => {
+    const Two = Schema.Struct({ a: Schema.Number });
+    const shape: Json.Shape = { _tag: "Struct", fields: { a: Json.ANY } };
+    expect(Reply.parse('{"a":1,"a":2}')).toEqual(Result.succeed({ a: 2 }));
+    expect(Reply.parse('{"a":1,"a":2}', shape)).toEqual(Result.fail("refused"));
+    expect(Reply.replyJson(Two, { _tag: "Resolved" }, '{"a":1,"a":2}', shape)).toEqual(
+      Result.fail("the agent's review does not parse"),
+    );
+    expect(Reply.replyJson(Two, { _tag: "Resolved" }, '{"a":1,"b":1,"b":2}', shape)).toEqual(
+      Result.succeed({ a: 1 }),
+    );
   });
 });
 

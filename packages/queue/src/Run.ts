@@ -75,6 +75,15 @@ export interface JobRun {
   readonly agent: boolean;
   /** How many sandbox jobs it started: the next job's id. */
   readonly jobs: number;
+  /**
+   * An ejection whose labels are being written, kept before the first: its reason and the heads
+   * judged. A step cut once the trigger label is off finds the PR without it, each layer with
+   * the failed label, and ends as this ejection. Gone with the run's next save.
+   */
+  readonly ejecting?: {
+    readonly reason: Job.EjectReasonEncoded;
+    readonly heads: ReadonlyArray<string>;
+  };
   /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */
   readonly fixesCounted: boolean;
   /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */

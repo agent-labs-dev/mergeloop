@@ -2,14 +2,24 @@
 // ones the tracer path passes, in the Rust's order. The rest are declared in
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect } from "@effect/vitest";
+import { Loop, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
 import { test } from "../support/conformance.ts";
 import { FAILED, Fake, TRIGGER } from "../support/FakeGitHub.ts";
 import { Run, seed } from "../support/Run.ts";
 
+const ms = Duration.toMillis;
 const RELEASE = "version: 1\nbranches: [release]\n";
+
+const failure = (r: Result.Result<unknown, unknown>): StepFailed => {
+  if (Result.isSuccess(r)) throw new Error("the tick passed");
+  return r.failure as StepFailed;
+};
 
 describe("loop_tests", () => {
   test(
@@ -30,6 +40,88 @@ describe("loop_tests", () => {
         expect(
           run.gh.writes("createLabel").map(([spec]) => (spec as { name: string }).name),
         ).toEqual(["ship", "ship:failed"]);
+      }),
+  );
+
+  test(
+    "aFailedRebaseEjects",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.rebase.fail = "conflict in a.txt";
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "ejected"]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aPrQueuedAgainGetsANewWindowForErrors",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.outage = 1;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        run.gh.state.pr(1).labels = [];
+        yield* run.tick();
+        yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+        run.gh.state.pr(1).labels = [TRIGGER];
+        run.gh.state.outage = 1;
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+      }),
+  );
+
+  test(
+    "aPrWhoseJobKeepsFailingIsEjected",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.outage = Number.MAX_SAFE_INTEGER;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        yield* TestClock.adjust(ms(Loop.JOB_ERRORS_FOR) - 1000);
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        yield* TestClock.adjust(1000);
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "ejected"]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aProviderOutOfCreditIsNotThePrsFault",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1)));
+      run.rebase.unavailable = "claude: Credit balance is too low";
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        const err = failure(yield* run.tryTick()).failure as Loop.LoopError;
+        expect(err._tag === "JobFailed" && err.agentUnavailable !== null).toBe(true);
+        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+
+        yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+        expect(yield* run.tick()).toBe("job");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "rebasing", "ejected"]);
+        const why = yield* run.messages(1, "ejected");
+        expect(why.length).toBe(1);
+        expect(why[0]).toContain("Credit balance is too low");
+        expect(why[0]).toContain("Nothing in the PR is at fault");
       }),
   );
 

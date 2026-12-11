@@ -477,6 +477,14 @@ describe("eject reasons", () => {
       "the model provider would not run MergeLoop's agent (no credit), so the job never reached the branch. Nothing in the PR is at fault: queue it again once the provider is back, or its key has credit and works",
       `{"AgentUnavailable":"no credit"}`,
     ],
+    // Not the Rust's: a step the TypeScript queue has yet to port.
+    [
+      { kind: "NotPorted", what: "fix failed checks with its agent" },
+      "not-ported",
+      false,
+      "MergeLoop cannot yet fix failed checks with its agent",
+      `{"NotPorted":"fix failed checks with its agent"}`,
+    ],
   ];
 
   it("everyReasonSaysWhatTheRustSays", () => {

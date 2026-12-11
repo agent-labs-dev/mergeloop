@@ -24,6 +24,20 @@
 // any write to GitHub or request of the sandbox, at most its PRs read to tell its kind, so neither
 // is queued, written to, nor merged, whatever state put it there.
 //
+// Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
+// comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
+// (`laneFailed`):
+// - A job's checks, until rewrite/ts-queue-08-checks, and its merge, until
+//   rewrite/ts-queue-09-merge.
+// - Fixes: a PR whose required checks failed, with fixes left (`fix_ci`), gets a sandbox job whose
+//   agent commits a fix on its head; then its checks are waited for again.
+// - Reruns: GitHub Actions runs a failure's failed jobs once more before any fix.
+// - Rechecks: checks the agent judged not the PR's to fix run again, on a new commit of the same
+//   files.
+// - Batches: with `batch_size` over 1 on a trunk that does not require branches to be up to date,
+//   PRs are tested together on a batch branch. Here that trunk's tick fails (`NotPorted`) at every
+//   poll instead, and merges nothing, until the setting is 1.
+//
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
 // its failed label too; an ejection's failed label goes on before any trigger label comes off; an
@@ -50,13 +64,29 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { META, metaNumber } from "./Meta.ts";
-import { encodeJob, encodeSettings, type JobRun, type LaneRun, type UnitRef } from "./Run.ts";
-import type { Sandbox, SandboxError } from "./Sandbox.ts";
+import {
+  decodeJob,
+  decodeReason,
+  decodeSettings,
+  encodeJob,
+  encodeReason,
+  encodeSettings,
+  type JobRun,
+  type LaneRun,
+  type UnitRef,
+} from "./Run.ts";
+import {
+  type JobResult,
+  Sandbox,
+  type SandboxError,
+  type SandboxJob,
+  type Task,
+} from "./Sandbox.ts";
 import {
   type Analytics,
   Billing,
   Builders,
-  type Flakes,
+  Flakes,
   NotPorted,
   Prep,
   QueueConfig,
@@ -241,12 +271,20 @@ const entryKind = (e: Lane.Entry): Kind => ({
  * rewrite/ts-queue-13-stacks and rewrite/ts-queue-15-forks replace this: until then a stack, and a
  * unit with a PR from a fork, are refused, never acted on.
  */
+/** A job's unit's kind, as its run saved it. */
+const runKind = (run: JobRun): Kind => ({
+  stacked: run.unit.stacked,
+  fork: run.unit.layers.some((l) => l.isCrossRepository),
+});
+
 const handles = (kind: Kind, where: string): Effect.Effect<void, NotPorted> =>
   kind.fork
     ? Effect.fail(new NotPorted({ feature: "forks", where }))
     : kind.stacked
       ? Effect.fail(new NotPorted({ feature: "stacks", where }))
       : Effect.void;
+const unitHasLabel = (u: Unit, label: string): boolean =>
+  u.layers.every((pr) => PullRequest.hasLabel(pr, label));
 const unitHold = (u: Unit): Option.Option<Hold.Hold> => {
   for (const pr of u.layers) {
     const reason = PullRequest.holdReason(pr);
@@ -258,6 +296,7 @@ const unitHold = (u: Unit): Option.Option<Hold.Hold> => {
   }
   return Option.none();
 };
+const refs = (u: Unit): string => u.layers.map((pr) => `#${pr.number}`).join(", ");
 
 const unitRef = (u: Unit): UnitRef => ({
   number: u.number,
@@ -524,6 +563,21 @@ const passed = (
   });
 
 /**
+ * The membership labels a step writes before it commits, as the Rust writes them before it saves:
+ * GitHub refusing one fails the step (`LabelsRefused`); its rate limit is the repo's, as ever.
+ */
+const labelWrites = <R>(
+  writes: Effect.Effect<void, GitHubError, R>,
+): Effect.Effect<void, LabelsRefused | GitHubRateLimited, R> =>
+  Effect.catch(
+    writes,
+    (e): Effect.Effect<never, LabelsRefused | GitHubRateLimited> =>
+      e._tag === "GitHubRateLimited"
+        ? Effect.fail(e)
+        : Effect.fail(new LabelsRefused({ reason: describe(e) })),
+  );
+
+/**
  * What may fail without failing its step, as the Rust's warnings do: `fallback`, and a warning.
  * Never a rate limit, which holds every call of the repo: that fails the step, always.
  */
@@ -653,6 +707,92 @@ const commentLeft = (
         bestEffort(said, Option.none<string>(), "could not say that the PR left the queue"),
       );
       if (Option.isSome(said)) comment(p, n, said.value);
+    }
+  });
+
+/**
+ * Rust's `eject`: each PR's retry mark, its labels, then its comment and exit. The marks commit
+ * first, on their own, as the Rust saves them before it writes the labels: an eviction after the
+ * labels keeps them. The failed label goes on every PR before the trigger label comes off any,
+ * where the Rust takes it off first: no read between shows a PR with neither, nor a stack with a
+ * layer unlabeled, which would read as a person taking it out of the queue.
+ */
+const eject = (
+  repo: RepoName,
+  p: Pending,
+  summaries: Summaries,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  prs: ReadonlyArray<readonly [PrNumber, Option.Option<string>, boolean]>,
+  why: string,
+  reason: string,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const labels = RepoConfig.labels(settings);
+    // An ejection for its checks is queued again once a newer head passes them.
+    const marks = new Pending(`${p.key}/marks`, p.now);
+    for (const [n, head] of prs) {
+      const judged = reason === "checks-failed" ? Option.getOrElse(head, () => "") : "";
+      marks.setLabelHead(n, retryKey(labels), judged);
+    }
+    yield* marks.commit(Option.none());
+    for (const [n] of prs) yield* labelWrites(gh.addLabel(repo, n, labels.failed));
+    // Only off a layer that carries it: one asked of a layer without it could only be refused, and
+    // leave the PRs carrying `failed` with nothing said.
+    for (const [n, , carrying] of prs) {
+      if (carrying) yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
+      p.clearLabelHead(n, labels.trigger);
+    }
+    for (const [n, head] of prs) {
+      comment(p, n, `${why}\n\nAdd \`${labels.trigger}\` again to retry.`);
+      exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
+    }
+  });
+
+/**
+ * Rust's `merged`, with `exit_once`. The PRs' labels come off before the step commits, as the
+ * Rust's before it saves, the failed label too, which an ejection half written and overtaken may
+ * have left: a merged PR carries none. Their comments go after the commit. The queue remembers
+ * each merge for `MERGED_FOR`, for the reads that still show it open.
+ */
+const merged = (
+  repo: RepoName,
+  p: Pending,
+  summaries: Summaries,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  prs: ReadonlyArray<PrNumber>,
+  sha: string,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    for (const n of prs) {
+      p.rememberMerged(n, p.now + ms(MERGED_FOR));
+      if (yield* p.hasLeft(n)) {
+        yield* Effect.logInfo("already left the queue", n);
+        continue;
+      }
+      exit(p, summaries, trunk, n, "merged", sha, Option.none(), Option.none());
+    }
+    const flakes = yield* Flakes;
+    for (const n of prs) {
+      const note = yield* flakes.notes(n);
+      comment(
+        p,
+        n,
+        Option.match(note, {
+          onSome: (note) => `Merged as ${sha}.\n\n${note}`,
+          onNone: () => `Merged as ${sha}.`,
+        }),
+      );
+    }
+    const gh = yield* GitHub;
+    const labels = RepoConfig.labels(settings);
+    for (const n of prs) {
+      for (const label of [labels.trigger, labels.priority, labels.failed]) {
+        yield* labelWrites(gh.removeLabel(repo, n, label));
+      }
+      p.clearLabelHead(n, labels.trigger);
     }
   });
 
@@ -1094,6 +1234,31 @@ const standing = (state: Lane.EntryState, gate: RepoRead["gate"]): Option.Option
   }
 };
 
+// A lane's step: one pass of Rust's `run_job` loop.
+
+type Outcome =
+  | { readonly kind: "merged"; readonly sha: string }
+  | {
+      readonly kind: "ejected";
+      readonly reason: Job.EjectReason;
+      readonly heads: ReadonlyArray<string>;
+    }
+  | { readonly kind: "held"; readonly hold: Hold.Hold }
+  | { readonly kind: "cancelled" }
+  | { readonly kind: "left" }
+  | { readonly kind: "restarted"; readonly why: string };
+
+/** What a step of a job works with: the run, decoded, and where it writes. */
+interface Ctx {
+  readonly repo: RepoName;
+  readonly trunk: string;
+  readonly p: Pending;
+  readonly settings: RepoConfig.RepoSettings;
+  run: JobRun;
+  job: Job.Job;
+  lane: Lane.Lane;
+}
+
 /** Where a PR's head is read: its branch, or a fork's pull ref. */
 interface Headed {
   readonly number: PrNumber;
@@ -1109,6 +1274,13 @@ const prHead = (repo: RepoName, pr: Headed): Effect.Effect<string, GitHubError, 
   Effect.flatMap(GitHub, (gh) =>
     pr.isCrossRepository ? gh.pullHead(repo, pr.number) : gh.branchSha(repo, pr.headRefName),
   );
+
+/** Each layer's head, bottom to top: Rust's `Unit::branch_heads`. */
+const branchHeads = (
+  repo: RepoName,
+  layers: ReadonlyArray<Headed>,
+): Effect.Effect<Array<string>, GitHubError, GitHub> =>
+  Effect.forEach(layers, (l) => prHead(repo, l));
 
 /**
  * What the lane's entries keep of their PRs, into `out`: each entry's, and each stack layer's from
@@ -1129,21 +1301,650 @@ const entrySummaries = (
     }
   });
 
-export const laneStep = (
-  _repo: RepoName,
-  _trunk: string,
-  _p: Pending,
-): Effect.Effect<StepResult, LoopError, LoopEnv> =>
-  // rewrite/ts-queue-07-jobs replaces this.
-  Effect.fail(new NotPorted({ feature: "jobs", where: "a lane's step" }));
+/** The summaries a job's exits keep: its lane's entries, and the PRs as last read. */
+const runSummaries = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+): Effect.Effect<Map<PrNumber, Lane.PrSummary>, never, Builders> =>
+  Effect.gen(function* () {
+    const builders = yield* Builders;
+    const out = new Map<PrNumber, Lane.PrSummary>();
+    yield* entrySummaries(c.lane.entries, out);
+    if (Option.isSome(now)) {
+      for (const pr of now.value.layers) {
+        if (PullRequest.hasLabel(pr, c.settings.label)) {
+          out.set(pr.number, yield* builders.summary(pr.number, PullRequest.summary(pr)));
+        }
+      }
+    }
+    return out;
+  });
 
+export const laneStep = (
+  repo: RepoName,
+  trunk: string,
+  p: Pending,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const found = yield* p.run(trunk);
+    if (Option.isNone(found)) return "idle" as const;
+    const run = found.value as LaneRun;
+    if (run.kind === "resume") {
+      // rewrite/ts-queue-09-merge replaces this.
+      return yield* new NotPorted({ feature: "merges", where: "a merge to resume" });
+    }
+    yield* handles(runKind(run), "a job's step");
+    const c: Ctx = {
+      repo,
+      trunk,
+      p,
+      settings: decodeSettings(run.settings),
+      run,
+      job: decodeJob(run.job),
+      lane: yield* p.loadLane(trunk),
+    };
+    const w = c.run.waiting;
+    // Rust's `run_job` counts the fixes its PRs used before anything else. An ejection needs no
+    // count, and does not wait for one: the read that failed the job past its bound may fail on.
+    if (w.kind !== "eject" && !c.run.fixesCounted) {
+      const gh = yield* GitHub;
+      let used = 0;
+      for (const l of c.run.unit.layers) used += yield* gh.fixesUsed(repo, l.number);
+      c.job = { ...c.job, fixes: c.job.fixes + used };
+      c.run = { ...c.run, fixesCounted: true };
+    }
+    switch (w.kind) {
+      case "eject": {
+        // Not the PR's fault, so its ejection says what was. The heads as GitHub has them, or
+        // the job's own when they cannot be read.
+        const heads = yield* bestEffort(
+          branchHeads(repo, run.unit.layers),
+          run.unit.layers.map((l) => l.head),
+          "could not read the heads of an ejected PR",
+        );
+        return yield* finish(c, Option.none(), {
+          kind: "ejected",
+          reason: decodeReason(w.reason),
+          heads,
+        });
+      }
+      case "sandbox": {
+        const record = Option.getOrUndefined(yield* p.job(w.id));
+        if (record === undefined) {
+          return yield* new QueueFailed({ reason: `the sandbox job ${w.id} was never recorded` });
+        }
+        if (Option.isSome(record.result)) {
+          const at = Option.getOrElse(record.finishedAt, () => p.now);
+          return yield* afterSandbox(c, record.result.value as JobResult, at);
+        }
+        if (p.now >= record.deadline) {
+          return yield* new JobFailed({
+            reason: w.started ? "the job timed out" : "the job could not start before its deadline",
+            agentUnavailable: null,
+          });
+        }
+        if (w.started) {
+          p.arm(laneKey(trunk), record.deadline);
+          return "continue" as const;
+        }
+        // Starting is a step of its own, after the decision committed. What waited is checked
+        // again first: a PR that left meanwhile gets no job.
+        const screened = yield* screen(c);
+        if (Result.isFailure(screened)) return screened.failure;
+        yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        p.jobStarted(w.id);
+        return save(c, { waiting: { ...w, started: true } }, record.deadline);
+      }
+      case "mergeAsk":
+      case "mergeStatus":
+        // rewrite/ts-queue-09-merge replaces this.
+        return yield* new NotPorted({ feature: "merges", where: "a merge's step" });
+      case "none":
+      case "poll":
+        return yield* iterate(c);
+    }
+  });
+
+/** Saves the run with `changes`, and wakes the lane at `at`. */
+const save = (c: Ctx, changes: Partial<JobRun>, at: number): StepResult => {
+  const { ejecting: _, ...run } = c.run;
+  c.run = { ...run, ...changes, job: encodeJob(c.job) };
+  c.p.saveRun(c.trunk, c.run);
+  c.p.arm(laneKey(c.trunk), at);
+  return "continue";
+};
+
+/**
+ * The top of Rust's `run_job` loop: the unit as GitHub shows it now, and what ends the job before
+ * its phase. Every step that resumes after a wait and then acts goes through it: the unit, or the
+ * job ended. With a merge in `lane.merging`, a PR found merged at its head is that merge.
+ */
+const screen = (c: Ctx): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.flatMap(readUnit(c), (now) => judge(c, now));
+
+/** The job's unit as GitHub shows it now. */
+const readUnit = (c: Ctx): Effect.Effect<Unit, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const layers = yield* Effect.forEach(c.run.unit.layers, (l) =>
+      gh.pullRequest(c.repo, l.number),
+    );
+    return {
+      number: c.run.unit.number,
+      base: c.run.unit.base,
+      stacked: c.run.unit.stacked,
+      layers,
+    };
+  });
+
+/** What ends the job before its phase, of the unit as read: `screen`'s judgement. */
+const judge = (
+  c: Ctx,
+  now: Unit,
+  _ejecting = false,
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const ended = (outcome: Outcome) =>
+      Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
+    // is never asked for again. GitHub may still show the PR open for a moment.
+    const merge = Option.getOrUndefined(c.lane.merging);
+    if (merge !== undefined) {
+      const sha = yield* gh.mergedAs(c.repo, merge.top, merge.head);
+      if (Option.isSome(sha)) return yield* ended({ kind: "merged", sha: sha.value });
+    }
+    if (!unitHasLabel(now, c.settings.label)) {
+      // The trigger an ejection was taking off when its step was cut, or GitHub refused the
+      // rest, is no person's doing: the job ends as that ejection, for its reason and at the
+      // heads it judged, differing from the Rust on purpose, whose next tick reads a
+      // cancellation. It takes the trigger off only once each PR carries the failed label; short
+      // of that, a person did.
+      const cut = c.run.ejecting;
+      const failed = RepoConfig.labels(c.settings).failed;
+      return yield* ended(
+        cut !== undefined && now.layers.every((pr) => PullRequest.hasLabel(pr, failed))
+          ? { kind: "ejected", reason: decodeReason(cut.reason), heads: cut.heads }
+          : { kind: "cancelled" },
+      );
+    }
+    if (!now.layers.every(PullRequest.isOpen)) return yield* ended({ kind: "left" });
+    // Rust's `reshaped`: a PR joined or left the stack since the job read it. A PR that was not
+    // stacked when its job began and is a layer now restarts too, differing from the Rust on
+    // purpose: the tick reads its stack whole, a fork layer included.
+    if (now.stacked && (yield* gh.stackLayers(c.repo, now.number)).join() !== unitPrs(now).join()) {
+      return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
+    }
+    if (!now.stacked && Option.isSome(top(now).stack)) {
+      return yield* ended({ kind: "restarted", why: `${refs(now)} is now a layer of a stack` });
+    }
+    const base = PullRequest.mergesInto(now.layers[0] ?? top(now));
+    if (base !== c.trunk) {
+      return yield* ended({ kind: "restarted", why: `${refs(now)} now targets \`${base}\`` });
+    }
+    return Result.succeed(now);
+  });
+
+const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const screened = yield* screen(c);
+    if (Result.isFailure(screened)) return screened.failure;
+    const now = screened.success;
+    const phase = c.job.phase;
+    switch (phase.kind) {
+      case "Rebasing":
+        return yield* rebasing(c, now);
+      case "AwaitingChecks":
+        // rewrite/ts-queue-08-checks replaces this.
+        return yield* new NotPorted({ feature: "checks", where: "a job's checks" });
+      case "Merging":
+        // rewrite/ts-queue-09-merge replaces this.
+        return yield* new NotPorted({ feature: "merges", where: "a job's merge" });
+      case "Fixing":
+      case "Rerunning":
+      case "Rechecking":
+        return yield* new NotPorted({ feature: phaseFeature(phase.kind), where: "run_job" });
+    }
+  });
+
+const phaseFeature = (kind: "Fixing" | "Rerunning" | "Rechecking"): string => {
+  switch (kind) {
+    case "Fixing":
+      return "fixes";
+    case "Rerunning":
+      return "reruns";
+    case "Rechecking":
+      return "rechecks";
+  }
+};
+
+/** Rust's `green_and_clean`: a PR that merges into `trunk` as it is, its checks passed. */
+const greenAndClean = (
+  repo: RepoName,
+  trunk: string,
+  pr: PullRequest.PullRequest,
+): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    if (pr.conflicting) return false;
+    const gh = yield* GitHub;
+    const rules = yield* gh.branchRules(repo, trunk);
+    if (rules.strict) return false;
+    // With none required, an empty list of checks would pass: CI may not have started.
+    const checks = yield* gh.checks(repo, pr.headRefOid);
+    return checks.byName.size > 0 && Checks.verdict(checks, rules.checks)[0] === "Passed";
+  });
+
+/** Rust's `merges_as_is`. */
+const mergesAsIs = (c: Ctx, unit: Unit): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const pr = top(unit);
+    const suspect = Option.exists(c.lane.bisect, (b) => b.suspects.includes(unit.number));
+    if (unit.stacked || suspect) return false;
+    const gh = yield* GitHub;
+    const trunk = yield* gh.branchSha(c.repo, c.trunk);
+    if (!(yield* gh.behind(c.repo, trunk, pr.headRefOid))) return false;
+    return yield* greenAndClean(c.repo, c.trunk, pr);
+  });
+
+const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    const asIs = c.run.maySkipRebase && (yield* mergesAsIs(c, now));
+    c.run = { ...c.run, maySkipRebase: false, asIs };
+    if (asIs) {
+      const base = yield* gh.branchSha(c.repo, c.trunk);
+      const heads = yield* branchHeads(c.repo, now.layers);
+      c.run = { ...c.run, heads };
+      recordAll(c.p, prs, "rebase-skipped", c.trunk);
+      for (const n of prs) {
+        comment(
+          c.p,
+          n,
+          `Skipping the rebase: this merges cleanly into \`${c.trunk}\`, and its checks passed.`,
+        );
+      }
+      return yield* step(c, Option.some(now), {
+        kind: "Rebased",
+        head: top(now).headRefOid,
+        base,
+      });
+    }
+    recordAll(c.p, prs, "rebasing", `onto ${c.trunk}`);
+    for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
+    return yield* addJob(c, now, {
+      task: "rebase",
+      conflicts: c.run.agent ? "resolve" : "leave",
+    });
+  });
+
+/** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */
+const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const timeout = ms((yield* QueueConfig).jobTimeout);
+    const id = `${c.run.id}/${c.run.jobs}`;
+    const job: SandboxJob = {
+      id,
+      repo: c.repo.toString(),
+      trunk: c.trunk,
+      trunkSha: c.run.snap.trunkSha,
+      settings: c.run.settings,
+      number: now.number,
+      base: now.base,
+      stacked: now.stacked,
+      layers: now.layers.map((pr) => ({
+        number: pr.number,
+        headRefName: pr.headRefName,
+        headRefOid: pr.headRefOid,
+        isCrossRepository: pr.isCrossRepository,
+      })),
+      ...task,
+    };
+    c.p.addJob({
+      id,
+      trunk: c.trunk,
+      pr: c.run.unit.number,
+      spec: job,
+      startedAt: c.p.now,
+      deadline: c.p.now + timeout,
+    });
+    return save(
+      c,
+      { jobs: c.run.jobs + 1, waiting: { kind: "sandbox", id, started: false } },
+      c.p.now,
+    );
+  });
+
+/**
+ * What the Rust's `run_job` does with the event its sandbox call returned. The publish happened
+ * when the job finished, `at`, not when its result is read.
+ */
+const afterSandbox = (
+  c: Ctx,
+  result: JobResult,
+  at: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    if (result.kind === "error") {
+      return yield* new JobFailed({
+        reason: result.reason,
+        agentUnavailable: result.agentUnavailable,
+      });
+    }
+    const event = result.event;
+    const phase = c.job.phase;
+    if (phase.kind !== "Rebasing") {
+      return yield* new NotPorted({
+        feature:
+          phase.kind === "Fixing" || phase.kind === "Rerunning" || phase.kind === "Rechecking"
+            ? phaseFeature(phase.kind)
+            : "a sandbox result outside a rebase",
+        where: "a sandbox result",
+      });
+    }
+    c.run = { ...c.run, publishedAt: at };
+    // What the rebase judged, before any publish: not the refs as they are now.
+    if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };
+    const layers = c.run.unit.layers;
+    if (event.kind === "Rebased") {
+      const heads = yield* branchHeads(c.repo, layers);
+      c.run = { ...c.run, heads };
+      const prs = layers.map((l) => l.number);
+      recordAll(c.p, prs, "published", event.head);
+      for (const n of prs) comment(c.p, n, `Rebased to ${event.head}. Waiting for checks.`);
+    }
+    return yield* step(c, Option.none(), event);
+  });
+
+/**
+ * `job.step(event)`, and what the Rust's loop does with the transition. `after` is how long the
+ * next pass waits: none, as the Rust loops on at once, but for a wait the Rust made before, which
+ * a webhook cuts short as a poll.
+ */
+const step = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  event: Job.Event,
+  after = 0,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const t = Job.step(c.job, event);
+    switch (t.kind) {
+      case "Continue": {
+        const phase = t.job.phase.kind;
+        if (phase === "Fixing" || phase === "Rerunning" || phase === "Rechecking") {
+          return yield* new NotPorted({
+            feature: phaseFeature(phase),
+            where: `run_job, after ${event.kind}`,
+          });
+        }
+        c.job = t.job;
+        return save(c, { waiting: { kind: after > 0 ? "poll" : "none" } }, c.p.now + after);
+      }
+      case "Merged":
+        return yield* new QueueFailed({ reason: "merges return above" });
+      case "Ejected":
+        return yield* finish(c, now, { kind: "ejected", reason: t.reason, heads: c.run.heads });
+      case "Held":
+        return yield* finish(c, now, { kind: "held", hold: t.hold });
+    }
+  });
+
+/**
+ * Rust's `finish`, then the end of `tick_lane`: the job's run ends, and the tick goes on. The labels
+ * its outcome calls for are written first, as the Rust writes them before it saves the lane: one
+ * GitHub refuses fails the step, which commits nothing (`LabelsRefused`).
+ */
+const finish = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  outcome: Outcome,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const { p, trunk, repo, settings } = c;
+    if (outcome.kind === "ejected" && Option.isNone(now)) {
+      // An ejection decided without a read of the PR, as after a sandbox's result, at the job's
+      // error bound or on a rejected merge, and every such ejection tried again: the PR as GitHub
+      // shows it now, as the Rust's next tick would read it. One a person took out, closed or
+      // merged meanwhile, or retargeted, leaves so. A read that fails holds the ejection up no
+      // more than the Rust's, which made none.
+      const read = yield* bestEffort(
+        Effect.map(readUnit(c), Option.some),
+        Option.none<Unit>(),
+        "could not read an ejected PR again",
+      );
+      if (Option.isSome(read)) {
+        const judged = yield* judge(c, read.value, true);
+        if (Result.isFailure(judged)) return judged.failure;
+        return yield* finish(c, read, outcome);
+      }
+    }
+    // A job the run still waits for ends with it, finished, so it is pruned with the rest.
+    if (c.run.waiting.kind === "sandbox") {
+      p.finishJob(c.run.waiting.id, {
+        kind: "error",
+        reason: `the job's run ended: ${outcome.kind}`,
+        agentUnavailable: null,
+      } satisfies JobResult);
+    }
+    const number = c.run.unit.number;
+    const prs = c.run.unit.layers.map((l) => l.number);
+    const summaries = yield* runSummaries(c, now);
+    let lane: Lane.Lane = { ...c.lane, merging: Option.none() };
+    switch (outcome.kind) {
+      case "merged":
+        lane = Lane.remove(lane, number);
+        yield* merged(repo, p, summaries, trunk, settings, prs, outcome.sha);
+        break;
+      case "ejected": {
+        if (Job.judgedChecks(outcome.reason)) yield* keepCheckListings(c, prs, outcome.heads);
+        lane = Lane.eject(lane, number);
+        // The trigger comes off the layers the read shows carrying it; without a read, off each.
+        const carrying = (n: PrNumber) =>
+          Option.match(now, {
+            onNone: () => true,
+            onSome: (u) =>
+              u.layers.some((pr) => pr.number === n && PullRequest.hasLabel(pr, settings.label)),
+          });
+        const judged = prs.map(
+          (n, i) => [n, Option.fromNullishOr(outcome.heads[i]), carrying(n)] as const,
+        );
+        // Kept before a label is written, on its own and on the run as the step found it, so a
+        // step GitHub refuses still commits nothing else: see `JobRun.ejecting`.
+        const stored = Option.getOrUndefined(yield* p.run(trunk)) as LaneRun | undefined;
+        if (stored?.kind === "job") {
+          const writing = new Pending(`${p.key}/ejecting`, p.now);
+          writing.saveRun(trunk, {
+            ...stored,
+            ejecting: { reason: encodeReason(outcome.reason), heads: outcome.heads },
+          } satisfies JobRun);
+          yield* writing.commit(Option.none());
+        }
+        yield* eject(
+          repo,
+          p,
+          summaries,
+          trunk,
+          settings,
+          judged,
+          `Ejected: ${Job.display(outcome.reason)}.`,
+          Job.reasonKind(outcome.reason),
+        );
+        break;
+      }
+      case "held":
+        lane = Lane.hold(lane, number, outcome.hold);
+        recordAll(p, prs, "held", Hold.display(outcome.hold));
+        for (const n of prs) comment(p, n, onHold(outcome.hold));
+        break;
+      case "cancelled": {
+        // A person took the label off one layer: off the rest, or the next read would find a
+        // labelled stack with no queue entry and queue it again. A layer without it needs no
+        // write, which GitHub could only answer not found, or refuse and hold the lane: the
+        // Rust's next tick dequeues a PR whose write failed so.
+        const gh = yield* GitHub;
+        const carrying = Option.match(now, {
+          onNone: () => prs,
+          onSome: (u) =>
+            u.layers
+              .filter((pr) => PullRequest.hasLabel(pr, settings.label))
+              .map((pr) => pr.number),
+        });
+        yield* labelWrites(
+          Effect.forEach(carrying, (n) => gh.removeLabel(repo, n, settings.label), {
+            discard: true,
+          }),
+        );
+        for (const n of prs) p.clearLabelHead(n, settings.label);
+        lane = Lane.remove(lane, number);
+        for (const n of prs) {
+          exit(
+            p,
+            summaries,
+            trunk,
+            n,
+            "cancelled",
+            "the label was removed",
+            Option.none(),
+            Option.none(),
+          );
+        }
+        yield* commentLeft(repo, p, settings.label, prs, prs);
+        break;
+      }
+      case "left": {
+        lane = Lane.remove(lane, number);
+        const left = yield* exitLeft(repo, p, summaries, trunk, prs);
+        yield* commentLeft(repo, p, settings.label, left);
+        break;
+      }
+      case "restarted": {
+        lane = Lane.stop(lane);
+        recordAll(p, prs, "restarted", outcome.why);
+        break;
+      }
+    }
+    p.saveLane(trunk, lane);
+    p.deleteRun(trunk);
+    // The trunk's count of failures outside the job goes with any outcome, as the Rust's. A
+    // fork's spend does not: however its job ended, the next start counts on.
+    p.clearFailing(trunk, number);
+    // Rust's `Ran::Job`: the lane may have a next PR, which the next tick starts at once.
+    p.arm(TICK, p.now);
+    return "finished" as const;
+  });
+
+/** Rust's `keep_check_listings`: a failed read does not stop the ejection. */
+const keepCheckListings = (
+  c: Ctx,
+  prs: ReadonlyArray<PrNumber>,
+  heads: ReadonlyArray<string>,
+): Effect.Effect<void, GitHubRateLimited, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    for (const [i, n] of prs.entries()) {
+      const head = heads[i];
+      if (head === undefined) break;
+      yield* bestEffort(
+        Effect.map(gh.checkListing(c.repo, head), (listing) =>
+          c.p.record(n, "checks-read", `${head}: ${Checks.displayCheckListing(listing)}`),
+        ),
+        undefined,
+        "could not keep the check listing",
+      );
+    }
+  });
+
+/** What MergeLoop cannot yet do, for a feature this port has yet to bring. */
+const cannotYet = (feature: string): string => {
+  switch (feature) {
+    case "checks":
+      return "wait for a PR's checks";
+    case "merges":
+      return "merge a PR";
+    case "fixes":
+      return "fix a PR's failed checks with its agent";
+    case "reruns":
+      return "run a PR's failed jobs again";
+    case "rechecks":
+      return "run a PR's checks again on a new commit";
+    default:
+      return `do this (${feature})`;
+  }
+};
+
+/**
+ * What a failed lane step leaves, as the Rust's `tick_lane` does with a failed job: within
+ * `JOB_ERRORS_FOR` of its first failure the run goes, and the next tick runs the job again from
+ * its start, as the Rust's does; past it, the PR is ejected for what failed. A sandbox job the
+ * step waited for ends with the failure, so a late result of it is refused. Whether the failure
+ * stands as the step's.
+ */
 export const laneFailed = (
-  _trunk: string,
+  trunk: string,
   error: LoopError,
-  _p: Pending,
+  p: Pending,
 ): Effect.Effect<boolean, StoreError, QueueStore | RepoStore | QueueConfig> =>
-  // rewrite/ts-queue-07-jobs replaces this.
-  Effect.die(new Error(`not ported yet: a lane step's failure (${describe(error)})`));
+  Effect.gen(function* () {
+    const found = yield* p.run(trunk);
+    const poll = ms((yield* QueueConfig).poll);
+    if (Option.isNone(found)) return true;
+    const run = found.value as LaneRun;
+    // The step tries again at the next poll, from what the last step committed: the job's result
+    // is kept, and the step decides again from GitHub as it is then.
+    if (error._tag === "LabelsRefused") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
+    if (run.kind === "resume") {
+      // rewrite/ts-queue-09-merge replaces this.
+      return yield* Effect.die(new Error("not ported yet: a merge to resume"));
+    }
+    // An ejection GitHub failed is tried again as one at the next poll.
+    if (run.waiting.kind === "eject" && error._tag !== "NotPorted") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
+    if (run.waiting.kind === "sandbox") {
+      p.finishJob(run.waiting.id, {
+        kind: "error",
+        reason: describe(error),
+        agentUnavailable: null,
+      } satisfies JobResult);
+    }
+    // What this layer has yet to port ends the job at once; it is never run again as a failure
+    // of GitHub's would be. A unit of a kind it does not handle keeps what GitHub shows, nothing
+    // written, and the tick refuses it again. A step it has yet to port ejects the PR, saying so.
+    if (error._tag === "NotPorted") {
+      if (error.feature === "stacks" || error.feature === "forks") {
+        p.deleteRun(trunk);
+        p.arm(TICK, p.now + poll);
+        return true;
+      }
+      const reason: Job.EjectReason = { kind: "NotPorted", what: cannotYet(error.feature) };
+      p.saveRun(trunk, { ...run, waiting: { kind: "eject", reason: encodeReason(reason) } });
+      p.arm(laneKey(trunk), p.now);
+      return false;
+    }
+    const number = run.unit.number;
+    const since = Option.getOrElse(
+      yield* (yield* QueueStore).failingSince(trunk, number),
+      () => p.now,
+    );
+    p.noteFailing(trunk, number);
+    if (p.now - since < ms(JOB_ERRORS_FOR)) {
+      p.deleteRun(trunk);
+      p.arm(TICK, p.now + poll);
+      return true;
+    }
+    const reason: Job.EjectReason =
+      error._tag === "JobFailed" && error.agentUnavailable !== null
+        ? { kind: "AgentUnavailable", reason: error.agentUnavailable }
+        : { kind: "RebaseFailed", reason: describe(error) };
+    p.saveRun(trunk, { ...run, waiting: { kind: "eject", reason: encodeReason(reason) } });
+    p.arm(laneKey(trunk), p.now);
+    return false;
+  });
 
 /**
  * What an entry point's wakeup does: a webhook's runs the tick, no sooner than `TICK_GAP` after

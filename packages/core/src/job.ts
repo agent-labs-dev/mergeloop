@@ -204,7 +204,12 @@ export type EjectReason =
    * a job again on errors outside the PR: its key had no credit or was refused, or the provider
    * was over its limit or down.
    */
-  | { readonly kind: "AgentUnavailable"; readonly reason: string };
+  | { readonly kind: "AgentUnavailable"; readonly reason: string }
+  /**
+   * Not the Rust's: the job came to a step the TypeScript queue has yet to port, as a fix of
+   * failed checks. `what` says what MergeLoop cannot yet do.
+   */
+  | { readonly kind: "NotPorted"; readonly what: string };
 
 type ReasonOf<K extends EjectReason["kind"]> = Extract<EjectReason, { readonly kind: K }>;
 
@@ -220,7 +225,8 @@ export type EjectReasonEncoded =
   | { readonly HeadNotFollowed: Payload<ReasonOf<"HeadNotFollowed">> }
   | { readonly NoRunStarted: Payload<ReasonOf<"NoRunStarted">> }
   | { readonly Fork: string }
-  | { readonly AgentUnavailable: string };
+  | { readonly AgentUnavailable: string }
+  | { readonly NotPorted: string };
 
 export const EjectReason: Schema.Codec<EjectReason, EjectReasonEncoded> = Schema.Union([
   newtypeVariant<ReasonOf<"RebaseFailed">, { readonly RebaseFailed: string }>(
@@ -264,6 +270,11 @@ export const EjectReason: Schema.Codec<EjectReason, EjectReasonEncoded> = Schema
   newtypeVariant<ReasonOf<"AgentUnavailable">, { readonly AgentUnavailable: string }>(
     "AgentUnavailable",
     "reason",
+    Schema.String,
+  ),
+  newtypeVariant<ReasonOf<"NotPorted">, { readonly NotPorted: string }>(
+    "NotPorted",
+    "what",
     Schema.String,
   ),
 ]);
@@ -310,6 +321,8 @@ export const reasonKind = (reason: EjectReason): string => {
       return "fork";
     case "AgentUnavailable":
       return "agent-unavailable";
+    case "NotPorted":
+      return "not-ported";
   }
 };
 
@@ -328,6 +341,7 @@ export const judgedChecks = (reason: EjectReason): boolean => {
     case "AgentUnavailable":
     case "BaseMovedOutsideQueue":
     case "Fork":
+    case "NotPorted":
       return false;
   }
 };
@@ -361,6 +375,8 @@ export const display = (reason: EjectReason): string => {
       return reason.reason;
     case "AgentUnavailable":
       return `the model provider would not run MergeLoop's agent (${reason.reason}), so the job never reached the branch. Nothing in the PR is at fault: queue it again once the provider is back, or its key has credit and works`;
+    case "NotPorted":
+      return `MergeLoop cannot yet ${reason.what}`;
   }
 };
 

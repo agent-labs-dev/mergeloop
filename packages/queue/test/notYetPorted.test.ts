@@ -4,13 +4,16 @@
 // nothing written to GitHub, no sandbox job, and nothing merged. The layer that ports a kind takes
 // it out of `KINDS`.
 import { describe, expect, it } from "@effect/vitest";
-import { Lane, type PrNumber } from "@mergeloop/core";
-import { RepoStore } from "@mergeloop/store";
+import { Job, Lane, type PrNumber } from "@mergeloop/core";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
+import { laneKey } from "../src/Loop.ts";
+import { encodeJob, encodeReason, encodeSettings, type JobRun, type Waiting } from "../src/Run.ts";
+import { defaultSettings } from "../src/Seams.ts";
 import { FAILED, Fake, type State } from "./support/FakeGitHub.ts";
 import { type Env, Run, seed } from "./support/Run.ts";
 
@@ -60,6 +63,56 @@ const laneWith = (kind: Kind): Lane.Lane => {
   const [synced] = Lane.sync(Lane.emptyLane, [candidate]);
   return Lane.activate(synced, number);
 };
+
+/** The unit's job, as a version that runs it saves it, `waiting` for what comes next. */
+const runOf = (kind: Kind, waiting: Waiting): JobRun => {
+  const [number] = entryOf(kind);
+  const prs = kind === "stacks" ? [1, 2] : [1];
+  return {
+    kind: "job",
+    id: `main/${number}/1`,
+    unit: {
+      number,
+      base: "main",
+      stacked: kind === "stacks",
+      layers: prs.map((n) => ({
+        number: n as PrNumber,
+        head: `pr-${n}-v0`,
+        headRefName: `pr-${n}`,
+        isCrossRepository: kind === "forks",
+      })),
+    },
+    settings: encodeSettings(defaultSettings()),
+    snap: {
+      trunkSha: "main",
+      defaultBranch: "main",
+      mergeMethod: "merge",
+      mergeMethods: ["merge"],
+    },
+    job: encodeJob(Job.start(number, 0)),
+    heads: [],
+    failing: 0,
+    unreported: [],
+    publishedAt: 0,
+    maySkipRebase: true,
+    asIs: false,
+    agent: true,
+    jobs: 0,
+    fixesCounted: false,
+    syncedAt: 0,
+    waiting,
+  };
+};
+
+/** The unit queued and its job in `main`'s lane, due now. */
+const running = (kind: Kind, waiting: Waiting) =>
+  Effect.gen(function* () {
+    const store = yield* RepoStore;
+    const q = yield* QueueStore;
+    yield* seed(store.transaction(store.saveLane("main", laneWith(kind))));
+    yield* seed(q.saveRun("main", runOf(kind, waiting)));
+    yield* seed(q.armBy(laneKey("main"), 0));
+  });
 
 /** What reached GitHub or a sandbox for a unit: every write but the repo's labels made once. */
 const acted = (run: Run) => run.gh.log.filter(([name]) => name !== "createLabel");
@@ -143,6 +196,28 @@ describe("not yet ported", () => {
           }),
         );
       });
+
+      // A job running when its kind is reached, and one about to eject it: neither step acts.
+      const steps: ReadonlyArray<[string, Waiting]> = [
+        ["Running", { kind: "none" }],
+        [
+          "Ejecting",
+          { kind: "eject", reason: encodeReason({ kind: "RebaseFailed", reason: "x" }) },
+        ],
+      ];
+      for (const [what, waiting] of steps) {
+        it.effect(`isRefusedAsAJob${what}NeverActedOn`, () => {
+          const run = Run.new(new Fake((s) => unitOf(kind, s, true)));
+          return against(
+            run,
+            Effect.gen(function* () {
+              yield* running(kind, waiting);
+              yield* refusedThrice(run, kind);
+              expect(run.rebase.started).toEqual([]);
+            }),
+          );
+        });
+      }
     });
   }
 });
@@ -203,6 +278,20 @@ interface Place {
   readonly acts: (kind: Held) => boolean;
 }
 
+/** Its job as a version that runs it saves it, a stack's PR 2 from a fork for `forkStacks`. */
+const heldRun = (kind: Held): JobRun => {
+  const run = runOf(kind === "forks" ? "forks" : "stacks", { kind: "none" });
+  return kind !== "forkStacks"
+    ? run
+    : {
+        ...run,
+        unit: {
+          ...run.unit,
+          layers: run.unit.layers.map((l) => ({ ...l, isCrossRepository: l.number === 2 })),
+        },
+      };
+};
+
 const saveLane = (lane: Lane.Lane) =>
   Effect.flatMap(RepoStore, (store) => seed(store.transaction(store.saveLane("main", lane))));
 
@@ -238,6 +327,20 @@ const PLACES: ReadonlyArray<readonly [string, Place]> = [
           seed(store.setLabelHead(1, `retry-checks:${FAILED}`, "pr-1-v0")),
         ),
       acts: (kind) => kind !== "forks",
+    },
+  ],
+  [
+    "aRunningJob",
+    {
+      github: (kind, s) => heldOn(kind, s, true),
+      store: (kind) =>
+        Effect.gen(function* () {
+          const q = yield* QueueStore;
+          yield* saveLane(heldEntry(kind, false));
+          yield* seed(q.saveRun("main", heldRun(kind)));
+          yield* seed(q.armBy(laneKey("main"), 0));
+        }),
+      acts: () => true,
     },
   ],
 ];

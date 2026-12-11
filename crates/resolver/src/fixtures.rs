@@ -254,3 +254,60 @@ fn the_prompt_fixtures_are_what_the_prompts_render() {
         path.display()
     );
 }
+
+/// An outcome as the TypeScript names it.
+fn outcome_json(outcome: &crate::Outcome) -> Value {
+    use crate::Outcome::*;
+    match outcome {
+        Resolved => json!({ "_tag": "Resolved" }),
+        GaveUp(why) => json!({ "_tag": "GaveUp", "why": why }),
+        Failed(why) => json!({ "_tag": "Failed", "why": why }),
+        OverTurns(why) => json!({ "_tag": "OverTurns", "why": why }),
+        TimedOut(why) => json!({ "_tag": "TimedOut", "why": why }),
+        Unavailable(why) => json!({ "_tag": "Unavailable", "why": why }),
+    }
+}
+
+/// What the Rust's own `claude::Run` reads of each recorded run in `agent/claude-*.jsonl`, held
+/// to `agent/claude.rust.jsonl`, which the TypeScript driver is tested against.
+#[test]
+fn the_recorded_claude_runs_read_as_the_rust_reads_them() {
+    use std::os::unix::process::ExitStatusExt;
+    let agent = dir().join("agent");
+    let mut names: Vec<String> = std::fs::read_dir(&agent)
+        .expect("the recordings")
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("claude-") && n.ends_with(".jsonl"))
+        .collect();
+    names.sort();
+    let read: String = names
+        .iter()
+        .map(|name| {
+            let text = std::fs::read_to_string(agent.join(name)).expect("a recording");
+            let mut run = crate::claude::Run::default();
+            for line in text.lines() {
+                if let Ok(event) = serde_json::from_str::<Value>(line) {
+                    run.on(&event, 10).expect("within its turns");
+                }
+            }
+            let ended =
+                crate::cli::Ended::Exited(std::process::ExitStatus::from_raw(0), String::new());
+            let r = run.end(ended);
+            let out = json!({
+                "turns": r.turns, "cost": r.cost_usd, "text": r.text, "outcome": outcome_json(&r.outcome),
+            });
+            format!("{}\n", json!({ "name": name, "out": out }))
+        })
+        .collect();
+    let path = agent.join("claude.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &read).expect("write the fixtures");
+        return;
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        kept == read,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

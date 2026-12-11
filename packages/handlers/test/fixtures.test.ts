@@ -41,9 +41,16 @@ import {
   writesToTheBodysWorkspace,
 } from "./fixtures/ports.ts";
 import { compare, verdicts } from "./fixtures/stats/compare.ts";
+import {
+  createsWithoutKey,
+  createsWithoutKeyOnALaggingList,
+  fiveHundredIsNo,
+  parsesBeforeVerifying,
+  storesThePayload,
+} from "./fixtures/stripePorts.ts";
 import { ROUTES } from "./routes.ts";
 import { signInTests } from "./signIn.ts";
-import { breaches, cuts, providerCuts, walk } from "./walk.ts";
+import { breaches, cuts, providerCuts, walk, walkIn } from "./walk.ts";
 
 const endpointsOf = (g: (typeof GROUPS)[number]) =>
   ROUTES.filter((r) => r.group === g).map((r) => r.endpoint);
@@ -409,4 +416,50 @@ describe("the sign-in run subtly wrong: each fails the tests that name its rule"
       ports: { settings: holdsTheWholePoll },
       fails: ["gone while OpenAI has yet to answer whether the code was entered: stops at once"],
     }));
+});
+
+describe("billing subtly wrong", () => {
+  it.effect("the walk rejects a webhook that reads its body before its signature", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ webhooks: parsesBeforeVerifying }));
+      expect(found).toContain("webhooks.stripe/unsigned as user: 400, the Rust's rule says 401");
+      expect(found.filter((b) => !b.startsWith("webhooks.stripe/unsigned"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a webhook that stores the event's payload", () =>
+    Effect.gen(function* () {
+      const found = breaches(yield* walk({ webhooks: storesThePayload }));
+      expect(found.some((b) => b.startsWith("webhooks.stripe as user: stored"))).toBe(true);
+      expect(found.filter((b) => !b.startsWith("webhooks.stripe"))).toEqual([]);
+    }),
+  );
+
+  it.effect("a create sent again with no key that holds still leaves one session open", () =>
+    Effect.gen(function* () {
+      // The read after each make expires the newer: the key spares a session, not a payment.
+      const { steps } = yield* walkIn({ stripeWith: createsWithoutKey });
+      expect(breaches(steps)).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects a create sent again with no key, on a list that lags it", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* walkIn({ stripeWith: createsWithoutKeyOnALaggingList });
+      const found = breaches(steps);
+      expect(found).toContain(
+        "billing.checkout/lostReply as user: 2 checkout sessions open, not 1",
+      );
+      expect(found.filter((b) => !b.startsWith("billing.checkout"))).toEqual([]);
+    }),
+  );
+
+  it.effect("the walk rejects Stripe failing taken for Stripe saying no", () =>
+    Effect.gen(function* () {
+      const { steps } = yield* walkIn({ stripeWith: fiveHundredIsNo });
+      const found = breaches(steps);
+      expect(found).toContain("billing.checkout/blip as user: 502, the Rust's rule says 200");
+      expect(found.some((b) => b.startsWith("webhooks.stripe/blip as user: 500"))).toBe(true);
+    }),
+  );
 });

@@ -11,7 +11,6 @@
 // lane opens a PR.
 import {
   type ApiError,
-  BadGateway,
   Conflict,
   Forbidden,
   Internal,
@@ -46,6 +45,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { authError } from "./common.ts";
+import { upstreamFailed } from "./upstream.ts";
 
 /**
  * What a call to GitHub failed with, as the Rust's `From<anyhow::Error> for ApiError` answers it:
@@ -108,21 +108,14 @@ export const onGitHub = <A, R>(
 
 /**
  * `github_failed`, where an update runs across repos and each can fail its own way: what would be
- * 500 is 502, saying which step failed for which repo, in MergeLoop's words. The Rust's `{e:#}`
- * shows GitHub's answer too; here it goes to the log only.
+ * 500 is 502, saying which step failed for which repo, in MergeLoop's words (`upstreamFailed`).
+ * The Rust's `{e:#}` shows GitHub's answer too; here it goes to the log only.
  */
 export const githubFailed =
   (step: string, repo: RepoName) =>
   (e: ApiError): Effect.Effect<never, ApiError> =>
     e._tag === "Internal"
-      ? Effect.andThen(
-          Effect.logError(`${step} failed`).pipe(
-            Effect.annotateLogs({ repo: repo.toString(), error: e.message }),
-          ),
-          Effect.fail(
-            new BadGateway({ message: `GitHub failed while MergeLoop ${step} in ${repo}.` }),
-          ),
-        )
+      ? upstreamFailed({ upstream: "GitHub", step, where: repo.toString(), detail: e.message })
       : Effect.fail(e);
 
 const decodeCredentials = Schema.decodeUnknownEffect(Schema.fromJsonString(User.AppCredentials));

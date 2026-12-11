@@ -1,0 +1,23 @@
+# Records, with the Rust's own Stripe client, what it sends Stripe and what it makes of Stripe's
+# answers: `src/stripe.rs` is `crates/billing/src/stripe.rs` copied by `extract.ts`, its host and
+# the store's `Subscription` swapped for the program's own. `src/main.rs` answers each request
+# from a socket on the loopback as `cases.ts` says, and writes down the request as it arrived:
+# method, path, headers and body's bytes. Not part of the repo's workspace. `regenerate.sh` runs
+# it. Its `Cargo.lock` starts from the workspace's, so reqwest and its form encoder are the
+# versions the Rust runs on: `stripeRust.test.ts` checks every package they share has one version.
+[package]
+name = "stripe-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "=1.0.104"
+hex = "=0.4.3"
+hmac = "=0.13.0"
+reqwest = { version = "=0.13.5", features = ["form", "json"] }
+serde_json = "=1.0.154"
+sha2 = "=0.11.1"
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }

@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
 import { ModelProviders } from "@mergeloop/handlers";
@@ -330,8 +331,20 @@ describe("the Worker's wiring", () => {
       });
     const off = await hook();
     expect([off.status, await off.text()]).toEqual([404, "billing is off"]);
+    // On: the signature is checked, with no call to Stripe, and a signed event of no
+    // subscription is taken, still with none.
     const on = await hook(STRIPE);
-    expect([on.status, await on.text()]).toEqual([501, "Not implemented yet: calling Stripe"]);
+    expect([on.status, await on.text()]).toEqual([401, "bad signature"]);
+    const body = JSON.stringify({ type: "invoice.paid", data: { object: { id: "in_1" } } });
+    const t = Math.floor(Date.now() / 1000);
+    const v1 = createHmac("sha256", STRIPE.MERGELOOP_STRIPE_WEBHOOK_SECRET)
+      .update(`${t}.${body}`)
+      .digest("hex");
+    const signed = await serve({ env: STRIPE })("/webhooks/stripe", "POST", {
+      headers: { "stripe-signature": `t=${t},v1=${v1}` },
+      body,
+    });
+    expect(signed.status).toBe(204);
   });
 
   // The Rust's session: `pricing: state.billing.is_some().then(PricingView::new)`. Without it a

@@ -764,3 +764,224 @@ Round 2's `forgetsWhateverIsThere` is gone: the poll no longer calls `deleteIf`,
 nothing. `signsInWhateverIsThere` now also fails four tests of this round's rules, named there.
 `storesLoginTwice` is caught by the cut walk; the walk's count no longer flags it, as a poll may
 now make 8 vault calls.
+
+## The Stripe slice: checkout, the portal, Stripe's webhook, the seat sync
+
+`/tmp/stripe-author/mutate.py`: each mutant alone, the suites run in order (`stripeRust`, `stripe`,
+`stripeLedger`, `history`, `walk`, the billing and webhook halves of `fixtures`), `--bail 1`, the
+first failing test named, the source restored. Survivors got a test, then were run again.
+
+52 mutants: 46 killed on the first run, 1 control, 5 survived, each a missing test, written, and
+killed by it on the rerun. No equivalent. S3 first looked equivalent: Effect's `fromEnv` already reads
+`""` as unset. The Worker's provider (Alchemy's `Workers/ConfigProvider.ts`) keeps empty strings,
+so the rule matters there, and its test now reads the bindings as the Worker does.
+
+| ID  | File                       | Mutant                                        | Killed by                                                                                       |
+| --- | -------------------------- | --------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| W1  | handlers: StripeWire.ts    | checkout form: two fields swapped             | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W2  | handlers: StripeWire.ts    | a trial without `payment_method_collection`   | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W3  | handlers: StripeWire.ts    | the customer first                            | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W4  | handlers: StripeWire.ts    | proration on an equal quantity                | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W5  | handlers: StripeWire.ts    | a space as %20                                | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W6  | handlers: StripeWire.ts    | `3.0` read as an integer                      | stripeRust: each call's method, path, form's bytes and headers                                  |
+| W7  | handlers: StripeWire.ts    | quantity not cut to u32                       | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W8  | handlers: StripeWire.ts    | `-0` an integer                               | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W9  | handlers: StripeWire.ts    | an installation id trimmed                    | stripeRust: reads a subscription out of Stripe's answer as the Rust reads it, integers whole    |
+| W10 | handlers: StripeWire.ts    | the first `t` kept                            | stripeRust: on every header the Rust was asked about                                            |
+| W11 | handlers: StripeWire.ts    | a bad `t` does not unset                      | stripeRust: on every header the Rust was asked about                                            |
+| W12 | handlers: StripeWire.ts    | hex in lower case only                        | stripeRust: on every header the Rust was asked about                                            |
+| W13 | handlers: StripeWire.ts    | tolerance one second short                    | stripeRust: on every header the Rust was asked about                                            |
+| W14 | handlers: StripeWire.ts    | comparison exits at the first difference      | stripe: compares every byte, wherever two signatures first differ                               |
+| W15 | handlers: StripeWire.ts    | only the last signature counts                | stripeRust: on every header the Rust was asked about                                            |
+| W16 | handlers: StripeWire.ts    | no `no message`                               | stripeRust: each call's result, or its failure in the Rust's words                              |
+| W17 | handlers: StripeWire.ts    | unknown status unnamed                        | stripeRust: each call's result, or its failure in the Rust's words                              |
+| W18 | handlers: StripeWire.ts    | no `.` after the time                         | stripeRust: on every header the Rust was asked about                                            |
+| H1  | handlers: StripeHttp.ts    | no idempotency key                            | stripeRust: each call's method, path, form's bytes and headers                                  |
+| H2  | handlers: StripeHttp.ts    | a 4xx retried                                 | stripe: not in an answer, a tool's result or a log line, even where Stripe echoes them          |
+| H3  | handlers: StripeHttp.ts    | a 5xx not retried                             | stripe: a 5xx, a 429, a 409, no answer: sent again, with the same key                           |
+| H4  | handlers: StripeHttp.ts    | Stripe-Should-Retry ignored                   | stripe: a 4xx is Stripe's answer: sent once, and not `down`                                     |
+| H5  | handlers: StripeHttp.ts    | no secret struck out                          | stripe: not in an answer, a tool's result or a log line, even where Stripe echoes them          |
+| H6  | handlers: StripeHttp.ts    | the call budget ignored                       | **survived**; stripe: a budget spent: the next call sends nothing, and fails `down`             |
+| H7  | handlers: StripeHttp.ts    | attempts unbounded                            | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| H8  | handlers: StripeHttp.ts    | no attempt timeout                            | stripe: a 5xx, a 429, a 409, no answer: sent again, with the same key                           |
+| H9  | handlers: StripeHttp.ts    | no `accept`                                   | stripeRust: each call's method, path, form's bytes and headers                                  |
+| H10 | handlers: StripeHttp.ts    | a 2xx unread not retried                      | **survived**; stripe: a 2xx garbled on the way: sent again under its key                        |
+| S1  | handlers: Stripe.ts        | trial end not in milliseconds                 | **survived**; stripe: a trial's end is stored in the store's milliseconds                       |
+| S2  | handlers: Stripe.ts        | an installation past 2^53 taken               | stripe: a subscription is MergeLoop's only by an installation its metadata names                |
+| S3  | handlers: Stripe.ts        | an empty webhook secret set                   | **survived**; stripe: an empty binding is unset, under the Worker's own provider                |
+| B1  | handlers: billing.ts       | a fresh attempt of another form reused        | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B2  | handlers: billing.ts       | the last attempt not retired                  | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B3  | handlers: billing.ts       | an open session left open                     | stripe: a checkout sent again is the same session at Stripe, its URL the same                   |
+| B4  | handlers: billing.ts       | a completed session always refuses            | stripe: a subscription ended: its completed session does not stop a new checkout                |
+| B5  | handlers: billing.ts       | a refused attempt kept                        | stripe: a 5xx Stripe keeps under the key: the next checkout gets a key of its own               |
+| B6  | handlers: billing.ts       | a lost attempt dropped                        | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| B7  | handlers: billing.ts       | the session never recorded                    | stripe: an attempt a day old is not sent again: its session expires, a new one opens            |
+| B8  | handlers: billing.ts       | the webhook does not read again               | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B9  | handlers: billing.ts       | kept changing taken as done                   | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B10 | handlers: billing.ts       | a quantity change not seen                    | stripe: Stripe changing while a delivery writes: what is stored is Stripe's last word           |
+| B11 | handlers: billing.ts       | seats set from the store, unread              | stripe: seats: set once, prorated once, though the sync is cut after Stripe took it             |
+| B12 | handlers: billing.ts       | no hold                                       | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| B13 | handlers: billing.ts       | an ended subscription not stored              | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| B14 | handlers: billing.ts       | a second trial                                | history: checkout and the portal check what the Rust's check, then ask Stripe                   |
+| B15 | handlers: billing.ts       | a subscription of another installation billed | **survived**; stripe: seats: a subscription Stripe says is another installation's is not billed |
+| B16 | handlers: billing.ts       | a lost session never asked for                | stripe: cut before or after Stripe takes any of its calls, and sent again: one session open     |
+| L1  | workspace: StripeLedger.ts | any attempt replaced                          | stripeLedger: an attempt replaces only the one its request read                                 |
+| L2  | workspace: StripeLedger.ts | a session settled on any attempt              | stripeLedger: a checkout attempt is the workspace's own, and settles with its session           |
+| L3  | workspace: StripeLedger.ts | any attempt dropped                           | stripeLedger: a checkout attempt is the workspace's own, and settles with its session           |
+| L4  | workspace: StripeLedger.ts | a held sync taken                             | stripe: seats: one sync at a time; one Stripe has ended is stored as ended, not billed          |
+| C0  | handlers: billing.ts       | control: a no-op                              | control: survives by construction                                                               |
+
+## The Stripe slice, round 2: Stripe asked at each decision, the ledger only the customer
+
+`/tmp/stripe-author-r2/mutate.py`: each mutant alone, the suites in order (`stripeAttacks`, `stripe`,
+`stripeFixtures`, `stripeRust`, `stripeLedger`, `history`, `walk`, the billing and webhook halves of
+`fixtures`), `--bail 1`, the first failing test named, the source restored. Survivors got a test, then
+were run again against it.
+
+48 mutants of this round's code and a control: 27 killed on their first run; 21 survived,
+each a missing test but N39, written, and killed by it on the rerun. N39 is equivalent (its row
+says why). Writing the survivors' tests found one bug, fixed in the same commit: a create that met a 409
+(a request of the same key still running) moved to the next round's key, so two sessions could open;
+now the key moves only past a 5xx Stripe answered (N49).
+
+The review's 13 surviving mutants that still have code to mutate, at the code as it is now: all
+killed. M30 to M32 mutated the checkout ledger's windows, which are gone; M41 (the release dropped) is
+N29 here.
+
+| ID  | File                       | Mutant                                           | Killed by                                                                                                                                                      |
+| --- | -------------------------- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N01 | handlers: billing.ts       | the recorded customer not used                   | history: checkout and the portal check what the Rust's check, then ask Stripe                                                                                  |
+| N02 | handlers: billing.ts       | a customer made, not recorded                    | stripe: Stripe forgetting its keys changes nothing: the next checkout reads Stripe                                                                             |
+| N03 | handlers: billing.ts       | Stripe's subscriptions not asked before          | **survived**; stripe: a customer Stripe bills already: refused before any session is made                                                                      |
+| N04 | handlers: billing.ts       | the stored subscription's customer not asked     | history: checkout and the portal check what the Rust's check, then ask Stripe                                                                                  |
+| N05 | handlers: billing.ts       | a trial though Stripe had one                    | **survived**; stripe: no trial for a customer Stripe has had a subscription of, though the store has none                                                      |
+| N06 | handlers: billing.ts       | no form mark on a session                        | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N07 | handlers: billing.ts       | an open session of another form handed back      | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N08 | handlers: billing.ts       | other open sessions not expired                  | stripeAttacks: two clicks at once, the first slow at Stripe: one session                                                                                       |
+| N09 | handlers: billing.ts       | a key of the request's own                       | stripe: two checkouts of different forms at once, the first slow: one session open                                                                             |
+| N10 | handlers: billing.ts       | a key without its round                          | **survived**; stripe: a 500 Stripe keeps under the key, nothing made: the next round's key makes one                                                           |
+| N11 | handlers: billing.ts       | another's session not read again                 | **survived**; stripe: a key another request used for another form: the sessions read again, one made                                                           |
+| N12 | handlers: billing.ts       | no check after the session is made               | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N13 | handlers: billing.ts       | the session made beside a subscription left open | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N14 | handlers: billing.ts       | every expiry failure swallowed                   | **survived**; stripe: an open session Stripe fails to expire: no second made beside it                                                                         |
+| N15 | handlers: billing.ts       | a session no longer open fails the checkout      | **survived**; stripe: a session completed while the checkout ran: the one it made goes, and it says so                                                         |
+| N16 | handlers: billing.ts       | an expired incomplete one bills                  | **survived**; stripe: a subscription Stripe will never bill again does not stop a checkout                                                                     |
+| N17 | handlers: billing.ts       | of two, not the later                            | **survived**; stripe: of two, the later by when Stripe made it, not by its id                                                                                  |
+| N18 | handlers: billing.ts       | a billing one not preferred                      | **survived**; stripe: one that bills over a later one that ended                                                                                               |
+| N19 | handlers: billing.ts       | another installation's stored one kept           | **survived**; stripe: a stored one Stripe says is now another's, or has none of: replaced                                                                      |
+| N20 | handlers: billing.ts       | a stored one Stripe has none of: 500             | **survived**; stripe: a stored one Stripe says is now another's, or has none of: replaced                                                                      |
+| N21 | handlers: billing.ts       | the write in place of none                       | stripeAttacks: a seat sync reading an old subscription does not undo a new one                                                                                 |
+| N22 | handlers: billing.ts       | the same written again                           | **survived**; stripe: a subscription stored as Stripe has it: nothing written again                                                                            |
+| N23 | handlers: billing.ts       | no hold check before a seat change               | **survived**; stripe: a run whose hold another took writes nothing (Stripe's active)                                                                           |
+| N24 | handlers: billing.ts       | seats as the page read them                      | stripeAttacks: a seat freed while the sync reads Stripe is not billed                                                                                          |
+| N25 | handlers: billing.ts       | the sync's place not moved                       | stripeAttacks: ten workspaces skipped do not stop the eleventh                                                                                                 |
+| N26 | handlers: billing.ts       | no wrap to the first                             | stripeAttacks: a run that lost its hold writes nothing, to Stripe or the store                                                                                 |
+| N27 | handlers: billing.ts       | one failure stops the run                        | stripeAttacks: one workspace Stripe refuses does not stop the rest                                                                                             |
+| N28 | handlers: billing.ts       | an ended subscription stored without the hold    | **survived**; stripe: a run whose hold another took writes nothing (Stripe's canceled)                                                                         |
+| N29 | handlers: billing.ts       | the hold never let go                            | stripe: holds the sync through every call to Stripe, and lets it go after                                                                                      |
+| N30 | handlers: billing.ts       | control: not applied                             | control: not applied                                                                                                                                           |
+| N31 | workspace: StripeLedger.ts | a later customer replaces the first              | stripeLedger: a workspace's customer is the first recorded, and its own                                                                                        |
+| N32 | workspace: StripeLedger.ts | the hold's end not checked                       | stripeLedger: one seat sync holds at a time, until its hold ends or it lets go                                                                                 |
+| N33 | workspace: StripeLedger.ts | any run moves the place                          | stripeLedger: the sync's place moves only while its run holds                                                                                                  |
+| N34 | workspace: Billing.ts      | a subscription replaces any                      | stripeAttacks: a seat sync reading an old subscription does not undo a new one                                                                                 |
+| N35 | workspace: Billing.ts      | a quantity set on any subscription               | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N36 | workspace: Billing.ts      | a quantity set without the hold                  | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N37 | workspace: Billing.ts      | a subscription replaced without the hold         | stripeLedger: under a seat sync's hold, only while it holds                                                                                                    |
+| N38 | handlers: Stripe.ts        | any price's subscription a workspace's           | **survived**; stripe: another product's subscription on the customer does not stop a checkout                                                                  |
+| N39 | handlers: Stripe.ts        | subscriptions of another customer kept           | **equivalent**: Stripe's list with `customer=` returns that customer's subscriptions only (its documented filter; the fake keeps it), so the filter drops none |
+| N40 | handlers: Stripe.ts        | another product's subscriptions counted          | **survived**; stripe: another product's subscription on the customer does not stop a checkout                                                                  |
+| N41 | handlers: Stripe.ts        | a customer's key of the request's own            | stripe: cut before or after Stripe takes any of its calls, and sent again: one session, its own                                                                |
+| N42 | handlers: Stripe.ts        | one session read                                 | stripeAttacks: two clicks at once, the first slow at Stripe: one session                                                                                       |
+| N43 | handlers: StripeHttp.ts    | a redirect a refusal                             | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| N44 | handlers: StripeHttp.ts    | Stripe's error type not carried                  | **survived**; stripe: a key another request used for another form: the sessions read again, one made                                                           |
+| N45 | handlers: StripeWire.ts    | the form mark read from another key              | stripe: a checkout sent again is the same session at Stripe, its URL the same                                                                                  |
+| N46 | handlers: StripeWire.ts    | checking stops at the first match                | stripe: each signature is checked by the platform's own `crypto.subtle.verify`, none compared here                                                             |
+| N47 | handlers: StripeWire.ts    | when Stripe made it not read                     | **survived**; stripe: of two, the later by when Stripe made it, not by its id                                                                                  |
+| N48 | handlers: billing.ts       | one round                                        | stripe: a 500 Stripe keeps under the key, its session made: found, not made twice                                                                              |
+| N49 | handlers: billing.ts       | a key moved on past a 409                        | stripe: two checkouts of different forms at once, the first slow: one session open                                                                             |
+| M06 | handlers: StripeWire.ts    | the review's M06: an id not escaped              | stripe: a subscription's id is escaped in its path; a key on an object's prototype is no key                                                                   |
+| M07 | handlers: StripeWire.ts    | the review's M07: a prototype key read           | stripe: a subscription's id is escaped in its path; a key on an object's prototype is no key                                                                   |
+| M15 | handlers: StripeHttp.ts    | the review's M15: redirects followed             | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| M18 | handlers: StripeHttp.ts    | the review's M18: no budget not down             | stripe: outside a budget, a call sends nothing and fails `down`                                                                                                |
+| M19 | handlers: StripeHttp.ts    | the review's M19: a call at the deadline         | stripe: at its deadline, a call sends nothing                                                                                                                  |
+| M20 | handlers: StripeHttp.ts    | the review's M20: a wait past the deadline       | stripe: no wait for a retry the deadline would not leave time to send                                                                                          |
+| M21 | handlers: StripeHttp.ts    | the review's M21: no doubling                    | stripe: a retry waits half a second, then a second                                                                                                             |
+| M22 | handlers: StripeHttp.ts    | the review's M22: a 300 taken                    | stripe: a redirect is Stripe failing to answer, and is never followed                                                                                          |
+| M25 | handlers: Stripe.ts        | the review's M25: a trial end below zero         | stripe: a trial's end below zero, or past what milliseconds hold, is none                                                                                      |
+| M26 | handlers: Stripe.ts        | the review's M26: a trial end past milliseconds  | stripe: a trial's end below zero, or past what milliseconds hold, is none                                                                                      |
+| M27 | handlers: Stripe.ts        | the review's M27: an expiry's key its own        | stripe: an expiry is sent under one key, the session's own, however often                                                                                      |
+| M37 | handlers: billing.ts       | the review's M37: a status change unseen         | stripeAttacks: canceled, then subscribing again with the same seats: a page that works                                                                         |
+| M38 | handlers: billing.ts       | the review's M38: a trial end change unseen      | stripe: Stripe's trial end changing after the write: written again                                                                                             |
+
+## The Stripe slice, round 3: one key a checkout, MergeLoop's by product, whole lists
+
+`/tmp/stripe-author-r3/mutate.py`: each mutant alone, the suites in order (`stripeRecheck`,
+`stripeSurvivors`, `stripeAttacks`, `stripe`, `stripeFixtures`, `stripeRust`, `stripeLedger`, `history`,
+`walk`, the billing and webhook halves of `fixtures`), `--bail 1`, the first failing test named, the
+source restored. Survivors got a test, then were run again against it.
+
+31 mutants of this round's code, three wrong implementations of mine among them (WR1: any 5xx
+moves the key; WR2: MergeLoop's by price; WR3: the cursor passes every workspace of its page), the
+re-check's W6 (the cursor never passes a failure), and a control. 9 survived the first run, each a missing test, written, and killed by it on the rerun: P01, P04, P08,
+P10, P15, P23, P24, P28, P29. P06's first form did not compile, and was run again in one that does. No
+equivalent. P04's test calls `openSession` itself (exported for it): a route's budget never leaves a
+create with nothing to send.
+
+The re-check's 22 surviving mutants, at the code as it is now: all killed. R01 is P09 here.
+
+| ID  | File                    | Mutant                                                              | Killed by                                                                                                         |
+| --- | ----------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| P01 | handlers: billing.ts    | a 500 moves the key though not replayed                             | **survived**; stripe: P01: a 500 Stripe did not keep moves no request to a key of its own                         |
+| WR1 | handlers: billing.ts    | wrong implementation: any 5xx moves the key                         | stripeRecheck: a request that met 503s and one that did not make one session between them                         |
+| P03 | handlers: billing.ts    | the customer's key never moves                                      | stripeRecheck: a 500 Stripe saved for the customer: one customer, made under the next key                         |
+| P04 | handlers: billing.ts    | a spent budget read as Stripe down                                  | **survived**; stripe: P04: a create the budget left nothing for fails at once, in its own words                   |
+| P05 | handlers: billing.ts    | the key ignores the keys spent                                      | stripeRecheck: a 500 Stripe saved and replays: every request moves to the same next key                           |
+| P06 | handlers: billing.ts    | the key ignores the newest session                                  | stripeRecheck: an open session behind three newer ended ones is found (first run: did not compile; target fixed)  |
+| P07 | handlers: Stripe.ts     | a session listed open that is not, taken as open                    | stripeSurvivors: R19: a session listed as open that is not is no open session                                     |
+| P08 | handlers: Stripe.ts     | open sessions past a page taken in part                             | **survived**; stripe: P08: open sessions past a page are refused, not read in part                                |
+| P09 | handlers: Stripe.ts     | one page of subscriptions                                           | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P10 | handlers: Stripe.ts     | subscriptions past the pages taken in part                          | **survived**; stripe: P10: subscriptions past the pages read are refused, not read in part                        |
+| P11 | handlers: Stripe.ts     | any product's subscription MergeLoop's                              | stripe: another product's subscription on the customer does not stop a checkout                                   |
+| WR2 | handlers: Stripe.ts     | wrong implementation: MergeLoop's by its price                      | stripeRecheck: subscribers on the old price are still billed, ended, and refused a second                         |
+| P13 | handlers: Stripe.ts     | the product asked each time                                         | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P14 | handlers: billing.ts    | access no rank of its own                                           | stripeRecheck: an earlier active one kept over a later incomplete one                                             |
+| P15 | handlers: billing.ts    | an ended one over one that bills                                    | **survived**; stripe: P15: one that bills over a later one ended                                                  |
+| P16 | handlers: billing.ts    | two that bill not logged                                            | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P17 | handlers: billing.ts    | the webhook does not log two                                        | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P18 | handlers: billing.ts    | the checkout does not log two before                                | stripeRecheck: two that bill: an error naming the installation and both, at each sight                            |
+| P19 | handlers: billing.ts    | the portal for a stored customer only                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| P20 | handlers: billing.ts    | the view manageable by the store only                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| P21 | handlers: billing.ts    | no last look                                                        | stripeRecheck: a subscription stored while the checkout ran: its session goes, and it says so                     |
+| P22 | handlers: billing.ts    | the last look ignores the store                                     | stripeRecheck: a subscription stored while the checkout ran: its session goes, and it says so                     |
+| P23 | handlers: billing.ts    | a session found among others skips the last look                    | **survived**; stripe: P23: its own session found beside another: the last look still runs                         |
+| P24 | handlers: billing.ts    | no cap on the sessions expired                                      | **survived**; stripe: P24: more open sessions than a round expires: refused, none expired                         |
+| WR3 | handlers: billing.ts    | wrong implementation: the cursor passes every workspace of the page | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| W6  | handlers: billing.ts    | the review's W6: the cursor never passes a failure                  | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| P27 | handlers: billing.ts    | no word of what is still due                                        | stripeRecheck: two workspaces that hang starve none: 25 due, all reached in four runs                             |
+| P28 | handlers: billing.ts    | the hold checked for now only                                       | **survived**; stripe: P28: a hold that ends before the budget does stops the seat change                          |
+| P29 | workspace: Billing.ts   | every live subscription counted due                                 | **survived**; stripe: P29: a run that leaves nothing due says nothing of it                                       |
+| P30 | handlers: Stripe.ts     | the second page the first again                                     | stripeRecheck: an active subscription behind a hundred newer ended ones is seen                                   |
+| P32 | handlers: Stripe.ts     | the customer's key the same, spent or not                           | stripeRecheck: a 500 Stripe saved for the customer: one customer, made under the next key                         |
+| P99 | handlers: billing.ts    | control: not applied                                                | control: not applied                                                                                              |
+| R03 | handlers: Stripe.ts     | the re-check's R03: a customer unescaped                            | stripeSurvivors: R03, R04: a customer is escaped in each list's query                                             |
+| R04 | handlers: Stripe.ts     | the re-check's R04: a customer unescaped                            | stripeSurvivors: R03, R04: a customer is escaped in each list's query                                             |
+| R05 | handlers: Stripe.ts     | the re-check's R05: a customer without an id taken                  | stripeSurvivors: R05: a customer Stripe answered without an id is a failure                                       |
+| R06 | handlers: Stripe.ts     | the re-check's R06: a time past milliseconds taken                  | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R11 | handlers: Stripe.ts     | the re-check's R11: a time below zero taken                         | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R08 | handlers: Stripe.ts     | the re-check's R08: a session without an id taken                   | stripeSurvivors: R08, R18: a session listed without an id is a failure                                            |
+| R18 | handlers: StripeWire.ts | the re-check's R18: a session's id may be none                      | stripeSurvivors: R08, R18: a session listed without an id is a failure                                            |
+| R19 | handlers: StripeWire.ts | the re-check's R19: every session open                              | stripeSurvivors: R19: a session listed as open that is not is no open session                                     |
+| R21 | handlers: StripeWire.ts | the re-check's R21: a list without data its own item                | stripeSurvivors: R21: a list without its data is empty                                                            |
+| R26 | handlers: billing.ts    | the re-check's R26: only access bills                               | stripeRecheck: a customer refused a checkout is not refused the portal                                            |
+| R27 | handlers: billing.ts    | the re-check's R27: a tie to the lesser id                          | stripeSurvivors: R27: of two made in the same second, the greater id, in either order                             |
+| R29 | handlers: billing.ts    | the re-check's R29: a short mark                                    | stripeSurvivors: R29: a session's form mark is 32 hex digits                                                      |
+| R30 | handlers: billing.ts    | the re-check's R30: a 400 to send again swallowed                   | stripeSurvivors: R30: an expiry Stripe says to send again is no session ended                                     |
+| R35 | handlers: billing.ts    | the re-check's R35: a 404 to send again taken                       | stripeSurvivors: R35: a stored subscription Stripe failed to read, though 404, keeps it: 500                      |
+| R36 | handlers: billing.ts    | the re-check's R36: another id the same                             | stripeSurvivors: R36: another subscription of the same fields is still another, and written                       |
+| R37 | handlers: billing.ts    | the re-check's R37: another customer the same                       | stripeSurvivors: R37, R38: a stored subscription whose customer Stripe changed is written                         |
+| R38 | handlers: billing.ts    | the re-check's R38: another item the same                           | stripeSurvivors: R37, R38: a stored subscription whose item Stripe changed is written                             |
+| R39 | handlers: billing.ts    | the re-check's R39: a run goes on without its hold                  | stripeSurvivors: R39: a run whose hold another took asks Stripe of no workspace after                             |
+| R40 | handlers: billing.ts    | the re-check's R40: a place of 1 read as none                       | stripeSurvivors: R40: a run starts after the installation the last got past, the first too                        |
+| R48 | workspace: Billing.ts   | the re-check's R48: a hold at its end still held                    | stripeLedger: under a seat sync's hold, only while it holds                                                       |
+| R07 | handlers: Stripe.ts     | the re-check's R07: no time, the latest                             | stripeSurvivors: R06, R07, R11: when Stripe made it, read as none past what a number holds, absent, or below zero |
+| R43 | handlers: billing.ts    | the re-check's R43: the release unbounded                           | stripeSurvivors: R43: a release that hangs holds the run no longer than its bound                                 |

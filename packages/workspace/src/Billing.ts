@@ -12,6 +12,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { Batch } from "./Batch.ts";
 import { recordFits } from "./internal.ts";
 import { REMAINING_CAP, type Swept, sweepSize } from "./Sessions.ts";
+import type { SeatSyncHold } from "./StripeLedger.ts";
 import { type Page, pageSize } from "./Workspaces.ts";
 
 /** A workspace's Stripe subscription, as Stripe last told. */
@@ -68,6 +69,27 @@ export class Billing extends Context.Service<
       installationId: number,
       quantity: number,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * Saves `s` as the workspace's subscription only in place of the one read, `expected` (its
+     * Stripe id; `None`: none stored), and only while `hold`, if given, still holds the seat
+     * sync: one statement. Whether it was written.
+     */
+    readonly replaceSubscription: (
+      installationId: number,
+      s: Subscription,
+      expected: Option.Option<string>,
+      hold?: SeatSyncHold,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Sets the quantity of the workspace's subscription `subscription`, only while it is still the
+     * one stored and `hold` holds the seat sync: one statement. Whether it was written.
+     */
+    readonly setQuantityOf: (
+      installationId: number,
+      subscription: string,
+      quantity: number,
+      hold: SeatSyncHold,
+    ) => Effect.Effect<boolean, StoreError>;
     /** Gives `login` a seat: whether they had none. */
     readonly addSeat: (
       installationId: number,
@@ -95,6 +117,8 @@ export class Billing extends Context.Service<
       limit: number,
       after: Option.Option<number>,
     ) => Effect.Effect<Page<Unsynced, number>, StoreError>;
+    /** How many live subscriptions' quantity is not their seats: one statement. */
+    readonly unsyncedCount: Effect.Effect<number, StoreError>;
     readonly recordFairUse: (
       installationId: number,
       kind: FairUse,
@@ -151,6 +175,50 @@ export class Billing extends Context.Service<
             yield* naturals({ installationId, quantity });
             yield* sql`UPDATE billing SET quantity = ${quantity}
               WHERE installation_id = ${installationId}`;
+          }).pipe(wrap("save quantity")),
+        replaceSubscription: (installationId, s, expected, hold) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, quantity: s.quantity });
+            if (Option.isSome(s.trialEnd)) yield* naturals({ trialEnd: s.trialEnd.value });
+            yield* recordFits("billing", {
+              stripe_customer: s.customer,
+              stripe_subscription: s.id,
+              stripe_item: s.item,
+              status: s.status,
+            });
+            const held =
+              hold === undefined
+                ? sql`1 = 1`
+                : sql`EXISTS (SELECT 1 FROM seat_sync_runs WHERE id = 1
+                    AND holder = ${hold.holder} AND held_until > ${hold.now})`;
+            const over = Option.match(expected, {
+              onNone: () => sql`0`,
+              onSome: (id) => sql`billing.stripe_subscription = ${id}`,
+            });
+            const rows = yield* sql<{ installation_id: number }>`INSERT INTO billing
+                (installation_id, stripe_customer, stripe_subscription, stripe_item, status,
+                 quantity, trial_end)
+              SELECT ${installationId}, ${s.customer}, ${s.id}, ${s.item}, ${s.status},
+                ${s.quantity}, ${Option.getOrNull(s.trialEnd)}
+              WHERE ${held}
+              ON CONFLICT (installation_id) DO UPDATE SET stripe_customer = excluded.stripe_customer,
+                stripe_subscription = excluded.stripe_subscription,
+                stripe_item = excluded.stripe_item, status = excluded.status,
+                quantity = excluded.quantity, trial_end = excluded.trial_end
+              WHERE ${over}
+              RETURNING installation_id`;
+            return rows.length === 1;
+          }).pipe(wrap("replace subscription")),
+        setQuantityOf: (installationId, subscription, quantity, hold) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, quantity });
+            const rows = yield* sql<{ installation_id: number }>`UPDATE billing
+              SET quantity = ${quantity}
+              WHERE installation_id = ${installationId} AND stripe_subscription = ${subscription}
+                AND EXISTS (SELECT 1 FROM seat_sync_runs WHERE id = 1
+                  AND holder = ${hold.holder} AND held_until > ${hold.now})
+              RETURNING installation_id`;
+            return rows.length === 1;
           }).pipe(wrap("save quantity")),
         addSeat: (installationId, login, at) =>
           Effect.gen(function* () {
@@ -215,6 +283,14 @@ export class Billing extends Context.Service<
                   : Option.none(),
             };
           }).pipe(wrap("read unsynced subscriptions")),
+        unsyncedCount: sql<{ n: number }>`SELECT count(*) AS n FROM (SELECT b.installation_id
+            FROM billing b LEFT JOIN seats s USING (installation_id)
+            WHERE b.status IN ('trialing', 'active', 'past_due')
+            GROUP BY b.installation_id
+            HAVING max(count(s.login), 1) <> b.quantity)`.pipe(
+          Effect.map((rows) => rows[0]?.n ?? 0),
+          wrap("count unsynced subscriptions"),
+        ),
         recordFairUse: (installationId, kind, at) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, at });

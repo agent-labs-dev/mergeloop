@@ -6,17 +6,11 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import type { WebhooksHandlers } from "@mergeloop/api/handlers";
 import { rereads } from "@mergeloop/discovery";
-import { fixedAt, type Stripe } from "@mergeloop/handlers";
+import { type BillingServices, fixedAt } from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { type DoorMessageEncoded, type Rereads, sign, WebhookSecret } from "@mergeloop/webhooks";
-import {
-  Batch,
-  type Billing,
-  migrate,
-  primaryServices,
-  type Workspaces as WorkspaceRecords,
-} from "@mergeloop/workspace";
+import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -94,7 +88,7 @@ export interface Options {
   readonly webhooks?: Layer.Layer<
     WebhooksHandlers,
     never,
-    RepoQueues | Rereads | WebhookSecret | Background | Drain | Billing | WorkspaceRecords | Stripe
+    RepoQueues | Rereads | WebhookSecret | Background | Drain | BillingServices
   >;
   /**
    * The name a delivery's object is found by, as a wrong mount would make it: `repo:<id>`, the

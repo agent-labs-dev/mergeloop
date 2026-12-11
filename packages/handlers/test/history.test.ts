@@ -15,8 +15,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect } from "vitest";
-import { Stripe, type StripeApi, StripeFailed } from "../src/index.ts";
+import { Stripe } from "../src/index.ts";
 import { make as queuePort } from "../src/queue.ts";
+import { FakeStripe } from "./fakeStripe.ts";
 import { eventRow, exitRow, finding, known, project, reviewRow, summaryOf } from "./seed.ts";
 import {
   type Answer,
@@ -33,6 +34,7 @@ import {
   toolCall,
   userToken,
 } from "./support.ts";
+import { passingTime } from "./walk.ts";
 
 const get = (path: string, headers: Record<string, string> = {}) => req("GET", path, { headers });
 // biome-ignore lint/suspicious/noExplicitAny: a JSON answer, read field by field as the Rust's tests do.
@@ -56,42 +58,6 @@ const readsOther = (call: Call): Scripted =>
         }),
       ]
     : github(call);
-
-/** Stripe faked: it signs `t=1,v1=good`, and its subscription `sub_1` is installation 1's. */
-const fakeStripe = (asked: Array<string>, o: { installation?: number | null } = {}) =>
-  Layer.succeed(
-    Stripe,
-    Option.some<StripeApi>({
-      verify: (signature) => Effect.succeed(signature === "t=1,v1=good"),
-      checkout: (r) =>
-        Effect.sync(() => {
-          const trial = Option.getOrElse(Option.map(r.trialDays, String), () => "none");
-          const customer = Option.getOrElse(r.customer, () => "no customer");
-          asked.push(`checkout ${r.installationId} ${r.account} ${r.seats} ${trial} ${customer}`);
-          return "https://checkout.stripe.test/c";
-        }),
-      portal: (id, account, customer) =>
-        Effect.sync(() => {
-          asked.push(`portal ${id} ${account} ${customer}`);
-          return "https://billing.stripe.test/p";
-        }),
-      subscription: (id) =>
-        Effect.sync(() => {
-          asked.push(`subscription ${id}`);
-          return {
-            subscription: {
-              customer: "cus_1",
-              id,
-              item: "si_1",
-              status: "active",
-              quantity: 3,
-              trialEnd: Option.none(),
-            },
-            installationId: Option.fromNullishOr(o.installation === undefined ? 1 : o.installation),
-          };
-        }),
-    }),
-  );
 
 const sub = (status: string, trialEnd: number | null = null): Subscription => ({
   customer: "cus",
@@ -142,7 +108,7 @@ describe("crates/web/src/lib.rs", () => {
         );
       const off = app({ stripe: Stripe.off });
       expect(yield* stripe(off, "t=1,v1=00")).toEqual([404, "billing is off"]);
-      const on = app({ stripe: fakeStripe([]) });
+      const on = app();
       expect(yield* stripe(on, "t=1,v1=00")).toEqual([401, "bad signature"]);
     }),
   );
@@ -512,8 +478,15 @@ describe("billing, beyond the Rust's tests", () => {
   );
 
   it.effect("checkout and the portal check what the Rust's check, then ask Stripe", () => {
-    const asked: Array<string> = [];
-    const a = app({ stripe: fakeStripe(asked) });
+    const a = app();
+    const sent = () =>
+      a.stripe.calls.map((c) => {
+        const f = new URLSearchParams(c.body);
+        const who = c.query.get("customer") ?? f.get("customer") ?? "";
+        return c.method === "POST" && c.path === "/v1/checkout/sessions"
+          ? `${c.method} ${c.path} ${f.get("line_items[0][quantity]")} ${f.get("subscription_data[trial_period_days]") ?? "-"} ${who}`
+          : `${c.method} ${c.path} ${who}`.trimEnd();
+      });
     return a.run(
       Effect.gen(function* () {
         yield* session("tok");
@@ -526,75 +499,115 @@ describe("billing, beyond the Rust's tests", () => {
           T0,
         );
         expect(yield* post("/api/w/1/billing/portal")).toEqual([409, "Not subscribed yet."]);
-        expect(yield* post("/api/w/1/billing/checkout")).toEqual([
-          200,
-          '{"url":"https://checkout.stripe.test/c"}',
-        ]);
+        const first = yield* post("/api/w/1/billing/checkout");
+        expect(first[0]).toBe(200);
+        expect(JSON.parse(first[1] as string).url).toMatch(
+          /^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_/,
+        );
         const billing = yield* Billing;
         yield* billing.addSeat(1, "ada", T0);
         yield* billing.addSeat(1, "bob", T0);
-        yield* billing.setSubscription(1, sub("canceled"));
+        yield* billing.setSubscription(1, { ...sub("canceled"), customer: "cus_ws1" });
         expect((yield* post("/api/w/1/billing/checkout"))[0]).toBe(200);
-        expect(yield* post("/api/w/1/billing/portal")).toEqual([
-          200,
-          '{"url":"https://billing.stripe.test/p"}',
-        ]);
+        const portal = yield* post("/api/w/1/billing/portal");
+        expect(portal[0]).toBe(200);
+        expect(JSON.parse(portal[1] as string).url).toMatch(/^https:\/\/billing\.stripe\.com\/p\//);
         yield* billing.setSubscription(1, sub("past_due"));
         expect(yield* post("/api/w/1/billing/checkout")).toEqual([502, "already subscribed"]);
-        // One seat at least; a trial only before any subscription.
-        expect(asked).toEqual([
-          "checkout 1 acme 1 14 no customer",
-          "checkout 1 acme 2 none cus",
-          "portal 1 acme cus",
+        // One seat at least; a trial only before any subscription, by the store and Stripe. The
+        // workspace's customer made first, and every checkout its; the second, of another form,
+        // expired the first's session. The stored subscription's customer is asked too.
+        expect(sent()).toEqual([
+          "POST /v1/customers",
+          "GET /v1/subscriptions cus_1",
+          // The open sessions, then the newest of any status, whose id the key is made of.
+          "GET /v1/checkout/sessions cus_1",
+          "GET /v1/checkout/sessions cus_1",
+          "POST /v1/checkout/sessions 1 14 cus_1",
+          // The open sessions again, after the make: only the oldest stays open.
+          "GET /v1/checkout/sessions cus_1",
+          "GET /v1/subscriptions cus_1",
+          "GET /v1/subscriptions cus_1",
+          "GET /v1/subscriptions cus_ws1",
+          "GET /v1/checkout/sessions cus_1",
+          "POST /v1/checkout/sessions/cs_2/expire",
+          "GET /v1/checkout/sessions cus_1",
+          "POST /v1/checkout/sessions 2 - cus_1",
+          "GET /v1/checkout/sessions cus_1",
+          "GET /v1/subscriptions cus_1",
+          "GET /v1/subscriptions cus_ws1",
+          "POST /v1/billing_portal/sessions cus_ws1",
         ]);
+        expect(a.stripe.open(T0).map((s) => s.customer)).toEqual(["cus_1"]);
       }),
     );
   });
 
-  it.effect("Stripe's webhook saves the subscription it names, and nothing else", () =>
-    Effect.gen(function* () {
-      const hook = (
-        a: ReturnType<typeof app>,
-        body: string,
-        signature = "t=1,v1=good",
-      ): Effect.Effect<readonly [number, string, Option.Option<Subscription>], unknown, never> =>
-        a.run(
-          Effect.gen(function* () {
-            const r = yield* a.fetch(
-              req("POST", "/webhooks/stripe", { headers: { "stripe-signature": signature }, body }),
-            );
-            return [r.status, r.text, yield* (yield* Billing).subscription(1)] as const;
-          }),
-        ) as never;
-      const updated = JSON.stringify({
-        type: "customer.subscription.updated",
-        data: { object: { id: "sub_9" } },
-      });
-      const asked: Array<string> = [];
-      const [status, , saved] = yield* hook(app({ stripe: fakeStripe(asked) }), updated);
-      expect(status).toBe(204);
-      expect(Option.map(saved, (s) => [s.id, s.status, s.quantity])).toEqual(
-        Option.some(["sub_9", "active", 3]),
-      );
-      const completed = JSON.stringify({
-        type: "checkout.session.completed",
-        data: { object: { subscription: "sub_8" } },
-      });
-      expect((yield* hook(app({ stripe: fakeStripe(asked) }), completed))[0]).toBe(204);
-      expect(asked).toEqual(["subscription sub_9", "subscription sub_8"]);
-      // Another product's subscription, on the shared account: nothing saved.
-      const theirs = yield* hook(app({ stripe: fakeStripe([], { installation: null }) }), updated);
-      expect([theirs[0], theirs[2]]).toEqual([204, Option.none()]);
-      // An event of no subscription asks Stripe nothing.
-      const none: Array<string> = [];
-      const invoice = JSON.stringify({ type: "invoice.paid", data: { object: { id: "in_1" } } });
-      expect((yield* hook(app({ stripe: fakeStripe(none) }), invoice))[0]).toBe(204);
-      expect(none).toEqual([]);
-      expect((yield* hook(app({ stripe: fakeStripe(none) }), "{not json"))[0]).toBe(400);
-      // Not ported: 501 where it would ask Stripe, after the signature, before any write.
-      const notPorted = yield* hook(app(), updated);
-      expect([notPorted[0], notPorted[2]]).toEqual([501, Option.none()]);
-    }),
+  it.effect(
+    "Stripe's webhook saves the subscription it names, as Stripe has it, and nothing else",
+    () =>
+      Effect.gen(function* () {
+        const hook = (a: ReturnType<typeof app>, payload: unknown, raw?: string) =>
+          a.run(
+            Effect.gen(function* () {
+              const e = a.stripe.event(payload, T0_SECS);
+              const r = yield* a.fetch(
+                req("POST", "/webhooks/stripe", {
+                  headers: {
+                    "stripe-signature":
+                      raw === undefined ? e.signature : a.stripe.signed(raw, T0_SECS).signature,
+                  },
+                  body: raw ?? e.body,
+                }),
+              );
+              return [r.status, r.text, yield* (yield* Billing).subscription(1)] as const;
+            }),
+          );
+        const fresh = () => {
+          const f = new FakeStripe();
+          f.addSubscription({ id: "sub_9", quantity: 3, metadata: { installation_id: "1" } });
+          return app({ stripeApi: f });
+        };
+        // The payload says canceled; Stripe says active: Stripe's word is stored.
+        const updated = {
+          type: "customer.subscription.updated",
+          data: {
+            object: {
+              id: "sub_9",
+              status: "canceled",
+              items: { data: [{ id: "x", quantity: 99 }] },
+            },
+          },
+        };
+        const [status, , saved] = yield* hook(fresh(), updated);
+        expect(status).toBe(204);
+        expect(Option.map(saved, (s) => [s.id, s.status, s.quantity, s.item])).toEqual(
+          Option.some(["sub_9", "active", 3, "si_sub_9"]),
+        );
+        const completed = {
+          type: "checkout.session.completed",
+          data: { object: { subscription: "sub_9" } },
+        };
+        const a = fresh();
+        expect((yield* hook(a, completed))[0]).toBe(204);
+        expect(a.stripe.calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+          "GET /v1/prices/price_seat",
+          "GET /v1/subscriptions/sub_9",
+          "GET /v1/subscriptions/sub_9",
+        ]);
+        // Another product's subscription, on the shared account: nothing saved.
+        const f = new FakeStripe();
+        f.addSubscription({ id: "sub_9", metadata: { product: "nebula" } });
+        const theirs = yield* hook(app({ stripeApi: f }), updated);
+        expect([theirs[0], theirs[2]]).toEqual([204, Option.none()]);
+        // An event of no subscription asks Stripe nothing.
+        const none = fresh();
+        expect(
+          (yield* hook(none, { type: "invoice.paid", data: { object: { id: "in_1" } } }))[0],
+        ).toBe(204);
+        expect(none.stripe.calls).toEqual([]);
+        expect((yield* hook(fresh(), null, "{not json"))[0]).toBe(400);
+      }),
   );
 });
 
@@ -911,27 +924,23 @@ describe("what the mutation pass asked for", () => {
   });
 
   it.effect("Stripe failing under the webhook is a 500, so Stripe sends it again", () => {
-    const failing = Layer.succeed(
-      Stripe,
-      Option.some<StripeApi>({
-        verify: () => Effect.succeed(true),
-        checkout: () => Effect.die("unused"),
-        portal: () => Effect.die("unused"),
-        subscription: () => Effect.fail(new StripeFailed({ message: "Stripe is down" })),
-      }),
-    );
-    const a = app({ stripe: failing });
+    const f = new FakeStripe().fail(() => true, { kind: "outage", status: 503 }, 99);
+    f.addSubscription({ id: "sub_1", metadata: { installation_id: "1" } });
+    const a = app({ stripeApi: f });
     return a.run(
       Effect.gen(function* () {
-        const res = yield* a.fetch(
-          req("POST", "/webhooks/stripe", {
-            headers: { "stripe-signature": "t=1,v1=x" },
-            body: JSON.stringify({
-              type: "customer.subscription.deleted",
-              data: { object: { id: "sub_1" } },
-            }),
-          }),
+        const e = f.event(
+          { type: "customer.subscription.deleted", data: { object: { id: "sub_1" } } },
+          T0_SECS,
         );
+        const res = yield* a
+          .fetch(
+            req("POST", "/webhooks/stripe", {
+              headers: { "stripe-signature": e.signature },
+              body: e.body,
+            }),
+          )
+          .pipe(passingTime);
         expect(res.status).toBe(500);
         expect(yield* (yield* Billing).subscription(1)).toEqual(Option.none());
       }),
@@ -1091,8 +1100,7 @@ describe("round 2", () => {
   );
 
   it.effect("a checkout counts this workspace's seats only", () => {
-    const asked: Array<string> = [];
-    const a = app({ stripe: fakeStripe(asked) });
+    const a = app();
     return a.run(
       Effect.gen(function* () {
         yield* session("tok");
@@ -1106,14 +1114,22 @@ describe("round 2", () => {
         yield* billing.addSeat(1, "eve", T0);
         const res = yield* a.fetch(req("POST", "/api/w/1/billing/checkout", { headers: COOKIE }));
         expect(res.status).toBe(200);
-        expect(asked).toEqual(["checkout 1 acme 2 14 no customer"]);
+        const made = a.stripe.calls.filter(
+          (c) => c.method === "POST" && c.path === "/v1/checkout/sessions",
+        );
+        const form = new URLSearchParams(made[0]?.body);
+        expect([
+          made.length,
+          form.get("line_items[0][quantity]"),
+          form.get("client_reference_id"),
+        ]).toEqual([1, "2", "1"]);
+        expect(a.stripe.open(T0).length).toBe(1);
       }),
     );
   });
 
   it.effect("Stripe's webhook past its body limit is 413, and saves nothing", () => {
-    const asked: Array<string> = [];
-    const a = app({ stripe: fakeStripe(asked) });
+    const a = app();
     return a.run(
       Effect.gen(function* () {
         const event = JSON.stringify({
@@ -1130,7 +1146,7 @@ describe("round 2", () => {
           413,
           "Failed to buffer the request body: length limit exceeded",
         ]);
-        expect(asked).toEqual([]);
+        expect(a.stripe.calls).toEqual([]);
         expect(yield* (yield* Billing).subscription(1)).toEqual(Option.none());
       }),
     );

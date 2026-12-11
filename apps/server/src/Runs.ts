@@ -1,6 +1,6 @@
 // The Worker's bounded runs as the GitHub App: discovery's `drain` and `scan`, the webhooks'
 // `sweep`, each on a cron of its own, and the drain once more after a delivery that asked for a
-// reread (`Webhooks.ts`).
+// reread (`Webhooks.ts`); and billing's seat sync, on its own, which needs no App.
 //
 // Each scheduled run is one bounded run, within a time limit shorter than its schedule's
 // interval, and logged, its failure too: Alchemy's cron source swallows a failure, so a run
@@ -19,10 +19,15 @@
 // - a delivery: the secret 1, its object 1, its asks 1 (`MAX_ASKS` a statement; a delivery asks
 //   for one), then the drain after it, 501: 504. At most one such drain runs in an isolate at a
 //   time, and none for a delivery its object had applied already.
+// - seats: `SYNC_CALLS` 63 to Stripe, 46 to D1 (`billing.ts`): 109. Off (no Stripe), none. Its
+//   budget starts before its hold (`StripeLedger.holdSeatSync`, `SYNC_HOLD_MS`) and ends before
+//   it; every write carries the hold, and its release is bounded, so two never set one
+//   subscription's seats in turn.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { drain, drainHolding, RELEASE_MS, scan } from "@mergeloop/discovery";
 import { App, Hooks, Installations, User } from "@mergeloop/github";
+import { syncSeats } from "@mergeloop/handlers";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { sweep } from "@mergeloop/webhooks";
 import { Redeliveries } from "@mergeloop/workspace";
@@ -190,11 +195,19 @@ export interface Scheduled<R> {
   readonly run: Effect.Effect<unknown, unknown, R>;
 }
 
+/** Billing's seats, set in Stripe where they changed: every minute, as the Rust's loop. */
+export const SEATS = {
+  cron: "* * * * *",
+  limit: Duration.seconds(45),
+  run: syncSeats,
+};
+
 /** The Worker's scheduled runs, each on its own cron. */
 export const CRONS = [
   { name: "drain", ...DRAIN },
   { name: "scan", ...SCAN },
   { name: "sweep", ...SWEEP },
+  { name: "seats", ...SEATS },
 ] as const;
 
 /**

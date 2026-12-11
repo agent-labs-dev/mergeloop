@@ -398,6 +398,23 @@ export const PUSHES_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+/**
+ * What billing keeps of Stripe that Stripe cannot be asked for at once (`StripeLedger`): each
+ * workspace's Stripe customer, once made, and the one seat sync's hold and where it got to.
+ */
+export const STRIPE_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE stripe_customers (
+    installation_id INTEGER PRIMARY KEY,
+    customer TEXT NOT NULL
+  ) STRICT`,
+  `CREATE TABLE seat_sync_runs (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    holder TEXT NOT NULL,
+    held_until INTEGER NOT NULL,
+    after INTEGER NOT NULL DEFAULT 0
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -406,6 +423,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "4_reread_state": REREADS_STATE_DDL,
   "5_redelivery_runs": REDELIVERY_RUNS_DDL,
   "6_pushed_commits": PUSHES_DDL,
+  "7_stripe": STRIPE_DDL,
 };
 
 /**

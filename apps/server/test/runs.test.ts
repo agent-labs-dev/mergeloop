@@ -3,6 +3,7 @@
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { HOLD_MS, RELEASE_MS } from "@mergeloop/discovery";
+import { SYNC_HOLD_MS, SYNC_MS } from "@mergeloop/handlers";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -17,6 +18,7 @@ import {
   once,
   registerCrons,
   SCAN,
+  SEATS,
   SWEEP,
   SWEEP_HOLD_MS,
 } from "../src/Runs.ts";
@@ -35,9 +37,9 @@ const MINUTE = 60_000;
 
 describe("the crons", () => {
   it("are each on a schedule of their own: the cron source tells them apart by it", () => {
-    const crons = [DRAIN.cron, SCAN.cron, SWEEP.cron];
-    expect(new Set(crons).size).toBe(3);
-    expect(crons).toEqual(["*/2 * * * *", "17 * * * *", "*/5 * * * *"]);
+    const crons = [DRAIN.cron, SCAN.cron, SWEEP.cron, SEATS.cron];
+    expect(new Set(crons).size).toBe(4);
+    expect(crons).toEqual(["*/2 * * * *", "17 * * * *", "*/5 * * * *", "* * * * *"]);
   });
 
   it("each stops before its next start, and a drain or scan before its lease ends", () => {
@@ -45,6 +47,10 @@ describe("the crons", () => {
     expect(Duration.toMillis(DRAIN.limit)).toBeLessThan(HOLD_MS);
     expect(Duration.toMillis(SCAN.limit)).toBeLessThan(HOLD_MS);
     expect(Duration.toMillis(SCAN.limit)).toBeLessThan(60 * MINUTE);
+    // The seat sync: its Stripe budget within its limit, its hold past the limit, under a minute.
+    expect(SYNC_MS).toBeLessThan(Duration.toMillis(SEATS.limit));
+    expect(Duration.toMillis(SEATS.limit)).toBeLessThan(SYNC_HOLD_MS);
+    expect(SYNC_HOLD_MS).toBeLessThan(MINUTE);
   });
 
   it("the drain after a delivery's limit and release's bound end within its hold", () => {
@@ -110,13 +116,25 @@ describe("the crons' registration", () => {
     await Effect.runPromise(
       registerCrons(runs, Context.empty()).pipe(Effect.provide(source)) as Effect.Effect<void>,
     );
-    expect(registered.map(([cron]) => cron)).toEqual(["*/2 * * * *", "17 * * * *", "*/5 * * * *"]);
+    expect(registered.map(([cron]) => cron)).toEqual([
+      "*/2 * * * *",
+      "17 * * * *",
+      "*/5 * * * *",
+      "* * * * *",
+    ]);
     for (const [cron, process] of registered) {
       ran.length = 0;
       await Effect.runPromise(process({ cron }) as Effect.Effect<void>);
       expect([cron, ran]).toEqual([
         cron,
-        [{ "*/2 * * * *": "drain", "17 * * * *": "scan", "*/5 * * * *": "sweep" }[cron]],
+        [
+          {
+            "*/2 * * * *": "drain",
+            "17 * * * *": "scan",
+            "*/5 * * * *": "sweep",
+            "* * * * *": "seats",
+          }[cron],
+        ],
       ]);
     }
   });
@@ -147,8 +165,9 @@ describe("the crons' registration", () => {
       ["drain", DRAIN.run],
       ["scan", SCAN.run],
       ["sweep", SWEEP.run],
+      ["seats", SEATS.run],
     ]);
-    expect(new Set(CRONS.map((c) => c.run)).size).toBe(3);
+    expect(new Set(CRONS.map((c) => c.run)).size).toBe(4);
   });
 
   it("the sweep holds its run past its limit, and lets it go before its next start", () => {

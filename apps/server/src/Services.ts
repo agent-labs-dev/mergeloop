@@ -73,7 +73,7 @@ export const handlerServices = (options: HandlerOptions) =>
     ModelProviders.layer,
     GitHubAccess.layer,
     QueueWake.notPorted,
-    // Billing is on where Stripe's bindings are set: the plan reads, Stripe's calls are 501.
+    // Billing is on where Stripe's bindings are set, Stripe called over `fetch`; else off.
     Stripe.layerConfig,
   ).pipe(
     Layer.provideMerge(

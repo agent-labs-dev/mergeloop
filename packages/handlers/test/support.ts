@@ -6,7 +6,7 @@ import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
-import { Pushes, Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -40,11 +40,12 @@ import {
   ReviewSettingsLive,
   ReviewStatsLive,
   SettingsLive,
-  Stripe,
+  type Stripe,
   WebhooksLive,
 } from "../src/index.ts";
 import { FakeGitHub, type RepoSeed } from "./fakeGitHub.ts";
 import { FakeProviders } from "./fakeProviders.ts";
+import { FakeStripe } from "./fakeStripe.ts";
 import { REFUSED_KEY, TOKENS } from "./routes.ts";
 
 export {
@@ -241,8 +242,16 @@ export interface AppOptions extends Options {
    * runs. Unset, the scripted fake of the service, as the tests before the port had it.
    */
   readonly realProviders?: ConstructorParameters<typeof FakeProviders>[0];
-  /** Stripe: by default the Worker's, `Stripe.notPorted`; `Stripe.off`, or a fake. */
+  /** Stripe: by default the Worker's layer over `stripeApi`; `Stripe.off`, or another. */
   readonly stripe?: Layer.Layer<Stripe>;
+  /** Wraps the ledger the handlers see: to cut the Worker at one of its writes. */
+  readonly ledger?: (
+    ledger: Context.Service.Shape<typeof StripeLedger>,
+  ) => Context.Service.Shape<typeof StripeLedger>;
+  /** Stripe, as a fixture builds it over this world's fake: in place of the Worker's layer. */
+  readonly stripeWith?: (fake: FakeStripe) => Layer.Layer<Stripe>;
+  /** Stripe's API, faked, that the default layer calls. */
+  readonly stripeApi?: FakeStripe;
   /** The repo `o/r` on GitHub, as it starts: by default, no config file, no skill, no PR. */
   readonly seed?: RepoSeed;
   /** GitHub's repo, made by the test, to read back or cut. */
@@ -282,6 +291,7 @@ export interface Answer {
 /** The app, and the world it runs in. */
 export const app = (options: AppOptions = {}) => {
   const repo = options.repo ?? new FakeGitHub(options.seed);
+  const stripeApi = options.stripeApi ?? new FakeStripe();
   const otherwise = options.github ?? github;
   /** Every call to the vault, by method and secret, in order. */
   const vaultCalls: Array<string> = [];
@@ -338,7 +348,15 @@ export const app = (options: AppOptions = {}) => {
       ProviderHttp,
       providers?.client ?? HttpClient.make(() => Effect.die("no client")),
     ),
-    options.stripe ?? Stripe.notPorted,
+    options.stripe ?? options.stripeWith?.(stripeApi) ?? stripeApi.layer(),
+    Layer.effect(
+      Billing,
+      Effect.map(Billing, (s) => counted(s, "billing", store)),
+    ),
+    Layer.effect(
+      StripeLedger,
+      Effect.map(StripeLedger, (s) => counted((options.ledger ?? ((l) => l))(s), "ledger", store)),
+    ),
     Layer.effect(
       Settings,
       Effect.map(Settings, (s) => counted(wrapSettings(s), "settings", store)),
@@ -397,7 +415,19 @@ export const app = (options: AppOptions = {}) => {
         self,
       ),
     );
-  return { ...w, run, asked, fetch, repo, woken, store, providers, vaultCalls, cut };
+  return {
+    ...w,
+    run,
+    asked,
+    fetch,
+    repo,
+    stripe: stripeApi,
+    woken,
+    store,
+    providers,
+    vaultCalls,
+    cut,
+  };
 };
 
 /** A request to the app at `path`. */

@@ -3,6 +3,7 @@
 // and the fixtures' test, which shows the walk rejects a port that does nothing or ignores the
 // caller.
 
+import { createHmac } from "node:crypto";
 import { deps } from "@mergeloop/auth";
 import { RepoConfig, ReviewSettings } from "@mergeloop/core";
 import { apiKeySecret, CHATGPT_DEVICE_LOGIN, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
@@ -16,9 +17,19 @@ import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { ask } from "../../auth/src/consent.ts";
-import { type GROUPS, HOSTS, PRIVATE } from "../src/index.ts";
+import {
+  ATTEMPTS,
+  CHECKOUT_CALLS,
+  type GROUPS,
+  HOSTS,
+  PRIVATE,
+  SEAT_PAGES,
+  WEBHOOK_CALLS,
+  WEBHOOK_WRITES,
+} from "../src/index.ts";
 import { BOT, type FakeGitHub, installationToken } from "./fakeGitHub.ts";
 import { type Sent, tokensOf } from "./fakeProviders.ts";
+import { type FakeStripe, type Session, type StripeCall, WEBHOOK_SECRET } from "./fakeStripe.ts";
 import {
   BROWSER,
   GITHUB_BODY,
@@ -45,6 +56,7 @@ import {
   session,
   setupSession,
   T0,
+  T0_SECS,
 } from "./support.ts";
 
 /** The vault calls a caller's check makes: none, its session's token is opened apart. */
@@ -202,10 +214,27 @@ const notPorted = (status: Readonly<Record<Kind, number>>): Rule => ({
   status,
 });
 
-/** `caller.workspace(id)` then billing on, then Stripe: 501 here. */
-const stripeRule = (rust: string): Rule => ({
+/** The open checkout sessions after the step, of workspace `id`. */
+const openOf = (step: Step, id: number) =>
+  step.stripe.open.filter((x) => x.form.get("client_reference_id") === String(id));
+
+/** `caller.workspace(id)`, billing on, the account, then Stripe: `user` gets `ok`. */
+const stripeRule = (
+  rust: string,
+  ok: number,
+  view: (text: string, step: Step) => string | undefined,
+): Rule => ({
   rust,
-  status: { none: 401, setup: 401, user: 501, other: 404, token: 403 },
+  status: { none: 401, setup: 401, user: ok, other: 404, token: 403 },
+  holds: (kind, a, step) => {
+    const why = workspaceRule(ok).holds?.(
+      kind,
+      { ...a, text: kind === "user" ? "{" : a.text },
+      step,
+    );
+    if (why !== undefined) return why;
+    return kind === "user" ? view(a.text, step) : undefined;
+  },
 });
 
 /**
@@ -240,6 +269,54 @@ const providerRule = (
 /** A refusal whose text is `text`, exactly: the Rust's words, nothing more of the provider's. */
 const said = (text: string) => (t: unknown) =>
   t === text ? undefined : `said ${JSON.stringify(t)}, not ${JSON.stringify(text)}`;
+
+/** A checkout that answers its session: one session open for the workspace, the one answered. */
+const oneSession = (text: string, step: Step) => {
+  const open = openOf(step, 1);
+  if (open.length !== 1) return `${open.length} checkout sessions open, not 1`;
+  if (openOf(step, 2).length > 0) return "a session for the other workspace";
+  const url = (jsonOf({ text } as Answer) as { url?: string } | undefined)?.url;
+  const form = open[0]?.form;
+  if (url !== open[0]?.url) return `answered ${url}, not the open session`;
+  // The Rust's form: workspace 1, its customer, its two seats, no second trial.
+  return form?.get("customer") === "cus_ws1" &&
+    form.get("line_items[0][quantity]") === "2" &&
+    form.get("subscription_data[trial_period_days]") === null
+    ? undefined
+    : `the session's form ${form?.toString()}`;
+};
+
+/** The stored subscription of workspace `id` after the step. */
+const storedOf = (step: Step, id: number) =>
+  (step.after.billing ?? [])
+    .map((r) => JSON.parse(r) as Record<string, unknown>)
+    .find((r) => r.installation_id === id);
+
+/** Stripe's webhook: no caller, the same for every kind. */
+const hookRule = (
+  rust: string,
+  status: number,
+  holds?: (step: Step) => string | undefined,
+): Rule => ({
+  rust,
+  status: all(status),
+  ...(holds === undefined ? {} : { holds: (_k: Kind, _a: Answer, step: Step) => holds(step) }),
+});
+
+/** Workspace 1's subscription stored as Stripe has it now, whatever the payload said. */
+const asStripeHasIt = (step: Step) => {
+  const row = storedOf(step, 1);
+  const want = {
+    stripe_subscription: "sub_1",
+    stripe_customer: "cus_ws1",
+    stripe_item: "si_sub_1",
+    status: "canceled",
+    quantity: 3,
+  };
+  return row !== undefined && Object.entries(want).every(([k, v]) => row[k] === v)
+    ? undefined
+    : `stored ${JSON.stringify(row)}, not Stripe's`;
+};
 
 export const RULES: Readonly<Record<string, Rule>> = {
   "auth.session": {
@@ -642,18 +719,91 @@ export const RULES: Readonly<Record<string, Rule>> = {
       ? undefined
       : `the plan ${JSON.stringify(v)}`;
   }),
-  "billing.checkout": stripeRule("caller.workspace(id), billing on, the account, then Stripe"),
-  "billing.portal": stripeRule("caller.workspace(id), billing on, a customer, then Stripe"),
+  "billing.checkout": stripeRule(
+    "caller.workspace(id), billing on, the account, then Stripe's checkout",
+    200,
+    oneSession,
+  ),
+  "billing.checkout/blip": stripeRule(
+    "as checkout: Stripe failing once is no refusal; asked again, with the same key",
+    200,
+    oneSession,
+  ),
+  "billing.checkout/lostReply": stripeRule(
+    "as checkout: a reply lost after Stripe made the session; asked again, the same one",
+    200,
+    oneSession,
+  ),
+  "billing.checkout/refused": stripeRule(
+    "as checkout: Stripe refuses, 502 in MergeLoop's words (the Rust's shows Stripe's), nothing kept",
+    502,
+    // What a refusal costs: the subscriptions read, the open and the newest session, one session
+    // asked for, no more.
+    (t, step) =>
+      t === "Stripe failed while MergeLoop started a checkout." &&
+      openOf(step, 1).length === 0 &&
+      JSON.stringify(step.stripe.calls.map((c) => `${c.method} ${c.path}`)) ===
+        JSON.stringify([
+          "GET /v1/subscriptions",
+          // MergeLoop's product, once an isolate, for the subscription read.
+          "GET /v1/prices/price_seat",
+          "GET /v1/checkout/sessions",
+          "GET /v1/checkout/sessions",
+          "POST /v1/checkout/sessions",
+        ])
+        ? undefined
+        : `refused as ${t}, after ${step.stripe.calls.map((c) => `${c.method} ${c.path}`).join(", ")}`,
+  ),
+  "billing.portal": stripeRule(
+    "caller.workspace(id), billing on, a customer, then Stripe's portal",
+    200,
+    (t) =>
+      (jsonOf({ text: t } as Answer) as { url?: string } | undefined)?.url?.startsWith(
+        "https://billing.stripe.com/p/session/",
+      )
+        ? undefined
+        : `the portal ${t}`,
+  ),
+  "billing.portal/down": stripeRule(
+    "as portal: Stripe failing, 502 in MergeLoop's words (the Rust's shows Stripe's)",
+    502,
+    (t) =>
+      t === "Stripe failed while MergeLoop opened the billing portal."
+        ? undefined
+        : `failed as ${t}`,
+  ),
   "billing.freeSeat": readRule("caller.workspace(id), billing on, then the seat", (j) =>
     JSON.stringify((j as { seats: Array<string> }).seats) === '["bob"]'
       ? undefined
       : "not ada's seat freed",
   ),
   "webhooks.github": notPorted(all(501)),
-  "webhooks.stripe": {
-    rust: "no Caller: billing on, then Stripe's signature: 501 here",
-    status: all(501),
-  },
+  "webhooks.stripe": hookRule(
+    "no Caller: billing on, Stripe's signature, then the subscription as Stripe has it, saved",
+    204,
+    asStripeHasIt,
+  ),
+  "webhooks.stripe/unsigned": hookRule(
+    "as webhook: no signature, 401 before the body is read as JSON",
+    401,
+  ),
+  "webhooks.stripe/theirs": hookRule(
+    "as webhook: another product's subscription on the shared account, taken, nothing saved",
+    204,
+    (step) =>
+      JSON.stringify(step.before.billing) === JSON.stringify(step.after.billing)
+        ? undefined
+        : "saved another product's subscription",
+  ),
+  "webhooks.stripe/down": hookRule(
+    "as webhook: Stripe failing, `?`, 500 for Stripe to send again",
+    500,
+  ),
+  "webhooks.stripe/blip": hookRule(
+    "as webhook: Stripe failing once is no refusal; asked again",
+    204,
+    asStripeHasIt,
+  ),
 };
 
 /**
@@ -743,17 +893,62 @@ export const httpRequest = (
   kind: Kind,
   request: string,
   headers: Record<string, string> = {},
-) =>
-  req(route.method, withStrayQuery(route.path.replace(REQUEST, request)), {
+) => {
+  const body =
+    route.body === undefined
+      ? undefined
+      : route.stripe?.sign === "unsigned"
+        ? route.body.text
+        : withStrayBody(route.body.type, route.body.text.replace(REQUEST, request));
+  // Stripe signs the bytes as sent, the stray ids too.
+  const signature: Record<string, string> =
+    route.stripe?.sign === undefined
+      ? {}
+      : {
+          "stripe-signature":
+            route.stripe.sign === "signed"
+              ? signedBy(body ?? "", T0_SECS)
+              : `t=${T0_SECS},v1=${"00".repeat(32)}`,
+        };
+  return req(route.method, withStrayQuery(route.path.replace(REQUEST, request)), {
     headers: {
       ...headersOf(kind),
       ...headers,
+      ...signature,
       ...(route.body === undefined ? {} : { "content-type": route.body.type }),
     },
-    ...(route.body === undefined
-      ? {}
-      : { body: withStrayBody(route.body.type, route.body.text.replace(REQUEST, request)) }),
+    ...(body === undefined ? {} : { body }),
   });
+};
+
+/** `body` signed with the fake Stripe's webhook secret at `t`. */
+const signedBy = (body: string, t: number) =>
+  `t=${t},v1=${createHmac("sha256", WEBHOOK_SECRET).update(`${t}.`).update(body).digest("hex")}`;
+
+/**
+ * Stripe as every walked request meets it: workspace 1's subscription active, for its two seats,
+ * whatever the store last heard; workspace 2's; another product's, naming no installation.
+ */
+export const seedStripe = (stripe: FakeStripe) => {
+  stripe.addSubscription({
+    id: "sub_1",
+    customer: "cus_ws1",
+    status: "canceled",
+    quantity: 3,
+    metadata: { installation_id: "1" },
+  });
+  stripe.addSubscription({
+    id: "sub_2",
+    customer: "cus_planted0ws2",
+    quantity: 1,
+    metadata: { installation_id: "2" },
+  });
+  stripe.addSubscription({
+    id: "sub_theirs",
+    customer: "cus_nebula",
+    metadata: { product: "nebula" },
+  });
+};
 
 export type Ports = Partial<Record<(typeof GROUPS)[number], Layer.Layer<never, never, never>>>;
 
@@ -777,6 +972,12 @@ export interface Step {
   readonly vault: ReadonlyArray<string>;
   /** The token sets the providers issued in it. */
   readonly issued: number;
+  /** What the request sent Stripe, and the checkout sessions left open and charges made after. */
+  readonly stripe: {
+    readonly calls: ReadonlyArray<StripeCall>;
+    readonly open: ReadonlyArray<Session>;
+    readonly prorations: number;
+  };
 }
 
 /** Every row of every table, each as text, sorted: what a request may have changed. */
@@ -881,6 +1082,9 @@ export const walkIn = (
             const vaultFrom = a.vaultCalls.length;
             const issued = a.providers?.issued ?? 0;
             a.repo.fault = route.github?.fault;
+            seedStripe(a.stripe);
+            for (const f of route.stripe?.faults ?? []) a.stripe.fail(f.when, f.fault, f.times);
+            const stripeFrom = a.stripe.calls.length;
             const answer = yield* passingTime(a.fetch(httpRequest(route, kind, request)));
             a.repo.fault = undefined;
             return {
@@ -896,6 +1100,11 @@ export const walkIn = (
               providers: a.providers?.sent.slice(sent) ?? [],
               vault: a.vaultCalls.slice(vaultFrom),
               issued: (a.providers?.issued ?? 0) - issued,
+              stripe: {
+                calls: a.stripe.calls.slice(stripeFrom),
+                open: a.stripe.open(T0),
+                prorations: a.stripe.prorations.length,
+              },
             };
           }),
         );
@@ -1061,6 +1270,11 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
       if (step.store.length > most.store) {
         out.push(`${key} as ${kind}: ${step.store.length} store calls, past ${most.store}`);
       }
+      if (most.stripe !== undefined && step.stripe.calls.length > most.stripe) {
+        out.push(
+          `${key} as ${kind}: ${step.stripe.calls.length} requests to Stripe, past ${most.stripe}`,
+        );
+      }
     }
     return out;
   });
@@ -1171,7 +1385,16 @@ export const onGitHub = (step: Step, refusedAfterWrites = false): Array<string> 
  * plus what the caller's checks ask (auth's: at most a page of the user's repos, or a token's
  * read, its installation and its admin).
  */
-export const MOST: Readonly<Record<string, { readonly github: number; readonly store: number }>> = {
+export const MOST: Readonly<
+  Record<string, { readonly github: number; readonly store: number; readonly stripe?: number }>
+> = {
+  // `billing.ts`'s budgets, each call to Stripe up to `ATTEMPTS` requests; GitHub only for the
+  // caller's check (a token's read of itself).
+  "billing.billing": { github: 1, store: 2 + SEAT_PAGES, stripe: 0 },
+  "billing.freeSeat": { github: 1, store: 3 + SEAT_PAGES, stripe: 0 },
+  "billing.checkout": { github: 1, store: 6, stripe: CHECKOUT_CALLS },
+  "billing.portal": { github: 1, store: 3, stripe: ATTEMPTS },
+  "webhooks.stripe": { github: 0, store: 2 * WEBHOOK_WRITES, stripe: WEBHOOK_CALLS },
   "settings.repoConfig": { github: 5 + 3, store: 1 },
   "settings.proposeRepoConfig": { github: 58 + 3, store: 4 },
   "settings.repoSkill": { github: 3 + 3, store: 0 },

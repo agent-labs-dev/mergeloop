@@ -3,7 +3,7 @@
 // ports are real here: `QueueDoor` over the repository's Durable Object (`RepoQueues.deliver`,
 // applied there by `Delivery.ts`), `Rereads` over discovery's `ask` in D1. After the response, a
 // delivery whose asks were kept, and that the object did not skip as one it applied already,
-// attempts one bounded drain. The Stripe webhook stays 501.
+// attempts one bounded drain. Stripe's webhook is `@mergeloop/handlers`' (`stripeRoute`).
 //
 // The request has one budget, `REQUEST_BUDGET` (9 seconds, of the 10 GitHub waits), measured on
 // the monotonic clock from its start, which each step draws down in turn: the secret, the body,
@@ -51,7 +51,7 @@
 //    own once per message. Nothing here reads the wall clock but through `Clock`.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { WebhooksHandlers } from "@mergeloop/api/handlers";
-import { onOneClock, type Stripe, stripeRoute } from "@mergeloop/handlers";
+import { type BillingServices, onOneClock, stripeRoute } from "@mergeloop/handlers";
 import {
   DoorMessage,
   DoorUnavailable,
@@ -62,7 +62,6 @@ import {
   receive,
   WebhookSecret,
 } from "@mergeloop/webhooks";
-import type { Billing, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -292,7 +291,7 @@ export const readBody = (
 export const WebhooksLive: Layer.Layer<
   WebhooksHandlers,
   never,
-  RepoQueues | Rereads | WebhookSecret | Background | Drain | Billing | Workspaces | Stripe
+  RepoQueues | Rereads | WebhookSecret | Background | Drain | BillingServices
 > = Layer.effect(
   WebhooksHandlers,
   Effect.gen(function* () {

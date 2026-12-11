@@ -7,6 +7,7 @@ import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import { GROUPS } from "../src/index.ts";
 import { ADMIN, BOT, type Fault, READ, type RepoSeed } from "./fakeGitHub.ts";
 import type { Mode, SignIn } from "./fakeProviders.ts";
+import type { StripeCall, Fault as StripeFault } from "./fakeStripe.ts";
 import { INSTANCE } from "./instance.ts";
 import { CURSOR_IN_PAGE, REPOS, WS2_CURSOR } from "./seed.ts";
 
@@ -91,6 +92,18 @@ export interface Route {
     readonly init?: ProviderInit;
     readonly device?: Readonly<Record<string, number>>;
     readonly signedIn?: boolean;
+  };
+  /**
+   * Stripe, for this request: the faults it meets (`times` requests matching `when`), and how its
+   * webhook body is signed: by Stripe's secret (`signed`), or not (`unsigned`).
+   */
+  readonly stripe?: {
+    readonly faults?: ReadonlyArray<{
+      readonly when: (c: StripeCall) => boolean;
+      readonly fault: StripeFault;
+      readonly times: number;
+    }>;
+    readonly sign?: "signed" | "unsigned";
   };
 }
 
@@ -242,6 +255,18 @@ const transferred: Fault = (call, writes) =>
   call.method === "GET" && /^\/repos\/(o|o2)\/r\/installation$/.test(call.path)
     ? [200, "", JSON.stringify({ id: 2 })]
     : userReads("o/r", 501, "o2/r")(call, writes);
+
+/** A request that makes a checkout session. */
+const CREATE = (c: StripeCall) => c.method === "POST" && c.path === "/v1/checkout/sessions";
+
+/** Workspace 1's subscription as an event's payload has it: not as Stripe has it now. */
+export const LYING_SUB = {
+  id: "sub_1",
+  status: "active",
+  customer: "cus_forged",
+  items: { data: [{ id: "si_forged", quantity: 99 }] },
+  metadata: { installation_id: "1" },
+};
 
 const json = (v: unknown) => ({ type: "application/json", text: JSON.stringify(v) });
 const form = (s: string) => ({ type: "application/x-www-form-urlencoded", text: s });
@@ -1119,10 +1144,46 @@ export const ROUTES: ReadonlyArray<Route> = [
   },
   {
     group: "billing",
+    endpoint: "checkout",
+    variant: "blip",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "outage", status: 503 }, times: 1 }] },
+  },
+  {
+    group: "billing",
+    endpoint: "checkout",
+    variant: "lostReply",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "lose" }, times: 1 }] },
+  },
+  {
+    group: "billing",
+    endpoint: "checkout",
+    variant: "refused",
+    method: "POST",
+    path: "/api/w/1/billing/checkout",
+    tool: { name: "start_checkout", args: { workspace: 1 } },
+    stripe: { faults: [{ when: CREATE, fault: { kind: "outage", status: 402 }, times: 9 }] },
+  },
+  {
+    group: "billing",
     endpoint: "portal",
     method: "POST",
     path: "/api/w/1/billing/portal",
     tool: { name: "open_billing_portal", args: { workspace: 1 } },
+  },
+  {
+    group: "billing",
+    endpoint: "portal",
+    variant: "down",
+    method: "POST",
+    path: "/api/w/1/billing/portal",
+    tool: { name: "open_billing_portal", args: { workspace: 1 } },
+    stripe: { faults: [{ when: () => true, fault: { kind: "outage", status: 500 }, times: 99 }] },
   },
   {
     group: "billing",
@@ -1138,12 +1199,56 @@ export const ROUTES: ReadonlyArray<Route> = [
     path: "/webhooks/github",
     body: json({ zen: "walk" }),
   },
+  // The payload says what Stripe does not: only Stripe's own word is stored.
   {
     group: "webhooks",
     endpoint: "stripe",
     method: "POST",
     path: "/webhooks/stripe",
-    body: json({ type: "customer.subscription.updated", data: { object: { id: "sub_1" } } }),
+    body: json({ type: "customer.subscription.updated", data: { object: LYING_SUB } }),
+    stripe: { sign: "signed" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "unsigned",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: { type: "application/json", text: "{not json" },
+    stripe: { sign: "unsigned" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "theirs",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.updated", data: { object: { id: "sub_theirs" } } }),
+    stripe: { sign: "signed" },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "down",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.deleted", data: { object: LYING_SUB } }),
+    stripe: {
+      sign: "signed",
+      faults: [{ when: () => true, fault: { kind: "outage", status: 503 }, times: 99 }],
+    },
+  },
+  {
+    group: "webhooks",
+    endpoint: "stripe",
+    variant: "blip",
+    method: "POST",
+    path: "/webhooks/stripe",
+    body: json({ type: "customer.subscription.updated", data: { object: LYING_SUB } }),
+    stripe: {
+      sign: "signed",
+      faults: [{ when: () => true, fault: { kind: "outage", status: 502 }, times: 1 }],
+    },
   },
 ];
 

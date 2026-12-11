@@ -66,9 +66,15 @@
 //    client but values this code owns; its text goes to the log. A list says nothing of a repo the
 //    caller cannot read, not even how many. Each repo route runs within a budget of requests to
 //    GitHub; each module states its worst.
+// 13. A billing route that calls Stripe calls it as the Rust does, within its budget, never twice
+//    for one charge, and the webhook stores only what Stripe says when asked: `Stripe.ts` states
+//    the nine properties and `billing.ts` each route's worst case and what a cut leaves. The walk
+//    runs them over a fake Stripe (`test/fakeStripe.ts`), its faults per route. Nothing Stripe
+//    said reaches the client: Stripe failing is 502 `Stripe failed while MergeLoop {step}.`, its
+//    words, the secrets struck out, in the log; GitHub's failures take the same way
+//    (`upstream.ts`). The model providers' rule is stricter: nothing they say is kept at all.
 //
-// What stays 501: `pull_status`, which reads a repo's queue; under `Stripe.notPorted`, the
-// billing routes that call Stripe; the queue's `lanes`, `open_pulls` and
+// What stays 501: `pull_status`, which reads a repo's queue; the queue's `lanes`, `open_pulls` and
 // `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
 // here: its entries are built into the Rust's binary from `content/changelog/`, which the
 // Worker's build does not bundle yet.
@@ -156,12 +162,27 @@ import { WebhooksLive } from "./webhooks.ts";
 export { AuthLive } from "./auth.ts";
 export {
   BillingLive,
+  type BillingServices,
+  CHECKOUT_CALLS,
+  CHECKOUT_MS,
+  CHECKOUT_STRIPE_CALLS,
+  CREATE_ROUNDS,
+  EXPIRES,
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
   PRICE_USD,
+  RELEASE_MS as SEAT_SYNC_RELEASE_MS,
   SEAT_PAGE,
   SEAT_PAGES,
+  SYNC_CALLS,
+  SYNC_HOLD_MS,
+  SYNC_MS,
+  SYNC_PAGE,
+  syncSeats,
   TRIAL_DAYS,
+  WEBHOOK_CALLS,
+  WEBHOOK_MS,
+  WEBHOOK_WRITES,
 } from "./billing.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
@@ -185,14 +206,18 @@ export { REPO_PAGE, REPO_PAGES, REPOS_BUDGET, ReposLive } from "./repos.ts";
 export { HISTORY_DAYS, history, ReviewSettingsLive, settingsFrom } from "./reviewSettings.ts";
 export { ReviewStatsLive } from "./reviewStats.ts";
 export {
-  type CheckoutRequest,
+  type CheckoutSession,
+  PAGE as STRIPE_PAGE,
   STRIPE_ENV,
   Stripe,
   type StripeApi,
   type StripeConfig,
   StripeFailed,
+  SUBSCRIPTION_PAGES,
+  type SubscriptionNow,
   stripeConfig,
 } from "./Stripe.ts";
+export { ATTEMPTS, budgetSpent, StripeBudget, withBudget } from "./StripeHttp.ts";
 export { providerView, SettingsLive } from "./settings.ts";
 export { stripeRoute, WebhooksLive } from "./webhooks.ts";
 

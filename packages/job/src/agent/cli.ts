@@ -2,6 +2,8 @@
 // `crates/resolver/src/cli.rs`. Node has hazards the Rust has not, each handled here:
 // - output is streamed, never buffered whole: a line past `LINE_MAX` is cut, stderr keeps only
 //   its last `STDERR_MAX`, and the CLI's output waits while the transcript is behind;
+// - what it prints is read to `OUTPUT_MAX` bytes, past which the run fails: the transcript holds
+//   no more than was read, and one newline after a last line that had none;
 // - the CLI runs in a process group of its own, which is stopped however the run ends, so
 //   nothing it started outlives it or holds its output open past `DRAIN_MS`.
 import { type ChildProcessByStdio, spawn } from "node:child_process";
@@ -9,6 +11,7 @@ import { closeSync, createWriteStream, mkdirSync, openSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname } from "node:path";
 import { finished, type Readable, type Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import * as Option from "effect/Option";
 import * as Group from "./group.ts";
 
@@ -27,7 +30,9 @@ export type Ended =
   /** The run stopped it, as it does once it went over its turns. Why. */
   | { readonly _tag: "OverTurns"; readonly why: string }
   /** It ran out of time. Says so. */
-  | { readonly _tag: "TimedOut"; readonly why: string };
+  | { readonly _tag: "TimedOut"; readonly why: string }
+  /** The run stopped it, as it printed past `OUTPUT_MAX`. Says so. */
+  | { readonly _tag: "Failed"; readonly why: string };
 
 /** How long the output of a CLI that exited is still read: what it left running may hold it. */
 export const DRAIN_MS = 2_000;
@@ -35,6 +40,8 @@ export const DRAIN_MS = 2_000;
 export const LINE_MAX = 16 * 1024 * 1024;
 /** The most of stderr kept: its end. */
 export const STDERR_MAX = 64 * 1024;
+/** The most a CLI may print, stdout and stderr together, in bytes. */
+export const OUTPUT_MAX = 64 * 1024 * 1024;
 
 /**
  * `NO_PROXY` and `no_proxy` with `url`'s host added after what `env` has, so the CLI calls it
@@ -379,42 +386,60 @@ export const stream = (
         finish(new Error(`spawn ${name}: ${osError(e)}`)),
       ),
     );
-    child.stderr.setEncoding("utf8");
+    /** Counts what a pipe gave: past `OUTPUT_MAX`, the run fails, and the chunk is not taken. */
+    let printed = 0;
+    const over = (chunk: Buffer) => {
+      printed += chunk.length;
+      if (printed <= OUTPUT_MAX) return false;
+      finish({
+        _tag: "Failed",
+        why: `${name} printed more than ${OUTPUT_MAX / (1024 * 1024)} MiB`,
+      });
+      return true;
+    };
+    const errText = new StringDecoder("utf8");
     child.stderr.on(
       "data",
-      guard("stderr", (chunk: string) => {
-        stderr = (stderr + chunk).slice(-STDERR_MAX);
+      guard("stderr", (chunk: Buffer) => {
+        if (over(chunk)) return;
+        stderr = (stderr + errText.write(chunk)).slice(-STDERR_MAX);
       }),
     );
-    child.stdout.setEncoding("utf8");
+    const outText = new StringDecoder("utf8");
     child.stdout.on(
       "data",
-      guard("stdout", (chunk: string) => {
-        let rest = chunk;
-        while (!settled) {
-          const nl = rest.indexOf("\n");
-          const part = nl < 0 ? rest : rest.slice(0, nl);
-          if (!overlong) {
-            pending += part;
-            if (pending.length > LINE_MAX) {
-              // Kept cut in the transcript, and not read as an event.
-              write(`${pending.slice(0, LINE_MAX)}\n`);
-              pending = "";
-              overlong = true;
-            }
-          }
-          if (nl < 0) return;
-          if (!overlong) line(pending);
-          pending = "";
-          overlong = false;
-          rest = rest.slice(nl + 1);
-        }
+      guard("stdout", (chunk: Buffer) => {
+        if (!over(chunk)) take(outText.write(chunk));
       }),
     );
+    /** Text of stdout, cut into lines. */
+    const take = (text: string) => {
+      let rest = text;
+      while (!settled) {
+        const nl = rest.indexOf("\n");
+        const part = nl < 0 ? rest : rest.slice(0, nl);
+        if (!overlong) {
+          pending += part;
+          if (pending.length > LINE_MAX) {
+            // Kept cut in the transcript, and not read as an event.
+            write(`${pending.slice(0, LINE_MAX)}\n`);
+            pending = "";
+            overlong = true;
+          }
+        }
+        if (nl < 0) return;
+        if (!overlong) line(pending);
+        pending = "";
+        overlong = false;
+        rest = rest.slice(nl + 1);
+      }
+    };
     // Its output is read: what is left of stderr is read for the drain too, then it ends.
     const ended = () => {
       if (ending || settled) return;
       ending = true;
+      take(outText.end());
+      if (settled) return;
       if (pending !== "" && !overlong) line(pending);
       pending = "";
       const stderrDone = child.stderr.readableEnded
@@ -425,6 +450,7 @@ export const stream = (
           ]);
       void stderrDone.then(
         guard("drain wait", () => {
+          stderr = (stderr + errText.end()).slice(-STDERR_MAX);
           if (status !== undefined) finish({ _tag: "Exited", status, stderr });
         }),
       );

@@ -448,11 +448,16 @@ describe("what the review found more", () => {
     }
   });
 
-  it("takes a BOM alone as an answer: the Rust's trim keeps it, so its job writes it", () => {
+  it("differs from the Rust on purpose: an answer of BOMs and whitespace alone is empty", () => {
     const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
-    expect(Handed.check(QUESTION, { "result.json": result(), "answer.md": bom })._tag).toBe(
-      "Accepted",
-    );
+    for (const a of [bom, bytes(" \n\ufeff\t"), bytes("\ufeff\u0085\ufeff")]) {
+      expect(reason(Handed.check(QUESTION, { "result.json": result(), "answer.md": a }))).toBe(
+        "answer.md is empty",
+      );
+    }
+    expect(
+      Handed.check(QUESTION, { "result.json": result(), "answer.md": bytes("\ufeffyes") })._tag,
+    ).toBe("Accepted");
   });
 });
 
@@ -481,6 +486,8 @@ describe("the files a job hands back, against the Rust's readers", () => {
   };
   /** Where this check is stricter than the Rust on purpose: its own bounds. */
   const BOUND = /is nested past 127 levels|holds a NUL|has a string past 16384 bytes/;
+  /** The answer's own bound: at least one BOM, and nothing else but the Rust's whitespace. */
+  const BOMS = /^\p{White_Space}*\ufeff[\ufeff\p{White_Space}]*$/u;
 
   it("agree on every one, but where a bound of this check refuses what the Rust takes", () => {
     expect(inputs.length).toBeGreaterThan(200);
@@ -493,13 +500,17 @@ describe("the files a job hands back, against the Rust's readers", () => {
       const ours = read(e.file as string, b);
       const theirs = rust.get(e.id);
       if (theirs === undefined) throw new Error(`no Rust reading of ${e.id}`);
-      // An answer the Rust's job would take for none is refused as empty, and only such a one.
+      // An answer the Rust's job would take for none is refused as empty, and besides those only
+      // this check's own bound: one that holds a BOM and nothing else but whitespace.
       if (e.file === "answer.md" && theirs) {
-        if ((reason(ours) === "answer.md is empty") !== empty.get(e.id))
+        const none =
+          empty.get(e.id) === true ||
+          BOMS.test(new TextDecoder("utf-8", { ignoreBOM: true }).decode(b));
+        if ((reason(ours) === "answer.md is empty") !== none)
           differ.push(
             `${e.id}: Rust ${empty.get(e.id) ? "takes it for none" : "writes it"}, this ${reason(ours)}`,
           );
-        if (empty.get(e.id)) continue;
+        if (none) continue;
       }
       if ((ours._tag === "Accepted") === theirs) continue;
       if (theirs && BOUND.test(reason(ours))) continue;

@@ -258,8 +258,9 @@ const checkReview = (b: Uint8Array): ReviewOutput => {
 const checkAnswer = (b: Uint8Array): string => {
   const text = utf8(ANSWER_FILE, b);
   // The job writes its answer trimmed as the Rust trims, and none at all when nothing is left: its
-  // whitespace is Unicode `White_Space`, which holds U+0085 and not U+FEFF.
-  if (Str.trim(text) === "") refuse(`${ANSWER_FILE} is empty`);
+  // whitespace is Unicode `White_Space`, which holds U+0085 and not U+FEFF. Differs from the Rust
+  // on purpose: a BOM counts as nothing too, so an answer of BOMs and whitespace alone is empty.
+  if (Str.trim(text.replaceAll("\ufeff", "")) === "") refuse(`${ANSWER_FILE} is empty`);
   if (text.includes("\u0000")) refuse(`${ANSWER_FILE} holds a NUL`);
   if ([...text].length > ANSWER_MAX) refuse(`${ANSWER_FILE} past ${ANSWER_MAX} characters`);
   return text;

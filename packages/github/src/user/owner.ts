@@ -76,8 +76,11 @@ export const installationAccess = (
     const accountId = J.u64(J.at(body, "account", "id"));
     const accountLogin = J.str(J.at(body, "account", "login"));
     const accountType = J.str(J.at(body, "account", "type"));
-    const permissions = J.at(body, "permissions");
-    const members = J.at(permissions, "members");
+    const permissions = J.obj(J.at(body, "permissions"));
+    // `J.at` reads an explicit `null` as a missing key: whether `members` is listed is asked of
+    // the object itself. Listed, it is one of GitHub's two levels, or the answer does not read.
+    const listed = permissions !== undefined && Object.hasOwn(permissions, "members");
+    const members = listed ? permissions.members : undefined;
     if (
       answered !== id ||
       accountId === undefined ||
@@ -85,15 +88,14 @@ export const installationAccess = (
       accountLogin === undefined ||
       segment(accountLogin) === undefined ||
       (accountType !== "Organization" && accountType !== "User") ||
-      J.obj(permissions) === undefined ||
-      (members !== null && members !== "read" && members !== "write")
+      permissions === undefined ||
+      (listed && members !== "read" && members !== "write")
     ) {
       return yield* new GitHubFailed({
         reason: `${what}: not an installation as GitHub sends one`,
       });
     }
-    // A missing key reads as `null`: GitHub lists no `members`.
-    return { id, accountId, accountLogin, accountType, members: members !== null };
+    return { id, accountId, accountLogin, accountType, members: listed };
   });
 
 /** A user call's refusal: 401 the token gone; 403 `GitHubForbidden`; anything else failing. */
@@ -120,10 +122,18 @@ export const userId = (
     return id;
   });
 
+/** The roles GitHub gives an organization membership: any other answer does not read. */
+const ROLES = ["admin", "member", "billing_manager"] as const;
+const isRole = (r: unknown): r is (typeof ROLES)[number] => ROLES.some((x) => x === r);
+
 /** What GitHub says of the token's user's membership of an organization. */
 export type MembershipAnswer =
   /** A membership, as GitHub states it: `admin` is an owner. */
-  | { readonly _tag: "Member"; readonly state: "active" | "pending"; readonly role: string }
+  | {
+      readonly _tag: "Member";
+      readonly state: "active" | "pending";
+      readonly role: (typeof ROLES)[number];
+    }
   /** None (404): not affiliated, as GitHub says it to them. */
   | { readonly _tag: "None" }
   /**
@@ -158,7 +168,7 @@ export const orgMembership = (
     const body = yield* json(what, sent);
     const state = J.str(J.at(body, "state"));
     const role = J.str(J.at(body, "role"));
-    if ((state !== "active" && state !== "pending") || role === undefined) {
+    if ((state !== "active" && state !== "pending") || !isRole(role)) {
       return yield* new GitHubFailed({ reason: `${what}: no membership as GitHub sends one` });
     }
     return { _tag: "Member", state, role } as const;

@@ -36,6 +36,7 @@ describe("the installation, as the App reads it", () => {
         [{ metadata: "read" }, false],
         [{ metadata: "read", members: "read" }, true],
         [{ metadata: "read", members: "write" }, true],
+        [{}, false],
       ] as const) {
         const r = yield* over(ok(installation({ permissions })), (c) =>
           User.installationAccess(c, JWT, 1),
@@ -51,6 +52,12 @@ describe("the installation, as the App reads it", () => {
         installation({ id: 2 }),
         installation({ permissions: { members: "admin" } }),
         installation({ permissions: { members: true } }),
+        // Listed, but as nothing: not "none listed", which it would read as if `null` were absent.
+        installation({ permissions: { metadata: "read", members: null } }),
+        installation({ permissions: { members: "" } }),
+        installation({ permissions: { members: "READ" } }),
+        installation({ permissions: [] }),
+        installation({ permissions: "members" }),
         installation({ account: { login: "o", id: 7001, type: "Bot" } }),
         installation({ account: { login: "", id: 7001, type: "Organization" } }),
         installation({ account: { login: "o", id: 0, type: "Organization" } }),
@@ -102,12 +109,21 @@ describe("the caller, as their own token reads them", () => {
         Result.succeed({ _tag: "Member", state: "pending", role: "admin" }),
       );
       expect(Result.isFailure(yield* said("invited"))).toBe(true);
+      for (const role of ["member", "billing_manager"]) {
+        expect(yield* said("active", role)).toEqual(
+          Result.succeed({ _tag: "Member", state: "active", role }),
+        );
+      }
       const none = yield* over([404, "", "{}"], (c) => User.orgMembership(c, TOKEN, "o"));
       expect(none).toEqual(Result.succeed({ _tag: "None" }));
       for (const answer of [
         [500, "", JSON.stringify({ state: "active", role: "admin" })],
         ok({ state: "active" }),
         ok({ state: "active", role: 1 }),
+        ok({ state: "active", role: null }),
+        ok({ state: null, role: "admin" }),
+        ok({ state: "active", role: "owner" }),
+        ok({ state: "active", role: "" }),
         [200, "", "not json"],
       ] as const) {
         const failing = yield* over(answer as Scripted, (c) => User.orgMembership(c, TOKEN, "o"));

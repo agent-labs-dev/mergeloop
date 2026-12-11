@@ -9,7 +9,7 @@ import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergelo
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { limitUntil } from "./Meta.ts";
+import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
 import { Analytics } from "./Seams.ts";
 
@@ -68,6 +68,8 @@ export class Pending {
   private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
   private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
   private readonly metas: Array<readonly [string, string]> = [];
+  /** The meta key and value the wakeup is taken only at: none came since the step read it. */
+  private consumeAt: Option.Option<readonly [string, number]> = Option.none();
   private pruneBefore: Option.Option<number> = Option.none();
 
   constructor(
@@ -190,6 +192,11 @@ export class Pending {
   deleteRun(trunk: string): void {
     this.runs.set(trunk, null);
   }
+  /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
+  consumeOnlyAt(key: string, value: number): void {
+    this.consumeAt = Option.some([key, value]);
+  }
+
   record(pr: PrNumber, event: string, message: string): void {
     this.log.push({ kind: "event", pr, event, message });
   }
@@ -311,7 +318,11 @@ export class Pending {
       const analytics = yield* Analytics;
       yield* store.transaction(
         Effect.gen(function* () {
-          if (Option.isSome(consumed)) yield* q.consume(...consumed.value);
+          const unchanged = yield* Option.match(self.consumeAt, {
+            onNone: () => Effect.succeed(true),
+            onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
+          });
+          if (Option.isSome(consumed) && unchanged) yield* q.consume(...consumed.value);
           for (const [trunk, lane] of self.lanes) {
             if (lane === null) yield* store.deleteLane(trunk);
             else yield* store.saveLane(trunk, lane);

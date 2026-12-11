@@ -19,6 +19,8 @@ export const META = {
   runs: "runs",
   /** The trigger label, as the last read of the repo's config named it: the one a pin may be of. */
   trigger: "trigger",
+  /** Results stored, each advancing it: the step reading them takes its wakeup only if none came since. */
+  results: "results_generation",
 } as const;
 
 /**

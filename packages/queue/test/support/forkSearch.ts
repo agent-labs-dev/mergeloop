@@ -166,8 +166,13 @@ export const runScenario = (
     let looping = true;
     let spun = false;
     // Every run of #1 the store shows at any call to GitHub before it ejects: what it spent in job
-    // starts. A run first seen ejecting was started past the bound, and spent nothing.
-    const runsOf1 = new Set<string>();
+    // starts, under the labelling it was first seen in. A run first seen ejecting was started past
+    // the bound, and spent nothing.
+    const runsOf1 = new Map<string, number>();
+    /** Whether the setup reached its state: the sequence, and its hooks, start then. */
+    let setUp = false;
+    /** The labellings made so far: the first, as the setup's, is 0. */
+    let labelling = 0;
     const sampleRuns = Effect.gen(function* () {
       const q = yield* QueueStore;
       for (const trunk of ["main", "release", "dev"]) {
@@ -180,7 +185,7 @@ export const runScenario = (
           r.id !== undefined &&
           r.waiting?.kind !== "eject"
         ) {
-          runsOf1.add(r.id);
+          if (!runsOf1.has(r.id)) runsOf1.set(r.id, labelling);
         }
       }
     }).pipe(Effect.orDie);
@@ -235,7 +240,8 @@ export const runScenario = (
       run.onCall = (_, name, args) =>
         Effect.gen(function* () {
           yield* sampleRuns;
-          if (opts.onCallHook === undefined) return;
+          // The hooks are the sequence's: they start once the setup reached its state.
+          if (opts.onCallHook === undefined || !setUp) return;
           // The cycles inside the job's own reads, again and again, until they end.
           if (!looping && opts.onCallHook.endsWith("_at_checks")) return;
           if (!looping && opts.onCallHook.endsWith("_at_pullRequest")) return;
@@ -344,6 +350,34 @@ export const runScenario = (
       Effect.gen(function* () {
         const queue = yield* Queue;
         const store = yield* RepoStore;
+        const q = yield* QueueStore;
+        // The setup's states: each reached before the sequence starts, or the search fails loudly.
+        type Current = {
+          kind?: string;
+          unit?: { number?: number };
+          waiting?: { kind?: string };
+          job?: { phase?: unknown };
+        };
+        const current = Effect.map(
+          q.run("main"),
+          (r) => Option.getOrUndefined(r) as Current | undefined,
+        );
+        const runOf = (n: number) => Effect.map(current, (r) => r?.unit?.number === n);
+        const laneHas = (entry: readonly [number, string]) =>
+          Effect.map(run.lane(), (lane) =>
+            lane.some(([n, state]) => n === entry[0] && state === entry[1]),
+          );
+        const reach = (what: string, ok: Effect.Effect<boolean, unknown, Env>) =>
+          Effect.gen(function* () {
+            yield* Effect.exit(run.alarms(ok, 400));
+            if (!(yield* ok)) {
+              return yield* Effect.die(
+                new Error(
+                  `the search's setup did not reach ${what} (${initState}, ${opts.family}, webhooks ${useWebhooks})`,
+                ),
+              );
+            }
+          });
 
         yield* TestClock.adjust(10 * SEC);
         const t0 = yield* Clock.currentTimeMillis;
@@ -360,12 +394,14 @@ export const runScenario = (
           held.push({ kind: "labeled", head: "pr-1-v0", at: initAt });
           yield* run.tick();
         } else if (initState === "waiting_lane") {
-          if (useWebhooks) yield* run.labeled(1, "pr-1-v0", TRIGGER, initAt);
+          // #2 runs first: the fork joins behind it, and waits.
           yield* queue.wake;
-          for (let i = 0; i < 6; i++) {
-            yield* TestClock.adjust(10 * SEC);
-            yield* queue.step();
-          }
+          yield* reach("#2 running", runOf(2));
+          if (useWebhooks) yield* run.labeled(1, "pr-1-v0", TRIGGER, initAt);
+          yield* reach(
+            "the fork waiting behind #2",
+            Effect.zipWith(runOf(2), laneHas([1, "Waiting"]), (a, b) => a && b),
+          );
         } else if (initState === "running_rebasing") {
           if (useWebhooks) yield* run.labeled(1, "pr-1-v0", TRIGGER, initAt);
           yield* queue.wake;
@@ -376,17 +412,26 @@ export const runScenario = (
         } else if (initState === "running_checks") {
           if (useWebhooks) yield* run.labeled(1, "pr-1-v0", TRIGGER, initAt);
           yield* queue.wake;
-          for (let i = 0; i < 8; i++) {
-            yield* TestClock.adjust(10 * SEC);
-            yield* queue.step();
-          }
+          yield* reach(
+            "the fork's job waiting on its checks",
+            Effect.map(
+              current,
+              (r) =>
+                r?.kind === "job" &&
+                r.waiting?.kind === "poll" &&
+                JSON.stringify(r.job?.phase ?? {}).includes("AwaitingChecks"),
+            ),
+          );
         } else if (initState === "running_merge_pending") {
           if (useWebhooks) yield* run.labeled(1, "pr-1-v0", TRIGGER, initAt);
           yield* queue.wake;
-          for (let i = 0; i < 15 && run.gh.state.mergeAsks === 0; i++) {
-            yield* TestClock.adjust(5 * SEC);
-            yield* queue.step();
-          }
+          yield* reach(
+            "the fork's merge pending on GitHub",
+            Effect.map(
+              current,
+              (r) => r?.waiting?.kind === "mergeStatus" && run.gh.state.mergeAsks > 0,
+            ),
+          );
         } else if (initState === "resumed_merge") {
           // Seed pin even when webhooks=false to test switching webhooks off while a merge is pending!
           yield* seed(store.setLabelHead(1, TRIGGER, "pr-1-v0", initAt));
@@ -436,6 +481,7 @@ export const runScenario = (
             }
           });
 
+        setUp = true;
         for (const m of moves) {
           if (m === "L0_late") continue;
           if (/^(U|L|P)/.test(m) && stepMs > 0) yield* TestClock.adjust(stepMs);
@@ -483,6 +529,7 @@ export const runScenario = (
               run.gh.state.push(1, pr1Head);
               break;
             case "L_now": {
+              labelling += 1;
               run.gh.state.pr(1).labels = [TRIGGER];
               truthLabeled = true;
               truthHead = pr1Head;
@@ -491,6 +538,7 @@ export const runScenario = (
               break;
             }
             case "L_late": {
+              labelling += 1;
               run.gh.state.pr(1).labels = [TRIGGER];
               truthLabeled = true;
               truthHead = pr1Head;
@@ -499,6 +547,7 @@ export const runScenario = (
               break;
             }
             case "L_lost": {
+              labelling += 1;
               run.gh.state.pr(1).labels = [TRIGGER];
               truthLabeled = true;
               truthHead = pr1Head;
@@ -595,6 +644,7 @@ export const runScenario = (
               break;
             }
             case "label_delete_recreate_now": {
+              labelling += 1;
               const s = run.gh.state;
               s.deleteLabel(TRIGGER);
               yield* run.labelChanged([TRIGGER]);
@@ -605,6 +655,7 @@ export const runScenario = (
               break;
             }
             case "label_delete_recreate_lost_L1_only": {
+              labelling += 1;
               // labelChanged delivered, but L1 lost!
               const s = run.gh.state;
               s.deleteLabel(TRIGGER);
@@ -615,6 +666,7 @@ export const runScenario = (
               break;
             }
             case "label_delete_recreate_lost": {
+              labelling += 1;
               const s = run.gh.state;
               s.deleteLabel(TRIGGER);
               s.pr(1).labels = [TRIGGER];
@@ -745,13 +797,22 @@ export const runScenario = (
         const skews = `L0=${skewL0Ms},U=${skewUMs},L1=${skewL1Ms}`;
         // The second oracle: what #1 spent, each job started (as the store showed its runs) and
         // each rebase (as the sandbox saw them), within `FORK_SPEND` for each labelling made.
+        // Each rebase is its run's, under that run's labelling; one of a run never seen, the
+        // last labelling's.
         const ids = run.rebase.started.filter((id) => id.split("/")[1] === "1");
-        const runsSeen = new Set([
-          ...runsOf1,
-          ...ids.map((id) => id.split("/").slice(0, 3).join("/")),
-        ]);
-        const labellings =
-          1 + moves.filter((m) => /^L_(now|late|lost)$/.test(m) || m.includes("recreate")).length;
+        const spent = new Map<number, number>();
+        const spend = (k: number) => spent.set(k, (spent.get(k) ?? 0) + 1);
+        for (const k of runsOf1.values()) spend(k);
+        for (const id of ids) {
+          const runId = id.split("/").slice(0, 3).join("/");
+          const k = runsOf1.get(runId) ?? labelling;
+          if (!runsOf1.has(runId)) {
+            runsOf1.set(runId, k);
+            spend(k);
+          }
+          spend(k);
+        }
+        const overrun = [...spent.values()].some((n) => n > Loop.FORK_SPEND);
         const costSnap: MergeSnap = {
           pr: 1,
           origHead: "",
@@ -761,7 +822,7 @@ export const runScenario = (
           mergedBase: "",
           webhooks: useWebhooks,
         };
-        if (spun || runsSeen.size + ids.length > Loop.FORK_SPEND * labellings) {
+        if (spun || overrun) {
           return {
             family: opts.family,
             kind: "cost" as const,

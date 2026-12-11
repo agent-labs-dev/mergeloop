@@ -62,6 +62,11 @@
 //   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - A resumed stack merge where only a lower layer landed records that layer as merged
+//   outside, with a comment saying so, and leaves its trigger label on it; the upper layers run
+//   again and merge (`stacksEdgeCases.test.ts`).
+// - A layer unstacked while it keeps its label leaves the stack's entry as dequeued after it
+//   joined on its own, so when it merges no merged exit is recorded (`stacksEdgeCases.test.ts`).
 // - A stack half labeled, then a person takes the label off the layer they labeled, is
 //   labeled again whole and merges: its entry never saved which layers were labeled.
 // - A stack's ejection GitHub refuses after one layer lost the trigger reads, on the step tried

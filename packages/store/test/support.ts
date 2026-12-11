@@ -5,6 +5,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { Heard } from "../src/Heard.ts";
 import { migrate } from "../src/Migrations.ts";
+import { QueueStore } from "../src/QueueStore.ts";
 import { ReadCache } from "../src/ReadCache.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { ReviewStore } from "../src/ReviewStore.ts";
@@ -57,6 +58,7 @@ export const Stores = Layer.mergeAll(
   ReadCache.layer,
   ReviewStore.layer,
   Heard.layer,
+  QueueStore.layer,
 ).pipe(Layer.provideMerge(Db));
 
 /** Runs raw SQL, as the Rust tests do to age rows. */

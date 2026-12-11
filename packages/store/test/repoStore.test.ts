@@ -63,6 +63,49 @@ describe("RepoStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aLabelHeadKeepsItsLabellingsTime", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      yield* store.setLabelHead(7, "mp", "a", 10);
+      yield* store.setLabelHead(7, "mp", "b", 20);
+      yield* store.setLabelHead(7, "retry-checks:failed", "x");
+      yield* store.setLabelHead(8, "mp", "c", 30);
+      // A time of 0 is a time; a row written without one has none.
+      yield* store.setLabelHead(9, "mp", "d", 0);
+      yield* store.setLabelHead(10, "mp", "e");
+      expect(yield* store.labelling(7, "mp")).toEqual(
+        Option.some({ head: "b", at: Option.some(20) }),
+      );
+      expect(yield* store.labelling(9, "mp")).toEqual(
+        Option.some({ head: "d", at: Option.some(0) }),
+      );
+      expect(yield* store.labelling(10, "mp")).toEqual(
+        Option.some({ head: "e", at: Option.none() }),
+      );
+      // A labelling with a time replaces one without, and one without replaces its time too.
+      yield* store.setLabelHead(10, "mp", "f", 40);
+      expect(yield* store.labelling(10, "mp")).toEqual(
+        Option.some({ head: "f", at: Option.some(40) }),
+      );
+      yield* store.setLabelHead(10, "mp", "g");
+      expect(yield* store.labelling(10, "mp")).toEqual(
+        Option.some({ head: "g", at: Option.none() }),
+      );
+      expect(yield* store.labelRows).toEqual([
+        { pr: 7, label: "mp", head: "b", at: Option.some(20) },
+        { pr: 7, label: "retry-checks:failed", head: "x", at: Option.none() },
+        { pr: 8, label: "mp", head: "c", at: Option.some(30) },
+        { pr: 9, label: "mp", head: "d", at: Option.some(0) },
+        { pr: 10, label: "mp", head: "g", at: Option.none() },
+      ]);
+      yield* store.clearLabelHead(7, "mp");
+      expect(yield* store.labelHead(7, "mp")).toEqual(Option.none());
+      yield* store.clearLabel("mp");
+      expect(yield* store.labelHead(8, "mp")).toEqual(Option.none());
+      expect(yield* store.labelHead(7, "retry-checks:failed")).toEqual(Option.some("x"));
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("lanesAndEventsRoundTrip", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;

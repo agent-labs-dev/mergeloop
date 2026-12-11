@@ -199,10 +199,100 @@ export const HEARD_DDL: ReadonlyArray<string> = [
   "CREATE INDEX heard_deliveries_by_age ON heard_deliveries (heard_at)",
 ];
 
+/**
+ * Each statement of the third migration: what the queue's state machine keeps between its steps,
+ * so a step that an eviction cut short runs again from what the last one committed.
+ */
+export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
+  // When a label went on, as its `labeled` delivery says, in ms. NULL for a row written without
+  // one: a retry mark, or a fork's head saved before the time was kept. Such a row is no labelling.
+  "ALTER TABLE label_heads ADD COLUMN labelled_at INTEGER",
+
+  // Every timer of the queue, by what it wakes: `tick`, `lane:<trunk>`, `wake`, `results`,
+  // `outbox`. The object's one alarm is the earliest `at`.
+  `CREATE TABLE wakeups (
+    key TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX wakeups_by_at ON wakeups (at, key)",
+
+  // The job each lane runs, as JSON: where it is and what it waits for. One per lane at most.
+  `CREATE TABLE lane_runs (
+    trunk TEXT PRIMARY KEY,
+    run TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
+  ) STRICT`,
+
+  // A sandbox job, under an id fixed before it starts, so a replayed start attaches to it.
+  // `started` once the sandbox took it; `result` NULL until it reports or its deadline passes,
+  // and then never written again.
+  `CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    deadline INTEGER NOT NULL,
+    started INTEGER NOT NULL DEFAULT 0 CHECK (started IN (0, 1)),
+    result TEXT,
+    finished_at INTEGER
+  ) STRICT`,
+  "CREATE INDEX jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL",
+
+  // GitHub writes no step reads back, made once their step's transaction commits: the status
+  // comment, and a PR's body. A flat FIFO per PR: each PR's writes go out in `seq` order, and a
+  // row goes once its write is done or dropped, or once it failed and a later write of its
+  // `replaces` key takes its place. Nothing waits on it.
+  `CREATE TABLE outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    replaces TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX outbox_due ON outbox (next_at, seq)",
+  "CREATE INDEX outbox_by_pr ON outbox (pr, seq)",
+
+  // The PRs the queue merged, each until a few minutes on: a read of GitHub that still shows one
+  // open takes it in no lane. GitHub's replicas lag a merge by seconds, more in an incident.
+  `CREATE TABLE merged_recently (
+    pr INTEGER PRIMARY KEY,
+    until INTEGER NOT NULL
+  ) STRICT`,
+
+  // Since when the queue has waited for a fork PR's pin: the head its label went on at, which the
+  // labeled webhook records. Rust's `Unpinned`, kept in memory there, and here across evictions.
+  // A row goes when the PR joins or is dropped, or a read finds it no longer labeled.
+  `CREATE TABLE fork_waits (
+    pr INTEGER PRIMARY KEY,
+    since INTEGER NOT NULL
+  ) STRICT`,
+
+  // Since when the job of a PR has been failing on errors outside it. Under the trunk
+  // `FORK_FAILURES`, a fork PR's spend instead: `since` the time of the labelling it is counted
+  // for, `spent` its jobs started and rebases since.
+  `CREATE TABLE job_errors (
+    trunk TEXT NOT NULL,
+    pr INTEGER NOT NULL,
+    since INTEGER NOT NULL,
+    spent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (trunk, pr)
+  ) STRICT`,
+
+  // The status comment MergeLoop keeps on each PR, once it exists: edited by its id after.
+  `CREATE TABLE sticky_comments (
+    pr INTEGER PRIMARY KEY,
+    comment_id INTEGER NOT NULL
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
   "2_heard": statements(...HEARD_DDL),
+  "3_queue_steps": statements(...QUEUE_STEPS_DDL),
 };
 
 /**

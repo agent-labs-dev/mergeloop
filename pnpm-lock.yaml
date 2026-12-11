@@ -218,6 +218,9 @@ importers:
       '@mergeloop/auth':
         specifier: workspace:*
         version: link:../../packages/auth
+      '@mergeloop/billing':
+        specifier: workspace:*
+        version: link:../../packages/billing
       '@mergeloop/core':
         specifier: workspace:*
         version: link:../../packages/core

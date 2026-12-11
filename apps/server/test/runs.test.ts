@@ -16,6 +16,7 @@ import {
   DRAIN,
   HOLD_AFTER_DELIVERY_MS,
   once,
+  PRUNE,
   registerCrons,
   SCAN,
   SEATS,
@@ -37,9 +38,9 @@ const MINUTE = 60_000;
 
 describe("the crons", () => {
   it("are each on a schedule of their own: the cron source tells them apart by it", () => {
-    const crons = [DRAIN.cron, SCAN.cron, SWEEP.cron, SEATS.cron];
-    expect(new Set(crons).size).toBe(4);
-    expect(crons).toEqual(["*/2 * * * *", "17 * * * *", "*/5 * * * *", "* * * * *"]);
+    const crons = [DRAIN.cron, SCAN.cron, SWEEP.cron, SEATS.cron, PRUNE.cron];
+    expect(new Set(crons).size).toBe(5);
+    expect(crons).toEqual(["*/2 * * * *", "17 * * * *", "*/5 * * * *", "* * * * *", "41 * * * *"]);
   });
 
   it("each stops before its next start, and a drain or scan before its lease ends", () => {
@@ -51,6 +52,8 @@ describe("the crons", () => {
     expect(SYNC_MS).toBeLessThan(Duration.toMillis(SEATS.limit));
     expect(Duration.toMillis(SEATS.limit)).toBeLessThan(SYNC_HOLD_MS);
     expect(SYNC_HOLD_MS).toBeLessThan(MINUTE);
+    // The prune: hourly, done well within the hour; a second run would find less to delete.
+    expect(Duration.toMillis(PRUNE.limit)).toBeLessThan(60 * MINUTE);
   });
 
   it("the drain after a delivery's limit and release's bound end within its hold", () => {
@@ -121,6 +124,7 @@ describe("the crons' registration", () => {
       "17 * * * *",
       "*/5 * * * *",
       "* * * * *",
+      "41 * * * *",
     ]);
     for (const [cron, process] of registered) {
       ran.length = 0;
@@ -133,6 +137,7 @@ describe("the crons' registration", () => {
             "17 * * * *": "scan",
             "*/5 * * * *": "sweep",
             "* * * * *": "seats",
+            "41 * * * *": "prune",
           }[cron],
         ],
       ]);
@@ -166,8 +171,9 @@ describe("the crons' registration", () => {
       ["scan", SCAN.run],
       ["sweep", SWEEP.run],
       ["seats", SEATS.run],
+      ["prune", PRUNE.run],
     ]);
-    expect(new Set(CRONS.map((c) => c.run)).size).toBe(4);
+    expect(new Set(CRONS.map((c) => c.run)).size).toBe(5);
   });
 
   it("the sweep holds its run past its limit, and lets it go before its next start", () => {

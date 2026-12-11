@@ -1,6 +1,7 @@
 // The Worker's bounded runs as the GitHub App: discovery's `drain` and `scan`, the webhooks'
 // `sweep`, each on a cron of its own, and the drain once more after a delivery that asked for a
-// reread (`Webhooks.ts`); and billing's seat sync, on its own, which needs no App.
+// reread (`Webhooks.ts`); and billing's seat sync and fair-use prune, on their own, which need
+// no App.
 //
 // Each scheduled run is one bounded run, within a time limit shorter than its schedule's
 // interval, and logged, its failure too: Alchemy's cron source swallows a failure, so a run
@@ -23,8 +24,10 @@
 //   budget starts before its hold (`StripeLedger.holdSeatSync`, `SYNC_HOLD_MS`) and ends before
 //   it; every write carries the hold, and its release is bounded, so two never set one
 //   subscription's seats in turn.
+// - prune: `PRUNE_BATCHES` 20 to D1. Two at once delete different rows, or none.
 
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { pruneCounts } from "@mergeloop/billing";
 import { drain, drainHolding, RELEASE_MS, scan } from "@mergeloop/discovery";
 import { App, Hooks, Installations, User } from "@mergeloop/github";
 import { syncSeats } from "@mergeloop/handlers";
@@ -202,12 +205,20 @@ export const SEATS = {
   run: syncSeats,
 };
 
+/** The fair-use counts older than a day, deleted: hourly, as the Rust's prune loop. */
+export const PRUNE = {
+  cron: "41 * * * *",
+  limit: Duration.seconds(45),
+  run: pruneCounts,
+};
+
 /** The Worker's scheduled runs, each on its own cron. */
 export const CRONS = [
   { name: "drain", ...DRAIN },
   { name: "scan", ...SCAN },
   { name: "sweep", ...SWEEP },
   { name: "seats", ...SEATS },
+  { name: "prune", ...PRUNE },
 ] as const;
 
 /**

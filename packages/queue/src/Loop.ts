@@ -99,6 +99,9 @@
 // - Reruns: GitHub Actions runs a failure's failed jobs once more before any fix.
 // - Rechecks: checks the agent judged not the PR's to fix run again, on a new commit of the same
 //   files.
+// - A sandbox, where a deployment has none: its `Sandbox.start` refuses each job (`NotPorted`,
+//   feature `sandbox`). The Rust always had its executor. A start refused for now (`SandboxError`:
+//   down, at capacity, not started by the platform, a timeout) is transient, and runs again.
 // - Batches: with `batch_size` over 1 on a trunk that does not require branches to be up to date,
 //   PRs are tested together on a batch branch. Here that trunk's tick fails (`NotPorted`) at every
 //   poll instead, and merges nothing, until the setting is 1.
@@ -230,6 +233,11 @@ import {
 import { Pending, sameLane } from "./Step.ts";
 
 export const CHECKS_POLL = Duration.seconds(15);
+/**
+ * How many times, for one set of heads, a merge GitHub refuses for a required check that reads
+ * passed on them is asked again: GitHub catching up with its own checks, after a rerun.
+ */
+export const CHECK_REFUSALS = 3;
 /** With no required checks, how long after a publish its checks may first count as green. */
 export const NO_CHECKS_GRACE = Duration.seconds(120);
 /** How long a PR's job may keep failing on errors outside it before the PR is ejected. */
@@ -3311,9 +3319,35 @@ const mergeOutcome = (
           recordAll(c.p, prs, "checks-restarted", r);
           return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
         }
+        // A required check GitHub says it expects, which reads passed on the heads the job tested,
+        // which are the PRs' still: GitHub has yet to catch up with its own checks. The job asks
+        // again, `CHECK_REFUSALS` times at most, however its heads move; then, or on a read that
+        // disagrees, it ejects. Differs from the Rust on purpose, which ejected at once.
+        const expected = /Required status check "([^"]+)" is expected/.exec(r)?.[1];
+        if (expected !== undefined && (yield* checkPassed(c, expected))) {
+          const count = (c.run.checkRefusals ?? 0) + 1;
+          if (count <= CHECK_REFUSALS) {
+            recordAll(c.p, prs, "merge-refused", r);
+            c.run = { ...c.run, checkRefusals: count };
+            return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
+          }
+        }
         return yield* step(c, Option.none(), { kind: "MergeRejected", reason: r });
       }
     }
+  });
+
+/** Whether check `name` reads passed on every head the job tested, which the branches still show. */
+const checkPassed = (c: Ctx, name: string): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const branches = yield* branchHeads(c.repo, c.run.unit.layers);
+    if (branches.join("\n") !== c.run.heads.join("\n")) return false;
+    for (const head of c.run.heads) {
+      const [state] = Checks.verdict(yield* gh.checks(c.repo, head), [name]);
+      if (state !== "Passed") return false;
+    }
+    return true;
   });
 
 /** Rust's `checks_running`. */
@@ -3541,6 +3575,8 @@ const cannotYet = (feature: string): string => {
       return "run a PR's failed jobs again";
     case "rechecks":
       return "run a PR's checks again on a new commit";
+    case "sandbox":
+      return "run a job here: this deployment has no sandbox for one";
     default:
       return `do this (${feature})`;
   }

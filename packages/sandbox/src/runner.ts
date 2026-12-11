@@ -13,6 +13,12 @@
 // shown it alive. While a phase boots, its start may be run again at any time, so no "stopped" is
 // believed until it no longer can be.
 //
+// A move: told failed only when every execution of every update this job sent answered with a
+// refusal, and the branch reads unmoved after the last of those answers. The shell records each
+// execution before it sends it (`sent`), a second send of a command as much as the first, so an
+// execution whose answer never comes (lost to an eviction, or never given) leaves the move unknown
+// however long it waits, unless the branch reads at the new commit.
+//
 // Identity: every event from outside names what it is about (the attempt, and a container's run;
 // the requester's cancel names the job's digest), and so does every command. An event about
 // anything but the current attempt and run changes nothing; `current` tells the object whether a
@@ -25,8 +31,15 @@ import { type Derived, derive, type Pr, type Request } from "./job.ts";
 export const JOB_CEILING_MS = 90 * 60_000;
 /** From a container's start: by then it must have fetched its spec. */
 export const BOOT_MS = 5 * 60_000;
+/** From the Publisher's start, as its own timeout counts. */
+export const PREPARE_MS = 25 * 60_000;
+export const PUBLISH_MS = 20 * 60_000;
 /** From the spec's fetch, as the Rust's forty minutes count from the job having its spec. */
 export const RUN_MS = 42 * 60_000;
+/** From entering `Moving`: by then GitHub must have taken the update; then no more are tried. */
+export const MOVE_MS = 10 * 60_000;
+/** From the move's deadline: by then the last read must have answered, or the move ends unsure. */
+export const CONFIRM_MS = 2 * 60_000;
 /** From acceptance: an acceptance not finished by then is rolled back; the requester replays. */
 export const STALE_MS = 60_000;
 export const TICK_MS = 30_000;
@@ -35,7 +48,7 @@ export const STOP_TICK_MS = 5_000;
 export const NOTIFY_FOR_MS = 24 * 60 * 60_000;
 export const PURGE_AFTER_MS = 7 * 24 * 60 * 60_000;
 
-export type Container = "jobbox";
+export type Container = "publisher" | "jobbox";
 export type Failure =
   | "NotStarted"
   | "BootFailed"
@@ -43,12 +56,28 @@ export type Failure =
   | "DeadlineExceeded"
   | "Cancelled"
   | "HeadMoved"
-  | "Refused";
+  /** Every execution of every update was refused, and the branch then read at its old head. */
+  | "MoveFailed"
+  /**
+   * Whether the branch moved could not be told: an execution's answer never came, or no last read
+   * did. Told as such, never as not moved.
+   */
+  | "MoveUnknown"
+  | "Refused"
+  | "Conflict"
+  | "Rejected";
 export type Result =
   | { readonly _tag: "Output"; readonly output: string }
   | { readonly _tag: "Failure"; readonly failure: Failure; readonly reason: string };
 
-type BoxTag = "Running";
+type PrepareReport =
+  | { readonly _tag: "Clean"; readonly created: string }
+  | { readonly _tag: "Conflict" };
+type PublishReport =
+  | { readonly _tag: "Created"; readonly created: string }
+  | { readonly _tag: "Rejected"; readonly reason: string };
+
+type BoxTag = "Preparing" | "Running" | "Publishing";
 
 /** A phase that runs one container; it leaves once that container is confirmed stopped. */
 interface Box {
@@ -64,12 +93,37 @@ interface Box {
    */
   readonly aliveAt?: number;
   /** What it reported: then it is stopped, and left. Nothing takes it back. */
-  readonly ending?: Result;
+  readonly ending?: Result | PrepareReport | PublishReport;
+}
+
+export interface Intent {
+  readonly ref: string;
+  readonly expectedOld: string;
+  readonly newSha: string;
 }
 
 export type Phase =
   | { readonly _tag: "Accepting"; readonly leased: boolean }
   | ({ readonly _tag: BoxTag } & Box)
+  /**
+   * `awaiting`: the answer it waits for, the update's or a read's; or the next tick; or, past the
+   * move's deadline, the last read's. `deadline`: the move's, then the last read's. `reads`: reads
+   * issued, each numbered; `confirmFrom`: the count when reads became last, once every execution
+   * sent had answered with a refusal, so a read asked before then never says "not moved".
+   * `updates`: updates issued, each numbered, so a refusal of the one awaited is told from
+   * another's. `unanswered`: an update's number for each execution of it the shell recorded
+   * before sending, until a refusal of it answers; while any is, an execution may still land.
+   */
+  | {
+      readonly _tag: "Moving";
+      readonly intent: Intent;
+      readonly deadline: number;
+      readonly awaiting: "updating" | "waiting" | "reading" | "confirming";
+      readonly reads: number;
+      readonly confirmFrom?: number;
+      readonly updates: number;
+      readonly unanswered: ReadonlyArray<number>;
+    }
   /** `run`: the container to confirm stopped first, by a check after `aliveAt`. */
   | {
       readonly _tag: "Stopping";
@@ -135,6 +189,10 @@ export type Command =
       readonly check: number;
       readonly inactivityTimeoutMs: number;
     } & OfRun)
+  /** Updates the branch under the intent; its answer names `update`. */
+  | ({ readonly _tag: "UpdateBranch"; readonly intent: Intent; readonly update: number } & Of)
+  /** Reads the branch; its answer names `read`. */
+  | ({ readonly _tag: "ReadBranch"; readonly ref: string; readonly read: number } & Of)
   | ({ readonly _tag: "Deliver"; readonly result: Result } & Of);
 
 export type Event =
@@ -150,8 +208,18 @@ export type Event =
         | "DeliveryFailed";
     } & Of)
   | ({ readonly _tag: "PrRead"; readonly pr: Pr } & Of)
+  /**
+   * GitHub's answer to an update: it moved the branch, or refused to. An update GitHub did not
+   * answer is no event: it may still land.
+   */
+  | ({ readonly _tag: "BranchUpdated" | "BranchUpdateFailed"; readonly update: number } & Of)
+  /** The shell is about to send an execution of `update`: a first, or one again. */
+  | ({ readonly _tag: "UpdateSent"; readonly update: number } & Of)
+  | ({ readonly _tag: "BranchRead"; readonly read: number; readonly sha: string } & Of)
   | ({ readonly _tag: "NotStarted" | "SpecFetched" } & OfRun)
   | ({ readonly _tag: "Done"; readonly output: string } & OfRun)
+  | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
+  | ({ readonly _tag: "Published"; readonly report: PublishReport } & OfRun)
   | ({
       readonly _tag: "ContainerStatus";
       readonly check: number;
@@ -162,6 +230,8 @@ export type State =
   | "Accepting"
   | "Leased"
   | `${BoxTag}:${"booting" | "working" | "ending"}`
+  | "Preparing:conflict"
+  | `Moving:${"updating" | "waiting" | "reading" | "confirming"}`
   | "Stopping"
   | "Notifying"
   | "Delivered"
@@ -172,8 +242,14 @@ export const stateOf = (job: Job): State => {
   switch (p._tag) {
     case "Accepting":
       return p.leased ? "Leased" : "Accepting";
+    case "Preparing":
     case "Running":
+    case "Publishing":
+      // A Publisher that found a conflict is stopping before any result: a cancel still counts.
+      if (p.ending?._tag === "Conflict") return "Preparing:conflict";
       return `${p._tag}:${p.ending !== undefined ? "ending" : p.fetched ? "working" : "booting"}`;
+    case "Moving":
+      return `Moving:${p.awaiting}`;
     default:
       return p._tag;
   }
@@ -194,7 +270,9 @@ const box = (
   working: [report, "ContainerStatus", "Alarm", ...(cancel ? ["Cancel" as const] : [])],
   ending: ["ContainerStatus", "Alarm"],
 });
+const PREPARING = box("Prepared", true);
 const RUNNING = box("Done", true);
+const PUBLISHING = box("Published", false);
 
 /**
  * The events each state accepts, besides `Start`, whose rules are its own. A cancel is accepted
@@ -203,9 +281,22 @@ const RUNNING = box("Done", true);
 export const ACCEPTS: Record<State, ReadonlyArray<Tag>> = {
   Accepting: ["LeaseAcquired", "AtCapacity", "Alarm"],
   Leased: ["PrRead", "GitHubUnavailable", "Alarm"],
+  "Preparing:booting": PREPARING.booting,
+  "Preparing:working": PREPARING.working,
+  "Preparing:ending": PREPARING.ending,
+  "Preparing:conflict": [...PREPARING.ending, "Cancel"],
   "Running:booting": RUNNING.booting,
   "Running:working": RUNNING.working,
   "Running:ending": RUNNING.ending,
+  "Publishing:booting": PUBLISHING.booting,
+  "Publishing:working": PUBLISHING.working,
+  "Publishing:ending": PUBLISHING.ending,
+  // An update's success is a fact about the branch whenever it arrives.
+  "Moving:updating": ["UpdateSent", "BranchUpdated", "BranchUpdateFailed", "Alarm"],
+  // Every answer to an update counts, whenever it comes.
+  "Moving:waiting": ["BranchUpdated", "BranchUpdateFailed", "Alarm"],
+  "Moving:reading": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
+  "Moving:confirming": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
   Stopping: ["ContainerStatus", "Alarm"],
   Notifying: ["Ack", "DeliveryFailed", "Alarm"],
   Delivered: ["Alarm"],
@@ -213,8 +304,11 @@ export const ACCEPTS: Record<State, ReadonlyArray<Tag>> = {
 };
 
 /** The container run the job's phase is about, if any. */
-const runOf = (p: Phase): number | undefined =>
-  p._tag === "Running" || p._tag === "Stopping" ? p.run : undefined;
+/** The phase as a container phase, if it is one. */
+const boxOf = (p: Phase): ({ readonly _tag: BoxTag } & Box) | undefined =>
+  p._tag === "Preparing" || p._tag === "Running" || p._tag === "Publishing" ? p : undefined;
+
+const runOf = (p: Phase): number | undefined => (p._tag === "Stopping" ? p.run : boxOf(p)?.run);
 
 /** Whether `e` is about this job's current attempt, and its current container. */
 const about = (job: Job, e: Event): boolean => {
@@ -225,6 +319,15 @@ const about = (job: Job, e: Event): boolean => {
 };
 
 /** Whether a command is still the job's to run: the object checks before running a late one. */
+/**
+ * What the shell tells the machine before it sends `c`, in the transaction that finds it current:
+ * every send of an update, a second as much as the first. None for the other commands.
+ */
+export const sent = (c: Command): Event | undefined =>
+  c._tag === "UpdateBranch"
+    ? { _tag: "UpdateSent", attempt: c.attempt, update: c.update }
+    : undefined;
+
 export const current = (job: Job | undefined, c: Command): boolean => {
   if (c._tag === "Reply") return true;
   // Each is checked by who receives it, against the attempt it names.
@@ -243,6 +346,10 @@ export const current = (job: Job | undefined, c: Command): boolean => {
     case "StopContainer":
     case "CheckContainer":
       return c.run === runOf(job.phase);
+    case "UpdateBranch":
+      return state === "Moving:updating";
+    case "ReadBranch":
+      return state === "Moving:reading" || state === "Moving:confirming";
     case "Deliver":
       return state === "Notifying";
   }
@@ -279,8 +386,16 @@ const ending = (job: Job, attempt = job.attempt): Array<Command> => [
   { _tag: "ReleaseLease", attempt },
 ];
 
-const LIMIT: Record<BoxTag, number | null> = { Running: null };
-const CONTAINER: Record<BoxTag, Container> = { Running: "jobbox" };
+const LIMIT: Record<BoxTag, number | null> = {
+  Preparing: PREPARE_MS,
+  Running: null,
+  Publishing: PUBLISH_MS,
+};
+const CONTAINER: Record<BoxTag, Container> = {
+  Preparing: "publisher",
+  Running: "jobbox",
+  Publishing: "publisher",
+};
 
 const startBox = (job: Job, tag: BoxTag, now: number): Out => {
   const run = job.runs + 1;
@@ -336,25 +451,60 @@ const overdue = (job: Job, now: number): Out | undefined => {
   if (p._tag === "Accepting")
     // Its lease may have been granted and the answer lost: released by attempt, it is safe.
     return now >= job.acceptedAt + STALE_MS ? out(undefined, ...ending(job)) : undefined;
-  if (p._tag !== "Running" || p.ending !== undefined) return undefined;
-  if (!p.fetched && now >= p.bootDeadline) return finish(job, fail("BootFailed"), now, p);
-  if (p.deadline !== null && now >= p.deadline)
-    return finish(job, fail("DeadlineExceeded"), now, p);
+  // The move's outcome is a fact about the branch, whenever GitHub tells it: its deadline only
+  // ends the trying, in its own state.
+  const b = boxOf(p);
+  if (b === undefined || b.ending !== undefined) return undefined;
+  if (!b.fetched && now >= b.bootDeadline) return finish(job, fail("BootFailed"), now, b);
+  if (b.deadline !== null && now >= b.deadline)
+    return finish(job, fail("DeadlineExceeded"), now, b);
   return undefined;
 };
 
-/** Publishing, and moving the PR's branch, land in the slice above this one. */
-const unpublished = (job: Job, now: number): Out =>
-  finish(job, fail("Refused", "publishing is not in this slice"), now);
+const moving = (job: Job, created: string, now: number): Out => {
+  if (job.request.publishMode === "createOnly")
+    return finish(job, { _tag: "Output", output: created }, now);
+  // The push to a fork lands with the fork's own slice.
+  if (job.derived?.fork !== false) return finish(job, fail("Refused", "fork push"), now);
+  const intent = {
+    ref: job.derived.headRef,
+    expectedOld: job.request.expectedHead,
+    newSha: created,
+  };
+  return out(
+    {
+      ...job,
+      phase: {
+        _tag: "Moving",
+        intent,
+        deadline: now + MOVE_MS,
+        awaiting: "updating",
+        reads: 0,
+        updates: 1,
+        unanswered: [],
+      },
+    },
+    { _tag: "UpdateBranch", attempt: job.attempt, intent, update: 1 },
+  );
+};
 
 /** Where a container phase goes once its container is confirmed stopped. */
 const leave = (job: Job, tag: BoxTag, b: Box, now: number): Out => {
   const end = b.ending;
   if (end === undefined) return finish(job, b.fetched ? fail("Lost") : fail("BootFailed"), now);
   switch (end._tag) {
+    case "Clean":
+    case "Created":
+      return moving(job, end.created, now);
+    case "Conflict":
+      return job.derived?.agent === true
+        ? startBox(job, "Running", now)
+        : finish(job, fail("Conflict"), now);
+    case "Rejected":
+      return finish(job, fail("Rejected", end.reason), now);
     case "Output":
       return tag === "Running" && (job.request.task === "rebase" || job.request.task === "fix")
-        ? unpublished(job, now)
+        ? startBox(job, "Publishing", now)
         : finish(job, end, now);
     case "Failure":
       return finish(job, end, now);
@@ -435,12 +585,16 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       const next =
         d._tag === "Refused"
           ? finish(job, fail(d.reason === "head moved" ? "HeadMoved" : "Refused", d.reason), now)
-          : job.request.task === "rebase"
-            ? unpublished(job, now)
-            : startBox({ ...job, derived: d.job }, "Running", now);
+          : startBox(
+              { ...job, derived: d.job },
+              job.request.task === "rebase" ? "Preparing" : "Running",
+              now,
+            );
       return out(next.job, accepted, ...next.effects);
     }
-    case "Running": {
+    case "Preparing":
+    case "Running":
+    case "Publishing": {
       const at = (b: Partial<Box>) => out({ ...job, phase: { ...p, ...b } });
       if (e._tag === "Cancel") return finish(job, fail("Cancelled"), now, p);
       if (e._tag === "NotStarted") return finish(job, fail("NotStarted"), now, p);
@@ -455,10 +609,69 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
           p.run,
           true,
         );
+      if (e._tag === "Prepared" || e._tag === "Published")
+        return check({ ...job, phase: { ...p, ending: e.report } }, p.run, true);
       if (e._tag === "ContainerStatus")
         return !e.running && e.check > since(job, p) ? leave(job, p._tag, p, now) : same;
       // The alarm.
       return check(job, p.run, p.ending !== undefined);
+    }
+    case "Moving": {
+      const done = finish(job, { _tag: "Output", output: p.intent.newSha }, now);
+      const confirming = p.awaiting === "confirming";
+      /** Past the move's deadline no update is tried: the branch is read, one last time. */
+      const past = !confirming && now >= p.deadline;
+      /** Every execution sent has answered with a refusal: from now, a read is the last. */
+      const last = (q: typeof p) =>
+        q.confirmFrom === undefined && q.unanswered.length === 0
+          ? { ...q, confirmFrom: p.reads }
+          : q;
+      const read = (q: typeof p): Out => {
+        const reads = q.reads + 1;
+        return out(
+          { ...job, phase: { ...q, reads } },
+          { _tag: "ReadBranch", attempt: job.attempt, ref: q.intent.ref, read: reads },
+        );
+      };
+      const confirm = (q: typeof p) =>
+        read(last({ ...q, awaiting: "confirming", deadline: now + CONFIRM_MS }));
+      if (e._tag === "UpdateSent")
+        return out({ ...job, phase: { ...p, unanswered: [...p.unanswered, e.update] } });
+      if (e._tag === "BranchUpdated") return done;
+      if (e._tag === "BranchUpdateFailed") {
+        // One execution of it answered: one of its sends, if any is still unanswered.
+        const at = p.unanswered.indexOf(e.update);
+        const q = at < 0 ? p : { ...p, unanswered: p.unanswered.toSpliced(at, 1) };
+        if (confirming) return out({ ...job, phase: last(q) });
+        // The update awaited was refused: read again on the next tick, not at once.
+        if (p.awaiting === "updating" && e.update === p.updates)
+          return past ? confirm(q) : out({ ...job, phase: { ...q, awaiting: "waiting" } });
+        return q === p ? same : out({ ...job, phase: q });
+      }
+      if (e._tag === "Alarm") {
+        if (!confirming) return past ? confirm(p) : read({ ...p, awaiting: "reading" });
+        return now >= p.deadline
+          ? finish(job, fail("MoveUnknown", "could not tell whether the branch moved"), now)
+          : read(p);
+      }
+      if (e._tag !== "BranchRead") return same;
+      if (e.sha === p.intent.newSha) return done;
+      if (confirming) {
+        // A read asked while an execution could still land proves nothing.
+        if (p.confirmFrom === undefined || e.read <= p.confirmFrom) return same;
+        return e.sha === p.intent.expectedOld
+          ? finish(job, fail("MoveFailed", "GitHub refused the update"), now)
+          : finish(job, fail("HeadMoved"), now);
+      }
+      if (past) return confirm(p);
+      if (e.sha === p.intent.expectedOld) {
+        const update = p.updates + 1;
+        return out(
+          { ...job, phase: { ...p, awaiting: "updating", updates: update } },
+          { _tag: "UpdateBranch", attempt: job.attempt, intent: p.intent, update },
+        );
+      }
+      return finish(job, fail("HeadMoved"), now);
     }
     case "Stopping":
       if (e._tag === "ContainerStatus")
@@ -507,13 +720,17 @@ export const nextAlarm = (job: Job, now: number): number => {
     switch (p._tag) {
       case "Accepting":
         return job.acceptedAt + STALE_MS;
+      case "Preparing":
       case "Running":
+      case "Publishing":
         if (p.ending !== undefined) return now + STOP_TICK_MS;
         return Math.min(
           p.fetched ? Infinity : p.bootDeadline,
           p.deadline ?? Infinity,
           now + TICK_MS,
         );
+      case "Moving":
+        return Math.min(p.deadline, now + TICK_MS);
       case "Stopping":
         return now + STOP_TICK_MS;
       case "Notifying":

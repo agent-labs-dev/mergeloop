@@ -40,6 +40,9 @@ const runOf = (job: R.Job | undefined): number => {
 };
 const id = (job: R.Job) => ({ attempt: job.attempt, run: runOf(job) });
 
+/** The job's last update, which an update's answer names. */
+const updateOf = (j: R.Job) => (j.phase._tag === "Moving" ? j.phase.updates : 0);
+
 /** An event made from the job it is sent to, so it names that job's attempt and run. */
 type Make = (job: R.Job) => R.Event;
 const ev = {
@@ -54,9 +57,40 @@ const ev = {
   done:
     (output = "o"): Make =>
     (j) => ({ _tag: "Done", ...id(j), output }),
+  clean: (j: R.Job): R.Event => ({
+    _tag: "Prepared",
+    ...id(j),
+    report: { _tag: "Clean", created: "new" },
+  }),
+  conflict: (j: R.Job): R.Event => ({ _tag: "Prepared", ...id(j), report: { _tag: "Conflict" } }),
+  created: (j: R.Job): R.Event => ({
+    _tag: "Published",
+    ...id(j),
+    report: { _tag: "Created", created: "new" },
+  }),
   status:
     (running: boolean): Make =>
     (j) => ({ _tag: "ContainerStatus", ...id(j), check: j.checks, running }),
+  /** The shell's record of a send of the job's last update. */
+  sent: (j: R.Job): R.Event => ({ _tag: "UpdateSent", attempt: j.attempt, update: updateOf(j) }),
+  updated: (j: R.Job): R.Event => ({
+    _tag: "BranchUpdated",
+    attempt: j.attempt,
+    update: updateOf(j),
+  }),
+  updateFailed: (j: R.Job): R.Event => ({
+    _tag: "BranchUpdateFailed",
+    attempt: j.attempt,
+    update: updateOf(j),
+  }),
+  read:
+    (sha: string): Make =>
+    (j) => ({
+      _tag: "BranchRead",
+      attempt: j.attempt,
+      read: j.phase._tag === "Moving" ? j.phase.reads : 0,
+      sha,
+    }),
   ack: (j: R.Job): R.Event => ({ _tag: "Ack", attempt: j.attempt }),
   deliveryFailed: (j: R.Job): R.Event => ({ _tag: "DeliveryFailed", attempt: j.attempt }),
   cancel: (j: R.Job): R.Event => ({ _tag: "Cancel", digest: j.digest }),
@@ -111,30 +145,28 @@ describe("step, rule by rule", () => {
   });
 
   it("a report before the spec is fetched changes nothing", () => {
-    const before = drive({ task: "review" }, ...accepted).job as R.Job;
-    expect(R.step(before, ev.done()(before), 1)).toEqual({ job: before, effects: [] });
+    for (const [task, report] of [
+      ["rebase", ev.clean],
+      ["review", ev.done()],
+    ] as const) {
+      const before = drive({ task }, ...accepted).job as R.Job;
+      expect(R.step(before, report(before), 1)).toEqual({ job: before, effects: [] });
+    }
+    const publishing = drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false)).job as R.Job;
+    expect(R.stateOf(publishing)).toBe("Publishing:booting");
+    expect(R.step(publishing, ev.created(publishing), 1).job).toBe(publishing);
   });
 
   it("a late message from an earlier container, or an earlier attempt, changes nothing", () => {
-    const first = drive({}, ...accepted, ev.fetched).job as R.Job;
+    const first = drive({ task: "rebase" }, ...accepted, ev.fetched).job as R.Job;
     const late = [
       ev.notStarted(first),
       ev.fetched(first),
       ev.status(false)(first),
-      ev.done()(first),
+      ev.conflict(first),
     ];
-    // The same attempt's next container, as a phase after this one would start it.
-    const second: R.Job = {
-      ...first,
-      runs: 2,
-      phase: {
-        _tag: "Running",
-        run: 2,
-        bootDeadline: R.BOOT_MS,
-        deadline: null,
-        fetched: false,
-      },
-    };
+    const second = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict, ev.status(false))
+      .job as R.Job;
     expect([R.stateOf(second), runOf(second)]).toEqual(["Running:booting", 2]);
     for (const e of late) expect(R.step(second, e, 1).job).toBe(second);
     // Run 1's "fetched" does not disarm run 2's boot deadline.
@@ -198,7 +230,12 @@ describe("step, rule by rule", () => {
     expect(R.nextAlarm(fetched.job as R.Job, pulled + R.RUN_MS - 1_000)).toBe(pulled + R.RUN_MS);
   });
 
-  it("the alarm wakes for the boot deadline", () => {
+  it("the Publisher's deadlines count from its start, and the alarm wakes for them", () => {
+    const prep = drive({ task: "rebase" }, ...accepted, [MIN, ev.fetched]).job as R.Job;
+    expect(R.nextAlarm(prep, R.PREPARE_MS - 10_000)).toBe(R.PREPARE_MS);
+    expect(R.step(prep, ev.alarm(), R.PREPARE_MS).job?.phase).toMatchObject({
+      result: { failure: "DeadlineExceeded" },
+    });
     expect(R.nextAlarm(drive({}, ...accepted).job as R.Job, R.BOOT_MS - 1_000)).toBe(R.BOOT_MS);
   });
 
@@ -307,11 +344,298 @@ describe("step, rule by rule", () => {
     });
   });
 
-  it("a rebase, or a fix's result, ends refused here: publishing is the next slice's", () => {
-    const refused = { result: { failure: "Refused", reason: "publishing is not in this slice" } };
-    expect(drive({ task: "rebase" }, ...accepted).job?.phase).toMatchObject(refused);
-    const fix = drive({ task: "fix" }, ...accepted, ev.fetched, ev.done(), ev.status(false));
-    expect(fix.job?.phase).toMatchObject({ _tag: "Notifying", ...refused });
+  describe("after review", () => {
+    it("a cancel after a conflict, while the Publisher stops, ends the job cancelled: no agent starts", () => {
+      const conflicted = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict);
+      expect(R.stateOf(conflicted.job as R.Job)).toBe("Preparing:conflict");
+      const cancelled = drive(
+        { task: "rebase" },
+        ...accepted,
+        ev.fetched,
+        ev.conflict,
+        ev.cancel,
+        ev.status(false),
+      );
+      expect(cancelled.job?.phase).toMatchObject({
+        _tag: "Notifying",
+        result: { failure: "Cancelled" },
+      });
+      expect(cancelled.effects.filter((c) => c._tag === "StartContainer").length).toBe(1);
+      // After a clean preparation the result is the Publisher's: a cancel changes nothing.
+      const clean = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.clean).job as R.Job;
+      expect(R.step(clean, ev.cancel(clean), 1)).toEqual({ job: clean, effects: [] });
+    });
+
+    it("a branch answer counts only while one is awaited: a repeated read moves nothing more", () => {
+      const reading = drive(
+        {},
+        ...accepted,
+        ev.fetched,
+        ev.done(),
+        ev.status(false),
+        ev.fetched,
+        ev.created,
+        ev.status(false),
+        ev.updateFailed,
+        [R.TICK_MS, ev.alarm],
+      ).job as R.Job;
+      const once = R.step(reading, ev.read("head0")(reading), R.TICK_MS);
+      expect(tags(once.effects)).toEqual(["UpdateBranch"]);
+      const updating = once.job as R.Job;
+      for (let i = 0; i < 5; i++)
+        expect(R.step(updating, ev.read("head0")(updating), R.TICK_MS)).toEqual({
+          job: updating,
+          effects: [],
+        });
+      expect(R.step(updating, ev.updateFailed(updating), R.TICK_MS).effects).toEqual([]);
+    });
+
+    it("publishing's deadline is 20 minutes from the Publisher's start, not the run's 42", () => {
+      const publishing = drive(
+        {},
+        ...accepted,
+        ev.fetched,
+        [MIN, ev.done()],
+        [MIN, ev.status(false)],
+        [MIN, ev.fetched],
+      ).job as R.Job;
+      expect(R.nextAlarm(publishing, MIN + R.PUBLISH_MS - 10_000)).toBe(MIN + R.PUBLISH_MS);
+      expect(R.step(publishing, ev.alarm(), MIN + R.PUBLISH_MS).job?.phase).toMatchObject({
+        result: { failure: "DeadlineExceeded" },
+      });
+    });
+
+    it("a branch command is the job's only while it is moving", () => {
+      const told = drive({}, ...accepted, ev.cancel, ev.status(false)).job as R.Job;
+      const intent = { ref: "refs/heads/feat", expectedOld: "head0", newSha: "new" };
+      expect(R.current(told, { _tag: "UpdateBranch", attempt: 1, intent, update: 1 })).toBe(false);
+      expect(R.current(told, { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 1 })).toBe(
+        false,
+      );
+    });
+  });
+
+  describe("publishing", () => {
+    const published = (more: Partial<J.Request>, ...then: Array<Make>) =>
+      drive(
+        more,
+        ...accepted,
+        ev.fetched,
+        ev.done(),
+        ev.status(false),
+        ev.fetched,
+        ev.created,
+        ev.status(false),
+        ...then,
+      );
+    const intent = { ref: "refs/heads/feat", expectedOld: "head0", newSha: "new" };
+
+    it("a stack layer's commits go back to the adapter; a PR's branch is moved under an intent", () => {
+      expect(published({ publishMode: "createOnly" }).job?.phase).toMatchObject({
+        _tag: "Notifying",
+        result: { _tag: "Output", output: "new" },
+      });
+      const moved = published({});
+      expect(moved.job?.phase).toEqual({
+        _tag: "Moving",
+        intent,
+        deadline: R.MOVE_MS,
+        awaiting: "updating",
+        reads: 0,
+        updates: 1,
+        unanswered: [],
+      });
+      expect(moved.last).toEqual([{ _tag: "UpdateBranch", attempt: 1, intent, update: 1 }]);
+    });
+
+    it("a failed update is read on the next tick; GitHub's answer decides", () => {
+      const failed = published({}, ev.updateFailed);
+      expect(failed.last).toEqual([]);
+      expect(R.nextAlarm(failed.job as R.Job, 0)).toBe(R.TICK_MS);
+      expect(R.step(failed.job, ev.alarm(), R.TICK_MS).effects).toEqual([
+        { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 1 },
+      ]);
+      const read = (sha: string) => published({}, ev.updateFailed, ev.alarm, ev.read(sha));
+      expect(read("new").job?.phase).toMatchObject({
+        _tag: "Notifying",
+        result: { _tag: "Output", output: "new" },
+      });
+      expect(read("head0").last).toEqual([{ _tag: "UpdateBranch", attempt: 1, intent, update: 2 }]);
+      expect(read("else").job?.phase).toMatchObject({ result: { failure: "HeadMoved" } });
+    });
+
+    describe("past the move's deadline it stops trying, and GitHub's answer still decides", () => {
+      const moving = () => published({}).job as R.Job;
+      const told = (o: { job: R.Job | undefined }) =>
+        o.job?.phase._tag === "Notifying" ? o.job.phase.result : undefined;
+      /** Past the deadline: no update, one last read of the branch. */
+      const confirming = (job = moving()) => {
+        const o = R.step(job, ev.alarm(), R.MOVE_MS);
+        expect(o.effects).toEqual([{ _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 1 }]);
+        expect(R.stateOf(o.job as R.Job)).toBe("Moving:confirming");
+        return o.job as R.Job;
+      };
+
+      it("an update's success that arrives after the deadline is a success", () => {
+        const late = R.step(moving(), ev.updated(moving()), R.MOVE_MS + MIN);
+        expect(told(late)).toEqual({ _tag: "Output", output: "new" });
+        const c = confirming();
+        expect(told(R.step(c, ev.updated(c), R.MOVE_MS + 1))).toEqual({
+          _tag: "Output",
+          output: "new",
+        });
+      });
+
+      it("a lost update with the branch at our commit is a success", () => {
+        const c = confirming();
+        expect(told(R.step(c, ev.read("new")(c), R.MOVE_MS + 1))).toEqual({
+          _tag: "Output",
+          output: "new",
+        });
+        // A failed update past the deadline is not retried: it is read.
+        const failed = R.step(moving(), ev.updateFailed(moving()), R.MOVE_MS);
+        expect(tags(failed.effects)).toEqual(["ReadBranch"]);
+        const j = failed.job as R.Job;
+        expect(told(R.step(j, ev.read("new")(j), R.MOVE_MS + 1))).toMatchObject({
+          output: "new",
+        });
+      });
+
+      it("no update is tried past the deadline: a read at the old head then is read once more", () => {
+        const failed = R.step(published({}, ev.updateFailed).job, ev.alarm(), R.TICK_MS)
+          .job as R.Job;
+        expect(R.stateOf(failed)).toBe("Moving:reading");
+        const late = R.step(failed, ev.read("head0")(failed), R.MOVE_MS);
+        expect(late.effects).toEqual([
+          { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 2 },
+        ]);
+        expect(R.stateOf(late.job as R.Job)).toBe("Moving:confirming");
+      });
+
+      it("the last read says not moved, or moved by someone else; an earlier read says neither", () => {
+        // GitHub refused the update: nothing this job sent can move the branch.
+        const refused = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
+        const c = confirming(refused);
+        expect(told(R.step(c, ev.read("head0")(c), R.MOVE_MS + 1))).toMatchObject({
+          failure: "MoveFailed",
+        });
+        expect(told(R.step(c, ev.read("else")(c), R.MOVE_MS + 1))).toMatchObject({
+          failure: "HeadMoved",
+        });
+        // A read asked before the deadline, while an update could still land, is not the last.
+        const early: R.Event = { _tag: "BranchRead", attempt: 1, read: 0, sha: "head0" };
+        expect(R.step(c, early, R.MOVE_MS + 1).job).toBe(c);
+      });
+
+      it("until every execution sent was refused, the old head proves nothing: unsure at the bound, never failed", () => {
+        // The shell sent the update twice, as after an eviction: one refusal answers one of them.
+        const once = R.step(moving(), ev.sent(moving()), 1).job as R.Job;
+        const twice = R.step(once, ev.sent(once), 2).job as R.Job;
+        const c = confirming(twice);
+        expect(R.step(c, ev.read("head0")(c), R.MOVE_MS + 1).job).toBe(c);
+        const one = R.step(c, ev.updateFailed(c), R.MOVE_MS + 2).job as R.Job;
+        const later = R.step(one, ev.alarm(), R.MOVE_MS + R.TICK_MS).job as R.Job;
+        expect(R.step(later, ev.read("head0")(later), R.MOVE_MS + R.TICK_MS).job).toBe(later);
+        // However long it waits, with an execution unanswered it ends unsure, never failed.
+        const bound = R.MOVE_MS + R.CONFIRM_MS;
+        expect(told(R.step(later, ev.alarm(), bound))).toMatchObject({ failure: "MoveUnknown" });
+        // The other lands, and answers late: a success.
+        expect(told(R.step(later, ev.updated(later), bound - 1))).toMatchObject({ output: "new" });
+        // Both refused: a read asked after the last refusal is the last, and says not moved.
+        const both = R.step(one, ev.updateFailed(one), R.MOVE_MS + 3).job as R.Job;
+        const last = R.step(both, ev.alarm(), R.MOVE_MS + R.TICK_MS).job as R.Job;
+        expect(told(R.step(last, ev.read("head0")(last), R.MOVE_MS + R.TICK_MS))).toMatchObject({
+          failure: "MoveFailed",
+        });
+        // A read asked before the last refusal answered proves nothing.
+        expect(R.step(both, ev.read("head0")(c), R.MOVE_MS + 4).job).toBe(both);
+      });
+
+      it("a refusal answers only an execution of its own update", () => {
+        // The first update refused; the second sent, and a late refusal of the first comes again.
+        const waiting = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
+        const reading = R.step(waiting, ev.alarm(), R.TICK_MS).job as R.Job;
+        const second = R.step(reading, ev.read("head0")(reading), R.TICK_MS).job as R.Job;
+        const sent = R.step(second, ev.sent(second), R.TICK_MS).job as R.Job;
+        const stale: R.Event = { _tag: "BranchUpdateFailed", attempt: 1, update: 1 };
+        const after = R.step(sent, stale, R.TICK_MS + 1).job as R.Job;
+        expect(after.phase).toMatchObject({ unanswered: [2] });
+        const c = R.step(after, ev.alarm(), R.MOVE_MS).job as R.Job;
+        expect(R.stateOf(c)).toBe("Moving:confirming");
+        expect(R.step(c, ev.read("head0")(c), R.MOVE_MS).job).toBe(c);
+      });
+
+      it("an update the shell never recorded sending was never sent: the old head is not moved", () => {
+        const c = confirming();
+        expect(told(R.step(c, ev.read("head0")(c), R.MOVE_MS))).toMatchObject({
+          failure: "MoveFailed",
+        });
+      });
+
+      it("a refusal of an earlier update says nothing of the one awaited", () => {
+        const waiting = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
+        const reading = R.step(waiting, ev.alarm(), R.TICK_MS).job as R.Job;
+        const second = R.step(reading, ev.read("head0")(reading), R.TICK_MS).job as R.Job;
+        expect([R.stateOf(second), second.phase]).toMatchObject([
+          "Moving:updating",
+          { updates: 2, unanswered: [] },
+        ]);
+        const stale = R.step(
+          second,
+          { _tag: "BranchUpdateFailed", attempt: 1, update: 1 },
+          R.TICK_MS,
+        );
+        expect(stale.job).toBe(second);
+      });
+
+      it("the last read failing ends it unsure, told as unsure; a late answer is still used", () => {
+        const c = confirming();
+        const again = R.step(c, ev.alarm(), R.MOVE_MS + R.TICK_MS);
+        expect(tags(again.effects)).toEqual(["ReadBranch"]);
+        const bound = R.MOVE_MS + R.CONFIRM_MS;
+        expect(R.nextAlarm(again.job as R.Job, bound - 1)).toBe(bound);
+        expect(told(R.step(again.job, ev.alarm(), bound))).toEqual({
+          _tag: "Failure",
+          failure: "MoveUnknown",
+          reason: "could not tell whether the branch moved",
+        });
+        const j = again.job as R.Job;
+        expect(told(R.step(j, ev.read("new")(j), bound + MIN))).toMatchObject({ output: "new" });
+      });
+    });
+
+    it("a fork's branch is not moved here", () => {
+      const fork = drive(
+        { task: "rebase" },
+        ev.lease,
+        ev.pr({ headRepoId: 99, headFullName: "x/r" }),
+        ev.fetched,
+        ev.clean,
+        ev.status(false),
+      );
+      expect(fork.job?.phase).toMatchObject({
+        result: { failure: "Refused", reason: "fork push" },
+      });
+    });
+
+    it("a conflict goes to the agent when one is granted, else ends as a conflict", () => {
+      const granted = drive(
+        { task: "rebase" },
+        ...accepted,
+        ev.fetched,
+        ev.conflict,
+        ev.status(false),
+      );
+      expect(granted.last).toMatchObject([{ _tag: "StartContainer", container: "jobbox", run: 2 }]);
+      const alone = drive(
+        { task: "rebase", agent: false },
+        ...accepted,
+        ev.fetched,
+        ev.conflict,
+        ev.status(false),
+      );
+      expect(alone.job?.phase).toMatchObject({ result: { failure: "Conflict" } });
+    });
   });
 
   it("accepting: a transient refusal or a stale acceptance leaves nothing but a release", () => {
@@ -414,6 +738,59 @@ describe("step, rule by rule", () => {
     });
   });
 
+  describe("the publisher's containers, and the move, keep the same two rules", () => {
+    const checkOf = (effects: ReadonlyArray<R.Command>) => {
+      const c = effects.find((x) => x._tag === "CheckContainer");
+      if (c?._tag !== "CheckContainer") throw new Error("no check");
+      return c;
+    };
+    const answer = (c: { attempt: number; run: number; check: number }): R.Event => ({
+      _tag: "ContainerStatus",
+      attempt: c.attempt,
+      run: c.run,
+      check: c.check,
+      running: false,
+    });
+    /** A publisher phase, booting at `t`, with its check asked before its spec's fetch. */
+    const booting = {
+      Preparing: () => drive({ task: "rebase" }, ...accepted),
+      Publishing: () => drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false)),
+    };
+
+    for (const [tag, make] of Object.entries(booting)) {
+      it(`${tag}: an answer asked before its spec's fetch releases nothing, working, ending or stopping`, () => {
+        const ticked = R.step(make().job, ev.alarm(), MIN);
+        const early = answer(checkOf(ticked.effects));
+        const working = R.step(ticked.job, ev.fetched(ticked.job as R.Job), MIN + 1).job as R.Job;
+        const report = tag === "Preparing" ? ev.clean : ev.created;
+        for (const job of [
+          working,
+          R.step(working, report(working), MIN + 2).job,
+          R.step(working, ev.cancel(working), MIN + 2).job,
+        ]) {
+          const late = R.step(job, early, MIN + 3);
+          expect(late.job, `${tag} ${job && R.stateOf(job)}`).toBe(job);
+        }
+      });
+    }
+
+    it("a report past the publisher's deadline is overdue, not taken", () => {
+      const preparing = drive({ task: "rebase" }, ...accepted, ev.fetched).job as R.Job;
+      expect(R.step(preparing, ev.clean(preparing), R.PREPARE_MS).job?.phase).toMatchObject({
+        _tag: "Stopping",
+        result: { failure: "DeadlineExceeded" },
+      });
+      const start = drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false));
+      const publishing = R.step(start.job, ev.fetched(start.job as R.Job), start.now).job as R.Job;
+      const late = R.step(publishing, ev.created(publishing), start.now + R.PUBLISH_MS);
+      expect(late.job?.phase).toMatchObject({ result: { failure: "DeadlineExceeded" } });
+      // A fetch past its boot deadline is overdue the same.
+      expect(
+        R.step(start.job, ev.fetched(start.job as R.Job), start.now + R.BOOT_MS).job?.phase,
+      ).toMatchObject({ result: { failure: "BootFailed" } });
+    });
+  });
+
   it("a command is the job's to run only while it names the current attempt and run", () => {
     const running = drive({}, ...accepted).job as R.Job;
     const startCmd: R.Command = {
@@ -483,6 +860,64 @@ const IN: Record<R.State, () => ReturnType<typeof drive>> = {
   "Running:booting": () => drive({}, ...accepted),
   "Running:working": () => drive({}, ...accepted, ev.fetched, ev.alarm),
   "Running:ending": () => drive({}, ...accepted, ev.fetched, ev.done()),
+  "Preparing:booting": () => drive({ task: "rebase" }, ...accepted),
+  "Preparing:working": () => drive({ task: "rebase" }, ...accepted, ev.fetched, ev.alarm),
+  "Preparing:ending": () => drive({ task: "rebase" }, ...accepted, ev.fetched, ev.clean),
+  "Publishing:booting": () => drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false)),
+  "Publishing:working": () =>
+    drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false), ev.fetched, ev.alarm),
+  "Publishing:ending": () =>
+    drive({}, ...accepted, ev.fetched, ev.done(), ev.status(false), ev.fetched, ev.created),
+  "Preparing:conflict": () => drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict),
+  "Moving:updating": () =>
+    drive(
+      {},
+      ...accepted,
+      ev.fetched,
+      ev.done(),
+      ev.status(false),
+      ev.fetched,
+      ev.created,
+      ev.status(false),
+    ),
+  "Moving:waiting": () =>
+    drive(
+      {},
+      ...accepted,
+      ev.fetched,
+      ev.done(),
+      ev.status(false),
+      ev.fetched,
+      ev.created,
+      ev.status(false),
+      ev.updateFailed,
+    ),
+  "Moving:reading": () =>
+    drive(
+      {},
+      ...accepted,
+      ev.fetched,
+      ev.done(),
+      ev.status(false),
+      ev.fetched,
+      ev.created,
+      ev.status(false),
+      ev.updateFailed,
+      [R.TICK_MS, ev.alarm],
+    ),
+  "Moving:confirming": () =>
+    drive(
+      {},
+      ...accepted,
+      ev.fetched,
+      ev.done(),
+      ev.status(false),
+      ev.fetched,
+      ev.created,
+      ev.status(false),
+      ev.updateFailed,
+      [R.MOVE_MS, ev.alarm],
+    ),
   Stopping: () => drive({}, ...accepted, ev.cancel),
   Notifying: () => drive({}, ...accepted, ev.cancel, ev.status(false)),
   Delivered: () => drive({}, ...accepted, ev.cancel, ev.status(false), ev.ack),
@@ -500,7 +935,13 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   NotStarted: ev.notStarted,
   SpecFetched: ev.fetched,
   Done: ev.done(),
+  Prepared: ev.clean,
+  Published: ev.created,
   ContainerStatus: ev.status(false),
+  UpdateSent: ev.sent,
+  BranchUpdated: ev.updated,
+  BranchUpdateFailed: ev.updateFailed,
+  BranchRead: ev.read("head0"),
   Ack: ev.ack,
   DeliveryFailed: ev.deliveryFailed,
 };
@@ -534,8 +975,57 @@ const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = 
     Cancel: STOP,
   },
   "Running:ending": {
-    ContainerStatus: TOLD,
+    ContainerStatus: "Publishing:booting [StartContainer]",
     Alarm: "Running:ending [StopContainer CheckContainer]",
+  },
+  "Preparing:booting": { ...box("Preparing"), Cancel: STOP },
+  "Preparing:working": {
+    Prepared: "Preparing:ending [StopContainer CheckContainer]",
+    ContainerStatus: TOLD,
+    Alarm: "Preparing:working [CheckContainer]",
+    Cancel: STOP,
+  },
+  "Preparing:ending": {
+    ContainerStatus: "Moving:updating [UpdateBranch]",
+    Alarm: "Preparing:ending [StopContainer CheckContainer]",
+  },
+  "Publishing:booting": box("Publishing"),
+  "Publishing:working": {
+    Published: "Publishing:ending [StopContainer CheckContainer]",
+    ContainerStatus: TOLD,
+    Alarm: "Publishing:working [CheckContainer]",
+  },
+  "Publishing:ending": {
+    ContainerStatus: "Moving:updating [UpdateBranch]",
+    Alarm: "Publishing:ending [StopContainer CheckContainer]",
+  },
+  "Preparing:conflict": {
+    ContainerStatus: "Running:booting [StartContainer]",
+    Alarm: "Preparing:conflict [StopContainer CheckContainer]",
+    Cancel: STOP,
+  },
+  "Moving:updating": {
+    UpdateSent: "Moving:updating []",
+    BranchUpdated: TOLD,
+    BranchUpdateFailed: "Moving:waiting []",
+    Alarm: "Moving:reading [ReadBranch]",
+  },
+  "Moving:waiting": {
+    BranchUpdated: TOLD,
+    BranchUpdateFailed: "Moving:waiting []",
+    Alarm: "Moving:reading [ReadBranch]",
+  },
+  "Moving:reading": {
+    BranchUpdated: TOLD,
+    BranchUpdateFailed: "Moving:reading []",
+    BranchRead: "Moving:updating [UpdateBranch]",
+    Alarm: "Moving:reading [ReadBranch]",
+  },
+  "Moving:confirming": {
+    BranchUpdated: TOLD,
+    BranchUpdateFailed: "Moving:confirming []",
+    BranchRead: TOLD,
+    Alarm: "Moving:confirming [ReadBranch]",
   },
   Stopping: { ContainerStatus: TOLD, Alarm: STOP },
   Notifying: { Ack: "Delivered []", DeliveryFailed: "Notifying []", Alarm: "Notifying []" },
@@ -596,7 +1086,10 @@ const random = (seed: number) => {
 
 const RANK: Record<R.Phase["_tag"], number> = {
   Accepting: 0,
+  Preparing: 1,
   Running: 2,
+  Publishing: 3,
+  Moving: 4,
   Stopping: 5,
   Notifying: 6,
   Delivered: 7,
@@ -607,7 +1100,7 @@ describe("the runner over interleavings", () => {
   it("one container at a time, never backwards, stopped before told, results true to the world, every path ends", () => {
     const reached = new Map<string, number>();
     const saw = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
-    for (let seed = 1; seed <= 300; seed++) {
+    for (let seed = 1; seed <= 1000; seed++) {
       const next = random(seed);
       const pick = <T>(xs: ReadonlyArray<T>): T => xs[Math.floor(next() * xs.length)] as T;
       const task = pick(["rebase", "fix", "review", "answer"] as const);
@@ -640,8 +1133,21 @@ describe("the runner over interleavings", () => {
         issued: [] as Array<number>,
         startIssued: new Map<string, number>(),
         attempts: 0,
-        /** Check answers held back, each true to the moment its check was run. */
+        /** Answers held back, each true to the moment its command was run. */
         answers: [] as Array<R.Event>,
+        /** The command being run: an eviction may come before it is struck from what is owed. */
+        inFlight: undefined as R.Command | undefined,
+        /** GitHub answers nothing, and does nothing, while it is down. */
+        githubDown: false,
+        /** Updates GitHub has taken and not yet applied: each lands at any later time. */
+        /** Executions of updates GitHub took: each lands at any later time, or never. */
+        updating: [] as Array<{ c: Extract<R.Command, { _tag: "UpdateBranch" }> }>,
+        /** Update numbers executed at least once: one executed again is a replay. */
+        executed: new Set<string>(),
+        /** Attempts an update of which moved the branch. */
+        landed: new Set<number>(),
+        /** Attempts told the move failed. */
+        moveFailed: new Set<number>(),
         log: [] as Array<string>,
       };
       const fail = (why: string) => {
@@ -656,9 +1162,15 @@ describe("the runner over interleavings", () => {
       const truthful = (job: R.Job, result: R.Result) => {
         const a = job.attempt;
         if (result._tag === "Output") {
-          if (task !== "review" && task !== "answer") fail("an output, with publishing not here");
-          if (world.outputs.get(a) !== result.output)
-            fail(`output ${result.output} not what the container said`);
+          if (task === "review" || task === "answer") {
+            if (world.outputs.get(a) !== result.output)
+              fail(`output ${result.output} not what the container said`);
+          } else if (publishMode === "move") {
+            // Moved by this attempt's update, or by an earlier attempt's, to the same commit.
+            if (world.landed.size === 0)
+              fail(`said moved to ${result.output}, and no update landed`);
+          } else if (world.created.get(a) !== result.output)
+            fail(`output ${result.output} not what was created`);
           return saw("result output");
         }
         saw(`result ${result.failure}`);
@@ -681,7 +1193,13 @@ describe("the runner over interleavings", () => {
             return;
           }
           case "HeadMoved":
-            if (!world.prMoved.has(a)) fail("head moved, but it did not");
+            if (!world.prMoved.has(a) && (world.branch === "head0" || world.branch === "new1"))
+              fail("head moved, but it did not");
+            return;
+          case "MoveFailed":
+            // Never told failed when anything it sent can still move the branch: checked at the end.
+            world.moveFailed.add(a);
+            if (world.branch === "new1") fail("told the move failed, with the branch moved");
             return;
           default:
             return;
@@ -734,7 +1252,39 @@ describe("the runner over interleavings", () => {
         world.pending.push(...out.effects);
       };
       /** Runs a command, as the object would: one taken late is run only if still current. */
+      /** Any answer about a container or the branch may arrive arbitrarily late. */
+      const answer = (e: R.Event, honest: boolean) => {
+        if (honest || next() >= 0.3) return feed(e);
+        world.answers.push(e);
+        saw(`${e._tag} held`);
+      };
+      /** GitHub applies an update it took, and answers: it moved the branch, or refused to. */
+      const land = (i: number, honest: boolean, drop = false) => {
+        const [x] = world.updating.splice(i, 1);
+        if (x === undefined) return;
+        const { c } = x;
+        if (drop) return saw("update dropped");
+        // GitHub refuses when the head is not the expected one, or for reasons of its own.
+        const moved = world.branch === c.intent.expectedOld && (honest || next() >= 0.2);
+        if (moved) {
+          world.branch = c.intent.newSha;
+          world.landed.add(c.attempt);
+        }
+        saw(moved ? "update landed" : "update refused");
+        answer(
+          {
+            _tag: moved ? "BranchUpdated" : "BranchUpdateFailed",
+            attempt: c.attempt,
+            update: c.update,
+          },
+          honest,
+        );
+      };
+      const advance = (to: number) => {
+        world.now = to;
+      };
       const perform = (c: R.Command, honest: boolean, late = false) => {
+        world.inFlight = c;
         // The object checks every command before running it: one queued may be stale already.
         if (!R.current(world.job, c))
           return saw(late ? "late command not run" : "queued command not run");
@@ -795,20 +1345,32 @@ describe("the runner over interleavings", () => {
             if (c.inactivityTimeoutMs !== R.JOB_CEILING_MS)
               fail("a check without the inactivity timeout");
             const b = boxOf(c.attempt, c.run);
-            const answer: R.Event = {
+            const status: R.Event = {
               _tag: "ContainerStatus",
               attempt: c.attempt,
               run: c.run,
               check: c.check,
               running: b !== undefined && b.state !== "stopped",
             };
-            // Any answer may arrive arbitrarily late, after anything else has happened.
-            if (!honest && next() < 0.3) {
-              world.answers.push(answer);
-              return saw("check answer held");
-            }
-            return feed(answer);
+            return answer(status, honest);
           }
+          case "UpdateBranch":
+            if (!honest && world.githubDown) return saw("GitHub down");
+            {
+              const id = `${c.attempt}/${c.update}`;
+              if (world.executed.has(id)) saw("update replayed");
+              world.executed.add(id);
+            }
+            // As the shell sends it: the send recorded first, a second as much as the first.
+            feed(R.sent(c) as R.Event);
+            world.updating.push({ c });
+            return honest ? land(world.updating.length - 1, true) : undefined;
+          case "ReadBranch":
+            if (!honest && world.githubDown) return saw("GitHub down");
+            return answer(
+              { _tag: "BranchRead", attempt: c.attempt, read: c.read, sha: world.branch },
+              honest,
+            );
           case "Deliver":
             world.told.add(c.attempt);
             return feed(
@@ -838,6 +1400,22 @@ describe("the runner over interleavings", () => {
           b.fetchedAt = world.now;
           return feed({ _tag: "SpecFetched", ...at });
         }
+        if (phase._tag === "Preparing") {
+          const report = pick([
+            { _tag: "Clean", created: "new1" } as const,
+            { _tag: "Conflict" } as const,
+          ]);
+          if (report._tag === "Clean") world.created.set(b.attempt, "new1");
+          return feed({ _tag: "Prepared", ...at, report });
+        }
+        if (phase._tag === "Publishing") {
+          const report = pick([
+            { _tag: "Created", created: "new1" } as const,
+            { _tag: "Rejected", reason: "r" } as const,
+          ]);
+          if (report._tag === "Created") world.created.set(b.attempt, "new1");
+          return feed({ _tag: "Published", ...at, report });
+        }
         if (phase._tag === "Running") {
           const output = `out${b.run}`;
           world.outputs.set(b.attempt, output);
@@ -845,7 +1423,9 @@ describe("the runner over interleavings", () => {
         }
       };
 
-      feed(start({ task, publishMode, agent: next() < 0.8 }, 1));
+      // The requester replays the same request, under the same digest.
+      const asked = { task, publishMode, agent: next() < 0.5 };
+      feed(start(asked, 1));
       for (let step = 0; step < 150; step++) {
         const op = pick([
           ...Array<string>(8).fill("effect"),
@@ -855,10 +1435,13 @@ describe("the runner over interleavings", () => {
           "alarm",
           "evict",
           "cancel",
+          "push",
           "die",
           "late",
           "answer",
           "answer",
+          "outage",
+          "land",
           "reissue",
           "settle",
           "replay",
@@ -866,15 +1449,26 @@ describe("the runner over interleavings", () => {
         if (op === "effect" && world.pending.length > 0)
           perform(world.pending.shift() as R.Command, false);
         else if (op === "container") containerSays();
-        else if (op === "time") world.now += pick([1_000, 30_000, MIN, 5 * MIN, 30 * MIN]);
+        else if (op === "time") advance(world.now + pick([1_000, 30_000, MIN, 5 * MIN, 30 * MIN]));
         else if (op === "alarm" && world.job !== undefined) {
-          world.now = R.nextAlarm(world.job, world.now);
+          advance(R.nextAlarm(world.job, world.now));
           feed({ _tag: "Alarm" });
+        } else if (op === "land" && world.updating.length > 0) {
+          land(Math.floor(next() * world.updating.length), false);
+        } else if (op === "outage") {
+          world.githubDown = !world.githubDown;
         } else if (op === "evict") {
-          world.pending = [];
+          // The object keeps what it owes and runs it again once activated, each only while still
+          // current: a reply to a call in flight is all that is lost, and the command in flight
+          // may run again, not yet struck.
+          const again = world.inFlight !== undefined && next() < 0.5 ? [world.inFlight] : [];
+          world.pending = [...again, ...world.pending].filter((c) => c._tag !== "Reply");
+          world.inFlight = undefined;
           saw("evict");
         } else if (op === "cancel" && world.job !== undefined) {
           feed({ _tag: "Cancel", digest: "d1" });
+        } else if (op === "push" && next() < 0.1) {
+          world.branch = "someone";
         } else if (op === "die") {
           const b = alive().at(-1);
           if (b !== undefined && next() < 0.3) {
@@ -888,7 +1482,7 @@ describe("the runner over interleavings", () => {
         } else if (op === "answer" && world.answers.length > 0) {
           const i = Math.floor(next() * world.answers.length);
           feed(world.answers.splice(i, 1)[0] as R.Event);
-          saw("late check answer");
+          saw("late answer");
         } else if (op === "reissue" && world.commands.length > 0) {
           perform(pick(world.commands), false, true);
         } else if (op === "settle") {
@@ -897,7 +1491,7 @@ describe("the runner over interleavings", () => {
           op === "replay" &&
           (world.job === undefined || world.job.phase._tag === "Delivered")
         ) {
-          feed(start({ task, publishMode }, step + 2));
+          feed(start(asked, step + 2));
         }
       }
       // Every path ends: from here the world is honest; containers stop when told.
@@ -914,18 +1508,24 @@ describe("the runner over interleavings", () => {
         if (world.job === undefined) break;
         for (const b of world.boxes) if (b.state === "stopping") b.state = "stopped";
         const b = alive().find((x) => x.attempt === world.job?.attempt);
+        // Its container fetches its spec while it boots, and reports while it works.
+        const state = R.stateOf(world.job);
         if (
           b !== undefined &&
-          b.fetchedAt === undefined &&
-          R.stateOf(world.job).endsWith(":booting")
+          (b.fetchedAt === undefined ? state.endsWith(":booting") : state.endsWith(":working"))
         ) {
           containerSays();
           continue;
         }
-        world.now = R.nextAlarm(world.job, world.now);
+        advance(R.nextAlarm(world.job, world.now));
         feed({ _tag: "Alarm" });
       }
       if (world.job !== undefined) fail(`never ended: ${R.stateOf(world.job)}`);
+      // Whatever GitHub took lands now, after every answer and the result, or never: no attempt
+      // told failed may have its update land.
+      while (world.updating.length > 0) land(0, true, next() < 0.3);
+      for (const a of world.moveFailed)
+        if (world.landed.has(a)) fail(`${a} told the move failed, and its update landed`);
       if (alive().length > 0) fail("left a container running");
       // A lease whose record is gone is freed by the slots' reconcile; any other is the job's.
       for (const a of world.told) if (!world.revoked.has(a)) fail(`${a} told but never revoked`);
@@ -944,12 +1544,13 @@ describe("the runner over interleavings", () => {
       for (const [m, n] of perMinute) if (n > 40) fail(`${n} commands in minute ${m}`);
     }
     for (const what of [
+      "start publisher",
       "start jobbox",
       "purged",
       "accepted",
       "evict",
       "late event",
-      "late check answer",
+      "late answer",
       "late command not run",
       "died",
       "result output",
@@ -960,8 +1561,131 @@ describe("the runner over interleavings", () => {
       "result Cancelled",
       "result HeadMoved",
       "result Refused",
+      "result Conflict",
+      "result Rejected",
     ]) {
       expect(reached.get(what) ?? 0, what).toBeGreaterThan(0);
     }
+  });
+
+  it("a move: told moved only when GitHub moved it, never told failed when it did", () => {
+    const reached = new Map<string, number>();
+    const saw = (what: string) => reached.set(what, (reached.get(what) ?? 0) + 1);
+    const moving = drive(
+      {},
+      ...accepted,
+      ev.fetched,
+      ev.done(),
+      ev.status(false),
+      ev.fetched,
+      ev.created,
+      ev.status(false),
+    );
+    for (let seed = 1; seed <= 300; seed++) {
+      const next = random(seed);
+      const pick = <T>(xs: ReadonlyArray<T>): T => xs[Math.floor(next() * xs.length)] as T;
+      let job = moving.job as R.Job | undefined;
+      let now = moving.now;
+      const pending = [...moving.last];
+      const held: Array<R.Event> = [];
+      let branch = "head0";
+      let ours = false;
+      let pushed = false;
+      let down = false;
+      let toldFailed = false;
+      /** Executions of updates GitHub took: each lands at any later time, or never. */
+      const updating: Array<{ c: Extract<R.Command, { _tag: "UpdateBranch" }> }> = [];
+      /** Every update issued: any may be executed again while it is current, as a replay is. */
+      const issued: Array<Extract<R.Command, { _tag: "UpdateBranch" }>> = [];
+      const log: Array<string> = [];
+      const fail = (why: string) => {
+        throw new Error(`seed ${seed}: ${why}\n${log.join("\n")}`);
+      };
+      const feed = (e: R.Event) => {
+        const o = R.step(job, e, now);
+        log.push(`${now} ${JSON.stringify(e)} -> ${o.job ? R.stateOf(o.job) : "none"}`);
+        job = o.job;
+        pending.push(...o.effects);
+        if (o.effects.some((c) => c._tag === "UpdateBranch") && now >= moving.now + R.MOVE_MS)
+          fail("an update tried past the move's deadline");
+        if (job?.phase._tag !== "Notifying") return;
+        const result = job.phase.result;
+        saw(result._tag === "Output" ? "moved" : result.failure);
+        if (result._tag === "Output" && !ours) fail("told moved, but our update never landed");
+        if (result._tag === "Failure" && result.failure === "MoveFailed") toldFailed = true;
+        if (result._tag === "Failure" && result.failure === "HeadMoved" && !pushed)
+          fail("told someone moved it, and no one did");
+        job = undefined;
+      };
+      const answer = (e: R.Event) => {
+        if (next() < 0.3) held.push(e);
+        else feed(e);
+      };
+      /** GitHub applies an update it took, at any time after, and answers. */
+      const land = (i: number, drop = false) => {
+        const [x] = updating.splice(i, 1);
+        if (x === undefined || drop) return;
+        const { c } = x;
+        // GitHub refuses when the head is not the expected one, or for reasons of its own.
+        const moved = branch === c.intent.expectedOld && next() >= 0.2;
+        if (moved) {
+          branch = c.intent.newSha;
+          ours = true;
+        }
+        answer({
+          _tag: moved ? "BranchUpdated" : "BranchUpdateFailed",
+          attempt: c.attempt,
+          update: c.update,
+        });
+      };
+      const advance = (to: number) => {
+        now = to;
+      };
+      const run = (c: R.Command) => {
+        if (job === undefined || !R.current(job, c) || down) return;
+        if (c._tag === "UpdateBranch") {
+          if (!issued.includes(c)) issued.push(c);
+          else saw("replayed");
+          // As the shell sends it: the send recorded first, a second as much as the first.
+          feed(R.sent(c) as R.Event);
+          updating.push({ c });
+        } else if (c._tag === "ReadBranch")
+          answer({ _tag: "BranchRead", attempt: c.attempt, read: c.read, sha: branch });
+      };
+      for (let step = 0; step < 400 && job !== undefined; step++) {
+        const op = pick([
+          "run",
+          "run",
+          "run",
+          "land",
+          "replay",
+          "late",
+          "alarm",
+          "time",
+          "outage",
+          "push",
+        ]);
+        if (op === "run" && pending.length > 0) run(pending.shift() as R.Command);
+        else if (op === "replay" && issued.length > 0) run(pick(issued));
+        else if (op === "land" && updating.length > 0) land(Math.floor(next() * updating.length));
+        else if (op === "late" && held.length > 0)
+          feed(held.splice(Math.floor(next() * held.length), 1)[0] as R.Event);
+        else if (op === "alarm") {
+          advance(R.nextAlarm(job, now));
+          feed({ _tag: "Alarm" });
+        } else if (op === "time") advance(now + pick([1_000, R.TICK_MS, 3 * MIN]));
+        else if (op === "outage") down = !down;
+        else if (op === "push" && next() < 0.2 && branch === "head0") {
+          branch = "someone";
+          pushed = true;
+        }
+      }
+      // Whatever GitHub took lands now, after the result, or never: a move told failed was never
+      // moved by this job.
+      while (updating.length > 0) land(0, next() < 0.3);
+      if (toldFailed && ours) fail("told the move failed, and its update landed");
+    }
+    for (const what of ["moved", "MoveFailed", "MoveUnknown", "HeadMoved", "replayed"])
+      expect(reached.get(what) ?? 0, what).toBeGreaterThan(0);
   });
 });

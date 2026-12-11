@@ -53,8 +53,15 @@ export class TestClock implements Clock {
       if (this.auto) queueMicrotask(() => this.advance(Math.max(0, at - this.t)));
     });
 
+  /** The ticks still running (`every`): none should be once a call has ended. */
+  private readonly ticking = new Set<AbortSignal>();
+  polls(): number {
+    return [...this.ticking].filter((s) => !s.aborted).length;
+  }
+
   /** A tick every `ms`, from now, until `signal` aborts: moved only by `advance`, never by a sleep. */
   readonly every = (ms: number, tick: () => void, signal: AbortSignal) => {
+    this.ticking.add(signal);
     const at = (from: number): Timer => ({
       at: from + ms,
       fire: () => {

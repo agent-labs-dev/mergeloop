@@ -6,6 +6,7 @@ import type { CheckFailure, Job, PrNumber } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { NotPorted } from "./Seams.ts";
 
 /** A layer of the unit as the job reads it: its PR, branch and head. */
 export interface LayerSpec {
@@ -82,7 +83,12 @@ export class Sandbox extends Context.Service<
      * Starts `job`, and returns once it runs, never once it is done: its result goes to
      * `Queue.jobFinished` with `job.id`, once. Idempotent by `job.id`: a start replayed after an
      * eviction attaches to the job already running, or already done, and starts nothing.
+     *
+     * Fails with `SandboxError` when the job cannot start for now (the executor down or at
+     * capacity, the platform not starting it, a timeout): the job runs again, as on any failure
+     * outside the PR, until `JOB_ERRORS_FOR`. Fails with `NotPorted` (feature `sandbox`) where the
+     * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
      */
-    readonly start: (job: SandboxJob) => Effect.Effect<void, SandboxError>;
+    readonly start: (job: SandboxJob) => Effect.Effect<void, SandboxError | NotPorted>;
   }
 >()("@mergeloop/queue/Sandbox") {}

@@ -66,13 +66,14 @@ export const reviewGate = (
             // Once a step: GitHub shows what the store holds, at once where it holds it already,
             // else once the step has committed it.
             const key = `pass:${heads.map(([n, h]) => `${n}@${h}`).join()}`;
-            if (!step.decided.has(key)) {
+            const pass = passReview(o.repo, layers, heads);
+            const prs = heads.map(([n]) => n);
+            // Rows of the step's yet to commit: GitHub is shown them once they have, by the
+            // decisions that stand then, the pass filed again under its key by each ask.
+            if (step.rowsPending()) step.afterCommit(prs, key, pass);
+            else if (!step.decided.has(key)) {
               step.decided.set(key, true);
-              const pass = passReview(o.repo, layers, heads);
-              const prs = heads.map(([n]) => n);
-              // Rows of the step's yet to commit: GitHub is shown them once they have.
-              if (step.rowsPending()) step.afterCommit(prs, pass);
-              else yield* pass;
+              yield* pass;
             }
           }
           return decided.hold;

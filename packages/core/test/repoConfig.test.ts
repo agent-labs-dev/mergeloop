@@ -677,6 +677,10 @@ agent:
         "version: 1\nlabel: ''\n",
         "label must be a GitHub label: not empty, no commas, no outer spaces",
       );
+      errors(
+        "version: 1\nlabel: retry-checks:go\n",
+        "label must not start with retry-checks:, which MergeLoop keeps for itself",
+      );
     });
 
     describe("matchesTheRustOnWhatAReviewFound", () => {

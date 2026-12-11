@@ -24,6 +24,7 @@
 // alarm 15 minutes of wall time, under which `ALARM_WALL_MS` stops the steps; an alarm is
 // delivered at least once, one at a time per object, and retried six times after a throw, which
 // this never does.
+import type { Views } from "@mergeloop/api/routes";
 import type { Queue } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as Cause from "effect/Cause";
@@ -201,3 +202,20 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
     return { kind: "ran", steps: [], next: next.value } as const;
   });
+
+/**
+ * A repo's lanes as the queue's route shows them, each saying so when its alarms have failed
+ * `FAILING_AFTER` times in a row or more; with no lane, an entry of its own that says so.
+ */
+export const lanesSaying = (
+  repo: string,
+  lanes: ReadonlyArray<Views.LaneView>,
+  failing: Option.Option<Failing>,
+): ReadonlyArray<Views.LaneView> => {
+  if (Option.isNone(failing) || failing.value.count < FAILING_AFTER) return lanes;
+  const f = failing.value;
+  const unavailable = `its queue keeps failing, ${f.count} times since ${new Date(f.since).toISOString()}: ${FAILURES[f.failure]}`;
+  return lanes.length === 0
+    ? [{ repo, trunk: "", entries: [], batch: null, unavailable }]
+    : lanes.map((lane) => ({ ...lane, unavailable }));
+};

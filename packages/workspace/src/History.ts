@@ -21,7 +21,7 @@ import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
 import { boundedList, chunksOf, LIST_BYTES } from "./internal.ts";
 import { type AnswerFact, AnswerFacts, type FindingFact, FindingFacts } from "./Projection.ts";
-import { type Page, pageSize } from "./Workspaces.ts";
+import { ON, type Page, pageSize } from "./Workspaces.ts";
 
 /** Which PRs a read counts within the installation: one repo's or all, one author's or all. */
 export interface Slice {
@@ -175,6 +175,8 @@ export interface SpendStats {
 export interface NamedRepo {
   readonly repoId: number;
   readonly name: string;
+  /** Its queue runs (`isOn`): on, of an installation not suspended. */
+  readonly on: boolean;
 }
 
 type ExitRowDb = {
@@ -688,12 +690,20 @@ export class History extends Context.Service<
             const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
             const results = (yield* batch.run(
               runs.map(
-                (run) => sql<{ repo_id: number; name: string }>`SELECT repo_id, name FROM repos
+                (run) => sql<{
+                  repo_id: number;
+                  name: string;
+                  is_on: number;
+                }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
                   WHERE installation_id = ${installationId} AND gone_at IS NULL
                     AND name IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
               ),
-            )) as unknown as ReadonlyArray<ReadonlyArray<{ repo_id: number; name: string }>>;
-            return results.flat().map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name }));
+            )) as unknown as ReadonlyArray<
+              ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
+            >;
+            return results
+              .flat()
+              .map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name, on: r.is_on === 1 }));
           }).pipe(wrap("read repos by name")),
         exits: (q, now) =>
           Effect.gen(function* () {

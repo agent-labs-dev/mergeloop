@@ -1,8 +1,10 @@
 // The queue's history: `history` and `history_stats` of `crates/web/src/api.rs`, read from the
 // workspace database's projections (`History`). The group's other routes read a repo's queue
-// from its object and GitHub, and wait for their ticket: `lanes` and `open_pulls` answer 501 as
-// before; `events` runs the Rust's checks first, then 501, as a repo's events live in its object
-// (the workspace database holds only those that tell of an agent run).
+// from its object and GitHub: `lanes` asks the object of each readable repo whose queue runs
+// for its lanes (`QueueLanes`), and shows one that cannot answer as that repo, said why
+// (`unavailable`), among the others; `open_pulls` answers 501 as before; `events` runs the Rust's checks first, then
+// 501, as a repo's events live in its object (the workspace database holds only those that tell
+// of an agent run).
 //
 // The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
 // repo and the repos the user can read are found by name among the installation's live repos
@@ -10,7 +12,7 @@
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
-import type { ApiViews } from "@mergeloop/api/routes";
+import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable } from "@mergeloop/auth";
 import { type Lane, RepoName, Steps } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
@@ -24,7 +26,8 @@ import {
   type SpendStats,
 } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
-import type * as Context from "effect/Context";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -43,6 +46,26 @@ type HistoryQuery = {
 const storeFailed = internal("the store");
 
 const later = notImplementedPort("queue");
+
+/** A repository's object did not answer with its lanes. */
+export class QueueLanesFailed extends Data.TaggedError("QueueLanesFailed")<{
+  readonly repoId: number;
+  readonly cause: unknown;
+}> {}
+
+/** Each repository's lanes, as its object shows them (`laneViews.ts` `repoLanes`). */
+export class QueueLanes extends Context.Service<
+  QueueLanes,
+  {
+    readonly ofRepo: (
+      repoId: number,
+      repo: RepoName,
+    ) => Effect.Effect<ReadonlyArray<Views.LaneView>, QueueLanesFailed>;
+  }
+>()("@mergeloop/handlers/QueueLanes") {}
+
+/** How many repositories' objects one request asks at once. */
+export const LANES_AT_ONCE = 8;
 
 /** `HISTORY_PAGE`: the exits a page of history holds. */
 export const HISTORY_PAGE = 50;
@@ -371,10 +394,66 @@ const events = (params: { readonly id: number | OutOfRange }, q: { readonly repo
     });
   });
 
-export const make = (h: Reads) =>
+/**
+ * `lanes`: `repo` as `owner/name` else 400; then `caller.repo(id, repo)` for one repo, or
+ * `caller.workspace_repos(id)` for the repos the user reads. The Rust reads the installation's
+ * lanes from its store, ordered by repo and trunk, and keeps those of the repos asked; here each
+ * such repo's object is asked for its own, found by name among the installation's live repos.
+ */
+/** A repo whose object could not answer: shown as that repo, with no trunk, and said why. */
+const unreadable = (name: RepoName): Views.LaneView => ({
+  repo: name.toString(),
+  trunk: "",
+  entries: [],
+  batch: null,
+  unavailable: "its queue could not be read",
+});
+
+const lanes = (
+  h: Reads,
+  queues: Context.Service.Shape<typeof QueueLanes>,
+  params: { readonly id: number | OutOfRange },
+  q: { readonly repo?: string | undefined },
+) =>
+  Effect.gen(function* () {
+    const repo = yield* queryRepo(q);
+    const [id, names] = yield* Option.match(repo, {
+      onNone: () => Effect.map(workspaceRepos(params.id), ([id, r]) => [id, r.names] as const),
+      onSome: (r) =>
+        Effect.flatMap(CurrentCaller, (caller) =>
+          Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, r), authError),
+        ).pipe(Effect.map((id) => [id, [r.toString()]] as const)),
+    });
+    const found = yield* h.reposNamed(id, names).pipe(Effect.mapError(storeFailed));
+    // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects made.
+    const views = yield* Effect.forEach(
+      found.filter((r) => r.on),
+      (r) =>
+        Option.match(RepoName.parse(r.name), {
+          onNone: () => Effect.succeed<ReadonlyArray<Views.LaneView>>([]),
+          onSome: (name) =>
+            queues
+              .ofRepo(r.repoId, name)
+              .pipe(
+                Effect.catch((e) =>
+                  Effect.logWarning("a repo's lanes could not be read").pipe(
+                    Effect.annotateLogs({ repoId: e.repoId, cause: String(e.cause) }),
+                    Effect.as([unreadable(name)]),
+                  ),
+                ),
+              ),
+        }),
+      { concurrency: LANES_AT_ONCE },
+    );
+    return views
+      .flat()
+      .sort((a, b) => byName(a.repo, b.repo) || byName(a.trunk, b.trunk)) as Array<Views.LaneView>;
+  });
+
+export const make = (h: Reads, queues: Context.Service.Shape<typeof QueueLanes>) =>
   onOneClock(
     QueueHandlers.of({
-      lanes: later.lanes,
+      lanes: ({ params, query }) => lanes(h, queues, params, query),
       openPulls: later.openPulls,
       events: ({ params, query }) => events(params, query),
       history: ({ params, query }) => history(h, params, query),
@@ -382,7 +461,9 @@ export const make = (h: Reads) =>
     }),
   );
 
-export const QueueLive: Layer.Layer<QueueHandlers, never, History> = Layer.effect(
+export const QueueLive: Layer.Layer<QueueHandlers, never, History | QueueLanes> = Layer.effect(
   QueueHandlers,
-  Effect.map(History, make),
+  Effect.gen(function* () {
+    return make(yield* History, yield* QueueLanes);
+  }),
 );

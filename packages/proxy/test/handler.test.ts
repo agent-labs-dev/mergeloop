@@ -4,7 +4,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Redacted from "effect/Redacted";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
 import type { Credential, Provider } from "../src/grant.ts";
 import { handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
@@ -652,7 +652,7 @@ describe("the job's end", () => {
 
   it("when the job leaves running, the next poll aborts the call in flight, and polling stops", async () => {
     const up = upstream("hang");
-    const { proxy, memory, record } = proxyOf(opus(), up.fetch, { pollMs: 20 });
+    const { proxy, memory, record, clock } = proxyOf(opus(), up.fetch, { pollMs: 20 });
     let polls = 0;
     const counted: ModelProxy = {
       ...proxy,
@@ -665,13 +665,18 @@ describe("the job's end", () => {
       },
     };
     const res = await handle(counted, request(claude));
+    // Polled on the clock: none until it moves.
+    expect(polls).toBe(0);
+    clock.advance(20);
+    expect(polls).toBe(1);
     if (memory.access !== undefined) memory.access = { ...memory.access, running: false };
+    clock.advance(20);
     const { ended } = await drain(res);
     expect(ended).toBe("error");
     expect(up.sent[0]?.aborted).toBe(true);
     expect(memory.inFlight.size).toBe(0);
     const after = polls;
-    await new Promise((r) => setTimeout(r, 80));
+    clock.advance(10 * 20);
     expect(polls).toBe(after);
   });
 });
@@ -835,7 +840,7 @@ describe("a hang-up during admission (review 3, R6)", () => {
     expect(res.status).toBe(400);
     // Heard before any step was slept.
     expect([clock.sleeps, clock.now()]).toEqual([0, T0]);
-    expect(bodies.used).toBeLessThanOrEqual(text(claude.body).length);
+    expect(bodies.used).toBe(0);
     expect(memory.events).toEqual([]);
     await first.body?.cancel();
   });
@@ -868,5 +873,86 @@ describe("the platform's clock", () => {
     await until(() => slept);
     const zero = REAL_CLOCK.after(0);
     await until(() => zero.aborted);
+  });
+});
+
+describe("a wait already over before it starts (review 4, F5, F8)", () => {
+  it("a body whose time has run out before its read is given up at once, its room freed", async () => {
+    let cancelled = false;
+    const stalled = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const { proxy } = proxyOf(opus(), upstream(messagesText).fetch, { bodyMs: 0 });
+    const res = await handle(
+      proxy,
+      new Request("http://models.mergeloop.internal/anthropic/v1/messages?beta=true", {
+        method: "POST",
+        headers: { ...lowered(claude), "x-api-key": TOKEN, "content-length": "5" },
+        body: stalled,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect([res.status, cancelled, proxy.bodies.used]).toEqual([408, true, 0]);
+  });
+
+  it("the platform's timers: none for a signal already aborted, and stopped with it", () => {
+    vi.useFakeTimers();
+    try {
+      let ticks = 0;
+      REAL_CLOCK.every(10, () => ticks++, AbortSignal.abort());
+      vi.advanceTimersByTime(100);
+      expect(ticks).toBe(0);
+      const going = new AbortController();
+      REAL_CLOCK.every(10, () => ticks++, going.signal);
+      vi.advanceTimersByTime(30);
+      going.abort();
+      vi.advanceTimersByTime(100);
+      expect(ticks).toBe(3);
+      expect(REAL_CLOCK.after(-1).aborted).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the deadline and the CLI, at their edges (review 4)", () => {
+  it("a body waiting for room when the deadline passes is told the job has ended, its place let go", async () => {
+    const bodies = new Bodies(2 * MAX_BODY, MAX_BODY);
+    const { proxy, clock } = proxyOf(opus(), upstream(messagesText).fetch, { bodies });
+    // Another job's two bodies leave no room.
+    const a = await bodies.acquire("other-1", MAX_BODY);
+    const b = await bodies.acquire("other-2", MAX_BODY);
+    let done = false;
+    const res = handle(proxy, request(claude)).then((r) => {
+      done = true;
+      return r;
+    });
+    await until(() => clock.afters >= 1);
+    clock.advance(2 * 60_000);
+    await until(() => done);
+    expect((await said(await res)).error.message).toBe(
+      "the job has ended, or this is not its token",
+    );
+    a.release();
+    b.release();
+    expect(bodies.used).toBe(0);
+  });
+
+  it("a CLI that hangs up once the provider has answered is no refusal: the relay hears it", async () => {
+    const up = upstream("hang");
+    const { proxy, memory } = proxyOf(opus(), up.fetch);
+    const leaving = new AbortController();
+    const res = await handle(proxy, request(claude, TOKEN, undefined, leaving.signal));
+    // The CLI reads the opening, and waits on the rest when it hangs up.
+    const reader = res.body?.getReader();
+    await reader?.read();
+    const waiting = reader?.read();
+    leaving.abort();
+    await new Promise((r) => setImmediate(r));
+    await reader?.cancel();
+    await waiting?.catch(() => {});
+    expect([memory.refusals, unavailable(memory)]).toEqual([0, false]);
   });
 });

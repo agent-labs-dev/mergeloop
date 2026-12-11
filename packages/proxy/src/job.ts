@@ -1,0 +1,204 @@
+// A job's record, as the model proxy keeps it: who may call, what each call may cost before it is
+// sent and did cost after, and what the provider answered. The record decides spend and the
+// refund from what the proxy itself saw, never from what the job says.
+//
+// The port is what the runner's durable object will serve, each method one short, serialised
+// call: nothing in it waits. A call that must wait for room waits in the Worker, asking again
+// (`handler.ts`). `memoryRecord` is the port's model, which the handler is tested against.
+//
+// Admission is one atomic step: the job running and before its deadline, then the caps, then the
+// reservation counted in flight, so two calls never both take the last place. The spend cap is
+// one inequality, over what the job has spent and could yet spend:
+//
+//     spent (settled + cut) + reserved in flight + this reservation ≤ cap
+//
+// A call that fits once those in flight settle waits; one that cannot fit even then
+// (spent + this reservation > cap) is refused at once, naming the cap. Calls that wait are
+// admitted in the order they came (each holds a ticket while it asks again), so smaller ones
+// cannot pass a larger one for ever; a waiter that stops asking for `STALE_MS` is forgotten.
+import type { Provider } from "./grant.ts";
+import type { Unit } from "./meter.ts";
+import type { Outcome } from "./relay.ts";
+import type { Refusal } from "./request.ts";
+
+/** The per-job caps (§6.2). The spend caps are pending the owner; these are the working values. */
+export interface Caps {
+  /** Generation requests forwarded. */
+  readonly requests: number;
+  /** `count_tokens` requests forwarded, apart from generation. */
+  readonly counts: number;
+  readonly inFlight: number;
+  /** What a job may spend and have reserved, in dollars. Pending. */
+  readonly usd: number;
+  /** The same in weighted tokens, for an unpriced model or a ChatGPT plan. Pending. */
+  readonly tokens: number;
+  /** How long a call waits for room in flight before it is refused. */
+  readonly waitMs: number;
+}
+
+export const CAPS: Caps = {
+  requests: 1_000,
+  counts: 1_000,
+  inFlight: 10,
+  usd: 50,
+  tokens: 4_000_000,
+  waitMs: 120_000,
+};
+
+/** What the record knows of who may call: the job's token, whether it runs, until when. */
+export interface Access {
+  readonly token: string;
+  readonly running: boolean;
+  /** Epoch milliseconds. */
+  readonly deadline: number;
+  readonly provider: Provider;
+  readonly model: string;
+}
+
+/** Whether `access` lets a call in at `now`. */
+export const live = (access: Access | undefined, now: number): access is Access =>
+  access?.running === true && now < access.deadline;
+
+/** A cap that refuses at once: no settle can make room under it. */
+export type Cap = "requests" | "spend";
+/** A cap that a call waits on: room is made as calls in flight end. */
+export type Room = "in-flight" | "exposure";
+
+export type Admission =
+  | { readonly _tag: "Admitted"; readonly id: number }
+  | { readonly _tag: "Capped"; readonly cap: Cap }
+  /** Ask again with `ticket`: its place among the calls waiting. */
+  | { readonly _tag: "Wait"; readonly cap: Room; readonly ticket: number }
+  /** The job has left `running`, or passed its deadline. */
+  | { readonly _tag: "Ended" };
+
+/** What a person reads in the job's events: a request refused, or a cap reached. */
+export type ProxyEvent = Refusal | { readonly kind: "proxy-cap"; readonly cap: Cap | Room };
+
+/**
+ * The job record's port. Every write is one the properties rest on: the caller awaits each, and
+ * hands each to the platform's own keeping past the response (the Worker's `ctx.waitUntil`), so
+ * none is lost when the CLI's response ends or the isolate is let go.
+ */
+export interface JobRecord {
+  readonly access: () => Promise<Access | undefined>;
+  /**
+   * Admits one call costing up to `amount` in `unit` at `now`, or says why not. Never waits: a
+   * call told to wait asks again with its `ticket`.
+   */
+  readonly admit: (
+    route: "generation" | "count",
+    unit: Unit,
+    amount: number,
+    now: number,
+    ticket?: number,
+  ) => Promise<Admission>;
+  /** A waiting call gave up: its place is let go. */
+  readonly withdraw: (ticket: number) => Promise<void>;
+  /** The call cost `amount`: its reservation is released, the amount spent. */
+  readonly settle: (id: number, amount: number) => Promise<void>;
+  /** The call ended unsettled: its reservation is spent. */
+  readonly cut: (id: number) => Promise<void>;
+  readonly answered: (outcome: Outcome) => Promise<void>;
+  readonly event: (event: ProxyEvent) => Promise<void>;
+  /** Whether the job has left `running`: its calls in flight are then aborted. */
+  readonly ended: () => Promise<boolean>;
+}
+
+/** What the in-memory record holds, for its tests to read. */
+export interface Memory {
+  access: Access | undefined;
+  requests: number;
+  counts: number;
+  /** Reservations of the calls in flight, by id. */
+  readonly inFlight: Map<number, number>;
+  spent: number;
+  refusals: number;
+  responses: number;
+  readonly events: Array<ProxyEvent>;
+}
+
+/** How long a waiting call may go without asking again before its place is forgotten. */
+export const STALE_MS = 10_000;
+
+/** The refund rule (§5.3): a provider refused at least once and no model ever answered. */
+export const unavailable = (m: Pick<Memory, "refusals" | "responses">): boolean =>
+  m.refusals > 0 && m.responses === 0;
+
+/** The record kept in memory, with `caps`. */
+export const memoryRecord = (
+  access: Access | undefined,
+  caps: Caps = CAPS,
+): { record: JobRecord; memory: Memory } => {
+  const memory: Memory = {
+    access,
+    requests: 0,
+    counts: 0,
+    inFlight: new Map(),
+    spent: 0,
+    refusals: 0,
+    responses: 0,
+    events: [],
+  };
+  let next = 0;
+  // The calls waiting for room, by ticket (the order they came), with when each last asked.
+  const waiting = new Map<number, number>();
+  let nextTicket = 0;
+  const release = (id: number, spent: number) => {
+    if (memory.inFlight.delete(id)) memory.spent += spent;
+  };
+  const reserved = () => [...memory.inFlight.values()].reduce((a, b) => a + b, 0);
+
+  const record: JobRecord = {
+    access: async () => memory.access,
+    admit: async (route, unit, amount, now, ticket) => {
+      for (const [t, asked] of waiting) if (now - asked > STALE_MS) waiting.delete(t);
+      const leave = () => {
+        if (ticket !== undefined) waiting.delete(ticket);
+      };
+      if (!live(memory.access, now)) {
+        leave();
+        return { _tag: "Ended" };
+      }
+      const cap = unit === "usd" ? caps.usd : caps.tokens;
+      const capped = (c: Cap): Admission => {
+        leave();
+        return { _tag: "Capped", cap: c };
+      };
+      if (route === "generation" ? memory.requests >= caps.requests : memory.counts >= caps.counts)
+        return capped("requests");
+      if (memory.spent + amount > cap) return capped("spend");
+      const wait = (room: Room): Admission => {
+        const t = ticket !== undefined && waiting.has(ticket) ? ticket : ++nextTicket;
+        waiting.set(t, now);
+        return { _tag: "Wait", cap: room, ticket: t };
+      };
+      // An older waiter goes first.
+      const oldest = waiting.keys().next();
+      if (!oldest.done && oldest.value !== ticket)
+        return wait(memory.inFlight.size >= caps.inFlight ? "in-flight" : "exposure");
+      if (memory.inFlight.size >= caps.inFlight) return wait("in-flight");
+      if (memory.spent + reserved() + amount > cap) return wait("exposure");
+      leave();
+      if (route === "generation") memory.requests++;
+      else memory.counts++;
+      const id = ++next;
+      memory.inFlight.set(id, amount);
+      return { _tag: "Admitted", id };
+    },
+    withdraw: async (ticket) => {
+      waiting.delete(ticket);
+    },
+    settle: async (id, amount) => release(id, amount),
+    cut: async (id) => release(id, memory.inFlight.get(id) ?? 0),
+    answered: async (outcome) => {
+      if (outcome === "refusal") memory.refusals++;
+      if (outcome === "model-response") memory.responses++;
+    },
+    event: async (e) => {
+      memory.events.push(e);
+    },
+    ended: async () => memory.access?.running !== true,
+  };
+  return { record, memory };
+};

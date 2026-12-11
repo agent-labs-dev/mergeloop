@@ -40,4 +40,16 @@ describe("the marker check", () => {
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+  it("answers nothing for no files once its budget is spent", async () => {
+    const e = await Job.markersLeft(tmpdir(), [], upAfter(1)).then(
+      (got) => got,
+      (e: unknown) => e,
+    );
+    expect(e).toEqual(
+      new Error("conflict markers could not be checked: past its time or its bounds"),
+    );
+    // Within it, no files have none.
+    expect(await Job.markersLeft(tmpdir(), [])).toBeUndefined();
+  });
 });

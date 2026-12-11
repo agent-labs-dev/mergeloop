@@ -37,8 +37,8 @@ const notPorted = (ran: Result.Result<unknown, unknown>): string | undefined => 
 
 type Kind = "forks" | "stacks";
 
-/** The kinds this layer refuses: rewrite/ts-queue-13-stacks and -15-forks take theirs out. */
-const KINDS: ReadonlyArray<Kind> = ["forks", "stacks"];
+/** The kinds this layer refuses: rewrite/ts-queue-15-forks takes forks out. */
+const KINDS: ReadonlyArray<Kind> = ["forks"];
 
 /** A unit of `kind` on GitHub, `labeled` or not: PR 1 from a fork, or stack 10 of PRs 1 and 2. */
 const unitOf = (kind: Kind, s: State, labeled: boolean): void => {
@@ -321,12 +321,11 @@ describe("not yet ported", () => {
 // re-queue acts on nothing.
 type Held = "forks" | "stacks" | "forkStacks";
 
-/** The kinds this layer refuses: rewrite/ts-queue-13-stacks and -15-forks take theirs out. */
-const HELD: ReadonlyArray<Held> = ["forks", "stacks", "forkStacks"];
+/** The kinds this layer refuses: rewrite/ts-queue-15-forks takes forks out. */
+const HELD: ReadonlyArray<Held> = ["forks", "forkStacks"];
 
-/** What a refusal of `kind` may name: a stack with a fork layer is either, until stacks come. */
-const named = (kind: Held): ReadonlyArray<string> =>
-  kind === "forks" ? ["forks"] : kind === "stacks" ? ["stacks"] : ["forks", "stacks"];
+/** What a refusal of `kind` names: a stack with a fork layer is refused for its fork. */
+const named = (kind: Held): ReadonlyArray<string> => (kind === "stacks" ? ["stacks"] : ["forks"]);
 
 /** On GitHub: PR 1 from a fork, or stack 10 of PRs 1 and 2, its PR 2 from a fork for `forkStacks`. */
 const heldOn = (kind: Held, s: State, labeled: boolean): void => {

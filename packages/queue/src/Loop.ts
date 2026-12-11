@@ -17,12 +17,25 @@
 // GitHub as it is then. A re-queue's read or write GitHub fails skips its PR for that tick. A head
 // a decision is made on is read as Rust's `pr_head` reads it. GitHub's rate limit is the repo's.
 //
-// Until rewrite/ts-queue-13-stacks a stack, and until rewrite/ts-queue-15-forks a unit with a PR
-// from a fork, is refused wherever the loop would act on it (`handles`): at its join, as a lane's
-// entry, in a re-queue, and, as the layers that bring them come, at each step of its job and in a
-// merge's resumption, poll and screening. The refusal fails the step loudly (`NotPorted`) before
-// any write to GitHub or request of the sandbox, at most its PRs read to tell its kind, so neither
-// is queued, written to, nor merged, whatever state put it there.
+// A stack is one unit, as the Rust's: the label on any layer queues it, and a tick puts the label
+// on every layer (`labelLayers`); the label off a layer its entry saved as labeled takes it out,
+// and the tick takes the label off the rest. The step that writes a stack's labels syncs its
+// lane from the same read, as the Rust's `read_repo` and `sync_lane` do: the tick syncs every
+// trunk, a running one's entries but the job's too. A read while a job runs writes nothing: a
+// stack that needs a write is left to the tick. So is a stack whose write GitHub refuses, and a
+// queued stack a lagging read lists with a layer seen merged. A unit left out of a read keeps its
+// entry as it was, or does not join, and every pick of a lane's entries passes it over for that
+// tick (`setAside`); nothing is stored, and the next tick decides again from what GitHub shows.
+//
+// Until rewrite/ts-queue-15-forks, a unit with a PR from a fork is refused wherever the loop would
+// act on it (`handles`): at its join, as a lane's entry, at each step of its job, and in a merge's
+// resumption, poll and screening. The refusal fails the step loudly (`NotPorted`) before any write
+// to GitHub or request of the sandbox, at most its PRs read to tell its kind, so it is never
+// queued, written to, nor merged, whatever state put it there. A stack with a fork layer gets no
+// labels (`labelLayers`).
+//
+// A unit whose label write GitHub refuses in a sync is set aside for the tick, as one the read
+// left. A running PR that becomes a stack's layer restarts.
 //
 // Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
 // comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
@@ -49,6 +62,12 @@
 //   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
+// - A stack half labeled, then a person takes the label off the layer they labeled, is
+//   labeled again whole and merges: its entry never saved which layers were labeled.
+// - A stack's ejection GitHub refuses after one layer lost the trigger reads, on the step tried
+//   again, as a person taking the stack out: it leaves cancelled, `failed` on every layer and its
+//   retry mark kept, as the Rust's does (`stacks.test.ts`, a `fails` test). So does an eviction
+//   there (`crashSafety.test.ts`, `ejectedReadAsCancelled`).
 // - An ejection tried again does not see a push since its first try: the Rust's next tick ran the
 //   job again on the new head (`loopEdgeCases.test.ts`, a `fails` test). Its first try may not see one,
 //   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
@@ -58,12 +77,14 @@
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
 // its failed label too; an ejection's failed label goes on before any trigger label comes off; an
 // ejection decided without a read of the PR reads it first; a cancel writes no label a PR lacks; a
-// re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick. Differs
-// from the Rust on purpose: a merge asked again after a refused method is screened again; a trigger
-// named as a retry mark is a config error, and a retry mark's name is refused in any case. And: one
-// screening for every ask of a merge; a merge only into the trunk it was queued for, the review
-// gate asked again before an ask again; the screening's read of the PRs the last request before the
-// merge.
+// re-queue judges the branch's head; the re-queue reads `REQUEUE_CHUNK` failed PRs a tick; a stack
+// gets the trigger on every layer before any loses a stale `failed`; a stack layer's exit keeps the
+// summary its entry saved, where the Rust's kept the tick's read. Differs from the Rust on purpose:
+// a merge asked again after a refused method is screened again; a refused label write in a sync
+// sets the unit aside; a running PR that becomes a stack's layer restarts; a trigger named as a
+// retry mark is a config error, and a retry mark's name is refused in any case. And: one screening
+// for every ask of a merge; a merge only into the trunk it was queued for, the review gate asked
+// again before an ask again; the screening's read of the PRs the last request before the merge.
 import {
   Closing,
   Hold,
@@ -295,8 +316,8 @@ const entryKind = (e: Lane.Entry): Kind => ({
 
 /**
  * Whether this layer acts on a unit of `kind`, asked before any request a step makes for it.
- * rewrite/ts-queue-13-stacks and rewrite/ts-queue-15-forks replace this: until then a stack, and a
- * unit with a PR from a fork, are refused, never acted on.
+ * rewrite/ts-queue-15-forks replaces this: until then a unit with a PR from a fork is refused,
+ * never acted on.
  */
 /** A job's unit's kind, as its run saved it. */
 const runKind = (run: JobRun): Kind => ({
@@ -305,11 +326,7 @@ const runKind = (run: JobRun): Kind => ({
 });
 
 const handles = (kind: Kind, where: string): Effect.Effect<void, NotPorted> =>
-  kind.fork
-    ? Effect.fail(new NotPorted({ feature: "forks", where }))
-    : kind.stacked
-      ? Effect.fail(new NotPorted({ feature: "stacks", where }))
-      : Effect.void;
+  kind.fork ? Effect.fail(new NotPorted({ feature: "forks", where })) : Effect.void;
 const unitHasLabel = (u: Unit, label: string): boolean =>
   u.layers.every((pr) => PullRequest.hasLabel(pr, label));
 const unitHold = (u: Unit): Option.Option<Hold.Hold> => {
@@ -363,6 +380,87 @@ const units = (
       out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
     return out;
+  });
+
+/**
+ * Rust's `label_layers`: the trigger label on every layer of each stack in `us`, so a workflow
+ * that runs its checks only on a labeled PR runs them on each layer the stack merges, and a stale
+ * failed label off. A layer the stack's entry saved as labeled, now without the label, had it
+ * taken off by a person: the stack leaves the queue, and its other layers lose the label too. A
+ * stack with a PR from a fork is left as it is: its sync ejects it.
+ *
+ * Its writes are a tick's (`write`): a read while a job runs makes none, and a stack it would write
+ * to is left for the tick, as one whose write GitHub refuses is left for the next tick. A stack left
+ * is no unit of this read, and the lane keeps its entry as it was, if it has one: nothing is
+ * stored, and the next tick decides again from what GitHub shows. The Rust fails the tick there.
+ *
+ * The order of the writes leaves nothing a read misreads if they stop half-way: on taking the stack
+ * out, its entry stays in its lane until every layer's label is off, so a layer still labeled is
+ * read as the removal it is, never as a new stack to label; on labeling, every layer gets the
+ * trigger before any loses a stale failed label, so the stack is wholly in before it is clean.
+ */
+const labelLayers = (
+  repo: RepoName,
+  labels: RepoConfig.Labels,
+  us: ReadonlyArray<Unit>,
+  lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
+  write: boolean,
+): Effect.Effect<
+  { readonly kept: ReadonlyArray<Unit>; readonly left: ReadonlyArray<PrNumber> },
+  GitHubRateLimited,
+  GitHub
+> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const kept: Array<Unit> = [];
+    const left: Array<PrNumber> = [];
+    for (const unit of us) {
+      if (!unit.stacked || unit.layers.some((pr) => pr.isCrossRepository)) {
+        kept.push(unit);
+        continue;
+      }
+      const queued = lanes.flatMap(([, lane]) =>
+        lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+      );
+      const on = (pr: PullRequest.PullRequest) => PullRequest.hasLabel(pr, labels.trigger);
+      const removed = unit.layers.some((pr) => !on(pr) && queued.includes(pr.number));
+      const unlabeled = unit.layers.filter((pr) => !on(pr));
+      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed));
+      if (!removed && unlabeled.length === 0 && stale.length === 0) {
+        kept.push(unit);
+        continue;
+      }
+      if (!write) {
+        left.push(unit.number);
+        continue;
+      }
+      const written = yield* Effect.result(
+        removed
+          ? Effect.forEach(unit.layers.filter(on), (pr) =>
+              gh.removeLabel(repo, pr.number, labels.trigger),
+            )
+          : Effect.andThen(
+              Effect.forEach(unlabeled, (pr) => gh.addLabel(repo, pr.number, labels.trigger)),
+              Effect.forEach(stale, (pr) => gh.removeLabel(repo, pr.number, labels.failed)),
+            ),
+      );
+      if (Result.isFailure(written)) {
+        if (written.failure._tag === "GitHubRateLimited") return yield* written.failure;
+        yield* Effect.logWarning("could not label a stack's layers", unit.number, written.failure);
+        left.push(unit.number);
+        continue;
+      }
+      if (removed) continue;
+      const layers = unit.layers.map((pr) => ({
+        ...pr,
+        labels: [
+          ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
+          labels.trigger,
+        ],
+      }));
+      kept.push({ ...unit, layers });
+    }
+    return { kept, left };
   });
 
 /** The people whose PRs the unit has: no App, nor a deleted account. Rust's `Unit::authors`. */
@@ -485,8 +583,14 @@ export const readRepo = (
     }
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
     const lanes = yield* p.allLanes;
-    const us = yield* units(repo, labeled);
-    const left: ReadonlyArray<PrNumber> = [];
+    // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
+    // keeps its entry as it was.
+    const all = yield* units(repo, labeled);
+    const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
+    const read = all.filter((u) => !lagging.includes(u));
+    const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
+    const us = labelled.kept;
+    const left = [...labelled.left, ...lagging.map((u) => u.number)];
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
     for (const [, lane] of lanes) yield* entrySummaries(lane.entries, summaries);
@@ -537,7 +641,17 @@ const requeue = (
       last = pr.number;
       const done = yield* Effect.result(
         Effect.gen(function* () {
-          yield* handles({ stacked: Option.isSome(pr.stack), fork: false }, "a re-queue");
+          // The unit is refused, not the PR alone: a stack's layers are read for a fork.
+          if (Option.isSome(pr.stack)) {
+            const layers = yield* Effect.forEach(
+              yield* gh.stackLayers(repo, pr.stack.value.number),
+              (n) => gh.pullRequest(repo, n),
+            );
+            yield* handles(
+              { stacked: true, fork: layers.some((l) => l.isCrossRepository) },
+              "a re-queue",
+            );
+          }
           const head = yield* prHead(repo, pr);
           if (head === ejected || !(yield* passed(repo, pr.baseRefName, head))) return false;
           yield* gh.addLabel(repo, pr.number, labels.trigger);

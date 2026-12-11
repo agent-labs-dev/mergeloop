@@ -3,7 +3,7 @@
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
 import { Job, Lane } from "@mergeloop/core";
-import { Loop, type StepFailed } from "@mergeloop/queue";
+import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -12,13 +12,14 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { test } from "../support/conformance.ts";
 import { FAILED, Fake, type State, TRIGGER } from "../support/FakeGitHub.ts";
-import { debugState, onHold, Run, seed } from "../support/Run.ts";
+import { debugState, onHold, REPO, Run, seed } from "../support/Run.ts";
 
 const ms = Duration.toMillis;
 const CHECKS_POLL = ms(Loop.CHECKS_POLL);
 const CHECKS_MISSING_FOR = ms(Job.CHECKS_MISSING_FOR);
 const CHECKS_TIMEOUT = ms(Job.CHECKS_TIMEOUT);
 const NO_CHECKS_GRACE = ms(Loop.NO_CHECKS_GRACE);
+const MIN = 60_000;
 const RELEASE = "version: 1\nbranches: [release]\n";
 
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -1563,6 +1564,254 @@ describe("loop_tests", () => {
         expect(run.gh.writes("addLabel")).toEqual([]);
       }),
   );
+  // Stacks: `loop_tests.rs`'s tests of a stack as one unit of the queue.
+
+  test(
+    "missingChecksAreNotBlamedOnAnotherLayersStaleHead",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1, 2]);
+          s.required = ["ci", "sift"];
+          s.checks.set("sift", "Passed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.gh.andThen((s) => {
+          // The lower layer followed the publish, without `sift`.
+          s.checksOn.set(s.head(1), new Map([["ci", "Passed"]]));
+          // The upper layer's PR lags, but every check ran on its published head.
+          s.stale.set(2, ["old-upper-head", Number.MAX_SAFE_INTEGER]);
+        });
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+        const comment = run.lastComment();
+        expect(comment).toContain("sift");
+        expect(comment).not.toContain("old-upper-head");
+      }),
+  );
+
+  test(
+    "aStackThatMergesDuringARestartIsSeenThrough",
+    () => Run.new(new Fake((s) => s.addStack(10, [1, 2], [2]))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "merged");
+        yield* run.tick();
+        for (const n of [1, 2]) {
+          expect(yield* run.kinds(n)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+          expect(run.labels(n)).toEqual([]);
+        }
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "labelingOneLayerQueuesItsStackWhichMergesAllAtOnce",
+    () => Run.new(new Fake((s) => s.addStack(10, [1, 2, 3], [2]))),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("job");
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(run.gh.state.merges).toBe(1);
+        expect(run.gh.state.tree(run.gh.state.trunk)).toBe("t-1-2-3");
+        for (const n of [1, 2, 3]) {
+          expect(yield* run.kinds(n)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+          expect(run.labels(n)).toEqual([]);
+        }
+        expect(yield* run.lane()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aStackWaitsWhileAnyLayerIsNotReady",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).isDraft = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([[10, "Held(Layer { number: 1, hold: Draft })"]]);
+        expect(run.commentsOn(2).some((c) => c.startsWith("On hold: #1 is not ready"))).toBe(true);
+        run.gh.state.pr(1).isDraft = false;
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.merged()).toEqual([1, 2]);
+      }),
+  );
+
+  test(
+    "aPushToALowerLayerWhileChecksRunRebasesTheStackAgain",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.required = ["ci"];
+          s.checksOn.set("pr-2-r1", new Map([["ci", "Pending"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // Layer 1's checks, then layer 2's, when its author pushes to layer 1.
+        run.gh.andThen(() => {});
+        run.gh.andThen((s) => s.push(1, "pr-1-v1"));
+        yield* run.tick();
+        expect(run.rebase.rebases).toBe(2);
+        expect(run.merged()).toEqual([1, 2]);
+        expect(yield* run.kinds(1)).toContain("head-moved");
+      }),
+  );
+
+  test(
+    "aStackThatGainsAPrWhileItRunsRunsAgainWhole",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.required = ["ci"];
+          s.checksOn.set("pr-2-r1", new Map([["ci", "Pending"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // While the checks of layer 2 run, its author stacks 3 on top.
+        run.gh.andThen(() => {});
+        run.gh.andThen((s) => {
+          s.addPr(3);
+          const pr = s.pr(3);
+          pr.labels = [];
+          pr.baseRefName = "pr-2";
+          pr.stack = Option.some({ number: 10, baseRefName: "main" });
+          s.stacks.get(10)?.push(3);
+          s.checksOn.delete("pr-2-r1");
+        });
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect((yield* run.kinds(1)).at(-1)).toBe("restarted");
+        expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(run.gh.state.merges).toBe(1);
+      }),
+  );
+
+  test(
+    "aStackLayerGetsItsOwnMissingCheckClock",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          s.required = ["ci", "sift"];
+          s.checks.set("sift", "Passed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // Layer 1 misses `sift` while layer 2's `ci` runs. At minute 29, layer 1 reports `sift`
+        // just as layer 2 finishes `ci` without it: layer 2's 30 minutes start only then.
+        const start = yield* now;
+        const handover = 29 * MIN;
+        const polls = (2 * (handover + CHECKS_MISSING_FOR)) / CHECKS_POLL + 40;
+        for (let i = 0; i < polls; i++) {
+          run.gh.andThen((s) =>
+            Effect.map(now, (t) => {
+              const before = t - start < handover;
+              const lower = before
+                ? new Map([["ci", "Passed" as const]])
+                : new Map([
+                    ["ci", "Passed" as const],
+                    ["sift", "Passed" as const],
+                  ]);
+              const upper = new Map([["ci", before ? ("Pending" as const) : ("Passed" as const)]]);
+              s.checksOn.set(s.head(1), lower);
+              s.checksOn.set(s.head(2), upper);
+            }),
+          );
+        }
+        yield* run.tick();
+        const elapsed = (yield* now) - start;
+        expect(elapsed).toBeGreaterThanOrEqual(handover + CHECKS_MISSING_FOR);
+        expect(elapsed).toBeLessThan(handover + CHECKS_MISSING_FOR + MIN);
+        expect((yield* run.kinds(2)).at(-1)).toBe("ejected");
+        expect(run.lastComment()).toContain("finished: sift.");
+      }),
+  );
+
+  test(
+    "aStackPutsTheLabelOnEveryLayerAndLeavesWhenAPersonTakesOneOff",
+    // Queued again by hand after an ejection: the stale `failed` goes from every layer.
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [2]);
+          for (const n of [1, 2]) s.pr(n).labels = [...s.pr(n).labels, FAILED];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const read = yield* readRepoNow();
+        expect(run.labels(1)).toContain(TRIGGER);
+        expect(run.labels(1)).not.toContain(FAILED);
+        expect(run.labels(2)).not.toContain(FAILED);
+        expect(read.units[0]?.layers.every((pr) => pr.labels.includes(TRIGGER))).toBe(true);
+
+        // A lane saved before the queue kept which layers were labeled reads as no removal.
+        for (const [saved, leaves] of [
+          [[], false],
+          [[1, 2], true],
+        ] as const) {
+          const other = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
+          yield* Effect.provide(
+            Effect.gen(function* () {
+              const [lane] = Lane.sync(Lane.emptyLane, [
+                {
+                  number: 10,
+                  priority: false,
+                  hold: Option.none(),
+                  summary: Lane.emptyPrSummary,
+                  layers: [1, 2],
+                  pin: Option.none(),
+                  labeled: saved,
+                },
+              ]);
+              const store = yield* RepoStore;
+              yield* seed(store.transaction(store.saveLane("main", lane)));
+              const read = yield* readRepoNow();
+              expect(read.units.length === 0, `${saved}`).toBe(leaves);
+              expect(other.labels(2).includes(TRIGGER), `${saved}`).toBe(!leaves);
+              expect(other.labels(1).includes(TRIGGER), `${saved}`).toBe(!leaves);
+            }),
+            other.layer,
+          );
+        }
+      }),
+  );
+
+  test(
+    "aLabelTakenOffARunningStacksLayerKeepsTheStackOut",
+    () => Run.onTheLane(new Fake((s) => s.addStack(10, [1, 2], [1, 2]))),
+    (run) =>
+      Effect.gen(function* () {
+        run.gh.andThen((s) => {
+          s.checksOn.set(s.head(1), new Map([["ci", "Pending"]]));
+          s.pr(1).labels = [];
+        });
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("cancelled");
+        run.gh.state.checksOn.clear();
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        expect(run.merged(), "nobody put the label back").toEqual([]);
+        expect(yield* run.lane()).toEqual([]);
+        expect(run.labels(2)).not.toContain(TRIGGER);
+      }),
+  );
 });
 
 /** PR 1 held for a required review, which its comment says. */
@@ -1581,6 +1830,16 @@ function quickCheckFirst(ci: "Passed" | "Failed", after: number, run: Run): void
   for (let i = 0; i < after; i++) run.gh.andThen(() => {});
   run.gh.andThen((s) => {
     s.checks.set("ci", ci);
+  });
+}
+
+/** Rust's `read_repo` as a tick makes it, committed: what it read. */
+function readRepoNow() {
+  return Effect.gen(function* () {
+    const p = new Pending("read", yield* now);
+    const read = Option.getOrThrow(yield* Loop.readRepo(REPO, p, true));
+    yield* p.commit(Option.none());
+    return read;
   });
 }
 

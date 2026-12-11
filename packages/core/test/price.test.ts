@@ -70,6 +70,34 @@ describe("price", () => {
 
 // One request priced as the proxy sees it: past a model's long-context threshold, at the
 // vendor's long-context prices. Sources and the date checked are in `src/price.ts`.
+describe("the long-context tiers", () => {
+  it("each model's tier is its own, and none is had by a model priced the same at any length", () => {
+    const tiers: Record<string, readonly [number, number, number]> = {
+      "claude-haiku-5-5": [100_000, 0.5, 2.5],
+      "gpt-6.1-sol": [272_000, 4.0, 15.0],
+      "gpt-6-astra": [272_000, 20.0, 75.0],
+      "gpt-6.1-terra": [272_000, 2.0, 7.5],
+      "gpt-6-luna": [272_000, 0.2, 0.75],
+    };
+    for (const [model, [threshold, input, output]] of Object.entries(tiers)) {
+      const tier = Option.getOrThrow(Price.longContextOf(model));
+      expect([tier.threshold, tier.price.input, tier.price.output], model).toEqual([
+        threshold,
+        input,
+        output,
+      ]);
+      // A tier only for a model with a short price, and dearer than it in every rate.
+      const short = Option.getOrThrow(Price.of(model));
+      for (const k of Object.keys(short) as Array<keyof typeof short>) {
+        expect(tier.price[k], `${model} ${k}`).toBeGreaterThan(short[k]);
+      }
+    }
+    for (const model of ["claude-opus-5-5", "claude-sonnet-5-5", "nope"]) {
+      expect(Price.longContextOf(model), model).toEqual(Option.none());
+    }
+  });
+});
+
 describe("price of one request", () => {
   const usage = (prompt: number, output = 1000): Price.Usage => ({
     input: prompt,

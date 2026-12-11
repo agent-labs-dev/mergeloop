@@ -1,18 +1,20 @@
 // Runs an agent CLI that prints one JSON event a line, and keeps every line as its transcript:
 // `crates/resolver/src/cli.rs`. Node has hazards the Rust has not, each handled here:
 // - output is streamed, never buffered whole: a line past `LINE_MAX` is cut, stderr keeps only
-//   its last `STDERR_MAX`, and the CLI's output waits while the transcript is behind;
+//   its last `STDERR_MAX` bytes, NUL as U+FFFD, and the CLI's output waits while the transcript is
+//   behind;
 // - what it prints is read to `OUTPUT_MAX` bytes, and the transcript written to `OUTPUT_MAX` bytes
 //   as they are encoded, whatever the bytes it printed were: past either, the run fails;
 // - the CLI runs in a process group of its own, which is stopped however the run ends, so
 //   nothing it started outlives it or holds its output open past `DRAIN_MS`.
-import { type ChildProcessByStdio, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { closeSync, createWriteStream, mkdirSync, openSync } from "node:fs";
 import { constants } from "node:os";
 import { dirname } from "node:path";
 import { finished, type Readable, type Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import * as Option from "effect/Option";
+import { held } from "../child.ts";
 import * as Group from "./group.ts";
 
 /** How a CLI is started. */
@@ -38,7 +40,7 @@ export type Ended =
 export const DRAIN_MS = 2_000;
 /** The longest line read as an event; the rest of a longer one is dropped. */
 export const LINE_MAX = 16 * 1024 * 1024;
-/** The most of stderr kept: its end. */
+/** The most of stderr kept, in bytes: its end. */
 export const STDERR_MAX = 64 * 1024;
 /** The most a CLI may print, stdout and stderr together, in bytes. */
 export const OUTPUT_MAX = 64 * 1024 * 1024;
@@ -178,8 +180,6 @@ export const osError = (e: NodeJS.ErrnoException): string => {
   return said === undefined || errno === undefined ? e.message : `${said} (os error ${errno})`;
 };
 
-const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
-
 /**
  * Runs `spawned`, handing each JSON event to `onEvent`, which stops the run by naming why, and
  * writing every line to `transcript` (a path, or a stream). An error when the CLI could not start
@@ -227,13 +227,12 @@ export const stream = (
       reject(new Error(`write the transcript: ${(e as Error).message}`));
       return;
     }
-    let child: ChildProcessByStdio<null, Readable, Readable>;
+    let started: ReturnType<typeof Group.spawn>;
     try {
-      child = spawn(spawned.command, [...spawned.args], {
+      started = Group.spawn(spawned.command, spawned.args, {
         cwd: spawned.cwd,
-        env: { ...spawned.env },
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        env: spawned.env,
+        stdin: "ignore",
       });
     } catch (e) {
       // Nothing started: the transcript opened for it is closed before the run fails.
@@ -245,9 +244,10 @@ export const stream = (
       typeof transcript === "string"
         ? createWriteStream(transcript, { fd: fd as number })
         : transcript;
-    const group = Group.ledBy(child.pid ?? 0);
+    const child = started.child as ChildProcess & { stdout: Readable; stderr: Readable };
+    const group = started.group;
     if (Option.isSome(group)) Group.track(group.value);
-    let stderr = "";
+    const err = held(STDERR_MAX);
     let pending = "";
     let overlong = false;
     let settled = false;
@@ -266,8 +266,16 @@ export const stream = (
       reached.set(point, n);
       faults.at?.(point, n, exited);
     };
-    const failed = (point: Point, e: unknown) =>
-      new Error(`${name}: ${point} failed: ${e instanceof Error ? e.message : String(e)}`);
+    /** Errors this run made of a failure, which are passed on as they are, not said again. */
+    const said = new WeakSet<Error>();
+    const failed = (point: Point, e: unknown) => {
+      if (e instanceof Error && said.has(e)) return e;
+      const made = new Error(
+        `${name}: ${point} failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      said.add(made);
+      return made;
+    };
     /**
      * Every callback the run is given or sets up runs through this: whatever it throws fails the
      * run, through `finish`, naming where. Nothing escapes as an uncaught exception, and nothing
@@ -342,18 +350,20 @@ export const stream = (
      */
     let written = 0;
     const write = (text: string): boolean => {
-      try {
-        at("transcript write");
-      } catch (e) {
-        throw failed("transcript write", e);
-      }
       const n = Buffer.byteLength(text, "utf8");
       if (written + n > OUTPUT_MAX) {
         past();
         return false;
       }
       written += n;
-      if (!out.write(text) && !paused) {
+      let full: boolean;
+      try {
+        at("transcript write");
+        full = !out.write(text);
+      } catch (e) {
+        throw failed("transcript write", e);
+      }
+      if (full && !paused) {
         paused = true;
         child.stdout.pause();
         out.once(
@@ -366,10 +376,13 @@ export const stream = (
       }
       return true;
     };
+    // Its failure is kept whenever it comes, the run settled or not: it is said when the run ends.
+    out.on("error", (e: Error) => {
+      unwritten ??= e;
+    });
     out.on(
       "error",
       guard("transcript error", (e: Error) => {
-        unwritten ??= e;
         finish(new Error(`write the transcript: ${e.message}`));
       }),
     );
@@ -382,7 +395,7 @@ export const stream = (
       } catch {
         return;
       }
-      let stop: string | undefined;
+      let stop: unknown;
       try {
         at("event handler");
         stop = onEvent(event);
@@ -390,7 +403,16 @@ export const stream = (
         finish(failed("event handler", e));
         return;
       }
-      if (stop !== undefined) finish({ _tag: "OverTurns", why: stop });
+      if (stop === undefined) return;
+      if (typeof stop === "string") {
+        finish({ _tag: "OverTurns", why: stop });
+        return;
+      }
+      // A handler that gave anything else, a promise among them, is not one: its rejection is
+      // caught, and the run fails saying so.
+      if (typeof (stop as PromiseLike<unknown>).then === "function")
+        Promise.resolve(stop).catch(() => {});
+      finish(failed("event handler", new Error("it gave neither a reason nor nothing")));
     };
 
     child.on(
@@ -412,12 +434,10 @@ export const stream = (
       past();
       return true;
     };
-    const errText = new StringDecoder("utf8");
     child.stderr.on(
       "data",
       guard("stderr", (chunk: Buffer) => {
-        if (over(chunk)) return;
-        stderr = (stderr + errText.write(chunk)).slice(-STDERR_MAX);
+        if (!over(chunk)) err.add(chunk);
       }),
     );
     const outText = new StringDecoder("utf8");
@@ -457,28 +477,28 @@ export const stream = (
       if (settled) return;
       if (pending !== "" && !overlong) line(pending);
       pending = "";
-      const stderrDone = child.stderr.readableEnded
-        ? Promise.resolve()
-        : Promise.race([
-            new Promise<void>((done) => child.stderr.once("end", done)),
-            sleep(DRAIN_MS),
-          ]);
-      void stderrDone.then(
-        guard("drain wait", () => {
-          stderr = (stderr + errText.end()).slice(-STDERR_MAX);
-          if (status !== undefined) finish({ _tag: "Exited", status, stderr });
-        }),
-      );
+      if (settled) return;
+      const exit = guard("drain wait", () => {
+        if (status !== undefined) finish({ _tag: "Exited", status, stderr: err.text() });
+      });
+      if (child.stderr.readableEnded) return exit();
+      // Its stderr's end, or the drain's: whichever is first, the other is let go of.
+      const drained = setTimeout(() => {
+        child.stderr.off("end", done);
+        exit();
+      }, DRAIN_MS);
+      timers.push(drained);
+      const done = () => {
+        clearTimeout(drained);
+        exit();
+      };
+      child.stderr.once("end", done);
     };
     child.stdout.on(
       "end",
       guard("stdout end", () => {
-        if (status === undefined) {
-          // Output closed before the CLI exited: its exit tells the rest.
-          child.once("exit", guard("exit", ended));
-          return;
-        }
-        ended();
+        // Output closed before the CLI exited: its exit tells the rest.
+        if (status !== undefined) ended();
       }),
     );
     child.on(

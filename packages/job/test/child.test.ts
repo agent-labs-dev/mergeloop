@@ -199,4 +199,28 @@ describe("run", () => {
     });
     expect(ended).toMatchObject({ _tag: "Cut", why: "timeout" });
   });
+
+  it("stops its group once, whatever asks it to: its exit and its close", async () => {
+    const sent: Array<string | number | undefined> = [];
+    const kill = process.kill;
+    process.kill = ((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal !== 0) sent.push(signal);
+      return kill.call(process, pid, signal);
+    }) as typeof process.kill;
+    try {
+      const ended = await Child.run({
+        file: "sh",
+        args: ["-c", "exit 0"],
+        cwd: tmpdir(),
+        env: { PATH: process.env.PATH ?? "" },
+        budget: Budget.of("sh", { bytes: 1024, entries: 0, ms: 60_000 }),
+        stdout: () => undefined,
+        stderr: () => undefined,
+      });
+      expect(ended._tag).toBe("Exited");
+    } finally {
+      process.kill = kill;
+    }
+    expect(sent).toEqual(["SIGKILL"]);
+  });
 });

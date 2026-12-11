@@ -286,11 +286,12 @@ describe("stream, when the transcript is slow or cannot be written", () => {
   });
 
   // libuv opens files on its thread pool. Holding every thread makes the race CI lost now and
-  // then certain: a CLI that exits at once always beats an open made on the pool.
+  // then certain: a CLI that exits at once always beats an open made on the pool. So each round
+  // shows it, and a few show it on any runner.
   it("a transcript that cannot be opened fails the run before the CLI starts, however busy the pool", async () => {
     const release = holdThreadPool();
     try {
-      for (let i = 0; i < 300; i++) {
+      for (let i = 0; i < 20; i++) {
         const d = dir();
         const started = join(d, "started");
         const failed = await Promise.race([
@@ -306,7 +307,7 @@ describe("stream, when the transcript is slow or cannot be written", () => {
     } finally {
       await release();
     }
-  });
+  }, 60_000);
 
   it("a CLI that exits at once ends its run only once its transcript is written and closed", async () => {
     const d = dir();

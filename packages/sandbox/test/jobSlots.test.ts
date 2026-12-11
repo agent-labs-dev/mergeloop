@@ -388,6 +388,27 @@ describe("JobSlots, attempt after attempt", () => {
     }),
   );
 
+  it.effect("an attempt released before its acquire lands takes nothing when it does", () =>
+    Effect.gen(function* () {
+      const s = yield* setup;
+      // Released with no lease yet: its acquire is still on its way.
+      expect(yield* s.slots.release("k", 1)).toBe(false);
+      expect((yield* s.slots.acquire(request("k", 1, 0, 1)))._tag).toBe("Superseded");
+      // So too while an earlier attempt holds the key: no confirmation is asked to take it over.
+      yield* s.slots.acquire(request("j", 1, 0, 1));
+      expect(yield* s.slots.release("j", 2)).toBe(false);
+      const fiber = yield* Effect.forkChild(s.slots.acquire(request("j", 1, 0, 2)));
+      yield* settleDown;
+      expect(s.fake.confirms).toEqual([]);
+      expect((yield* Fiber.join(fiber))._tag).toBe("Superseded");
+      // A late release of an earlier attempt does not undo it.
+      expect(yield* s.slots.release("k", 0)).toBe(false);
+      expect((yield* s.slots.acquire(request("k", 1, 0, 1)))._tag).toBe("Superseded");
+      expect(s.storage.snapshot().get("j")?.attempt).toBe(1);
+      expect(s.storage.snapshot().has("k")).toBe(false);
+    }),
+  );
+
   it.effect("a retry in the same millisecond is a later attempt; a delayed acquire is stale", () =>
     Effect.gen(function* () {
       const s = yield* setup;

@@ -6,7 +6,7 @@ import { OUTPUT_FILES, RESULT_FILE } from "@mergeloop/protocol";
 export type Role = "job" | "publisher";
 /** The publisher runs once per phase; a fork's push is a phase of its own. */
 export type Phase = "preparing" | "publishing" | "push";
-/** The token the gate injects on a request a row allows (S3b), within the row's window. */
+/** The token the gate injects on a request a row allows, within the row's window. */
 export type Credential = "read" | "write";
 
 export const INTERNAL = {
@@ -52,10 +52,19 @@ export interface Row {
   /** A publisher's row only in these phases. */
   readonly phases: ReadonlyArray<Phase>;
   readonly credential: Credential | null;
-  /** Whether a path may carry an encoded `/`: npm names a scoped package so. */
-  readonly encodedSlash: boolean;
-  /** The request headers kept; every other is dropped, `authorization` always on external rows. */
+  /**
+   * Whether a path's first segment may be a scoped package's name, `@{scope}%2f{name}`, as npm
+   * writes it. The only place any row allows an encoded `/`; see `decide.ts` for its grammar.
+   */
+  readonly scopedNames: boolean;
+  /**
+   * The request headers kept, each value checked. Every other is dropped: `authorization` on
+   * every external row, and the framing and hop-by-hop headers on all, which the platform sets for
+   * the body it sends.
+   */
   readonly headers: ReadonlyArray<string>;
+  /** Headers a client is known to send that the row drops, each with why. */
+  readonly dropped: Readonly<Record<string, string>>;
   readonly why: string;
 }
 
@@ -73,14 +82,8 @@ const READ_HEADERS = [
   "range",
   "user-agent",
 ];
-const GIT_HEADERS = [
-  ...READ_HEADERS,
-  "content-encoding",
-  "content-length",
-  "content-type",
-  "git-protocol",
-];
-const BODY_HEADERS = ["accept", "content-length", "content-type", "user-agent"];
+const GIT_HEADERS = [...READ_HEADERS, "content-encoding", "content-type", "git-protocol"];
+const BODY_HEADERS = ["accept", "content-type", "user-agent"];
 
 /** GET and HEAD of any path, the query kept. */
 const reads = (methods: ReadonlyArray<string> = ["GET", "HEAD"]): ReadonlyArray<Route> => [
@@ -104,8 +107,9 @@ const external = (
   agentOnly: false,
   phases: row.role === "publisher" ? ALL_PHASES : [],
   credential: null,
-  encodedSlash: false,
+  scopedNames: false,
   headers: READ_HEADERS,
+  dropped: {},
   ...row,
 });
 
@@ -169,11 +173,19 @@ export const ROWS: ReadonlyArray<Row> = [
   external({
     id: "4",
     role: "job",
-    hosts: ["registry.npmjs.org", "registry.yarnpkg.com", "repo.yarnpkg.com", "nodejs.org"],
+    hosts: ["registry.npmjs.org", "registry.yarnpkg.com"],
     routes: reads(),
     agentOnly: true,
-    encodedSlash: true,
-    why: "Node packages; npm names a scoped package `@scope%2fname`",
+    scopedNames: true,
+    why: "npm packages; npm asks for a scoped package as `@scope%2fname`",
+  }),
+  external({
+    id: "4b",
+    role: "job",
+    hosts: ["repo.yarnpkg.com", "nodejs.org"],
+    routes: reads(),
+    agentOnly: true,
+    why: "Node's releases and Yarn's own; no scoped names, so no encoded slash",
   }),
   external({
     id: "5",
@@ -222,7 +234,8 @@ export const ROWS: ReadonlyArray<Row> = [
     agentOnly: false,
     phases: [],
     credential: null,
-    encodedSlash: false,
+    scopedNames: false,
+    dropped: {},
     headers: BODY_HEADERS,
     why: "the mailbox: the spec in, the output files and done out",
   },
@@ -247,9 +260,47 @@ export const ROWS: ReadonlyArray<Row> = [
     agentOnly: true,
     phases: [],
     credential: null,
-    encodedSlash: false,
-    // The proxy checks the job's token and rebuilds every header from its own list (§6.3).
-    headers: [...BODY_HEADERS, "anthropic-beta", "anthropic-version", "authorization", "x-api-key"],
+    scopedNames: false,
+    dropped: {
+      connection: "hop-by-hop: it ends at the gate",
+      "content-length": "framing: the platform sets it for the body it sends",
+      host: "the gate's own: the upstream is named by the row",
+    },
+    // What the pinned CLIs were recorded sending (`test/fixtures/cli-headers.json`), and those the
+    // Rust proxy forwards. The proxy checks the job's token and every header's value itself.
+    headers: [
+      ...BODY_HEADERS,
+      "accept-encoding",
+      "authorization",
+      "x-api-key",
+      // Claude Code.
+      "anthropic-beta",
+      "anthropic-dangerous-direct-browser-access",
+      "anthropic-version",
+      "x-app",
+      "x-claude-code-session-id",
+      "x-stainless-arch",
+      "x-stainless-lang",
+      "x-stainless-os",
+      "x-stainless-package-version",
+      "x-stainless-retry-count",
+      "x-stainless-runtime",
+      "x-stainless-runtime-version",
+      "x-stainless-timeout",
+      // Codex, its lighter request mode's included.
+      "originator",
+      "session-id",
+      "thread-id",
+      "x-client-request-id",
+      "x-codex-beta-features",
+      "x-codex-exclude",
+      "x-codex-turn-metadata",
+      "x-codex-window-id",
+      "x-openai-internal-codex-responses-lite",
+      // What the Rust proxy forwards for earlier versions of Codex.
+      "openai-beta",
+      "session_id",
+    ],
     why: "the model proxy, for the agent's CLI",
   },
   external({
@@ -296,7 +347,8 @@ export const ROWS: ReadonlyArray<Row> = [
     agentOnly: false,
     phases: ALL_PHASES,
     credential: null,
-    encodedSlash: false,
+    scopedNames: false,
+    dropped: {},
     headers: BODY_HEADERS,
     why: "the publisher's mailbox: its spec in, fetched, its report as `result.json`, done",
   },
@@ -319,7 +371,8 @@ export const ROWS: ReadonlyArray<Row> = [
     agentOnly: false,
     phases: ["publishing"],
     credential: null,
-    encodedSlash: false,
+    scopedNames: false,
+    dropped: {},
     headers: ["accept", "user-agent"],
     why: "the job's bundle parts, to import and check",
   },

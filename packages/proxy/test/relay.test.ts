@@ -1676,3 +1676,35 @@ describe("a cache write named by no TTL is priced as the call's own reservation 
     expect(long).toBeGreaterThan(reservation.amount);
   });
 });
+
+describe("a long honest turn is read to its end (review 5)", () => {
+  it("a hundred tool calls, each started, its input streamed in pieces, and stopped", async () => {
+    const events = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}',
+    ];
+    for (let i = 0; i < 100; i++) {
+      const input = JSON.stringify({
+        command: `echo "step ${i}"\nls -la`,
+        description: `step ${i}`,
+      });
+      events.push(
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: i, content_block: { type: "tool_use", id: `toolu_${i}`, name: "Bash", input: {} } })}`,
+        ...[input.slice(0, 7), input.slice(7, 20), input.slice(20)].map(
+          (p) =>
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: p } })}`,
+        ),
+        `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: i })}`,
+      );
+    }
+    events.push(
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}',
+      'event: message_stop\ndata: {"type":"message_stop"}',
+    );
+    const bytes = text(`${events.join("\n\n")}\n\n`);
+    const res = await relay(
+      call("messages", anthropic, record().ledger),
+      unkind({ status: 200, headers: {}, bytes }).response,
+    );
+    expect((await drain(res)).ended).toBe("close");
+  });
+});

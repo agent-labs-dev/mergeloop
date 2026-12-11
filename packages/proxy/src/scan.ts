@@ -9,8 +9,8 @@
 // - the event's raw text;
 // - its data's string values, escapes undone, in the order written; the same without
 //   closed-vocabulary values (`ENUM_KEYS`); its property names;
-// - per property name, its string values; and per content block and name, the same read as JSON
-//   text, as the CLI joins and parses a tool's input (`JsonText`).
+// - per property name, its string values; and per content block and name (but a closed
+//   vocabulary), the same read as JSON text, as the CLI joins and parses a tool's input (`JsonText`).
 // The relay sends only data that reads as JSON, and only lines any event-stream reader reads as it
 // does (`relay.ts`).
 //
@@ -27,8 +27,8 @@ import { ENUM_KEYS } from "./shape.ts";
 export const MAX_NAMES = 64;
 /** The longest property name looked at, in characters: a longer one stops the stream. */
 export const MAX_NAME = 256;
-/** The most content blocks whose names' values are read as JSON text (`JsonText`). */
-export const MAX_BLOCKS = 64;
+/** The most content blocks and names whose values are read as JSON text (`JsonText`). */
+export const MAX_BLOCKS = 256;
 /** The longest escape left open between two values: `\uXXX`. */
 const OPEN_ESCAPE = 5;
 
@@ -144,6 +144,9 @@ const formsOf = (secret: string): ReadonlyArray<string> => {
 /** Whether a property's value is a closed vocabulary: no text a CLI shows. */
 const notText = (name: string) => ENUM_KEYS.has(name);
 
+/** Whether a property's values could be JSON text a CLI parses: none of a closed vocabulary. */
+const jsonText = (name: string) => !notText(name);
+
 /**
  * The string values of `data`, JSON text that reads as JSON, by the property each sits under (an
  * array's under its own), and every property name, in the order written: not the order an object
@@ -230,6 +233,7 @@ export class SecretScan {
         this.byName.set(n, own);
       }
       if (own.completes(forms, width, s)) return true;
+      if (!jsonText(n)) continue;
       const key = `${block}\u0000${n}`;
       let json = this.byBlock.get(key);
       if (json === undefined) {

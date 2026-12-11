@@ -44,6 +44,11 @@ describe("Claude", () => {
       _tag: "Failed",
       why: "claude exited (exit status: 0) with no result: boom",
     });
+    // Trimmed as the Rust trims: U+0085 is whitespace to it, U+FEFF is not.
+    expect(Claude.outcome(exited("\ufeffboom\u0085"), undefined, false)).toEqual({
+      _tag: "Failed",
+      why: "claude exited (exit status: 0) with no result: \ufeffboom",
+    });
     expect(
       Claude.outcome({ _tag: "OverTurns", why: "Claude went over 3 turns" }, undefined, false),
     ).toEqual({

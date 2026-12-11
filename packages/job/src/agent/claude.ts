@@ -1,7 +1,7 @@
 // Claude Code, headless (`claude -p`), in the job's worktree: `crates/resolver/src/claude.rs`.
 // It loads user settings only (`--setting-sources user`) and only the MCP configuration it is
 // given, which is none (`--strict-mcp-config`).
-import { keepable, Price } from "@mergeloop/core";
+import { keepable, Price, Str } from "@mergeloop/core";
 import * as Option from "effect/Option";
 import { gaveUp } from "../markers.ts";
 import type { Outcome } from "../reply.ts";
@@ -147,7 +147,7 @@ export const outcome = (ended: Ended, result: unknown, refused: boolean): Outcom
   if (ended._tag !== "Exited") return { _tag: ended._tag, why: ended.why };
   const failed = (why: string): Outcome => ({ _tag: refused ? "Unavailable" : "Failed", why });
   if (result === undefined) {
-    return failed(`claude exited (${ended.status}) with no result: ${ended.stderr.trim()}`);
+    return failed(`claude exited (${ended.status}) with no result: ${Str.trim(ended.stderr)}`);
   }
   const text = field(result, "result");
   if (field(result, "is_error") === true) {

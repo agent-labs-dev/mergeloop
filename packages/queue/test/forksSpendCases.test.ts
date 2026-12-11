@@ -166,7 +166,7 @@ describe("a fork's spend and wait, case by case", () => {
       ),
     );
     run.review = {
-      hold: (_stacked, heads) =>
+      hold: (_settings, _stacked, heads) =>
         Effect.succeed(
           heads.some(([, sha]) => sha === "pr-1-r1")
             ? Option.some({ kind: "review_required" as const })

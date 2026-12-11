@@ -1,7 +1,9 @@
 // The request bodies an isolate holds, counted: in all (`ISOLATE_BODIES`, against the isolate's
 // 128 MB) and per job (`JOB_BODIES`), so one job's bodies, waiting for admission or for a slow
 // provider, leave room for every other job's. A body that does not fit waits its turn; a smaller
-// one may pass it only until it has waited `AGED_MS`, so none waits for ever behind others. The
+// one may pass it only until it has waited `AGED_MS`, so none waits for ever behind others. Ageing
+// protects a waiter only against what keeps it out: one held back by its own job's bound holds
+// back only its own job's later calls, never another job's. The
 // accounting only adds what a hold took and releases what it holds: never less than nothing.
 
 /** The most body bytes one isolate holds. */
@@ -86,11 +88,22 @@ export class Bodies {
   }
 
   private drain() {
+    // Jobs waiting behind one of their own that has waited long enough.
+    const shut = new Set<string>();
     for (let i = 0; i < this.queue.length; ) {
       const w = this.queue[i] as Waiting;
+      if (shut.has(w.job)) {
+        i++;
+        continue;
+      }
       if (!this.fits(w)) {
-        // One that has waited long enough is passed by no one.
-        if (this.now() - w.since >= AGED_MS) return;
+        if (this.now() - w.since >= AGED_MS) {
+          // Ageing protects a waiter against what keeps it out, and only that: its own job's
+          // bound holds back its own job; the isolate's holds back everyone.
+          const ownJob = (this.byJob.get(w.job) ?? 0) + w.n > this.perJob;
+          if (!ownJob) return;
+          shut.add(w.job);
+        }
         i++;
         continue;
       }

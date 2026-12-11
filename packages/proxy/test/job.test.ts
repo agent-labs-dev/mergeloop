@@ -4,9 +4,18 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Redacted from "effect/Redacted";
 import { describe, expect, it } from "vitest";
-import { type Access, CAPS, type Caps, memoryRecord, STALE_MS, unavailable } from "../src/job.ts";
+import {
+  type Access,
+  CAPS,
+  type Caps,
+  memoryRecord,
+  mintToken,
+  STALE_MS,
+  unavailable,
+} from "../src/job.ts";
 import { parse } from "../src/json.ts";
 import { reserve } from "../src/meter.ts";
+import { SHORTEST_SECRET } from "../src/reduce.ts";
 
 const access = (over: Partial<Access> = {}): Access => ({
   token: "job-token",
@@ -189,5 +198,16 @@ describe("the refund", () => {
     expect(unavailable({ refusals: 1, responses: 0 })).toBe(true);
     expect(unavailable({ refusals: 3, responses: 1 })).toBe(false);
     expect(unavailable({ refusals: 0, responses: 0 })).toBe(false);
+  });
+});
+
+describe("the job's token", () => {
+  it("is never all digits, and no shorter than the shortest secret the errors are built for", () => {
+    for (let i = 0; i < 200; i++) {
+      const t = mintToken();
+      expect(t).toMatch(/^job_[A-Za-z0-9_-]{43}$/);
+      expect(/^\d+$/.test(t)).toBe(false);
+      expect(t.length).toBeGreaterThanOrEqual(SHORTEST_SECRET);
+    }
   });
 });

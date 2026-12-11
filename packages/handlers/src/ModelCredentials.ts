@@ -1,0 +1,260 @@
+// What a job's agent calls its model with (`crates/mergepatrol/src/credentials.rs`): for OpenAI's
+// models the workspace's ChatGPT login when it has one, else the workspace's API key for the
+// provider. The model proxy asks it for each call.
+//
+// The plan's token, by one rule. A job cannot renew a token, so one is handed out as it is while it
+// lives longer than a job can need (`FRESH_FOR_SECS`); otherwise it is renewed. Each renewal spends
+// a refresh token, so none is renewed twice within `RENEWAL_COOLDOWN_SECS`, whatever the token
+// says (the time of the last renewal is kept with the login). Within the cooldown, or right after a
+// renewal, the token is the freshest the provider gives, and is handed out while it is valid at
+// all: a provider whose tokens live less than `FRESH_FOR_SECS` is not left unused. The workspace
+// chose its login: a job never runs on the API key in its place; a login that cannot be used is an
+// error that says to sign in again. Renewing spends the login's refresh token, which works once, so
+// there is one writer per workspace:
+// `Renewals` serialises the renewals (in production across isolates, by the durable object that
+// serves it), and the writer reads the login again once it holds it, since another may have just
+// renewed it. The renewed login is written only over the login it renewed (the vault's
+// compare-and-swap): a login signed in again, or removed, while the renewal was on its way stays
+// as the user left it. The Rust wrote over it. A row the vault only sealed again (its keys
+// rotating) still holds the login renewed, known by the refresh token just spent, and is written
+// over.
+import { Provider } from "@mergeloop/core";
+import { apiKeySecret, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import { ModelProviders, StoredLogin } from "./Providers.ts";
+
+/** What an access token must still have left when a job gets it: the job cannot renew it. */
+export const FRESH_FOR_SECS = 2 * 60 * 60;
+
+/** How long after a renewal the login is not renewed again, whatever its token says. */
+export const RENEWAL_COOLDOWN_SECS = 10 * 60;
+
+/**
+ * How many times one renewal writes again over a row the vault sealed again under it. The vault
+ * seals a row again once for each change of its keys, so more than one in a renewal is already
+ * two changes of keys within it.
+ */
+export const RESEALS = 4;
+
+/** A job's credential for its provider. Secret values are `Redacted`. */
+export type ModelCredential =
+  | { readonly kind: "apiKey"; readonly key: Redacted.Redacted<string> }
+  | {
+      readonly kind: "chatgpt";
+      readonly accessToken: Redacted.Redacted<string>;
+      readonly accountId: string;
+      /** Unix seconds; `FRESH_FOR_SECS` away when handed out, unless the provider's tokens live less. */
+      readonly expiresAt: number;
+    };
+
+/** The vault could not be read: the job cannot be given its credential. */
+export class CredentialsFailed extends Data.TaggedError("CredentialsFailed")<{
+  readonly message: string;
+}> {}
+
+/**
+ * One renewal of a workspace's login at a time. What the real one, the durable object the
+ * Worker's wiring binds, must give:
+ * - one writer per workspace across every isolate: `renew` runs for one caller at a time, and the
+ *   next caller runs only once it has ended, so a refresh token is never spent twice at once;
+ * - `renew` run to its end once begun, though its caller is gone: it is uninterruptible here, and
+ *   the object keeps it going past the request (`ctx.waitUntil`), since a refresh token the
+ *   provider has spent and the vault has not yet replaced leaves no login at all;
+ * - nothing past that: the vault's compare-and-swap decides between a renewal and the user
+ *   signing in again or out, so a lock lost (an evicted object, a deploy) costs at most a
+ *   renewal that finds its login replaced and reads the vault again.
+ */
+export class Renewals extends Context.Service<
+  Renewals,
+  {
+    readonly exclusive: <A, E, R>(
+      scope: Scope,
+      renew: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
+  }
+>()("@mergeloop/handlers/Renewals") {
+  /** One writer per scope within this isolate: for tests, and the port's model. */
+  static readonly memory: Layer.Layer<Renewals> = Layer.sync(Renewals, () => {
+    const locks = new Map<string, Semaphore.Semaphore>();
+    return Renewals.of({
+      exclusive: (scope, renew) => {
+        const k = Scope.key(scope);
+        let lock = locks.get(k);
+        if (lock === undefined) {
+          lock = Semaphore.makeUnsafe(1);
+          locks.set(k, lock);
+        }
+        return lock.withPermits(1)(renew);
+      },
+    });
+  });
+}
+
+const decodeLogin = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredLogin));
+
+export class ModelCredentials extends Context.Service<
+  ModelCredentials,
+  {
+    /** The credential for `provider` in `scope`; none when the workspace has none. */
+    readonly credential: (
+      scope: Scope,
+      provider: Provider.Provider,
+    ) => Effect.Effect<Option.Option<ModelCredential>, CredentialsFailed>;
+  }
+>()("@mergeloop/handlers/ModelCredentials") {
+  static readonly layer: Layer.Layer<ModelCredentials, never, Vault | ModelProviders | Renewals> =
+    Layer.effect(
+      ModelCredentials,
+      Effect.gen(function* () {
+        const vault = yield* Vault;
+        const providers = yield* ModelProviders;
+        const renewals = yield* Renewals;
+
+        const nowSecs = Effect.map(Clock.currentTimeMillis, (ms) => Math.floor(ms / 1000));
+        /** Whether a job can be given `login` as it is: what the rule says above. */
+        const usable = (login: StoredLogin, at: number) =>
+          at + FRESH_FOR_SECS < login.expires_at || (cooling(login, at) && at < login.expires_at);
+        /** Whether `login` was renewed too recently to be renewed again. */
+        const cooling = (login: StoredLogin, at: number) =>
+          login.renewed_at !== undefined && at - login.renewed_at < RENEWAL_COOLDOWN_SECS;
+        const unusable = () =>
+          new CredentialsFailed({
+            message:
+              "the workspace's ChatGPT login could not be renewed: sign in again in the dashboard settings",
+          });
+
+        /** The stored login, and the row as read, for the write over it. */
+        const read = (scope: Scope) =>
+          Effect.gen(function* () {
+            const row = yield* vault.get(scope, CHATGPT_LOGIN);
+            if (Option.isNone(row)) return Option.none();
+            const login = yield* decodeLogin(Redacted.value(row.value.value));
+            return Option.some({ login, version: row.value.version });
+          });
+
+        /**
+         * The workspace's login as a job may have it, renewed if the rule says so; none if the
+         * workspace has none. Under the one writer, the login is read again, since another may
+         * have just renewed it; one signed in again during a renewal is taken in its turn.
+         */
+        const login = (scope: Scope) =>
+          Effect.gen(function* () {
+            const first = yield* read(scope);
+            if (Option.isNone(first)) return Option.none<StoredLogin>();
+            if (usable(first.value.login, yield* nowSecs)) return Option.some(first.value.login);
+            return yield* renewals.exclusive(
+              scope,
+              Effect.gen(function* () {
+                for (let turn = 0; turn < 2; turn++) {
+                  const now = yield* read(scope);
+                  if (Option.isNone(now)) return Option.none<StoredLogin>();
+                  const at = yield* nowSecs;
+                  if (usable(now.value.login, at)) return Option.some(now.value.login);
+                  // Expired, and renewed too recently to be renewed again.
+                  if (cooling(now.value.login, at)) return yield* unusable();
+                  // Once the provider is asked, the refresh token is spent: its answer is written
+                  // whatever becomes of the caller, and a write the vault fails is tried again.
+                  const result = yield* Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      const renewed = yield* providers.refreshChatGpt(now.value.login);
+                      const login = {
+                        ...(yield* decodeLogin(Redacted.value(renewed.json))),
+                        renewed_at: at,
+                      };
+                      // A write that finds another row is not yet the user's doing: the vault
+                      // seals a row again when its keys rotate, which changes the row and not
+                      // the login. While the stored login still holds the refresh token just
+                      // spent, it is the one renewed, and the write is made over it as it now is.
+                      let over = now.value;
+                      for (let seal = 0; seal <= RESEALS; seal++) {
+                        const wrote = yield* vault
+                          .setWithHintReplacing(
+                            scope,
+                            CHATGPT_LOGIN,
+                            JSON.stringify(login),
+                            renewed.hint,
+                            { name: CHATGPT_LOGIN, version: over.version },
+                          )
+                          .pipe(Effect.retry({ times: 3 }));
+                        if (wrote) return { login, wrote };
+                        const stored = yield* read(scope);
+                        if (
+                          Option.isNone(stored) ||
+                          stored.value.login.refresh_token !== now.value.login.refresh_token
+                        )
+                          break;
+                        over = stored.value;
+                      }
+                      return { login, wrote: false };
+                    }),
+                  );
+                  if (result.wrote) {
+                    yield* Effect.logInfo("a ChatGPT login was renewed");
+                    return at < result.login.expires_at
+                      ? Option.some(result.login)
+                      : yield* unusable();
+                  }
+                  // Signed in again, or out, while it renewed: the user's login stands; it is
+                  // taken in its turn.
+                }
+                return yield* unusable();
+              }),
+            );
+          });
+
+        const key = (scope: Scope, provider: Provider.Provider) =>
+          vault.get(scope, apiKeySecret(provider)).pipe(
+            Effect.map(Option.map((r): ModelCredential => ({ kind: "apiKey", key: r.value }))),
+            Effect.mapError(
+              () =>
+                new CredentialsFailed({
+                  message: `the workspace's ${Provider.name(provider)} key could not be read`,
+                }),
+            ),
+          );
+
+        return ModelCredentials.of({
+          credential: (scope, provider) =>
+            Effect.gen(function* () {
+              if (provider === "openai") {
+                const plan = yield* login(scope).pipe(
+                  // A login that cannot be used is an error, never the key in its place. Only a
+                  // provider's own refusal is said, and nothing of a login that does not read.
+                  Effect.mapError((e) =>
+                    e._tag === "CredentialsFailed"
+                      ? e
+                      : e._tag === "ProviderFailed"
+                        ? e.transient === true
+                          ? new CredentialsFailed({
+                              message:
+                                "OpenAI's sign-in could not be reached to renew the workspace's ChatGPT login",
+                            })
+                          : unusable()
+                        : new CredentialsFailed({
+                            message: "the workspace's ChatGPT login could not be read",
+                          }),
+                  ),
+                );
+                if (Option.isSome(plan)) {
+                  return Option.some<ModelCredential>({
+                    kind: "chatgpt",
+                    accessToken: Redacted.make(plan.value.access_token),
+                    accountId: plan.value.account_id,
+                    expiresAt: plan.value.expires_at,
+                  });
+                }
+              }
+              return yield* key(scope, provider);
+            }),
+        });
+      }),
+    );
+}

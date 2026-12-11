@@ -12,6 +12,8 @@
 // - A code is exchanged once (RFC 6749 4.1.2): a second exchange is `invalid_grant`.
 // - Assumed, not confirmed (no public documentation of this endpoint): a poll too soon is a 429
 //   (`slowDown`), a sign-in the user denied a 400 `access_denied`.
+// - A refresh token works once: a second use is `invalid_grant`, whose description echoes the
+//   token. A renewal answers a new access token and refresh token, and no ID token.
 // - `lost`: the provider acts (issues the code's tokens, say) and its answer never arrives.
 // - `hang`: no answer at all, until the caller's timeout.
 // - `slow`: answers after a second, as a provider that takes its time.
@@ -78,6 +80,16 @@ export class FakeProviders {
   /** The codes exchanged, and the token sets issued. */
   readonly exchanged = new Set<string>();
   issued = 0;
+  /** The refresh tokens that still work: each issued one, until it is used. */
+  readonly refreshable = new Set<string>();
+  /** The renewals made, and when the access tokens they issue expire, in Unix seconds. */
+  renewed = 0;
+  renewedExp = ACCESS_EXP;
+  /** Whether a renewal sends a new refresh token; without one, the used one keeps working. */
+  renewsRefresh = true;
+  /** Whether a renewal's access token names the account, and when it was issued. */
+  renewsAccount = true;
+  renewsIat = true;
   /** The call, counted from 0, at which the Worker stops before sending it. */
   cutAt: number | undefined = undefined;
   /** What happens at the provider, as another request's, before it answers `s`. */
@@ -143,6 +155,29 @@ export class FakeProviders {
         });
       case "POST auth.openai.com/oauth/token": {
         const form = new URLSearchParams(s.body);
+        if (form.get("grant_type") === "refresh_token") {
+          const used = form.get("refresh_token") ?? "";
+          if (!this.refreshable.delete(used)) {
+            return json(400, {
+              error: "invalid_grant",
+              error_description: `the refresh token ${used} was used`,
+            });
+          }
+          this.renewed++;
+          const access_token = jwt({
+            ...(this.renewsIat ? { iat: Math.floor(Date.now() / 1000) } : {}),
+            exp: this.renewedExp,
+            ...(this.renewsAccount ? { [AUTH]: { chatgpt_account_id: "acct_fake" } } : {}),
+            mark: `PLANTED0renewed${this.renewed}`,
+          });
+          if (!this.renewsRefresh) {
+            this.refreshable.add(used);
+            return json(200, { access_token });
+          }
+          const next = `rt_PLANTED0fake0renewed${this.renewed}`;
+          this.refreshable.add(next);
+          return json(200, { access_token, refresh_token: next });
+        }
         const code = form.get("code") ?? "";
         if (code !== AUTH_CODE || this.exchanged.has(code)) {
           return json(400, {
@@ -152,7 +187,9 @@ export class FakeProviders {
         }
         this.exchanged.add(code);
         this.issued++;
-        return json(200, tokensOf(this.issued));
+        const tokens = tokensOf(this.issued);
+        this.refreshable.add(tokens.refresh_token);
+        return json(200, tokens);
       }
       default:
         return json(404, {});

@@ -214,6 +214,13 @@ export {
   TAKE_MS,
   TOKEN_KEY_LABEL,
 } from "./Limiter.ts";
+export {
+  CredentialsFailed,
+  FRESH_FOR_SECS,
+  type ModelCredential,
+  ModelCredentials,
+  Renewals,
+} from "./ModelCredentials.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export { CookieOrigin, CROSS_SITE, crossSite, Guards, NoStore, PRIVATE } from "./Origin.ts";
@@ -250,6 +257,7 @@ export {
   ModelProviders,
   type Polled,
   ProviderFailed,
+  StoredLogin,
 } from "./Providers.ts";
 export { HISTORY_PAGE, llmStats, QueueLive } from "./queue.ts";
 export { appKeyOf, GitHubAccess, QueueWake } from "./repoGitHub.ts";

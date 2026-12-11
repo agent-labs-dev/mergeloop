@@ -168,6 +168,8 @@ export const fakeProviders = (script: ProviderScript, asked: Array<string>) =>
             ? Effect.succeed(LOGIN)
             : Effect.fail(new ProviderFailed({ message: said.failed }));
         }),
+      // No route renews a login: only a job's credential does.
+      refreshChatGpt: () => Effect.die(new Error("a route renewed a ChatGPT login")),
     }),
   );
 

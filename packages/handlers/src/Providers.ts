@@ -165,6 +165,19 @@ export interface ChatGptLogin {
   readonly hint: string;
 }
 
+/** A finished ChatGPT login as the vault keeps it: the Rust's `ChatGptLogin`, in its field order. */
+export const StoredLogin = Schema.Struct({
+  access_token: Schema.String,
+  refresh_token: Schema.String,
+  account_id: Schema.String,
+  email: Schema.NullOr(Schema.String),
+  /** Unix seconds, when the access token expires. */
+  expires_at: Schema.Number,
+  /** Unix seconds, when this code last renewed it: none for a login as signed in. */
+  renewed_at: Schema.optionalKey(Schema.Number),
+});
+export type StoredLogin = typeof StoredLogin.Type;
+
 /** What the user entered the code for: OpenAI's code and verifier, to exchange for the login. */
 export interface Grant {
   readonly code: Redacted.Redacted<string>;
@@ -198,6 +211,13 @@ export class ModelProviders extends Context.Service<
     readonly exchangeChatGpt: (
       grant: Grant,
     ) => Effect.Effect<ChatGptLogin, ProviderFailed | NotImplemented>;
+    /**
+     * A new access token for the stored login: its refresh token works once, so the result is
+     * stored before anything else renews it.
+     */
+    readonly refreshChatGpt: (
+      login: StoredLogin,
+    ) => Effect.Effect<ChatGptLogin, ProviderFailed | NotImplemented>;
   }
 >()("@mergeloop/handlers/ModelProviders") {
   /** No provider is called: each call is the route's 501. */
@@ -212,6 +232,8 @@ export class ModelProviders extends Context.Service<
       pollChatGpt: () =>
         Effect.fail(new NotImplemented({ message: "Not implemented yet: the ChatGPT sign-in" })),
       exchangeChatGpt: () =>
+        Effect.fail(new NotImplemented({ message: "Not implemented yet: the ChatGPT sign-in" })),
+      refreshChatGpt: () =>
         Effect.fail(new NotImplemented({ message: "Not implemented yet: the ChatGPT sign-in" })),
     }),
   );
@@ -376,8 +398,11 @@ const showable = (s: string | undefined): s is string =>
   s.isWellFormed() &&
   !/[\p{Cc}\p{Cf}]/u.test(s);
 
-/** `ChatGptLogin::from_tokens` with no login before it, and its `hint`. */
-const fromTokens = (tokens: { readonly [k: string]: Value }) =>
+/**
+ * `ChatGptLogin::from_tokens`, and its `hint`. A refresh may leave out the ID token, and with it
+ * the account and the email, or the refresh token: `was`, the login it renews, gives them.
+ */
+const fromTokens = (tokens: { readonly [k: string]: Value }, was?: StoredLogin) =>
   Effect.gen(function* () {
     const accessToken = tokens.access_token as string;
     const access = claims(accessToken);
@@ -385,16 +410,19 @@ const fromTokens = (tokens: { readonly [k: string]: Value }) =>
     const idText = tokens.id_token;
     const id = typeof idText === "string" ? claims(idText) : undefined;
     if (typeof idText === "string" && id === undefined) return yield* fail("not a JWT");
-    const account = [id, access]
-      .filter((c) => c !== undefined)
-      .map((c) => asStr(at(c, AUTH_CLAIM, "chatgpt_account_id")))
-      .find((a) => a !== undefined);
+    const account =
+      [id, access]
+        .filter((c) => c !== undefined)
+        .map((c) => asStr(at(c, AUTH_CLAIM, "chatgpt_account_id")))
+        .find((a) => a !== undefined) ?? was?.account_id;
     if (account === undefined) return yield* fail("the ChatGPT login has no account");
     const expires = asU64(at(access, "exp"));
     if (expires === undefined) return yield* fail("the ChatGPT access token has no expiry");
-    const refresh = tokens.refresh_token;
-    if (typeof refresh !== "string") return yield* fail("the ChatGPT login has no refresh token");
-    const email = id === undefined ? undefined : asStr(at(id, "email"));
+    const refresh =
+      typeof tokens.refresh_token === "string" ? tokens.refresh_token : was?.refresh_token;
+    if (refresh === undefined) return yield* fail("the ChatGPT login has no refresh token");
+    const email =
+      (id === undefined ? undefined : asStr(at(id, "email"))) ?? was?.email ?? undefined;
     // The Rust's field order: serde writes a struct's fields as declared.
     const json = JSON.stringify({
       access_token: accessToken,
@@ -490,6 +518,43 @@ const exchange = (client: HttpClient.HttpClient) => (grant: Grant) =>
     return yield* fromTokens(tokens);
   });
 
+/**
+ * `ChatGptAuth::refresh`: the login's refresh token for a new access token. A refusal says its
+ * status and OAuth error code only, as the exchange's does: the answer can echo the token.
+ */
+const refresh = (client: HttpClient.HttpClient) => (login: StoredLogin) =>
+  Effect.gen(function* () {
+    const renew = "the ChatGPT login could not be renewed: sign in again in the dashboard settings";
+    const res = yield* send(
+      client,
+      withForm(request("POST", `${HOSTS.signIn}/oauth/token`, {}), [
+        ["grant_type", "refresh_token"],
+        ["client_id", CLIENT_ID],
+        ["refresh_token", login.refresh_token],
+      ]),
+    ).pipe(Effect.mapError((e) => unreached(`${renew}: could not reach ${SIGN_IN}`, e)));
+    if (!isSuccess(res.status)) {
+      const body = parse(res.text);
+      return yield* new ProviderFailed({
+        message: `${renew}: ${SIGN_IN} answered ${answered(
+          res.status,
+          codeOf(OAUTH_CODES, [at(body, "error", "code"), at(body, "error")]),
+        )}`,
+        transient: res.status >= 500 || res.status === 429,
+      });
+    }
+    const tokens = asObject(parse(res.text));
+    if (
+      tokens === undefined ||
+      typeof tokens.access_token !== "string" ||
+      !optionalString(tokens.refresh_token) ||
+      !optionalString(tokens.id_token)
+    ) {
+      return yield* noParse();
+    }
+    return yield* fromTokens(tokens, login);
+  });
+
 /** The providers over `client`. */
 export const make = (client: HttpClient.HttpClient) =>
   ModelProviders.of({
@@ -497,4 +562,5 @@ export const make = (client: HttpClient.HttpClient) =>
     startChatGpt: start(client),
     pollChatGpt: poll(client),
     exchangeChatGpt: exchange(client),
+    refreshChatGpt: refresh(client),
   });

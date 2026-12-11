@@ -1339,6 +1339,89 @@ describe("what a merge that waited for the review's rows leaves", () => {
     );
   });
 
+  // A resumed merge the screening refuses, its PR closed since the tick's read: the tick stops
+  // there, and the next runs at once, on the test's clock, and lets the PR go.
+  it.effect("letsGoAResumedMergeTheScreeningRefusedAtOnce", () => {
+    const run = Run.new(new Fake(PATHS.resumed));
+    gate(run);
+    let merges = 0;
+    let closedAt = -1;
+    const record = run.onCall;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (name === "merge") merges += 1;
+          // The tick's resumed ask reads the PR: closed since the tick's read.
+          if (name === "pullRequest" && merges === 1 && closedAt < 0) {
+            closedAt = run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0;
+            run.gh.state.pr(1 as never).state = "CLOSED";
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10);
+        expect(closedAt).toBeGreaterThan(0);
+        const left = (yield* Effect.flatMap(RepoStore, (st) =>
+          st.events(Option.some(1 as never), 100),
+        ))
+          .filter((e) => e.kind === "left" || e.kind === "dequeued")
+          .map((e) => Date.parse(e.at));
+        expect(left).toEqual([closedAt]);
+      }),
+    );
+  });
+
+  // Two units in two trunks, the gate writing rows at every ask, their asks interleaving: each
+  // unit's wait is its own, so neither's mark lets the other wait again. A wait let again would
+  // ask again at once, without end: no trunk is asked more than a few times at one instant.
+  it.effect("waitsOnceForEachOfTwoUnitsWhoseWaitsInterleave", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addBranch("release");
+        s.config = Option.some("version: 1\nbranches: [main, release]\n");
+        s.addPr(1);
+        s.addPr(2);
+        s.retarget(2, "release");
+      }),
+    );
+    run.rebase.maxRebases = 50;
+    const g = gate(run);
+    g.knobs.always = true;
+    /** How many times each trunk was asked at each instant. */
+    const atOnce = () => {
+      const counts = new Map<string, number>();
+      for (const a of g.asked)
+        counts.set(`${a.trunk}@${a.at}`, (counts.get(`${a.trunk}@${a.at}`) ?? 0) + 1);
+      return Math.max(0, ...counts.values());
+    };
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* run.alarms(
+          Effect.map(Clock.currentTimeMillis, (t) => t >= 10 * MIN || atOnce() > 20),
+          2_000,
+        );
+        const trunks = new Set(g.asked.map((a) => a.trunk));
+        expect(trunks).toEqual(new Set(["main", "release"]));
+        // Their asks interleave: a trunk's asks come between the other's at one instant.
+        const order = g.asked.filter((a) => a.at === g.asked[2]?.at).map((a) => a.trunk);
+        expect(
+          order.some(
+            (t, i) =>
+              i > 0 && t !== order[i - 1] && order.slice(i + 1).includes(order[i - 1] as string),
+          ),
+        ).toBe(true);
+        expect(atOnce()).toBeGreaterThan(0);
+        expect(atOnce()).toBeLessThanOrEqual(10);
+      }),
+    );
+  });
+
   // A resumed merge whose ask waits for the review's rows: the next tick asks again at once.
   it.effect("asksAgainAtOnceAfterAResumedMergeWaited", () => {
     const run = Run.new(

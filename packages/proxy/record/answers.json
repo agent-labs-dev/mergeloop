@@ -1,0 +1,122 @@
+[
+  {
+    "answer": "out of requests",
+    "cli": "claude",
+    "hits": 4,
+    "upstream": 0,
+    "ms": 401,
+    "outcome": "Failed",
+    "why": "claude: API Error: 400 proxy-cap: requests: the job reached its cap",
+    "events": ["proxy-cap requests", "proxy-cap requests", "proxy-cap requests"]
+  },
+  {
+    "answer": "out of requests",
+    "cli": "codex",
+    "hits": 1,
+    "upstream": 0,
+    "ms": 447,
+    "outcome": "Failed",
+    "why": "codex: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"proxy-cap: requests: the job reached its cap\",\"code\":\"proxy_refused\"}}",
+    "events": ["proxy-cap requests"]
+  },
+  {
+    "answer": "over the spend cap",
+    "cli": "claude",
+    "hits": 4,
+    "upstream": 0,
+    "ms": 202,
+    "outcome": "Failed",
+    "why": "claude: API Error: 400 proxy-cap: spend: the job reached its cap",
+    "events": ["proxy-cap spend", "proxy-cap spend", "proxy-cap spend"]
+  },
+  {
+    "answer": "over the spend cap",
+    "cli": "codex",
+    "hits": 1,
+    "upstream": 0,
+    "ms": 113,
+    "outcome": "Failed",
+    "why": "codex: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"proxy-cap: spend: the job reached its cap\",\"code\":\"proxy_refused\"}}",
+    "events": ["proxy-cap spend"]
+  },
+  {
+    "answer": "job ended",
+    "cli": "claude",
+    "hits": 4,
+    "upstream": 0,
+    "ms": 194,
+    "outcome": "Failed",
+    "why": "claude: API Error: 400 the job has ended, or this is not its token",
+    "events": []
+  },
+  {
+    "answer": "job ended",
+    "cli": "codex",
+    "hits": 1,
+    "upstream": 0,
+    "ms": 111,
+    "outcome": "Failed",
+    "why": "codex: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"the job has ended, or this is not its token\",\"code\":\"proxy_refused\"}}",
+    "events": []
+  },
+  {
+    "answer": "refused by its shape",
+    "cli": "claude",
+    "hits": 4,
+    "upstream": 0,
+    "ms": 198,
+    "outcome": "Failed",
+    "why": "claude: API Error: 400 MergeLoop's model proxy refused this request: header user-agent: a header never seen. It sends only what Claude Code 2.1.332 was recorded sending.",
+    "events": ["proxy-refused", "proxy-refused", "proxy-refused"]
+  },
+  {
+    "answer": "refused by its shape",
+    "cli": "codex",
+    "hits": 1,
+    "upstream": 0,
+    "ms": 110,
+    "outcome": "Failed",
+    "why": "codex: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"MergeLoop's model proxy refused this request: header user-agent: a header never seen. It sends only what Codex 0.172.0 was recorded sending.\"",
+    "events": ["proxy-refused"]
+  },
+  {
+    "answer": "another model",
+    "cli": "claude",
+    "hits": 4,
+    "upstream": 0,
+    "ms": 196,
+    "outcome": "Failed",
+    "why": "claude: API Error: 400 MergeLoop's model proxy refused this request: body.model: a model other than the job's. It sends only what Claude Code 2.1.332 was recorded sending.",
+    "events": ["proxy-refused", "proxy-refused", "proxy-refused"]
+  },
+  {
+    "answer": "another model",
+    "cli": "codex",
+    "hits": 1,
+    "upstream": 0,
+    "ms": 107,
+    "outcome": "Failed",
+    "why": "codex: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"MergeLoop's model proxy refused this request: body.model: a model other than the job's. It sends only what Codex 0.172.0 was recorded sending",
+    "events": ["proxy-refused"]
+  },
+  {
+    "answer": "no credential left",
+    "cli": "claude",
+    "hits": 2,
+    "upstream": 0,
+    "ms": 186,
+    "outcome": "Unavailable",
+    "why": "claude: Failed to authenticate. API Error: 401 the workspace has no credential for the job's model",
+    "events": []
+  },
+  {
+    "answer": "no credential left",
+    "cli": "codex",
+    "hits": 6,
+    "upstream": 0,
+    "ms": 6178,
+    "outcome": "Unavailable",
+    "why": "codex: unexpected status 401 Unauthorized: the workspace has no credential for the job's model, url: http://models.mergeloop.internal/openai/v1/responses",
+    "events": []
+  }
+]

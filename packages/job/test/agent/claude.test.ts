@@ -100,6 +100,15 @@ describe("Claude", () => {
     expect(run(answered, refused, end)._tag).toBe("Failed");
     // A refusal the CLI got past says nothing of how the run ended.
     expect(run(refused, answered, end)._tag).toBe("Failed");
+    // A command runs only once an assistant message without an error asked for it: work, so a
+    // refusal after it, however soon, is no refusal before any work.
+    const toolUse = {
+      type: "assistant",
+      message: {
+        content: [{ type: "tool_use", name: "Bash", input: { command: "touch worked" } }],
+      },
+    };
+    expect(run(toolUse, refused, end)._tag).toBe("Failed");
     // Each of the provider's errors.
     for (const error of Claude.REFUSALS) {
       expect(run({ type: "assistant", error, message: {} }, end)._tag, error).toBe("Unavailable");

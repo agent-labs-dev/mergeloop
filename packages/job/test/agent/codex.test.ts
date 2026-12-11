@@ -360,6 +360,25 @@ describe("a provider's refusal, for Codex", () => {
     }
   });
 
+  it("counts an item the agent started as work, done or not; its thinking and plan not", () => {
+    const started = (type: string | undefined) => ({
+      type: "item.started",
+      item: type === undefined ? { id: "i" } : { id: "i", type },
+    });
+    const refused = failure(REFUSING[0] as string);
+    for (const kind of [
+      "command_execution",
+      "file_change",
+      "mcp_tool_call",
+      "web_search",
+      "x",
+      undefined,
+    ])
+      expect(failedWith(refused, [started(kind)])._tag, String(kind)).toBe("Failed");
+    for (const kind of ["reasoning", "todo_list", "error"])
+      expect(failedWith(refused, [started(kind)])._tag, kind).toBe("Unavailable");
+  });
+
   it("is a failure, whatever the refusal, once the agent has worked", () => {
     for (const name of REFUSING) {
       expect(failedWith(failure(name), [item("command_execution", "")])._tag, name).toBe("Failed");

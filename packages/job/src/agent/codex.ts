@@ -115,7 +115,9 @@ export const usage = (u: unknown): Option.Option<Price.Usage> => {
  * retried until it gave up or inside the stream; a ChatGPT plan's usage limit; an outage (500,
  * which it reads as high demand, and 502, 503, 504, 529). Differs from the Rust on purpose, which
  * reads every failed turn as a failure: a refused turn before any work is "unavailable", as
- * Claude's is. Anything else, a bad request above all, stays a failure.
+ * Claude's is. Any item the agent started is work, completed or not: a command that was still
+ * running when the turn failed may have changed the checkout. Anything else, a bad request above
+ * all, stays a failure.
  */
 export const REFUSED = [
   /^unexpected status 40[123] /,
@@ -130,6 +132,8 @@ export const REFUSED = [
 /** What a `codex exec --json` run has said so far. */
 export const run = () => {
   let turns = 0;
+  /** An item the agent started, or finished: work, which a refusal after it does not undo. */
+  let worked = false;
   /** The agent's last message: its answer, once the run is over. */
   let lastMessage = "";
   let completed = false;
@@ -141,7 +145,7 @@ export const run = () => {
     if (failed !== undefined) {
       const why = `codex: ${failed}`;
       const message = failed;
-      return turns === 0 && REFUSED.some((p) => p.test(message))
+      return !worked && REFUSED.some((p) => p.test(message))
         ? { _tag: "Unavailable", why }
         : { _tag: "Failed", why };
     }
@@ -160,12 +164,15 @@ export const run = () => {
     /** Takes one event; says why the run must stop, once it went over its turns. */
     on: (event: unknown, maxTurns: number): string | undefined => {
       const type = field(event, "type");
-      if (type === "item.completed") {
+      const kind = field(field(event, "item"), "type");
+      // Not the agent acting: its thinking, and Codex's own warnings and plan.
+      const acting = kind !== "reasoning" && kind !== "error" && kind !== "todo_list";
+      if (type === "item.started") {
+        worked ||= acting;
+      } else if (type === "item.completed") {
+        if (kind === undefined || !acting) return undefined;
+        worked = true;
         const item = field(event, "item");
-        const kind = field(item, "type");
-        // Not the agent acting: its thinking, and Codex's own warnings.
-        if (kind === undefined || kind === "reasoning" || kind === "error" || kind === "todo_list")
-          return undefined;
         if (kind === "agent_message") {
           const text = field(item, "text");
           lastMessage = typeof text === "string" ? text : "";

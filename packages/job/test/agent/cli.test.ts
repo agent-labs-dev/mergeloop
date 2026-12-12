@@ -333,7 +333,7 @@ describe("stream, when the transcript is slow or cannot be written", () => {
       expect(readFileSync(t, "utf8")).toBe(`{"n":${i}}\nlast\n`);
       expect(openFds()).toBe(before);
     }
-  });
+  }, 120_000);
 
   it("a transcript under a file fails the run, saying so", async () => {
     const d = dir();

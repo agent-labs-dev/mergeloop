@@ -99,6 +99,9 @@
 // - Reruns: GitHub Actions runs a failure's failed jobs once more before any fix.
 // - Rechecks: checks the agent judged not the PR's to fix run again, on a new commit of the same
 //   files.
+// - A sandbox, where a deployment has none: its `Sandbox.start` refuses each job (`NotPorted`,
+//   feature `sandbox`). The Rust always had its executor. A start refused for now (`SandboxError`:
+//   down, at capacity, not started by the platform, a timeout) is transient, and runs again.
 // - Batches: with `batch_size` over 1 on a trunk that does not require branches to be up to date,
 //   PRs are tested together on a batch branch. Here that trunk's tick fails (`NotPorted`) at every
 //   poll instead, and merges nothing, until the setting is 1.
@@ -3541,6 +3544,8 @@ const cannotYet = (feature: string): string => {
       return "run a PR's failed jobs again";
     case "rechecks":
       return "run a PR's checks again on a new commit";
+    case "sandbox":
+      return "run a job here: this deployment has no sandbox for one";
     default:
       return `do this (${feature})`;
   }

@@ -2,6 +2,7 @@
 // says what MergeLoop cannot yet do, and nothing of the job runs again: never retried as a failure
 // of GitHub's would be.
 import { describe, expect, it } from "@effect/vitest";
+import { Loop } from "@mergeloop/queue";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
@@ -65,4 +66,73 @@ describe("a step not yet ported", () => {
       );
     });
   }
+});
+
+// A deployment with no sandbox: a job's start is refused as not ported, once, and the unit leaves
+// saying so. A start the sandbox refuses for now (down, at capacity, a timeout) is transient: the
+// job runs again, as on any failure outside the PR, until `JOB_ERRORS_FOR` ejects it.
+describe("a sandbox that refuses a job", () => {
+  // Behind a trunk whose rules want branches up to date: only a rebase gets it merged.
+  const behind = (s: State) => {
+    s.addPr(1);
+    s.required = ["ci"];
+    s.strict = true;
+    s.behind.push("pr-1-v0");
+  };
+  const starts = (run: Run) => run.gh.log.filter(([name]) => name === "sandbox.start").length;
+
+  it.effect("asNotHereEjectsOnceSayingSo", () => {
+    const run = Run.new(new Fake(behind));
+    run.rebase.refuse = "notPorted";
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* ticks(run, 5);
+        const said =
+          "Ejected: MergeLoop cannot yet run a job here: this deployment has no sandbox for one.";
+        expect(yield* run.messages(1, "ejected")).toEqual([said]);
+        expect(run.commentsOn(1).at(-1)?.startsWith(said)).toBe(true);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(starts(run)).toBe(1);
+        expect(run.merged()).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("asNotHereStillMergesAPrThatNeedsNoJob", () => {
+    // Behind a trunk that does not want branches up to date: it merges as it is, with no job.
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.required = ["ci"];
+        s.behind.push("pr-1-v0");
+      }),
+    );
+    run.rebase.refuse = "notPorted";
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* ticks(run, 3);
+        expect(run.merged()).toEqual([1]);
+        expect(starts(run)).toBe(0);
+      }),
+    );
+  });
+
+  it.effect("forNowRunsTheJobAgainUntilItsBoundThenEjects", () => {
+    const run = Run.new(new Fake(behind));
+    run.rebase.refuse = "transient";
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* ticks(run, 5);
+        expect(starts(run)).toBeGreaterThan(1);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        yield* ticks(run, Duration.toMinutes(Loop.JOB_ERRORS_FOR) + 5);
+        const [said] = yield* run.messages(1, "ejected");
+        expect(said).toContain("the sandbox is at capacity");
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+    );
+  });
 });

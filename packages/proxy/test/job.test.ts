@@ -193,6 +193,51 @@ describe("waiting for room", () => {
   });
 });
 
+describe("nothing in flight outlives its call (review 6, the lost reply)", () => {
+  const T = 1_000_000;
+  const at = (over: Partial<Access> = {}) => access({ deadline: T + 4 * CAPS.callMs, ...over });
+
+  it("admits a call until `callMs` from now", async () => {
+    const { record } = memoryRecord(at(), caps);
+    expect(await record.admit("generation", "usd", 1, T)).toEqual({
+      _tag: "Admitted",
+      id: 1,
+      until: T + CAPS.callMs,
+    });
+  });
+
+  it("cuts a call whose lease has passed when the next is admitted, and not before", async () => {
+    const { record, memory } = memoryRecord(at(), caps);
+    const first = await record.admit("generation", "usd", 2, T);
+    if (first._tag !== "Admitted") throw new Error("admitted");
+    await record.admit("generation", "usd", 1, first.until - 1);
+    expect([memory.inFlight.has(first.id), memory.spent]).toEqual([true, 0]);
+    await record.admit("generation", "usd", 1, first.until);
+    expect([memory.inFlight.has(first.id), memory.spent]).toEqual([false, 2]);
+    // What reaches the record after it ended does nothing.
+    await record.settle(first.id, 0.5);
+    await record.cut(first.id);
+    expect(memory.spent).toBe(2);
+  });
+
+  it("lets a lease go with its call, however it ends", async () => {
+    const { record, memory } = memoryRecord(at(), caps);
+    for (let i = 0; i < 3; i++) await record.admit("generation", "usd", 1, T);
+    await record.settle(1, 0.5);
+    await record.cut(2);
+    expect([...memory.leases.keys()]).toEqual([3]);
+  });
+
+  it("calls admitted in replies that never came back hold their places only until their leases", async () => {
+    const { record, memory } = memoryRecord(at(), { ...caps, inFlight: 10 });
+    for (let i = 0; i < 10; i++) await record.admit("generation", "usd", 0.01, T);
+    expect(await record.admit("generation", "usd", 0.01, T + 1)).toMatchObject({ _tag: "Wait" });
+    const next = await record.admit("generation", "usd", 0.01, T + CAPS.callMs, 1);
+    expect(next._tag).toBe("Admitted");
+    expect(memory.inFlight.size).toBe(1);
+  });
+});
+
 describe("the refund", () => {
   it("is due only when a provider refused and no model ever answered", () => {
     expect(unavailable({ refusals: 1, responses: 0 })).toBe(true);

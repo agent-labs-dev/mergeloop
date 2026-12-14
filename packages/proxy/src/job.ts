@@ -16,6 +16,11 @@
 // (spent + this reservation > cap) is refused at once, naming the cap. Calls that wait are
 // admitted in the order they came (each holds a ticket while it asks again), so smaller ones
 // cannot pass a larger one for ever; a waiter that stops asking for `STALE_MS` is forgotten.
+//
+// Nothing in flight outlives its call: each admitted call holds its reservation until a lease
+// (`until`, `Caps.callMs` from admission), which the handler's call does not run past. Whatever
+// never reached the record by then (a settle or cut that failed, a reply to `admit` that never came
+// back) is cut when the next call is admitted.
 import type { Provider } from "./grant.ts";
 import type { Unit } from "./meter.ts";
 import type { Outcome } from "./relay.ts";
@@ -34,6 +39,8 @@ export interface Caps {
   readonly tokens: number;
   /** How long a call waits for room in flight before it is refused. */
   readonly waitMs: number;
+  /** How long a call may run once admitted: its lease on its reservation. */
+  readonly callMs: number;
 }
 
 export const CAPS: Caps = {
@@ -43,6 +50,7 @@ export const CAPS: Caps = {
   usd: 50,
   tokens: 4_000_000,
   waitMs: 120_000,
+  callMs: 30 * 60_000,
 };
 
 /** What the record knows of who may call: the job's token, whether it runs, until when. */
@@ -75,7 +83,8 @@ export type Cap = "requests" | "spend";
 export type Room = "in-flight" | "exposure";
 
 export type Admission =
-  | { readonly _tag: "Admitted"; readonly id: number }
+  /** Admitted until `until`, epoch milliseconds: the call is aborted then, and the record cuts it. */
+  | { readonly _tag: "Admitted"; readonly id: number; readonly until: number }
   | { readonly _tag: "Capped"; readonly cap: Cap }
   /** Ask again with `ticket`: its place among the calls waiting. */
   | { readonly _tag: "Wait"; readonly cap: Room; readonly ticket: number }
@@ -94,7 +103,8 @@ export interface JobRecord {
   readonly access: () => Promise<Access | undefined>;
   /**
    * Admits one call costing up to `amount` in `unit` at `now`, or says why not. Never waits: a
-   * call told to wait asks again with its `ticket`.
+   * call told to wait asks again with its `ticket`. Each call in flight whose lease has passed is
+   * cut first.
    */
   readonly admit: (
     route: "generation" | "count",
@@ -105,9 +115,9 @@ export interface JobRecord {
   ) => Promise<Admission>;
   /** A waiting call gave up: its place is let go. */
   readonly withdraw: (ticket: number) => Promise<void>;
-  /** The call cost `amount`: its reservation is released, the amount spent. */
+  /** The call cost `amount`: its reservation is released, the amount spent. None once it ended. */
   readonly settle: (id: number, amount: number) => Promise<void>;
-  /** The call ended unsettled: its reservation is spent. */
+  /** The call ended unsettled: its reservation is spent. None once it ended. */
   readonly cut: (id: number) => Promise<void>;
   readonly answered: (outcome: Outcome) => Promise<void>;
   readonly event: (event: ProxyEvent) => Promise<void>;
@@ -122,6 +132,8 @@ export interface Memory {
   counts: number;
   /** Reservations of the calls in flight, by id. */
   readonly inFlight: Map<number, number>;
+  /** Each call in flight's lease, by id: when the record cuts it. */
+  readonly leases: Map<number, number>;
   spent: number;
   refusals: number;
   responses: number;
@@ -145,6 +157,7 @@ export const memoryRecord = (
     requests: 0,
     counts: 0,
     inFlight: new Map(),
+    leases: new Map(),
     spent: 0,
     refusals: 0,
     responses: 0,
@@ -154,7 +167,9 @@ export const memoryRecord = (
   // The calls waiting for room, by ticket (the order they came), with when each last asked.
   const waiting = new Map<number, number>();
   let nextTicket = 0;
+  const { leases } = memory;
   const release = (id: number, spent: number) => {
+    leases.delete(id);
     if (memory.inFlight.delete(id)) memory.spent += spent;
   };
   const reserved = () => [...memory.inFlight.values()].reduce((a, b) => a + b, 0);
@@ -163,6 +178,7 @@ export const memoryRecord = (
     access: async () => memory.access,
     admit: async (route, unit, amount, now, ticket) => {
       for (const [t, asked] of waiting) if (now - asked > STALE_MS) waiting.delete(t);
+      for (const [id, until] of leases) if (now >= until) release(id, memory.inFlight.get(id) ?? 0);
       const leave = () => {
         if (ticket !== undefined) waiting.delete(ticket);
       };
@@ -193,8 +209,10 @@ export const memoryRecord = (
       if (route === "generation") memory.requests++;
       else memory.counts++;
       const id = ++next;
+      const until = now + caps.callMs;
       memory.inFlight.set(id, amount);
-      return { _tag: "Admitted", id };
+      leases.set(id, until);
+      return { _tag: "Admitted", id, until };
     },
     withdraw: async (ticket) => {
       waiting.delete(ticket);

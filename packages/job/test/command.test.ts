@@ -10,17 +10,10 @@ import * as Child from "../src/child.ts";
 import * as Command from "../src/command.ts";
 import * as Job from "../src/job.ts";
 import { escaped, escapes } from "./escapes.ts";
+import { runs as alive } from "./runs.ts";
 
 const fixtures = new URL("./fixtures/", import.meta.url).pathname;
 const dir = () => mkdtempSync(join(tmpdir(), "command-"));
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 describe("a command, against what the Rust keeps of it", () => {
   it("passes, fails, runs not, and keeps the same tail as the Rust", async () => {

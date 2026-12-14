@@ -106,9 +106,29 @@ const layer = (
 /** What the asks of one step share: its decisions, by PR, and its memo. */
 const stepShared = () => ({
   current: new Map<number, string>(),
-  decided: new Map<string, unknown>(),
+  events: [] as Array<readonly [number, string, string]>,
+  rows: [] as Array<readonly [number, Effect.Effect<void, Store.StoreError>]>,
+  later: [] as Array<{
+    prs: ReadonlyArray<number>;
+    write: Effect.Effect<void, GitHubRateLimited, GitHub>;
+  }>,
 });
 type Shared = ReturnType<typeof stepShared>;
+
+/** The step `shared` committing: its rows, then what GitHub is shown, but of `dropped`. */
+const commitStep = (
+  shared: Shared,
+  hub: Hub,
+  options: { after?: boolean; dropped?: ReadonlyArray<number> } = {},
+) =>
+  Effect.gen(function* () {
+    for (const [, w] of shared.rows) yield* w;
+    if (options.after === false) return;
+    for (const { prs, write } of shared.later) {
+      if (prs.some((n) => options.dropped?.includes(n))) continue;
+      yield* write.pipe(Effect.provide(github(hub)));
+    }
+  });
 
 const ask = (
   g: ReviewGate["Service"],
@@ -121,18 +141,12 @@ const ask = (
     commit?: boolean;
     after?: boolean;
     dropped?: ReadonlyArray<number>;
+    /** The step this ask is one of, committed by `commitStep`; else its own, committed now. */
     decided?: Shared;
   } = {},
 ) =>
   Effect.gen(function* () {
     const shared = options.decided ?? stepShared();
-    let events: Array<readonly [number, string, string]> = [];
-    let rows: Array<readonly [number, Effect.Effect<void, Store.StoreError>]> = [];
-    let later: Array<{
-      prs: ReadonlyArray<number>;
-      key: string;
-      write: Effect.Effect<void, GitHubRateLimited, GitHub>;
-    }> = [];
     const held = yield* g
       .hold(
         SETTINGS,
@@ -143,32 +157,28 @@ const ask = (
           decide: (n, key) => {
             if (shared.current.get(n) === key) return false;
             shared.current.set(n, key);
-            rows = rows.filter(([m]) => m !== n);
-            events = events.filter(([m]) => m !== n);
-            later = later.filter((l) => !l.prs.includes(n));
+            shared.rows = shared.rows.filter(([m]) => m !== n);
+            shared.events = shared.events.filter(([m]) => m !== n);
+            shared.later = shared.later.filter((l) => !l.prs.includes(n));
             return true;
           },
-          record: (n, k, m) => void events.push([n, k, m]),
-          writeRows: (n, w) => void rows.push([n, w]),
-          afterCommit: (prs, key, write) => {
-            later = [...later.filter((l) => l.key !== key), { prs, key, write }];
+          record: (n, k, m) => void shared.events.push([n, k, m]),
+          writeRows: (n, w) => void shared.rows.push([n, w]),
+          afterCommit: (prs, write) => {
+            shared.later = [
+              ...shared.later.filter((l) => !l.prs.some((n) => prs.includes(n))),
+              { prs, write },
+            ];
           },
-          rowsPending: () => rows.length > 0,
-          decided: shared.decided,
         },
         layers,
       )
       .pipe(Effect.provide(github(hub)));
     /** What GitHub was shown before the step committed. */
     const before = [...writes];
-    if (options.commit === false) return { held, events, before };
-    for (const [, w] of rows) yield* w;
-    if (options.after !== false) {
-      for (const { prs, write } of later) {
-        if (prs.some((n) => options.dropped?.includes(n))) continue;
-        yield* write.pipe(Effect.provide(github(hub)));
-      }
-    }
+    const events = [...shared.events];
+    if (options.commit === false || options.decided !== undefined) return { held, events, before };
+    yield* commitStep(shared, hub, options);
     return { held, events, before };
   });
 
@@ -505,9 +515,9 @@ describe("what GitHub is shown, and when", () => {
     ),
   );
 
-  // Cut short after the commit, before GitHub was written: the row holds, and the next ask
-  // shows it at once, the rows being committed.
-  it.effect("showsAKeptApprovalAtTheNextAskWhenTheWriteWasCutShort", () =>
+  // Cut short after the commit, before GitHub was written: the row holds, and the next step
+  // shows it once it commits, as any other.
+  it.effect("showsAKeptApprovalWithTheNextStepWhenTheWriteWasCutShort", () =>
     run(
       Effect.gen(function* () {
         yield* approvedAt(1, "h1", Option.some("d1"));
@@ -515,8 +525,9 @@ describe("what GitHub is shown, and when", () => {
         const hub = { diffIds: { "main..h2": "d1" } };
         yield* ask(g, hub, [[1, "h2"]], [layer(1)], { after: false });
         expect(writes).toEqual([]);
-        const next = yield* ask(g, hub, [[1, "h2"]], [layer(1)], { commit: false });
-        expect(next.before).toEqual([["approve", 1, "h2", approveBody("h2")]]);
+        const next = yield* ask(g, hub, [[1, "h2"]], [layer(1)]);
+        expect(next.before).toEqual([]);
+        expect(writes).toEqual([["approve", 1, "h2", approveBody("h2")]]);
       }),
     ),
   );
@@ -612,6 +623,8 @@ describe("what GitHub is shown, and when", () => {
         const decided = stepShared();
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
+        expect(writes).toEqual([]);
+        yield* commitStep(decided, {});
         expect(writes).toEqual([["approve", 1, "h1", approveBody("h1")]]);
       }),
     ),
@@ -627,6 +640,7 @@ describe("what GitHub is shown, and when", () => {
         const decided = stepShared();
         yield* ask(g, {}, [[1, "h"]], [layer(1)], { decided });
         yield* ask(g, {}, [[2, "h"]], [layer(2)], { decided });
+        yield* commitStep(decided, {});
         expect(writes).toEqual([
           ["approve", 1, "h", approveBody("h")],
           ["approve", 2, "h", approveBody("h")],
@@ -635,8 +649,8 @@ describe("what GitHub is shown, and when", () => {
     ),
   );
 
-  // A PR seen at two heads in one step: each head it approved is shown.
-  it.effect("showsEachHeadOfAPrInOneStepItsApproval", () =>
+  // A PR seen at two heads in one step: GitHub is shown the last, the step's last word on it.
+  it.effect("showsTheLastHeadOfAPrInOneStepItsApproval", () =>
     run(
       Effect.gen(function* () {
         yield* approvedAt(1, "h1");
@@ -645,10 +659,8 @@ describe("what GitHub is shown, and when", () => {
         const decided = stepShared();
         yield* ask(g, {}, [[1, "h1"]], [layer(1)], { decided });
         yield* ask(g, {}, [[1, "h2"]], [layer(1)], { decided });
-        expect(writes).toEqual([
-          ["approve", 1, "h1", approveBody("h1")],
-          ["approve", 1, "h2", approveBody("h2")],
-        ]);
+        yield* commitStep(decided, {});
+        expect(writes).toEqual([["approve", 1, "h2", approveBody("h2")]]);
       }),
     ),
   );

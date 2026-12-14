@@ -242,7 +242,11 @@ describe("the review gate", () => {
       const calls: Array<string> = [];
       const stepsGitHub = GitHub.of({
         ...failingGitHub(held.installationId, "not the step's"),
-        diffId: () => Effect.sync(() => (calls.push("diffId"), Option.none())),
+        diffId: () =>
+          Effect.sync(() => {
+            calls.push("diffId");
+            return Option.none();
+          }),
       });
       const held1 = yield* Effect.result(
         (yield* ReviewGate)
@@ -256,8 +260,6 @@ describe("the review gate", () => {
               record: () => {},
               writeRows: (_, w) => void rows.push(w),
               afterCommit: () => {},
-              rowsPending: () => rows.length > 0,
-              decided: new Map(),
             },
             [],
           )

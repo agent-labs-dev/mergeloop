@@ -1,7 +1,7 @@
 // The review gate over the queue's own step (`Pending`): every ordered pair of the gate's decisions
 // for one PR, made in one step, commits the rows and events, and shows GitHub after the commit,
-// what the second decision alone does. A pass the first decision showed GitHub as it was asked,
-// from rows already committed, is made before the second is asked, and stays made.
+// what the second decision alone does. GitHub is shown nothing as the gate is asked: nothing of
+// the first decision reaches it.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
@@ -152,15 +152,23 @@ describe("one step's two decisions of the review gate for one PR", () => {
       const second = (HEADS[b] as readonly [string, string])[a === b ? 1 : 0];
       const both = yield* step([first, second]);
       const alone = yield* step([second]);
-      const firstAlone = yield* step([first]);
       expect(both.rows).toEqual(alone.rows);
       expect(both.events).toEqual(alone.events);
-      // GitHub: what the first showed as it was asked, made before the second was, then what the
-      // second alone shows.
-      // The same decision asked again stands, and shows GitHub nothing again.
-      const asked =
-        first === second ? [] : firstAlone.written.filter((w) => w.startsWith("asked:"));
-      expect(both.written).toEqual([...asked, ...alone.written]);
+      expect(both.written).toEqual(alone.written);
+      expect(both.written.filter((w) => w.startsWith("asked:"))).toEqual([]);
+    }),
+  );
+
+  // A decision, another, then the first again: the step's last word is the first, and GitHub is
+  // shown its pass, as of a step asked it once.
+  it.effect("commitsADecisionTheStepCameBackToAsOfOneAsk", () =>
+    Effect.gen(function* () {
+      const [a] = HEADS.approved as readonly [string, string];
+      const [s1] = HEADS.start as readonly [string, string];
+      const back = yield* step([a, s1, a]);
+      const once = yield* step([a]);
+      expect(back).toEqual(once);
+      expect(once.written).toEqual([`after:approve 1@${a}`]);
     }),
   );
 });

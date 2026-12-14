@@ -364,7 +364,8 @@ describe("stream, when the transcript is slow or cannot be written", () => {
     }, 1);
     const n = Cli.LINE_MAX + 10;
     const ended = await Cli.stream(
-      sh(`for i in 1 2 3 4; do head -c ${n} /dev/zero | tr '\\0' 'a'; echo; done`),
+      // Three: four would print past `OUTPUT_MAX`.
+      sh(`for i in 1 2 3; do head -c ${n} /dev/zero | tr '\\0' 'a'; echo; done`),
       "fake",
       120_000,
       slow,

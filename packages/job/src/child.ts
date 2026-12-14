@@ -82,6 +82,13 @@ export const leftSaid = (left: Left): string =>
 
 export const run = (o: Options): Promise<Ended> =>
   new Promise((resolve) => {
+    // A step already past its budget starts nothing.
+    const spent = Budget.past(o.budget);
+    if (spent !== undefined) {
+      const why = spent === "time" ? "timeout" : "output";
+      resolve({ _tag: "Cut", why, left: "none", read: 0, before: 0 });
+      return;
+    }
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(o.file, [...o.args], {
@@ -178,7 +185,21 @@ export const run = (o: Options): Promise<Ended> =>
     child.on("close", (code, signal) => {
       if (ending) return;
       ending = true;
-      void stop().then(() => finish({ _tag: "Exited", code, signal, left: left(false), read }));
+      // Checked after its last work: one that ran out of time as it exited is cut, not answered.
+      const spent = Budget.past(o.budget);
+      void stop().then(() =>
+        finish(
+          spent === undefined
+            ? { _tag: "Exited", code, signal, left: left(false), read }
+            : {
+                _tag: "Cut",
+                why: spent === "time" ? "timeout" : "output",
+                left: left(false),
+                read,
+                before: taken,
+              },
+        ),
+      );
     });
   });
 
@@ -193,19 +214,37 @@ export const lastBytes = (text: string, max: number): string => {
 };
 
 /**
- * The end of a stream, held as it comes, at most twice `max` bytes: its text is the last `max`
- * UTF-8 bytes of it decoded as the Rust's `String::from_utf8_lossy` does, with NUL as U+FFFD.
- * What is cut from its start never reaches them: it keeps more than `max` bytes, and none decodes
- * to fewer bytes than it was.
+ * The end of a stream, held as it comes: at most `max` + 4 bytes and the chunk that came last,
+ * each chunk costing its own length. Its text is the last `max` UTF-8 bytes of it decoded as the
+ * Rust's `String::from_utf8_lossy` does, with NUL as U+FFFD. What is cut from its start never
+ * reaches them: it keeps more than `max` bytes, and none decodes to fewer bytes than it was.
  */
+const EMPTY = Buffer.alloc(0);
+
 export const held = (max: number) => {
-  let bytes = Buffer.alloc(0);
+  const keep = max + 4;
+  let chunks: Array<Buffer> = [];
+  /** Where the chunks still held start. */
+  let first = 0;
+  let size = 0;
   return {
     add: (chunk: Buffer) => {
-      bytes = Buffer.concat([bytes, chunk]);
-      if (bytes.length > max * 2) bytes = bytes.subarray(bytes.length - max - 4);
+      // A chunk larger than what is kept is kept by its end, copied, so nothing holds the rest.
+      const c = chunk.length > keep ? Buffer.from(chunk.subarray(chunk.length - keep)) : chunk;
+      chunks.push(c);
+      size += c.length;
+      while (size - (chunks[first] as Buffer).length >= keep) {
+        size -= (chunks[first] as Buffer).length;
+        // Let go of at once: only its slot stays, until the slots are compacted.
+        chunks[first] = EMPTY;
+        first++;
+      }
+      if (first * 2 > chunks.length) {
+        chunks = chunks.slice(first);
+        first = 0;
+      }
     },
-    size: () => bytes.length,
-    text: () => lastBytes(keepable(bytes.toString("utf8")), max),
+    size: () => size,
+    text: () => lastBytes(keepable(Buffer.concat(chunks.slice(first), size).toString("utf8")), max),
   };
 };

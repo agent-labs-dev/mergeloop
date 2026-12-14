@@ -1,0 +1,161 @@
+// What `Child.held` keeps of a stream costs each chunk its own length, however many come: no copy
+// of what it holds per chunk. And a run on a budget already spent starts nothing.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "@effect/vitest";
+import * as Budget from "../src/budget.ts";
+import * as Child from "../src/child.ts";
+
+describe("held", () => {
+  it("takes 100 MiB in 1 KiB chunks at a 2 MiB hold in linear time, holding its bound", () => {
+    const max = 2 * 1024 * 1024;
+    const h = Child.held(max);
+    const chunk = Buffer.alloc(1024);
+    let peak = 0;
+    const t0 = performance.now();
+    for (let i = 0; i < 100_000; i++) {
+      chunk.fill(97 + (i % 26));
+      h.add(Buffer.from(chunk));
+      peak = Math.max(peak, h.size());
+    }
+    const ms = performance.now() - t0;
+    expect(ms).toBeLessThan(2_000);
+    expect(peak).toBeLessThanOrEqual(max + 4 + chunk.length);
+    const text = h.text();
+    expect(Buffer.byteLength(text)).toBe(max);
+    // The last chunk is the last 1 KiB.
+    expect(text.slice(-1024)).toBe(String.fromCharCode(97 + (99_999 % 26)).repeat(1024));
+  }, 10_000);
+
+  // As many chunks as it holds, and 1024 more it lets go of: before any compaction of its slots.
+  for (const chunk of [1024, 64 * 1024])
+    it(`lets go at once of what it no longer holds, in ${chunk / 1024} KiB chunks through a 2 MiB hold`, () => {
+      const child = new URL("../src/child.ts", import.meta.url).pathname;
+      const out = execFileSync(
+        process.execPath,
+        [
+          "--expose-gc",
+          "--input-type=module",
+          "-e",
+          `import * as Child from ${JSON.stringify(child)};
+           const h = Child.held(2 * 1024 * 1024);
+           for (let i = 0; i < ${(2 * 1024 * 1024) / chunk + 1 + 1024}; i++) h.add(Buffer.alloc(${chunk}, 97));
+           // Freed memory is given back once a tick has passed; what it holds stays held.
+           for (let k = 0; k < 2; k++) {
+             globalThis.gc();
+             await new Promise((done) => setTimeout(done, 50));
+           }
+           console.log(process.memoryUsage().arrayBuffers, h.size());`,
+        ],
+        { encoding: "utf8" },
+      );
+      const [retained, size] = out.trim().split(" ").map(Number) as [number, number];
+      expect(size).toBeGreaterThan(2 * 1024 * 1024);
+      expect(retained).toBeLessThan(size + 8 * 1024 * 1024);
+    }, 60_000);
+
+  /** Runs `body` with `h`, a hold of `max`, in a Node of its own: its memory, settled, and `h`'s size. */
+  const settled = (max: number, body: string) => {
+    const child = new URL("../src/child.ts", import.meta.url).pathname;
+    const out = execFileSync(
+      process.execPath,
+      [
+        "--expose-gc",
+        "--input-type=module",
+        "-e",
+        `import * as Child from ${JSON.stringify(child)};
+         const h = Child.held(${max});
+         ${body}
+         for (let k = 0; k < 2; k++) {
+           globalThis.gc();
+           await new Promise((done) => setTimeout(done, 50));
+         }
+         const m = process.memoryUsage();
+         console.log(m.arrayBuffers, m.heapUsed, h.size());`,
+      ],
+      { encoding: "utf8" },
+    );
+    const [buffers, heap, size] = out.trim().split(" ").map(Number) as [number, number, number];
+    return { buffers, heap, size };
+  };
+
+  it("lets go of a large chunk at once, though many small ones came after it", () => {
+    const max = 2 * 1024 * 1024;
+    const { buffers, size } = settled(
+      max,
+      `h.add(Buffer.alloc(${max + 4}, 97));
+       const one = Buffer.alloc(1, 98);
+       for (let i = 0; i < ${max + 4}; i++) h.add(one);`,
+    );
+    expect(size).toBe(max + 4);
+    expect(buffers).toBeLessThan(1024 * 1024);
+  }, 60_000);
+
+  it("keeps few slots for what it let go of: 8M one-byte chunks through a 1 KiB hold", () => {
+    const base = settled(1024, "").heap;
+    const { heap } = settled(
+      1024,
+      "const one = Buffer.alloc(1, 98); for (let i = 0; i < 8_000_000; i++) h.add(one);",
+    );
+    // Its 1028 live slots, and as many let go of at most: never the 64 MB of 8M slots.
+    expect(heap - base).toBeLessThan(4 * 1024 * 1024);
+  }, 60_000);
+
+  it("keeps a chunk larger than its hold only by its end", () => {
+    const h = Child.held(8);
+    h.add(Buffer.from("0123456789abcdefghij"));
+    expect(h.size()).toBeLessThanOrEqual(8 + 4);
+    expect(h.text()).toBe("cdefghij");
+    h.add(Buffer.from("XY"));
+    expect(h.text()).toBe("efghijXY");
+  });
+});
+
+describe("run", () => {
+  for (const [bound, budget] of [
+    ["time", Budget.of("sh", { bytes: 1024, entries: 0, ms: 1_000 }, performance.now() - 2_000)],
+    ["bytes", { ...Budget.of("sh", { bytes: 1024, entries: 0, ms: 60_000 }), bytes: 1025 }],
+  ] as const)
+    it(`starts nothing on a budget already past its ${bound}`, async () => {
+      const d = mkdtempSync(join(tmpdir(), "child-spent-"));
+      const ended = await Child.run({
+        file: "sh",
+        args: ["-c", "touch started"],
+        cwd: d,
+        env: { PATH: process.env.PATH ?? "" },
+        budget,
+        stdout: () => undefined,
+        stderr: () => undefined,
+      });
+      expect(ended).toEqual({
+        _tag: "Cut",
+        why: bound === "time" ? "timeout" : "output",
+        left: "none",
+        read: 0,
+        before: 0,
+      });
+      await new Promise((done) => setTimeout(done, 200));
+      expect(existsSync(join(d, "started"))).toBe(false);
+    });
+
+  it("answers no exit once past its budget: one that ran out as it exited is cut", async () => {
+    // Its time is up by the time it has exited, though its timer has not fired: read twice as it
+    // starts, it is then past.
+    const budget = Budget.of("sh", { bytes: 1024, entries: 0, ms: 60_000 });
+    let reads = 0;
+    const until = budget.until;
+    Object.defineProperty(budget, "until", { get: () => (reads++ < 2 ? until : 0) });
+    const ended = await Child.run({
+      file: "sh",
+      args: ["-c", "exit 0"],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? "" },
+      budget,
+      stdout: () => undefined,
+      stderr: () => undefined,
+    });
+    expect(ended).toMatchObject({ _tag: "Cut", why: "timeout" });
+  });
+});

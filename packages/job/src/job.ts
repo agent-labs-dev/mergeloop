@@ -208,7 +208,8 @@ export const verify = async (
     event(events, "verify", cmd);
     const ran = await Command.run(dir, cmd, timeoutMs);
     // Said in its log only: the result stays the Rust's.
-    if (ran.left !== "none") console.error(`verify: \`${cmd}\`${Child.leftSaid(ran.left)}`);
+    const left = Child.leftSaid(ran.left);
+    if (left !== "") console.error(`verify: \`${cmd}\`${left}`);
     if (ran.timedOut) throw new Error(`\`${cmd}\` timed out`);
     if (!ran.passed)
       throw new Error(`\`${cmd}\` failed after ${what}:\n\`\`\`\n${ran.tail}\n\`\`\``);

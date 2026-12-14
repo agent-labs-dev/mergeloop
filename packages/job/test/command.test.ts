@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "@effect/vitest";
 import * as Group from "../src/agent/group.ts";
+import * as Child from "../src/child.ts";
 import * as Command from "../src/command.ts";
 import * as Job from "../src/job.ts";
 import { escaped, escapes } from "./escapes.ts";
@@ -206,5 +207,15 @@ describe("the verify commands, after the agent's work", () => {
   it("passes with none, or all passing", async () => {
     await expect(Job.verify(spec([]), dir(), "x", [])).resolves.toBeUndefined();
     await expect(Job.verify(spec(["true", "exit 0"]), dir(), "x", [])).resolves.toBeUndefined();
+  });
+});
+
+describe("what a command left running", () => {
+  it("is said for a group that did not stop, as for output something still held; nothing else", () => {
+    expect(Child.leftSaid("none")).toBe("");
+    expect(Child.leftSaid("held")).toBe(
+      "; something it started still held its output, and is left running",
+    );
+    expect(Child.leftSaid("group")).toBe("; its process group did not stop, and is left running");
   });
 });

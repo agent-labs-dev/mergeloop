@@ -82,7 +82,6 @@ const fakeStep = () => {
       void events.push({ pr: n, kind, message }),
     writeRows: (n: PrNumber, write: Effect.Effect<void, Store.StoreError>) =>
       void rows.push({ pr: n, write }),
-    decided: new Map<string, unknown>(),
   };
   return {
     step,
@@ -759,9 +758,9 @@ describe("the review gate", () => {
     ),
   );
 
-  // Two asks of one PR in one step: the second sees what the first decided, and neither its
-  // event nor its row is made twice.
-  it.effect("decidesAPrOnceInOneStep", () => {
+  // Two asks of one PR in one step, all they read the same: the second's decision is the first's,
+  // and neither its event nor its row is made twice. Each reads again: what it read is its key.
+  it.effect("decidesAPrOnceInOneStepWhileAllItReadsStands", () => {
     const calls: Array<string> = [];
     return run(
       { diffIds: { "main..h2": "d1" }, calls },
@@ -773,7 +772,7 @@ describe("the review gate", () => {
         expect(first.hold).toEqual(Option.none());
         expect(second.hold).toEqual(Option.none());
         expect([first.writes, second.writes]).toEqual([1, 0]);
-        expect(calls.filter((c) => c === "diffId")).toHaveLength(1);
+        expect(calls.filter((c) => c === "diffId")).toHaveLength(2);
       }),
     );
   });
@@ -1033,6 +1032,65 @@ describe("the review gate", () => {
         const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
         expect([latest.headSha, latest.status]).toEqual(["h2", "approved"]);
         expect(events.filter((e) => e.pr === 2).map((e) => e.kind)).toEqual(["review-carried"]);
+      }),
+    ),
+  );
+
+  // A thread opened between two asks of one step, on a head whose review the author resolved: the
+  // second ask reads one unresolved, which the first did not, so it decides again; the step
+  // commits no approval of the first, and its event is gone. F6-519-1.
+  it.effect("decidesAgainWhenAThreadOpensBetweenTwoAsksOfAStep", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const fs = fakeStep();
+        const ask = (unresolved: number) =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: { ...on, require_resolved: false },
+            stacked: false,
+            heads: [[pr(1), "h1", unresolved]],
+            now: NOW,
+            step: fs.step,
+          });
+        expect((yield* ask(0)).hold).toEqual(Option.none());
+        expect((yield* ask(1)).hold).toEqual(Option.some({ kind: "review_changes" }));
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(latest.status).toBe("changes");
+        expect(events.map((e) => e.kind)).toEqual([]);
+      }),
+    ),
+  );
+
+  // The other way: a thread unresolved at the first ask, resolved at the second. The second
+  // decides again, and the step commits the approval of the resolution.
+  it.effect("decidesAgainWhenAThreadIsResolvedBetweenTwoAsksOfAStep", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const fs = fakeStep();
+        const ask = (unresolved: number) =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: { ...on, require_resolved: false },
+            stacked: false,
+            heads: [[pr(1), "h1", unresolved]],
+            now: NOW,
+            step: fs.step,
+          });
+        expect((yield* ask(1)).hold).toEqual(Option.some({ kind: "review_changes" }));
+        expect((yield* ask(0)).hold).toEqual(Option.none());
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(latest.status).toBe("approved");
+        expect(events.map((e) => e.kind)).toEqual(["review-resolved"]);
       }),
     ),
   );

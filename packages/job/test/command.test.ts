@@ -95,12 +95,22 @@ describe("a command", () => {
       passed: false,
       timedOut: false,
       notRun: false,
-      tail: "`yes; touch never` printed more than 1048576 bytes",
+      tail: "`yes; touch never` printed more than 1 MiB",
       left: "none",
     });
     expect(performance.now() - started).toBeLessThan(5_000);
     // Far more than any command's suite prints, and more than the 200 MiB above.
     expect(Command.VERIFY_OUTPUT_MAX).toBe(1024 * 1024 * 1024);
+    // Said in the unit it is a whole number of, as its owner reads it.
+    expect([1 << 30, 1 << 20, 1 << 10, 1000, 3 << 20, 1536, 0].map(Command.size)).toEqual([
+      "1 GiB",
+      "1 MiB",
+      "1 KiB",
+      "1000 bytes",
+      "3 MiB",
+      "1536 bytes",
+      "0 bytes",
+    ]);
   });
 
   it("is cut off at its timeout, with what it started, and says so", async () => {

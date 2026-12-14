@@ -1,18 +1,20 @@
 // A verify command, run from the repository's root: `job.rs`'s `run_command`. It runs under `sh`,
 // in a process group of its own that is stopped once it ends, so nothing it started writes into
-// the next command's tree; one that runs past its timeout did not pass, and is answered at its
-// timeout whatever it started (`child.ts`). What it printed is kept as its tail: the last lines
-// of its output and then its errors, at most `TAIL_BYTES` of them, with NUL and what is not
-// UTF-8 as U+FFFD.
+// the next command's tree. It is a step with a budget (`budget.ts`): its timeout, and the bytes it
+// may print; one that runs past either did not pass, and is answered then whatever it started
+// (`child.ts`). What it printed is kept as its tail: the last lines of its output and then its
+// errors, at most `TAIL_BYTES` of them, with NUL and what is not UTF-8 as U+FFFD.
 //
 // Differs from the Rust on purpose: only the end of each stream is held as it comes, which is all
-// the tail can need, however much the command prints; it inherits only the job program's
-// allowlisted environment; and a result says what the command left running.
+// the tail can need; a command that prints past `VERIFY_OUTPUT_MAX` fails; it inherits only the
+// job program's allowlisted environment; and a result says what the command left running.
 import { inherited } from "./agent/cli.ts";
 import * as Budget from "./budget.ts";
 import * as Child from "./child.ts";
 
 export const VERIFY_TIMEOUT_MS = 600_000;
+/** The most a verify command may print, on stdout and stderr together: past it, it fails. */
+export const VERIFY_OUTPUT_MAX = 1024 * 1024 * 1024;
 /** How much of the end of what a command printed a failure keeps: its last lines, and at most
  * this many bytes of them, as a line may be long. */
 export const TAIL_LINES = 20;
@@ -47,6 +49,7 @@ export const run = async (
   dir: string,
   cmd: string,
   timeoutMs = VERIFY_TIMEOUT_MS,
+  outputMax = VERIFY_OUTPUT_MAX,
 ): Promise<Ran> => {
   const out = Child.held(HELD);
   const err = Child.held(HELD);
@@ -55,7 +58,7 @@ export const run = async (
     args: ["-c", cmd],
     cwd: dir,
     env: inherited(process.env),
-    budget: Budget.of(cmd, { bytes: Number.MAX_SAFE_INTEGER, entries: 0, ms: timeoutMs }),
+    budget: Budget.of(cmd, { bytes: outputMax, entries: 0, ms: timeoutMs }),
     stdout: (chunk) => out.add(chunk),
     stderr: (chunk) => err.add(chunk),
   });
@@ -63,9 +66,12 @@ export const run = async (
   if (ended._tag === "Cut")
     return {
       passed: false,
-      timedOut: true,
+      timedOut: ended.why === "timeout",
       notRun: false,
-      tail: `\`${cmd}\` timed out after ${timeoutMs / 1_000}s`,
+      tail:
+        ended.why === "timeout"
+          ? `\`${cmd}\` timed out after ${timeoutMs / 1_000}s`
+          : `\`${cmd}\` printed more than ${outputMax} bytes`,
       left: ended.left,
     };
   return {

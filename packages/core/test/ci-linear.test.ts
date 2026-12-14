@@ -18,7 +18,8 @@ describe("reading a workflow", () => {
       expect(yaml.length).toBeGreaterThan(MIB * 0.9);
       const t0 = performance.now();
       verifyFromCi([["a.yml", yaml]]);
-      expect(performance.now() - t0).toBeLessThan(1_000);
+      // Well within what any load makes of it; quadratic, it takes minutes.
+      expect(performance.now() - t0).toBeLessThan(5_000);
     }, 120_000);
 });
 

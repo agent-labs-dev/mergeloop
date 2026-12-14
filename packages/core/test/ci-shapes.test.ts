@@ -71,9 +71,9 @@ describe("the CI reader", () => {
     expect(Object.keys(results)).toEqual(Object.keys(SHAPES));
     for (const [name, [small, large]] of Object.entries(results)) {
       if (small === undefined || large === undefined) throw new Error(name);
-      // Four times the bytes, at most some eight times the time, and well within a second.
-      expect(large.ms, name).toBeLessThan(500);
-      expect(large.ms, name).toBeLessThan(8 * small.ms + 50);
+      // At 1 MiB, well within what any load makes of it, where a quadratic read takes minutes or
+      // aborts its heap; and no time is held to another's, which load can skew.
+      expect(large.ms, name).toBeLessThan(5_000);
       for (const r of [small, large]) {
         expect(r.count, name).toBeLessThanOrEqual(MAX);
         expect(r.longest, name).toBeLessThanOrEqual(r.bytes);

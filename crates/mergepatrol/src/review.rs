@@ -35,10 +35,15 @@ const REVIEWS_AT_ONCE: usize = 4;
 /// How often to look for work a wake-up missed: a question asked on another instance.
 const POLL: Duration = Duration::from_secs(5);
 /// A run taken this long ago lost its worker, as to a panic: it runs again. A restart needs no
-/// such wait: the next worker lets go of everything at the start of `run`.
-const STALE: Duration = Duration::from_secs(45 * 60);
+/// such wait: the next worker lets go of everything at the start of `run`. Longer than the job's
+/// own limit (`JOB_TIMEOUT`), or a review still at work would run twice.
+const STALE: Duration = Duration::from_secs(90 * 60);
 /// How many runs may fail on errors outside the PR before a human reviews it instead.
 const ATTEMPTS: u32 = 3;
+/// The review agent's time, and again its finding panels': longer than a conflict resolver's, as
+/// it reads the whole PR in a repo it may have to search, where 15 minutes ran out on PRs of a few
+/// files.
+pub(crate) const REVIEW_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The most files a PR may change for the agent to review it. One reviewer reads every changed
 /// file and the code it needs around each within its turns, and past this many its turns or
@@ -323,12 +328,17 @@ impl std::fmt::Display for Reached {
 
 impl std::error::Error for Reached {}
 
-/// What the last review of an earlier head reached, when it reached a limit on `budget`: this
+/// What the last review of an earlier head reached, when it went over its turns on `budget`: this
 /// head runs on the same budget, so it fails as that one did without running. A new head does
-/// not start the attempts over.
+/// not start the attempts over. Running out of time does not carry: how long a run takes depends
+/// on the provider's speed and the path the agent took, not only on the PR, so a new head gets a
+/// run of its own, while the head that ran out is still not run again.
 fn carried(earlier: &[ReviewRecord], budget: &Budget) -> Option<Spent> {
     let last = earlier.first()?;
-    let ran_out = last.ran_out.as_ref().filter(|r| r.budget == *budget)?;
+    let ran_out = last
+        .ran_out
+        .as_ref()
+        .filter(|r| r.limit == Limit::Turns && r.budget == *budget)?;
     Some(Spent {
         why: format!(
             "{ran_out}, on {}; this head runs on the same budget",
@@ -541,6 +551,7 @@ impl Reviewing<'_> {
         };
         let (mut spec, granted) = job_spec(ctx, gh, key, pr, settings, commits, task).await?;
         spec.base_ref = below(pr);
+        spec.resolver.timeout_secs = REVIEW_TIMEOUT.as_secs();
         if granted.is_none() {
             bail!(
                 "{NO_KEY} in the workspace's settings for {}: the agent cannot review.",
@@ -1490,6 +1501,13 @@ mod tests {
             ..budget.clone()
         };
         assert!(carried(std::slice::from_ref(&last), &elsewhere).is_none());
+        // Running out of time on that budget does not carry: the next head runs.
+        let mut timed_out = last.clone();
+        timed_out.ran_out = Some(RanOut {
+            limit: Limit::Time,
+            budget: budget.clone(),
+        });
+        assert!(carried(std::slice::from_ref(&timed_out), &budget).is_none());
         // Only the newest earlier review counts: a later one that ran, ran on its own.
         let ran = review(2, false, None);
         assert!(carried(&[ran, last.clone()], &budget).is_none());

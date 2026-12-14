@@ -29,8 +29,9 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{Config, ExecutorConfig};
 use crate::queue::Ctx;
 
-/// Longer than the resolver's and the verify commands' own limits.
-const JOB_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+/// Longer than the agents' and the verify commands' own limits: a review's run and its finding
+/// panels take up to `REVIEW_TIMEOUT` each.
+const JOB_TIMEOUT: Duration = Duration::from_secs(80 * 60);
 
 #[tokio::main]
 async fn main() -> Result<()> {

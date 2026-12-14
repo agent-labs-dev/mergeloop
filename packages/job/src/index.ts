@@ -2,6 +2,7 @@ export * as Claude from "./agent/claude.ts";
 export * as Cli from "./agent/cli.ts";
 export * as Codex from "./agent/codex.ts";
 export * as Group from "./agent/group.ts";
+export * as Git from "./git/git.ts";
 export * as GitRun from "./git/run.ts";
 export * as Handed from "./handed.ts";
 export * as Markers from "./markers.ts";

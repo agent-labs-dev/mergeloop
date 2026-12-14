@@ -9,6 +9,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as Cli from "../../src/agent/cli.ts";
 import * as Group from "../../src/agent/group.ts";
+import { fixed } from "../../src/git/arg.ts";
 import * as Git from "../../src/git/run.ts";
 
 const PATH = process.env.PATH ?? "";
@@ -93,7 +94,7 @@ describe("how a command ended, for every status and every signal", () => {
       const env = { PATH: `${bin}:${PATH}`, HOME: bin };
       const want = truth(script);
       for (const exitIsAnswer of [false, true]) {
-        const got = await Git.run({ cwd: tmpdir(), args: ["status"], exitIsAnswer }, env).then(
+        const got = await Git.run({ cwd: tmpdir(), args: fixed("status"), exitIsAnswer }, env).then(
           (r) => ({ answer: r.code }),
           (e: Git.GitFailed) => ({ reason: e.reason, code: e.code }),
         );

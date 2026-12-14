@@ -1,0 +1,181 @@
+[
+  {
+    "name": "a clean rebase, and its bundle",
+    "repo": "linear",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["changedFiles", "origin/main", "origin/pr"],
+      ["rebase", "origin/main"],
+      ["isDirty"],
+      ["state", "origin/main"],
+      ["bundle", "HEAD", "origin/main"]
+    ]
+  },
+  {
+    "name": "a rebase stops at a conflict, is resolved, and goes on",
+    "repo": "conflict",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "origin/main"],
+      ["write", "notes.txt", "changed while it stopped\n"],
+      ["unmerged"],
+      ["write", "notes.txt", "notes\n"],
+      ["write", "shared.txt", "a\nfrom main\nfrom the pr\nc\n"],
+      ["continue", "Resolved-by: MergeLoop, claude-code"],
+      ["commitMessage", "HEAD~1"],
+      ["commitMessage", "HEAD"],
+      ["state", "origin/main"]
+    ]
+  },
+  {
+    "name": "a resolution that leaves nothing drops the commit",
+    "repo": "conflict",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "origin/main"],
+      ["write", "shared.txt", "a\nfrom main\nc\n"],
+      ["continue", "Resolved-by: MergeLoop, claude-code"],
+      ["state", "origin/main"]
+    ]
+  },
+  {
+    "name": "a rebase that conflicts, aborted",
+    "repo": "conflict",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "origin/main"],
+      ["abort"],
+      ["revParse", "HEAD"],
+      ["unmerged"],
+      ["isDirty"]
+    ]
+  },
+  {
+    "name": "a branch that merges its base merges it again, cleanly",
+    "repo": "merged",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["hasMerges", "origin/main", "origin/pr"],
+      ["mergesCleanly", "origin/main", "origin/pr"],
+      ["merge", "origin/main", "Merge main into pr\n\nUpdated-by: MergeLoop"],
+      ["commitMessage", "HEAD"],
+      ["state", "origin/pr"]
+    ]
+  },
+  {
+    "name": "a merge that conflicts, resolved and committed",
+    "repo": "conflict",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["hasMerges", "origin/main", "origin/pr"],
+      ["mergesCleanly", "origin/main", "origin/pr"],
+      ["merge", "origin/main", "Merge main into pr\n\nUpdated-by: MergeLoop"],
+      ["write", "shared.txt", "a\nfrom main\nfrom the pr\nc\n"],
+      [
+        "commitMerge",
+        "Merge main into pr\n\nUpdated-by: MergeLoop\nResolved-by: MergeLoop, codex",
+        "Resolved-by: MergeLoop, codex"
+      ],
+      ["commitMessage", "HEAD"],
+      ["state", "origin/pr"]
+    ]
+  },
+  {
+    "name": "a stack layer replays only its own commits onto the layer below",
+    "repo": "stack",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "origin/layer2", "origin/layer"],
+      ["changedFiles", "origin/layer2", "HEAD"],
+      ["mergeBase", "origin/main", "HEAD"],
+      ["isAncestor", "origin/layer2", "HEAD"],
+      ["isAncestor", "origin/layer", "HEAD"],
+      ["state", "origin/layer2"]
+    ]
+  },
+  {
+    "name": "a change already on the trunk leaves nothing",
+    "repo": "upstream",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "origin/main"],
+      ["revParse", "HEAD^{tree}"],
+      ["revParse", "origin/main^{tree}"],
+      ["state", "origin/main"]
+    ]
+  },
+  {
+    "name": "a fetch into a fresh repository, and files left untracked",
+    "repo": "linear",
+    "steps": [
+      [
+        "fetchFresh",
+        "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/pr:refs/mergepatrol/head"
+      ],
+      ["revParse", "refs/mergepatrol/head"],
+      ["revParse", "refs/remotes/origin/main"],
+      ["checkout", "refs/mergepatrol/head"],
+      ["write", "new.txt", "new\n"],
+      ["write", "a \"quoted\" name\twith a tab.txt", "odd\n"],
+      ["untracked"],
+      ["isDirty"],
+      ["revParse", "no-such-ref"]
+    ]
+  },
+  {
+    "name": "a merge of a base the head is behind is still a merge commit",
+    "repo": "linear",
+    "steps": [
+      ["checkout", "origin/main~1"],
+      ["merge", "origin/main", "Merge main\n\nUpdated-by: MergeLoop"],
+      ["state", "origin/main~1"]
+    ]
+  },
+  {
+    "name": "what fails without a conflict, and what is not there",
+    "repo": "linear",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["rebase", "no-such-ref"],
+      ["isAncestor", "no-such-ref", "HEAD"],
+      ["write", ".gitignore", "*.log\n"],
+      ["write", "x.log", "ignored\n"],
+      ["untracked"],
+      ["isDirty"]
+    ]
+  },
+  {
+    "name": "a merge that conflicts, resolved, gets its trailer",
+    "repo": "conflict",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["merge", "origin/main", "Merge main into pr\n\nUpdated-by: MergeLoop"],
+      ["write", "shared.txt", "both\n"],
+      [
+        "commitMerge",
+        "Merge main into pr\n\nUpdated-by: MergeLoop",
+        "Resolved-by: MergeLoop, claude-code"
+      ],
+      ["commitMessage", "HEAD"]
+    ]
+  },
+  {
+    "name": "a name and a message that are not UTF-8",
+    "repo": "bytes",
+    "steps": [
+      ["changedFiles", "origin/main", "origin/pr~1"],
+      ["changedFiles", "origin/main", "origin/pr"],
+      ["commitMessage", "origin/pr~1"],
+      ["commitMessage", "origin/pr"]
+    ]
+  },
+  {
+    "name": "a merge-tree that git cannot run fails, where git says no merge is possible",
+    "repo": "linear",
+    "steps": [
+      ["mergesCleanly", "origin/main", "nothing-here"],
+      ["mergesCleanly", "origin/main", "HEAD@{99}"]
+    ]
+  }
+]

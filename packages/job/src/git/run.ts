@@ -15,6 +15,7 @@ import { Str } from "@mergeloop/core";
 import { inherited } from "../agent/cli.ts";
 import * as Budget from "../budget.ts";
 import * as Child from "../child.ts";
+import type { Arg } from "./arg.ts";
 
 /** MergeLoop, as the committer of every commit the job makes. */
 export const COMMITTER = {
@@ -31,13 +32,16 @@ export const STDERR_KEPT = 4_000;
 
 export interface Run {
   readonly cwd: string;
-  readonly args: ReadonlyArray<string>;
+  /** Each from `arg.ts`: a literal of the code's own, or a value its guard let through. */
+  readonly args: ReadonlyArray<Arg>;
   /** What git reads on stdin: nothing, unless given. */
   readonly input?: string | Uint8Array;
   /** Added to its environment, after the rest. */
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
   readonly outputMax?: number;
+  /** What a failure calls it, as the Rust's does: `git` and its arguments, unless named. */
+  readonly what?: string;
   /** Its exit status is an answer the caller reads, not a failure. */
   readonly exitIsAnswer?: boolean;
 }
@@ -49,7 +53,7 @@ export interface Ran {
   readonly stderr: string;
 }
 
-export type Reason = "exit" | "timeout" | "output" | "spawn" | "signal";
+export type Reason = "exit" | "timeout" | "output" | "spawn" | "signal" | "argument";
 
 /** A git that failed: why, and git's own message, cut and keepable. */
 export class GitFailed extends Error {
@@ -59,15 +63,16 @@ export class GitFailed extends Error {
   readonly stderr: string;
   /** What it left running once it was cut off or ended. */
   readonly left: Child.Left;
+  /** `message` whole, as the Rust's error reads, and what it left running after it. */
   constructor(
     command: string,
     reason: Reason,
     code: number | null,
     stderr: string,
-    said: string,
+    message: string,
     left: Child.Left = "none",
   ) {
-    super(`${command}: ${said}${Child.leftSaid(left)}`);
+    super(`${message}${Child.leftSaid(left)}`);
     this.command = command;
     this.reason = reason;
     this.code = code;
@@ -81,7 +86,7 @@ export const run = async (
   r: Run,
   parent: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<Ran> => {
-  const command = `git ${r.args.join(" ")}`;
+  const command = r.what ?? `git ${r.args.join(" ")}`;
   const timeoutMs = r.timeoutMs ?? TIMEOUT_MS;
   const outputMax = r.outputMax ?? OUTPUT_MAX;
   const out: Array<Buffer> = [];
@@ -102,7 +107,8 @@ export const run = async (
     stdout: (chunk) => out.push(chunk),
     stderr: (chunk) => err.add(chunk),
   });
-  if (ended._tag === "Unstarted") throw new GitFailed(command, "spawn", null, "", ended.message);
+  if (ended._tag === "Unstarted")
+    throw new GitFailed(command, "spawn", null, "", `${command}: spawn: ${ended.message}`);
   const stderr = err.text();
   if (ended._tag === "Cut")
     throw ended.why === "timeout"
@@ -111,7 +117,7 @@ export const run = async (
           "timeout",
           null,
           stderr,
-          `no result after ${timeoutMs / 1_000}s`,
+          `${command}: no result after ${timeoutMs / 1_000}s`,
           ended.left,
         )
       : new GitFailed(
@@ -119,12 +125,26 @@ export const run = async (
           "output",
           null,
           stderr,
-          `said more than ${outputMax} bytes`,
+          `${command}: said more than ${outputMax} bytes`,
           ended.left,
         );
   if (ended.signal !== null)
-    throw new GitFailed(command, "signal", null, stderr, `killed by ${ended.signal}`, ended.left);
+    throw new GitFailed(
+      command,
+      "signal",
+      null,
+      stderr,
+      `${command}: killed by ${ended.signal}`,
+      ended.left,
+    );
   if (ended.code !== 0 && r.exitIsAnswer !== true)
-    throw new GitFailed(command, "exit", ended.code, stderr, Str.trim(stderr), ended.left);
+    throw new GitFailed(
+      command,
+      "exit",
+      ended.code,
+      stderr,
+      `${command}: ${Str.trim(stderr)}`,
+      ended.left,
+    );
   return { code: ended.code ?? 0, stdout: Buffer.concat(out), stderr };
 };

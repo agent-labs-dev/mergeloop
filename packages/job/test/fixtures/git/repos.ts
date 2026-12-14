@@ -1,0 +1,132 @@
+// Writes the repositories the git fixtures run on, each as a bundle of all its branches
+// (`repos/<name>.bundle`), and `repos.json`, the commit each branch is at. Every commit has a
+// fixed author, committer and time, so the same script makes the same commits. Run by
+// `../regenerate.sh`.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const here = new URL(".", import.meta.url).pathname;
+let clock = 1_700_000_000;
+
+const make = (
+  name: string,
+  build: (
+    git: (...args: Array<string>) => string,
+    write: (f: string, s: string) => void,
+    sh: (script: string) => string,
+  ) => void,
+) => {
+  const dir = mkdtempSync(join(tmpdir(), `repo-${name}-`));
+  const env = () => {
+    clock += 60;
+    return {
+      PATH: process.env.PATH,
+      HOME: dir,
+      CLOCK: `${clock}`,
+      GIT_AUTHOR_NAME: "Ada",
+      GIT_AUTHOR_EMAIL: "ada@example.com",
+      GIT_COMMITTER_NAME: "Ada",
+      GIT_COMMITTER_EMAIL: "ada@example.com",
+      GIT_AUTHOR_DATE: `${clock} +0000`,
+      GIT_COMMITTER_DATE: `${clock} +0000`,
+    };
+  };
+  const git = (...args: Array<string>) =>
+    execFileSync("git", args, { cwd: dir, env: env() }).toString().trim();
+  /** A shell script, for bytes an argument of `git` cannot carry. */
+  const sh = (script: string) =>
+    execFileSync("sh", ["-c", script], { cwd: dir, env: env() }).toString().trim();
+  const write = (file: string, content: string) => writeFileSync(join(dir, file), content);
+  git("init", "-q", "-b", "main");
+  build(git, write, sh);
+  const heads = git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads");
+  git("bundle", "create", "-q", join(here, "repos", `${name}.bundle`), "--all");
+  rmSync(dir, { recursive: true, force: true });
+  return Object.fromEntries(heads.split("\n").map((l) => l.split(" ") as [string, string]));
+};
+
+const commit = (
+  git: (...a: Array<string>) => string,
+  write: (f: string, s: string) => void,
+  file: string,
+  content: string,
+  message = `change ${file}`,
+) => {
+  write(file, content);
+  git("add", file);
+  git("commit", "-q", "-m", message);
+};
+
+mkdirSync(join(here, "repos"), { recursive: true });
+const repos = {
+  // The PR changes its own files; the trunk changes another: a clean rebase.
+  linear: make("linear", (git, write) => {
+    commit(git, write, "shared.txt", "1\n2\n3\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "pr.txt", "from the pr\n");
+    commit(git, write, "pr2.txt", "more from the pr\n", "add pr2.txt\n\nWith a body.");
+    git("mv", "shared.txt", "renamed.txt");
+    git("commit", "-q", "-m", "rename shared.txt");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "from main\n");
+  }),
+  // The PR's first commit and the trunk change the same line; its second does not conflict.
+  conflict: make("conflict", (git, write) => {
+    commit(git, write, "notes.txt", "notes\n");
+    commit(git, write, "shared.txt", "a\nb\nc\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "shared.txt", "a\nfrom the pr\nc\n", "change b in the pr");
+    commit(git, write, "other.txt", "other\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "shared.txt", "a\nfrom main\nc\n", "change b on main");
+  }),
+  // The PR keeps up by merging the trunk in; the trunk then moves again.
+  merged: make("merged", (git, write) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "pr.txt", "pr\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "trunk\n");
+    git("checkout", "-q", "pr");
+    git("merge", "-q", "--no-ff", "-m", "Merge main into pr", "main");
+    commit(git, write, "pr.txt", "pr, again\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk2.txt", "trunk again\n");
+  }),
+  // A PR on a layer below it; the layer is replaced by one rebased onto the moved trunk.
+  stack: make("stack", (git, write) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "layer");
+    commit(git, write, "layer.txt", "layer\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "pr.txt", "pr\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "trunk.txt", "trunk\n");
+    git("checkout", "-q", "-b", "layer2");
+    commit(git, write, "layer.txt", "layer\n", "change layer.txt again");
+  }),
+  // The PR's only change is already on the trunk.
+  upstream: make("upstream", (git, write) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "pr");
+    commit(git, write, "x.txt", "same\n");
+    git("checkout", "-q", "main");
+    commit(git, write, "x.txt", "same\n", "the same change on main");
+  }),
+  // The PR adds a file whose name is not UTF-8, then a commit whose message is not, written as
+  // it is: `git commit` would read such a message as Latin-1. No file of it is ever checked out.
+  bytes: make("bytes", (git, write, sh) => {
+    commit(git, write, "shared.txt", "1\n");
+    git("checkout", "-q", "-b", "pr");
+    sh(
+      "b=$(printf x | git hash-object -w --stdin) && git update-index --add --cacheinfo 100644,$b,\"$(printf 'bad\\377.txt')\" && git commit -q -m 'add a name that is not UTF-8'",
+    );
+    sh(
+      "c=$(printf 'tree %s\\nparent %s\\nauthor Ada <ada@example.com> %s +0000\\ncommitter Ada <ada@example.com> %s +0000\\n\\nhi\\377\\n' $(git rev-parse HEAD^{tree}) $(git rev-parse HEAD) $CLOCK $CLOCK | git hash-object -t commit -w --stdin) && git update-ref refs/heads/pr $c",
+    );
+    git("checkout", "-q", "-f", "main");
+  }),
+};
+writeFileSync(join(here, "repos.json"), `${JSON.stringify(repos, null, 2)}\n`);

@@ -7,12 +7,9 @@
 // `GIT_CONFIG_*` setting, an askpass program or a token. Nothing here takes a credential either:
 // the gate adds the fetch's own on the way out.
 //
-// As the Rust's, git reads its configuration where git does: HOME's (empty in the JobBox) and the
-// repository's, which a step that runs the repository's own code may have changed.
-//
-// Differs from the Rust on purpose: every git has a timeout and a bound on what it prints, which
-// hold whatever it starts (`child.ts`); and a failure keeps the end of git's message, at most
-// `STDERR_KEPT` bytes of whole characters with NUL as U+FFFD, where the Rust keeps all of it.
+// Its bounds: every git has a timeout and a bound on what it prints, which hold whatever it starts
+// (`child.ts`); and a failure keeps the end of git's message, at most `STDERR_KEPT` bytes of whole
+// characters with NUL as U+FFFD.
 import { inherited } from "../agent/cli.ts";
 import * as Child from "../child.ts";
 
@@ -24,7 +21,7 @@ export const COMMITTER = {
 
 /** The longest a git other than a fetch may take: none of the job's should come near it. */
 export const TIMEOUT_MS = 10 * 60_000;
-/** The most a git may print: past it, it is cut off. */
+/** The most a git may print, on stdout and stderr together: past it, it is cut off. */
 export const OUTPUT_MAX = 16 * 1024 * 1024;
 /** How much of what git printed on stderr a failure keeps: its end. */
 export const STDERR_KEPT = 4_000;
@@ -85,7 +82,8 @@ export const run = async (
   const timeoutMs = r.timeoutMs ?? TIMEOUT_MS;
   const outputMax = r.outputMax ?? OUTPUT_MAX;
   const out: Array<Buffer> = [];
-  let outBytes = 0;
+  /** What it said, on both pipes: past `outputMax`, it is cut off. */
+  let said = 0;
   const err = Child.held(STDERR_KEPT);
   const ended = await Child.run({
     file: "git",
@@ -101,12 +99,16 @@ export const run = async (
     ...(r.input === undefined ? {} : { input: r.input }),
     timeoutMs,
     stdout: (chunk) => {
-      outBytes += chunk.length;
-      if (outBytes > outputMax) return false;
+      said += chunk.length;
+      if (said > outputMax) return false;
       out.push(chunk);
       return true;
     },
-    stderr: err.add,
+    stderr: (chunk) => {
+      said += chunk.length;
+      err.add(chunk);
+      return said <= outputMax;
+    },
   });
   if (ended._tag === "Unstarted") throw new GitFailed(command, "spawn", null, "", ended.message);
   const stderr = err.text();

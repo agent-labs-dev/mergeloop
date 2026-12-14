@@ -319,6 +319,9 @@ export const markersLeft = async (
   within: Budget.Budget = markerCheck(),
 ): Promise<string | undefined> => {
   for (const f of files) if (await markersIn(dir, f, within)) return f;
+  // Checked after its last work, files or none: past its budget it answers nothing.
+  if (Budget.past(within) !== undefined)
+    throw new Error("conflict markers could not be checked: past its time or its bounds");
   return undefined;
 };
 

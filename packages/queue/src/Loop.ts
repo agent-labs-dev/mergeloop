@@ -233,6 +233,11 @@ import {
 import { Pending, sameLane } from "./Step.ts";
 
 export const CHECKS_POLL = Duration.seconds(15);
+/**
+ * How many times, for one set of heads, a merge GitHub refuses for a required check that reads
+ * passed on them is asked again: GitHub catching up with its own checks, after a rerun.
+ */
+export const CHECK_REFUSALS = 3;
 /** With no required checks, how long after a publish its checks may first count as green. */
 export const NO_CHECKS_GRACE = Duration.seconds(120);
 /** How long a PR's job may keep failing on errors outside it before the PR is ejected. */
@@ -3314,9 +3319,37 @@ const mergeOutcome = (
           recordAll(c.p, prs, "checks-restarted", r);
           return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
         }
+        // A required check GitHub says it expects, which reads passed on the heads the job tested,
+        // which are the PRs' still: GitHub has yet to catch up with its own checks. The job asks
+        // again, `CHECK_REFUSALS` times for those heads, counted; then, or on a read that
+        // disagrees, it ejects. Differs from the Rust on purpose, which ejected at once.
+        const expected = /Required status check "([^"]+)" is expected/.exec(r)?.[1];
+        if (expected !== undefined && (yield* checkPassed(c, expected))) {
+          const heads = c.run.heads.join("\n");
+          const before = c.run.checkRefusals;
+          const count = before?.heads === heads ? before.count + 1 : 1;
+          if (count <= CHECK_REFUSALS) {
+            recordAll(c.p, prs, "merge-refused", r);
+            c.run = { ...c.run, checkRefusals: { heads, count } };
+            return yield* step(c, Option.none(), { kind: "ChecksRestarted" }, ms(CHECKS_POLL));
+          }
+        }
         return yield* step(c, Option.none(), { kind: "MergeRejected", reason: r });
       }
     }
+  });
+
+/** Whether check `name` reads passed on every head the job tested, which the branches still show. */
+const checkPassed = (c: Ctx, name: string): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const branches = yield* branchHeads(c.repo, c.run.unit.layers);
+    if (branches.join("\n") !== c.run.heads.join("\n")) return false;
+    for (const head of c.run.heads) {
+      const [state] = Checks.verdict(yield* gh.checks(c.repo, head), [name]);
+      if (state !== "Passed") return false;
+    }
+    return true;
   });
 
 /** Rust's `checks_running`. */

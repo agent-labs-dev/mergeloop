@@ -1,0 +1,125 @@
+[
+  {
+    "name": "a clean rebase comes back as a bundle",
+    "repo": "linear",
+    "spec": {}
+  },
+  {
+    "name": "a stack layer replays only its own commits onto the layer below",
+    "repo": "stack",
+    "spec": {
+      "trunk_sha": "layer2",
+      "base_ref": "layer2",
+      "upstream": "layer"
+    }
+  },
+  {
+    "name": "a rebase that leaves nothing says so",
+    "repo": "upstream",
+    "spec": {}
+  },
+  {
+    "name": "a head that is gone says the branch moved",
+    "repo": "linear",
+    "spec": {
+      "head_sha": "0123456789012345678901234567890123456789"
+    }
+  },
+  {
+    "name": "a conflict left for off the lane stops with no agent",
+    "repo": "conflict",
+    "spec": {
+      "leave_conflicts": true
+    }
+  },
+  {
+    "name": "a conflict without a key fails with the reason",
+    "repo": "conflict",
+    "spec": {}
+  },
+  {
+    "name": "a conflict without a key or settings fails with the reason",
+    "repo": "conflict",
+    "spec": {
+      "settings_url": null,
+      "provider": "openai"
+    }
+  },
+  {
+    "name": "a branch that merged the trunk in is updated by merging it again",
+    "repo": "merged",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a merge is asked for and comes back clean",
+    "repo": "linear",
+    "spec": {
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a linear branch whose rebase conflicts and merge does not is merged",
+    "repo": "revert",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a linear branch that rebases cleanly is rebased",
+    "repo": "linear",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a merge that conflicts, with no key",
+    "repo": "conflict",
+    "spec": {
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a repository's CI is what its agent would run",
+    "repo": "ci",
+    "spec": {}
+  },
+  {
+    "name": "configured verify commands are not run after a clean rebase",
+    "repo": "linear",
+    "spec": {
+      "verify": ["exit 1"]
+    }
+  },
+  {
+    "name": "configured verify commands are the agent's, not its CI's",
+    "repo": "ci",
+    "spec": {
+      "verify": ["npm test"]
+    }
+  },
+  {
+    "name": "a stack layer's merge names the layer below",
+    "repo": "stack",
+    "spec": {
+      "base_ref": "layer",
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a repository's workflows are read as the Rust reads them: regular files of UTF-8 alone",
+    "repo": "workflows",
+    "spec": {}
+  },
+  {
+    "name": "a trunk that is gone says the branch moved",
+    "repo": "linear",
+    "spec": { "trunk_sha": "0123456789abcdef0123456789abcdef01234567" }
+  },
+  {
+    "name": "a fork's PR merges its base, naming the base alone",
+    "repo": "fork",
+    "spec": { "head_ref": "refs/pull/42/head", "update": "merge" }
+  }
+]

@@ -226,44 +226,55 @@ const CLOSING = Buffer.from("\n>>>>>>> ");
 export const MARKER_CHUNK = 64 * 1024;
 /** The most of one file the marker check reads: a file past it fails the job. */
 export const MARKER_FILE_MAX = 16 * 1024 * 1024;
-/** The most the marker check reads of one resolution's files in all. */
-export const MARKER_TOTAL_MAX = 64 * 1024 * 1024;
-/** The longest the marker check of one resolution's files may take. */
-export const MARKER_MS = 60_000;
-
-/** What the marker check of one resolution may still read, and until when. */
-export interface Scan {
-  readonly fileMax: number;
-  readonly totalMax: number;
-  left: number;
-  readonly until: number;
-}
-
-export const scan = (more: Partial<Omit<Scan, "left">> = {}): Scan => {
-  const totalMax = more.totalMax ?? MARKER_TOTAL_MAX;
-  return {
-    fileMax: more.fileMax ?? MARKER_FILE_MAX,
-    totalMax,
-    left: totalMax,
-    until: more.until ?? performance.now() + MARKER_MS,
-  };
+/**
+ * The marker check of one resolution's files is one step, with its budget: 64 MiB read of them in
+ * all, 10,000 files, whatever each turns out to be, and a minute.
+ */
+export const MARKER_READ: Budget.Bounds = {
+  bytes: 64 * 1024 * 1024,
+  entries: 10_000,
+  ms: 60_000,
 };
 
+const markerCheck = () => Budget.of("the marker check", MARKER_READ);
+
 /**
- * Whether a file the agent left has a line that begins as a conflict marker does, as the Rust
- * looks: only in a regular file (a link to one followed, as the open decides, never waiting on
- * one that is not), a missing one having none. Read a chunk at a time.
+ * Whether `file`, which the agent left in `dir`, has a line that begins as a conflict marker
+ * does, as the Rust looks: only in a regular file (a link to one followed, as the open decides,
+ * never waiting on one that is not), a missing one having none. Read a chunk at a time.
  *
- * Its bounds: at most `fileMax` bytes of a file, `totalMax` of the resolution's files in all, and
- * until its time is up. A file it cannot read whole within them fails the job: it is never taken
- * as resolved. It reads bytes, so a file with bytes that are not UTF-8 is checked too; and a read
- * that fails once the file is open fails the job.
+ * Its bounds: it is an entry of `within`, counted, and its time checked, before it is opened,
+ * whatever it is; every read asks for no more than `within` has left and is spent from it; and
+ * at most `fileMax` bytes of it are read. A file it cannot read whole within them fails the job:
+ * it is never taken as resolved. It reads bytes, so a file with bytes that are not UTF-8 is
+ * checked too; and a read that fails once the file is open fails the job.
  */
-export const markersIn = async (path: string, within: Scan = scan()): Promise<boolean> => {
-  const file = await openRegular(path);
-  if (file === undefined) return false;
+export const markersIn = async (
+  dir: string,
+  file: string,
+  within: Budget.Budget = markerCheck(),
+  fileMax = MARKER_FILE_MAX,
+): Promise<boolean> => {
+  // Named as the repository names it: never where the job's checkout is.
   const unchecked = (why: string) =>
-    new Error(`conflict markers could not be checked in ${path}: ${why}`);
+    new Error(`conflict markers could not be checked in ${file}: ${why}`);
+  const spent = (e: unknown) =>
+    e instanceof Budget.Spent
+      ? unchecked(
+          e.bound === "time"
+            ? "past its time"
+            : e.bound === "bytes"
+              ? `past ${within.bounds.bytes} bytes in all`
+              : `past ${within.bounds.entries} files`,
+        )
+      : e;
+  try {
+    Budget.entry(within);
+  } catch (e) {
+    throw spent(e);
+  }
+  const open = await openRegular(join(dir, file));
+  if (open === undefined) return false;
   try {
     // The end of what was read before: a marker can start in it. A newline at first, for the
     // file's start.
@@ -271,30 +282,32 @@ export const markersIn = async (path: string, within: Scan = scan()): Promise<bo
     let read = 0;
     const chunk = Buffer.alloc(MARKER_CHUNK);
     for (;;) {
-      if (performance.now() > within.until) throw unchecked("past its time");
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      const want = Budget.readable(within, Math.min(chunk.length, fileMax + 1 - read));
+      const { bytesRead } = await open.read(chunk, 0, want, null);
+      // Spent, which checks the time before the next read; and counted as read, so a sparse
+      // file, or one that grows, is held to it too.
+      Budget.read(within, bytesRead);
       if (bytesRead === 0) return false;
       read += bytesRead;
-      within.left -= bytesRead;
-      // Counted as read, so a sparse file, or one that grows, is held to it too.
-      if (read > within.fileMax) throw unchecked(`past ${within.fileMax} bytes`);
-      if (within.left < 0) throw unchecked(`past ${within.totalMax} bytes in all`);
+      if (read > fileMax) throw unchecked(`past ${fileMax} bytes`);
       const seen = Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
       if (seen.includes(OPENING) || seen.includes(CLOSING)) return true;
       carry = seen.subarray(1 - OPENING.length);
     }
+  } catch (e) {
+    throw spent(e);
   } finally {
-    await file.close();
+    await open.close().catch(() => undefined);
   }
 };
 
-/** The first of a resolution's files left with a conflict marker, all within one scan. */
+/** The first of a resolution's files left with a conflict marker, all one step with one budget. */
 export const markersLeft = async (
   dir: string,
   files: ReadonlyArray<string>,
-  within: Scan = scan(),
+  within: Budget.Budget = markerCheck(),
 ): Promise<string | undefined> => {
-  for (const f of files) if (await markersIn(join(dir, f), within)) return f;
+  for (const f of files) if (await markersIn(dir, f, within)) return f;
   return undefined;
 };
 

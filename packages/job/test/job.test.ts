@@ -263,11 +263,15 @@ describe("the rebase job", () => {
     }
   });
 
+  /** The marker check's budget, with `bounds` in place of its own, its time `ms` from now. */
+  const markerScan = (bounds: Partial<Budget.Bounds>, ms: number = Job.MARKER_READ.ms) =>
+    Budget.of("the marker check", { ...Job.MARKER_READ, ...bounds, ms });
+
   it("finds a conflict marker only at a line's start, wherever the reads of the file fall", async () => {
     const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
     const at = (name: string, text: string | Buffer) => {
       writeFileSync(join(dir, name), text);
-      return Job.markersIn(join(dir, name));
+      return Job.markersIn(dir, name);
     };
     expect(await at("first", "<<<<<<< HEAD\nx\n")).toBe(true);
     expect(await at("closing", "a\n>>>>>>> pr\nb\n")).toBe(true);
@@ -293,9 +297,7 @@ describe("the rebase job", () => {
     writeFileSync(elsewhere, "<<<<<<< HEAD\n");
     symlinkSync(elsewhere, join(dir, "linked"));
     const looked = await Promise.race([
-      Promise.all(
-        ["fifo", "zero", "dir", "gone", "linked"].map((f) => Job.markersIn(join(dir, f))),
-      ),
+      Promise.all(["fifo", "zero", "dir", "gone", "linked"].map((f) => Job.markersIn(dir, f))),
       new Promise((r) => setTimeout(() => r("still reading"), 5_000)),
     ]);
     // A link to a regular file is read, as the Rust's `read_to_string` follows it.
@@ -309,34 +311,80 @@ describe("the rebase job", () => {
     writeFileSync(sparse, "");
     truncateSync(sparse, 1024 * 1024 * 1024);
     const started = performance.now();
-    await expect(Job.markersIn(sparse)).rejects.toThrow(
-      `conflict markers could not be checked in ${sparse}: past ${Job.MARKER_FILE_MAX} bytes`,
+    // Named as the repository names it, never by where the job's checkout is.
+    const within = markerScan({});
+    await expect(Job.markersIn(dir, "sparse", within)).rejects.toThrow(
+      `conflict markers could not be checked in sparse: past ${Job.MARKER_FILE_MAX} bytes`,
     );
+    // Read to one past its bound, and no further.
+    expect(within.bytes).toBe(Job.MARKER_FILE_MAX + 1);
     expect(performance.now() - started).toBeLessThan(1_000);
     // At the bound, it is read.
     const at = join(dir, "at");
     writeFileSync(at, Buffer.concat([Buffer.alloc(16), Buffer.from("\n<<<<<<< HEAD\n")]));
-    expect(await Job.markersIn(at, Job.scan({ fileMax: 30 }))).toBe(true);
-    await expect(Job.markersIn(at, Job.scan({ fileMax: 29 }))).rejects.toThrow("past 29 bytes");
+    expect(await Job.markersIn(dir, "at", undefined, 30)).toBe(true);
+    await expect(Job.markersIn(dir, "at", undefined, 29)).rejects.toThrow("past 29 bytes");
   });
 
   it("reads at most its bound in all, and stops at its deadline, failing the job either way", async () => {
     const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
     for (const f of ["a", "b"]) writeFileSync(join(dir, f), "x".repeat(100));
-    await expect(Job.markersLeft(dir, ["a", "b"], Job.scan({ totalMax: 150 }))).rejects.toThrow(
-      `conflict markers could not be checked in ${join(dir, "b")}: past 150 bytes in all`,
+    const within = markerScan({ bytes: 150 });
+    await expect(Job.markersLeft(dir, ["a", "b"], within)).rejects.toThrow(
+      "conflict markers could not be checked in b: past 150 bytes in all",
     );
-    expect(await Job.markersLeft(dir, ["a", "b"], Job.scan({ totalMax: 200 }))).toBeUndefined();
-    await expect(
-      Job.markersIn(join(dir, "a"), Job.scan({ until: performance.now() - 1 })),
-    ).rejects.toThrow("past its time");
+    // Its last read asked for what was left and one more.
+    expect(within.bytes).toBe(151);
+    expect(await Job.markersLeft(dir, ["a", "b"], markerScan({ bytes: 200 }))).toBeUndefined();
+    await expect(Job.markersIn(dir, "a", markerScan({}, -1))).rejects.toThrow(
+      "conflict markers could not be checked in a: past its time",
+    );
+  });
+
+  it("checks its time and counts an entry before each file it opens, whatever the file is", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    // What an agent can leave in a resolution's files' place: nothing, pipes, and links that
+    // resolve through 31 links to nothing.
+    const missing = Array.from({ length: 20_000 }, (_, i) => `gone${i}`);
+    const fifos = Array.from({ length: 5_000 }, (_, i) => `fifo${i}`);
+    execFileSync("xargs", ["mkfifo"], { cwd: dir, input: fifos.join("\n") });
+    for (let i = 0; i < 30; i++) symlinkSync(`hop${i + 1}`, join(dir, `hop${i}`));
+    const chains = Array.from({ length: 10_000 }, (_, i) => `chain${i}`);
+    for (const c of chains) symlinkSync("hop0", join(dir, c));
+    for (const files of [missing, fifos, chains]) {
+      // Its time already up: it fails at the first, and opens none.
+      const expired = markerScan({}, -1);
+      const started = performance.now();
+      await expect(Job.markersLeft(dir, files, expired)).rejects.toThrow(
+        `conflict markers could not be checked in ${files[0]}: past its time`,
+      );
+      expect(expired.entries).toBe(1);
+      // With its time: each counted, so past MARKER_READ's entries it fails.
+      const fresh = markerScan({});
+      const at = files.length > Job.MARKER_READ.entries ? files : [...files, ...missing];
+      await expect(Job.markersLeft(dir, at, fresh)).rejects.toThrow(
+        `conflict markers could not be checked in ${at[Job.MARKER_READ.entries]}: past ${Job.MARKER_READ.entries} files`,
+      );
+      console.log(
+        `${files[0]?.replace(/[0-9]+$/, "")} x${files.length}: expired, 1 entry; fresh, past ${fresh.entries - 1} in ${Math.round(performance.now() - started)} ms`,
+      );
+    }
+  }, 60_000);
+
+  it("spends an entry on each file, read or not, and reads within one budget across them", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    writeFileSync(join(dir, "a"), "x".repeat(100));
+    mkdirSync(join(dir, "d"));
+    const within = markerScan({});
+    expect(await Job.markersLeft(dir, ["a", "d", "gone", "a"], within)).toBeUndefined();
+    expect([within.entries, within.bytes]).toEqual([4, 200]);
   });
 
   // Bytes that are not UTF-8 are checked too.
   it("finds a conflict marker in a file that is not all UTF-8", async () => {
     const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
     writeFileSync(join(dir, "f"), Buffer.from("\xff\n<<<<<<< HEAD\n", "latin1"));
-    expect(await Job.markersIn(join(dir, "f"))).toBe(true);
+    expect(await Job.markersIn(dir, "f")).toBe(true);
   });
 
   const workflow = (cmd: string) =>

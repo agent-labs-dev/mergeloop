@@ -1,0 +1,470 @@
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 0"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 1"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 2"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 3"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 5"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 8"}
+{"commands":[],"id":"a workflow's default directory, steps a checkout cannot run 13"}
+{"commands":[],"id":"a workflow's default directory, one step again and again 0"}
+{"commands":["cd aaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 1"}
+{"commands":["cd aaaaaaaaaaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 2"}
+{"commands":["cd aaaaaaaaaaaaaaaaaaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 3"}
+{"commands":["cd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 5"}
+{"commands":["cd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 8"}
+{"commands":["cd aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa && make"],"id":"a workflow's default directory, one step again and again 13"}
+{"commands":[],"id":"a job's default directory, then steps, again and again 0"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 1"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 2"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 3"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 5"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 8"}
+{"commands":["cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make","cd dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd && make test"],"id":"a job's default directory, then steps, again and again 13"}
+{"commands":[],"id":"a step's own directory, long, on every step 0"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 1"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 2"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 3"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 5"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 8"}
+{"commands":["cd wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww && make"],"id":"a step's own directory, long, on every step 13"}
+{"commands":["make"],"id":"env and a matrix, repeated 0"}
+{"commands":["make"],"id":"env and a matrix, repeated 1"}
+{"commands":["make"],"id":"env and a matrix, repeated 2"}
+{"commands":["make"],"id":"env and a matrix, repeated 3"}
+{"commands":["make"],"id":"env and a matrix, repeated 5"}
+{"commands":["make"],"id":"env and a matrix, repeated 8"}
+{"commands":["make"],"id":"env and a matrix, repeated 13"}
+{"commands":[],"id":"a long run, again on every step 0"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 1"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 2"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 3"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 5"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 8"}
+{"commands":["npm test -- xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],"id":"a long run, again on every step 13"}
+{"commands":[],"id":"a block run, again on every step 0"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 1"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 2"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 3"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 5"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 8"}
+{"commands":["make a && make b"],"id":"a block run, again on every step 13"}
+{"commands":[],"id":"a default directory per job, falling in 0"}
+{"commands":["cd d0 && make 0"],"id":"a default directory per job, falling in 1"}
+{"commands":["cd d0 && make 0","make 1"],"id":"a default directory per job, falling in 2"}
+{"commands":["cd d0 && make 0","make 1","make 2"],"id":"a default directory per job, falling in 3"}
+{"commands":["cd d0 && make 0","make 1","make 2","make 0"],"id":"a default directory per job, falling in 5"}
+{"commands":["cd d0 && make 0","make 1","make 2","make 0"],"id":"a default directory per job, falling in 8"}
+{"commands":["cd d0 && make 0","make 1","make 2","make 0","cd d8 && make 2"],"id":"a default directory per job, falling in 13"}
+{"commands":[],"id":"steps each their own command 0"}
+{"commands":["make t0"],"id":"steps each their own command 1"}
+{"commands":["make t0","make t1"],"id":"steps each their own command 2"}
+{"commands":["make t0","make t1","make t2"],"id":"steps each their own command 3"}
+{"commands":["make t0","make t1","make t2","make t3","make t4"],"id":"steps each their own command 5"}
+{"commands":["make t0","make t1","make t2","make t3","make t4"],"id":"steps each their own command 8"}
+{"commands":["make t0","make t1","make t2","make t3","make t4"],"id":"steps each their own command 13"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 0"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 1"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 2"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 3"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 5"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 8"}
+{"commands":[],"id":"a default directory that needs CI, then good steps 13"}
+{"commands":["echo hi; make"],"id":"mixed 0"}
+{"commands":["npm test","cd sub && make","echo hi; make","cd top && echo hi","cd top && cargo test # all"],"id":"mixed 1"}
+{"commands":["cargo test # all","make a && make b"],"id":"mixed 2"}
+{"commands":["echo hi; make"],"id":"mixed 3"}
+{"commands":["echo hi; make"],"id":"mixed 4"}
+{"commands":[],"id":"mixed 5"}
+{"commands":["npm test","cargo test # all","echo hi; make","make"],"id":"mixed 6"}
+{"commands":["cd sub && make","make a && make b"],"id":"mixed 7"}
+{"commands":["cargo test # all","cd a b && cargo test # all","cd sub && make","cd a b && echo hi; make","cd a b && echo hi"],"id":"mixed 8"}
+{"commands":["cd sub && make"],"id":"mixed 9"}
+{"commands":["make","cargo test # all","make a && make b","cd sub && make"],"id":"mixed 10"}
+{"commands":["cd top && make a && make b"],"id":"mixed 11"}
+{"commands":["cd a b && npm test","cd a b && echo hi"],"id":"mixed 12"}
+{"commands":[],"id":"mixed 13"}
+{"commands":["cd top && echo hi; make","cd top && cargo test # all"],"id":"mixed 14"}
+{"commands":["make","make a && make b","cd sub && make","echo hi; make"],"id":"mixed 15"}
+{"commands":["make a && make b"],"id":"mixed 16"}
+{"commands":[],"id":"mixed 17"}
+{"commands":[],"id":"mixed 18"}
+{"commands":["cd a b && echo hi","cd a b && make a && make b","cd a b && cargo test # all","cd a b && npm test","cd a b && echo hi; make"],"id":"mixed 19"}
+{"commands":["npm test"],"id":"mixed 20"}
+{"commands":[],"id":"mixed 21"}
+{"commands":["npm test","echo hi; make"],"id":"mixed 22"}
+{"commands":["make a && make b","make"],"id":"mixed 23"}
+{"commands":["echo hi; make","cargo test # all"],"id":"mixed 24"}
+{"commands":[],"id":"mixed 25"}
+{"commands":["cd a b && echo hi","cd a b && cargo test # all"],"id":"mixed 26"}
+{"commands":[],"id":"mixed 27"}
+{"commands":["cd sub && make"],"id":"mixed 28"}
+{"commands":["cd top && echo hi"],"id":"mixed 29"}
+{"commands":["cargo test # all","echo hi; make","cd sub && make"],"id":"mixed 30"}
+{"commands":["make","echo hi; make","cd top && make","cd sub && make","cd top && echo hi"],"id":"mixed 31"}
+{"commands":[],"id":"mixed 32"}
+{"commands":["npm test","make"],"id":"mixed 33"}
+{"commands":["cargo test # all"],"id":"mixed 34"}
+{"commands":["cd sub && make","npm test"],"id":"mixed 35"}
+{"commands":["echo hi; make","cd sub && make"],"id":"mixed 36"}
+{"commands":["cd top && echo hi","cd a b && npm test"],"id":"mixed 37"}
+{"commands":["npm test","cd a b && npm test"],"id":"mixed 38"}
+{"commands":["cargo test # all","make a && make b"],"id":"mixed 39"}
+{"commands":["npm test","make a && make b"],"id":"mixed 40"}
+{"commands":["echo hi; make","make a && make b","npm test"],"id":"mixed 41"}
+{"commands":["cargo test # all"],"id":"mixed 42"}
+{"commands":[],"id":"mixed 43"}
+{"commands":["npm test","cd sub && make"],"id":"mixed 44"}
+{"commands":["cd a b && make a && make b","cd a b && make"],"id":"mixed 45"}
+{"commands":["cargo test # all","npm test","cd sub && make","make a && make b","make"],"id":"mixed 46"}
+{"commands":[],"id":"mixed 47"}
+{"commands":["make a && make b"],"id":"mixed 48"}
+{"commands":[],"id":"mixed 49"}
+{"commands":["cd sub && make","cd top && echo hi; make","cd top && echo hi"],"id":"mixed 50"}
+{"commands":["make a && make b","cargo test # all"],"id":"mixed 51"}
+{"commands":["make","cd a b && cargo test # all"],"id":"mixed 52"}
+{"commands":["make"],"id":"mixed 53"}
+{"commands":["make","cd sub && make","cargo test # all","echo hi; make"],"id":"mixed 54"}
+{"commands":["cd sub && make","cd top && npm test"],"id":"mixed 55"}
+{"commands":[],"id":"mixed 56"}
+{"commands":["make","make a && make b","cd sub && make","cargo test # all"],"id":"mixed 57"}
+{"commands":["make","make a && make b"],"id":"mixed 58"}
+{"commands":["make a && make b"],"id":"mixed 59"}
+{"commands":["npm test","echo hi; make","cd sub && make"],"id":"mixed 60"}
+{"commands":[],"id":"mixed 61"}
+{"commands":["cd sub && make","cd top && make"],"id":"mixed 62"}
+{"commands":["echo hi; make","cd top && cargo test # all"],"id":"mixed 63"}
+{"commands":["cargo test # all","echo hi; make"],"id":"mixed 64"}
+{"commands":["cargo test # all","npm test","cd sub && make"],"id":"mixed 65"}
+{"commands":["make a && make b","npm test"],"id":"mixed 66"}
+{"commands":["cd sub && make","make a && make b"],"id":"mixed 67"}
+{"commands":["cd sub && make","cd top && echo hi; make"],"id":"mixed 68"}
+{"commands":["cargo test # all","cd a b && echo hi; make","cd a b && echo hi","cd a b && make"],"id":"mixed 69"}
+{"commands":["make a && make b","cd sub && make","cargo test # all","cd top && make a && make b"],"id":"mixed 70"}
+{"commands":["make a && make b","cd top && make a && make b"],"id":"mixed 71"}
+{"commands":["cd a b && make a && make b","cd a b && cargo test # all"],"id":"mixed 72"}
+{"commands":["cd top && make a && make b","cd sub && make"],"id":"mixed 73"}
+{"commands":[],"id":"mixed 74"}
+{"commands":["cd top && make a && make b","cd top && echo hi; make"],"id":"mixed 75"}
+{"commands":["make","cd sub && make","npm test"],"id":"mixed 76"}
+{"commands":[],"id":"mixed 77"}
+{"commands":["cd top && npm test","cd top && echo hi; make","cd sub && make"],"id":"mixed 78"}
+{"commands":["cd sub && make","make","cargo test # all"],"id":"mixed 79"}
+{"commands":["make"],"id":"mixed 80"}
+{"commands":["make a && make b","make","npm test","cd sub && make"],"id":"mixed 81"}
+{"commands":[],"id":"mixed 82"}
+{"commands":["cargo test # all","cd sub && make","echo hi; make","make"],"id":"mixed 83"}
+{"commands":["cd sub && make"],"id":"mixed 84"}
+{"commands":["npm test"],"id":"mixed 85"}
+{"commands":["cd a b && cargo test # all","cd a b && echo hi","cd a b && make"],"id":"mixed 86"}
+{"commands":["cargo test # all"],"id":"mixed 87"}
+{"commands":[],"id":"mixed 88"}
+{"commands":["make","cd sub && make","echo hi; make"],"id":"mixed 89"}
+{"commands":[],"id":"mixed 90"}
+{"commands":["cd a b && npm test","cd a b && echo hi","cd sub && make"],"id":"mixed 91"}
+{"commands":["cd top && make a && make b","cd top && make","cd top && cargo test # all"],"id":"mixed 92"}
+{"commands":[],"id":"mixed 93"}
+{"commands":["make a && make b","cd top && make","cd top && echo hi; make"],"id":"mixed 94"}
+{"commands":["make","cd sub && make"],"id":"mixed 95"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 96"}
+{"commands":["cd top && cargo test # all"],"id":"mixed 97"}
+{"commands":[],"id":"mixed 98"}
+{"commands":["npm test","cd top && cargo test # all","cd top && make"],"id":"mixed 99"}
+{"commands":["npm test","echo hi; make","make a && make b","cd top && cargo test # all"],"id":"mixed 100"}
+{"commands":["npm test","cargo test # all","make","make a && make b"],"id":"mixed 101"}
+{"commands":[],"id":"mixed 102"}
+{"commands":["npm test","cd a b && make a && make b","cd sub && make"],"id":"mixed 103"}
+{"commands":["make a && make b","cd sub && make"],"id":"mixed 104"}
+{"commands":["cd top && cargo test # all"],"id":"mixed 105"}
+{"commands":["cd sub && make","cd top && echo hi; make","cd top && cargo test # all","cd top && npm test","cd top && make a && make b"],"id":"mixed 106"}
+{"commands":["cargo test # all"],"id":"mixed 107"}
+{"commands":["echo hi; make","npm test","make a && make b"],"id":"mixed 108"}
+{"commands":["cd sub && make","echo hi; make","make a && make b","make","cargo test # all"],"id":"mixed 109"}
+{"commands":["cd sub && make"],"id":"mixed 110"}
+{"commands":["echo hi; make","cd top && cargo test # all","cd a b && npm test"],"id":"mixed 111"}
+{"commands":[],"id":"mixed 112"}
+{"commands":["make a && make b","npm test","cd sub && make"],"id":"mixed 113"}
+{"commands":["cd sub && make"],"id":"mixed 114"}
+{"commands":["make a && make b"],"id":"mixed 115"}
+{"commands":["make a && make b","cd sub && make"],"id":"mixed 116"}
+{"commands":[],"id":"mixed 117"}
+{"commands":["cargo test # all","echo hi; make","make a && make b"],"id":"mixed 118"}
+{"commands":[],"id":"mixed 119"}
+{"commands":[],"id":"mixed 120"}
+{"commands":["cd sub && make","cd top && cargo test # all","cd top && npm test","cd top && make a && make b"],"id":"mixed 121"}
+{"commands":["make","make a && make b"],"id":"mixed 122"}
+{"commands":[],"id":"mixed 123"}
+{"commands":[],"id":"mixed 124"}
+{"commands":["make a && make b","make"],"id":"mixed 125"}
+{"commands":["cd sub && make"],"id":"mixed 126"}
+{"commands":["echo hi; make","cd top && npm test","cd top && cargo test # all","cd top && make a && make b","cd sub && make"],"id":"mixed 127"}
+{"commands":["make","make a && make b"],"id":"mixed 128"}
+{"commands":["make a && make b"],"id":"mixed 129"}
+{"commands":["cd sub && make","cd top && make a && make b"],"id":"mixed 130"}
+{"commands":["npm test","cargo test # all"],"id":"mixed 131"}
+{"commands":["cd sub && make"],"id":"mixed 132"}
+{"commands":["make a && make b","cd top && echo hi"],"id":"mixed 133"}
+{"commands":[],"id":"mixed 134"}
+{"commands":["make a && make b","make","cargo test # all"],"id":"mixed 135"}
+{"commands":["cd sub && make","npm test"],"id":"mixed 136"}
+{"commands":["cd top && npm test","cd top && echo hi","cd sub && make","cd top && make"],"id":"mixed 137"}
+{"commands":[],"id":"mixed 138"}
+{"commands":[],"id":"mixed 139"}
+{"commands":["cd sub && make","cd a b && echo hi","cd a b && cargo test # all","cd a b && make a && make b"],"id":"mixed 140"}
+{"commands":["cd a b && make"],"id":"mixed 141"}
+{"commands":[],"id":"mixed 142"}
+{"commands":["cd sub && make","npm test"],"id":"mixed 143"}
+{"commands":["echo hi; make","cd sub && make"],"id":"mixed 144"}
+{"commands":["echo hi; make","cd sub && make"],"id":"mixed 145"}
+{"commands":["echo hi; make","cd a b && cargo test # all","cd top && make a && make b","cd top && npm test","cd top && cargo test # all"],"id":"mixed 146"}
+{"commands":["cd sub && make","make"],"id":"mixed 147"}
+{"commands":["cd a b && make","cd a b && npm test","cd a b && echo hi"],"id":"mixed 148"}
+{"commands":["cd sub && make","cd top && make a && make b","cd top && echo hi; make","cd top && cargo test # all","cd top && make"],"id":"mixed 149"}
+{"commands":["cargo test # all","cd a b && cargo test # all","cd a b && echo hi; make","cd a b && npm test","cd a b && make a && make b"],"id":"mixed 150"}
+{"commands":["cd sub && make","cd a b && echo hi; make","cd top && cargo test # all"],"id":"mixed 151"}
+{"commands":["cd top && npm test","cd top && cargo test # all"],"id":"mixed 152"}
+{"commands":["cd sub && make","echo hi; make"],"id":"mixed 153"}
+{"commands":["echo hi; make","cd sub && make","cd top && npm test","cd top && make a && make b","cd top && cargo test # all"],"id":"mixed 154"}
+{"commands":["cd sub && make"],"id":"mixed 155"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 156"}
+{"commands":[],"id":"mixed 157"}
+{"commands":["echo hi; make"],"id":"mixed 158"}
+{"commands":["cd top && make"],"id":"mixed 159"}
+{"commands":["cargo test # all","npm test","echo hi; make"],"id":"mixed 160"}
+{"commands":["make a && make b"],"id":"mixed 161"}
+{"commands":[],"id":"mixed 162"}
+{"commands":["cargo test # all","cd top && echo hi","cd sub && make","cd top && echo hi; make"],"id":"mixed 163"}
+{"commands":["npm test","cargo test # all","echo hi; make"],"id":"mixed 164"}
+{"commands":[],"id":"mixed 165"}
+{"commands":[],"id":"mixed 166"}
+{"commands":["cd sub && make","cd top && make","cd top && npm test","cd top && echo hi; make"],"id":"mixed 167"}
+{"commands":["make a && make b","cd a b && make","cd a b && echo hi; make","cd sub && make"],"id":"mixed 168"}
+{"commands":["npm test","cd a b && npm test"],"id":"mixed 169"}
+{"commands":["npm test"],"id":"mixed 170"}
+{"commands":["make"],"id":"mixed 171"}
+{"commands":["cargo test # all","cd a b && echo hi","cd sub && make","cd a b && make"],"id":"mixed 172"}
+{"commands":[],"id":"mixed 173"}
+{"commands":["echo hi; make"],"id":"mixed 174"}
+{"commands":["make a && make b"],"id":"mixed 175"}
+{"commands":[],"id":"mixed 176"}
+{"commands":["cd a b && make a && make b"],"id":"mixed 177"}
+{"commands":["npm test","cd a b && make","cd a b && make a && make b"],"id":"mixed 178"}
+{"commands":["cd sub && make"],"id":"mixed 179"}
+{"commands":[],"id":"mixed 180"}
+{"commands":["make","cd sub && make","npm test","cd top && cargo test # all","cd top && make a && make b"],"id":"mixed 181"}
+{"commands":["cd a b && echo hi; make"],"id":"mixed 182"}
+{"commands":["cargo test # all","cd a b && make a && make b"],"id":"mixed 183"}
+{"commands":[],"id":"mixed 184"}
+{"commands":["npm test","cargo test # all"],"id":"mixed 185"}
+{"commands":[],"id":"mixed 186"}
+{"commands":["echo hi; make"],"id":"mixed 187"}
+{"commands":["make a && make b","cd sub && make","cd a b && npm test"],"id":"mixed 188"}
+{"commands":["make","echo hi; make","cargo test # all"],"id":"mixed 189"}
+{"commands":["echo hi; make","cd top && npm test","cd top && make"],"id":"mixed 190"}
+{"commands":["make a && make b"],"id":"mixed 191"}
+{"commands":[],"id":"mixed 192"}
+{"commands":[],"id":"mixed 193"}
+{"commands":["cd top && echo hi"],"id":"mixed 194"}
+{"commands":["cd a b && make a && make b"],"id":"mixed 195"}
+{"commands":["cargo test # all","cd a b && npm test","cd sub && make"],"id":"mixed 196"}
+{"commands":["echo hi; make","npm test"],"id":"mixed 197"}
+{"commands":[],"id":"mixed 198"}
+{"commands":["cd top && cargo test # all","cd top && echo hi","cd top && echo hi; make","cd sub && make","cd a b && make"],"id":"mixed 199"}
+{"commands":["echo hi; make","make","cargo test # all"],"id":"mixed 200"}
+{"commands":["cargo test # all","make a && make b","make"],"id":"mixed 201"}
+{"commands":["cargo test # all"],"id":"mixed 202"}
+{"commands":["npm test","cd sub && make"],"id":"mixed 203"}
+{"commands":["npm test","cd sub && make","make a && make b","echo hi; make"],"id":"mixed 204"}
+{"commands":["cd top && make","cd a b && npm test","cd sub && make"],"id":"mixed 205"}
+{"commands":["cd sub && make","cargo test # all","echo hi; make"],"id":"mixed 206"}
+{"commands":["cargo test # all","make","npm test"],"id":"mixed 207"}
+{"commands":["echo hi; make","npm test","make a && make b"],"id":"mixed 208"}
+{"commands":["make","npm test","cd sub && make"],"id":"mixed 209"}
+{"commands":[],"id":"mixed 210"}
+{"commands":["cargo test # all"],"id":"mixed 211"}
+{"commands":["make a && make b"],"id":"mixed 212"}
+{"commands":["cd top && echo hi; make"],"id":"mixed 213"}
+{"commands":["echo hi; make"],"id":"mixed 214"}
+{"commands":["make","cd top && echo hi; make"],"id":"mixed 215"}
+{"commands":["make","cd top && make","cd top && echo hi","cd top && cargo test # all"],"id":"mixed 216"}
+{"commands":["cd sub && make"],"id":"mixed 217"}
+{"commands":["make"],"id":"mixed 218"}
+{"commands":["cd top && make a && make b","cd top && echo hi; make"],"id":"mixed 219"}
+{"commands":["echo hi; make","npm test","cd top && npm test","cd top && cargo test # all"],"id":"mixed 220"}
+{"commands":["echo hi; make","npm test","cargo test # all","make a && make b","make"],"id":"mixed 221"}
+{"commands":["echo hi; make","cargo test # all"],"id":"mixed 222"}
+{"commands":["npm test"],"id":"mixed 223"}
+{"commands":["make a && make b"],"id":"mixed 224"}
+{"commands":["make","cd sub && make","cd a b && cargo test # all"],"id":"mixed 225"}
+{"commands":["cd sub && make"],"id":"mixed 226"}
+{"commands":["echo hi; make","cargo test # all","cd a b && echo hi; make"],"id":"mixed 227"}
+{"commands":["make","make a && make b"],"id":"mixed 228"}
+{"commands":["npm test","make","cargo test # all","cd sub && make"],"id":"mixed 229"}
+{"commands":["npm test","echo hi; make","cargo test # all"],"id":"mixed 230"}
+{"commands":["cd sub && make","cd top && make","cd top && echo hi; make"],"id":"mixed 231"}
+{"commands":["make","npm test","cd top && make"],"id":"mixed 232"}
+{"commands":["make a && make b"],"id":"mixed 233"}
+{"commands":["make a && make b","npm test"],"id":"mixed 234"}
+{"commands":["npm test","cd top && echo hi; make"],"id":"mixed 235"}
+{"commands":["cargo test # all","cd a b && make","cd sub && make"],"id":"mixed 236"}
+{"commands":["make a && make b","cd sub && make"],"id":"mixed 237"}
+{"commands":["make"],"id":"mixed 238"}
+{"commands":["cd sub && make","cargo test # all","npm test","cd a b && echo hi","cd a b && echo hi; make"],"id":"mixed 239"}
+{"commands":["cd top && cargo test # all"],"id":"mixed 240"}
+{"commands":["make a && make b","echo hi; make"],"id":"mixed 241"}
+{"commands":[],"id":"mixed 242"}
+{"commands":["cd a b && echo hi","cd a b && npm test","cd a b && echo hi; make"],"id":"mixed 243"}
+{"commands":[],"id":"mixed 244"}
+{"commands":["cd a b && echo hi; make","cd a b && cargo test # all","cd a b && make a && make b","cd a b && echo hi"],"id":"mixed 245"}
+{"commands":["cd sub && make","cd top && make a && make b"],"id":"mixed 246"}
+{"commands":["make a && make b","cd sub && make","echo hi; make"],"id":"mixed 247"}
+{"commands":[],"id":"mixed 248"}
+{"commands":["cd sub && make","cd top && echo hi; make"],"id":"mixed 249"}
+{"commands":["make a && make b","echo hi; make"],"id":"mixed 250"}
+{"commands":["echo hi; make","make"],"id":"mixed 251"}
+{"commands":[],"id":"mixed 252"}
+{"commands":["echo hi; make","npm test","cargo test # all"],"id":"mixed 253"}
+{"commands":["echo hi; make","make","npm test","cd top && make a && make b","cd top && echo hi"],"id":"mixed 254"}
+{"commands":["cd sub && make"],"id":"mixed 255"}
+{"commands":["make","npm test","cd sub && make","make a && make b","cd top && make a && make b"],"id":"mixed 256"}
+{"commands":["cd sub && make","cd a b && npm test"],"id":"mixed 257"}
+{"commands":["make"],"id":"mixed 258"}
+{"commands":["echo hi; make","npm test","make"],"id":"mixed 259"}
+{"commands":[],"id":"mixed 260"}
+{"commands":["cd top && echo hi; make","cd top && cargo test # all"],"id":"mixed 261"}
+{"commands":["npm test","make"],"id":"mixed 262"}
+{"commands":["cd top && echo hi; make"],"id":"mixed 263"}
+{"commands":["cd sub && make","cd a b && echo hi"],"id":"mixed 264"}
+{"commands":[],"id":"mixed 265"}
+{"commands":[],"id":"mixed 266"}
+{"commands":["make","echo hi; make","cd a b && npm test"],"id":"mixed 267"}
+{"commands":["cd top && npm test","cd top && cargo test # all","cd top && make a && make b"],"id":"mixed 268"}
+{"commands":["cargo test # all","cd sub && make","cd a b && make","cd a b && npm test"],"id":"mixed 269"}
+{"commands":["cd sub && make"],"id":"mixed 270"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 271"}
+{"commands":["echo hi; make","make"],"id":"mixed 272"}
+{"commands":["echo hi; make","make a && make b"],"id":"mixed 273"}
+{"commands":[],"id":"mixed 274"}
+{"commands":["echo hi; make","cd a b && echo hi; make","cd a b && npm test","cd a b && cargo test # all"],"id":"mixed 275"}
+{"commands":[],"id":"mixed 276"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 277"}
+{"commands":[],"id":"mixed 278"}
+{"commands":["make","cargo test # all","make a && make b","cd sub && make"],"id":"mixed 279"}
+{"commands":["cd a b && cargo test # all"],"id":"mixed 280"}
+{"commands":["cd sub && make"],"id":"mixed 281"}
+{"commands":["cd sub && make","cd top && make a && make b"],"id":"mixed 282"}
+{"commands":["cargo test # all"],"id":"mixed 283"}
+{"commands":["make a && make b","cargo test # all","cd sub && make"],"id":"mixed 284"}
+{"commands":["cargo test # all","npm test"],"id":"mixed 285"}
+{"commands":["cd a b && cargo test # all"],"id":"mixed 286"}
+{"commands":["cd top && echo hi"],"id":"mixed 287"}
+{"commands":["cd a b && make a && make b","cd a b && echo hi; make","echo hi; make"],"id":"mixed 288"}
+{"commands":["cd sub && make","make a && make b"],"id":"mixed 289"}
+{"commands":[],"id":"mixed 290"}
+{"commands":["echo hi; make","cd a b && echo hi; make","cd a b && npm test","cd sub && make"],"id":"mixed 291"}
+{"commands":["make","cargo test # all","cd a b && make a && make b","cd sub && make"],"id":"mixed 292"}
+{"commands":["make a && make b","cd a b && make","cd a b && echo hi"],"id":"mixed 293"}
+{"commands":[],"id":"mixed 294"}
+{"commands":["cd a b && echo hi"],"id":"mixed 295"}
+{"commands":["make","cargo test # all","make a && make b","npm test"],"id":"mixed 296"}
+{"commands":["cd sub && make","npm test","cargo test # all","make"],"id":"mixed 297"}
+{"commands":["cargo test # all","make"],"id":"mixed 298"}
+{"commands":[],"id":"mixed 299"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 300"}
+{"commands":["echo hi; make","make a && make b"],"id":"mixed 301"}
+{"commands":["npm test","cd top && echo hi; make","cd top && make","cd top && npm test","cd top && cargo test # all"],"id":"mixed 302"}
+{"commands":["make"],"id":"mixed 303"}
+{"commands":["echo hi; make","make","cd sub && make","make a && make b"],"id":"mixed 304"}
+{"commands":["cargo test # all","cd a b && make","cd a b && echo hi","cd sub && make","make"],"id":"mixed 305"}
+{"commands":["echo hi; make","npm test"],"id":"mixed 306"}
+{"commands":[],"id":"mixed 307"}
+{"commands":["cd top && make a && make b"],"id":"mixed 308"}
+{"commands":["make a && make b","cargo test # all"],"id":"mixed 309"}
+{"commands":["cd a b && cargo test # all"],"id":"mixed 310"}
+{"commands":["cargo test # all","cd a b && npm test","cd a b && cargo test # all","cd a b && echo hi"],"id":"mixed 311"}
+{"commands":["echo hi; make","make"],"id":"mixed 312"}
+{"commands":[],"id":"mixed 313"}
+{"commands":["make","make a && make b"],"id":"mixed 314"}
+{"commands":["npm test"],"id":"mixed 315"}
+{"commands":[],"id":"mixed 316"}
+{"commands":["cd top && cargo test # all","cd top && make a && make b"],"id":"mixed 317"}
+{"commands":["make a && make b"],"id":"mixed 318"}
+{"commands":[],"id":"mixed 319"}
+{"commands":["cd sub && make","cd top && echo hi","cd top && make a && make b"],"id":"mixed 320"}
+{"commands":["cd a b && make a && make b"],"id":"mixed 321"}
+{"commands":["cd sub && make","cargo test # all"],"id":"mixed 322"}
+{"commands":[],"id":"mixed 323"}
+{"commands":[],"id":"mixed 324"}
+{"commands":["npm test","make","cargo test # all","cd sub && make"],"id":"mixed 325"}
+{"commands":[],"id":"mixed 326"}
+{"commands":["echo hi; make"],"id":"mixed 327"}
+{"commands":[],"id":"mixed 328"}
+{"commands":["cd sub && make"],"id":"mixed 329"}
+{"commands":["echo hi; make","cd sub && make","cd a b && make"],"id":"mixed 330"}
+{"commands":["cargo test # all"],"id":"mixed 331"}
+{"commands":[],"id":"mixed 332"}
+{"commands":["make","cd a b && npm test","cd top && echo hi; make","cd top && make a && make b","cd sub && make"],"id":"mixed 333"}
+{"commands":["cd top && echo hi; make","cd a b && make a && make b"],"id":"mixed 334"}
+{"commands":["echo hi; make","make"],"id":"mixed 335"}
+{"commands":["cd top && make a && make b","cd top && echo hi; make","cd top && echo hi"],"id":"mixed 336"}
+{"commands":["echo hi; make","cd top && echo hi","cd top && npm test","cd top && cargo test # all"],"id":"mixed 337"}
+{"commands":["echo hi; make"],"id":"mixed 338"}
+{"commands":["cargo test # all","make a && make b","echo hi; make"],"id":"mixed 339"}
+{"commands":["echo hi; make","npm test","cargo test # all","cd sub && make","cd top && make a && make b"],"id":"mixed 340"}
+{"commands":[],"id":"mixed 341"}
+{"commands":["make a && make b"],"id":"mixed 342"}
+{"commands":[],"id":"mixed 343"}
+{"commands":["make a && make b","cd top && echo hi; make","cd sub && make"],"id":"mixed 344"}
+{"commands":["cd sub && make"],"id":"mixed 345"}
+{"commands":[],"id":"mixed 346"}
+{"commands":["make a && make b","echo hi; make","cargo test # all","cd sub && make"],"id":"mixed 347"}
+{"commands":["make a && make b","cd a b && make","cd a b && cargo test # all","cd sub && make","cd a b && npm test"],"id":"mixed 348"}
+{"commands":[],"id":"mixed 349"}
+{"commands":["npm test"],"id":"mixed 350"}
+{"commands":["make a && make b","cd sub && make","cd a b && npm test"],"id":"mixed 351"}
+{"commands":["cd top && cargo test # all"],"id":"mixed 352"}
+{"commands":[],"id":"mixed 353"}
+{"commands":["echo hi; make"],"id":"mixed 354"}
+{"commands":["cargo test # all"],"id":"mixed 355"}
+{"commands":["cd a b && make","cd sub && make","cd a b && npm test","cd top && make","cd top && echo hi; make"],"id":"mixed 356"}
+{"commands":["make","cd top && echo hi; make"],"id":"mixed 357"}
+{"commands":["cd sub && make","cd top && echo hi","cd top && cargo test # all"],"id":"mixed 358"}
+{"commands":["cd sub && make"],"id":"mixed 359"}
+{"commands":["cargo test # all","cd sub && make"],"id":"mixed 360"}
+{"commands":["cd a b && echo hi; make","cd a b && make a && make b","cd sub && make","cd a b && cargo test # all"],"id":"mixed 361"}
+{"commands":["echo hi; make"],"id":"mixed 362"}
+{"commands":["cd a b && cargo test # all","cd a b && make"],"id":"mixed 363"}
+{"commands":["make a && make b","cd top && make","cd top && cargo test # all"],"id":"mixed 364"}
+{"commands":["cd top && make a && make b"],"id":"mixed 365"}
+{"commands":["cd top && npm test","cd top && echo hi; make","cd sub && make"],"id":"mixed 366"}
+{"commands":["make","cd a b && npm test","cd a b && echo hi"],"id":"mixed 367"}
+{"commands":["cd a b && cargo test # all"],"id":"mixed 368"}
+{"commands":[],"id":"mixed 369"}
+{"commands":["make"],"id":"mixed 370"}
+{"commands":["npm test","make a && make b"],"id":"mixed 371"}
+{"commands":["echo hi; make","cargo test # all","cd top && make a && make b","cd top && npm test"],"id":"mixed 372"}
+{"commands":["cd sub && make","npm test","make a && make b"],"id":"mixed 373"}
+{"commands":["cd sub && make","cd a b && cargo test # all","npm test"],"id":"mixed 374"}
+{"commands":[],"id":"mixed 375"}
+{"commands":["make","cd a b && make a && make b","cd a b && echo hi"],"id":"mixed 376"}
+{"commands":["cargo test # all"],"id":"mixed 377"}
+{"commands":["cargo test # all","cd a b && make a && make b","cd a b && echo hi","cd a b && echo hi; make","cd a b && cargo test # all"],"id":"mixed 378"}
+{"commands":["npm test","cd sub && make","make","make a && make b"],"id":"mixed 379"}
+{"commands":["npm test","cd top && npm test"],"id":"mixed 380"}
+{"commands":["make","cargo test # all","cd a b && cargo test # all","cd a b && echo hi","cd sub && make"],"id":"mixed 381"}
+{"commands":["echo hi; make","cd top && echo hi; make"],"id":"mixed 382"}
+{"commands":[],"id":"mixed 383"}
+{"commands":["cargo test # all","echo hi; make","cd a b && echo hi; make","cd a b && make"],"id":"mixed 384"}
+{"commands":["cd top && echo hi","cd sub && make","cd top && cargo test # all"],"id":"mixed 385"}
+{"commands":["echo hi; make","make","make a && make b","cd sub && make","npm test"],"id":"mixed 386"}
+{"commands":["make"],"id":"mixed 387"}
+{"commands":["echo hi; make","cd sub && make","cargo test # all","cd a b && make a && make b"],"id":"mixed 388"}
+{"commands":["cd sub && make","make","cd a b && cargo test # all"],"id":"mixed 389"}
+{"commands":["cd top && cargo test # all","cd sub && make"],"id":"mixed 390"}
+{"commands":[],"id":"mixed 391"}
+{"commands":["cd sub && make"],"id":"mixed 392"}
+{"commands":["npm test","make a && make b","echo hi; make","make"],"id":"mixed 393"}
+{"commands":["cargo test # all","echo hi; make","cd top && echo hi"],"id":"mixed 394"}
+{"commands":[],"id":"mixed 395"}
+{"commands":["cd top && echo hi; make"],"id":"mixed 396"}
+{"commands":["make a && make b","cd sub && make","cd a b && echo hi","cd a b && echo hi; make"],"id":"mixed 397"}
+{"commands":["cd top && make a && make b","cd top && echo hi; make","cd top && make"],"id":"mixed 398"}
+{"commands":["make a && make b"],"id":"mixed 399"}

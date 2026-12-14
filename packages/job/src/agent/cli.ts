@@ -154,8 +154,12 @@ export const inherited = (
 export const duration = (ms: number): string =>
   ms === 0 ? "0ns" : ms < 1_000 ? `${ms}ms` : `${ms / 1_000}s`;
 
-const statusOf = (code: number | null, signal: NodeJS.Signals | null): string =>
-  signal !== null ? `signal: ${constants.signals[signal]} (${signal})` : `exit status: ${code}`;
+const statusOf = (code: number | null, signal: NodeJS.Signals | null): string => {
+  if (signal === null) return `exit status: ${code}`;
+  // A signal the platform has no name for is `SIG<n>` (`Group.signalName`): Rust prints its number.
+  const n = constants.signals[signal];
+  return n === undefined ? `signal: ${signal.slice(3)}` : `signal: ${n} (${signal})`;
+};
 
 /** Kills every group the job program still has: `Group.stopAll`. */
 export const stopAll = Group.stopAll;

@@ -43,16 +43,25 @@ export interface Exit {
 }
 
 /**
- * The holder: runs the command in its group, without the pipe, lets go at once of the job
- * program's other pipes, which the command holds, waits for it, writes its status on the pipe, and
- * waits on the pipe until it is killed. The pipe is closed by an `exec` of the command's own, as
- * `exec cmd 3>&-` keeps a copy of it open in some shells; and stdin is handed on through fd 4, as
- * some shells give a command run in the background `/dev/null`, whatever it redirects. The status
- * is the shell's: a command killed by a signal is 128 and its number, as one that exits with such a
- * code would also be; and what the shell says of it is said to no one.
+ * The holder: runs the command in its group as its own child, without the pipe, lets go at once of
+ * the job program's other pipes, which the command holds, waits for it, writes how it ended on the
+ * pipe, and waits on the pipe until it is killed. Perl, as a shell's `$?` after `wait` cannot tell
+ * an exit of 129 from SIGHUP: Perl's `$?` is the wait status itself. `/usr/bin/perl` is Debian's
+ * `perl-base`, which Debian marks essential, as `/bin/sh` is, and macOS ships it. Stdin is the
+ * holder's own, untouched until the command has it. Written: `x <status>` for an exit, `s <signal>`
+ * for a death by a signal. A command it cannot run exits 127, as a shell's does.
  */
-const HOLDER =
-  'exec 4<&0; ( exec 3>&- 0<&4 4<&-; exec "$@" ) & c=$!; exec </dev/null >/dev/null 2>&1 4<&-; wait "$c"; printf "%d\\n" "$?" >&3; read _ <&3';
+const HOLDER = [
+  // Opened close-on-exec, as Perl opens every descriptor past `$^F`, 2: the command has none of it.
+  'open(my $s, "+<&=", 3) or exit 125;',
+  "my $p = fork; exit 125 unless defined $p;",
+  "if ($p == 0) { exec { $ARGV[0] } @ARGV; exit 127 }",
+  'open(STDIN, "<", "/dev/null"); open(STDOUT, ">", "/dev/null"); open(STDERR, ">", "/dev/null");',
+  // Asked again only when a signal cut the wait short: EINTR, 4 on Linux and macOS.
+  "1 while waitpid($p, 0) == -1 && $! == 4;",
+  'syswrite($s, ($? & 127) ? "s " . ($? & 127) . "\n" : "x " . ($? >> 8) . "\n");',
+  "sysread($s, my $b, 1);",
+].join(" ");
 
 /** Where `spawn` finds an executable when its environment has no `PATH`: libuv's, as the C library's. */
 export const DEFAULT_PATH = "/usr/bin:/bin";
@@ -106,13 +115,19 @@ const refusal = (file: string, code: "ENOENT" | "EACCES") =>
     path: file,
   }) as NodeJS.ErrnoException;
 
-/** A status the holder wrote: the command's exit, or the signal that ended it. */
-const exitOf = (status: number): Exit => {
-  if (status > 128) {
-    const name = Object.entries(os.signals).find(([, n]) => n === status - 128)?.[0];
-    if (name !== undefined) return { code: null, signal: name as NodeJS.Signals };
-  }
-  return { code: status, signal: null };
+/**
+ * A signal's name, as Node's spawn names it: the first the platform lists for its number; one it
+ * has no name for, as Linux's realtime signals, `SIG<n>`.
+ */
+export const signalName = (n: number): NodeJS.Signals =>
+  (Object.entries(os.signals).find(([, v]) => v === n)?.[0] ?? `SIG${n}`) as NodeJS.Signals;
+
+/** What the holder wrote: `x <status>`, an exit, or `s <signal>`, a death by that signal. */
+export const exitOf = (said: string): Exit | undefined => {
+  const line = /^([xs]) (\d+)\n/.exec(said);
+  if (line === null) return undefined;
+  const n = Number(line[2]);
+  return line[1] === "x" ? { code: n, signal: null } : { code: null, signal: signalName(n) };
 };
 
 /**
@@ -135,7 +150,7 @@ export const spawn = (
 } => {
   const lookup = which(file, o.env.PATH, o.cwd);
   if ("refused" in lookup) throw refusal(file, lookup.refused);
-  const child = nodeSpawn("/bin/sh", ["-c", HOLDER, "mergeloop-group", lookup.found, ...args], {
+  const child = nodeSpawn("/usr/bin/perl", ["-e", HOLDER, "--", lookup.found, ...args], {
     cwd: o.cwd,
     env: { ...o.env },
     detached: true,
@@ -151,11 +166,9 @@ export const spawn = (
     status?.on("error", () => {});
     status?.on("data", (chunk: string) => {
       text += chunk;
-      const line = /^(\d+)\n/.exec(text);
-      if (line !== null && said === undefined) {
-        said = exitOf(Number(line[1]));
-        done(said);
-      }
+      if (said !== undefined) return;
+      said = exitOf(text);
+      if (said !== undefined) done(said);
     });
     child.once("exit", (code, signal) => {
       proof.open = false;

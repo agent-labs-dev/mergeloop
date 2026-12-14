@@ -148,6 +148,32 @@ describe("Group", () => {
       expect(existsSync(join(dir, "started"))).toBe(false);
     });
 
+  it("gives the command none of the holder's pipe: its status is the holder's to say", async () => {
+    const { child, group, exited } = Group.spawn(
+      "/bin/sh",
+      ["-c", "exec 2>/dev/null; echo forged >&3 && exit 0; exit 9"],
+      { cwd: tmpdir(), env: { PATH: process.env.PATH ?? "" }, stdin: "ignore" },
+    );
+    child.stdout?.resume();
+    child.stderr?.resume();
+    expect(await exited).toEqual({ code: 9, signal: null });
+    await Group.stop(Option.getOrThrow(group));
+  });
+
+  it("says a command found but not run exited 127, as a shell says it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "group-unrun-"));
+    writeFileSync(join(dir, "cmd"), "#!/nonexistent/interpreter\n", { mode: 0o755 });
+    const { child, group, exited } = Group.spawn("cmd", [], {
+      cwd: dir,
+      env: { PATH: dir },
+      stdin: "ignore",
+    });
+    child.stdout?.resume();
+    child.stderr?.resume();
+    expect(await exited).toEqual({ code: 127, signal: null });
+    await Group.stop(Option.getOrThrow(group));
+  });
+
   it("answers a stop once its holder is reaped: nothing of it is left open", async () => {
     const { g } = await group();
     let closed = false;

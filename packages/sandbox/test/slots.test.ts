@@ -64,6 +64,13 @@ describe("acquire", () => {
     expect(take(new Map(), request("k", 1, 2_200, 3), seen, 2_200)._tag).toBe("Acquired");
   });
 
+  it("an acquire accepted further ahead than ACQUIRE_WITHIN, by a clock ahead of this one, is stale", () => {
+    const now = 10 * Slots.ACQUIRE_WITHIN_MS;
+    const ahead = (by: number) => request("k", 1, now + by, 1);
+    expect(take(new Map(), ahead(Slots.ACQUIRE_WITHIN_MS + 1), none, now)._tag).toBe("Stale");
+    expect(take(new Map(), ahead(Slots.ACQUIRE_WITHIN_MS), none, now)._tag).toBe("Acquired");
+  });
+
   it("an acquire accepted longer ago than ACQUIRE_WITHIN is refused as stale", () => {
     expect(take(new Map(), request("k", 1, 0, 1), none, Slots.ACQUIRE_WITHIN_MS + 1)).toEqual({
       _tag: "Stale",

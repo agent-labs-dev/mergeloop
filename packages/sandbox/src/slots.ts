@@ -59,7 +59,7 @@ export type Acquired =
   | { readonly _tag: "Confirm"; readonly held: Lease }
   /** A later attempt of the job has been seen, or this one was released: it takes nothing. */
   | { readonly _tag: "Superseded" }
-  /** Accepted longer ago than `ACQUIRE_WITHIN_MS`: a delayed request, never granted. */
+  /** Accepted further than `ACQUIRE_WITHIN_MS` from now, either way: never granted. */
   | { readonly _tag: "Stale" }
   | { readonly _tag: "AtCapacity"; readonly scope: "installation" | "total" }
   /** The key holds a lease for another installation. */
@@ -98,7 +98,9 @@ export const acquire = (
   now: number,
   limits = LIMITS,
 ): Acquired => {
-  if (now - req.acceptedAt > ACQUIRE_WITHIN_MS) return { _tag: "Stale" };
+  // Either way: nothing ties the runner's clock to this one, and a request from far ahead of it
+  // could outlive the time a released attempt is remembered.
+  if (Math.abs(now - req.acceptedAt) > ACQUIRE_WITHIN_MS) return { _tag: "Stale" };
   const held = leases.get(req.key);
   if (held !== undefined && held.installationId !== req.installationId)
     return { _tag: "KeyReused" };

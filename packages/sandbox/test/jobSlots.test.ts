@@ -135,6 +135,18 @@ describe("JobSlots", () => {
     }),
   );
 
+  it.effect("a release said again writes nothing", () =>
+    Effect.gen(function* () {
+      const { storage, slots } = yield* setup;
+      yield* slots.acquire(request("k", 1, 0, 1));
+      yield* slots.release("k", 1);
+      const once = (yield* storage.seen).get("k");
+      yield* TestClock.adjust(MIN);
+      yield* slots.release("k", 1);
+      expect((yield* storage.seen).get("k")).toEqual(once);
+    }),
+  );
+
   it.effect("a late release from an earlier attempt leaves a later attempt's lease", () =>
     Effect.gen(function* () {
       const { storage, slots } = yield* setup;
@@ -150,6 +162,8 @@ describe("JobSlots", () => {
     Effect.gen(function* () {
       const { storage, fake, slots } = yield* setup;
       yield* slots.acquire(request("old", 1, 0));
+      // Accepted half an hour on, by the slots' clock as by its runner's.
+      yield* TestClock.setTime(30 * MIN);
       yield* slots.acquire(request("new", 1, 30 * MIN));
       yield* TestClock.setTime(DUE);
       const fiber = yield* Effect.forkChild(slots.reconcile);

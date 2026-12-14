@@ -139,7 +139,7 @@ describe("the slots' object", () => {
     }).pipe(Effect.provide(Db)),
   );
 
-  it.effect("answers a call it committed even when setting the alarm after it fails", () =>
+  it.effect("commits a call and its alarm together, or neither", () =>
     Effect.gen(function* () {
       const rows = yield* Effect.andThen(SlotRows.migrate, SlotRows.storage);
       const alarm = fakeAlarm();
@@ -150,11 +150,13 @@ describe("the slots' object", () => {
         delete: broken ? Effect.die("the alarm is down") : alarm.delete,
       });
       broken = true;
+      // The alarm cannot be set: the lease it would wake for is not taken either.
+      expect((yield* Effect.exit(slots.acquire(req("k", 0))))._tag).toBe("Failure");
+      expect((yield* rows.all).has("k")).toBe(false);
+      broken = false;
       const got = yield* Effect.exit(slots.acquire(req("k", 0)));
       expect(got._tag === "Success" && got.value._tag).toBe("Acquired");
-      expect((yield* rows.all).has("k")).toBe(true);
-      const freed = yield* Effect.exit(slots.release("k", 1));
-      expect(freed._tag === "Success" && freed.value).toBe(true);
+      expect(yield* alarm.get).not.toBeNull();
     }).pipe(Effect.provide(Db)),
   );
 

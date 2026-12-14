@@ -104,10 +104,18 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         yield* released(key, attempt);
       });
 
-    /** Remembers `attempt` released, unless a later one of the key has been seen. */
+    /**
+     * Remembers `attempt` released, unless a later one of the key has been seen, or it already
+     * is: a release said again writes nothing.
+     */
     const released = (key: string, attempt: number) =>
       Effect.gen(function* () {
-        if (attempt < ((yield* storage.seen).get(key)?.attempt ?? 0)) return;
+        const last = (yield* storage.seen).get(key);
+        if (
+          last !== undefined &&
+          (attempt < last.attempt || (attempt === last.attempt && last.released))
+        )
+          return;
         yield* storage.see(key, { attempt, released: true, at: yield* Clock.currentTimeMillis });
       });
 

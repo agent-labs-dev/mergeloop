@@ -1,8 +1,7 @@
 // The job slots' object as its Durable Object runs it: the logic (`JobSlots.ts`) over its rows,
-// with its alarm kept on the next time it has something to do, and the runners reached through
-// their namespace. The alarm is the object's own schedule; the Worker's cron also calls
-// `reconcile`, so an alarm lost between a write and its rescheduling delays a round by at most
-// the cron's period.
+// with its alarm kept on the next time it has something to do, set in the transaction of every
+// write, and the runners reached through their namespace. The Worker's cron also calls
+// `reconcile`.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
@@ -50,11 +49,10 @@ export interface Alarm {
 /**
  * The object's calls over its rows, its runners and its alarm. Built on every activation, it
  * first sets the alarm from what the rows need, so an object rebuilt at any point keeps its
- * schedule. A call that changed the rows sets it again: never before now, and an alarm already due
- * is left to fire. Rounds run one at a time, whatever fires them, and a round records when it
- * began, with the alarm, before it asks anything, so a call meanwhile schedules from it. Once a
- * call has committed, failing to set the alarm does not fail it: the next call, round, activation
- * or the Worker's cron sets it.
+ * schedule. Every transaction sets it again from what it leaves, and commits with it: never
+ * before now, and an alarm already due is left to fire. Rounds run one at a time, whatever fires
+ * them, and a round records when it began, with the alarm, before it asks anything, so a call
+ * meanwhile schedules from it.
  */
 export const serve = (
   storage: Storage,
@@ -63,42 +61,41 @@ export const serve = (
   limits = Slots.LIMITS,
 ) =>
   Effect.gen(function* () {
-    const slots = yield* JobSlots.make(storage, runner, limits);
-    const reschedule = (began?: number) =>
-      storage.transaction(
-        Effect.gen(function* () {
-          if (began !== undefined) yield* storage.roundBegan(began);
-          const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
-          const now = yield* Clock.currentTimeMillis;
-          // Written only when it moves. Due now: an alarm already due fires as it is; moving it
-          // would push it back.
-          const set = yield* alarm.get;
-          if (want === null) {
-            if (set !== null) yield* alarm.delete;
-          } else if (want > now) {
-            if (set !== want) yield* alarm.set(want);
-          } else if (set === null || set > now) yield* alarm.set(now);
-        }),
-      );
-    const after = (began?: number) => Effect.catchCause(reschedule(began), () => Effect.void);
-    yield* reschedule();
+    /**
+     * The alarm, set from the rows inside the transaction that wrote them, so the two commit
+     * together. Written only when it moves. Due now: an alarm already due fires as it is; moving it
+     * would push it back.
+     */
+    const schedule = Effect.gen(function* () {
+      const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
+      const now = yield* Clock.currentTimeMillis;
+      const set = yield* alarm.get;
+      if (want === null) {
+        if (set !== null) yield* alarm.delete;
+      } else if (want > now) {
+        if (set !== want) yield* alarm.set(want);
+      } else if (set === null || set > now) yield* alarm.set(now);
+    });
+    // Every transaction of the slots sets the alarm from what it leaves.
+    const slots = yield* JobSlots.make(
+      { ...storage, transaction: (e) => storage.transaction(Effect.tap(e, () => schedule)) },
+      runner,
+      limits,
+    );
+    const begin = (began: number) =>
+      storage.transaction(Effect.andThen(storage.roundBegan(began), schedule));
+    yield* storage.transaction(schedule);
     const oneRound = Semaphore.makeUnsafe(1);
     const round = Semaphore.withPermit(
       oneRound,
       Effect.gen(function* () {
-        const began = yield* Clock.currentTimeMillis;
-        yield* after(began);
-        const report = yield* slots.reconcile;
-        yield* after();
-        return report;
+        yield* begin(yield* Clock.currentTimeMillis);
+        return yield* slots.reconcile;
       }),
     );
     return {
-      acquire: (req: Slots.AcquireRequest) =>
-        Effect.tap(slots.acquire(req), (got) => (got._tag === "Acquired" ? after() : Effect.void)),
-      release: (key: string, attempt: number) =>
-        // Freeing nothing, it may still remember the attempt released, a row forgotten in time.
-        Effect.tap(slots.release(key, attempt), () => after()),
+      acquire: slots.acquire,
+      release: slots.release,
       /** A round for the Worker's cron. */
       reconcile: round,
       /** The object's alarm: a round, which also forgets attempts seen long enough. */

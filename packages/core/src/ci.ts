@@ -39,9 +39,22 @@ export const verifyFromCi = (
   const commands: Array<string> = [];
   for (const [path, yaml] of files) {
     if (!isWorkflow(path) || !runsForAPullRequest(yaml)) continue;
-    for (const command of runCommands(yaml)) {
-      if (!runsInACheckout(command) || commands.includes(command)) continue;
-      commands.push(command);
+    for (const { dir, run } of runCommands(yaml)) {
+      if (dir === undefined) {
+        if (!runsInACheckout(run) || commands.includes(run)) continue;
+        commands.push(run);
+      } else {
+        // As the Rust judges `cd <dir> && <run>`, without building it: a `cd` passes the "only
+        // prints" rule, and no pattern a command must not hold has an `&`, so none spans the `&&`.
+        // A run already judged under this directory is judged the same.
+        if (dir.seen.has(run)) continue;
+        dir.seen.add(run);
+        dir.needsCi ??= needsCi(`cd ${dir.path} `);
+        if (dir.needsCi || needsCi(run)) continue;
+        const command = `cd ${dir.path} && ${run}`;
+        if (commands.includes(command)) continue;
+        commands.push(command);
+      }
       if (commands.length === MAX) return commands;
     }
   }
@@ -53,30 +66,39 @@ const isWorkflow = (path: string): boolean => path.endsWith(".yml") || path.ends
 /** Whether a workflow runs on a pull request, whose head is what a review can check. */
 const runsForAPullRequest = (yaml: string): boolean => yaml.includes("pull_request");
 
+/**
+ * A working directory, and what is known of the commands run from it: whether `cd` to it is one
+ * a checkout cannot run, and the runs already judged under it.
+ */
+type Dir = { readonly path: string; needsCi?: boolean; readonly seen: Set<string> };
+const dirOf = (path: string): Dir => ({ path, seen: new Set() });
+
 /** A step being read: the indent of its keys, its command and its working directory. */
-type Step = { readonly indent: number; run: string | undefined; dir: string | undefined };
+type Step = { readonly indent: number; run: string | undefined; dir: Dir | undefined };
 
 /** A `defaults.run.working-directory` in effect, by the indent of its `defaults:` key. */
-type Default = { readonly indent: number; readonly dir: string };
+type Default = { readonly indent: number; readonly dir: Dir };
+
+/** A step's command, and the directory it is run from, joined only once it is kept. */
+type Run = { readonly dir: Dir | undefined; readonly run: string };
 
 /**
- * The commands a workflow's steps run: a one-line `run:`, or a `run: |` block joined with `&&`,
- * run from the step's `working-directory` or the inherited `defaults.run` one. A block that holds
- * control flow, or a command that goes on past its line, is left out: its lines do not join that
- * way.
+ * The commands a workflow's steps run, one at a time as they are read: a one-line `run:`, or a
+ * `run: |` block joined with `&&`, run from the step's `working-directory` or the inherited
+ * `defaults.run` one. A block that holds control flow, or a command that goes on past its line,
+ * is left out: its lines do not join that way. What each costs is its own lines: none is joined
+ * to its directory here.
  */
-const runCommands = (yaml: string): Array<string> => {
+function* runCommands(yaml: string): Generator<Run> {
   const all = lines(yaml);
-  const commands: Array<string> = [];
-  let defaults: Array<Default> = [];
+  const defaults: Array<Default> = [];
   let defaultsIndent = 0;
   let step: Step | undefined;
-  const finish = () => {
-    if (step?.run !== undefined) {
-      const dir = step.dir ?? defaults[defaults.length - 1]?.dir;
-      commands.push(dir === undefined ? step.run : `cd ${dir} && ${step.run}`);
-    }
+  const finish = (): Run | undefined => {
+    const s = step;
     step = undefined;
+    if (s?.run === undefined) return undefined;
+    return { dir: s.dir ?? defaults[defaults.length - 1]?.dir, run: s.run };
   };
   let i = 0;
   while (i < all.length) {
@@ -85,20 +107,27 @@ const runCommands = (yaml: string): Array<string> => {
     const trimmed = trimStart(line);
     if (trimmed === "" || trimmed.startsWith("#")) continue;
     const indent = utf8Len(line) - utf8Len(trimmed);
-    if (step !== undefined && indent < step.indent) finish();
-    defaults = defaults.filter((d) => indent >= d.indent);
+    if (step !== undefined && indent < step.indent) {
+      const ran = finish();
+      if (ran !== undefined) yield ran;
+    }
+    // The Rust keeps those set at this indent or less. Only the last kept is read, and one set
+    // further in than a later one is gone before it: popping from the end is the same, in linear
+    // time.
+    while ((defaults[defaults.length - 1]?.indent ?? -1) > indent) defaults.pop();
     const item = trimmed.startsWith("- ") ? trimmed.slice(2) : undefined;
     const key = trimStart(item ?? trimmed);
     // The indent of this line's key, past any sequence marker.
     const keyIndent = utf8Len(line) - utf8Len(key);
     // A sequence item starts a step, unless it is a list nested inside the current one.
     if (item !== undefined && (step === undefined || keyIndent <= step.indent)) {
-      finish();
+      const ran = finish();
+      if (ran !== undefined) yield ran;
       step = { indent: keyIndent, run: undefined, dir: undefined };
     }
     if (key.startsWith("defaults:")) defaultsIndent = keyIndent;
     if (key.startsWith("working-directory:")) {
-      const dir = scalar(trim(key.slice("working-directory:".length)));
+      const dir = dirOf(scalar(trim(key.slice("working-directory:".length))));
       if (step === undefined) defaults.push({ indent: defaultsIndent, dir });
       else if (step.indent === keyIndent) step.dir = dir;
       continue;
@@ -136,9 +165,9 @@ const runCommands = (yaml: string): Array<string> => {
     }
     step.run = block.join(" && ");
   }
-  finish();
-  return commands;
-};
+  const ran = finish();
+  if (ran !== undefined) yield ran;
+}
 
 /** A one-line YAML scalar's value: a quoted scalar unquoted, a plain one as it is. */
 const scalar = (value: string): string => {
@@ -177,12 +206,20 @@ const stripInlineComment = (line: string): string => {
       escaped = true;
     } else if (c === "'" || c === '"') {
       quote = c;
-    } else if (c === "#" && (at === 0 || endsWithWhitespace(line.slice(0, at)))) {
+    } else if (c === "#" && (at === 0 || isWhitespace(line[at - 1] as string))) {
+      // The char before is one UTF-16 unit when it is whitespace: all of `White_Space` is BMP.
       return trimEnd(line.slice(0, at));
     }
   }
   return line;
 };
+
+/** Whether `text` holds what only CI has, or a tool that reaches outside the checkout. */
+const needsCi = (text: string): boolean => {
+  const lower = text.toLowerCase();
+  return NEEDS.some((n) => lower.includes(n));
+};
+const NEEDS = [...NEEDS_CI, ...NEEDS_A_HOST];
 
 /** Whether each line is a whole command, so `&&` can join them. */
 const linesJoin = (block: ReadonlyArray<string>): boolean =>
@@ -195,8 +232,7 @@ const linesJoin = (block: ReadonlyArray<string>): boolean =>
  * secret and no host of its own.
  */
 const runsInACheckout = (command: string): boolean => {
-  const lower = command.toLowerCase();
-  if ([...NEEDS_CI, ...NEEDS_A_HOST].some((n) => lower.includes(n))) return false;
+  if (needsCi(command)) return false;
   // A step that only prints is not a check: keep it only when one of its commands is a check, so
   // a status message ahead of the tests does not discard them.
   return command
@@ -209,10 +245,4 @@ const runsInACheckout = (command: string): boolean => {
       // to another command may run a check after it.
       return (first !== "echo" && first !== "printf") || /[;|&\n`]/.test(c);
     });
-};
-
-const endsWithWhitespace = (s: string): boolean => {
-  const chars = [...s];
-  const last = chars[chars.length - 1];
-  return last !== undefined && isWhitespace(last);
 };

@@ -23,24 +23,30 @@ export const isWhitespace = (c: string): boolean => {
   );
 };
 
-/** Rust's `str::trim_start`. */
-export const trimStart = (s: string): string => {
-  const chars = [...s];
+// Every `White_Space` code point is in the BMP, one UTF-16 unit, and no half of a surrogate pair
+// is one: scanning by unit is scanning by char, and holds no copy of the input.
+const start = (s: string): number => {
   let i = 0;
-  while (i < chars.length && isWhitespace(chars[i] as string)) i++;
-  return chars.slice(i).join("");
+  while (i < s.length && isWhitespace(s[i] as string)) i++;
+  return i;
 };
+const end = (s: string, from: number): number => {
+  let n = s.length;
+  while (n > from && isWhitespace(s[n - 1] as string)) n--;
+  return n;
+};
+
+/** Rust's `str::trim_start`. */
+export const trimStart = (s: string): string => s.slice(start(s));
 
 /** Rust's `str::trim_end`. */
-export const trimEnd = (s: string): string => {
-  const chars = [...s];
-  let n = chars.length;
-  while (n > 0 && isWhitespace(chars[n - 1] as string)) n--;
-  return chars.slice(0, n).join("");
-};
+export const trimEnd = (s: string): string => s.slice(0, end(s, 0));
 
 /** Rust's `str::trim`. JavaScript's `trim` also strips U+FEFF, and keeps U+0085. */
-export const trim = (s: string): string => trimEnd(trimStart(s));
+export const trim = (s: string): string => {
+  const from = start(s);
+  return s.slice(from, end(s, from));
+};
 
 /** Rust's `str::split_whitespace`. */
 export const splitWhitespace = (s: string): Array<string> => {

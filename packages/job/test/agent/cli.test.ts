@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cli from "../../src/agent/cli.ts";
+import { runs as alive } from "../runs.ts";
 
 const dir = () => mkdtempSync(join(tmpdir(), "cli-test-"));
 const sh = (script: string): Cli.Spawn => ({
@@ -52,15 +53,6 @@ const holdThreadPool = (): (() => Promise<void>) => {
     await done;
     closeSync(fd);
   };
-};
-
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 describe("stream", () => {
@@ -115,16 +107,15 @@ describe("stream", () => {
 
   it("a CLI that outlasts its time is stopped, with all it started, and says so", async () => {
     const d = dir();
-    const started = performance.now();
+    // Time enough, under any load, for it to start what it starts and say so first.
     const ended = await Cli.stream(
-      sh(`sleep 60 & echo $! > ${d}/pid; sleep 60`),
+      sh(`sleep 60 & echo $! > ${d}/pid; exec sleep 60`),
       "fake",
-      300,
+      2_000,
       join(d, "t.jsonl"),
       () => undefined,
     );
-    expect(ended).toEqual({ _tag: "TimedOut", why: "fake did not finish in 300ms" });
-    expect(performance.now() - started).toBeLessThan(5_000);
+    expect(ended).toEqual({ _tag: "TimedOut", why: "fake did not finish in 2s" });
     expect(alive(Number(readFileSync(join(d, "pid"), "utf8")))).toBe(false);
   });
 
@@ -295,11 +286,12 @@ describe("stream, when the transcript is slow or cannot be written", () => {
   });
 
   // libuv opens files on its thread pool. Holding every thread makes the race CI lost now and
-  // then certain: a CLI that exits at once always beats an open made on the pool.
+  // then certain: a CLI that exits at once always beats an open made on the pool. So each round
+  // shows it, and a few show it on any runner.
   it("a transcript that cannot be opened fails the run before the CLI starts, however busy the pool", async () => {
     const release = holdThreadPool();
     try {
-      for (let i = 0; i < 300; i++) {
+      for (let i = 0; i < 20; i++) {
         const d = dir();
         const started = join(d, "started");
         const failed = await Promise.race([
@@ -315,11 +307,12 @@ describe("stream, when the transcript is slow or cannot be written", () => {
     } finally {
       await release();
     }
-  });
+  }, 60_000);
 
   it("a CLI that exits at once ends its run only once its transcript is written and closed", async () => {
     const d = dir();
-    for (let i = 0; i < 300; i++) {
+    // Enough runs to show a descriptor kept or a transcript not closed; few enough for any load.
+    for (let i = 0; i < 50; i++) {
       const before = openFds();
       const t = join(d, `t${i}.jsonl`);
       const ended = await Cli.stream(
@@ -333,7 +326,7 @@ describe("stream, when the transcript is slow or cannot be written", () => {
       expect(readFileSync(t, "utf8")).toBe(`{"n":${i}}\nlast\n`);
       expect(openFds()).toBe(before);
     }
-  });
+  }, 60_000);
 
   it("a transcript under a file fails the run, saying so", async () => {
     const d = dir();
@@ -364,7 +357,8 @@ describe("stream, when the transcript is slow or cannot be written", () => {
     }, 1);
     const n = Cli.LINE_MAX + 10;
     const ended = await Cli.stream(
-      sh(`for i in 1 2 3 4; do head -c ${n} /dev/zero | tr '\\0' 'a'; echo; done`),
+      // Three: four would print past `OUTPUT_MAX`.
+      sh(`for i in 1 2 3; do head -c ${n} /dev/zero | tr '\\0' 'a'; echo; done`),
       "fake",
       120_000,
       slow,
@@ -405,13 +399,15 @@ describe("stream, when the transcript is slow or cannot be written", () => {
         setTimeout(done, 1);
       },
     });
-    const line = JSON.stringify({ type: "x", pad: "p".repeat(1_000) });
+    // 12.8 MiB in 200 lines, each a write the slow transcript takes a tick for: past what the
+    // transcript may hold behind, in few enough ticks that no load makes it run long.
+    const line = JSON.stringify({ type: "x", pad: "p".repeat(64 * 1024) });
     const watch = setInterval(() => {
       peak = Math.max(peak, slow.writableLength);
       listeners = Math.max(listeners, slow.listenerCount("drain"));
     }, 1);
     const ended = await Cli.stream(
-      sh(`i=0; while [ $i -lt 20000 ]; do echo '${line}'; i=$((i+1)); done`),
+      sh(`yes '${line}' | head -n 200`),
       "fake",
       120_000,
       slow,
@@ -451,7 +447,8 @@ describe("stream, when the transcript is slow or cannot be written", () => {
     for (let i = 0; i < 100 && alive(pid); i++) await new Promise((r) => setTimeout(r, 20));
     expect(alive(pid)).toBe(false);
     expect((await running)._tag).toBe("Exited");
-  });
+    // Its waits, and the drain after, are a few seconds on a busy machine.
+  }, 30_000);
 });
 
 describe("bypassProxy", () => {

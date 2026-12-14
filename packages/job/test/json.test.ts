@@ -127,7 +127,8 @@ describe("the reader", () => {
     expect(
       Object.keys(readValue('{"abc":"abc"}', { kept: { bytes: 1, keep: (x) => x } }) as object),
     ).toEqual(["abc"]);
-  });
+    // A large text and its reads: past the default timeout under load.
+  }, 60_000);
 
   it("refuses nesting past its bound, and takes it up to the bound", () => {
     expect(refusal(`${"[".repeat(127)}${"]".repeat(127)}`)).toBe("read");

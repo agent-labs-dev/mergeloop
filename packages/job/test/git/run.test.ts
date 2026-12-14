@@ -1,11 +1,12 @@
 // The one way the job program runs git: as `crates/git` runs it, with a bound on how long and on
 // how much it says. Against real repositories built here, and a fake `git` that shows what it
 // was given.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import * as Option from "effect/Option";
 import * as Group from "../../src/agent/group.ts";
 import * as Budget from "../../src/budget.ts";
 import * as Child from "../../src/child.ts";
@@ -271,7 +272,8 @@ describe("a bound is a bound, whatever git started does", () => {
     const e = await failure(
       Git.run(
         { cwd: dir(), args: ["log"], outputMax: 4, timeoutMs: 30_000 },
-        fakeGit(`${escapes(pidFile)}; printf abcdefgh; sleep 30`),
+        // Its last process is its own, run by exec: no fork races the kill (see Group.stop).
+        fakeGit(`${escapes(pidFile)}; printf abcdefgh; exec sleep 30`),
       ),
     );
     using _ = escaped(pidFile);
@@ -410,13 +412,18 @@ process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: pe
   });
 
   it("a group that is still there stays counted for the way out", async () => {
-    const child = spawn("sleep", ["30"], { detached: true, stdio: "ignore" });
-    const group = { pid: child.pid as number };
+    const { child, group: started } = Group.spawn("sleep", ["30"], {
+      cwd: dir(),
+      env: { PATH: process.env.PATH ?? "" },
+      stdin: "ignore",
+    });
+    const group = Option.getOrThrow(started);
     Group.track(group);
     Group.untrack(group);
     Group.stopAll();
     await new Promise((done) => child.once("exit", done));
     expect(child.signalCode).toBe("SIGKILL");
+    await group.proof?.closed;
     Group.untrack(group);
     expect(Group.running().has(group)).toBe(false);
   });

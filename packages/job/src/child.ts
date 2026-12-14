@@ -14,7 +14,7 @@
 // `Group.STOP_WAIT_MS`), its output is waited for at most `GRACE_MS` more, then its pipes are
 // closed. A process outside its group that still holds its output, or a group that would not
 // stop, is left behind, and the answer says so.
-import { spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 import { keepable } from "@mergeloop/core";
 import * as Option from "effect/Option";
@@ -89,21 +89,23 @@ export const run = (o: Options): Promise<Ended> =>
       resolve({ _tag: "Cut", why, left: "none", read: 0, before: 0 });
       return;
     }
-    let child: ReturnType<typeof spawn>;
+    let child: ChildProcess;
+    let group: Option.Option<Group.Group>;
     try {
-      child = spawn(o.file, [...o.args], {
+      ({ child, group } = Group.spawn(o.file, o.args, {
         cwd: o.cwd,
-        env: { ...o.env },
-        stdio: [o.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-        detached: true,
-      });
+        env: o.env,
+        stdin: o.input === undefined ? "ignore" : "pipe",
+      }));
     } catch (e) {
       resolve({ _tag: "Unstarted", message: String(e) });
       return;
     }
-    const group = Group.ledBy(child.pid ?? 0);
     if (Option.isSome(group)) Group.track(group.value);
-    const stop = () => (Option.isSome(group) ? Group.stop(group.value) : Promise.resolve());
+    /** Stops its group once: every path that asks again waits on the one stop. */
+    let stopping: Promise<void> | undefined;
+    const stop = () =>
+      (stopping ??= Option.isSome(group) ? Group.stop(group.value) : Promise.resolve());
     const left = (held: boolean): Left =>
       Option.isSome(group) && Group.exists(group.value) ? "group" : held ? "held" : "none";
     const closed = new Promise<true>((done) => child.once("close", () => done(true)));

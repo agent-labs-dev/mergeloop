@@ -16,7 +16,7 @@ const spent = (f: () => void) => {
 
 describe("a step's budget", () => {
   it("lets a step read up to its bytes, and fails it one past", () => {
-    const b = Budget.of("a read", bounds, 0);
+    const b = Budget.of("a read", bounds);
     Budget.read(b, 10);
     expect(b.bytes).toBe(10);
     const e = spent(() => Budget.read(b, 1));

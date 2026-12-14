@@ -38,5 +38,6 @@ describe("Git.commitMessage memory under OUTPUT_MAX", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+    // A commit of 15.5 MiB and a Node of its own: past the default timeout under load.
+  }, 60_000);
 });

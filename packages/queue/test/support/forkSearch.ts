@@ -8,6 +8,7 @@
 // switched off, retargets away and back, and a draft or edits toggled inside the job's own
 // reads), with a second oracle beside the head property: what the fork spent, as the
 // sandbox saw it, is within `FORK_SPEND` for each labelling, and a PR behind it merges.
+import { expect } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import { Loop, Queue } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -42,6 +43,45 @@ export type QueueState =
   | "running_checks"
   | "running_merge_pending"
   | "resumed_merge";
+
+/**
+ * A merge GitHub had accepted before the unlabel, with no labelling after: the queue asked while
+ * the PR was labelled, and GitHub's asynchronous merge cannot be taken back. The Rust's cannot
+ * either. Reached since the setup reaches a pending merge.
+ */
+const acceptedPending = (v: Violation) =>
+  v.kind === "property" &&
+  v.state === "running_merge_pending" &&
+  v.seq.some((m) => /^U_(now|late|lost)$/.test(m)) &&
+  !v.seq.some((m) => /^L_/.test(m));
+
+/** The states a fork is queued in: in a lane, or its job running. */
+const QUEUED: ReadonlySet<QueueState> = new Set([
+  "waiting_lane",
+  "running_rebasing",
+  "running_checks",
+  "running_merge_pending",
+]);
+
+/**
+ * Whether a search can start from `st` with `opts`: a fork is queued only on a pin, so only where
+ * webhooks deliver its first labelling, stamped within `LABEL_TIME_EARLY` before and
+ * `LABEL_TIME_LATE` after it. Without one, a queued state cannot be reached: the family's
+ * `not_queued` search is that start. Nor does a job wait on its checks where each rebase's checks
+ * pass at once, as a hook's green rebases do.
+ */
+const startable = (st: QueueState, opts: ScenarioOpts): boolean => {
+  if (!QUEUED.has(st)) return true;
+  if (st === "running_checks" && opts.greenRebase === true && opts.onCallHook !== undefined) {
+    return false;
+  }
+  const skew = opts.skewL0Ms ?? 0;
+  return (
+    (opts.webhooks ?? true) &&
+    skew >= -Duration.toMillis(Loop.LABEL_TIME_EARLY) &&
+    skew <= Duration.toMillis(Loop.LABEL_TIME_LATE)
+  );
+};
 
 interface MergeSnap {
   readonly pr: number;
@@ -887,3 +927,310 @@ export const runScenario = (
 
 /** A bounded search runs long by nature: minutes on a loaded machine, not the suite's 60s. */
 export const SEARCH_TIMEOUT = 300_000;
+
+/**
+ * The search's families: `families`, every sequence of labels, pushes and deliveries the families
+ * A to H enumerate; `loops`, I, each repeated cycle of a fork's state, on the cost oracle.
+ */
+export const mainSearch = (part: "families" | "loops") =>
+  Effect.gen(function* () {
+    const violations: Array<Violation> = [];
+    let runs = 0;
+    const search = (st: QueueState, seq: ReadonlyArray<string>, opts: ScenarioOpts) =>
+      startable(st, opts)
+        ? Effect.map(runScenario(st, seq, opts), (v) => {
+            runs += 1;
+            if (v !== null) violations.push(v);
+          })
+        : Effect.void;
+
+    const states: ReadonlyArray<QueueState> = [
+      "not_queued",
+      "waiting_pin",
+      "waiting_lane",
+      "running_rebasing",
+      "running_checks",
+      "running_merge_pending",
+      "resumed_merge",
+    ];
+
+    if (part === "families") {
+      // A. Nothing lost, late or lagging, with a 31s gap past LABEL_QUIET and a case-only rename.
+      for (const st of states) {
+        for (const stepMs of [0, SEC]) {
+          for (const seq of [
+            ["U_now", "P1", "L_now", "P0"],
+            ["U_now", "wait_31s", "P1", "L_now", "P0"],
+            ["U_now", "wait_31s", "P1", "L_now", "P0", "D_replay_L0"],
+            ["U_now", "P1", "L_now", "P0", "flood_18_after"],
+            ["U_now", "P1", "L_now", "P0", "flood_19_after"],
+            ["U_now", "P1", "L_now", "P0", "flood_20_after"],
+            ["flood_19_before", "U_now", "P1", "L_now", "P0"],
+            ["close", "P1", "reopen", "P0"],
+            ["close", "tick_30s", "reopen", "U_now", "wait_31s", "P1", "L_now", "P0"],
+            ["draft_on", "U_now", "wait_31s", "P1", "L_now", "draft_off", "P0"],
+            ["retarget_dev", "method_switch"],
+            ["retarget_release", "method_switch"],
+            ["method_switch", "U_now"],
+            ["method_switch", "U_now", "wait_31s", "P1", "L_now", "P0"],
+            ["rename_config", "tick_30s", "U_now", "P1", "L_now", "restore_config", "P0"],
+            ["stack_fork_under_2", "method_switch"],
+            ["P1", "label_rename_swap_now", "P0"],
+            ["P1", "label_delete_recreate_now", "P0"],
+            ["label_rename_case_now", "P1", "P0"],
+          ]) {
+            yield* search(st, seq, { family: "A_class_a_core", stepMs });
+          }
+        }
+      }
+
+      // B. Asymmetric skew INSIDE [-1s, +2s] with waits [0, 1, 2, 3, 31s], nothing lost
+      for (const st of ["not_queued", "waiting_lane", "running_checks", "resumed_merge"] as const) {
+        for (const skewL0Ms of [-SEC, 0, SEC, 2 * SEC]) {
+          for (const skewUMs of [-SEC, 0, SEC]) {
+            for (const skewL1Ms of [-SEC, 0, SEC, 2 * SEC]) {
+              for (const wait of [[], ["wait_1s"], ["wait_2s"], ["wait_3s"], ["wait_31s"]]) {
+                yield* search(st, ["U_now", "P1", ...wait, "L_now", "P0"], {
+                  family: "B_asym_skew_in_bounds_no_loss",
+                  stepMs: 0,
+                  skewL0Ms,
+                  skewUMs,
+                  skewL1Ms,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // C. Asymmetric skew INSIDE [-1s, +2s] with lost deliveries + ordinary 5m late HTTP delivery
+      for (const st of ["not_queued", "running_checks", "resumed_merge"] as const) {
+        for (const skewL0Ms of [-SEC, 0, SEC, 2 * SEC]) {
+          for (const wait of [[], ["wait_1s"], ["wait_2s"], ["wait_3s"], ["wait_31s"]]) {
+            yield* search(st, ["U_lost", "P1", ...wait, "L_lost", "P0"], {
+              family: "C_asym_skew_in_bounds_lost",
+              stepMs: 0,
+              skewL0Ms,
+            });
+          }
+        }
+        yield* search(
+          "not_queued",
+          ["L0_late", "U_lost", "P1", "wait_31s", "L_lost", "P0", "wait_5m", "D_fifo"],
+          {
+            family: "C2_ordinary_late_http_delivery_5m",
+            stepMs: 0,
+          },
+        );
+      }
+
+      // D. Skew past bounds UP TO AND INCLUDING LABEL_QUIET (+30s) & deep early (-31s), waits up to late+1s!
+      for (const skewL0Ms of [-31 * SEC, -2 * SEC, 3 * SEC, 10 * SEC, 29 * SEC, 30 * SEC]) {
+        const late = Math.max(0, skewL0Ms / SEC);
+        for (const st of [
+          "not_queued",
+          "waiting_lane",
+          "running_checks",
+          "resumed_merge",
+        ] as const) {
+          for (const u of ["U_now", "U_lost"] as const) {
+            for (const l of ["L_now", "L_lost"] as const) {
+              for (const wait of [
+                [`wait_${Math.max(1, late - 1)}s`],
+                [`wait_${Math.max(1, late)}s`],
+                [`wait_${late + 1}s`],
+              ]) {
+                yield* search(st, [u, "P1", ...wait, l, "P0"], {
+                  family: `D_up_to_quiet_L0_${skewL0Ms}ms`,
+                  stepMs: 0,
+                  skewL0Ms,
+                  skewL1Ms: u === "U_now" && l === "L_now" ? -SEC : 0,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // D2. Past LABEL_QUIET: +31s and +32s (with 0s skew AND -1s skew on L1, arriving & lost)
+      for (const skewL0Ms of [31 * SEC, 32 * SEC]) {
+        for (const st of [
+          "not_queued",
+          "waiting_lane",
+          "running_checks",
+          "resumed_merge",
+        ] as const) {
+          for (const skewL1Ms of [0, -SEC]) {
+            for (const mode of ["arriving", "lost"] as const) {
+              for (const wait of ["wait_30s", "wait_31s", "wait_32s"]) {
+                const u = mode === "arriving" ? "U_now" : "U_lost";
+                const l = mode === "arriving" ? "L_now" : "L_lost";
+                yield* search(st, [u, "P1", wait, l, "P0"], {
+                  family: `D2_past_quiet_${skewL0Ms}ms_${mode}_L1_${skewL1Ms}ms`,
+                  stepMs: 0,
+                  skewL0Ms,
+                  skewL1Ms,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // E. Label rename/delete: lost deliveries, delayed renames, AND DELIVERED labelChanged + reordered/replayed L0!
+      for (const st of ["not_queued", "waiting_lane", "running_checks", "resumed_merge"] as const) {
+        for (const wait of [[], ["wait_1s"]]) {
+          yield* search(st, ["P1", ...wait, "label_rename_swap", "P0"], {
+            family: "E1_rename_swap_lost",
+          });
+          yield* search(st, ["P1", ...wait, "label_delete_recreate_lost", "P0"], {
+            family: "E2_delete_recreate_lost",
+          });
+          // BOTH labelChanged delivered, then L0 replayed (zero lost deliveries!)
+          yield* search(st, ["P1", ...wait, "label_rename_swap_now", "D_replay_L0", "P0"], {
+            family: "E3_rename_swap_delivered_replayed_L0",
+          });
+          // labelChanged delivered, L1 lost, L0 replayed
+          yield* search(
+            st,
+            ["P1", ...wait, "label_delete_recreate_lost_L1_only", "D_replay_L0", "P0"],
+            {
+              family: "E4_delete_recreate_delivered_replayed_L0",
+            },
+          );
+        }
+        // Delayed rename 2 hours after secondary label added within +1s of L0
+        yield* search(st, ["P1", "wait_1s", "add_new_ml", "wait_2h", "swap_renames_lost", "P0"], {
+          family: "E5_rename_swap_2h_later_lost",
+        });
+      }
+      // Reordered L0_late arriving AFTER BOTH labelChanged delivered
+      yield* search(
+        "not_queued",
+        ["L0_late", "P1", "wait_1s", "label_rename_swap_now", "D_fifo", "P0"],
+        {
+          family: "E3_rename_swap_delivered_reordered_L0",
+        },
+      );
+
+      // F. Mid-step onCall interleavings
+      yield* search("resumed_merge", [], {
+        family: "F_oncall_unlabel_pullHead",
+        onCallHook: "unlabel_at_pullHead",
+      });
+      yield* search("resumed_merge", [], {
+        family: "F_oncall_unlabel_merge",
+        onCallHook: "unlabel_at_merge",
+      });
+      yield* search("running_merge_pending", [], {
+        family: "F_oncall_retarget_dev_mergeStatus",
+        onCallHook: "retarget_dev_at_mergeStatus",
+      });
+      yield* search("running_merge_pending", [], {
+        family: "F_oncall_retarget_release_mergeStatus",
+        onCallHook: "retarget_release_at_mergeStatus",
+      });
+      yield* search("resumed_merge", [], {
+        family: "F_oncall_retarget_dev_pullHead",
+        onCallHook: "retarget_dev_at_pullHead",
+      });
+      yield* search("resumed_merge", [], {
+        family: "F_oncall_retarget_release_pullHead",
+        onCallHook: "retarget_release_at_pullHead",
+      });
+      yield* search("resumed_merge", [], {
+        family: "F_oncall_labelChanged_pullHead",
+        onCallHook: "labelChanged_at_pullHead",
+      });
+      yield* search("running_merge_pending", [], {
+        family: "F_oncall_review_hold_mergeStatus",
+        onCallHook: "review_hold_at_mergeStatus",
+      });
+
+      // G. webhooks: false (fresh & resumed_merge)
+      for (const st of ["not_queued", "waiting_pin", "resumed_merge"] as const) {
+        yield* search(st, [], { family: `G_no_webhooks_${st}`, webhooks: false });
+      }
+      yield* search("not_queued", ["P1"], {
+        family: "G_no_webhooks_P1",
+        webhooks: false,
+        stepMs: SEC,
+      });
+
+      // H. Known limits: the timeline or a read lagging
+      for (const st of ["not_queued", "running_checks", "resumed_merge"] as const) {
+        yield* search(st, ["lag_timeline_5", "U_lost", "P1", "L_lost", "P0"], {
+          family: "H1_timeline_lag",
+          stepMs: SEC,
+        });
+        yield* search(st, ["lag_read", "U_lost"], {
+          family: "H2_lag_read",
+          stepMs: SEC,
+        });
+      }
+    }
+    if (part === "loops") {
+      // I. Repeated cycles, each 12 times over, a tick between: the cost oracle.
+      const loops: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
+        // Reopened at the head it was labeled at, so it joins again on the same pin.
+        ["close_reopen", ["close", "alarms_30s", "P0", "reopen", "alarms_30s"]],
+        ["draft", ["draft_on", "alarms_30s", "draft_off", "alarms_30s"]],
+        ["edits", ["edits_off", "alarms_30s", "edits_on", "alarms_30s"]],
+        ["retarget_dev", ["retarget_dev", "alarms_30s", "retarget_main", "alarms_30s"]],
+        ["retarget_release", ["retarget_release", "alarms_30s", "retarget_main", "alarms_30s"]],
+      ];
+      for (const st of ["waiting_lane", "running_rebasing", "running_checks"] as const) {
+        for (const [name, cycle] of loops) {
+          const seq = Array.from({ length: 12 }, () => cycle).flat();
+          yield* search(st, seq, { family: `I_${name}`, greenRebase: true });
+        }
+        for (const hook of [
+          "draft_at_checks",
+          "edits_off_at_pullRequest",
+          "edits_off_short_of_bound_at_pullRequest",
+          "edits_off_ejection_fails_at_pullRequest",
+        ] as const) {
+          yield* search(st, ["alarms_30s", "alarms_30s", "alarms_30s"], {
+            family: `I_${hook}`,
+            onCallHook: hook,
+            greenRebase: true,
+          });
+        }
+      }
+    }
+
+    const byFamily = new Map<string, Array<Violation>>();
+    for (const v of violations) {
+      const key = `${v.family} [${v.kind}]`;
+      const arr = byFamily.get(key) ?? [];
+      arr.push(v);
+      byFamily.set(key, arr);
+    }
+    // The known limits: a `label` delivery lost (E1, E2, E5), a
+    // delivery stamped past the quiet (D2), the timeline or a read lagging (H).
+    const knownLimit = (v: Violation) =>
+      v.kind === "property" &&
+      (/^E[125]_/.test(v.family) || v.family.startsWith("D2_") || v.family.startsWith("H"));
+    const lostOrLagging = (v: Violation) =>
+      v.seq.some(
+        (m) =>
+          m.endsWith("_lost") || m.endsWith("_late") || m.startsWith("lag_") || m === "L0_late",
+      ) ||
+      v.family.startsWith("C_") ||
+      v.family.startsWith("D2_") ||
+      /^E[125]_/.test(v.family);
+    const shown = (vs: ReadonlyArray<Violation>) =>
+      vs.map((v) => ({
+        family: v.family,
+        kind: v.kind,
+        state: v.state,
+        skews: v.skews,
+        seq: v.seq.join(" "),
+        snap: v.snap,
+      }));
+    expect(shown(violations.filter((v) => !lostOrLagging(v) && !acceptedPending(v)))).toEqual([]);
+    expect(shown(violations.filter((v) => !knownLimit(v) && !acceptedPending(v)))).toEqual([]);
+    expect(runs, [...byFamily].map(([k, vs]) => `${k}: ${vs.length}`).join("; ")).toBeGreaterThan(
+      part === "families" ? 1_000 : 20,
+    );
+  });

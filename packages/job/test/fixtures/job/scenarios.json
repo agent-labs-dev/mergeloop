@@ -108,6 +108,170 @@
     }
   },
   {
+    "name": "a conflict the agent resolves comes back as a bundle",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a resolution then passes the verify commands",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["grep -q 'from the pr' shared.txt"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\ncase \"$*\" in\n*\"grep -q 'from the pr' shared.txt\"*) ;;\n*) echo '{\"type\":\"result\",\"result\":\"MERGEPATROL_GIVE_UP: the prompt names no checks\"}'; exit 0;;\nesac\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a resolution whose verify command fails",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["echo it broke; exit 1"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that gives up",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Both sides rename it.\\nMERGEPATROL_GIVE_UP: both sides rename the function\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent past its turns",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a provider that refuses before any work",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"is_error\": true, \"result\": \"Invalid API key \\u00b7 Fix external API key\"}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a provider that refuses after the agent worked",
+    "repo": "twice",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\n1)\n:\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"is_error\": true, \"result\": \"Invalid API key \\u00b7 Fix external API key\"}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that moves HEAD",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt && git add -A && git -c user.name=a -c user.email=a@example.com commit -qm moved\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that leaves conflict markers",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a merge that conflicts has the agent resolve it once",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "update": "merge"
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that outlasts its time",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "timeout_secs": 1
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nsleep 10\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an OpenRouter model of Anthropic's is run by Claude Code",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openrouter",
+      "model": "anthropic/claude-opus-5-5"
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a merge resolved, then its verify command fails",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "update": "merge",
+      "verify": ["echo merge broke; exit 1"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
     "name": "a repository's workflows are read as the Rust reads them: regular files of UTF-8 alone",
     "repo": "workflows",
     "spec": {}
@@ -121,5 +285,70 @@
     "name": "a fork's PR merges its base, naming the base alone",
     "repo": "fork",
     "spec": { "head_ref": "refs/pull/42/head", "update": "merge" }
+  },
+  {
+    "name": "an agent CLI that cannot start fails, with no spend",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    }
+  },
+  {
+    "name": "a Codex run is priced from its tokens",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol"
+    },
+    "cli": "codex",
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"command_execution\", \"text\": \"\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Resolved.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 620813, \"cached_input_tokens\": 560591, \"cache_write_input_tokens\": 60177, \"output_tokens\": 4391, \"reasoning_output_tokens\": 930}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a Codex run on a ChatGPT plan costs nothing",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": true
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol"
+    },
+    "cli": "codex",
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"command_execution\", \"text\": \"\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Resolved.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 620813, \"cached_input_tokens\": 560591, \"cache_write_input_tokens\": 60177, \"output_tokens\": 4391, \"reasoning_output_tokens\": 930}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that leaves only a closing marker",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\n>>>>>>> pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a file the trunk deleted, resolved by deleting it",
+    "repo": "deleted",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nrm shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
   }
 ]

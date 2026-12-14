@@ -3,6 +3,7 @@
 // leaves, byte for byte, and a bundle of the same commits (`crates/mergepatrol/tests/job_fixtures.rs`).
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   mkdirSync,
@@ -27,10 +28,20 @@ const fixtures = new URL("./fixtures/", import.meta.url).pathname;
 const read = (p: string) => JSON.parse(readFileSync(join(fixtures, p), "utf8"));
 const git = (cwd: string, ...args: Array<string>) => execFileSync("git", args, { cwd }).toString();
 
+/** The git the tests run, put on a scenario's PATH alone. */
+const GIT = execFileSync("sh", ["-c", "command -v git"]).toString().trim();
+
 /** The commit time of every commit a job makes here: the Rust check's own. */
 const COMMIT_TIME = "1700500000 +0000";
 
-type Scenario = { name: string; repo: string; spec: Record<string, unknown> };
+type Scenario = {
+  name: string;
+  repo: string;
+  spec: Record<string, unknown>;
+  /** The fake CLI's script, and its name: `claude` unless it says. */
+  agent?: string;
+  cli?: string;
+};
 
 /** The spec of a scenario, as the Rust check builds it. */
 const specOf = (repos: Record<string, Record<string, string>>, sc: Scenario, bundle: string) => {
@@ -63,7 +74,8 @@ const specOf = (repos: Record<string, Record<string, string>>, sc: Scenario, bun
     update: "rebase",
   };
   for (const [k, v] of Object.entries(sc.spec)) {
-    if (k === "provider" || k === "settings_url" || k === "api") spec.resolver[k] = v;
+    if (["provider", "settings_url", "api", "model", "timeout_secs", "max_turns"].includes(k))
+      spec.resolver[k] = v;
     else if (k === "trunk_sha" || k === "upstream" || k === "head_sha") spec[k] = at(v);
     else spec[k] = v;
   }
@@ -117,6 +129,16 @@ describe("the rebase job, against the Rust binary", () => {
         // Served as GitHub serves it: a fetch gets what its refspecs reach, not every object.
         git(tmp, "clone", "-q", "--mirror", fixture, "origin.git");
         const out = join(tmp, "out");
+        // The scenario's agent, a fake CLI, and git, on a PATH with no real agent on it.
+        const bin = join(tmp, "bin");
+        mkdirSync(bin);
+        symlinkSync(GIT, join(bin, "git"));
+        if (sc.agent !== undefined) {
+          const cli = join(bin, sc.cli ?? "claude");
+          writeFileSync(cli, `#!/bin/sh\n${sc.agent.replaceAll("$BIN", bin)}`);
+          chmodSync(cli, 0o755);
+        }
+        process.env.PATH = `${bin}:/usr/bin:/bin`;
         await Job.runTo(specOf(repos, sc, join(tmp, "origin.git")), out);
         const result = readFileSync(join(out, "result.json"), "utf8");
         const bundled = join(out, "result.bundle");
@@ -238,6 +260,52 @@ describe("the rebase job", () => {
     } finally {
       rmSync(left, { recursive: true, force: true });
     }
+  });
+
+  it("finds a conflict marker only at a line's start, wherever the reads of the file fall", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    const at = (name: string, text: string | Buffer) => {
+      writeFileSync(join(dir, name), text);
+      return Job.markersIn(join(dir, name));
+    };
+    expect(await at("first", "<<<<<<< HEAD\nx\n")).toBe(true);
+    expect(await at("closing", "a\n>>>>>>> pr\nb\n")).toBe(true);
+    expect(await at("crlf", "a\r\n<<<<<<< HEAD\r\n")).toBe(true);
+    expect(await at("no-space", "a\n<<<<<<<\n>>>>>>>\n")).toBe(false);
+    expect(await at("inside", "a <<<<<<< b\nc >>>>>>> d\n")).toBe(false);
+    expect(await at("separator", "a\n=======\nb\n")).toBe(false);
+    expect(await at("empty", "")).toBe(false);
+    // A marker across the end of one read and the start of the next, at each place it can be.
+    for (let cut = -10; cut <= 10; cut++) {
+      const pad = "x".repeat(Job.MARKER_CHUNK + cut);
+      expect(await at(`cut${cut}`, `${pad}\n>>>>>>> pr\n`), `cut ${cut}`).toBe(true);
+      expect(await at(`half${cut}`, `${pad}\n>>>>>>>\n `), `half ${cut}`).toBe(false);
+    }
+  });
+
+  it("looks for conflict markers only in a regular file, never what blocks or never ends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    execFileSync("mkfifo", [join(dir, "fifo")]);
+    symlinkSync("/dev/zero", join(dir, "zero"));
+    mkdirSync(join(dir, "dir"));
+    const elsewhere = join(mkdtempSync(join(tmpdir(), "job-markers-")), "linked");
+    writeFileSync(elsewhere, "<<<<<<< HEAD\n");
+    symlinkSync(elsewhere, join(dir, "linked"));
+    const looked = await Promise.race([
+      Promise.all(
+        ["fifo", "zero", "dir", "gone", "linked"].map((f) => Job.markersIn(join(dir, f))),
+      ),
+      new Promise((r) => setTimeout(() => r("still reading"), 5_000)),
+    ]);
+    // A link to a regular file is read, as the Rust's `read_to_string` follows it.
+    expect(looked).toEqual([false, false, false, false, true]);
+  }, 10_000);
+
+  // Differs from the Rust on purpose: it reads a file that is not all UTF-8 as empty.
+  it("finds a conflict marker in a file that is not all UTF-8", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "job-markers-"));
+    writeFileSync(join(dir, "f"), Buffer.from("\xff\n<<<<<<< HEAD\n", "latin1"));
+    expect(await Job.markersIn(join(dir, "f"))).toBe(true);
   });
 
   const workflow = (cmd: string) =>

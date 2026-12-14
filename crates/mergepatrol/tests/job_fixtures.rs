@@ -68,7 +68,9 @@ fn spec(repos: &Value, sc: &Value, origin: &Path) -> Value {
     });
     for (k, v) in sc["spec"].as_object().expect("spec") {
         match k.as_str() {
-            "provider" | "settings_url" | "api" => spec["resolver"][k] = v.clone(),
+            "provider" | "settings_url" | "api" | "model" | "timeout_secs" | "max_turns" => {
+                spec["resolver"][k] = v.clone();
+            }
             "trunk_sha" | "upstream" | "head_sha" => spec[k] = at(v),
             _ => spec[k] = v.clone(),
         }
@@ -121,6 +123,15 @@ fn the_job_fixtures_are_what_the_rust_job_leaves() {
     let repos = read("git/repos.json");
     let scenarios = read("job/scenarios.json");
     let mut written = String::new();
+    let git_path = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("which git")
+            .stdout,
+    )
+    .expect("a path");
+    let git_path = git_path.trim();
     for sc in scenarios.as_array().expect("scenarios") {
         let tmp = tempfile::tempdir().expect("a temp dir");
         let tmp = tmp.path().canonicalize().expect("canonical");
@@ -140,7 +151,23 @@ fn the_job_fixtures_are_what_the_rust_job_leaves() {
         );
         let origin = tmp.join("origin.git");
         let out = tmp.join("out");
+        // The scenario's agent, a fake CLI, and git, on a PATH with no real agent on it.
+        let bin = tmp.join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        std::os::unix::fs::symlink(git_path, bin.join("git")).expect("git on PATH");
+        if let Some(script) = sc["agent"].as_str() {
+            let cli = bin.join(sc["cli"].as_str().unwrap_or("claude"));
+            let body = script.replace("$BIN", bin.to_str().expect("a path"));
+            std::fs::write(&cli, format!("#!/bin/sh\n{body}")).expect("the fake agent");
+            std::process::Command::new("chmod")
+                .args(["+x"])
+                .arg(&cli)
+                .status()
+                .expect("chmod");
+        }
+        let path = format!("{}:/usr/bin:/bin", bin.display());
         let mut job = Command::new(env!("CARGO_BIN_EXE_mergepatrol"))
+            .env("PATH", path)
             .args(["job", "--out", out.to_str().expect("a path")])
             .env("GIT_AUTHOR_DATE", COMMIT_TIME)
             .env("GIT_COMMITTER_DATE", COMMIT_TIME)

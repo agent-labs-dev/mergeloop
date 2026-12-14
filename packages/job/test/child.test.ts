@@ -103,6 +103,47 @@ describe("held", () => {
     expect(heap - base).toBeLessThan(4 * 1024 * 1024);
   }, 60_000);
 
+  it("holds at least max + 4 bytes once that many came, and fewer than twice that, at its edge", () => {
+    const max = 100;
+    const keep = max + 4;
+    const h = Child.held(max);
+    // The oldest chunk as large as is kept whole, then one byte at a time: it stays while the rest
+    // are short of `keep`.
+    h.add(Buffer.alloc(keep, 97));
+    for (let i = 0; i < keep - 1; i++) h.add(Buffer.alloc(1, 98));
+    expect(h.size()).toBe(2 * keep - 1);
+    h.add(Buffer.alloc(1, 98));
+    expect(h.size()).toBe(keep);
+    expect(h.text()).toBe("b".repeat(max));
+    // Any order of sizes stays within it.
+    const g = Child.held(max);
+    let seed = 7;
+    for (let i = 0; i < 20_000; i++) {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      g.add(Buffer.alloc((seed >>> 8) % (2 * keep), 99));
+      expect(g.size()).toBeLessThan(2 * keep);
+    }
+  });
+
+  it("holds no buffer far larger than a chunk it kept, nor a slot for an empty one", () => {
+    const { buffers, size } = settled(
+      64 * 1024,
+      `for (let i = 0; i < 100_000; i++) h.add(Buffer.allocUnsafeSlow(65_536).subarray(0, 1));
+       for (let i = 0; i < 100_000; i++) h.add(Buffer.alloc(0));`,
+    );
+    expect(size).toBe(64 * 1024 + 4);
+    expect(buffers).toBeLessThan(16 * 1024 * 1024);
+  }, 60_000);
+  it("keeps no slot for an empty chunk, though less than its hold has come", () => {
+    const base = settled(1024, "h.add(Buffer.alloc(1, 97));").heap;
+    const { heap, size } = settled(
+      1024,
+      "h.add(Buffer.alloc(1, 97)); for (let i = 0; i < 4_000_000; i++) h.add(Buffer.alloc(0));",
+    );
+    expect(size).toBe(1);
+    expect(heap - base).toBeLessThan(4 * 1024 * 1024);
+  }, 60_000);
+
   it("keeps a chunk larger than its hold only by its end", () => {
     const h = Child.held(8);
     h.add(Buffer.from("0123456789abcdefghij"));

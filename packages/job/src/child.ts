@@ -214,12 +214,15 @@ export const lastBytes = (text: string, max: number): string => {
 };
 
 /**
- * The end of a stream, held as it comes: at most `max` + 4 bytes and the chunk that came last,
- * each chunk costing its own length. Its text is the last `max` UTF-8 bytes of it decoded as the
+ * The end of a stream, held as it comes: what is kept is at least `max` + 4 bytes, once that many
+ * came, and fewer than twice that, with the oldest chunk kept while the rest are short of it; no
+ * buffer of more than 8 KiB beyond them is held. Each chunk costs its own length. Its text is the last `max` UTF-8 bytes of it decoded as the
  * Rust's `String::from_utf8_lossy` does, with NUL as U+FFFD. What is cut from its start never
  * reaches them: it keeps more than `max` bytes, and none decodes to fewer bytes than it was.
  */
 const EMPTY = Buffer.alloc(0);
+/** How much more than its bytes a chunk's buffer may be before the chunk is copied out of it. */
+const SLAB_SLACK = 8 * 1024;
 
 export const held = (max: number) => {
   const keep = max + 4;
@@ -229,8 +232,15 @@ export const held = (max: number) => {
   let size = 0;
   return {
     add: (chunk: Buffer) => {
-      // A chunk larger than what is kept is kept by its end, copied, so nothing holds the rest.
-      const c = chunk.length > keep ? Buffer.from(chunk.subarray(chunk.length - keep)) : chunk;
+      if (chunk.length === 0) return;
+      // A chunk larger than what is kept is kept by its end, copied, so nothing holds the rest; a
+      // view into a far larger buffer is copied too, so that buffer is not held for it.
+      const c =
+        chunk.length > keep
+          ? Buffer.from(chunk.subarray(chunk.length - keep))
+          : chunk.buffer.byteLength - chunk.length > SLAB_SLACK
+            ? Buffer.from(chunk)
+            : chunk;
       chunks.push(c);
       size += c.length;
       while (size - (chunks[first] as Buffer).length >= keep) {

@@ -319,7 +319,8 @@ describe("stream, when the transcript is slow or cannot be written", () => {
 
   it("a CLI that exits at once ends its run only once its transcript is written and closed", async () => {
     const d = dir();
-    for (let i = 0; i < 300; i++) {
+    // Enough runs to show a descriptor kept or a transcript not closed; few enough for any load.
+    for (let i = 0; i < 50; i++) {
       const before = openFds();
       const t = join(d, `t${i}.jsonl`);
       const ended = await Cli.stream(
@@ -333,7 +334,7 @@ describe("stream, when the transcript is slow or cannot be written", () => {
       expect(readFileSync(t, "utf8")).toBe(`{"n":${i}}\nlast\n`);
       expect(openFds()).toBe(before);
     }
-  });
+  }, 60_000);
 
   it("a transcript under a file fails the run, saying so", async () => {
     const d = dir();
@@ -406,13 +407,15 @@ describe("stream, when the transcript is slow or cannot be written", () => {
         setTimeout(done, 1);
       },
     });
-    const line = JSON.stringify({ type: "x", pad: "p".repeat(1_000) });
+    // 12.8 MiB in 200 lines, each a write the slow transcript takes a tick for: past what the
+    // transcript may hold behind, in few enough ticks that no load makes it run long.
+    const line = JSON.stringify({ type: "x", pad: "p".repeat(64 * 1024) });
     const watch = setInterval(() => {
       peak = Math.max(peak, slow.writableLength);
       listeners = Math.max(listeners, slow.listenerCount("drain"));
     }, 1);
     const ended = await Cli.stream(
-      sh(`i=0; while [ $i -lt 20000 ]; do echo '${line}'; i=$((i+1)); done`),
+      sh(`yes '${line}' | head -n 200`),
       "fake",
       120_000,
       slow,

@@ -33,7 +33,7 @@ describe("a CLI's output", () => {
           () => undefined,
         );
         expect(ended).toEqual({ _tag: "Failed", why: "fake-agent printed more than 64 MiB" });
-        expect(statSync(transcript).size).toBeLessThanOrEqual(Cli.OUTPUT_MAX + 1);
+        expect(statSync(transcript).size).toBeLessThanOrEqual(Cli.OUTPUT_MAX);
       } finally {
         rmSync(d, { recursive: true, force: true });
       }
@@ -88,4 +88,65 @@ describe("a CLI's output", () => {
       rmSync(d, { recursive: true, force: true });
     }
   });
+
+  it("fails a run whose transcript would pass OUTPUT_MAX, though it read no more, and parses no line past it", async () => {
+    const d = mkdtempSync(join(tmpdir(), "cli-bound-"));
+    try {
+      const transcript = join(d, "transcript.jsonl");
+      let events = 0;
+      // Events of 1 MiB filling the transcript to 13 bytes short of its bound, then one of 13 bytes,
+      // four of them not UTF-8, each written as three: all read within the bound, the last written
+      // past it.
+      const first = Cli.OUTPUT_MAX - 13;
+      const ended = await Cli.stream(
+        {
+          command: "python3",
+          args: [
+            "-c",
+            `import os\nline = lambda n: b'{"a":"' + b"x" * (n - 9) + b'"}\\n'\nb = line(${1 << 20}) * ${(Cli.OUTPUT_MAX >> 20) - 1} + line(${(1 << 20) - 13}) + b'{"b":"' + b"\\xff" * 4 + b'"}\\n'\nv = memoryview(b)\nwhile v:\n  v = v[os.write(1, v):]`,
+          ],
+          cwd: d,
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        "fake-agent",
+        30_000,
+        transcript,
+        () => {
+          events++;
+          return undefined;
+        },
+      );
+      expect(ended).toEqual({ _tag: "Failed", why: "fake-agent printed more than 64 MiB" });
+      expect(events).toBe(Cli.OUTPUT_MAX >> 20);
+      expect(statSync(transcript).size).toBe(first);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("fails a run whose last line, given its newline, would pass OUTPUT_MAX", async () => {
+    const d = mkdtempSync(join(tmpdir(), "cli-bound-"));
+    try {
+      const transcript = join(d, "transcript.jsonl");
+      const ended = await Cli.stream(
+        {
+          command: "python3",
+          args: [
+            "-c",
+            `import os\nb = (b"x" * ${(1 << 20) - 1} + b"\\n") * ${(Cli.OUTPUT_MAX >> 20) - 1} + b"x" * ${1 << 20}\nv = memoryview(b)\nwhile v:\n  v = v[os.write(1, v):]`,
+          ],
+          cwd: d,
+          env: { PATH: process.env.PATH ?? "" },
+        },
+        "fake-agent",
+        30_000,
+        transcript,
+        () => undefined,
+      );
+      expect(ended._tag).toBe("Failed");
+      expect(statSync(transcript).size).toBe(Cli.OUTPUT_MAX - (1 << 20));
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

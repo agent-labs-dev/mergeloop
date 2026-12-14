@@ -1,11 +1,12 @@
 // A process group, as `crates/resolver/src/group.rs`: its tests ported by name.
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as Group from "../../src/agent/group.ts";
+import { runs as alive } from "../runs.ts";
 
 /** A group of its own, with its proof: `sh` with a `sleep` child, once the child is running. */
 const group = async (script = "sleep 60 & echo $! > pid; exec sleep 60") => {
@@ -40,14 +41,6 @@ const signalled = async (body: () => Promise<unknown>) => {
     process.kill = kill;
   }
   return sent.filter((s) => s !== 0);
-};
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 };
 
 describe("Group", () => {
@@ -104,10 +97,8 @@ describe("Group", () => {
   });
 
   it("signals nothing to a group that ended between its looks, though its id is free", async () => {
-    // Its every process ends, not by the job program's stop: the leader exits, and the rest are
-    // killed from outside.
-    const { child, g } = await group("echo $$ > pid; exit 0");
-    if (child.exitCode === null) await new Promise((r) => child.once("exit", r));
+    // Its every process ends, not by the job program's stop: killed from outside.
+    const { g } = await group("echo $$ > pid; exec sleep 60");
     process.kill(-g.pid, "SIGKILL");
     await g.proof?.closed;
     expect(g.proof?.open).toBe(false);
@@ -117,45 +108,47 @@ describe("Group", () => {
     Group.untrack(g);
   });
 
-  it("signals a group it has stopped no more, though its proof is still open", async () => {
-    const { g } = await group();
-    // A proof that stays open past the kill, as one an inherited pipe would keep.
-    const held = { ...g, proof: { open: true, closed: g.proof?.closed ?? Promise.resolve() } };
-    expect(await signalled(() => Group.stop(held))).toEqual(["SIGKILL"]);
-    expect(await signalled(() => Group.stop(held))).toEqual([]);
-  });
-
-  it("keeps no proof of a group that has ended, though what it started escaped and runs on", async () => {
-    // Its leader starts a process of a session of its own, and exits: the group has ended.
-    const { child, g } = await group(
-      "echo $$ > pid; perl -MPOSIX -e 'POSIX::setsid(); sleep 30' & sleep 0.1; exit 0",
+  it("keeps no proof of a group once its holder is reaped, whatever it started runs on", async () => {
+    // What it started leaves for a session of its own, and the group is killed from outside.
+    const { g } = await group(
+      "echo $$ > pid; perl -MPOSIX -e 'POSIX::setsid(); sleep 30' & exec sleep 60",
     );
-    if (child.exitCode === null) await new Promise((r) => child.once("exit", r));
     process.kill(-g.pid, "SIGKILL");
-    for (let i = 0; i < 100 && Group.exists(g); i++) await new Promise((r) => setTimeout(r, 20));
-    expect(Group.exists(g)).toBe(false);
-    await Promise.race([g.proof?.closed, new Promise((r) => setTimeout(r, 2_000))]);
+    await g.proof?.closed;
     expect(g.proof?.open).toBe(false);
+    // What was killed is gone once the kernel has ended it, as `stop` waits for it.
+    for (let i = 0; i < 250 && Group.alive(g); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(Group.alive(g)).toBe(false);
   });
 
   it("waits, signalling nothing, for a group whose proof ended while a process of it lives on", async () => {
-    const { child, g } = await group("echo $$ > pid; exec sleep 60");
-    // Its sentinel ends from outside: the proof has ended, its leader still runs.
-    const sentinel = Number(
-      execFileSync("pgrep", ["-P", String(g.pid)], { encoding: "utf8" })
-        .trim()
-        .split("\n")[0],
-    );
-    process.kill(sentinel, "SIGKILL");
+    const { g, sleeper } = await group("echo $$ > pid; exec sleep 60");
+    // Its holder alone is killed from outside: the proof has ended, the command still runs.
+    process.kill(g.pid, "SIGKILL");
     await g.proof?.closed;
-    setTimeout(() => process.kill(g.pid, "SIGKILL"), 300);
+    expect(Group.alive(g)).toBe(true);
+    setTimeout(() => process.kill(sleeper, "SIGKILL"), 300);
     expect(await signalled(() => Group.stop(g))).toEqual([]);
-    // It answered only once none of the group was left.
-    expect(Group.exists(g)).toBe(false);
-    expect(child.signalCode ?? "SIGKILL").toBe("SIGKILL");
+    // It answered only once none of the group could run.
+    expect(Group.alive(g)).toBe(false);
   });
 
-  it("answers a stop once its sentinel's pipe is closed: nothing of it is left open", async () => {
+  for (const [why, mode, code] of [
+    ["not found", undefined, "ENOENT"],
+    ["not to be run", 0o644, "EACCES"],
+  ] as const)
+    it(`refuses a command ${why}, as a spawn does, and starts nothing`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "group-refused-"));
+      if (mode !== undefined)
+        writeFileSync(join(dir, "cmd"), "#!/bin/sh\ntouch started\n", { mode });
+      expect(() =>
+        Group.spawn("cmd", [], { cwd: dir, env: { PATH: dir }, stdin: "ignore" }),
+      ).toThrow(expect.objectContaining({ code, syscall: "spawn cmd" }));
+      await new Promise((r) => setTimeout(r, 200));
+      expect(existsSync(join(dir, "started"))).toBe(false);
+    });
+
+  it("answers a stop once its holder is reaped: nothing of it is left open", async () => {
     const { g } = await group();
     let closed = false;
     void g.proof?.closed.then(() => {

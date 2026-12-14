@@ -159,7 +159,8 @@ describe("a run that something inside throws in", () => {
     };
     const d = mkdtempSync(join(tmpdir(), "cli-faults-"));
     const e = await Cli.stream(
-      { command: join(d, "none"), args: [], cwd: d, env: {} },
+      // A spawn that fails once started: in a directory that is not there.
+      { command: "/bin/sh", args: ["-c", "true"], cwd: join(d, "none"), env: {} },
       "fake",
       5_000,
       join(d, "t.jsonl"),

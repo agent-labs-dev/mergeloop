@@ -12,8 +12,9 @@
 //
 // Once cut, the call answers within a fixed time: its group is killed (waited for at most
 // `Group.STOP_WAIT_MS`), its output is waited for at most `GRACE_MS` more, then its pipes are
-// closed. A process outside its group that still holds its output, or a group that would not
-// stop, is left behind, and the answer says so.
+// closed. What it says is left behind is what it has evidence of: a group of which a process can
+// still run; or a pipe that gives `DRAIN_MAX` once cut, or does not end within `GRACE_MS` once its
+// group is gone.
 import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 import { keepable } from "@mergeloop/core";
@@ -91,14 +92,15 @@ export const run = (o: Options): Promise<Ended> =>
     }
     let child: ChildProcess;
     let group: Option.Option<Group.Group>;
+    let exited: Promise<Group.Exit>;
     try {
-      ({ child, group } = Group.spawn(o.file, o.args, {
+      ({ child, group, exited } = Group.spawn(o.file, o.args, {
         cwd: o.cwd,
         env: o.env,
         stdin: o.input === undefined ? "ignore" : "pipe",
       }));
     } catch (e) {
-      resolve({ _tag: "Unstarted", message: String(e) });
+      resolve({ _tag: "Unstarted", message: (e as Error).message });
       return;
     }
     if (Option.isSome(group)) Group.track(group.value);
@@ -107,7 +109,7 @@ export const run = (o: Options): Promise<Ended> =>
     const stop = () =>
       (stopping ??= Option.isSome(group) ? Group.stop(group.value) : Promise.resolve());
     const left = (held: boolean): Left =>
-      Option.isSome(group) && Group.exists(group.value) ? "group" : held ? "held" : "none";
+      Option.isSome(group) && Group.alive(group.value) ? "group" : held ? "held" : "none";
     const closed = new Promise<true>((done) => child.once("close", () => done(true)));
     let ending = false;
     let read = 0;
@@ -182,14 +184,14 @@ export const run = (o: Options): Promise<Ended> =>
     });
     // What it left running in its group stops with it: a process that holds its output open
     // would otherwise keep it from ending.
-    child.on("exit", () => void stop());
+    void exited.then(() => stop());
     // Its answer waits for its group to be gone, so nothing it started outlives the call.
-    child.on("close", (code, signal) => {
+    child.on("close", () => {
       if (ending) return;
       ending = true;
       // Checked after its last work: one that ran out of time as it exited is cut, not answered.
       const spent = Budget.past(o.budget);
-      void stop().then(() =>
+      void Promise.all([exited, stop()]).then(([{ code, signal }]) =>
         finish(
           spent === undefined
             ? { _tag: "Exited", code, signal, left: left(false), read }

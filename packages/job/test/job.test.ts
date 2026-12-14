@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { JobSpec } from "@mergeloop/protocol";
 import * as Schema from "effect/Schema";
@@ -143,6 +143,33 @@ describe("the rebase job", () => {
     await Job.runTo(spec, out);
     return JSON.parse(readFileSync(join(out, "result.json"), "utf8")).outcome;
   };
+
+  it("takes each path it is given from where its caller is: its checkout, its output, its clone URL", async () => {
+    const here = mkdtempSync(join(process.cwd(), "job-relative-"));
+    const rel = (p: string) => relative(process.cwd(), p);
+    try {
+      const spec = { ...base({}), clone_url: rel(join(fixtures, "git/repos/linear.bundle")) };
+      const events: Parameters<typeof Job.run>[3] = [];
+      mkdirSync(join(here, "out"));
+      await Job.run(spec, rel(join(here, "checkout")), rel(join(here, "out")), events);
+      expect(events.at(-1)?.kind).toBe("rebased");
+      expect(existsSync(join(here, "out", "result.bundle"))).toBe(true);
+      expect(git(join(here, "checkout"), "remote", "get-url", "origin").trim()).toBe(
+        join(fixtures, "git/repos/linear.bundle"),
+      );
+    } finally {
+      rmSync(here, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a clone URL that is a URL as it is", async () => {
+    const here = realpathSync(mkdtempSync(join(tmpdir(), "job-url-")));
+    const url = `file://${join(here, "none.git")}`;
+    await expect(
+      Job.run({ ...base({}), clone_url: url }, join(here, "checkout"), here, []),
+    ).rejects.toThrow(/^git fetch: /);
+    expect(git(join(here, "checkout"), "remote", "get-url", "origin").trim()).toBe(url);
+  });
 
   it("says a task other than a rebase is not part of it yet", async () => {
     expect(await outcomeOf(base({ task: { type: "fix_checks", failures: [] } }))).toEqual({

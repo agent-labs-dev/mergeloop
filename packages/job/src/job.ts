@@ -8,7 +8,7 @@
 import { constants } from "node:fs";
 import { type FileHandle, mkdir, mkdtemp, open, opendir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { resolve as absolute, join } from "node:path";
 import { Ci, Provider, Trailers } from "@mergeloop/core";
 import {
   BUNDLE_FILE,
@@ -283,8 +283,21 @@ const update = async (job: Job) => {
   return replay(job, step);
 };
 
-/** The job, in its checkout `dir`: what it leaves the runner goes in `out`. */
+/**
+ * A clone URL as git reads it, with a local path made absolute from where the caller is: git reads
+ * a URL with `://`, or a `host:path` with no `/` before its `:`, as remote; any other is a path.
+ */
+const cloneUrl = (url: string) =>
+  url === "" || url.includes("://") || /^[^/]*:/.test(url) ? url : absolute(url);
+
+/**
+ * The job, in its checkout `dir`: what it leaves the runner goes in `out`. Each path it is given,
+ * `dir`, `out` and a local `clone_url`, is taken from where the caller is, here, before git or a
+ * command reads it from another directory.
+ */
 export const run = async (spec: JobSpec, dir: string, out: string, events: Array<JobEvent>) => {
+  dir = absolute(dir);
+  out = absolute(out);
   // What it must refuse is refused before anything is done: no checkout, no connection.
   // The gate adds the fetch's credential; a job given one of its own holds what it never should.
   if (spec.token !== "")
@@ -301,7 +314,7 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
   ];
   for (const v of [spec.clone_url, spec.head_sha, spec.trunk_sha, ...Option.toArray(spec.upstream)])
     Arg.operand(v);
-  await Git.init(dir, spec.clone_url);
+  await Git.init(dir, cloneUrl(spec.clone_url));
   await Git.fetch(dir, refspecs);
   for (const sha of [spec.head_sha, spec.trunk_sha]) {
     try {

@@ -2,7 +2,7 @@
 // Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
 import type { Job } from "@mergeloop/core";
-import type { JobResult, SandboxJob } from "@mergeloop/queue";
+import { type JobResult, NotPorted, SandboxError, type SandboxJob } from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -43,6 +43,11 @@ export class Scripted {
   rebasesOnce = false;
   /** How long each job runs. */
   delay: Duration.Duration = Duration.zero;
+  /**
+   * Whether the sandbox refuses every start: `notPorted`, as a deployment with none; `transient`,
+   * as one at capacity, for now.
+   */
+  refuse: "notPorted" | "transient" | undefined = undefined;
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
 
@@ -57,9 +62,17 @@ export class Scripted {
     this.rebases += 1;
   }
 
-  start(job: SandboxJob): Effect.Effect<void> {
+  start(job: SandboxJob): Effect.Effect<void, SandboxError | NotPorted> {
     const self = this;
     return Effect.gen(function* () {
+      if (self.refuse === "notPorted") {
+        self.gh.log.push(["sandbox.start", job.number, job.id]);
+        return yield* new NotPorted({ feature: "sandbox", where: "a job's start" });
+      }
+      if (self.refuse === "transient") {
+        self.gh.log.push(["sandbox.start", job.number, job.id]);
+        return yield* new SandboxError({ reason: "the sandbox is at capacity" });
+      }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
       if (self.started.includes(job.id)) return;
       self.started.push(job.id);

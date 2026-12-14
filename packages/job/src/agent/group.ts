@@ -49,3 +49,33 @@ export const stop = async (g: Group): Promise<void> => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 };
+
+/** Every group the job program started that may still have a process: what `stopAll` kills. */
+const tracked = new Set<Group>();
+
+/** Counts `g` among the groups `stopAll` kills, until it is `untrack`ed. */
+export const track = (g: Group): void => {
+  tracked.add(g);
+};
+
+/** No longer counts `g`: only once none of it is left. */
+export const untrack = (g: Group): void => {
+  if (!exists(g)) tracked.delete(g);
+};
+
+/** The groups `stopAll` would kill now. */
+export const running = (): ReadonlySet<Group> => tracked;
+
+/**
+ * Kills every group still counted, at once and without waiting: the job program's last act on
+ * SIGTERM, so nothing it started, an agent's CLI, a git or a verify command, outlives it.
+ */
+export const stopAll = (): void => {
+  for (const g of tracked) {
+    try {
+      process.kill(-g.pid, "SIGKILL");
+    } catch {
+      // Gone already.
+    }
+  }
+};

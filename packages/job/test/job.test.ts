@@ -369,7 +369,7 @@ console.log(JSON.stringify({ said, ms: performance.now() - t0, rss, peak: proces
     expect(e.message).toBe(`reading the CI's workflows: past ${Job.CI_READ.entries} entries`);
   });
 
-  it("fails once its time is up, whatever its entries turn out to be", async () => {
+  it("fails once its time is up, before it lists anything", async () => {
     const { dir, at } = workflows({});
     mkdirSync(join(at, "dir.yml"));
     symlinkSync(join(at, "none"), join(at, "missing.yml"));
@@ -379,7 +379,7 @@ console.log(JSON.stringify({ said, ms: performance.now() - t0, rss, peak: proces
       performance.now() - 60_000,
     );
     const e = await failure(Job.checksFromCi(dir, undefined, expired));
-    expect([e.bound, expired.entries]).toEqual(["time", 1]);
+    expect([e.bound, expired.entries]).toEqual(["time", 0]);
   });
 
   it("spends the bytes of every name listed, and asks a read for no more than is left", async () => {
@@ -414,7 +414,7 @@ console.log(JSON.stringify({ said, ms: performance.now() - t0, rss, peak: proces
     expect(await Job.checksFromCi(dir)).toEqual(names.slice(0, 5).map((n) => `run ${n}`));
   });
 
-  it("fails the job past CI_READ's bytes, from a bundle far smaller than what it checks out", async () => {
+  it("past CI_READ's bytes, from a bundle far smaller than what it checks out, goes on with no CI checks and says why", async () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), "job-ci-")));
     const repo = join(tmp, "repo");
     git(tmp, "init", "-q", "-b", "main", "repo");
@@ -446,9 +446,12 @@ console.log(JSON.stringify({ said, ms: performance.now() - t0, rss, peak: proces
       { ...base({}), clone_url: join(tmp, "r.bundle"), head_sha: pr, trunk_sha: main },
       out,
     );
-    expect(JSON.parse(readFileSync(join(out, "result.json"), "utf8")).outcome).toEqual({
-      type: "failed",
-      reason: `reading the CI's workflows: past ${Job.CI_READ.bytes} bytes`,
+    const result = JSON.parse(readFileSync(join(out, "result.json"), "utf8"));
+    expect(result.outcome).toEqual({ type: "done" });
+    expect(result.events[0]).toEqual({
+      kind: "verify",
+      message:
+        "the repo sets no verify commands, and its CI's checks were not read: .github/workflows holds past 16 MiB of workflows. Set verify to name the checks to run.",
     });
   }, 60_000);
 });

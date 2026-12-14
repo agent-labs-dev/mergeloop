@@ -68,7 +68,7 @@ type Default = { readonly indent: number; readonly dir: string };
 const runCommands = (yaml: string): Array<string> => {
   const all = lines(yaml);
   const commands: Array<string> = [];
-  let defaults: Array<Default> = [];
+  const defaults: Array<Default> = [];
   let defaultsIndent = 0;
   let step: Step | undefined;
   const finish = () => {
@@ -86,7 +86,10 @@ const runCommands = (yaml: string): Array<string> => {
     if (trimmed === "" || trimmed.startsWith("#")) continue;
     const indent = utf8Len(line) - utf8Len(trimmed);
     if (step !== undefined && indent < step.indent) finish();
-    defaults = defaults.filter((d) => indent >= d.indent);
+    // The Rust keeps those set at this indent or less. Only the last kept is read, and one set
+    // further in than a later one is gone before it: popping from the end is the same, in linear
+    // time.
+    while ((defaults[defaults.length - 1]?.indent ?? -1) > indent) defaults.pop();
     const item = trimmed.startsWith("- ") ? trimmed.slice(2) : undefined;
     const key = trimStart(item ?? trimmed);
     // The indent of this line's key, past any sequence marker.
@@ -177,7 +180,8 @@ const stripInlineComment = (line: string): string => {
       escaped = true;
     } else if (c === "'" || c === '"') {
       quote = c;
-    } else if (c === "#" && (at === 0 || endsWithWhitespace(line.slice(0, at)))) {
+    } else if (c === "#" && (at === 0 || isWhitespace(line[at - 1] as string))) {
+      // The char before is one UTF-16 unit when it is whitespace: all of `White_Space` is BMP.
       return trimEnd(line.slice(0, at));
     }
   }
@@ -209,10 +213,4 @@ const runsInACheckout = (command: string): boolean => {
       // to another command may run a check after it.
       return (first !== "echo" && first !== "printf") || /[;|&\n`]/.test(c);
     });
-};
-
-const endsWithWhitespace = (s: string): boolean => {
-  const chars = [...s];
-  const last = chars[chars.length - 1];
-  return last !== undefined && isWhitespace(last);
 };

@@ -4,11 +4,13 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -18,6 +20,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { JobSpec } from "@mergeloop/protocol";
 import * as Schema from "effect/Schema";
+import * as Budget from "../src/budget.ts";
 import * as Job from "../src/job.ts";
 
 const fixtures = new URL("./fixtures/", import.meta.url).pathname;
@@ -280,9 +283,7 @@ describe("the rebase job", () => {
       Object.fromEntries(names.map((n) => [n, workflow(`run ${sorted.indexOf(n)}`)])),
     );
     for (const listed of [names, [...names].reverse(), sorted, [...sorted].reverse()])
-      expect(await Job.checksFromCi(dir, async () => listed)).toEqual(
-        sorted.map((_, i) => `run ${i}`),
-      );
+      expect(await Job.checksFromCi(dir, () => listed)).toEqual(sorted.map((_, i) => `run ${i}`));
   });
 
   it("reads the CI's workflows in the order of their names, past what it cannot read", async () => {
@@ -307,4 +308,147 @@ describe("the rebase job", () => {
     expect(await Job.checksFromCi(dir)).toEqual(["upper", "lower"]);
     expect(await Job.checksFromCi(mkdtempSync(join(tmpdir(), "job-ci-")))).toEqual([]);
   });
+
+  /** A workflow of exactly `size` bytes that runs `cmd`. */
+  const sized = (cmd: string, size: number) => {
+    const text = workflow(cmd);
+    return `${text}#${"x".repeat(size - text.length - 2)}\n`;
+  };
+  const failure = async (p: Promise<unknown>) => {
+    try {
+      await p;
+    } catch (e) {
+      if (e instanceof Budget.Spent) return e;
+      throw e;
+    }
+    throw new Error("read it all");
+  };
+
+  it("holds one workflow at a time, and fails past CI_READ's bytes in all", () => {
+    // As one blob checked out at many paths is: names for one file of WORKFLOW_MAX bytes, just
+    // past the bound and far past it. Each in a process of its own, so its peak memory is its own.
+    const job = new URL("../src/job.ts", import.meta.url).pathname;
+    const peaks: Array<number> = [];
+    for (const n of [17, 600]) {
+      const { dir, at } = workflows({ "w000.yml": sized("npm test", Job.WORKFLOW_MAX) });
+      for (let i = 1; i < n; i++)
+        linkSync(join(at, "w000.yml"), join(at, `w${String(i).padStart(3, "0")}.yml`));
+      const probe = join(dir, "probe.ts");
+      writeFileSync(
+        probe,
+        `import * as Job from ${JSON.stringify(job)};
+const rss = process.memoryUsage().rss;
+const t0 = performance.now();
+let said = "read it all";
+try { await Job.checksFromCi(${JSON.stringify(dir)}); } catch (e) { said = e.message; }
+console.log(JSON.stringify({ said, ms: performance.now() - t0, rss, peak: process.resourceUsage().maxRSS * 1024 }));`,
+      );
+      const got = JSON.parse(execFileSync(process.execPath, [probe], { encoding: "utf8" }));
+      const grew = got.peak - got.rss;
+      console.log(
+        `${n} workflows of 1 MiB: ${got.said}, ${Math.round(got.ms)} ms, peak RSS ${Math.round(grew / 2 ** 20)} MiB over its start`,
+      );
+      expect(got.said).toBe(`reading the CI's workflows: past ${Job.CI_READ.bytes} bytes`);
+      peaks.push(grew);
+    }
+    // What it holds follows its budget, not how many workflows there are: the parse of each is
+    // garbage once its commands are taken.
+    for (const grew of peaks) expect(grew).toBeLessThan(8 * Job.CI_READ.bytes);
+  }, 60_000);
+
+  it("fails past CI_READ's entries, counting each it cannot read as one", async () => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < Job.CI_READ.entries - 3; i++) files[`w${i}.yml`] = "";
+    const { dir, at } = workflows(files);
+    mkdirSync(join(at, "dir.yml"));
+    execFileSync("mkfifo", [join(at, "fifo.yml")]);
+    symlinkSync(join(at, "none"), join(at, "missing.yml"));
+    expect(await Job.checksFromCi(dir)).toEqual([]);
+    writeFileSync(join(at, "one-more.yml"), "");
+    const e = await failure(Job.checksFromCi(dir));
+    expect(e.message).toBe(`reading the CI's workflows: past ${Job.CI_READ.entries} entries`);
+  });
+
+  it("fails once its time is up, whatever its entries turn out to be", async () => {
+    const { dir, at } = workflows({});
+    mkdirSync(join(at, "dir.yml"));
+    symlinkSync(join(at, "none"), join(at, "missing.yml"));
+    const expired = Budget.of(
+      "reading the CI's workflows",
+      Job.CI_READ,
+      performance.now() - 60_000,
+    );
+    const e = await failure(Job.checksFromCi(dir, undefined, expired));
+    expect([e.bound, expired.entries]).toEqual(["time", 1]);
+  });
+
+  it("spends the bytes of every name listed, and asks a read for no more than is left", async () => {
+    const { dir, at } = workflows({ "a-long-name.yml": "" });
+    const names = Budget.of("reading the CI's workflows", { ...Job.CI_READ, bytes: 10 });
+    expect((await failure(Job.checksFromCi(dir, undefined, names))).bound).toBe("bytes");
+    writeFileSync(join(at, "a-long-name.yml"), "x".repeat(10_000));
+    const reads = Budget.of("reading the CI's workflows", { ...Job.CI_READ, bytes: 100 });
+    expect((await failure(Job.checksFromCi(dir, undefined, reads))).bound).toBe("bytes");
+    // The name's 15 bytes, and the file read to one past what was left.
+    expect(reads.bytes).toBe(101);
+  });
+
+  it("checks its time before it opens each entry, whatever the entry is", async () => {
+    const { dir, at } = workflows({});
+    for (const name of ["a.yml", "b.yml"]) mkdirSync(join(at, name));
+    const within = Budget.of("reading the CI's workflows", { ...Job.CI_READ, ms: 20 });
+    // Listed within its time, which is up before the first is opened.
+    async function* slow() {
+      yield "a.yml";
+      yield "b.yml";
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect((await failure(Job.checksFromCi(dir, slow, within))).bound).toBe("time");
+  });
+
+  it("takes the commands of the first workflows by name, Ci.MAX of them, and stops", async () => {
+    const names = ["a", "b", "c", "d", "e", "f", "g"];
+    const { dir } = workflows(
+      Object.fromEntries(names.map((n) => [`${n}.yml`, workflow(`run ${n}`)])),
+    );
+    expect(await Job.checksFromCi(dir)).toEqual(names.slice(0, 5).map((n) => `run ${n}`));
+  });
+
+  it("fails the job past CI_READ's bytes, from a bundle far smaller than what it checks out", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "job-ci-")));
+    const repo = join(tmp, "repo");
+    git(tmp, "init", "-q", "-b", "main", "repo");
+    writeFileSync(join(repo, "a"), "a\n");
+    git(repo, "add", "a");
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a");
+    const main = git(repo, "rev-parse", "HEAD").trim();
+    git(repo, "checkout", "-qb", "pr");
+    // One blob of WORKFLOW_MAX bytes, at 20 paths.
+    const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+      cwd: repo,
+      input: sized("npm test", Job.WORKFLOW_MAX),
+    })
+      .toString()
+      .trim();
+    const index = Array.from(
+      { length: 20 },
+      (_, i) => `100644 ${blob}\t.github/workflows/w${i}.yml`,
+    );
+    execFileSync("git", ["update-index", "--index-info"], { cwd: repo, input: index.join("\n") });
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ci");
+    const pr = git(repo, "rev-parse", "HEAD").trim();
+    git(repo, "bundle", "create", "-q", join(tmp, "r.bundle"), "--all");
+    console.log(
+      `a bundle of ${statSync(join(tmp, "r.bundle")).size} bytes checks out 20 MiB of workflows`,
+    );
+    const out = join(tmp, "out");
+    await Job.runTo(
+      { ...base({}), clone_url: join(tmp, "r.bundle"), head_sha: pr, trunk_sha: main },
+      out,
+    );
+    expect(JSON.parse(readFileSync(join(out, "result.json"), "utf8")).outcome).toEqual({
+      type: "failed",
+      reason: `reading the CI's workflows: past ${Job.CI_READ.bytes} bytes`,
+    });
+  }, 60_000);
 });

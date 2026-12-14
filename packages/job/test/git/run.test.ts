@@ -118,6 +118,14 @@ describe("git, as the job program runs it", () => {
       ),
     );
     expect(short.stderr).toBe("fatal: bad�thing �");
+    // Its message trims stderr as the Rust trims: U+0085 is whitespace to it, U+FEFF is not.
+    const odd = await failure(
+      Git.run(
+        { cwd: dir(), args: ["log"] },
+        fakeGit("printf '\\357\\273\\277fatal\\302\\205' >&2; exit 3"),
+      ),
+    );
+    expect(odd.message).toBe("git log: \ufefffatal");
   });
 
   it("answers an exit status instead of failing, where the caller reads it", async () => {

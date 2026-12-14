@@ -11,6 +11,7 @@
 // bytes it may print on stdout and stderr together, which hold whatever it starts (`child.ts`);
 // what it printed is held only within it; and a failure keeps the end of git's message, at most `STDERR_KEPT` bytes of whole
 // characters with NUL as U+FFFD.
+import { Str } from "@mergeloop/core";
 import { inherited } from "../agent/cli.ts";
 import * as Budget from "../budget.ts";
 import * as Child from "../child.ts";
@@ -124,6 +125,6 @@ export const run = async (
   if (ended.signal !== null)
     throw new GitFailed(command, "signal", null, stderr, `killed by ${ended.signal}`, ended.left);
   if (ended.code !== 0 && r.exitIsAnswer !== true)
-    throw new GitFailed(command, "exit", ended.code, stderr, stderr.trim(), ended.left);
+    throw new GitFailed(command, "exit", ended.code, stderr, Str.trim(stderr), ended.left);
   return { code: ended.code ?? 0, stdout: Buffer.concat(out), stderr };
 };

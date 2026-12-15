@@ -10,6 +10,7 @@ import {
   type Actor,
   checkCodeOwners,
   type LabelEvent,
+  type LabelHistory,
   type PullRequest,
   type RepoSnapshot,
   type ReviewNode,
@@ -78,9 +79,27 @@ const tryActor = (v: Json): Actor | undefined => {
 /** An item of the PR's timeline the read cannot take for an event of a named label. */
 const UNREADABLE: LabelEvent = { kind: "unreadable" };
 
+/**
+ * Whether an event's `actor` is this App's bot, `bot` its login (`<slug>[bot]`): GraphQL names a
+ * bot by its slug, and logins ignore ASCII case. With no `bot`, no event is the App's.
+ */
+const byBot = (v: Json, bot: string | undefined): boolean => {
+  const login = str(at(v, "actor", "login"));
+  if (bot === undefined || at(v, "actor", "__typename") !== "Bot" || login === undefined) {
+    return false;
+  }
+  return Str.eqIgnoreAsciiCase(login, bot) || Str.eqIgnoreAsciiCase(`${login}[bot]`, bot);
+};
+
+/** Whether any of a PR node's label events was made by a bot: only then is the App's login needed. */
+export const hasBotLabelEvent = (node: Json): boolean =>
+  (arr(at(node, "labelEvents", "nodes")) ?? []).some((v) => at(v, "actor", "__typename") === "Bot");
+
 /** A `LabeledEvent` or `UnlabeledEvent` of a named label at a time; anything else is unreadable. */
-const labelEvent = (v: Json): LabelEvent => {
+const labelEvent = (v: Json, bot: string | undefined): LabelEvent => {
   if (obj(v) === undefined) return UNREADABLE;
+  const id = str(at(v, "id"));
+  const placed = id === undefined || id === "" ? {} : { id };
   const typename = at(v, "__typename");
   const kind =
     typename === "LabeledEvent"
@@ -92,23 +111,38 @@ const labelEvent = (v: Json): LabelEvent => {
   const when = created === undefined ? Number.NaN : Date.parse(created);
   const label = str(at(v, "label", "name"));
   if (kind === undefined || !Number.isFinite(when) || label === undefined || label === "") {
-    return UNREADABLE;
+    return { ...UNREADABLE, ...placed };
   }
-  return { kind, label, at: when };
+  return { kind, label, at: when, ...placed, ...(byBot(v, bot) ? { byApp: true as const } : {}) };
 };
 
 /**
  * The PR's label events, never failing the read of the PR: a connection or list it cannot read
  * is one unreadable item, so the timeline says nothing it can be taken at.
  */
-const labelEvents = (node: Json): ReadonlyArray<LabelEvent> => {
+const labelEvents = (node: Json, bot: string | undefined): ReadonlyArray<LabelEvent> => {
   if (!Object.hasOwn(obj(node) ?? {}, "labelEvents")) return [];
   const list = arr(at(node, "labelEvents", "nodes"));
-  return list === undefined ? [UNREADABLE] : list.map(labelEvent);
+  return list === undefined ? [UNREADABLE] : list.map((v) => labelEvent(v, bot));
 };
 
-/** A PR node read, without its code owners checked: serde's `PullRequest`, and its label events. */
-export const readPullRequest = (node: Json): PullRequest => {
+/** The count of all the PR's label events the answer gives, if it gives a whole number. */
+const labelEventCount = (node: Json): { readonly labelEventCount?: number } => {
+  const n = u64(at(node, "labelEvents", "totalCount"));
+  return n === undefined ? {} : { labelEventCount: n };
+};
+
+/** A PR node's label events and their count: `LabelHistory`. */
+export const readLabelHistory = (node: Json, bot?: string): LabelHistory => ({
+  labelEvents: labelEvents(node, bot),
+  ...labelEventCount(node),
+});
+
+/**
+ * A PR node read, without its code owners checked: serde's `PullRequest`, and its label events,
+ * those of `bot` (this App's login) marked the App's.
+ */
+export const readPullRequest = (node: Json, bot?: string): PullRequest => {
   need(obj(node), "a PR node is an object");
   const labelName = (l: Json) => (obj(l) === undefined ? undefined : field(l, "name", str));
   const filePath = (f: Json) => (obj(f) === undefined ? undefined : field(f, "path", str));
@@ -141,7 +175,8 @@ export const readPullRequest = (node: Json): PullRequest => {
     headRefName: field(node, "headRefName", str),
     headRefOid: field(node, "headRefOid", str),
     labels: field(node, "labels", nodes(labelName)),
-    labelEvents: labelEvents(node),
+    labelEvents: labelEvents(node, bot),
+    ...labelEventCount(node),
     files: defaulted(node, "files", nodes(filePath), []),
     awaitsCodeOwner: false,
     fixCommits: Trailers.fixesUsed(fixMessages.reverse()),
@@ -195,9 +230,12 @@ export const codeOwnersFromRepository = (repo: Json): Option.Option<CodeOwners.C
   return Option.some(CodeOwners.parse(branch, text));
 };
 
-/** A PR node with the code owners of the repository it came with: `PullRequest::from_node`. */
-export const fromNode = (node: Json, repository: Json): PullRequest =>
-  checkCodeOwners(readPullRequest(node), codeOwnersFromRepository(repository));
+/**
+ * A PR node with the code owners of the repository it came with: `PullRequest::from_node`. Its
+ * label events of `bot`, this App's login, are the App's.
+ */
+export const fromNode = (node: Json, repository: Json, bot?: string): PullRequest =>
+  checkCodeOwners(readPullRequest(node, bot), codeOwnersFromRepository(repository));
 
 /** Whether a PR node is open with the label: in the snapshot. */
 export const queued = (pr: Json, label: string): boolean =>
@@ -213,6 +251,7 @@ export const fromParts = (
   repository: Json,
   prs: ReadonlyArray<Json>,
   labels: RepoConfig.Labels,
+  bot?: string,
 ): RepoSnapshot => {
   const r = repository;
   const labeled = prs
@@ -222,8 +261,8 @@ export const fromParts = (
         compareOption(str(at(a, "createdAt")), str(at(b, "createdAt")), Str.compareCodePoints) ||
         compareOption(u64(at(a, "number")), u64(at(b, "number")), (x, y) => x - y),
     )
-    .map((pr) => fromNode(pr, r));
-  const failed = prs.filter((pr) => queued(pr, labels.failed)).map((pr) => fromNode(pr, r));
+    .map((pr) => fromNode(pr, r, bot));
+  const failed = prs.filter((pr) => queued(pr, labels.failed)).map((pr) => fromNode(pr, r, bot));
   const missingLabels = (
     [
       ["trigger", labels.trigger],

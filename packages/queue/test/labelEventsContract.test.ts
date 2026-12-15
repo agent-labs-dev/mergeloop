@@ -57,8 +57,26 @@ const node = (labelEvents: Json): Json => ({
 });
 
 /** What the client reads of `nodes`, GitHub's answer for the PR's label events. */
+// The recording predates the read of each event's `id` and `actor`. Its changes are made here
+// through the fake's own calls, as the App makes them: each node is read as GitHub's schema gives
+// an event of this App's bot, and the ids, which GitHub gives and the recording has none of, are
+// held apart (`placed`).
+const BOT = "mergeloop[bot]";
 const real = (nodes: ReadonlyArray<Json>): ReadonlyArray<PullRequest.LabelEvent> =>
-  readPullRequest(node({ nodes: [...nodes] })).labelEvents;
+  readPullRequest(
+    node({
+      nodes: nodes.map((n) =>
+        n !== null && typeof n === "object" && !Array.isArray(n)
+          ? { ...n, actor: { __typename: "Bot", login: "mergeloop" } }
+          : n,
+      ),
+    }),
+    BOT,
+  ).labelEvents;
+
+/** `events` without their ids, which `placed` checks. */
+const unplaced = (events: ReadonlyArray<PullRequest.LabelEvent>) =>
+  events.map(({ id: _, ...rest }) => rest);
 
 /** A fake whose PR 1 is a fork with no labels and no events, its clock at `start`. */
 const fakeAt = (start: number) => {
@@ -86,9 +104,22 @@ const replay = (offset: number) =>
   });
 
 const events = (gh: ReturnType<Fake["service"]>) =>
-  Effect.map(gh.pullRequest(repo, 1 as PrNumber), (pr) => pr.labelEvents);
+  Effect.map(gh.pullRequest(repo, 1 as PrNumber), (pr) => unplaced(pr.labelEvents));
 
 describe("the fake's label events", () => {
+  it.effect("placesEachEventByAnIdOfItsOwnKeptOnEveryRead", () =>
+    Effect.gen(function* () {
+      const { gh } = yield* replay(0);
+      const ids = (yield* gh.pullRequest(repo, 1 as PrNumber)).labelEvents.map((e) => e.id);
+      expect(new Set(ids).size).toBe(recorded.length);
+      expect(ids.every((id) => id !== undefined)).toBe(true);
+      yield* gh.addLabel(repo, 1 as PrNumber, "bug");
+      const again = (yield* gh.pullRequest(repo, 1 as PrNumber)).labelEvents.map((e) => e.id);
+      expect(again.slice(0, -1)).toEqual(ids);
+      expect(ids).not.toContain(again.at(-1));
+    }),
+  );
+
   it.effect("areTheClientsReadingOfTheRecordedTimeline", () =>
     Effect.gen(function* () {
       const { gh } = yield* replay(0);

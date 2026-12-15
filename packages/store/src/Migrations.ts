@@ -240,7 +240,7 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   "CREATE INDEX jobs_finished ON jobs (finished_at) WHERE finished_at IS NOT NULL",
 
   // GitHub writes no step reads back, made once their step's transaction commits: the status
-  // comment, and a PR's body. A flat FIFO per PR: each PR's writes go out in `seq` order, and a
+  // comment, and from `4_outbox_effects` the queue's label writes and billing counts. A flat FIFO per PR: each PR's writes go out in `seq` order, and a
   // row goes once its write is done or dropped, or once it failed and a later write of its
   // `replaces` key takes its place. Nothing waits on it.
   `CREATE TABLE outbox (
@@ -288,11 +288,43 @@ export const QUEUE_STEPS_DDL: ReadonlyArray<string> = [
   ) STRICT`,
 ];
 
+// The outbox's effects after a commit that ended or began an enqueue: a label write keeps its row
+// once delivered, or refused for good, while reads of GitHub may not show it. `after_count` is
+// where the PR's label history stood in the read the write was decided from: how many label events
+// the PR had then, so its events from that index on are later. A label write has one from its
+// insert (`decided` and `after_count` are both set or both not: the CHECK); a read showing the
+// label changed later settles the row, and `claimed` is the event of its own write that did. A billing count goes as any write, in an order of its own. `outbox_due` takes
+// only the writes still to make, so its scan passes no settled row.
+//
+// `label_reads`: each PR's count of label events at the queue's last read of it, only ever moved
+// forward: the baseline of a write decided without a read of the PR in its own step.
+const OUTBOX_EFFECTS_DDL = [
+  "ALTER TABLE outbox ADD COLUMN decided INTEGER",
+  "ALTER TABLE outbox ADD COLUMN delivered INTEGER",
+  "ALTER TABLE outbox ADD COLUMN refused INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE outbox ADD COLUMN settled INTEGER",
+  `ALTER TABLE outbox ADD COLUMN after_count INTEGER
+    CHECK ((decided IS NULL) = (after_count IS NULL))`,
+  "ALTER TABLE outbox ADD COLUMN claimed TEXT",
+  `CREATE INDEX outbox_pending ON outbox (pr, seq)
+    WHERE delivered IS NULL AND refused = 0 AND settled IS NULL`,
+  "DROP INDEX outbox_due",
+  `CREATE INDEX outbox_due ON outbox (next_at, seq)
+    WHERE delivered IS NULL AND refused = 0 AND settled IS NULL`,
+  `CREATE TABLE label_reads (
+    pr INTEGER PRIMARY KEY,
+    count INTEGER NOT NULL,
+    at INTEGER NOT NULL
+  ) STRICT`,
+  "CREATE INDEX label_reads_at ON label_reads (at)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
   "2_heard": statements(...HEARD_DDL),
   "3_queue_steps": statements(...QUEUE_STEPS_DDL),
+  "4_outbox_effects": statements(...OUTBOX_EFFECTS_DDL),
 };
 
 /**

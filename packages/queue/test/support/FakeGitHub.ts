@@ -52,8 +52,8 @@ export class Hung extends Error {
 
 const fail = (reason: string): Effect.Effect<never, GitHubError> =>
   Effect.fail(new GitHubFailed({ reason }));
-const notFound = (what: string): Effect.Effect<never, GitHubError> =>
-  Effect.fail(new GitHubNotFound({ what }));
+const notFound = (what: string, pr?: number): Effect.Effect<never, GitHubError> =>
+  Effect.fail(new GitHubNotFound(pr === undefined ? { what } : { what, pr }));
 
 /** `BTreeMap` order of a map's keys: code point order. */
 const sorted = <V>(m: ReadonlyMap<string, V>): Map<string, V> =>
@@ -231,6 +231,7 @@ export class State {
   }
 
   addPr(number: PrNumber): void {
+    const before = this.prs.get(number);
     const branch = `pr-${number}`;
     const head = `${branch}-v0`;
     this.branches.set(branch, head);
@@ -258,7 +259,7 @@ export class State {
       viewerDidAuthor: false,
       details: PullRequest.emptyPrDetails,
     });
-    this.timeLabels(this.pr(number));
+    this.timeLabels(this.pr(number), before);
   }
 
   /** A PR from a user's fork, whose author allows edits by maintainers. */
@@ -292,8 +293,11 @@ export class State {
   clock: { currentTimeMillisUnsafe(): number } | undefined;
 
   /** Now, to GitHub's precision: the second. */
+  /** How far GitHub's clock is from the queue's, in ms: it dates its events by its own. */
+  githubSkew = 0;
+
   private second(): number {
-    const ms = this.clock?.currentTimeMillisUnsafe() ?? 0;
+    const ms = (this.clock?.currentTimeMillisUnsafe() ?? 0) + this.githubSkew;
     return Math.floor(ms / 1000) * 1000;
   }
 
@@ -308,19 +312,29 @@ export class State {
    * one to `labelEvents` rewrites the timeline. The timeline is kept whole, so the last 20 are
    * the last 20 of what a renamed or deleted label leaves.
    */
-  private timeLabels(pr: Pr): void {
+  private timeLabels(pr: Pr, before?: Pr): void {
     this.labelsOf.set(pr, pr.labels);
     const at = this.second();
-    this.timelineOf.set(
-      pr,
-      pr.labels.map((label) => ({ kind: "labeled" as const, label, at })),
-    );
+    // A PR added again is the same PR: its history goes on, and its labels now are a person's
+    // change of the ones it had.
+    const was = before === undefined ? [] : (this.labelsOf.get(before) ?? []);
+    const history = before === undefined ? [] : (this.timelineOf.get(before) ?? []);
+    if (before !== undefined) this.nextOrdinal.set(pr, this.nextOrdinal.get(before) ?? 0);
+    this.setTimeline(pr, [
+      ...history,
+      ...was
+        .filter((label) => !pr.labels.includes(label))
+        .map((label) => ({ kind: "unlabeled" as const, label, at })),
+      ...pr.labels
+        .filter((label) => !was.includes(label))
+        .map((label) => ({ kind: "labeled" as const, label, at })),
+    ]);
     Object.defineProperty(pr, "labelEvents", {
       enumerable: true,
       configurable: true,
       get: () => (this.timelineOf.get(pr) ?? []).slice(-20),
       set: (next: ReadonlyArray<PullRequest.LabelEvent>) => {
-        this.timelineOf.set(pr, next);
+        this.setTimeline(pr, next);
       },
     });
     Object.defineProperty(pr, "labels", {
@@ -331,13 +345,14 @@ export class State {
         const before = this.labelsOf.get(pr) ?? [];
         const now = this.second();
         const events = [...(this.timelineOf.get(pr) ?? [])];
+        const by = this.byApp ? { byApp: true as const } : {};
         for (const l of before) {
-          if (!next.includes(l)) events.push({ kind: "unlabeled", label: l, at: now });
+          if (!next.includes(l)) events.push({ kind: "unlabeled", label: l, at: now, ...by });
         }
         for (const l of next) {
-          if (!before.includes(l)) events.push({ kind: "labeled", label: l, at: now });
+          if (!before.includes(l)) events.push({ kind: "labeled", label: l, at: now, ...by });
         }
-        this.timelineOf.set(pr, events);
+        this.setTimeline(pr, events);
         this.labelsOf.set(pr, next);
       },
     });
@@ -353,10 +368,11 @@ export class State {
         pr,
         pr.labels.map((l) => (l === from ? to : l)),
       );
-      this.timelineOf.set(
+      // A renamed label's events are the same events: each keeps its place.
+      this.setTimeline(
         pr,
         (this.timelineOf.get(pr) ?? []).map((e) =>
-          e.kind !== "unreadable" && e.label === from ? { ...e, label: to } : e,
+          e.kind !== "unreadable" && e.label === from ? this.same(e, { ...e, label: to }) : e,
         ),
       );
     }
@@ -375,14 +391,17 @@ export class State {
         pr.labels.filter((l) => l !== name),
       );
       if (mode === "kept") continue;
-      this.timelineOf.set(
+      this.setTimeline(
         pr,
         (this.timelineOf.get(pr) ?? []).flatMap((e) =>
           e.kind === "unreadable" || e.label !== name
             ? [e]
             : mode === "dropped"
               ? []
-              : [{ kind: "unreadable" as const }],
+              : // A null item has no id; an event whose label is gone keeps its own.
+                mode === "null"
+                ? [this.same<PullRequest.LabelEvent>(e, { kind: "unreadable" })]
+                : [this.same<PullRequest.LabelEvent>(e, { kind: "unreadable", id: this.idOf(e) })],
         ),
       );
     }
@@ -436,13 +455,127 @@ export class State {
     this.laggingTimelines.set(number, [[...this.pr(number).labelEvents], reads]);
   }
 
-  /** PR `pr` as a read shows it: its timeline lagging, if it is. */
+  /**
+   * The next `reads` reads of PR `number`, by either query, show its labels as they are now while
+   * its history moves on: GitHub's labels lagging its timeline on one read.
+   */
+  readonly laggingLabels = new Map<PrNumber, [ReadonlyArray<string>, number]>();
+  lagLabels(number: PrNumber, reads: number): void {
+    this.laggingLabels.set(number, [[...this.pr(number).labels], reads]);
+  }
+  /** PR `pr` with its labels as a read shows them: lagging, if they are, counting this read. */
+  labelsAsRead(pr: Pr, count: boolean): Pr {
+    const lag = this.laggingLabels.get(pr.number);
+    if (lag === undefined) return pr;
+    if (count) {
+      lag[1] -= 1;
+      if (lag[1] <= 0) this.laggingLabels.delete(pr.number);
+    }
+    return { ...pr, labels: [...lag[0]] };
+  }
+
+  /**
+   * Whether a label change is this App's own: true inside the fake's `addLabel` and `removeLabel`.
+   * Any other change of `labels`, as a test's, is someone else's.
+   */
+  byApp = false;
+
+  /** Runs `change` as this App's own label change. */
+  asApp(change: () => void): void {
+    this.byApp = true;
+    try {
+      change();
+    } finally {
+      this.byApp = false;
+    }
+  }
+
+  /**
+   * Each event's index in its PR's whole history, given as it joins the timeline: what GitHub's
+   * count of a PR's label events places the events of a read by. A test's assignment to
+   * `labelEvents` names what reads show; an event in it not seen before joins the history after
+   * every event before it. A history shorter than a read's page is all of it, as GitHub counts
+   * it: its events are its first, numbered from 0.
+   */
+  private readonly ordinals = new WeakMap<PullRequest.LabelEvent, number>();
+  private readonly nextOrdinal = new WeakMap<Pr, number>();
+  private setTimeline(pr: Pr, events: ReadonlyArray<PullRequest.LabelEvent>): void {
+    if (events.length < 20) {
+      for (const [i, e] of events.entries()) this.ordinals.set(e, i);
+      this.nextOrdinal.set(pr, events.length);
+      this.timelineOf.set(pr, events);
+      return;
+    }
+    let next = this.nextOrdinal.get(pr) ?? 0;
+    for (const e of events) {
+      if (!this.ordinals.has(e)) this.ordinals.set(e, next++);
+      else next = Math.max(next, (this.ordinals.get(e) as number) + 1);
+    }
+    this.nextOrdinal.set(pr, next);
+    this.timelineOf.set(pr, events);
+  }
+  /** `copy`, the same event as `e` in the history: its index too. */
+  private same<E extends PullRequest.LabelEvent>(e: PullRequest.LabelEvent, copy: E): E {
+    const at = this.ordinals.get(e);
+    if (at !== undefined) this.ordinals.set(copy, at);
+    if (this.eventIds.has(e)) this.eventIds.set(copy, this.eventIds.get(e) as string);
+    return copy;
+  }
+  /** GitHub's count of a PR's label events, as a read showing `window`, its last ones, counts it. */
+  private countOf(window: ReadonlyArray<PullRequest.LabelEvent>): number {
+    const last = window.at(-1);
+    return last === undefined ? 0 : (this.ordinals.get(last) ?? window.length - 1) + 1;
+  }
+
+  /** Each event's node id, given the first time a read shows it: its place in the history. */
+  private readonly eventIds = new WeakMap<PullRequest.LabelEvent, string>();
+  private nextEventId = 1;
+  private idOf(e: PullRequest.LabelEvent): string {
+    let id = e.id ?? this.eventIds.get(e);
+    if (id === undefined) {
+      id = `LE_${this.nextEventId++}`;
+      this.eventIds.set(e, id);
+    }
+    return id;
+  }
+  /** `e` with its id: an item the read cannot take keeps the one it has, if any. */
+  private placed(e: PullRequest.LabelEvent): PullRequest.LabelEvent {
+    return e.id !== undefined || e.kind === "unreadable" ? e : { ...e, id: this.idOf(e) };
+  }
+
+  /** PR `pr`'s last `last` label events and their count, as GitHub's longer read of them shows. */
+  labelHistoryOf(pr: Pr, last: number): PullRequest.LabelHistory {
+    const window = (this.timelineOf.get(pr) ?? []).slice(-Math.min(last, 100));
+    return {
+      labelEvents: window.map((e) => this.placed(e)),
+      labelEventCount: this.countOf(window),
+    };
+  }
+
+  /**
+   * PRs whose next reads count one label event more than they show, a short window, as a read
+   * GitHub counted at another moment than it listed: by PR, how many reads.
+   */
+  readonly miscounted = new Map<number, number>();
+
+  /** PR `pr` as a read shows it: its timeline lagging, if it is, each event with its node id. */
   timelineAsRead(pr: Pr): Pr {
     const lag = this.laggingTimelines.get(pr.number);
-    if (lag === undefined) return pr;
-    lag[1] -= 1;
-    if (lag[1] <= 0) this.laggingTimelines.delete(pr.number);
-    return { ...pr, labelEvents: [...lag[0]] };
+    const window = lag === undefined ? pr.labelEvents : lag[0];
+    if (lag !== undefined) {
+      lag[1] -= 1;
+      if (lag[1] <= 0) this.laggingTimelines.delete(pr.number);
+    }
+    const off = this.miscounted.get(pr.number) ?? 0;
+    if (off > 0) {
+      if (off === 1) this.miscounted.delete(pr.number);
+      else this.miscounted.set(pr.number, off - 1);
+    }
+    return {
+      ...pr,
+      labelEvents: window.map((e) => this.placed(e)),
+      labelEventCount: this.countOf(window) + (off > 0 ? 1 : 0),
+    };
   }
 
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
@@ -795,7 +928,7 @@ export class Fake {
               const frozen = s.frozen.get(pr.number);
               const seen =
                 frozen !== undefined && frozen[2] !== (which === "labeled" ? "failed" : "labeled");
-              const shown = seen ? frozen[0] : pr;
+              const shown = s.labelsAsRead(seen ? frozen[0] : pr, false);
               return (seen || live(pr)) && PullRequest.hasLabel(shown, label)
                 ? [s.timelineAsRead(copy(shown))]
                 : [];
@@ -806,6 +939,7 @@ export class Fake {
             frozen[1] -= 1;
             if (frozen[1] <= 0) s.frozen.delete(n);
           }
+          for (const n of [...s.laggingLabels.keys()]) s.labelsAsRead(s.pr(n), true);
           if (s.unsortedSnapshots > 0) {
             s.unsortedSnapshots -= 1;
             labeled = labeled.reverse();
@@ -832,14 +966,14 @@ export class Fake {
             return fail(`GET /pulls/${number}: 502 Bad Gateway`);
           }
           const live = s.prs.get(number);
-          if (live === undefined) return notFound(`pull ${number}`);
+          if (live === undefined) return notFound(`pull ${number}`, number);
           const frozen = s.frozenPulls.get(number);
           if (frozen !== undefined) {
             frozen[1] -= 1;
             if (frozen[1] <= 0) s.frozenPulls.delete(number);
           }
           const found = frozen === undefined ? live : frozen[0];
-          const pr = s.timelineAsRead(copy(found));
+          const pr = s.timelineAsRead(copy(s.labelsAsRead(found, true)));
           const stale = s.stale.get(number);
           if (stale !== undefined) {
             pr.headRefOid = stale[0];
@@ -847,6 +981,12 @@ export class Fake {
             if (stale[1] <= 0) s.stale.delete(number);
           }
           return Effect.succeed(pr);
+        }),
+      labelHistory: (_, number, last) =>
+        Effect.suspend(() => {
+          const live = s.prs.get(number);
+          if (live === undefined) return notFound(`pull ${number}`, number);
+          return Effect.succeed(s.labelHistoryOf(live, last));
         }),
       // The open layers only, as the seam's contract has it: merged and closed ones are left out.
       // A stack GitHub has not is not found.
@@ -1101,7 +1241,7 @@ export class Fake {
           }
           const pr = s.prs.get(number);
           if (pr !== undefined) {
-            if (!pr.labels.includes(label)) pr.labels = [...pr.labels, label];
+            if (!pr.labels.includes(label)) s.asApp(() => (pr.labels = [...pr.labels, label]));
             return Effect.void;
           }
           if (number <= 1000 || number > 1000 + s.drafts.length) {
@@ -1121,7 +1261,7 @@ export class Fake {
           // GitHub answers a label the PR does not have, or a PR it has not, with a 404, which
           // the client answers as done: the label is off.
           const pr = s.prs.get(number);
-          if (pr !== undefined) pr.labels = pr.labels.filter((l) => l !== label);
+          if (pr !== undefined) s.asApp(() => (pr.labels = pr.labels.filter((l) => l !== label)));
           return Effect.void;
         }),
       dismissReviewsMarked: (_, number) =>

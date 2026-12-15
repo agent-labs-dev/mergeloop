@@ -87,14 +87,23 @@ export interface StackRef {
  * milliseconds since the epoch (GitHub's are to the second). `unreadable`: an item the read could
  * not take for an event of a named label at a time (a null item, one with no label, of another
  * kind); it keeps its place, and says nothing of which label it was or when.
+ *
+ * `id`: the event's node id, by which a write of the queue's claims the event its own write made;
+ * none when the answer gave none. Where an event falls in the PR's history is `labelEventCount`'s.
+ * `byApp`: made by this App's installation, as its `actor` says; absent, someone else's.
  */
 export type LabelEvent =
   | {
       readonly kind: "labeled" | "unlabeled";
       readonly label: string;
       readonly at: number;
+      readonly id?: string;
+      readonly byApp?: true;
     }
-  | { readonly kind: "unreadable" };
+  | { readonly kind: "unreadable"; readonly id?: string };
+
+/** A PR's last label events, oldest first, and how many it has in all, as one read gives them. */
+export type LabelHistory = Pick<PullRequest, "labelEvents" | "labelEventCount">;
 
 export interface PullRequest {
   readonly number: PrNumber;
@@ -112,6 +121,23 @@ export interface PullRequest {
   readonly labels: ReadonlyArray<string>;
   /** The last label events on its timeline, oldest first: what says who labeled it when. */
   readonly labelEvents: ReadonlyArray<LabelEvent>;
+  /**
+   * How many label events the PR has in all, as the same read counts them: the `i`-th of
+   * `labelEvents` is the PR's `labelEventCount - labelEvents.length + i`-th. None when the
+   * answer gave no count.
+   */
+  readonly labelEventCount?: number;
+  /**
+   * Labels a write of the queue's puts on that GitHub does not show on the PR yet. Never set by a
+   * read of GitHub, and never in `labels`: only the queue's label view sets it, so a step can tell
+   * a label on its way from one a person took off.
+   */
+  readonly adding?: ReadonlyArray<string>;
+  /**
+   * The labels GitHub's own read showed, under the queue's label view: what admits a PR, starts
+   * its job and merges it. Absent on a read of GitHub itself, whose `labels` are GitHub's.
+   */
+  readonly onGitHub?: ReadonlyArray<string>;
   /**
    * The changed files, up to 100: what the trunk's code owners are checked against. Empty when
    * the query did not ask.
@@ -262,6 +288,12 @@ export interface RepoSnapshot {
   readonly failed: ReadonlyArray<PullRequest>;
   /** Queue labels the repo does not have yet, of trigger, priority and failed, in that order. */
   readonly missingLabels: ReadonlyArray<string>;
+  /**
+   * PRs whose read a reader of the snapshot cannot use this time (their label history does not add
+   * up): nothing is decided of them, and they are read again next time. GitHub's own snapshot
+   * names none.
+   */
+  readonly unread?: ReadonlyArray<PrNumber>;
 }
 
 /**

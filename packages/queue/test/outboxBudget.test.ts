@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import { repo, serve } from "../../github/test/support/fake.ts";
 import { Stores } from "../../store/test/support.ts";
 import { deliver } from "../src/Outbox.ts";
+import { Billing } from "../src/Seams.ts";
 
 describe("outbox HTTP budget", () => {
   for (const attempts of [0, 4]) {
@@ -28,6 +29,7 @@ describe("outbox HTTP budget", () => {
         // Reads in the alarm have already used its HTTP allowance. Neither write is sent.
         yield* Effect.result(
           deliver(repo(), { left: 50 }).pipe(
+            Effect.provide(Billing.off),
             Effect.provideService(RequestCount, { count: 800, limit: 800 }),
           ),
         );

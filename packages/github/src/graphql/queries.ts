@@ -15,10 +15,25 @@ export const LABEL_EVENTS = 20;
 
 /**
  * Differs from the Rust on purpose: the PR's last label events, oldest first, which say when a
- * fork PR's label went on. What a deleted label leaves there is for a live check to record:
- * an item the read cannot take for an event of a named label reads as one it cannot tell.
+ * fork PR's label went on, who made each (`actor`), its node `id`, and how many label events the
+ * PR has in all (`totalCount`), which places each event of the window in the PR's whole history.
+ * What a deleted label leaves there is for a live check to record: an item the read cannot take
+ * for an event of a named label reads as one it cannot tell.
  */
-export const LABEL_EVENTS_FIELDS = ` labelEvents: timelineItems(last: ${LABEL_EVENTS}, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { nodes { __typename ... on LabeledEvent { createdAt label { name } } ... on UnlabeledEvent { createdAt label { name } } } }`;
+const labelEventsFields = (last: string) =>
+  ` labelEvents: timelineItems(last: ${last}, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { totalCount nodes { __typename ... on LabeledEvent { id createdAt actor { __typename login } label { name } } ... on UnlabeledEvent { id createdAt actor { __typename login } label { name } } } }`;
+
+export const LABEL_EVENTS_FIELDS = labelEventsFields(String(LABEL_EVENTS));
+
+/** The most label events one read of a PR's history returns: GitHub's page size. */
+export const LABEL_HISTORY_MOST = 100;
+
+/** A PR's last `$last` label events, as `LABEL_EVENTS_FIELDS` reads them, and their count. */
+export const LABEL_HISTORY = `query($owner: String!, $name: String!, $number: Int!, $last: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {${labelEventsFields("$last")} }
+              }
+            }`;
 
 /** `PR_FIELDS` in `repo.rs`: a PR as the queue reads it, with its label events. */
 export const PR_FIELDS = `${SUMMARY_FIELDS} mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } }${LABEL_EVENTS_FIELDS}`;

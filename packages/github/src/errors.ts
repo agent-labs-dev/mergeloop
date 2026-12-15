@@ -55,9 +55,14 @@ export const scrubUrls = (text: string): string =>
 export class GitHubNotFound extends Schema.TaggedError<GitHubNotFound>()("GitHubNotFound", {
   /** What was not found, as `pull 7` or `ref heads/main`, for the log. */
   what: Schema.String,
+  /**
+   * The PR GitHub answered it has no such PR of: the repo and the App's installation were
+   * reached. Absent when anything else was not found, the repo or the installation too.
+   */
+  pr: Schema.optional(Schema.Number),
 }) {
-  constructor(props: { readonly what: string }) {
-    super({ what: scrubUrls(props.what) });
+  constructor(props: { readonly what: string; readonly pr?: number }) {
+    super({ what: scrubUrls(props.what), ...(props.pr === undefined ? {} : { pr: props.pr }) });
   }
 }
 
@@ -68,9 +73,14 @@ export class GitHubNotFound extends Schema.TaggedError<GitHubNotFound>()("GitHub
 export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFailed", {
   /** What failed and why, for the log, as the Rust's `anyhow` chain reads. Scrubbed of secrets. */
   reason: Schema.String,
+  /**
+   * The PR a read of one PR failed for: set by the queue's label view, never by a client, so a
+   * step can hold that PR alone out and go on with the rest.
+   */
+  of: Schema.optional(Schema.Number),
 }) {
-  constructor(props: { readonly reason: string }) {
-    super({ reason: scrubUrls(props.reason) });
+  constructor(props: { readonly reason: string; readonly of?: number }) {
+    super({ reason: scrubUrls(props.reason), ...(props.of === undefined ? {} : { of: props.of }) });
   }
 }
 

@@ -12,8 +12,8 @@
 //    supported mode is taken out;
 // 5. the model, exactly the granted one; `stream: true`, since the relay meters a stream and every
 //    recorded generation request streams; for the Responses API, `store: false` present, since
-//    the API stores by default, and what its answer echoes (every field but `input`) within
-//    `ECHO_MAX`, so the events that echo it fit the relay's bound on one event;
+//    the API stores by default, and what its answer echoes (every field but `input`), however a
+//    provider encodes it, within `ECHO_MAX`, so the events that echo it fit the relay's bound;
 // 6. headers rebuilt: what the CLI sent, as checked, less its token, with the credential added.
 // A refusal is in the API's own shape, naming the place and the pinned CLI, with an event for the
 // job's record so a person sees why a CLI update broke a job.
@@ -33,13 +33,51 @@ import type { RouteShape, Shapes } from "./shape.ts";
 import { TRANSPORT_HEADERS } from "./shape.ts";
 
 /**
- * The most a Responses request's echoed fields (every one but `input`) may encode to. The
- * `Response` echoes them in `response.created` and again in `response.completed`, each an event
- * the relay reads whole within `MAX_LINE`. The provider's own encoding of the same values is at
- * most three times as long (a character outside the BMP, four bytes here, written as two `\u`
- * escapes, twelve), so a quarter of the bound leaves a quarter for the rest of the event.
+ * The most bytes a JSON encoder may write `v` in, whatever it chooses to escape: every character
+ * of a string or key as a `\u` escape, six bytes for each UTF-16 unit (a character outside the BMP
+ * is two, twelve bytes), which no other escape exceeds; a number in at most `NUMBER_MAX`
+ * characters; `true`, `false` and `null` as themselves; the structure compact, as a provider's
+ * event is one `data:` line.
  */
-export const ECHO_MAX = MAX_LINE / 4;
+export const worstEncoded = (v: Json): number => {
+  if (v === null || v === true) return 4;
+  if (v === false) return 5;
+  if (typeof v === "number") return NUMBER_MAX;
+  if (typeof v === "string") return 2 + 6 * v.length;
+  if (Array.isArray(v)) {
+    let n = 2 + Math.max(0, v.length - 1);
+    for (const x of v as ReadonlyArray<Json>) n += worstEncoded(x);
+    return n;
+  }
+  const entries = Object.entries(v as { readonly [k: string]: Json });
+  let n = 2 + Math.max(0, entries.length - 1);
+  for (const [k, x] of entries) n += worstEncoded(k) + 1 + worstEncoded(x);
+  return n;
+};
+
+/**
+ * The longest a JSON encoder writes a number: in its shortest round trip, or to 17 significant
+ * digits in exponent form (`-1.2345678901234567e-308`, 24) or fixed down to 10^-7, as
+ * `toPrecision` writes it (`-0.00000012345678901234567`, 26). A whole number this proxy passes
+ * has at most 16 digits.
+ */
+export const NUMBER_MAX = 26;
+
+/**
+ * What a Responses answer's event carries besides the request's echoed fields: the `Response`'s
+ * own ids, status, times and usage, the defaults the provider adds to what it echoes, and the
+ * model's output. An answer whose own part fits it is never cut for its echo; one whose output
+ * alone passes it may be, as an output past `MAX_LINE` always could: the request's echo takes at
+ * most the rest of the event, never the output's part.
+ */
+export const ECHO_ALLOWANCE = 256 * 1024;
+
+/**
+ * The most a Responses request's echoed fields (every one but `input`) may take, encoded at worst
+ * (`worstEncoded`): the `Response` echoes them in `response.created` and `response.completed`,
+ * each an event the relay reads whole within `MAX_LINE`, with `ECHO_ALLOWANCE` left for the rest.
+ */
+export const ECHO_MAX = MAX_LINE - ECHO_ALLOWANCE;
 
 /** The pinned CLI each API's requests were recorded from: what a refusal names. */
 export const PINNED: Readonly<Record<Api, string>> = {
@@ -183,8 +221,8 @@ export const decide = (
     return refuse(400, "body.store", "storage not turned off");
   if (api === "responses") {
     const { input: _, ...echoed } = body;
-    if (encode(echoed).length > ECHO_MAX)
-      return refuse(400, "body", `fields the answer echoes longer than ${ECHO_MAX} bytes`);
+    if (worstEncoded(echoed) > ECHO_MAX)
+      return refuse(400, "body", `fields the answer echoes could encode past ${ECHO_MAX} bytes`);
   }
   const credential = credentialHeaders(grant, api);
   if (credential === undefined)

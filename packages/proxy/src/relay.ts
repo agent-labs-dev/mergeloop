@@ -28,8 +28,11 @@
 // stream has one `message_start`: a second could name less input, and is cut too.
 //
 // One bound, in bytes as received (`MAX_LINE`): an event, every line of it and its line feeds; a
-// line not yet ended; and the events held for the usage, together. The smallest event held is 7
-// bytes, so at most `MAX_LINE / 7` are held; what is held or written is text, joined once when it
+// line not yet ended; and the events held for the usage, together. What is held is this proxy's
+// own writing of them, at most four times as long: a number may come as `1e15` and be written in
+// its sixteen digits, a data line gains a space, and an event named by its data's `type` gains an
+// `event:` line no longer than that `type`; nothing else it writes is longer than it came.
+// The smallest event held is 7 bytes, so at most `MAX_LINE / 7` are held; what is held or written is text, joined once when it
 // goes. No walk over an event's data recurses (`scan.ts`), so no depth of it reaches the stack.
 //
 // The usage is held: Messages' `message_delta` events, cumulative, are held with everything after

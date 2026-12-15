@@ -17,8 +17,9 @@ import { memoryRecord } from "../src/job.ts";
 import { ANSWER_DEPTH, type Json, MAX_DEPTH } from "../src/json.ts";
 import { messagesUsage, responsesUsage, settle } from "../src/meter.ts";
 import { type Call, relay } from "../src/relay.ts";
-import { decide, ECHO_MAX, type Incoming } from "../src/request.ts";
+import { decide, ECHO_MAX, type Incoming, worstEncoded } from "../src/request.ts";
 import { derive, type Recorded } from "../src/shape.ts";
+import { CLASSES, ENCODERS } from "./encoders.ts";
 import { drain, str, text } from "./upstream.ts";
 
 const dir = join(new URL(".", import.meta.url).pathname, "..", "recordings");
@@ -120,10 +121,10 @@ const LIMITS: ReadonlyArray<Limit> = [
     past: (api, b) => spelled(api, b, '"\\ud83d"'),
   },
   {
-    name: `what the answer echoes, ${ECHO_MAX} bytes`,
+    name: `what the answer echoes, at worst ${ECHO_MAX} bytes`,
     apis: ["responses"],
-    at: (api, b) => echoing(api, b, ECHO_MAX),
-    past: (api, b) => echoing(api, b, ECHO_MAX + 1),
+    at: (api, b) => echoing(api, b, 0),
+    past: (api, b) => echoing(api, b, 1),
   },
 ];
 
@@ -132,38 +133,23 @@ const echoed = (body: Record<string, Json>): Record<string, Json> => {
   const { input: _, ...rest } = body;
   return rest;
 };
-const utf8 = (s: string) => new TextEncoder().encode(s).length;
 
 /** What is forwarded of `body`: the search a CLI offers taken out (`withoutOfferedSearch`). */
 const forwarded = (body: Record<string, Json>) =>
   withoutOfferedSearch(body) as Record<string, Json>;
 
 /**
- * A body whose forwarded echoed fields encode to exactly `n` bytes, padded with characters outside
- * the BMP.
+ * A body whose forwarded echoed fields, encoded at worst (`worstEncoded`), are as long as the
+ * check takes, padded with ASCII letters; `more` letters past that.
  */
-const echoing = (api: Api, body: Record<string, Json>, n: number) => {
-  const base = utf8(JSON.stringify(echoed(forwarded(place(api, body, "")))));
-  const room = n - base;
-  // Four bytes each, then ASCII to the byte.
-  const pad = "🚀".repeat(Math.floor(room / 4)) + "x".repeat(room % 4);
-  const b = place(api, body, pad);
-  if (utf8(JSON.stringify(echoed(forwarded(b)))) !== n) throw new Error("padding missed");
+const echoing = (api: Api, body: Record<string, Json>, more: number) => {
+  const base = worstEncoded(echoed(forwarded(place(api, body, ""))));
+  const b = place(api, body, "x".repeat(Math.floor((ECHO_MAX - base) / 6) + more));
   return JSON.stringify(b);
 };
 
-/** How a provider may write its JSON: compact, or every character past ASCII escaped. */
-const ENCODINGS: ReadonlyArray<readonly [string, (v: Json) => string]> = [
-  ["compact", (v) => JSON.stringify(v)],
-  [
-    "ASCII-escaped",
-    (v) =>
-      JSON.stringify(v).replace(
-        /[\u0080-￿]/g,
-        (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      ),
-  ],
-];
+/** How a provider may write its JSON (`encoders.ts`). */
+const ENCODINGS = ENCODERS;
 
 const incoming = (r: Recorded, body: string): Incoming => ({
   method: r.method,
@@ -379,6 +365,43 @@ describe("an honest answer to any request this proxy forwards is never cut by it
       UPSTREAMS,
     );
     expect(d._tag).toBe("Forward");
+  });
+
+  it("measures at worst: never less than any encoder writes, and all of an all-escaping one's (generated)", () => {
+    let seed = 7;
+    const r = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    const chars = CLASSES.map(([, c]) => c);
+    const str = () =>
+      Array.from({ length: Math.floor(r() * 6) }, () => chars[Math.floor(r() * chars.length)]).join(
+        "",
+      );
+    const value = (depth: number, numbers: boolean): Json => {
+      const k = r();
+      if (depth > 3 || k < 0.3)
+        return numbers && k < 0.1 ? (r() - 0.5) * 10 ** Math.floor(r() * 40 - 20) : str();
+      if (k < 0.5) return k < 0.35 ? null : k < 0.4;
+      if (k < 0.75)
+        return Array.from({ length: Math.floor(r() * 4) }, () => value(depth + 1, numbers));
+      return Object.fromEntries(
+        Array.from({ length: Math.floor(r() * 4) }, () => [str(), value(depth + 1, numbers)]),
+      );
+    };
+    const bytes = (s: string) => new TextEncoder().encode(s).length;
+    for (let i = 0; i < 2_000; i++) {
+      const numbers = i % 2 === 0;
+      const v = value(0, numbers);
+      const worst = worstEncoded(v);
+      for (const [name, write] of ENCODERS) {
+        expect(JSON.parse(write(v))).toEqual(v);
+        expect([name, v, bytes(write(v)) <= worst]).toEqual([name, v, true]);
+      }
+      // With no number, the worst is exactly what an encoder escaping everything writes.
+      if (!numbers)
+        expect([v, worst]).toEqual([v, bytes((ENCODERS[3] as (typeof ENCODERS)[number])[1](v))]);
+    }
   });
 
   it("reads an answer's events as deep as any request this proxy sends, echoed", () => {

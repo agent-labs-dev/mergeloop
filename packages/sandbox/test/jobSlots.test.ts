@@ -216,6 +216,27 @@ describe("JobSlots", () => {
     );
   }
 
+  it.effect(
+    "a broken runner's lease, its destroy failed, is asked about again only a retry on",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* setup;
+        yield* s.slots.acquire(request("k"));
+        s.fake.destroyFails.add("k");
+        yield* TestClock.setTime(DUE);
+        yield* rounds(s, Slots.FAILURES_MAX - 1, "throws");
+        const fiber = yield* Effect.forkChild(s.slots.reconcile);
+        yield* settleDown;
+        yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
+        expect((yield* Fiber.join(fiber)).abandoned).toEqual([{ key: "k", destroyed: false }]);
+        const asked = s.fake.calls.length;
+        // A round a second on asks nothing: the lease is next due a retry after the round began.
+        yield* TestClock.adjust(1_000);
+        expect(yield* s.slots.reconcile).toEqual({ released: [], kept: [], abandoned: [] });
+        expect(s.fake.calls.length).toBe(asked);
+      }),
+  );
+
   it.effect("a stale third failure destroys nothing of a lease taken since", () =>
     Effect.gen(function* () {
       const s = yield* setup;

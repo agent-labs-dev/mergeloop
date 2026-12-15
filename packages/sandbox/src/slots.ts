@@ -2,6 +2,15 @@
 // lease from acceptance to its end, covering every container it runs (it runs one at a time), so
 // the leases bound the running containers too. These are the rules, as pure functions; the object
 // that keeps the leases is `JobSlots.ts`.
+//
+// A lease leaves the slots on evidence that its attempt has nothing running, and on no other:
+// 1. its runner's own release, sent once its machine knows no container of the attempt can run:
+//    none started, or every one confirmed stopped;
+// 2. a reconcile round's "stopped" from its runner;
+// 3. an abandon, once the destroy of its attempt's containers is known done;
+// 4. a later attempt of the same job taking the slot, once the earlier one's runner has said
+//    "stopped" and the lease is still as it was asked about.
+// Nothing else removes or replaces a lease: no expiry, no clock skew, no capacity, no purge.
 
 /** The whole job, every phase: preparing 25 min, boot 5, run 42, publishing 20, rounded up. */
 export const JOB_CEILING_MS = 90 * 60_000;
@@ -17,7 +26,10 @@ export interface Limits {
 }
 
 export const LIMITS: Limits = { perInstallation: PER_INSTALLATION, total: TOTAL };
-/** Reconcile rounds a runner may fail before its lease is freed without it. */
+/**
+ * Reconcile rounds a runner may fail before its containers are destroyed without it; its lease is
+ * freed only once that destroy is known done.
+ */
 export const FAILURES_MAX = 3;
 
 export interface Lease {
@@ -141,7 +153,10 @@ export type Answer =
 export type Verdict =
   | { readonly _tag: "Release" }
   | { readonly _tag: "Keep"; readonly lease: Lease }
-  /** Its runner is broken: destroy its container as far as one can, and free the lease. */
+  /**
+   * Its runner is broken: destroy its containers without it, and free the lease only once the
+   * destroy is known done; else the lease is kept, and asked about again.
+   */
   | { readonly _tag: "Abandon" };
 
 export const judge = (lease: Lease, answer: Answer): Verdict => {

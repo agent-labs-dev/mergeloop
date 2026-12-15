@@ -1,7 +1,9 @@
 // Plants each defect the reviews found back into the code, one at a time, and runs the shell's
-// model alone, its reachability off, so only a property can catch it: which one did, at which
-// seed. Every file is restored after each, whatever happens. A defect the model does not catch
-// fails the script.
+// model (`test/sweeps/shell-model.test.ts`) on it, its reachability off, so only a property can
+// catch it. The model runs in windows: each its own base of `PLANT_SEEDS` seeds (as many as CI
+// runs), each stopped at its first failure. A plant's catch rate is the share of windows that
+// caught it, over `PLANT_WINDOWS` windows (20 by default). Every file is restored after each plant,
+// whatever happens. A plant caught in fewer than 99% of windows fails the script.
 //
 //   node test/plant.mjs            every defect
 //   node test/plant.mjs F7 NF2     those named
@@ -128,7 +130,7 @@ const PLANTS = {
       ],
       [
         "src/JobRunner.ts",
-        'if (answered || answer._tag !== "Done")',
+        'if ((mine(held) && held.answered !== undefined) || answer._tag !== "Done")',
         'if (answer._tag !== "Done")',
       ],
       [
@@ -148,10 +150,9 @@ const PLANTS = {
       ],
       [
         "src/RunnerObject.ts",
-        "if (set !== null && set <= now && !draining) return;",
-        "if (set !== null && set <= now) return;",
+        "      draining\n        ? commit(() => Effect.void)",
+        "      false\n        ? commit(() => Effect.void)",
       ],
-      ["src/RunnerObject.ts", "        if (draining) {", "        if (false) {"],
     ],
   ],
   NF2: [
@@ -175,14 +176,79 @@ const PLANTS = {
       ["src/runner.ts", "      return p.firstNotifyAt + NOTIFY_FOR_MS;", "      return Infinity;"],
     ],
   ],
+  // The reviewer's five, from the third round, as they gave them.
+  P1: [
+    "the drain's settling sets no alarm (alarm and outbox)",
+    [
+      [
+        "src/RunnerObject.ts",
+        "      return commit(() => Effect.void).pipe(",
+        "      return Effect.void.pipe(",
+      ],
+    ],
+  ],
+  P2: [
+    "a release with no lease held records nothing (leases)",
+    [
+      [
+        "src/JobSlots.ts",
+        "          if (held?.attempt !== attempt) {\n            yield* released(key, attempt);\n            return false;\n          }",
+        "          if (held?.attempt !== attempt) {\n            return false;\n          }",
+      ],
+    ],
+  ],
+  P3: [
+    "a destroy stays current once its run is destroyed (currency)",
+    [
+      [
+        "src/runner.ts",
+        "return sameRun(job, c) && c.check === job.checks && p.destroyedAt === undefined;",
+        "return sameRun(job, c) && c.check === job.checks && p !== undefined;",
+      ],
+    ],
+  ],
+  P4: [
+    "done takes the run's files whatever the deadline (done)",
+    [
+      [
+        "src/JobRunner.ts",
+        "const taken = waits(yield* storage.job, now);",
+        "const taken = true; void waits;",
+      ],
+    ],
+  ],
+  P5: [
+    "every request has one digest (parameters)",
+    [
+      [
+        "src/JobRunner.ts",
+        "const bytes = new TextEncoder().encode(canonical(r));",
+        'const bytes = new TextEncoder().encode("one");',
+      ],
+    ],
+  ],
 };
 
+const WINDOWS = Number(process.env.PLANT_WINDOWS ?? 20);
+const SEEDS = Number(process.env.PLANT_SEEDS ?? 2_000);
+const FIRST = Number(process.env.PLANT_FIRST_WINDOW ?? 0);
 const wanted = process.argv.slice(2);
 const rows = [];
 let missed = 0;
+/** The files as they were before the plant in place: put back however the script ends. */
+let saved = new Map();
+const restore = () => {
+  for (const [file, text] of saved) writeFileSync(file, text);
+  saved = new Map();
+};
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"])
+  process.on(signal, () => {
+    restore();
+    process.exit(130);
+  });
 for (const [name, [what, edits]] of Object.entries(PLANTS)) {
   if (wanted.length > 0 && !wanted.includes(name)) continue;
-  const saved = new Map();
+  saved = new Map();
   try {
     for (const [file, from, to] of edits) {
       const text = saved.get(file) ?? readFileSync(file, "utf8");
@@ -205,16 +271,40 @@ for (const [name, [what, edits]] of Object.entries(PLANTS)) {
         "unit",
         "--maxWorkers=2",
         "--silent=false",
-        "test/shell-model.test.ts",
+        "test/sweeps/shell-model.test.ts",
       ],
-      { encoding: "utf8", env: { ...process.env, SHELL_MODEL_REACH: "skip" } },
+      {
+        encoding: "utf8",
+        // Bounded, so the script puts the files back itself, whatever the model does.
+        timeout: Number(process.env.PLANT_TIMEOUT_MS ?? 540_000),
+        env: {
+          ...process.env,
+          SWEEPS: "1",
+          SHELL_MODEL_REACH: "skip",
+          SHELL_MODEL_SEEDS: String(SEEDS),
+          SHELL_MODEL_WINDOWS: String(WINDOWS),
+          SHELL_MODEL_FIRST_WINDOW: String(FIRST),
+        },
+      },
     );
     const out = `${run.stdout}\n${run.stderr}`;
-    const first = out.split("\n").find((l) => /^seed \d+, .*: \[\d\]/.test(l));
-    if (first === undefined) missed++;
-    rows.push([name, what, first ?? `NOT CAUGHT (exit ${run.status})`]);
+    const windows = out.split("\n").filter((l) => /^window \d+: /.test(l));
+    const caught = windows.filter((l) => !l.endsWith("not caught"));
+    const seeds = caught.map(
+      (l) => Number(/seed (\d+)/.exec(l)?.[1]) - SEEDS * Number(/^window (\d+)/.exec(l)?.[1]),
+    );
+    const props = [...new Set(caught.map((l) => /\[(\d)\]/.exec(l)?.[1]))].sort().join(",");
+    const rate = caught.length / WINDOWS;
+    if (rate < 0.99) missed++;
+    rows.push([
+      name,
+      what,
+      windows.length > 0
+        ? `${windows.length < WINDOWS ? `(${windows.length} of ${WINDOWS} windows run) ` : ""}${caught.length}/${WINDOWS} windows, property ${props}, seeds to catch: median ${seeds.sort((a, b) => a - b)[Math.floor(seeds.length / 2)] ?? "-"}, most ${Math.max(0, ...seeds)}`
+        : `the model did not run (exit ${run.status})`,
+    ]);
   } finally {
-    for (const [file, text] of saved) writeFileSync(file, text);
+    restore();
   }
   const [n, w, got] = rows.at(-1);
   console.log(`${n} | ${w} | ${got}`);

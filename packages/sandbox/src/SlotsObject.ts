@@ -111,7 +111,7 @@ export const serve = (
         ),
       ),
     );
-    yield* storage.transaction(schedule);
+    yield* storage.transaction(atOneTime(schedule));
     const oneRound = Semaphore.makeUnsafe(1);
     const round = Semaphore.withPermit(
       oneRound,

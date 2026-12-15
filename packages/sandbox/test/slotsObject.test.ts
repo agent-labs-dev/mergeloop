@@ -632,3 +632,62 @@ describe("the runners, through their namespace", () => {
     }
   });
 });
+
+describe("one time per transaction", () => {
+  it.effect("every read of the clock in one of the slots' transactions sees one time", () =>
+    Effect.gen(function* () {
+      // A clock a millisecond on at every read: a transaction that read it twice would see two.
+      const clock = yield* Clock.Clock;
+      let t = 1_000_000;
+      const stepping: Clock.Clock = {
+        ...clock,
+        currentTimeMillisUnsafe: () => t++,
+        currentTimeMillis: Effect.sync(() => t++),
+      };
+      const rows = withRounds(JobSlots.memoryStorage());
+      let reads: Set<number> | undefined;
+      const seen: Array<ReadonlyArray<number>> = [];
+      const read = Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        Effect.sync(() => void reads?.add(now)),
+      );
+      const traced: SlotsObject.Storage = {
+        ...rows,
+        all: Effect.andThen(read, rows.all),
+        seen: Effect.andThen(read, rows.seen),
+        lastRound: Effect.andThen(read, rows.lastRound),
+        put: (lease) => Effect.andThen(read, rows.put(lease)),
+        see: (key, x) => Effect.andThen(read, rows.see(key, x)),
+        roundBegan: (at) => Effect.andThen(read, rows.roundBegan(at)),
+        transaction: (effect) =>
+          rows.transaction(
+            Effect.suspend(() => {
+              reads = new Set();
+              return Effect.ensuring(
+                effect,
+                Effect.sync(() => {
+                  if (reads !== undefined) seen.push([...reads]);
+                  reads = undefined;
+                }),
+              );
+            }),
+          ),
+      };
+      const alarm = fakeAlarm();
+      const fake = fakeRunner();
+      yield* Effect.provideService(
+        Effect.gen(function* () {
+          const slots = yield* SlotsObject.serve(traced, fake.runner, alarm);
+          yield* slots.acquire(req("a", t));
+          yield* slots.acquire(req("b", t, 2));
+          yield* slots.release("a", 1);
+          yield* slots.reconcile;
+          yield* slots.alarm;
+        }),
+        Clock.Clock,
+        stepping,
+      );
+      expect(seen.length).toBeGreaterThan(4);
+      for (const times of seen) expect(times.length, JSON.stringify(times)).toBeLessThanOrEqual(1);
+    }),
+  );
+});

@@ -50,7 +50,6 @@ describe("one-time spec is never served twice on replayed StartContainer", () =>
         const lock = Semaphore.makeUnsafe(1);
         const beforeSecondPutSpec = yield* Deferred.make<void>();
         const allowSecondPutSpec = yield* Deferred.make<void>();
-        let putSpecCalls = 0;
         let pauseNextTxn = false;
 
         const storage: JR.Storage = {
@@ -134,11 +133,7 @@ describe("one-time spec is never served twice on replayed StartContainer", () =>
           },
           revoke: () => Effect.void,
           deliver: () => Effect.succeed(true),
-          specOf: (job) => {
-            putSpecCalls++;
-            if (putSpecCalls === 2) pauseNextTxn = true;
-            return `spec-${job.attempt}`;
-          },
+          specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {
             put: () => Effect.succeed({ sha256: "abc" }),
@@ -175,6 +170,9 @@ describe("one-time spec is never served twice on replayed StartContainer", () =>
 
         // Adapted: an owed command is replayed at its retry, not at once on rebuild.
         yield* TestClock.adjust(O.retryAfter(0));
+        // Adapted: the spec is now stored in the transaction that records the replayed start, so
+        // the window is before that transaction: the replay's first one pauses before it reads.
+        pauseNextTxn = true;
         const replayAlarm = yield* Effect.forkChild(runner2.alarm);
         yield* Deferred.await(beforeSecondPutSpec);
 

@@ -525,7 +525,7 @@ describe("the runner's object", () => {
       yield* obj.start(request({ task: "rebase" }), "d1");
       const job = m.s.job as R.Job;
       const run = runOf(job);
-      yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
+      yield* obj.event({ _tag: "PublisherFetched", attempt: job.attempt, run });
       yield* obj.event({
         _tag: "Prepared",
         attempt: job.attempt,

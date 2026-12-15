@@ -85,6 +85,11 @@ export interface Box extends Caller {
   /** This run's, and any earlier run's whose box this one replaced. */
   readonly abandoned: ReadonlyArray<Abandoned>;
   readonly done: boolean;
+  /**
+   * What done was answered, once the machine took its result or refused it: what done says, asked
+   * again. None while its files are being checked, or before.
+   */
+  readonly answered?: Answer;
 }
 
 /** The bytes a run's file has taken: what is open, committed, and abandoned but not yet deleted. */
@@ -158,17 +163,17 @@ export const make = (storage: Storage, parts: Parts) =>
     /** The parts this instance is storing: not to be deleted until their store returns. */
     const writing = new Set<string>();
 
-    /** Whether the machine says `c` may speak. */
-    const live = (c: Caller) =>
+    /** Whether the machine says `c` may speak, at the time its transaction read. */
+    const live = (c: Caller, now: number) =>
       Effect.gen(function* () {
-        const run = jobboxRun(yield* storage.job, yield* Clock.currentTimeMillis);
+        const run = jobboxRun(yield* storage.job, now);
         return run !== undefined && same(run, c);
       });
 
     /** The caller's box, if it may speak; a fresh one on its first call. */
-    const mine = (c: Caller) =>
+    const mine = (c: Caller, now: number) =>
       Effect.gen(function* () {
-        if (!(yield* live(c))) return undefined;
+        if (!(yield* live(c, now))) return undefined;
         const box = yield* storage.box;
         if (box !== undefined && same(box, c)) return box;
         // Another run's box: what it had open or abandoned stays recorded, as abandoned.
@@ -244,9 +249,9 @@ export const make = (storage: Storage, parts: Parts) =>
      * The spec, inside the caller's transaction, which takes its event with it. Served once: marked
      * served and forgotten as it is served, and refused once served, whatever is stored.
      */
-    const specIn = (c: Caller): Effect.Effect<Answer> =>
+    const specIn = (c: Caller, now: number): Effect.Effect<Answer> =>
       Effect.gen(function* () {
-        const box = yield* mine(c);
+        const box = yield* mine(c, now);
         if (box === undefined) return NOT_YOURS;
         const body = yield* storage.spec;
         if (box.specServed || body === undefined) return refused(410, "the spec was served");
@@ -254,7 +259,8 @@ export const make = (storage: Storage, parts: Parts) =>
         yield* storage.forgetSpec;
         return { _tag: "Spec", body, event: { _tag: "SpecFetched", ...c } } as const;
       });
-    const spec = (c: Caller): Effect.Effect<Answer> => storage.transaction(specIn(c));
+    const spec = (c: Caller): Effect.Effect<Answer> =>
+      storage.transaction(Effect.flatMap(Clock.currentTimeMillis, (now) => specIn(c, now)));
 
     /**
      * A place for the part, recorded with its bytes counted and marked as being written, in one
@@ -263,7 +269,7 @@ export const make = (storage: Storage, parts: Parts) =>
     const reserve = (c: Caller, name: OutputFile, length: number) =>
       storage.transaction(
         Effect.gen(function* () {
-          const box = yield* mine(c);
+          const box = yield* mine(c, yield* Clock.currentTimeMillis);
           if (box === undefined) return NOT_YOURS;
           if (!box.specServed) return refused(409, "the spec was not fetched");
           if (box.done) return refused(409, "done already");
@@ -292,7 +298,7 @@ export const make = (storage: Storage, parts: Parts) =>
             // Another run's box took it over, as abandoned, while it was stored.
             if (box === undefined || held === undefined)
               return refused(409, "the part was dropped");
-            const speaks = yield* live(c);
+            const speaks = yield* live(c, yield* Clock.currentTimeMillis);
             if (!speaks || box.done) {
               yield* abandon(c, r);
               return refused(
@@ -368,22 +374,27 @@ export const make = (storage: Storage, parts: Parts) =>
       });
 
     /**
-     * Fixes the result: the parts committed so far, in the order reserved. A part still being
-     * stored is abandoned when it lands. The same caller asking again gets the same answer, even
-     * once the machine has taken it.
+     * Fixes the result, inside the caller's transaction, at the time it read: the parts committed
+     * so far, in the order reserved. A part still being stored is abandoned when it lands. Asked
+     * again once done was answered, the same answer; until then, the parts again. Then `sweep`,
+     * once it has committed.
      */
-    /** Done, inside the caller's transaction; then `sweep`, once it has committed. */
-    const doneIn = (c: Caller): Effect.Effect<Answer> =>
+    const doneIn = (c: Caller, now: number): Effect.Effect<Answer> =>
       Effect.gen(function* () {
-        const now = yield* storage.box;
-        const box = now !== undefined && same(now, c) && now.done ? now : yield* mine(c);
+        const held = yield* storage.box;
+        if (held !== undefined && same(held, c) && held.answered !== undefined)
+          return held.answered;
+        const box = held !== undefined && same(held, c) && held.done ? held : yield* mine(c, now);
         if (box === undefined) return NOT_YOURS;
         if (!box.specServed) return refused(409, "the spec was not fetched");
         if (!box.done) yield* storage.putBox({ ...box, done: true });
         return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
       });
     const done = (c: Caller): Effect.Effect<Answer> =>
-      Effect.andThen(storage.transaction(doneIn(c)), (a) => Effect.as(sweep, a));
+      Effect.andThen(
+        storage.transaction(Effect.flatMap(Clock.currentTimeMillis, (now) => doneIn(c, now))),
+        (a) => Effect.as(sweep, a),
+      );
 
     return { spec, specIn, upload, done, doneIn, sweep };
   });

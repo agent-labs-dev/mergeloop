@@ -2,6 +2,7 @@
 // machine event or is dropped, each command runs on its port, the mailbox stores in this object,
 // and the slots are answered while a start waits on them.
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -668,6 +669,40 @@ describe("the runner's object, from outside", () => {
         expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
         expect(f.log.filter((l) => l.startsWith("check"))).toEqual(["check result.json"]);
       }),
+  );
+
+  it.effect("done answers what the machine recorded, wherever the run's deadline falls", () =>
+    Effect.gen(function* () {
+      // The deadline one before, at, or one after done is asked; or crossed while its files are
+      // checked, by 0, 1 or 2 ms more than was left.
+      const cases = [
+        ...[-1, 0, 1].map((at) => ({ at, during: 0 })),
+        ...[0, 1, 2].map((more) => ({ at: -1, during: 1 + more })),
+      ];
+      for (const { at, during } of cases) {
+        const m = memory();
+        const f = fakes({
+          check: () =>
+            Effect.andThen(
+              TestClock.adjust(during),
+              Effect.succeed<R.Result>({ _tag: "Output", output: "out" }),
+            ),
+        });
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* runner.start(request());
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        yield* runner.spec(caller);
+        const fetched = m.s.job?.phase as { deadline: number };
+        const now = yield* Clock.currentTimeMillis;
+        yield* TestClock.adjust(fetched.deadline - now + at);
+        const answer = yield* runner.done(caller);
+        const p = m.s.job?.phase as { ending?: R.Result; result?: R.Result } | undefined;
+        const took = (p?.ending ?? p?.result)?._tag === "Output";
+        const label = `deadline ${at >= 0 ? "+" : ""}${at}, crossed ${during} ms into the check`;
+        expect(answer._tag === "Done", label).toBe(took);
+        expect(yield* runner.done(caller), `${label}, asked again`).toEqual(answer);
+      }
+    }),
   );
 
   // "Stopped" only from a record of the attempt that owes no start and no run.

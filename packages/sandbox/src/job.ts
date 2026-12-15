@@ -5,6 +5,31 @@ import * as Effect from "effect/Effect";
 
 export type Task = "rebase" | "fix" | "review" | "answer";
 
+/**
+ * What a review or an answer needs past the PR, kept with the request, so the record holds it
+ * whatever is evicted before its container starts, and the request's digest covers it.
+ */
+export type Params =
+  | {
+      readonly _tag: "Review";
+      /** Where its changes start: the trunk, or the layer below. */
+      readonly base: string;
+      /** Review only the commits after this one. */
+      readonly since: string | null;
+      /** The review's settings, with its model, as the requester encoded them. */
+      readonly settings: unknown;
+    }
+  | {
+      readonly _tag: "Answer";
+      readonly reviewId: number;
+      readonly question: {
+        readonly id: string;
+        readonly finding: string | null;
+        readonly body: string;
+      };
+      readonly settings: unknown;
+    };
+
 export interface Request {
   readonly requesterTag: string;
   readonly installationId: number;
@@ -16,6 +41,8 @@ export interface Request {
   readonly agent: boolean;
   /** `createOnly`: a stack layer, whose refs the adapter moves together. */
   readonly publishMode: "move" | "createOnly";
+  /** A review's or an answer's own: what the job's spec is made with. */
+  readonly params?: Params;
 }
 
 /** What GitHub says of the PR. */
@@ -82,7 +109,10 @@ export const derive = (
   | { readonly _tag: "Refused"; readonly reason: string } => {
   if (pr.number !== req.prNumber) return { _tag: "Refused", reason: "number" };
   if (pr.baseRepoId !== req.repoId) return { _tag: "Refused", reason: "repo" };
-  if (pr.headSha !== req.expectedHead) return { _tag: "Refused", reason: "head moved" };
+  // An answer is about the head that was reviewed: the PR may have moved on since, and that head
+  // is fetched as it was.
+  if (req.task !== "answer" && pr.headSha !== req.expectedHead)
+    return { _tag: "Refused", reason: "head moved" };
   const fork = pr.headRepoId === null || pr.headRepoId !== pr.baseRepoId;
   // Only a rebase runs without an agent; a fork's PR gets none.
   if (fork && req.task !== "rebase") return { _tag: "Refused", reason: "fork" };

@@ -8,6 +8,7 @@
 // nothing and runs no port. One exception, by the slots' design (§8): `reconcile` and `destroy`
 // stop the attempt's containers without the record, before reading it, so a runner whose storage
 // is broken still stops what it runs. `confirm` only reads.
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
@@ -86,24 +87,29 @@ export interface Lease {
   readonly ceiling: number;
 }
 
-/** The request's digest: its fields in a fixed order, hashed. */
+/** `value` as JSON with every object's keys in order, at every depth: one text per value. */
+export const canonical = (value: unknown): string => {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+};
+
+/**
+ * The request's digest: the whole request, a review's or an answer's parameters with it, hashed
+ * as canonical JSON. Two requests have one digest only if every field of them is the same.
+ */
 export const digestOf = (r: J.Request) =>
   Effect.promise(async () => {
-    const fields = [
-      r.requesterTag,
-      r.installationId,
-      r.repoId,
-      r.requesterId,
-      r.prNumber,
-      r.expectedHead,
-      r.task,
-      r.agent,
-      r.publishMode,
-    ];
-    const bytes = new TextEncoder().encode(JSON.stringify(fields));
+    const bytes = new TextEncoder().encode(canonical(r));
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
   });
+
+/** What done is answered when the machine no longer waits on the run: its time is past. */
+const PAST: Mailbox.Answer = { _tag: "Refused", status: 410, reason: "the run is past its time" };
 
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = (ports: Ports, storage: Storage): O.World => ({
@@ -213,37 +219,64 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
       /** The JobBox's mailbox, called as the run the platform bound to its intercept. */
       /** Served, marked served, and the machine's event: one commit. */
       spec: (caller: Mailbox.Caller) =>
-        object.within((step) =>
-          Effect.tap(mailbox.specIn(caller), (a) =>
+        object.within((step, now) =>
+          Effect.tap(mailbox.specIn(caller, now), (a) =>
             a._tag === "Spec" ? step(a.event) : Effect.void,
           ),
         ),
       upload: mailbox.upload,
       /**
-       * Done, and whether the machine still waits on this run's result, judged in one transaction:
-       * only then are the files checked, and their result the machine's next event. Asked again
-       * once the machine has its result, or has moved on, it is answered and checks nothing.
+       * Done: what it answers is what the machine recorded. Fixed and judged in one transaction,
+       * at one time: only while the machine waits on this run's result are its files checked.
+       * Their result is then the machine's event, and done is answered as the machine took it at
+       * the time that transaction reads: refused, the run past its time, if it no longer waited.
+       * The answer is kept with the box, and asked again, it is the answer. One evicted while its
+       * files were checked is checked again, while the machine still waits.
        */
       done: (caller: Mailbox.Caller) =>
         Effect.gen(function* () {
-          const { answer, job } = yield* object.within(() =>
+          const waits = (job: R.Job | undefined, now: number) =>
+            job !== undefined &&
+            job.attempt === caller.attempt &&
+            Mailbox.jobboxRun(job, now)?.run === caller.run;
+          const keep = (answer: Mailbox.Answer) =>
             Effect.gen(function* () {
-              const answer = yield* mailbox.doneIn(caller);
+              const box = yield* storage.box;
+              if (box !== undefined && box.attempt === caller.attempt && box.run === caller.run)
+                yield* storage.putBox({ ...box, answered: answer });
+            });
+          const fixed = yield* storage.transaction(
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              const held = yield* storage.box;
+              const answered =
+                held !== undefined &&
+                held.attempt === caller.attempt &&
+                held.run === caller.run &&
+                held.answered !== undefined;
+              const answer = yield* mailbox.doneIn(caller, now);
+              if (answered || answer._tag !== "Done") return { answer, job: undefined };
               const job = yield* storage.job;
-              const waits =
-                answer._tag === "Done" &&
-                job !== undefined &&
-                Mailbox.jobboxRun(job, yield* now)?.run === caller.run &&
-                job.attempt === caller.attempt;
-              return { answer, job: waits ? job : undefined };
+              if (waits(job, now)) return { answer, job };
+              yield* keep(PAST);
+              return { answer: PAST, job: undefined };
             }),
           );
           yield* mailbox.sweep;
-          if (answer._tag === "Done" && job !== undefined) {
-            const result = yield* ports.check(job, answer.parts);
-            yield* object.event({ _tag: "Done", ...caller, result });
-          }
-          return answer;
+          const { answer, job } = fixed;
+          if (answer._tag !== "Done" || job === undefined) return answer;
+          const result = yield* ports.check(job, answer.parts);
+          return yield* object.within((step, now) =>
+            Effect.gen(function* () {
+              // The machine takes it only while it waits on the run; past its time, the step
+              // records the deadline instead. The answer is that, judged at the same time.
+              const taken = waits(yield* storage.job, now);
+              yield* step({ _tag: "Done", ...caller, result });
+              const said = taken ? answer : PAST;
+              yield* keep(said);
+              return said;
+            }),
+          );
         }),
       confirm,
       /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
@@ -253,6 +286,7 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
           return yield* confirm(lease);
         }),
       destroy: (lease: Lease) => ports.containers.destroy(lease.attempt),
+      draining: object.draining,
       alarm: object.alarm,
     };
   });

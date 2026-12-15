@@ -70,7 +70,13 @@ export type Failure =
   | "Invalid";
 export type Result =
   | { readonly _tag: "Output"; readonly output: string }
-  | { readonly _tag: "Failure"; readonly failure: Failure; readonly reason: string };
+  | {
+      readonly _tag: "Failure";
+      readonly failure: Failure;
+      readonly reason: string;
+      /** The agent that could not be had, when that is why: the requester says so. */
+      readonly agentUnavailable?: string;
+    };
 
 export type PrepareReport =
   | { readonly _tag: "Clean"; readonly created: string }

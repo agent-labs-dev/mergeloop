@@ -35,7 +35,7 @@ import { scrub, send, withBudget } from "../src/StripeHttp.ts";
 import { at, parseValue, subscriptionPath, verifySignature } from "../src/StripeWire.ts";
 import { CONFIG, FakeStripe, KEY, type Sub, WEBHOOK_SECRET } from "./fakeStripe.ts";
 import { type AppOptions, app, req, session, T0, T0_SECS, toolCall, userToken } from "./support.ts";
-import { passingTime } from "./walk.ts";
+import { passingTime, sleptTime } from "./walk.ts";
 
 const COOKIE = { cookie: "mp_session=tok" };
 const DAY = 24 * 60 * 60_000;
@@ -72,19 +72,22 @@ const workspace = (
     }
   });
 
-const post = (a: App, path: string) =>
+/** How a request's waits pass: a second at a time (`passingTime`), or as it sleeps (`sleptTime`). */
+type Passing = typeof passingTime;
+
+const post = (a: App, path: string, passing: Passing = passingTime) =>
   Effect.map(
-    passingTime(a.fetch(req("POST", path, { headers: COOKIE }))),
+    passing(a.fetch(req("POST", path, { headers: COOKIE }))),
     (r) => [r.status, r.text] as const,
   );
 
-const checkout = (a: App) => post(a, "/api/w/1/billing/checkout");
+const checkout = (a: App, passing?: Passing) => post(a, "/api/w/1/billing/checkout", passing);
 
 /** An event Stripe signed, delivered. */
-const hook = (a: App, payload: unknown) => {
+const hook = (a: App, payload: unknown, passing: Passing = passingTime) => {
   const e = a.stripe.event(payload, T0_SECS);
   return Effect.map(
-    passingTime(
+    passing(
       a.fetch(
         req("POST", "/webhooks/stripe", {
           headers: { "stripe-signature": e.signature },
@@ -876,14 +879,15 @@ describe("7. one budget per request", () => {
             const out = yield* self;
             return [out, f.calls.length - from, (yield* Clock.currentTimeMillis) - start] as const;
           });
-        const [c, cCalls, cMs] = yield* timed(checkout(a));
+        // The clock moves only as the routes sleep: how far it got is how long each waited.
+        const [c, cCalls, cMs] = yield* timed(checkout(a, sleptTime));
         expect(c[0]).toBe(502);
         expect(cCalls).toBeLessThanOrEqual(CHECKOUT_CALLS);
-        expect(cMs).toBeLessThanOrEqual(CHECKOUT_MS + 2_000);
-        const [w, wCalls, wMs] = yield* timed(hook(a, updated("sub_1")));
+        expect(cMs).toBe(CHECKOUT_MS);
+        const [w, wCalls, wMs] = yield* timed(hook(a, updated("sub_1"), sleptTime));
         expect(w[0]).toBe(500);
         expect(wCalls).toBeLessThanOrEqual(WEBHOOK_CALLS);
-        expect(wMs).toBeLessThanOrEqual(WEBHOOK_MS + 2_000);
+        expect(wMs).toBe(WEBHOOK_MS);
       }),
     );
   });

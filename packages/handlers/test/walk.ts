@@ -14,6 +14,7 @@ import * as Fiber from "effect/Fiber";
 import type * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import type * as Supervisor from "effect/Supervisor";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { ask } from "../../auth/src/consent.ts";
@@ -1027,6 +1028,41 @@ export const passingTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
       if (fiber.pollUnsafe() !== undefined) break;
       yield* TestClock.adjust("1 second");
+    }
+    return yield* Effect.flatten(Fiber.join(fiber));
+  });
+
+/**
+ * Runs `effect` to its end, the clock moved only to the instants it sleeps until, so how far the
+ * clock got is how long the code waited, never how long the machine took to run it. The clock
+ * stands still while any fiber of `effect` runs or waits on something outside Effect (a promise,
+ * WebCrypto, I/O: what its `Supervisor` sees as a wait on nothing); once every one waits on Effect
+ * alone, it moves to the soonest sleep pending. `passingTime` moves a second at a time instead,
+ * whatever is running, so a test that reads the clock after it uses this.
+ */
+export const sleptTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const live = new Set<Fiber.Fiber<unknown, unknown>>();
+    /** Each blocked fiber, and what it waits on: `undefined` is a wait outside Effect. */
+    const blocked = new Map<Fiber.Fiber<unknown, unknown>, object | undefined>();
+    const watching: Supervisor.Supervisor = {
+      onStart: (fiber) => void live.add(fiber),
+      onEnd: (fiber) => {
+        live.delete(fiber);
+        blocked.delete(fiber);
+      },
+      onBlock: (fiber, on) => void blocked.set(fiber, on),
+      onUnblock: (fiber) => void blocked.delete(fiber),
+    };
+    const fiber = yield* Effect.forkChild(Effect.withSupervisor(Effect.exit(effect), watching));
+    const clock = yield* TestClock.testClockWith(Effect.succeed);
+    const waitsOnEffect = () =>
+      [...live].every((f) => blocked.has(f) && blocked.get(f) !== undefined);
+    for (;;) {
+      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+      if (fiber.pollUnsafe() !== undefined) break;
+      const soonest = clock.stateUnsafe().sleeps[0];
+      if (soonest !== undefined && waitsOnEffect()) yield* TestClock.setTime(soonest[0]);
     }
     return yield* Effect.flatten(Fiber.join(fiber));
   });

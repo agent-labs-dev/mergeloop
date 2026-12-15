@@ -17,7 +17,7 @@ import { make } from "../src/Stripe.ts";
 import { listOf, parseValue } from "../src/StripeWire.ts";
 import { CONFIG, FakeStripe } from "./fakeStripe.ts";
 import { app, req, session, T0, T0_SECS, userToken } from "./support.ts";
-import { passingTime } from "./walk.ts";
+import { passingTime, sleptTime } from "./walk.ts";
 
 const COOKIE = { cookie: "mp_session=tok" };
 const HOUR = 60 * 60_000;
@@ -418,13 +418,12 @@ describe("the seat sync's cursor, hold and release", () => {
         const real = yield* StripeLedger;
         const hanging = StripeLedger.of({ ...real, releaseSeatSync: () => Effect.never });
         const from = yield* Clock.currentTimeMillis;
-        // The run ends, the clock moved a second at a time while it ran: no more than the bound.
-        yield* passingTime(
+        // The clock moves only as the run sleeps: how far it got is how long it waited.
+        yield* sleptTime(
           syncSeats.pipe(Effect.provide(f.layer()), Effect.provideService(StripeLedger, hanging)),
         );
         const waited = (yield* Clock.currentTimeMillis) - from;
-        expect(waited).toBeGreaterThanOrEqual(SEAT_SYNC_RELEASE_MS);
-        expect(waited).toBeLessThanOrEqual(SEAT_SYNC_RELEASE_MS + 1_000);
+        expect(waited).toBe(SEAT_SYNC_RELEASE_MS);
       }),
     );
   });

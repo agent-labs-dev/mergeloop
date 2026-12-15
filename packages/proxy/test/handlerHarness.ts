@@ -82,13 +82,19 @@ export const ERROR_FRAME =
 export const ERROR_BODY = '{"type":"error","error":{"type":"api_error","message":"x"}}';
 
 /** `record`, each call logged, its end writes going as `writes` says; how many are in flight. */
-export const recorder = (record: JobRecord, writes: Writes, log: Array<string>) => {
+export const recorder = (
+  record: JobRecord,
+  writes: Writes,
+  log: Array<string>,
+  gate: (name: string) => Promise<void> | undefined = () => undefined,
+) => {
   let inFlight = 0;
   let asks = 0;
   const failed = new Set<string>();
   const end =
     (kind: "settle" | "cut", f: (id: number, ...a: Array<number>) => Promise<void>) =>
     async (id: number, ...a: Array<number>) => {
+      await gate(kind);
       log.push(`${kind}:start`);
       inFlight++;
       asks++;
@@ -112,6 +118,7 @@ export const recorder = (record: JobRecord, writes: Writes, log: Array<string>) 
     <A extends Array<unknown>, R>(name: string, f: (...a: A) => Promise<R>) =>
     async (...a: A): Promise<R> => {
       log.push(name);
+      await gate(name);
       return f(...a);
     };
   const recorded: JobRecord = {
@@ -122,6 +129,7 @@ export const recorder = (record: JobRecord, writes: Writes, log: Array<string>) 
     cut: end("cut", record.cut as never),
     answered: async (o) => {
       log.push(`record.answered:${o}`);
+      await gate("record.answered");
       return record.answered(o);
     },
     event: port("record.event", record.event),
@@ -153,12 +161,14 @@ export const answerOf = (
   slow: number,
   breaks: boolean,
   onWhole: () => void,
+  gate: (name: string) => Promise<void> | undefined = () => undefined,
 ) => {
   let i = 0;
   return new ReadableStream<Uint8Array>(
     {
       async pull(c) {
         log.push("answer.read");
+        await gate("answer.read");
         await turns(slow);
         if (i < chunks.length) c.enqueue(chunks[i++] as Uint8Array);
         else if (breaks) c.error(new Error("connection reset"));

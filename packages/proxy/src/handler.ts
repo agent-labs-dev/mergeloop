@@ -44,15 +44,14 @@
 // or not it is being read, unless a settle at nothing was asked for it. A call is never sent at or
 // after its lease.
 //
-// Memory: at every await of a call, what it retains of its request is at most what `Bodies`
-// counts for it (`bodies.ts`, against the job's bound and the isolate's). Its copies:
-// - each chunk of the upload, copied into the bytes read and let go at once;
-// - the bytes read, counted at the stated length, alive only in `prepare`;
-// - their text, parse tree and decision, made and let go in one synchronous step there, so at most
-//   one runs in an isolate at a time;
-// - the encoding that is sent, never longer: counted, its room cut to its length, until the
-//   upstream call has taken it; then let go with its room, before the answer is relayed.
-// `sweeps/handlerMemory.test.ts` measures each place a call waits.
+// Memory: a request's body and its room in `Bodies` are one object (`Body`, `bodies.ts`), the
+// scope's (`Held`) alone: the bytes are read into it, swapped there for the encoding that is sent
+// (never longer, the room cut to fit), handed to the upstream call by it, and let go with their
+// room together, once: when it is refused, capped, given up or answered, whichever comes first.
+// No local, closure or field elsewhere holds them, so at every await a call retains of its body
+// at most what `Bodies` counts for it. The body's text and parse tree are made and let go in the
+// one synchronous step that decides it. `sweeps/handlerGates.test.ts` measures every await of
+// every path.
 //
 // Every write to the record is awaited and handed to `waitUntil`, the platform's own keeping past
 // the response (the Worker's `ctx.waitUntil`), the deadline's cut and its second ask with it: none
@@ -63,7 +62,7 @@
 // machine's own time. Both read each length of wait by one contract (`timer`), which
 // `clockContract.test.ts` checks on both at its boundaries.
 
-import type { Bodies, Hold } from "./bodies.ts";
+import { type Bodies, Body } from "./bodies.ts";
 import type { Api, Credential, Grant, Provider, Upstreams } from "./grant.ts";
 import { type Access, type Admission, CAPS, type JobRecord, live, type ProxyEvent } from "./job.ts";
 import { type Reservation, reserve } from "./meter.ts";
@@ -77,7 +76,6 @@ interface Prepared {
   readonly api: Api;
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  readonly body: Uint8Array;
   readonly reservation: Reservation;
 }
 
@@ -253,41 +251,6 @@ const answer = (api: Api, status: number, type: string, message: string) =>
 const OVER = { status: 400, type: "invalid_request_error" } as const;
 const CAPPED = { status: 400, type: "invalid_request_error" } as const;
 
-/** `body`, read whole when it is exactly `length` bytes before `signal` aborts, else none. */
-const readExactly = async (
-  body: ReadableStream<Uint8Array> | null,
-  length: number,
-  signal: AbortSignal,
-): Promise<Uint8Array | undefined> => {
-  const out = new Uint8Array(length);
-  if (body === null) return length === 0 ? out : undefined;
-  const reader = body.getReader();
-  const gone = () => void reader.cancel().catch(() => {});
-  if (signal.aborted) {
-    gone();
-    return undefined;
-  }
-  signal.addEventListener("abort", gone, { once: true });
-  let at = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (signal.aborted) return undefined;
-      if (done) return at === length ? out : undefined;
-      if (at + value.length > length) {
-        await reader.cancel().catch(() => {});
-        return undefined;
-      }
-      out.set(value, at);
-      at += value.length;
-    }
-  } catch {
-    return undefined;
-  } finally {
-    signal.removeEventListener("abort", gone);
-  }
-};
-
 /** A job's call to the model proxy, answered. */
 export const handle = async (proxy: ModelProxy, request: Request): Promise<Response> => {
   const url = new URL(request.url);
@@ -381,7 +344,8 @@ class Gone extends Error {}
  * not take it, is let be.
  */
 export class Held {
-  private hold: Hold | undefined;
+  /** The request's body and its room: the only holder of the bytes (`Body`). */
+  private body: Body | undefined;
   private ticket: number | undefined;
   private admitted: number | undefined;
   /** The sent call's settle or cut. */
@@ -464,24 +428,31 @@ export class Held {
       new Response(d.body, { status: d.status, headers: { "content-type": "application/json" } }),
     );
   }
-  /** Room for the body's `length`, once its turn has come before `deadline` (else none): held here. */
-  async room(length: number, deadline: AbortSignal): Promise<Hold | undefined> {
+  /** Room for the body's `length`, once its turn has come before `deadline`: whether it came. */
+  async room(length: number, deadline: AbortSignal): Promise<boolean> {
     this.here();
-    this.hold = await this.proxy.bodies
+    const hold = await this.proxy.bodies
       .acquire(this.proxy.job, length, AbortSignal.any([this.signal, deadline]))
       .catch(() => undefined);
+    if (hold !== undefined) this.body = new Body(hold, length);
     this.here();
-    return this.hold;
+    return hold !== undefined;
   }
-  /** Gives back part of the body's room, or all of it. */
-  let(bytes?: number) {
-    this.hold?.release(bytes);
+  /** The CLI's body read into its room: whether it was whole, of its length, before `within`. */
+  read(within: AbortSignal): Promise<boolean> {
+    const body = this.body;
+    if (body === undefined) return Promise.resolve(false);
+    return this.step(() => body.fill(this.request.body, AbortSignal.any([this.signal, within])));
   }
-  /** The CLI's body, read whole when it is exactly `length` bytes before `within` aborts. */
-  read(length: number, within: AbortSignal): Promise<Uint8Array | undefined> {
-    return this.step(() =>
-      readExactly(this.request.body, length, AbortSignal.any([this.signal, within])),
-    );
+  /** The body decided in one synchronous step (`Body.swap`): what is sent kept, or none. */
+  decided<T>(f: (bytes: Uint8Array) => readonly [Uint8Array | undefined, T]): T {
+    const body = this.body;
+    if (body === undefined) throw new Error("no body to decide");
+    return body.swap(f);
+  }
+  /** The body and its room let go: nothing of it will be sent. */
+  drop() {
+    this.body?.letGo();
   }
   /** The record's admission, asked again with the place held: the call admitted, or its place. */
   async admit(route: Route, reservation: Reservation): Promise<Admission> {
@@ -536,14 +507,17 @@ export class Held {
     else this.hangUps.add(f);
   }
   /**
-   * The call sent to the provider, the CLI there: its answer, or none when it could not be reached.
-   * The upstream call has taken the body: its room is let go before the answer is read.
+   * The call sent to the provider with the body, the CLI there: its answer, or none when it could
+   * not be reached. The body is the upstream call's while it is sent, and it and its room are let
+   * go once the call has answered or failed (`Body.send`), before the answer is read.
    */
-  async send(url: string, init: RequestInit): Promise<Response | undefined> {
+  async send(url: string, init: Omit<RequestInit, "body">): Promise<Response | undefined> {
     this.here();
-    const res = await this.proxy.fetch(url, init).catch(() => undefined);
-    this.let();
-    return res;
+    const body = this.body;
+    if (body === undefined) return undefined;
+    return await body
+      .send((bytes) => this.proxy.fetch(url, { ...init, body: bytes }))
+      .catch(() => undefined);
   }
   /**
    * The reservation, sent: settled or cut once, the first asked for, which every later caller waits
@@ -639,14 +613,14 @@ export class Held {
   /** Everything still held, let go: each part whatever another part does. */
   async release() {
     this.deaf();
-    const { hold, ticket, admitted } = this;
+    const { body, ticket, admitted } = this;
     // Once handed off, the call is the relay's to end, and the deadline's to cut (`ended`).
     const ledger = this.handedOff ? undefined : this.ledger;
-    this.hold = undefined;
+    this.body = undefined;
     this.ticket = undefined;
     this.admitted = undefined;
     try {
-      hold?.release();
+      body?.letGo();
     } finally {
       // Asked once here, whether or not the call's own ask failed: a waiter that stops asking is
       // forgotten by the record in time all the same (`STALE_MS`).
@@ -689,10 +663,10 @@ interface Forwarding {
 }
 
 /**
- * The body: its turn waited for until `deadline`, then read in time, held as counted for the job
- * and the isolate, and decided in one synchronous step. The bytes read, their text and their parse
- * live only in this function, which awaits nothing after the read: what it returns is the encoding
- * that is sent, with its room cut to its length, or the answer when it is not sent.
+ * The body: its turn waited for until `deadline`, then read in time into its room (`Body`), and
+ * decided in one synchronous step there. What is sent takes the place of the bytes read, its room
+ * cut to its length; a body refused is let go with its room before the refusal is recorded. Only
+ * the `Body` holds either: what this returns is what the call needs besides.
  */
 const prepare = async (
   held: Held,
@@ -702,12 +676,10 @@ const prepare = async (
   a: Forwarding,
 ): Promise<Prepared | Response> => {
   const { api, time } = a;
-  const hold = await held.room(length, deadline);
-  if (hold === undefined) return await held.leave(a.over());
+  if (!(await held.room(length, deadline))) return await held.leave(a.over());
   const reading = AbortSignal.any([deadline, after(time, a.bodyMs)]);
-  const raw = await held.read(length, reading);
-  if (raw === undefined) {
-    held.let();
+  if (!(await held.read(reading))) {
+    held.drop();
     return await held.leave(
       deadline.aborted
         ? a.over()
@@ -716,29 +688,26 @@ const prepare = async (
           : answer(api, 400, "invalid_request_error", "a body not of its stated length"),
     );
   }
-  const d = decide({ ...a.blank, body: raw }, grant, a.shapes, a.upstreams);
-  if (d._tag !== "Forward") {
-    // Refused: the one route answered here, the hello, was answered by `handle` before its body.
-    // Its room is kept while the refusal is recorded, as the bytes read are still alive.
-    const refused = await held.refused(d as Refused);
-    held.let();
-    return refused;
-  }
-  // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer where
-  // their offered search was taken out. One longer than what was read is no CLI's, and is not sent.
-  if (d.body.length > length) {
-    held.let();
+  const decided = held.decided<Prepared | Refused | "longer">((raw) => {
+    const d = decide({ ...a.blank, body: raw }, grant, a.shapes, a.upstreams);
+    if (d._tag !== "Forward") return [undefined, d as Refused];
+    // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer
+    // where their offered search was taken out. One longer than what was read is no CLI's.
+    if (d.body.length > length) return [undefined, "longer"];
+    const prepared: Prepared = {
+      _tag: "Prepared",
+      api: d.api,
+      url: d.url,
+      headers: d.headers,
+      reservation: reserve(d.api, grant, d.value, d.body.length),
+    };
+    return [d.body, prepared];
+  });
+  // Refused: the one route answered here, the hello, was answered by `handle` before its body.
+  if (decided === "longer")
     return answer(api, 400, "invalid_request_error", "a body that encodes longer than it was sent");
-  }
-  held.let(length - d.body.length);
-  return {
-    _tag: "Prepared",
-    api: d.api,
-    url: d.url,
-    headers: d.headers,
-    body: d.body,
-    reservation: reserve(d.api, grant, d.value, d.body.length),
-  };
+  if (!("reservation" in decided)) return await held.refused(decided);
+  return decided;
 };
 
 /** The call from its body to the provider's answer, everything it takes owned by `held`. */
@@ -754,11 +723,10 @@ const forward = async (
   // The job's deadline, as the latest read of its access says it: the first read's for the body and
   // the wait for room; once admitted, the earlier of the last read's and the call's lease.
   let deadline = after(time, access.deadline - time.now());
-  // The body, read and decided (`prepare`): from here only its encoding is kept, counted.
+  // The body, read and decided (`prepare`): from here its encoding is kept by its `Body` alone.
   let prepared: Prepared | undefined | Response = await prepare(held, length, deadline, grant, a);
   if (prepared instanceof Response) return prepared;
   const { api: sent, url: to, headers: upstreamHeaders, reservation } = prepared;
-  let body: Uint8Array | undefined = prepared.body;
   prepared = undefined;
 
   const route: Route = a.path.split("?")[0]?.endsWith("/count_tokens") ? "count" : "generation";
@@ -774,7 +742,7 @@ const forward = async (
     waited += step;
   }
   if (admitted._tag !== "Admitted") {
-    held.let();
+    held.drop();
     if (admitted._tag === "Ended" || time.now() >= access.deadline)
       return await held.leave(a.over());
     if (admitted._tag === "Wait") {
@@ -817,11 +785,9 @@ const forward = async (
   const upstream = await held.send(to, {
     method: "POST",
     headers: upstreamHeaders,
-    body,
     signal: controller.signal,
     redirect: "manual",
   });
-  body = undefined;
   const ledger = held.sent(route, stop);
   if (upstream === undefined) {
     // Cut, or left to its lease if the record takes no cut: either way, the answer is recorded.

@@ -197,7 +197,7 @@ describe("JobSlots", () => {
   }
 
   for (const how of ["fails", "hangs"] as const) {
-    it.effect(`a broken runner's lease is freed even when destroying its container ${how}`, () =>
+    it.effect(`a broken runner's lease is kept while destroying its container ${how}`, () =>
       Effect.gen(function* () {
         const s = yield* setup;
         yield* s.slots.acquire(request("k"));
@@ -209,8 +209,9 @@ describe("JobSlots", () => {
         yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
         yield* settleDown;
         yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+        // Its container may still run: the lease stays, asked about again next round.
         expect((yield* Fiber.join(fiber)).abandoned).toEqual([{ key: "k", destroyed: false }]);
-        expect(s.storage.snapshot().size).toBe(0);
+        expect(s.storage.snapshot().size).toBe(1);
       }),
     );
   }

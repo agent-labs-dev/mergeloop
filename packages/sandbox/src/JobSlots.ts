@@ -208,7 +208,12 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
             Effect.map((d) => d._tag === "Some"),
             Effect.catchCause(() => Effect.succeed(false)),
           );
-        const applied = yield* ifUnchanged(lease, free(lease.key, lease.attempt));
+        // Freed only once its containers are known gone: a destroy not known to be done keeps the
+        // lease, asked about again next round, as a runner that keeps it running is.
+        const write = destroyed
+          ? free(lease.key, lease.attempt)
+          : storage.put({ ...lease, expiresAt: Math.max(lease.expiresAt, began + RETRY_MS) });
+        const applied = yield* ifUnchanged(lease, write);
         return { key: lease.key, verdict, destroyed, applied };
       });
 
@@ -232,6 +237,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
       return {
         released: done.filter((a) => a.verdict._tag === "Release").map((a) => a.key),
         kept: done.filter((a) => a.verdict._tag === "Keep").map((a) => a.key),
+        // Each abandon tried, and whether its destroy is known done: only then is its lease freed.
         abandoned: done
           .filter((a) => a.verdict._tag === "Abandon")
           .map((a) => ({ key: a.key, destroyed: a.destroyed })),

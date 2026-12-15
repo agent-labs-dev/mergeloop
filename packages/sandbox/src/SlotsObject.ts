@@ -39,6 +39,23 @@ export const nextAlarm = (
   return next;
 };
 
+/**
+ * `effect` at one time: the clock read once, and every read of it in `effect` that time, so what
+ * one transaction decides and the alarm it sets agree.
+ */
+const atOneTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Clock.clockWith((clock) => {
+    const at = clock.currentTimeMillisUnsafe();
+    const fixed: Clock.Clock = {
+      ...clock,
+      currentTimeMillisUnsafe: () => at,
+      currentTimeMillis: Effect.succeed(at),
+      currentTimeNanosUnsafe: () => BigInt(at) * 1_000_000n,
+      currentTimeNanos: Effect.succeed(BigInt(at) * 1_000_000n),
+    };
+    return Effect.provideService(effect, Clock.Clock, fixed);
+  });
+
 /** The object's alarm. Set only inside a storage transaction, meant to commit with the rows. */
 export interface Alarm {
   readonly get: Effect.Effect<number | null>;
@@ -78,18 +95,28 @@ export const serve = (
     });
     // Every transaction of the slots sets the alarm from what it leaves.
     const slots = yield* JobSlots.make(
-      { ...storage, transaction: (e) => storage.transaction(Effect.tap(e, () => schedule)) },
+      {
+        ...storage,
+        transaction: (e) => storage.transaction(atOneTime(Effect.tap(e, () => schedule))),
+      },
       runner,
       limits,
     );
-    const begin = (began: number) =>
-      storage.transaction(Effect.andThen(storage.roundBegan(began), schedule));
+    /** A round begins: recorded, with the alarm, at the one time its transaction reads. */
+    const begin = storage.transaction(
+      atOneTime(
+        Effect.andThen(
+          Effect.flatMap(Clock.currentTimeMillis, (began) => storage.roundBegan(began)),
+          schedule,
+        ),
+      ),
+    );
     yield* storage.transaction(schedule);
     const oneRound = Semaphore.makeUnsafe(1);
     const round = Semaphore.withPermit(
       oneRound,
       Effect.gen(function* () {
-        yield* begin(yield* Clock.currentTimeMillis);
+        yield* begin;
         return yield* slots.reconcile;
       }),
     );

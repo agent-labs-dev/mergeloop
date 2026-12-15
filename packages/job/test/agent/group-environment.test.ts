@@ -218,7 +218,22 @@ describe("the holder, whatever the command's environment", () => {
   it("runs nothing when its pipe closes before the whole environment is read: it exits 125", async () => {
     const dir = mkdtempSync(join(tmpdir(), "holder-"));
     const marker = join(dir, "ran");
-    for (const sent of ["", "12", "12\n", "12\nA=b\0", "x\n"]) {
+    // Every proper start of what the holder is sent, for an empty environment and fuller ones;
+    // then a length line that is no length.
+    const environments: ReadonlyArray<Record<string, string>> = [
+      {},
+      { A: "b" },
+      { A: "b", C: "1\n2", "": "=" },
+    ];
+    const cut = environments.flatMap((env) => {
+      const whole = Group.environmentOf(env);
+      return Array.from({ length: whole.length }, (_, n) => whole.subarray(0, n));
+    });
+    const noLength = ["x\n", "\n", "-1\n", " 1\n", "1 \n", "0x1\n", "1\r\nA"].map((s) =>
+      Buffer.from(s),
+    );
+    expect(cut.map(String)).toContain("0");
+    for (const sent of [...cut, ...noLength]) {
       const holder = spawn(
         "/usr/bin/perl",
         ["-e", Group.HOLDER, "--", "/bin/sh", "-c", `echo ran > ${marker}`],
@@ -228,8 +243,8 @@ describe("the holder, whatever the command's environment", () => {
       pipe.on("error", () => {});
       pipe.end(sent);
       const code = await new Promise<number | null>((done) => holder.once("exit", done));
-      expect(code, JSON.stringify(sent)).toBe(125);
-      expect(existsSync(marker), JSON.stringify(sent)).toBe(false);
+      expect(code, JSON.stringify(String(sent))).toBe(125);
+      expect(existsSync(marker), JSON.stringify(String(sent))).toBe(false);
     }
   });
 });

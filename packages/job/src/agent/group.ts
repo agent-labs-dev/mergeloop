@@ -57,7 +57,8 @@ export interface Exit {
  * its descriptors as they are. The command's environment comes on the pipe, read before anything
  * else, and is the command's alone: its length in bytes in decimal and a newline, then each
  * `NAME=VALUE` and a NUL. The holder's arguments hold no more than the command's own. A pipe
- * closed before all of it is read runs nothing: the holder exits 125. Two entries that name one
+ * closed before all of it is read, its length line unended among them, runs nothing: the holder
+ * exits 125. Two entries that name one
  * variable once split at their first `=`, as `A` and `A=B`, reach the command as one, the later.
  */
 export const HOLDER = [
@@ -65,7 +66,8 @@ export const HOLDER = [
   'open(my $s, "+<&=", 3) or exit 125;',
   'my ($n, $c, $e) = ("", "", "");',
   'while (sysread($s, $c, 1) == 1 && $c ne "\n") { $n .= $c }',
-  "exit 125 unless $n =~ /^\\d+$/;",
+  // The length counts only once its newline is read: a pipe closed after the digits ran nothing.
+  'exit 125 unless $c eq "\n" && $n =~ /^\\d+$/;',
   "while (length($e) < $n) { sysread($s, $e, $n - length($e), length($e)) or exit 125 }",
   // Each entry is split at its first `=`, as the C library reads `NAME=VALUE`.
   "%ENV = map { split /=/, $_, 2 } split /\\0/, $e;",

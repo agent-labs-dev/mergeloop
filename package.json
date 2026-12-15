@@ -9,7 +9,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm -r --no-bail typecheck",
     "test": "pnpm -r test",
-    "test:sweeps": "pnpm --filter @mergeloop/queue test:sweeps && pnpm --filter @mergeloop/proxy test:sweeps && pnpm --filter @mergeloop/sandbox test:sweeps",
+    "test:sweeps": "pnpm -r --workspace-concurrency=1 run test:sweeps",
     "check": "biome check ."
   },
   "dependencies": {

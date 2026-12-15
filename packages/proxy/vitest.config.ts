@@ -8,7 +8,10 @@ export default defineConfig({
   test: {
     include: sweeps ? ["test/sweeps/**/*.test.ts"] : ["test/**/*.test.ts"],
     exclude: sweeps ? configDefaults.exclude : [...configDefaults.exclude, "test/sweeps/**"],
-    // A sweep is thousands of relayed streams, or a child process measuring the heap.
-    testTimeout: 60_000,
+    // The sweeps run one file at a time: their child processes measure the heap, and none is to
+    // wait on another for the machine. A test's own timeout is the only clock any of them has
+    // (`test/child.ts`), and it is generous: ten minutes for a sweep's test, a minute otherwise.
+    fileParallelism: !sweeps,
+    testTimeout: sweeps ? 600_000 : 60_000,
   },
 });

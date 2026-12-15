@@ -301,20 +301,113 @@ describe("the runner's object", () => {
     }),
   );
 
-  it.effect("leaves an alarm already due to fire", () =>
+  it.effect("leaves an alarm already due to fire, exactly where it is", () =>
     Effect.gen(function* () {
       const m = memory();
       const { storage, alarm, world: w } = m.build(world([]));
       const obj = yield* O.serve(storage, alarm, w);
       yield* obj.start(request(), "d1");
       yield* TestClock.adjust(60_000);
-      // Due, and not yet fired: an event meanwhile leaves it due.
-      const now = yield* Clock.currentTimeMillis;
-      expect(m.s.alarm).not.toBeNull();
-      expect(m.s.alarm as number).toBeLessThanOrEqual(now);
+      // Due, and not yet fired: an event meanwhile, which changes nothing, does not move it.
+      const due = m.s.alarm;
+      expect(due).not.toBeNull();
+      expect(due as number).toBeLessThan(yield* Clock.currentTimeMillis);
       yield* obj.event({ _tag: "Cancel", digest: "other" });
-      expect(m.s.alarm).not.toBeNull();
-      expect(m.s.alarm as number).toBeLessThanOrEqual(now);
+      expect(m.s.alarm).toBe(due);
+    }),
+  );
+
+  it.effect(
+    "once a command has answered, the alarm is due for what is owed next, not floored",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        const built = m.build(world([]));
+        // Two commands owed and due; the instance is evicted once the first has answered.
+        m.s.owed.push(
+          { id: 98, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 },
+          { id: 99, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 },
+        );
+        let transactions = 0;
+        const obj = yield* O.serve(
+          {
+            ...built.storage,
+            // Its activation, the alarm's, the first command's pick and its answer: then evicted.
+            transaction: (e) =>
+              Effect.suspend(() =>
+                ++transactions > 4 ? Effect.die("evicted") : built.storage.transaction(e),
+              ),
+          },
+          built.alarm,
+          built.world,
+        );
+        m.s.alarm = null;
+        yield* Effect.exit(obj.alarm);
+        expect(m.s.owed.map((o) => o.id)).toEqual([99]);
+        expect(m.s.alarm).toBe(yield* Clock.currentTimeMillis);
+      }),
+  );
+
+  it.effect(
+    "a drain whose last transaction failed sets the alarm, settling, for what is next",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        const built = m.build(world([]));
+        // Two commands owed and due; the transaction that takes the first one's answer fails once.
+        m.s.owed.push(
+          { id: 98, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 },
+          { id: 99, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 },
+        );
+        let transactions = 0;
+        const obj = yield* O.serve(
+          {
+            ...built.storage,
+            // Its activation, the alarm's, the first command's pick; then its answer's fails.
+            transaction: (e) =>
+              Effect.suspend(() =>
+                ++transactions === 4 ? Effect.die("storage failed") : built.storage.transaction(e),
+              ),
+          },
+          built.alarm,
+          built.world,
+        );
+        m.s.alarm = null;
+        expect((yield* Effect.exit(obj.alarm))._tag).toBe("Failure");
+        // Both still owed: the first at its retry, the second due now; the alarm is not floored.
+        expect(m.s.owed.map((o) => o.id)).toEqual([98, 99]);
+        expect(m.s.alarm).toBe(yield* Clock.currentTimeMillis);
+      }),
+  );
+
+  it.effect("an alarm that wakes for nothing sets the next alarm in its own transaction", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const built = m.build(world([]));
+      const obj = yield* O.serve(built.storage, built.alarm, built.world);
+      yield* obj.start(request(), "d1");
+      // Before the record's tick: the alarm wakes for nothing due.
+      const tickAt = (m.s.job as R.Job).tickAt as number;
+      expect(tickAt).toBeGreaterThan(yield* Clock.currentTimeMillis);
+      // The instance is evicted after its activation and the alarm's first transaction: nothing
+      // after them commits.
+      let transactions = 0;
+      const evicting = yield* O.serve(
+        {
+          ...built.storage,
+          transaction: (e) =>
+            Effect.suspend(() =>
+              ++transactions > 2 ? Effect.die("evicted") : built.storage.transaction(e),
+            ),
+        },
+        built.alarm,
+        built.world,
+      );
+      // The runtime clears the alarm as it fires it.
+      m.s.alarm = null;
+      yield* Effect.exit(evicting.alarm);
+      expect(m.s.alarm).toBe(tickAt);
+      void obj;
     }),
   );
 

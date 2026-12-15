@@ -108,6 +108,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      * up behind a command in flight.
      */
     let draining = false;
+    /** A command the drain picked is in flight: from the transaction that picks it to its answer. */
+    let flying = false;
     let idle: Deferred.Deferred<void> | undefined;
     /** When the machine's alarm is due for `job`: as stored, or, for a record from before, now. */
     const tickOf = (job: R.Job, now: number) => job.tickAt ?? machine.nextAlarm(job, now);
@@ -117,6 +119,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      */
     const settle = Effect.suspend(() => {
       draining = false;
+      flying = false;
       const d = idle;
       idle = undefined;
       return commit(() => Effect.void).pipe(
@@ -133,18 +136,18 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     /**
      * Sets the alarm, inside the transaction, from what it leaves: the first of the record's tick
      * and when what is owed is next to be tried, and none only when there is neither. Never
-     * before now: an alarm due fires at once. While a drain runs, what is due is its to send, and
-     * the alarm is only there should the object be evicted: never before `STOP_TICK_MS` from now,
-     * so an alarm that fires meanwhile cannot set itself for now again. With no drain running, an
-     * alarm already due is left where it is while something is due.
+     * before now: an alarm due fires at once. While a command is in flight, what is due is the
+     * drain's to send, and the alarm is only there should the object be evicted: never before
+     * `STOP_TICK_MS` from now, so an alarm cannot set itself for now again while a command waits
+     * on its answer. Otherwise an alarm already due is left where it is while something is due.
      */
     const schedule = (now: number) =>
       Effect.gen(function* () {
         const job = yield* storage.job;
-        const owed = yield* storage.owed;
-        const times = [...(job === undefined ? [] : [tickOf(job, now)]), ...owed.map((o) => o.at)];
-        const floor = draining ? now + R.STOP_TICK_MS : now;
-        const want = times.length === 0 ? null : Math.max(floor, Math.min(...times));
+        let first = job === undefined ? Infinity : tickOf(job, now);
+        for (const o of yield* storage.owed) if (o.at < first) first = o.at;
+        const floor = flying ? now + R.STOP_TICK_MS : now;
+        const want = first === Infinity ? null : Math.max(floor, first);
         const set = yield* alarm.get;
         if (want === null) {
           if (set !== null) yield* alarm.delete;
@@ -229,6 +232,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
               const recorded = yield* storage.job;
               if (machine.current(recorded, c, now)) {
                 yield* storage.retry(first.id, now + retryAfter(first.tries));
+                // In flight from here: this transaction's alarm is past the floor.
+                flying = true;
                 return first;
               }
             }
@@ -239,6 +244,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         if (next === undefined) return;
         if (next === "done") continue;
         const answered = yield* Effect.exit(world.run(next.command));
+        flying = false;
         // Not answered: left owed, to be tried at its retry.
         if (answered._tag === "Failure") continue;
         const replies = yield* commit((now) =>

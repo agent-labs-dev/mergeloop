@@ -14,14 +14,17 @@
 // 7. the answer relayed (`relay.ts`), its settle or cut, and what it was, written to the record.
 //
 // One scope (`Held`) owns what a call takes: its room for the body, its place waiting for room, and
-// its reservation once admitted, and it hears the CLI hang up, from the call's start until its
-// answer's body is the relay's stream, whose cancel then hears it. Whichever way the call leaves,
-// the scope lets go of what it still holds, once: the room, the place withdrawn, the reservation
-// settled at nothing when nothing was sent. Once the CLI has gone, nothing more is asked of the
-// provider, nothing is recorded but what lets go, and the provider's call is aborted. A call is
-// charged only if it was sent while the CLI was there and the job before its deadline. What the
-// record admitted in a reply that never came back is not known here: it stays counted until the
-// job ends, never less than spent.
+// its reservation once admitted, then sent; and it hears the CLI hang up, from the call's start
+// until its answer's body is the relay's stream, whose cancel then hears it. Every wait of the
+// handler is one of the scope's (a test reads this file for any other), each saying what a CLI
+// gone meanwhile does. Whichever way the call leaves, the scope lets go of what it still holds,
+// once: the room, the place withdrawn, the reservation settled at nothing when nothing was sent, or
+// cut once sent and not yet settled. Once the CLI has gone, nothing more is asked of the provider,
+// nothing is recorded but what lets go, and the provider's call is aborted. A call is charged only
+// if it was sent while the CLI was there and the job before its deadline. A sent call ends at its
+// lease (`job.ts`) at the latest: aborted, and cut, whether or not its answer is still being read.
+// What the record admitted in a reply that never came back, or a settle or cut that never reached
+// it, the record cuts once that lease has passed.
 //
 // Memory: `Bodies` counts one copy of each body, its stated length, against the job's bound and the
 // isolate's (`bodies.ts`). The bytes read are let go once decided, and their encoding, never longer,
@@ -40,7 +43,7 @@ import type { Bodies, Hold } from "./bodies.ts";
 import type { Api, Credential, Provider, Upstreams } from "./grant.ts";
 import { type Access, type Admission, CAPS, type JobRecord, live } from "./job.ts";
 import { type Reservation, reserve } from "./meter.ts";
-import { type Ledger, type Outcome, relay } from "./relay.ts";
+import { type Ledger, relay } from "./relay.ts";
 import { type Decided, decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
 import type { Shapes } from "./shape.ts";
 
@@ -105,6 +108,34 @@ export const REAL_CLOCK: Clock = {
 const onAbort = (signal: AbortSignal, then: () => void) => {
   if (signal.aborted) then();
   else signal.addEventListener("abort", then, { once: true });
+};
+
+/**
+ * `res`, its body failing as soon as `signal` aborts, whatever the platform's fetch does with the
+ * signal: no read of the provider's answer outlives the call. The provider's own stream is left to
+ * the abort, not cancelled.
+ */
+const failingOn = (res: Response, signal: AbortSignal): Response => {
+  if (res.body === null) return res;
+  const source = res.body.getReader();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(c) {
+        onAbort(signal, () => c.error(new Error("the call was aborted")));
+      },
+      async pull(c) {
+        const r = await source.read();
+        if (r.done) c.close();
+        else c.enqueue(r.value);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
 };
 
 export interface ModelProxy {
@@ -201,53 +232,40 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
     proxy.waitUntil(p);
     return p;
   };
-  const held = new Held(proxy.record, durable, request.signal);
-  const refuse = async (res: Response) => {
-    await request.body?.cancel().catch(() => {});
-    return res;
-  };
-  const refused = async (d: {
-    status: number;
-    body: string;
-    refusal: Parameters<JobRecord["event"]>[0] | undefined;
-  }) => {
-    const refusal = d.refusal;
-    if (refusal !== undefined) await held.write(() => proxy.record.event(refusal));
-    return refuse(
-      new Response(d.body, { status: d.status, headers: { "content-type": "application/json" } }),
-    );
-  };
+  const held = new Held(proxy.record, durable, request);
   const over = () =>
-    refuse(answer(api, OVER.status, OVER.type, "the job has ended, or this is not its token"));
+    answer(api, OVER.status, OVER.type, "the job has ended, or this is not its token");
   const gone = () =>
-    refuse(
-      answer(api, 400, "invalid_request_error", "the request was given up before it was sent"),
-    );
+    answer(api, 400, "invalid_request_error", "the request was given up before it was sent");
 
   const clock = proxy.clock ?? REAL_CLOCK;
   try {
     const access = await held.step(proxy.record.access());
-    if (!live(access, clock.now())) return await over();
+    if (!live(access, clock.now())) return await held.leave(over());
     const blank: Incoming = { method: request.method, path, headers, body: undefined };
     const front = decideWithoutGrant(blank, proxy.shapes);
     if (front?._tag === "Local") return new Response(null, { status: front.status });
     const token = headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /, "") ?? "";
-    if (!same(token, access.token)) return await over();
-    if (front?._tag === "Refused") return await refused(front);
+    if (!same(token, access.token)) return await held.leave(over());
+    if (front?._tag === "Refused") return await held.refused(front);
 
     const stated = headers["content-length"];
     if (stated === undefined)
-      return await refuse(answer(api, 411, "invalid_request_error", "a body without a length"));
+      return await held.leave(answer(api, 411, "invalid_request_error", "a body without a length"));
     if (!/^\d{1,9}$/.test(stated))
-      return await refuse(answer(api, 400, "invalid_request_error", "a length that is no number"));
+      return await held.leave(
+        answer(api, 400, "invalid_request_error", "a length that is no number"),
+      );
     const length = Number(stated);
     if (length > MAX_BODY)
-      return await refuse(answer(api, 413, "request_too_large", `a body over ${MAX_BODY} bytes`));
+      return await held.leave(
+        answer(api, 413, "request_too_large", `a body over ${MAX_BODY} bytes`),
+      );
 
     const credential = await held.step(proxy.credential(access.provider));
     if (credential === null) {
       await held.write(() => proxy.record.answered("refusal"));
-      return await refuse(
+      return await held.leave(
         answer(
           api,
           401,
@@ -256,18 +274,14 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
         ),
       );
     }
-    return await forward(proxy, request, clock, access, credential, length, held, {
+    return await forward(proxy, clock, access, credential, length, held, {
       api,
       path,
       blank,
-      durable,
-      refuse,
-      refused,
       over,
-      gone,
     });
   } catch (e) {
-    if (e instanceof Gone) return await gone();
+    if (e instanceof Gone) return await held.leave(gone());
     throw e;
   } finally {
     await held.release();
@@ -277,13 +291,21 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
 /** The CLI hung up: the call leaves, holding nothing. */
 class Gone extends Error {}
 
-/** What one call holds, let go once whichever way it leaves; and whether its CLI has gone. */
-class Held {
+/**
+ * What one call holds, let go once whichever way it leaves; and whether its CLI has gone. Each of
+ * the handler's waits is one of this scope's, and each says what a CLI gone meanwhile does.
+ */
+export class Held {
   private hold: Hold | undefined;
   private ticket: number | undefined;
   private admitted: number | undefined;
+  /** The sent call's settle or cut, until the relay's stream is the CLI's. */
+  private ledger: Ledger | undefined;
+  private handedOff = false;
   private readonly record: JobRecord;
   private readonly durable: <T>(p: Promise<T>) => Promise<T>;
+  /** The CLI's request: its body is the upload. */
+  readonly request: Pick<Request, "signal" | "body">;
   /** The CLI's request: its abort is the CLI hanging up. */
   readonly signal: AbortSignal;
   /** Run when the CLI hangs up, until the answer's body is the relay's stream. */
@@ -291,11 +313,16 @@ class Held {
   private readonly heard = () => {
     for (const f of this.hangUps) f();
   };
-  constructor(record: JobRecord, durable: <T>(p: Promise<T>) => Promise<T>, signal: AbortSignal) {
+  constructor(
+    record: JobRecord,
+    durable: <T>(p: Promise<T>) => Promise<T>,
+    request: Pick<Request, "signal" | "body">,
+  ) {
     this.record = record;
     this.durable = durable;
-    this.signal = signal;
-    signal.addEventListener("abort", this.heard, { once: true });
+    this.request = request;
+    this.signal = request.signal;
+    this.signal.addEventListener("abort", this.heard, { once: true });
   }
   /** `p` awaited; then, if the CLI has gone meanwhile, the call leaves (`Gone`). */
   async step<T>(p: Promise<T>): Promise<T> {
@@ -308,43 +335,120 @@ class Held {
     if (this.signal.aborted) throw new Gone();
     return this.durable(write());
   }
-  /** `f` run if the CLI hangs up while this scope hears it, at once if it already has. */
-  onHangUp(f: () => void) {
-    if (this.signal.aborted) f();
-    else this.hangUps.add(f);
+  /** `res`, the CLI's upload let go unread, so it is not left waiting on it. */
+  async leave(res: Response): Promise<Response> {
+    await this.request.body?.cancel().catch(() => {});
+    return res;
   }
-  /** The answer's body is the relay's stream now: its cancel hears the CLI. */
-  handOff() {
-    this.signal.removeEventListener("abort", this.heard);
-    this.hangUps.clear();
+  /** A refusal answered, and recorded as the job's event if it is one: unless the CLI has gone. */
+  async refused(d: Refused): Promise<Response> {
+    const refusal = d.refusal;
+    if (refusal !== undefined) await this.write(() => this.record.event(refusal));
+    return await this.leave(
+      new Response(d.body, { status: d.status, headers: { "content-type": "application/json" } }),
+    );
   }
-  room(hold: Hold) {
-    this.hold = hold;
+  /** Room for the body, once its turn has come (none if it never did): held here. */
+  async room(p: Promise<Hold>): Promise<Hold | undefined> {
+    this.hold = await p.catch(() => undefined);
+    if (this.signal.aborted) throw new Gone();
+    return this.hold;
   }
   /** Gives back part of the body's room, or all of it. */
   let(bytes?: number) {
     this.hold?.release(bytes);
   }
-  waiting(ticket: number | undefined) {
-    this.ticket = ticket;
+  /** The record's admission: the call admitted, or its place waiting, held here first. */
+  async admission(p: Promise<Admission>): Promise<Admission> {
+    const a = await this.durable(p);
+    this.ticket = a._tag === "Wait" ? a.ticket : undefined;
+    if (a._tag === "Admitted") this.admitted = a.id;
+    if (this.signal.aborted) throw new Gone();
+    return a;
   }
-  admit(id: number) {
+  /** The place waiting given up. */
+  async withdraw() {
+    const ticket = this.ticket;
+    if (ticket !== undefined) await this.durable(this.record.withdraw(ticket));
     this.ticket = undefined;
-    this.admitted = id;
+    if (this.signal.aborted) throw new Gone();
   }
-  /** The reservation, now the ledger's: no longer this scope's to release. */
-  sent(): number {
+  /** `f` run if the CLI hangs up while this scope hears it, at once if it already has. */
+  onHangUp(f: () => void) {
+    if (this.signal.aborted) f();
+    else this.hangUps.add(f);
+  }
+  /**
+   * The reservation, sent: settled or cut once, the first asked for (a settle that fails leaves the
+   * cut to be asked for). What the call was is recorded for a `generation` call, unless the CLI
+   * went before its answer was the relay's stream: from then, the relay hears the CLI go as its
+   * stream's cancel, which tells no refusal. Each write ends `stop`.
+   */
+  sent(route: "generation" | "count", stop: () => void): Ledger {
     const id = this.admitted as number;
     this.admitted = undefined;
-    return id;
+    let ended = false;
+    const once = async (write: () => Promise<void>) => {
+      if (ended) return;
+      ended = true;
+      stop();
+      try {
+        await this.durable(write());
+      } catch (e) {
+        ended = false;
+        throw e;
+      }
+    };
+    const ledger: Ledger = {
+      settle: (amount) => once(() => this.record.settle(id, amount)),
+      cut: () => once(() => this.record.cut(id)),
+      answered: async (outcome) => {
+        if (route !== "generation") return;
+        if (this.signal.aborted && !this.handedOff) return;
+        await this.durable(this.record.answered(outcome));
+      },
+    };
+    this.ledger = ledger;
+    return ledger;
+  }
+  /**
+   * The provider's answer, or none when it could not be reached. A CLI gone meanwhile is heard at
+   * the next wait, `handOff` or a `write`, which lets the answer go.
+   */
+  async answer(p: Promise<Response>): Promise<Response | undefined> {
+    const res = await p.catch(() => undefined);
+    // The upstream call has taken the body: its room is let go before the answer is read.
+    this.let();
+    return res;
+  }
+  /** The call's end at the record, cut, while it is still this scope's. */
+  async cut() {
+    await this.ledger?.cut();
+  }
+  /** The relay's answer, the CLI's from here: its body's cancel hears the CLI, and ends the call. */
+  async handOff(p: Promise<Response>): Promise<Response> {
+    const res = await p;
+    if (this.signal.aborted) {
+      await res.body?.cancel().catch(() => {});
+      throw new Gone();
+    }
+    this.handedOff = true;
+    this.ledger = undefined;
+    this.deaf();
+    return res;
+  }
+  private deaf() {
+    this.signal.removeEventListener("abort", this.heard);
+    this.hangUps.clear();
   }
   /** Everything still held, let go: each part whatever another part does. */
   async release() {
-    this.handOff();
-    const { hold, ticket, admitted } = this;
+    this.deaf();
+    const { hold, ticket, admitted, ledger } = this;
     this.hold = undefined;
     this.ticket = undefined;
     this.admitted = undefined;
+    this.ledger = undefined;
     try {
       hold?.release();
     } finally {
@@ -354,29 +458,28 @@ class Held {
       // Admitted and never sent: nothing was spent.
       if (admitted !== undefined)
         await this.durable(this.record.settle(admitted, 0)).catch(() => {});
+      // Sent, and not the relay's: cut, unless it has ended.
+      await ledger?.cut().catch(() => {});
     }
   }
 }
+
+type Refused = {
+  status: number;
+  body: string;
+  refusal: Parameters<JobRecord["event"]>[0] | undefined;
+};
 
 interface Answers {
   readonly api: Api;
   readonly path: string;
   readonly blank: Incoming;
-  readonly durable: <T>(p: Promise<T>) => Promise<T>;
-  readonly refuse: (res: Response) => Promise<Response>;
-  readonly refused: (d: {
-    status: number;
-    body: string;
-    refusal: Parameters<JobRecord["event"]>[0] | undefined;
-  }) => Promise<Response>;
-  readonly over: () => Promise<Response>;
-  readonly gone: () => Promise<Response>;
+  readonly over: () => Response;
 }
 
 /** The call from its body to the provider's answer, everything it takes owned by `held`. */
 const forward = async (
   proxy: ModelProxy,
-  request: Request,
   clock: Clock,
   access: Access,
   credential: Credential,
@@ -384,28 +487,28 @@ const forward = async (
   held: Held,
   a: Answers,
 ): Promise<Response> => {
-  const { api, durable } = a;
+  const { api } = a;
   const grant = { provider: access.provider, model: access.model, credential };
   // The job's deadline, as the latest read of its access says it: the first read's for the body and
-  // the wait for room, the last read's once the call is sent.
+  // the wait for room; once admitted, the earlier of the last read's and the call's lease.
   let deadline = clock.after(access.deadline - clock.now());
   // The body: its turn waited for until the deadline, then read in time; held as counted, for the
   // job and the isolate; decided in one step, then only its encoding kept.
-  const hold = await proxy.bodies
-    .acquire(proxy.job, length, AbortSignal.any([held.signal, deadline]))
-    .catch(() => undefined);
-  if (hold !== undefined) held.room(hold);
-  await held.step(Promise.resolve());
-  if (hold === undefined) return a.over();
+  const hold = await held.room(
+    proxy.bodies.acquire(proxy.job, length, AbortSignal.any([held.signal, deadline])),
+  );
+  if (hold === undefined) return await held.leave(a.over());
   const reading = AbortSignal.any([held.signal, deadline, clock.after(proxy.bodyMs ?? BODY_MS)]);
-  const raw = await held.step(readExactly(request.body, length, reading));
+  const raw = await held.step(readExactly(held.request.body, length, reading));
   if (raw === undefined) {
     held.let();
-    return deadline.aborted
-      ? a.over()
-      : reading.aborted
-        ? a.refuse(answer(api, 408, "timeout_error", "the body did not arrive in time"))
-        : a.refuse(answer(api, 400, "invalid_request_error", "a body not of its stated length"));
+    return await held.leave(
+      deadline.aborted
+        ? a.over()
+        : reading.aborted
+          ? answer(api, 408, "timeout_error", "the body did not arrive in time")
+          : answer(api, 400, "invalid_request_error", "a body not of its stated length"),
+    );
   }
   // Decided in one synchronous step: one body is parsed at a time in an isolate, by construction.
   let prepared: Prepared | Exclude<Decided, { readonly _tag: "Forward" }> | undefined = (() => {
@@ -426,7 +529,7 @@ const forward = async (
     held.let();
     return prepared._tag === "Local"
       ? new Response(null, { status: prepared.status })
-      : a.refused(prepared);
+      : await held.refused(prepared);
   }
   // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer where
   // their offered search was taken out. One longer than what was read is no CLI's, and is not sent.
@@ -445,12 +548,9 @@ const forward = async (
   let admitted: Admission;
   let ticket: number | undefined;
   for (let step = first, waited = 0; ; step = Math.min(2 * step, last)) {
-    admitted = await durable(
+    admitted = await held.admission(
       proxy.record.admit(route, reservation.unit, reservation.amount, clock.now(), ticket),
     );
-    if (admitted._tag === "Admitted") held.admit(admitted.id);
-    else held.waiting(admitted._tag === "Wait" ? admitted.ticket : undefined);
-    await held.step(Promise.resolve());
     if (admitted._tag !== "Wait") break;
     ticket = admitted.ticket;
     const left = access.deadline - clock.now();
@@ -460,44 +560,46 @@ const forward = async (
   }
   if (admitted._tag !== "Admitted") {
     held.let();
-    if (admitted._tag === "Ended" || clock.now() >= access.deadline) return a.over();
+    if (admitted._tag === "Ended" || clock.now() >= access.deadline)
+      return await held.leave(a.over());
     if (admitted._tag === "Wait") {
-      await held.step(durable(proxy.record.withdraw(admitted.ticket)));
-      held.waiting(undefined);
-      if (clock.now() >= access.deadline) return a.over();
+      await held.withdraw();
+      if (clock.now() >= access.deadline) return await held.leave(a.over());
     }
-    await held.write(() => proxy.record.event({ kind: "proxy-cap", cap: admitted.cap }));
-    return answer(
-      api,
-      CAPPED.status,
-      CAPPED.type,
-      `proxy-cap: ${admitted.cap}: the job reached its cap`,
-    );
+    const cap = admitted.cap;
+    await held.write(() => proxy.record.event({ kind: "proxy-cap", cap }));
+    return answer(api, CAPPED.status, CAPPED.type, `proxy-cap: ${cap}: the job reached its cap`);
   }
 
   // The job asked again at the last moment: nothing is sent for a job that has ended, and the
-  // deadline is the one this read gives.
+  // deadline is the earlier of the one this read gives and the call's lease.
   const now = await held.step(proxy.record.access());
-  if (!live(now, clock.now()) || now === undefined) return a.over();
-  deadline = clock.after(now.deadline - clock.now());
+  const at = clock.now();
+  if (!live(now, at)) return await held.leave(a.over());
+  deadline = clock.after(Math.min(now.deadline, admitted.until) - at);
 
   const controller = new AbortController();
   const abort = () => controller.abort();
   let jobEnded = false;
   const stopped = new AbortController();
   const stop = () => stopped.abort();
+  let ledger: Ledger | undefined;
+  // The deadline or the job's end: the call is aborted and, once sent, cut, whether or not its
+  // answer is being read.
   const end = () => {
     if (stopped.signal.aborted) return;
     jobEnded = true;
     stop();
     abort();
+    void ledger?.cut().catch(() => {});
   };
   onAbort(deadline, end);
   held.onHangUp(abort);
   // Sent only while the CLI is there and the job before its deadline: else nothing is charged.
   if (controller.signal.aborted) {
     stop();
-    return jobEnded ? a.over() : a.gone();
+    if (jobEnded) return await held.leave(a.over());
+    throw new Gone();
   }
   clock.every(
     proxy.pollMs ?? POLL_MS,
@@ -509,44 +611,22 @@ const forward = async (
     },
     stopped.signal,
   );
-  const id = held.sent();
-  // One settle or one cut, the first asked for; what the call was, unless the CLI has gone and it
-  // would be a refusal, which the CLI's going caused.
-  let ended = false;
-  const once = async (write: () => Promise<void>) => {
-    if (ended) return;
-    ended = true;
-    stop();
-    await durable(write());
-  };
-  const ledger: Ledger = {
-    settle: (amount) => once(() => proxy.record.settle(id, amount)),
-    cut: () => once(() => proxy.record.cut(id)),
-    answered: async (outcome: Outcome) => {
-      if (route !== "generation") return;
-      if (outcome === "refusal" && held.signal.aborted) return;
-      await durable(proxy.record.answered(outcome));
-    },
-  };
-  let upstream: Response;
-  try {
-    upstream = await proxy.fetch(to, {
+  ledger = held.sent(route, stop);
+  const upstream = await held.answer(
+    proxy.fetch(to, {
       method: "POST",
       headers: upstreamHeaders,
       body,
       signal: controller.signal,
       redirect: "manual",
-    });
-  } catch {
-    await ledger.cut();
-    // Not reached, before any output: the provider's failure, unless the job ended it or the
-    // CLI hung up.
-    await ledger.answered(jobEnded || held.signal.aborted ? "other" : "refusal");
+    }),
+  );
+  body = undefined;
+  if (upstream === undefined) {
+    await held.cut();
+    // Not reached, before any output: the provider's failure, unless the job ended it.
+    await held.write(() => ledger.answered(jobEnded ? "other" : "refusal"));
     return answer(api, 502, "api_error", "the model API could not be reached");
-  } finally {
-    // The upstream call has taken the body: it and its room are let go before the answer is read.
-    body = undefined;
-    held.let();
   }
   const call = {
     api: sent,
@@ -557,30 +637,7 @@ const forward = async (
     endedByJob: () => jobEnded,
     writes: reservation.writes,
   };
-  if (upstream.status >= 200 && upstream.status <= 299) {
-    const res = await relay(call, upstream);
-    // The CLI went as the provider answered: its answer goes nowhere, and the relay's cancel cuts
-    // the call, sent, as the CLI's own hang-up.
-    if (held.signal.aborted) {
-      await res.body?.cancel().catch(() => {});
-      throw new Gone();
-    }
-    // From here the answer's body is the relay's stream: its cancel hears the CLI.
-    held.handOff();
-    return res;
-  }
-  // Any other answer is read whole before it is answered: a CLI that goes meanwhile ends the call
-  // here, settled at nothing, as the provider did not run it.
-  let left!: () => void;
-  const going = new Promise<"gone">((resolve) => {
-    left = () => resolve("gone");
-  });
-  held.onHangUp(left);
-  const answered = await Promise.race([relay(call, upstream), going]);
-  if (answered === "gone") {
-    abort();
-    await ledger.settle(0);
-    throw new Gone();
-  }
-  return answered;
+  // A 2xx answer is relayed as it streams; any other is read whole first, and a CLI that goes
+  // meanwhile ends the call, settled at nothing, as the provider did not run it.
+  return await held.handOff(relay(call, failingOn(upstream, controller.signal)));
 };

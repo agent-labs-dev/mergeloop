@@ -2,10 +2,12 @@
 // listed by hand: every call to the record, the credential, the bodies' room, the body's read, a
 // step's wait, the provider and its answer's read is one. Then, for each, the CLI hangs up as that
 // await begins; separately, each call to the record fails in turn; and the job's deadline passes
-// during each await in turn. After each run: the room
-// whole, nothing in flight, no poll left, the provider's call aborted if it was started and not
-// done, nothing recorded after the hang-up that the CLI did not cause (no refusal, no event), and
-// nothing charged unless a call went out while the CLI was there.
+// during each await in turn. After each run: the room whole, nothing in flight (where the failing
+// write was the settle or cut itself, once the record has cut the call at its lease), no poll
+// left, the provider's call aborted if it was started and not done, nothing after the hang-up but
+// what lets go, and nothing charged unless a call went out while the CLI was there. Apart from
+// the runs, the handler's source is read: every wait in it is one of its scope's (`Held`).
+import { readFileSync } from "node:fs";
 import * as Redacted from "effect/Redacted";
 import { describe, expect, it } from "vitest";
 import { Bodies } from "../src/bodies.ts";
@@ -165,7 +167,11 @@ const run = async (path: Path, plan: Plan) => {
       meet("fetch");
       await Promise.resolve();
       if (path === "the provider not reached") throw new Error("connection refused");
-      if (path === "the CLI going as the provider answers") leaving.abort();
+      // The answer has come as the CLI goes: it is the handler's to let go.
+      if (path === "the CLI going as the provider answers") {
+        leaving.abort();
+        return answer(200, half(streamed.bytes));
+      }
       if (signal.aborted) throw new Error("aborted");
       return path === "a slow error body"
         ? answer(500, half(text('{"type":"error","error":{"type":"api_error","message":"x"}}')))
@@ -227,7 +233,7 @@ const run = async (path: Path, plan: Plan) => {
   await until(() => done);
   // The other call's place is its own: given back here, so what is left in flight is this call's.
   if (other?._tag === "Admitted") await record.settle(other.id, 0);
-  return { memory, bodies, clock, log, awaits, recordCalls, hungUpAt, fetched, answerRead };
+  return { record, memory, bodies, clock, log, awaits, recordCalls, hungUpAt, fetched, answerRead };
 };
 
 describe("every await of the handler, every way out (review 5, G4, G5, G6, G7)", () => {
@@ -241,33 +247,79 @@ describe("every await of the handler, every way out (review 5, G4, G5, G6, G7)",
       const dry = await run(path, {});
       expect(dry.awaits).toBeGreaterThan(1);
       let runs = 0;
-      const check = (r: Awaited<ReturnType<typeof run>>, plan: Plan, failing?: string) => {
+      const check = async (r: Awaited<ReturnType<typeof run>>, plan: Plan, failing?: string) => {
         const label = JSON.stringify({ path, plan, failing, at: r.log[r.hungUpAt - 1] });
         runs++;
         expect([label, r.bodies.used]).toEqual([label, 0]);
-        // A failing write that is itself the release (a settle, a cut, a withdraw) cannot let go.
-        if (!["record.settle", "record.cut", "record.withdraw"].includes(failing ?? ""))
-          expect([label, r.memory.inFlight.size]).toEqual([label, 0]);
+        // A failing write that is itself the release (a settle, a cut) cannot let go: the record
+        // cuts the call once its lease has passed, when the next call is admitted.
+        if (failing === "record.settle" || failing === "record.cut") {
+          r.clock.advance(CAPS.callMs);
+          await r.record.admit("generation", "usd", 0, r.clock.now());
+        }
+        expect([label, r.memory.inFlight.size]).toEqual([label, 0]);
         expect([label, r.clock.polls()]).toEqual([label, 0]);
         if (plan.hangAt === undefined) return;
         if (r.fetched !== undefined && !r.answerRead)
           expect([label, r.fetched.signal.aborted]).toEqual([label, true]);
         const after = r.log.slice(r.hungUpAt);
-        expect([label, after.filter((w) => w === "record.event")]).toEqual([label, []]);
+        // After the hang-up: only what lets go, and reads of what was already under way.
+        const letsGo = [
+          "record.settle",
+          "record.cut",
+          "record.withdraw",
+          "answer.read",
+          "body.read",
+        ];
+        expect([label, after.filter((w) => !letsGo.includes(w))]).toEqual([label, []]);
         // A refusal begun as the CLI went was the CLI's own call's: only one after is not.
         const begun = r.log[r.hungUpAt - 1] === "record.answered" ? 1 : 0;
         expect([label, r.memory.refusals <= begun]).toEqual([label, true]);
         if (r.fetched === undefined || !r.fetched.live)
           expect([label, r.memory.spent]).toEqual([label, 0]);
       };
-      check(dry, {});
-      for (let k = 1; k <= dry.awaits; k++) check(await run(path, { hangAt: k }), { hangAt: k });
+      await check(dry, {});
+      for (let k = 1; k <= dry.awaits; k++)
+        await check(await run(path, { hangAt: k }), { hangAt: k });
       for (let k = 1; k <= dry.recordCalls; k++) {
         const failing = dry.log.filter((w) => w.startsWith("record."))[k - 1];
-        check(await run(path, { failRecordAt: k }), { failRecordAt: k }, failing);
+        await check(await run(path, { failRecordAt: k }), { failRecordAt: k }, failing);
       }
       for (let k = 1; k <= dry.awaits; k++)
-        check(await run(path, { deadlineAt: k }), { deadlineAt: k });
+        await check(await run(path, { deadlineAt: k }), { deadlineAt: k });
       expect(runs).toBe(1 + 2 * dry.awaits + dry.recordCalls);
     });
+});
+
+describe("every wait of the handler is one of its scope's (review 6, H10)", () => {
+  const source = readFileSync(new URL("../src/handler.ts", import.meta.url), "utf8");
+  /** The text of the top-level function `name`, comments taken out. */
+  const body = (name: string) => {
+    const start = source.indexOf(`const ${name} = async (`);
+    const end = source.indexOf("\n};\n", start);
+    expect([name, start > 0 && end > start]).toEqual([name, true]);
+    return source
+      .slice(start, end)
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "");
+  };
+  /** Each wait not routed through `Held`: `forward` is itself read. */
+  const unheld = (text: string) =>
+    [...text.matchAll(/\bawait\s+(?!held\.|forward\()[^;\n]*/g)].map((m) => m[0]);
+
+  it("handle and forward wait only through `Held`", () => {
+    for (const name of ["handle", "forward"])
+      expect([name, unheld(body(name))]).toEqual([name, []]);
+  });
+
+  it("finds a wait that is not (the reviewer's three)", () => {
+    const handle = body("handle");
+    const bare = handle.replace("await held.step(proxy.credential(", "await (proxy.credential(");
+    expect(unheld(bare)).toEqual(["await (proxy.credential(access.provider))"]);
+    const twice = `${handle}\n{ await Promise.resolve(); await durable(proxy.record.event(r)); }`;
+    expect(unheld(twice)).toHaveLength(2);
+    expect(unheld(`${handle}\nawait proxy.record.ended();`)).toEqual([
+      "await proxy.record.ended()",
+    ]);
+  });
 });

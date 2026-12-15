@@ -7,7 +7,7 @@ import * as Redacted from "effect/Redacted";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
 import type { Credential, Provider } from "../src/grant.ts";
-import { handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
+import { Held, handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
 import {
   type Access,
   CAPS,
@@ -1166,5 +1166,151 @@ describe("one settle or one cut, whichever way the call ends (review 5, G4)", ()
     unblock();
     await new Promise((r) => setImmediate(r));
     expect([settles, memory.inFlight.size, memory.refusals]).toEqual([1, 0, 0]);
+  });
+});
+
+describe("named mutants of review 6 (H7, H9, H10.2, H14, H17, H18)", () => {
+  const sse = (events: ReadonlyArray<Record<string, unknown>>) =>
+    text(events.map((e) => `event: ${e.type as string}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+
+  it("a short-TTL request's unnamed cache writes settle at the short price, through the handler (H18)", async () => {
+    const start = { input_tokens: 10, cache_creation_input_tokens: 10_000, output_tokens: 1 };
+    const delta = { output_tokens: 5 };
+    const up = upstream(
+      async () =>
+        new Response(
+          sse([
+            {
+              type: "message_start",
+              message: {
+                id: "msg_1",
+                type: "message",
+                role: "assistant",
+                content: [],
+                model: "claude-opus-5-5",
+                usage: start,
+              },
+            },
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "message_delta",
+              delta: { stop_reason: "end_turn", stop_sequence: null },
+              usage: delta,
+            },
+            { type: "message_stop" },
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        ),
+    );
+    const { proxy, memory } = proxyOf(opus(), up.fetch);
+    // The recorded request marks its cache with no TTL: the short one.
+    expect(claude.body.includes('"ttl"')).toBe(false);
+    const { ended } = await drain(await handle(proxy, request(claude)));
+    const grant = { provider: "anthropic" as const, model: "claude-opus-5-5", credential: key };
+    const short = settle(grant, messagesUsage("short", start, delta));
+    const long = settle(grant, messagesUsage("long", start, delta));
+    expect(long).toBeGreaterThan(short);
+    expect([ended, memory.spent]).toEqual(["close", short]);
+  });
+
+  it("the body's room is given back once the provider has the body, while its error is read (H17)", async () => {
+    const bodies = new Bodies();
+    let finish!: () => void;
+    let reading = false;
+    const up = upstream(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            pull(c) {
+              reading = true;
+              return new Promise<void>((resolve) => {
+                finish = () => {
+                  c.enqueue(text('{"type":"error","error":{"type":"api_error","message":"x"}}'));
+                  c.close();
+                  resolve();
+                };
+              });
+            },
+          }),
+          { status: 500, headers: { "content-type": "application/json" } },
+        ),
+    );
+    const { proxy } = proxyOf(opus(), up.fetch, { bodies });
+    const pending = handle(proxy, request(claude));
+    await until(() => reading && finish !== undefined);
+    expect(bodies.used).toBe(0);
+    finish();
+    expect((await pending).status).toBe(500);
+  });
+
+  it("a call whose lease passes during the last read of its job is not sent, nor charged (H14)", async () => {
+    const up = upstream(messagesText);
+    const { proxy, memory, record, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 4 * CAPS.callMs }),
+      up.fetch,
+    );
+    let accesses = 0;
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          access: async () => {
+            if (++accesses === 2) clock.advance(CAPS.callMs);
+            return record.access();
+          },
+        },
+      },
+      request(claude),
+    );
+    expect([res.status, up.sent.length, memory.spent, memory.inFlight.size]).toEqual([
+      400, 0, 0, 0,
+    ]);
+  });
+
+  it("a CLI gone as the provider answers is answered as gone, the provider's call aborted (H10.2)", async () => {
+    const leaving = new AbortController();
+    let sent: AbortSignal | undefined;
+    const up = upstream(async (_s, signal) => {
+      sent = signal;
+      leaving.abort();
+      return new Response(new ReadableStream<Uint8Array>({ pull: () => new Promise(() => {}) }), {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const { proxy, memory } = proxyOf(opus(), up.fetch);
+    const res = await handle(proxy, request(claude, TOKEN, undefined, leaving.signal));
+    expect([res.status, sent?.aborted, memory.inFlight.size, memory.refusals]).toEqual([
+      400,
+      true,
+      0,
+      0,
+    ]);
+  });
+
+  const held = (signal: AbortSignal) => {
+    const { record } = memoryRecord(opus());
+    return new Held(record, (p) => p, { signal, body: null });
+  };
+
+  it("what is to run on a hang-up already heard runs at once (H7)", () => {
+    const leaving = new AbortController();
+    leaving.abort();
+    let ran = 0;
+    held(leaving.signal).onHangUp(() => ran++);
+    expect(ran).toBe(1);
+  });
+
+  it("once let go, the scope hears no hang-up (H9)", async () => {
+    const leaving = new AbortController();
+    const h = held(leaving.signal);
+    let ran = 0;
+    h.onHangUp(() => ran++);
+    await h.release();
+    leaving.abort();
+    expect(ran).toBe(0);
   });
 });

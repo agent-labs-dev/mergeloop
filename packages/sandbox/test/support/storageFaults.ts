@@ -76,10 +76,12 @@ const request = (task: Task): J.Request => ({
   agent: task !== "rebase",
 });
 
-/** How long a slow operation takes, and the world's first command, while a start races it. */
-const SLOW_MS = 2_000;
-/** When the runtime runs a failed alarm handler again. */
-const RETRY_MS = 2_000;
+/**
+ * How long a slow operation takes, and the world's first command, while a start races it; and when
+ * the runtime runs a failed alarm handler again. The sweeps take each from `CROSSINGS` in turn.
+ */
+export type Times = { readonly slowMs: number; readonly retryMs: number };
+const TIMES: Times = { slowMs: 2_000, retryMs: 2_000 };
 
 interface Rows {
   job: R.Job | undefined;
@@ -93,7 +95,7 @@ interface Rows {
  * Storage in memory, as SQLite keeps it: a transaction that fails or dies leaves what it found.
  * Operation `at`, counted from 1 over every storage and alarm operation, goes wrong as `mode` says.
  */
-const memory = (mode: Mode, at: number) => {
+const memory = (mode: Mode, at: number, slowMs: number) => {
   const s: Rows = { job: undefined, owed: [], nextId: 1, last: 0, alarm: null };
   /** Every state a record was stored in. */
   const stored = new Set<string>();
@@ -107,7 +109,7 @@ const memory = (mode: Mode, at: number) => {
       fault.fired = true;
       if (mode === "fail") return Effect.fail("storage failed" as never);
       if (mode === "die") return Effect.die("storage died");
-      return Effect.andThen(Effect.sleep(SLOW_MS), Effect.sync(f));
+      return Effect.andThen(Effect.sleep(slowMs), Effect.sync(f));
     });
   const storage: O.Storage = {
     job: op(() => s.job),
@@ -165,10 +167,14 @@ const memory = (mode: Mode, at: number) => {
 };
 
 /** A platform that does what it is asked; its first command is slow, as a start may race it. */
-const world = (variant: Variant, branch: { sha: string; lost: boolean }): O.World => ({
+const world = (
+  variant: Variant,
+  branch: { sha: string; lost: boolean },
+  slowMs: number,
+): O.World => ({
   run: (c) =>
     Effect.gen(function* () {
-      if (c._tag === "Revoke" && c.attempt === 0) yield* Effect.sleep(SLOW_MS);
+      if (c._tag === "Revoke" && c.attempt === 0) yield* Effect.sleep(slowMs);
       switch (c._tag) {
         case "AcquireLease":
           return { _tag: "LeaseAcquired", attempt: c.attempt } as const;
@@ -254,10 +260,15 @@ export interface Run {
  * races a drain already running, so the start waits on that drain; then the container answers as
  * the record asks, and the alarm fires when due, until the job is delivered and nothing is owed.
  */
-export const life = ({ task, variant }: Scenario, mode: Mode, at: number) =>
+export const life = (
+  { task, variant }: Scenario,
+  mode: Mode,
+  at: number,
+  { slowMs, retryMs }: Times = TIMES,
+) =>
   Effect.gen(function* () {
     const said = new Set<string>();
-    const m = memory(mode, at);
+    const m = memory(mode, at, slowMs);
     const { s } = m;
     const branch = { sha: "head0", lost: false };
     const violations: Array<string> = [];
@@ -271,7 +282,7 @@ export const life = ({ task, variant }: Scenario, mode: Mode, at: number) =>
         const fiber = yield* Effect.forkChild(Effect.exit(call));
         for (let i = 0; i < 4 && fiber.pollUnsafe() === undefined; i++) {
           yield* Effect.yieldNow;
-          yield* TestClock.adjust(SLOW_MS);
+          yield* TestClock.adjust(slowMs);
         }
         const exit = fiber.pollUnsafe();
         if (exit === undefined) {
@@ -305,11 +316,11 @@ export const life = ({ task, variant }: Scenario, mode: Mode, at: number) =>
     /** A failed alarm handler: the runtime sets the alarm again, to run it again. */
     const retried = () =>
       Effect.gen(function* () {
-        if (s.alarm === null) s.alarm = (yield* Clock.currentTimeMillis) + RETRY_MS;
+        if (s.alarm === null) s.alarm = (yield* Clock.currentTimeMillis) + retryMs;
       });
 
     const objExit = yield* finished(
-      O.serve(m.storage, m.alarm, world(variant, branch)),
+      O.serve(m.storage, m.alarm, world(variant, branch, slowMs)),
       "activation",
     );
     if (objExit === undefined)
@@ -322,7 +333,7 @@ export const life = ({ task, variant }: Scenario, mode: Mode, at: number) =>
     const obj =
       objExit._tag === "Success"
         ? objExit.value
-        : yield* O.serve(m.storage, m.alarm, world(variant, branch));
+        : yield* O.serve(m.storage, m.alarm, world(variant, branch, slowMs));
 
     // A drain already running, a revoke of an earlier attempt, while a start comes.
     s.owed.push({ id: s.nextId++, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 });
@@ -330,8 +341,8 @@ export const life = ({ task, variant }: Scenario, mode: Mode, at: number) =>
     yield* Effect.yieldNow;
     const started = yield* finished(obj.start(request(task), "d1"), "a start racing a drain");
     const racedOps = m.ops();
-    const raced = racing.pollUnsafe();
-    if (raced === undefined) bad("the alarm's drain never returned");
+    // The start is let go as the drain's round ends; the drain itself ends after.
+    const raced = yield* finished(Fiber.join(racing), "the alarm's drain");
     const racedFailed =
       raced !== undefined && raced._tag === "Success" && raced.value._tag === "Failure";
     if (racedFailed) yield* retried();

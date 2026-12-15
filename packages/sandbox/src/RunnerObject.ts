@@ -8,8 +8,10 @@
 // What it holds to, whatever is evicted between any two of its steps:
 // - owed work is always woken: while anything is owed, the alarm is set no later than when the
 //   first of it is next to be tried, in the transaction that owes it or picks it to run;
-// - one command never stops another: each is tried when it is due, a failed one again on its own
-//   schedule, and the alarm steps the machine before it runs what is owed;
+// - one command never stops another: the drain runs in rounds, each trying every command due
+//   once before any is tried again, however long a call takes or however it ends; a failed one is
+//   tried again at its retry, in a later round; a start waiting on the drain is let go as each
+//   round ends; and the alarm steps the machine before it runs what is owed;
 // - a purge is judged by the attempt it names, in the transaction that deletes: it deletes that
 //   attempt's record and files, never a later one's, and never what is owed.
 //
@@ -126,7 +128,13 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         Effect.ensuring(d === undefined ? Effect.void : Deferred.succeed(d, undefined)),
       );
     });
-    /** Waits until no drain runs. */
+    /** Lets go whoever waits on the drain, which runs on. */
+    const release = Effect.suspend(() => {
+      const d = idle;
+      idle = undefined;
+      return d === undefined ? Effect.void : Deferred.succeed(d, undefined);
+    });
+    /** Waits until no drain runs, or the one running has ended a round. */
     const settled = Effect.suspend(() => {
       if (!draining) return Effect.void;
       idle ??= Deferred.makeUnsafe<void>();
@@ -200,21 +208,25 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     const attemptOf = (e: R.Event) => ("attempt" in e ? e.attempt : undefined);
 
     /**
-     * Runs what is owed and due, in the order owed, each only while it is still the job's. One
-     * picked to run is given its retry, and the alarm set for it, before it runs: if it never
-     * answers, it is tried again then, and what is owed behind it meanwhile.
+     * Runs what is owed and due, in the order owed, each only while it is still the job's, in
+     * rounds: a round tries each command due once, those owed during it among them, before any is
+     * tried again, however long a call takes or however often it fails. Whoever waits on the drain
+     * is let go as each round ends, after at most one call to each command. One picked to run is
+     * given its retry, and the alarm set for it, before it runs: if it never answers, it is tried
+     * again then, in a later round.
      */
     const owedRun = Effect.gen(function* () {
+      let tried = new Set<number>();
       for (;;) {
         const next = yield* commit((now) =>
           Effect.gen(function* () {
             const job = yield* storage.job;
-            // Due: never tried, or past its retry; or no longer the job's, struck at once.
+            // No longer the job's, struck at once; else due and not yet tried this round: never
+            // tried, or past its retry.
             const first = (yield* storage.owed).find(
               (o) =>
-                o.tries === 0 ||
-                o.at <= now ||
-                (o.command._tag !== "Purge" && !machine.current(job, o.command, now)),
+                (o.command._tag !== "Purge" && !machine.current(job, o.command, now)) ||
+                (!tried.has(o.id) && (o.tries === 0 || o.at <= now)),
             );
             if (first === undefined) return undefined;
             const c = first.command;
@@ -241,8 +253,15 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
             return "done" as const;
           }),
         );
-        if (next === undefined) return;
+        if (next === undefined) {
+          // The round is over: every command due was tried once. Another, if any was.
+          if (tried.size === 0) return;
+          tried = new Set();
+          yield* release;
+          continue;
+        }
         if (next === "done") continue;
+        tried.add(next.id);
         const answered = yield* Effect.exit(world.run(next.command));
         flying = false;
         // Not answered: left owed, to be tried at its retry.

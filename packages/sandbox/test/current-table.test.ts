@@ -15,6 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { CROSSINGS, crossing } from "./support/times.ts";
 import { wanted } from "./support/wanted.ts";
 
 const pr: J.Pr = {
@@ -53,11 +54,15 @@ const prng = (seed: number) => {
   };
 };
 
+/** Every gap a walk took. */
+const gaps = new Set<number>();
+
 type Sent = { readonly job: R.Job; readonly c: O.Action; readonly now: number };
 
 /** A seeded walk of the machine: what it issued, each with its record and the time. */
 const walk = (seed: number): Array<Sent> => {
   const rand = prng(seed);
+  let crossed = 0;
   const pick = <A>(xs: ReadonlyArray<A>): A => xs[Math.floor(rand() * xs.length)] as A;
   let now = 0;
   let { job, effects } = R.step(
@@ -97,19 +102,11 @@ const walk = (seed: number): Array<Sent> => {
     ];
     const accepted = all.filter((x) => R.ACCEPTS[R.stateOf(j)].includes(x._tag));
     const e: R.Event = accepted.length > 0 && rand() < 0.9 ? pick(accepted) : pick(all);
-    // Mostly a moment on, so a job gets far; now and then past a deadline.
-    now += pick([
-      0,
-      0,
-      0,
-      1_000,
-      1_000,
-      R.STOP_TICK_MS,
-      R.TICK_MS,
-      R.BOOT_MS,
-      R.MOVE_MS,
-      R.CONFIRM_MS,
-    ]);
+    // Mostly a moment on, so a job gets far; else the walk's next crossing of a time the
+    // package counts by: each seed starts at its own, so the seeds between them take every one.
+    const gap = rand() < 0.7 ? pick([0, 0, 0, 1_000, 1_000]) : crossing(seed * 7 + crossed++);
+    gaps.add(gap);
+    now += gap;
     ({ job, effects } = R.step(j, e, now));
     take();
   }
@@ -344,6 +341,8 @@ describe("what is current, by the table", () => {
     expect([...kinds].sort()).toEqual(
       [...Object.keys(R.WANTED), "ReleaseLease", "Revoke", "Purge", "Reply"].sort(),
     );
+    // The walks crossed every time the package counts by.
+    expect(CROSSINGS.filter((ms) => !gaps.has(ms))).toEqual([]);
   });
 
   it.effect(

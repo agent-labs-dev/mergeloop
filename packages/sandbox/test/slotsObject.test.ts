@@ -64,7 +64,12 @@ const req = (key: string, acceptedAt: number, attempt = 1) => ({
 /** What the alarm should be, from what storage holds now. */
 const wanted = (rows: SlotsObject.Storage) =>
   Effect.gen(function* () {
-    return SlotsObject.nextAlarm(yield* rows.all, yield* rows.seen, yield* rows.lastRound);
+    return SlotsObject.nextAlarm(
+      yield* rows.all,
+      yield* rows.seen,
+      yield* rows.lastRound,
+      yield* rows.fences,
+    );
   });
 
 /** Storage in memory with the object's record of its rounds. */
@@ -86,7 +91,7 @@ describe("nextAlarm", () => {
   const b = l("b", 5 * MIN);
 
   it("is the earliest thing due: a lease's expiry, or when an attempt seen may be forgotten", () => {
-    expect(SlotsObject.nextAlarm(new Map(), new Map(), null)).toBeNull();
+    expect(SlotsObject.nextAlarm(new Map(), new Map(), null, new Map())).toBeNull();
     const seenA = new Map([["a", { attempt: 1, released: false, at: 0 }]]);
     expect(
       SlotsObject.nextAlarm(
@@ -96,10 +101,13 @@ describe("nextAlarm", () => {
         ]),
         seenA,
         null,
+        new Map(),
       ),
     ).toBe(a.expiresAt);
     const seenGone = new Map([["a", { attempt: 1, released: true, at: 3 }]]);
-    expect(SlotsObject.nextAlarm(new Map([["b", b]]), seenGone, null)).toBe(3 + Slots.SEEN_FOR_MS);
+    expect(SlotsObject.nextAlarm(new Map([["b", b]]), seenGone, null, new Map())).toBe(
+      3 + Slots.SEEN_FOR_MS,
+    );
   });
 
   it("is what was due at the last round RETRY_MS after it, and what came due since at its own time", () => {
@@ -108,18 +116,25 @@ describe("nextAlarm", () => {
       ["b", b],
     ]);
     // A round after a's expiry asked about it; b came due since.
-    expect(SlotsObject.nextAlarm(leases, new Map(), a.expiresAt)).toBe(b.expiresAt);
-    expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt)).toBe(
+    expect(SlotsObject.nextAlarm(leases, new Map(), a.expiresAt, new Map())).toBe(b.expiresAt);
+    expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt, new Map())).toBe(
       a.expiresAt + SlotsObject.RETRY_MS,
     );
     // A round before a was due: a is due at its own time, though that time has passed.
-    expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt - 1)).toBe(
+    expect(SlotsObject.nextAlarm(new Map([["a", a]]), new Map(), a.expiresAt - 1, new Map())).toBe(
       a.expiresAt,
     );
     const forget = new Map([["k", { attempt: 1, released: true, at: 0 }]]);
-    expect(SlotsObject.nextAlarm(new Map(), forget, Slots.SEEN_FOR_MS)).toBe(
+    expect(SlotsObject.nextAlarm(new Map(), forget, Slots.SEEN_FOR_MS, new Map())).toBe(
       Slots.SEEN_FOR_MS + SlotsObject.RETRY_MS,
     );
+    // A fence is lifted at its own time, which is the first instant its acquires are closed.
+    const fences = new Map([["k", { attempt: 1, until: Slots.closesAt(0) }]]);
+    expect(SlotsObject.nextAlarm(new Map(), new Map(), null, fences)).toBe(Slots.closesAt(0));
+    expect(Slots.acceptable(0, Slots.closesAt(0) - 1)).toBe(true);
+    expect(Slots.lifted(fences, Slots.closesAt(0) - 1)).toEqual([]);
+    expect(Slots.acceptable(0, Slots.closesAt(0))).toBe(false);
+    expect(Slots.lifted(fences, Slots.closesAt(0))).toEqual(["k"]);
   });
 });
 
@@ -182,20 +197,29 @@ describe("the slots' object", () => {
       yield* TestClock.setTime(MIN);
       yield* slots.acquire(req("b", MIN));
       expect(alarm.at).toBe(Slots.leaseOf(req("a", 0)).expiresAt);
-      // Released at MIN: its attempt may be forgotten SEEN_FOR on, before b's expiry.
+      // Released at MIN, which is still the last instant a's acquire, stamped 0, is acceptable:
+      // a's key is fenced until it closes, and the alarm is set to lift it then.
       yield* slots.release("a", 1);
-      expect(alarm.at).toBe(MIN + Slots.SEEN_FOR_MS);
-      // a's acquire, stamped 0, is stale for good by MIN: nothing to fence. b's, stamped MIN, is
-      // not until MIN + ACQUIRE_WITHIN: its key is fenced until then, and the alarm is set to lift it.
-      expect((yield* rows.fences).has("a")).toBe(false);
-      yield* slots.release("b", 1);
       expect(yield* rows.fences).toEqual(
-        new Map([["b", { attempt: 1, until: MIN + Slots.ACQUIRE_WITHIN_MS }]]),
+        new Map([["a", { attempt: 1, until: Slots.closesAt(0) }]]),
       );
-      expect(alarm.at).toBe(MIN + Slots.ACQUIRE_WITHIN_MS);
-      yield* TestClock.setTime(MIN + Slots.ACQUIRE_WITHIN_MS);
-      yield* slots.alarm;
-      expect((yield* rows.fences).size).toBe(0);
+      expect(alarm.at).toBe(Slots.closesAt(0));
+      // b's acquire, stamped MIN, closes later.
+      yield* slots.release("b", 1);
+      expect((yield* rows.fences).get("b")).toEqual({ attempt: 1, until: Slots.closesAt(MIN) });
+      expect(alarm.at).toBe(Slots.closesAt(0));
+      for (const [at, left] of [
+        [Slots.closesAt(0), ["b"]],
+        [Slots.closesAt(MIN), []],
+      ] as const) {
+        // A moment before its fence closes, the alarm lifts nothing; at it, the fence is gone.
+        yield* TestClock.setTime(at - 1);
+        yield* slots.reconcile;
+        expect((yield* rows.fences).size).toBe(left.length + 1);
+        yield* TestClock.setTime(at);
+        yield* slots.alarm;
+        expect([...(yield* rows.fences).keys()]).toEqual(left);
+      }
       expect(alarm.at).toBe(MIN + Slots.SEEN_FOR_MS);
       yield* TestClock.setTime(MIN + Slots.SEEN_FOR_MS);
       yield* slots.alarm;

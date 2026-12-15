@@ -950,7 +950,7 @@ export const run = (seed: number) =>
       }
       if (ss.leases.size > limits.total)
         flag("6", `${ss.leases.size} leases for ${limits.total} slots`);
-      const slotsNext = SlotsObject.nextAlarm(ss.leases, ss.seen, ss.lastRound);
+      const slotsNext = SlotsObject.nextAlarm(ss.leases, ss.seen, ss.lastRound, ss.fences);
       const slotsDead = slots === undefined || slots.gen !== sgen || slotsFiring > 0;
       if (
         slotsNext !== null &&

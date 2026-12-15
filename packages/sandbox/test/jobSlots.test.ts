@@ -155,13 +155,13 @@ describe("JobSlots", () => {
       yield* slots.release("k", 1, MIN);
       expect((yield* storage.fences).get("k")).toEqual({
         attempt: 2,
-        until: 2 * MIN + Slots.ACQUIRE_WITHIN_MS,
+        until: Slots.closesAt(2 * MIN),
       });
       // Attempt 1 stamped later than attempt 2: the fence stands until the later of the two.
       yield* slots.release("k", 1, 5 * MIN);
       expect((yield* storage.fences).get("k")).toEqual({
         attempt: 2,
-        until: 5 * MIN + Slots.ACQUIRE_WITHIN_MS,
+        until: Slots.closesAt(5 * MIN),
       });
       // Either attempt's acquire, arriving in its window, takes nothing.
       for (const [attempt, at] of [

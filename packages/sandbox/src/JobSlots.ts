@@ -6,6 +6,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as Slots from "./slots.ts";
+import { reached } from "./time.ts";
 
 /** The object's storage. `transaction` runs its effect alone, and all of it or none. */
 export interface Storage {
@@ -53,7 +54,7 @@ export const RETRY_MS = 10 * 60_000;
  * `lastRound` was to ask about it and did not get to, `RETRY_MS` after that round.
  */
 export const nextAsk = (due: number, lastRound: number | null): number =>
-  lastRound !== null && due <= lastRound ? lastRound + RETRY_MS : due;
+  lastRound !== null && reached(due, lastRound) ? lastRound + RETRY_MS : due;
 
 /** How many runners a reconcile asks at once. */
 export const ASKED_AT_ONCE = 8;
@@ -102,18 +103,28 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         }),
       );
 
-    /**
-     * Frees a lease, and remembers its attempt was released, so it never comes back: its stamp is
-     * its ceiling's, less the ceiling.
-     */
+    /** When a lease's attempt's acquires close: its stamp is its ceiling's, less the ceiling. */
+    const untilOf = (lease: Slots.Lease) => Slots.fenceOf(lease.ceiling - Slots.JOB_CEILING_MS);
+
+    /** Frees a lease, and remembers its attempt was released, so it never comes back. */
     const free = (lease: Slots.Lease) =>
       Effect.gen(function* () {
         yield* storage.remove(lease.key);
-        yield* released(
-          lease.key,
-          lease.attempt,
-          Slots.fenceOf(lease.ceiling - Slots.JOB_CEILING_MS),
-        );
+        yield* released(lease.key, lease.attempt, untilOf(lease));
+      });
+
+    /**
+     * Raises the key's fence for `attempt` until `until`, unless it would already be liftable: then
+     * no acquire it would stop is acceptable any more. Raised again to the same, it writes nothing.
+     */
+    const fenced = (key: string, attempt: number, until: number | null) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const was = (yield* storage.fences).get(key);
+        const fence = Slots.raised(was, attempt, until);
+        const moved =
+          was === undefined || was.attempt !== fence.attempt || was.until !== fence.until;
+        if (moved && !Slots.liftable(fence.until, now)) yield* storage.fence(key, fence);
       });
 
     /**
@@ -122,13 +133,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
      */
     const released = (key: string, attempt: number, until: number | null) =>
       Effect.gen(function* () {
-        // A fence already past its time stops nothing: every acquire it would is stale for good.
-        const now = yield* Clock.currentTimeMillis;
-        const was = (yield* storage.fences).get(key);
-        const fence = Slots.raised(was, attempt, until);
-        const moved =
-          was === undefined || was.attempt !== fence.attempt || was.until !== fence.until;
-        if (moved && (fence.until === null || fence.until > now)) yield* storage.fence(key, fence);
+        yield* fenced(key, attempt, until);
         const last = (yield* storage.seen).get(key);
         if (
           last !== undefined &&
@@ -157,6 +162,8 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
             got.held.attempt === confirmed.attempt &&
             got.held.ceiling === confirmed.ceiling;
           if (got._tag !== "Acquired" && !replacing) return got;
+          // The lease replaced is its attempt's last: fenced as a release of it would be.
+          if (replacing) yield* fenced(got.held.key, got.held.attempt, untilOf(got.held));
           const lease = Slots.leaseOf(req);
           yield* storage.put(lease);
           yield* storage.see(req.key, { attempt: req.attempt, released: false, at: now });

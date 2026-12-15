@@ -38,12 +38,37 @@ const prng = (seed: number) => {
   };
 };
 
+type Kind = "acquire" | "release" | "reconcile";
+
 type Message =
   | { readonly at: number; readonly what: "acquire" | "release"; readonly attempt: number }
   | { readonly at: number; readonly what: "reconcile" };
 
-/** One case: `skew`, and the seed that draws its delays and rounds. What it breaks, as text. */
-export const run = (skew: number, seed: number) =>
+/** Every order messages that arrive at one instant may be taken in, by kind. */
+export const ORDERS: ReadonlyArray<ReadonlyArray<Kind>> = [
+  ["acquire", "release", "reconcile"],
+  ["acquire", "reconcile", "release"],
+  ["release", "acquire", "reconcile"],
+  ["release", "reconcile", "acquire"],
+  ["reconcile", "acquire", "release"],
+  ["reconcile", "release", "acquire"],
+];
+
+/** Every slots time here is past this, so the earliest is still after zero. */
+const BASE = 2 * HOUR;
+
+/**
+ * One case: `skew`, the seed that draws its delays and rounds, and the order in which messages
+ * arriving at one instant are taken. Besides those drawn, each attempt's acquire and a round
+ * arrive at the last instant the acquire is acceptable and the first it is not, and a round at the
+ * first instant each release may be forgotten: so every boundary is met at its instant, by every
+ * kind, in every order. What it breaks, as text.
+ */
+export const run = (
+  skew: number,
+  seed: number,
+  order: ReadonlyArray<Kind> = ORDERS[0] as Array<Kind>,
+) =>
   Effect.gen(function* () {
     const rand = prng(seed);
     const pick = <A>(xs: ReadonlyArray<A>): A => xs[Math.floor(rand() * xs.length)] as A;
@@ -54,13 +79,13 @@ export const run = (skew: number, seed: number) =>
       destroy: () => Effect.void,
     });
     const key = "job";
-    // Slots time 0: the runner accepts attempt 1, on its own clock; it releases it at `ends[1]`,
-    // accepts attempt 2 a moment after, and releases that at `ends[2]`.
+    // Slots time BASE: the runner accepts attempt 1, on its own clock; it releases it at
+    // `ends[1]`, accepts attempt 2 a moment after, and releases that at `ends[2]`.
     const ends = new Map<number, number>();
-    ends.set(1, pick([0, 1, Slots.ACQUIRE_WITHIN_MS, 5 * 60_000]));
+    ends.set(1, BASE + pick([0, 1, Slots.ACQUIRE_WITHIN_MS, 5 * 60_000]));
     ends.set(2, (ends.get(1) as number) + 2 + pick([0, 1, Slots.ACQUIRE_WITHIN_MS, 5 * 60_000]));
     const stamps = new Map([
-      [1, skew],
+      [1, BASE + skew],
       [2, skew + (ends.get(1) as number) + 1],
     ]);
     const messages: Array<Message> = [];
@@ -69,15 +94,21 @@ export const run = (skew: number, seed: number) =>
       const end = ends.get(attempt) as number;
       for (let i = Math.floor(rand() * 3); i >= 0; i--)
         messages.push({ at: sent - skew + pick(DELAYS), what: "acquire", attempt });
-      for (let i = Math.floor(rand() * 2); i >= 0; i--)
-        messages.push({ at: end + pick(DELAYS), what: "release", attempt });
+      for (let i = Math.floor(rand() * 2); i >= 0; i--) {
+        const at = end + pick(DELAYS);
+        messages.push({ at, what: "release", attempt });
+        messages.push({ at: at + Slots.SEEN_FOR_MS, what: "reconcile" });
+      }
+      // The acquire's last acceptable instant and the first after, met by an acquire and a round.
+      for (const at of [Slots.closesAt(sent) - 1, Slots.closesAt(sent)])
+        messages.push({ at, what: "acquire", attempt }, { at, what: "reconcile" });
     }
     for (let i = 0; i < 6; i++)
-      messages.push({ at: pick(DELAYS) + pick(DELAYS) + pick(DELAYS), what: "reconcile" });
-    // A message sent later may arrive first; the same time, in the order drawn.
-    messages.sort((a, b) => a.at - b.at);
+      messages.push({ at: BASE + pick(DELAYS) + pick(DELAYS) + pick(DELAYS), what: "reconcile" });
+    // A message sent later may arrive first; those at one instant, in `order`.
+    messages.sort((a, b) => a.at - b.at || order.indexOf(a.what) - order.indexOf(b.what));
     const wrong: Array<string> = [];
-    const label = `skew ${skew}, seed ${seed}`;
+    const label = `skew ${skew}, seed ${seed}, order ${order.join("/")}`;
     const released = new Set<number>();
     for (const m of messages) {
       yield* TestClock.setTime(m.at);

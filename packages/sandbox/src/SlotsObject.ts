@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as JobSlots from "./JobSlots.ts";
 import * as Slots from "./slots.ts";
+import { reached } from "./time.ts";
 
 /** How long after a round a lease it kept is asked about again: the cron's period. */
 export const RETRY_MS = JobSlots.RETRY_MS;
@@ -28,7 +29,7 @@ export const nextAlarm = (
   leases: Slots.Leases,
   seen: Slots.Seens,
   lastRound: number | null,
-  fences: Slots.Fences = new Map(),
+  fences: Slots.Fences,
 ): number | null => {
   let next: number | null = null;
   const at = (due: number) => {
@@ -36,7 +37,8 @@ export const nextAlarm = (
     if (next === null || when < next) next = when;
   };
   for (const l of leases.values()) at(l.expiresAt);
-  for (const [key, s] of seen) if (!leases.has(key)) at(s.at + Slots.SEEN_FOR_MS);
+  // Each at the instant its own rule first holds: a lease due, a key forgotten, a fence lifted.
+  for (const [key, s] of seen) if (!leases.has(key)) at(Slots.forgetAt(s));
   for (const f of fences.values()) if (f.until !== null) at(f.until);
   return next;
 };
@@ -96,9 +98,9 @@ export const serve = (
       const set = yield* alarm.get;
       if (want === null) {
         if (set !== null) yield* alarm.delete;
-      } else if (want > now) {
+      } else if (!reached(want, now)) {
         if (set !== want) yield* alarm.set(want);
-      } else if (set === null || set > now) yield* alarm.set(now);
+      } else if (set === null || !reached(set, now)) yield* alarm.set(now);
     });
     // Every transaction of the slots sets the alarm from what it leaves.
     const slots = yield* JobSlots.make(

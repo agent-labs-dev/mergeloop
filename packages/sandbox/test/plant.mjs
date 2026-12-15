@@ -173,7 +173,11 @@ const PLANTS = {
         '    until: (job) => (moving_(job).awaiting === "confirming" ? moving_(job).deadline : Infinity),',
         "    until: NEVER,",
       ],
-      ["src/runner.ts", "      return p.firstNotifyAt + NOTIFY_FOR_MS;", "      return Infinity;"],
+      [
+        "src/runner.ts",
+        'until: (job) => notifyEndsAt(job.phase as Extract<Phase, { _tag: "Notifying" }>),',
+        "until: NEVER,",
+      ],
     ],
   ],
   // The reviewer's five, from the third round, as they gave them.

@@ -12,6 +12,8 @@
 //    "stopped" and the lease is still as it was asked about.
 // Nothing else removes or replaces a lease: no expiry, no clock skew, no capacity, no purge.
 
+import { reached } from "./time.ts";
+
 /** The whole job, every phase: preparing 25 min, boot 5, run 42, publishing 20, rounded up. */
 export const JOB_CEILING_MS = 90 * 60_000;
 /** How long past its ceiling a lease waits before reconcile asks about it. */
@@ -98,6 +100,19 @@ export const ACQUIRE_WITHIN_MS = 60_000;
  */
 export const SEEN_FOR_MS = 10 * 60_000;
 
+/**
+ * When an acquire stamped `acceptedAt` may be granted, on the slots' clock, whose instants are
+ * whole milliseconds: from `opensAt` until `closesAt`, the first instant it never may again; within
+ * `ACQUIRE_WITHIN_MS` of its stamp either way, both ends included, whatever the stamp. Whatever
+ * else decides whether such an acquire could still come asks these, through `reached`.
+ */
+export const opensAt = (acceptedAt: number) => acceptedAt - ACQUIRE_WITHIN_MS;
+export const closesAt = (acceptedAt: number) => Math.floor(acceptedAt + ACQUIRE_WITHIN_MS) + 1;
+
+/** Whether an acquire stamped `acceptedAt` may be granted at `now`, on the slots' clock. */
+export const acceptable = (acceptedAt: number, now: number): boolean =>
+  reached(opensAt(acceptedAt), now) && !reached(closesAt(acceptedAt), now);
+
 /** A key's highest attempt seen, whether it was released, and when that last changed. */
 export interface Seen {
   readonly attempt: number;
@@ -108,12 +123,12 @@ export interface Seen {
 export type Seens = ReadonlyMap<string, Seen>;
 
 /**
- * A key's fence, raised as an attempt is released: no acquire of `attempt`, or of an earlier
- * attempt of the key, is granted while it stands. It stands until `until` on the slots' clock,
- * past which every such acquire is stale for good, its stamp then further than
- * `ACQUIRE_WITHIN_MS` behind; for ever when an attempt was released with no stamp. It is judged by
- * the acquire's own stamp against this clock alone, so no difference between the runner's clock
- * and this one, nor any delay of either message, lets a released attempt take a lease.
+ * A key's fence, raised as an attempt is released or its lease replaced: no acquire of `attempt`,
+ * or of an earlier attempt of the key, is granted while it stands. It stands until `until`, the
+ * `closesAt` of the latest stamp it was raised for, from which no such acquire is ever acceptable;
+ * for ever when an attempt was released with no stamp. It is judged by the acquire's own stamp
+ * against this clock alone, so no difference between the runner's clock and this one, nor any
+ * delay of either message, lets a released attempt take a lease.
  */
 export interface Fence {
   readonly attempt: number;
@@ -122,10 +137,14 @@ export interface Fence {
 
 export type Fences = ReadonlyMap<string, Fence>;
 
-/** Past this, on the slots' clock, an acquire stamped `acceptedAt` is never granted. */
-export const fenceOf = (acceptedAt: number) => acceptedAt + ACQUIRE_WITHIN_MS;
+/** From this, on the slots' clock, an acquire stamped `acceptedAt` is never granted. */
+export const fenceOf = closesAt;
 
-/** `fence` raised for a release of `attempt`, whose acquires are all stale past `until`. */
+/** Whether a fence ending at `until` may be lifted at `now`: no acquire it stops can come again. */
+export const liftable = (until: number | null, now: number): boolean =>
+  until !== null && reached(until, now);
+
+/** `fence` raised for `attempt`, whose acquires are never acceptable from `until`. */
 export const raised = (fence: Fence | undefined, attempt: number, until: number | null): Fence =>
   fence === undefined
     ? { attempt, until }
@@ -134,9 +153,9 @@ export const raised = (fence: Fence | undefined, attempt: number, until: number 
         until: fence.until === null || until === null ? null : Math.max(fence.until, until),
       };
 
-/** The keys whose fence may be lifted: past its `until`, every acquire it stops is stale. */
+/** The keys whose fence may be lifted: from its `until`, no acquire it stops is acceptable. */
 export const lifted = (fences: Fences, now: number): Array<string> =>
-  [...fences.entries()].filter(([, f]) => f.until !== null && f.until <= now).map(([key]) => key);
+  [...fences.entries()].filter(([, f]) => liftable(f.until, now)).map(([key]) => key);
 
 export const acquire = (
   leases: Leases,
@@ -147,7 +166,7 @@ export const acquire = (
   fence?: Fence,
 ): Acquired => {
   // Either way: nothing ties the runner's clock to this one.
-  if (Math.abs(now - req.acceptedAt) > ACQUIRE_WITHIN_MS) return { _tag: "Stale" };
+  if (!acceptable(req.acceptedAt, now)) return { _tag: "Stale" };
   // Released: whatever its stamp, and whenever it comes.
   if (fence !== undefined && req.attempt <= fence.attempt) return { _tag: "Superseded" };
   const held = leases.get(req.key);
@@ -166,16 +185,22 @@ export const acquire = (
   return { _tag: "Acquired", lease: leaseOf(req) };
 };
 
+/** When a key's highest attempt may be forgotten, once no lease holds it. */
+export const forgetAt = (s: Seen) => s.at + SEEN_FOR_MS;
+
 /** The keys whose highest attempt may be forgotten: no lease holds them, and `SEEN_FOR_MS` passed. */
 export const forgotten = (seen: Seens, leases: Leases, now: number): Array<string> =>
   [...seen.entries()]
-    .filter(([key, s]) => !leases.has(key) && s.at + SEEN_FOR_MS <= now)
+    .filter(([key, s]) => !leases.has(key) && reached(forgetAt(s), now))
     .map(([key]) => key);
+
+/** Whether reconcile asks about `lease` at `now`: from its expiry. */
+export const isDue = (lease: Lease, now: number): boolean => reached(lease.expiresAt, now);
 
 /** The leases reconcile asks about at `now`: past their expiry, the oldest first. */
 export const due = (leases: Leases, now: number): Array<Lease> =>
   [...leases.values()]
-    .filter((l) => l.expiresAt <= now)
+    .filter((l) => isDue(l, now))
     .sort((a, b) => a.expiresAt - b.expiresAt || (a.key < b.key ? -1 : 1));
 
 /** What a runner said when asked about its lease. */

@@ -312,7 +312,7 @@ describe("a forwarded call", () => {
               messagesUsage(
                 reserve("messages", grant, JSON.parse(r.body) as Json, text(r.body).length).writes,
                 start,
-                (usage as { usage: Json }).usage,
+                [(usage as { usage: Json }).usage],
               ),
             )
           : settle(grant, responsesUsage((usage as { response: { usage: Json } }).response.usage)),
@@ -1253,8 +1253,8 @@ describe("named mutants of review 6 (H7, H9, H10.2, H14, H17, H18)", () => {
     expect(claude.body.includes('"ttl"')).toBe(false);
     const { ended } = await drain(await handle(proxy, request(claude)));
     const grant = { provider: "anthropic" as const, model: "claude-opus-5-5", credential: key };
-    const short = settle(grant, messagesUsage("short", start, delta));
-    const long = settle(grant, messagesUsage("long", start, delta));
+    const short = settle(grant, messagesUsage("short", start, [delta]));
+    const long = settle(grant, messagesUsage("long", start, [delta]));
     expect(long).toBeGreaterThan(short);
     expect([ended, memory.spent]).toEqual(["close", short]);
   });

@@ -17,7 +17,7 @@ import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
 import { accessSync, constants, readdirSync, readFileSync, statSync } from "node:fs";
 import { constants as os } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 import * as Option from "effect/Option";
 
 /** The longest a stopped group is waited for. */
@@ -49,11 +49,28 @@ export interface Exit {
  * an exit of 129 from SIGHUP: Perl's `$?` is the wait status itself. `/usr/bin/perl` is Debian's
  * `perl-base`, which Debian marks essential, as `/bin/sh` is, and macOS ships it. Stdin is the
  * holder's own, untouched until the command has it. Written: `x <status>` for an exit, `s <signal>`
- * for a death by a signal. A command it cannot run exits 127, as a shell's does.
+ * for a death by a signal. A command it cannot run exits 127, as a shell's does: one whose
+ * arguments and environment are past what `execve` takes among them.
+ *
+ * The holder runs with an empty environment, so nothing of the command's (its locale, `PERL5LIB`,
+ * `PERL5OPT`, `PERLIO`) reaches Perl: it writes nothing, reads no file of the caller's, and keeps
+ * its descriptors as they are. The command's environment comes on the pipe, read before anything
+ * else, and is the command's alone: its length in bytes in decimal and a newline, then each
+ * `NAME=VALUE` and a NUL. The holder's arguments hold no more than the command's own. A pipe
+ * closed before all of it is read, its length line unended among them, runs nothing: the holder
+ * exits 125. Two entries that name one
+ * variable once split at their first `=`, as `A` and `A=B`, reach the command as one, the later.
  */
-const HOLDER = [
+export const HOLDER = [
   // Opened close-on-exec, as Perl opens every descriptor past `$^F`, 2: the command has none of it.
   'open(my $s, "+<&=", 3) or exit 125;',
+  'my ($n, $c, $e) = ("", "", "");',
+  'while (sysread($s, $c, 1) == 1 && $c ne "\n") { $n .= $c }',
+  // The length counts only once its newline is read: a pipe closed after the digits ran nothing.
+  'exit 125 unless $c eq "\n" && $n =~ /^\\d+$/;',
+  "while (length($e) < $n) { sysread($s, $e, $n - length($e), length($e)) or exit 125 }",
+  // Each entry is split at its first `=`, as the C library reads `NAME=VALUE`.
+  "%ENV = map { split /=/, $_, 2 } split /\\0/, $e;",
   "my $p = fork; exit 125 unless defined $p;",
   "if ($p == 0) { exec { $ARGV[0] } @ARGV; exit 127 }",
   'open(STDIN, "<", "/dev/null"); open(STDOUT, ">", "/dev/null"); open(STDERR, ">", "/dev/null");',
@@ -122,6 +139,29 @@ const refusal = (file: string, code: "ENOENT" | "EACCES") =>
 export const signalName = (n: number): NodeJS.Signals =>
   (Object.entries(os.signals).find(([, v]) => v === n)?.[0] ?? `SIG${n}`) as NodeJS.Signals;
 
+/**
+ * The command's environment as the holder reads it: its length in bytes, a newline, then each
+ * `NAME=VALUE` and a NUL, each in UTF-8, as Node's spawn writes an environment. A name or value
+ * with a NUL is refused as Node's spawn refuses it: no entry may be cut short.
+ */
+export const environmentOf = (env: Readonly<Record<string, string>>): Buffer => {
+  const entries: Array<Buffer> = [];
+  for (const [name, value] of Object.entries(env)) {
+    for (const [what, text] of [
+      [`options.env['${name}']`, value],
+      ["options.env", name],
+    ] as const)
+      if (text.includes("\0"))
+        throw Object.assign(
+          new TypeError(`The property '${what}' must be a string without null bytes.`),
+          { code: "ERR_INVALID_ARG_VALUE" },
+        );
+    entries.push(Buffer.from(`${name}=${value}\0`, "utf8"));
+  }
+  const body = Buffer.concat(entries);
+  return Buffer.concat([Buffer.from(`${body.length}\n`), body]);
+};
+
 /** What the holder wrote: `x <status>`, an exit, or `s <signal>`, a death by that signal. */
 export const exitOf = (said: string): Exit | undefined => {
   const line = /^([xs]) (\d+)\n/.exec(said);
@@ -150,12 +190,14 @@ export const spawn = (
 } => {
   const lookup = which(file, o.env.PATH, o.cwd);
   if ("refused" in lookup) throw refusal(file, lookup.refused);
+  const environment = environmentOf(o.env);
   const child = nodeSpawn("/usr/bin/perl", ["-e", HOLDER, "--", lookup.found, ...args], {
     cwd: o.cwd,
-    env: { ...o.env },
+    env: {},
     detached: true,
     stdio: [o.stdin, "pipe", "pipe", "pipe"],
   });
+  (child.stdio[3] as Writable | null)?.write(environment);
   let reaped: () => void = () => {};
   const proof: Proof = { open: true, closed: new Promise<void>((done) => (reaped = done)) };
   let said: Exit | undefined;

@@ -14,6 +14,7 @@ import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
 import * as R from "../../src/runner.ts";
+import { requestOf } from "../support/request.ts";
 import type { World } from "./Runner.ts";
 import Stack from "./stack.ts";
 
@@ -26,18 +27,8 @@ afterAll(destroy(Stack));
 
 const sleep = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout(r, ms)));
 
-const request = (more: Partial<J.Request> = {}): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "review",
-  agent: true,
-  publishMode: "move",
-  ...more,
-});
+const request = (more: Partial<J.Request> = {}): J.Request =>
+  requestOf(more.task ?? "review", more);
 const first = { attempt: 1, run: 1 };
 
 /** The test runner `name`: its calls, which fail on anything but a 200, and its upload. */

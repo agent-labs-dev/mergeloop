@@ -242,7 +242,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
       const rows = yield* Effect.provide(Rows.make, context);
 
       return {
-        start: (request) => timed(runner.start(request)),
+        start: (request) => timed(Effect.orDie(runner.start(request))),
         status: () => timed(runner.status),
         job: () => timed(runner.job),
         cancel: (digest) => timed(runner.cancel(digest)),

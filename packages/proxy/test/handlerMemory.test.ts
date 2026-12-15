@@ -1,17 +1,16 @@
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { nodeOk } from "./child.ts";
 
-it("keeps only the counted encoding while a body waits for admission", () => {
-  const out = execFileSync(
-    process.execPath,
+it("keeps only the counted encoding while a body waits for admission", async ({ signal }) => {
+  const out = await nodeOk(
     [
       "--expose-gc",
       "--experimental-transform-types",
       "--no-warnings",
       fileURLToPath(new URL("./heap/handlerWaiting.ts", import.meta.url)),
     ],
-    { encoding: "utf8", timeout: 30_000 },
+    { signal },
   );
   const measured = JSON.parse(out.trim()) as {
     sleeps: number;

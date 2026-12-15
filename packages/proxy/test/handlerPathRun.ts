@@ -83,7 +83,10 @@ export type Gate = (
 ) => Promise<void> | undefined;
 
 export interface Options {
-  /** A body of about 7 MiB, made only as the handler reads it, so the run keeps none of it. */
+  /**
+   * A body of `BIG` bytes and some, made only as the handler reads it, so the run keeps none of
+   * it: one copy more than is counted is three times the room a measurement leaves the runtime.
+   */
   readonly big?: boolean;
   readonly gate?: Gate;
   /** The trigger's microtask loop: off when a run is paused to measure it. */
@@ -91,6 +94,20 @@ export interface Options {
 }
 
 /** A body for `model` as large as `big` says: made anew each time, kept by no one. */
+/** The large body's text, in bytes: three times a measurement's room for the runtime (1 MiB). */
+export const BIG = 3 * 1024 * 1024;
+
+/** Each large body's length, by model: worked out once, as making one is most of a run. */
+const lengths = new Map<string, number>();
+const lengthOf = (model: string) => {
+  let n = lengths.get(model);
+  if (n === undefined) {
+    n = made(model, true).length;
+    lengths.set(model, n);
+  }
+  return n;
+};
+
 const made = (model: string, big: boolean): Uint8Array =>
   big
     ? text(
@@ -98,7 +115,7 @@ const made = (model: string, big: boolean): Uint8Array =>
           model,
           max_tokens: 1024,
           stream: true,
-          messages: [{ role: "user", content: "x".repeat(7 * 1024 * 1024) }],
+          messages: [{ role: "user", content: "x".repeat(BIG) }],
           thinking: { type: "adaptive" },
           output_config: { effort: "high" },
         }),
@@ -243,9 +260,7 @@ export const run = async (
   })();
   const model = path === "a body refused" ? "claude-other-model" : MODEL;
   const big = options.big === true;
-  const length = big
-    ? made(model, true).length
-    : (path === "a body refused" ? bodyOf(model) : BODY).length;
+  const length = big ? lengthOf(model) : (path === "a body refused" ? bodyOf(model) : BODY).length;
   // The upload, made as it is first read: this run keeps none of it.
   let pulled = false;
   const upload = new ReadableStream<Uint8Array>(

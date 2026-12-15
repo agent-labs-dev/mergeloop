@@ -1,9 +1,11 @@
-import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { node } from "./child.ts";
 
-it("the documented answer recorder command loads its dependencies on Node 24", () => {
+it("the documented answer recorder command loads its dependencies on Node 24", async ({
+  signal,
+}) => {
   const entry = new URL("../record/answers.ts", import.meta.url);
   const source = readFileSync(entry, "utf8");
   const command = source.match(/PATH=<dir>:\$PATH node ([^\n]+)/)?.[1];
@@ -23,8 +25,7 @@ it("the documented answer recorder command loads its dependencies on Node 24", (
       }
     });
   `;
-  const result = spawnSync(
-    process.execPath,
+  const result = await node(
     [
       "--import",
       `data:text/javascript,${encodeURIComponent(hook)}`,
@@ -33,11 +34,9 @@ it("the documented answer recorder command loads its dependencies on Node 24", (
     {
       cwd: fileURLToPath(new URL("..", import.meta.url)),
       env: { ...process.env, NODE_OPTIONS: "" },
-      encoding: "utf8",
-      timeout: 10_000,
+      signal,
     },
   );
-  expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
 });
 
@@ -60,7 +59,7 @@ describe("every command the package documents runs on Node 24", () => {
       .trim()
       .split(/\s+/);
   };
-  const loaded = (cwd: string, entry: string, argv: Array<string>) => {
+  const loaded = (cwd: string, entry: string, argv: Array<string>, signal: AbortSignal) => {
     const href = new URL(`file://${entry}`).href;
     const hook = `
       import { registerHooks } from "node:module";
@@ -72,11 +71,11 @@ describe("every command the package documents runs on Node 24", () => {
         }
       });
     `;
-    return spawnSync(
-      process.execPath,
-      ["--import", `data:text/javascript,${encodeURIComponent(hook)}`, ...argv],
-      { cwd, env: { ...process.env, NODE_OPTIONS: "" }, encoding: "utf8", timeout: 10_000 },
-    );
+    return node(["--import", `data:text/javascript,${encodeURIComponent(hook)}`, ...argv], {
+      cwd,
+      env: { ...process.env, NODE_OPTIONS: "" },
+      signal,
+    });
   };
 
   for (const [file, lead] of [
@@ -84,27 +83,28 @@ describe("every command the package documents runs on Node 24", () => {
     ["record/record.ts", /PATH=<dir>:\$PATH node /],
     ["record/derive.ts", /^\/\/\s+node record\/derive\.ts/],
   ] as const)
-    it(`${file}: its import graph loads as documented`, () => {
+    it(`${file}: its import graph loads as documented`, async ({ signal }) => {
       const argv = documented(file, lead);
       expect(argv.at(-1)).toBe(file);
-      const r = loaded(root, `${root}${file}`, argv);
-      expect([r.error, r.status, r.stderr]).toEqual([undefined, 0, ""]);
+      const r = await loaded(root, `${root}${file}`, argv, signal);
+      expect([r.status, r.stderr]).toEqual([0, ""]);
     });
 
-  it("test/heap/measure.ts: runs as documented, in its own directory, and prints its measure", () => {
+  it("test/heap/measure.ts: runs as documented, in its own directory, and prints its measure", async ({
+    signal,
+  }) => {
     const argv = documented("test/heap/measure.ts", /`node --expose-gc/);
     expect(argv.slice(0, 3)).toEqual([
       "--expose-gc",
       "--experimental-transform-types",
       "measure.ts",
     ]);
-    const r = spawnSync(process.execPath, [...argv.slice(0, 3), "channels", "4", "64"], {
+    const r = await node([...argv.slice(0, 3), "channels", "4", "64"], {
       cwd: `${root}test/heap`,
       env: { ...process.env, NODE_OPTIONS: "" },
-      encoding: "utf8",
-      timeout: 10_000,
+      signal,
     });
-    expect([r.error, r.status]).toEqual([undefined, 0]);
+    expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout.trim().split("\n").at(-1) ?? "")).toMatchObject({
       kind: "channels",
     });

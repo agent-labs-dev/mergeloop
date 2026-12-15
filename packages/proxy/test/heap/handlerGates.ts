@@ -1,5 +1,5 @@
 // Run by `sweeps/handlerGates.test.ts` in a fresh process with --expose-gc, one path per run (its
-// one argument, one of `PATHS`): a call with a body of about 7 MiB down that path, paused at each
+// one argument, one of `PATHS`): a call with a large body (`BIG`) down that path, paused at each
 // of its awaits in turn (every port call, `handlerPathRun.ts`), its heap collected there, and what
 // it retains (ArrayBuffers and the V8 heap) compared with what `Bodies` counts for it. Prints
 // `{ path, gates: [{ at, name, counted, retained }], held: [the Held methods reached] }`.

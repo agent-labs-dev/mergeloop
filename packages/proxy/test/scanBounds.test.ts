@@ -1,7 +1,6 @@
 // What one stream's scan keeps (its windows and at most `MAX_CHANNELS` channels), and the edges of
 // what each window reads: (a) the raw text, (b) the string values, (c) those read as JSON text,
 // (d) one channel per kind of event and path.
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Json } from "../src/json.ts";
@@ -14,6 +13,7 @@ import {
   SecretScan,
   utf8Length,
 } from "../src/scan.ts";
+import { nodeOk } from "./child.ts";
 
 const KEY = "sk-ant-api03-PLANTED0bounds0Q7vX2mN9pL4kR8tY6wE1z";
 const P1 = KEY.slice(0, 20);
@@ -249,12 +249,13 @@ describe("named mutants of review 10 (S1-S3, S5, S6b, L3)", () => {
     expect(scan.holds(`data: ${JSON.stringify(data)}\n\n`, data.type, data)).toBe(true);
   });
 
-  it("holds no long value alive once its tail is kept: tails are copies (S5)", () => {
+  it("holds no long value alive once its tail is kept: tails are copies (S5)", async ({
+    signal,
+  }) => {
     const script = fileURLToPath(new URL("./heap/flat.ts", import.meta.url));
-    const out = execFileSync(
-      process.execPath,
+    const out = await nodeOk(
       ["--expose-gc", "--experimental-transform-types", "--no-warnings", script],
-      { encoding: "utf8" },
+      { signal },
     );
     const { held, channels } = JSON.parse(out) as { held: number; channels: number };
     // Forty values of half a million characters: kept whole, they would hold 20 MB or more.

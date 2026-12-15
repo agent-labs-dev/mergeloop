@@ -3,11 +3,11 @@
 // (`heap/handlerGates.ts`), paused at each of its awaits in turn, its heap collected there. The
 // awaits are the path's own port calls, found by running it; the last tests fail if a method of
 // `Held`, or a port of the record, is reached by no path.
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { Held } from "../../src/handler.ts";
 import { memoryRecord } from "../../src/job.ts";
+import { nodeOk } from "../child.ts";
 import { PATHS } from "../handlerPathRun.ts";
 
 /** Room for the runtime's own buffers: a second copy of a 7 MiB body is far past it. */
@@ -31,9 +31,8 @@ const measured: Array<Measured> = [];
 
 describe("a call retains no more of its request than is counted, at every await of every path", () => {
   for (const path of PATHS)
-    it(path, () => {
-      const out = execFileSync(
-        process.execPath,
+    it(path, async ({ signal }) => {
+      const out = await nodeOk(
         [
           "--expose-gc",
           "--experimental-transform-types",
@@ -41,7 +40,7 @@ describe("a call retains no more of its request than is counted, at every await 
           fileURLToPath(new URL("../heap/handlerGates.ts", import.meta.url)),
           path,
         ],
-        { encoding: "utf8", timeout: 300_000, maxBuffer: 64 * 1024 * 1024 },
+        { signal },
       );
       const m = JSON.parse(out.trim().split("\n").at(-1) ?? "") as Measured;
       measured.push(m);
@@ -59,7 +58,7 @@ describe("a call retains no more of its request than is counted, at every await 
       console.log(JSON.stringify({ path, awaits: m.names.length, measured: m.gates.length }));
       const untouched = m.gates.filter((g) => g.trigger === "none").map((g) => g.name);
       expect(untouched.slice(0, m.names.length)).toEqual(m.names);
-    }, 300_000);
+    });
 
   it("visits every path, and every method of `Held`", () => {
     expect(measured.map((m) => m.path)).toEqual([...PATHS]);

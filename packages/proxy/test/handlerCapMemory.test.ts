@@ -1,11 +1,10 @@
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { nodeOk } from "./child.ts";
 
 for (const stage of ["cap recording", "ticket withdrawal"])
-  it(`counts retained request memory during ${stage}`, () => {
-    const out = execFileSync(
-      process.execPath,
+  it(`counts retained request memory during ${stage}`, async ({ signal }) => {
+    const out = await nodeOk(
       [
         "--expose-gc",
         "--experimental-transform-types",
@@ -13,7 +12,7 @@ for (const stage of ["cap recording", "ticket withdrawal"])
         fileURLToPath(new URL("./heap/capMemory.ts", import.meta.url)),
         stage,
       ],
-      { encoding: "utf8", timeout: 30_000 },
+      { signal },
     );
     const m = JSON.parse(out.trim()) as {
       stage: string;

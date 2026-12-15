@@ -7,7 +7,7 @@
 // and the data the CLI decodes from it. Rolling windows, each as long as the longest form of a
 // secret (`secretForms`: as is, URL-encoded, hex, base64), keeping one character fewer, in any
 // letter case, run over the whole stream:
-// - (a) the raw text written, across event boundaries;
+// - (a) the raw text written, across event boundaries, as it is and with JSON escapes undone;
 // - (b) every string value of every event, in arrival order; a kind's name (a value named `type`)
 //   and an id (named `id`, or ending in `_id`) are left to (a);
 // - (c) those values read as JSON text with escapes undone, an escape left open at one value's end
@@ -24,7 +24,7 @@
 // twice; a channel's fragments once `MAX_CHANNELS` others have been used since (its tail is let
 // go).
 //
-// Memory per stream: three windows; at most `MAX_CHANNELS` channels, each two windows and a name
+// Memory per stream: four windows; at most `MAX_CHANNELS` channels, each two windows and a name
 // of at most `MAX_CHANNEL_NAME` characters; and the one event being read (`MAX_LINE`, `relay.ts`).
 // Every tail is copied flat, so none keeps its whole input alive.
 
@@ -185,6 +185,7 @@ export class SecretScan {
   /** The longest listed form of any secret. */
   readonly width: number;
   private readonly raw = new Window();
+  private readonly rawJson = new JsonText();
   private readonly strings = new Window();
   private readonly json = new JsonText();
   private readonly channels = new Map<string, Channel>();
@@ -207,6 +208,7 @@ export class SecretScan {
     const { forms, width } = this;
     if (forms.length === 0) return false;
     if (this.raw.completes(forms, width, raw)) return true;
+    if (this.rawJson.completes(forms, width, raw)) return true;
     return stringsOf(data, [], (s, path) => {
       // Nothing is kept for an empty value: it completes nothing.
       if (s === "" || leftToRaw(path.at(-1))) return false;

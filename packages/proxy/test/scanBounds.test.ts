@@ -1,6 +1,8 @@
 // What one stream's scan keeps (its windows and at most `MAX_CHANNELS` channels), and the edges of
 // what each window reads: (a) the raw text, (b) the string values, (c) those read as JSON text,
 // (d) one channel per kind of event and path.
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { Json } from "../src/json.ts";
 import { holdsSecret } from "../src/reduce.ts";
@@ -212,5 +214,51 @@ describe("named mutants of review 6 (S14, S5, S6, S8, S9)", () => {
     expect(tool(`${KEY.slice(0, 12)}\\${KEY.slice(12)}`)).toBe(false);
     // A secret after an escape broken off: the next escape is read afresh.
     expect(tool(`\\u00${uEsc(KEY)}`)).toBe(true);
+  });
+});
+
+describe("named mutants of review 10 (S1-S3, S5, S6b, L3)", () => {
+  it("keeps its stated bounds (S1-S3)", () => {
+    expect([MAX_CHANNELS, MAX_CHANNEL_NAME, KNOWN_SECRETS]).toEqual([256, 512, 64]);
+  });
+
+  it("reads an escape it knows as that character: a written tab is a tab, never a backslash and a letter (S6b)", () => {
+    // Honest text holding a quote and then a control character is written `\"` and `\t` (or `\b`,
+    // `\f`, `\n`, `\r`); read with escapes undone it is the quote and the character again, not a
+    // credential spelled with a backslash and that letter.
+    for (const [letter, char] of [
+      ["t", "\t"],
+      ["b", "\b"],
+      ["f", "\f"],
+      ["n", "\n"],
+      ["r", "\r"],
+    ]) {
+      const scan = new SecretScan([`x"\\${letter}est_secret_1234`]);
+      const data = { v: `x"${char}est_secret_1234` };
+      expect([letter, scan.holds(`data: ${JSON.stringify(data)}\n\n`, "k", data)]).toEqual([
+        letter,
+        false,
+      ]);
+    }
+  });
+
+  it("reads what is written with JSON escapes undone too, so an id holding a quote or a backslash is caught whole (L3)", () => {
+    const secret = 'sk-ant-a"b\\c-123456789012345678901234';
+    const scan = new SecretScan([secret]);
+    const data = { type: "response.output_item.added", item: { id: secret } };
+    expect(scan.holds(`data: ${JSON.stringify(data)}\n\n`, data.type, data)).toBe(true);
+  });
+
+  it("holds no long value alive once its tail is kept: tails are copies (S5)", () => {
+    const script = fileURLToPath(new URL("./heap/flat.ts", import.meta.url));
+    const out = execFileSync(
+      process.execPath,
+      ["--expose-gc", "--experimental-transform-types", "--no-warnings", script],
+      { encoding: "utf8" },
+    );
+    const { held, channels } = JSON.parse(out) as { held: number; channels: number };
+    // Forty values of half a million characters: kept whole, they would hold 20 MB or more.
+    expect(channels).toBe(40);
+    expect(held).toBeLessThan(2 * 1024 * 1024);
   });
 });

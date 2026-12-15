@@ -2,6 +2,7 @@ export * from "./bodies.ts";
 export * from "./check.ts";
 export * from "./deny.ts";
 export * from "./grant.ts";
+export * from "./handler.ts";
 export * from "./job.ts";
 export * from "./json.ts";
 export * from "./meter.ts";

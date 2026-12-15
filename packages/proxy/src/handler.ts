@@ -44,11 +44,15 @@
 // or not it is being read, unless a settle at nothing was asked for it. A call is never sent at or
 // after its lease.
 //
-// Memory: `Bodies` counts one copy of each body, its stated length, against the job's bound and the
-// isolate's (`bodies.ts`). The bytes read are let go once decided, and their encoding, never longer,
-// is held until the upstream call has taken it, before the answer is relayed. A body is parsed and
-// decided in one synchronous step, so the second copy and its parse tree live only within that
-// step, and at most one such step runs in an isolate at a time.
+// Memory: at every await of a call, what it retains of its request is at most what `Bodies`
+// counts for it (`bodies.ts`, against the job's bound and the isolate's). Its copies:
+// - each chunk of the upload, copied into the bytes read and let go at once;
+// - the bytes read, counted at the stated length, alive only in `prepare`;
+// - their text, parse tree and decision, made and let go in one synchronous step there, so at most
+//   one runs in an isolate at a time;
+// - the encoding that is sent, never longer: counted, its room cut to its length, until the
+//   upstream call has taken it; then let go with its room, before the answer is relayed.
+// `sweeps/handlerMemory.test.ts` measures each place a call waits.
 //
 // Every write to the record is awaited and handed to `waitUntil`, the platform's own keeping past
 // the response (the Worker's `ctx.waitUntil`), the deadline's cut and its second ask with it: none
@@ -60,11 +64,11 @@
 // `clockContract.test.ts` checks on both at its boundaries.
 
 import type { Bodies, Hold } from "./bodies.ts";
-import type { Api, Credential, Provider, Upstreams } from "./grant.ts";
+import type { Api, Credential, Grant, Provider, Upstreams } from "./grant.ts";
 import { type Access, type Admission, CAPS, type JobRecord, live, type ProxyEvent } from "./job.ts";
 import { type Reservation, reserve } from "./meter.ts";
 import { asked, type Call, type Ledger, type Outcome, relay } from "./relay.ts";
-import { type Decided, decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
+import { decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
 import type { Shapes } from "./shape.ts";
 
 /** A request decided to go: only what is sent, and its reservation. */
@@ -684,21 +688,20 @@ interface Forwarding {
   readonly bodyMs: number;
 }
 
-/** The call from its body to the provider's answer, everything it takes owned by `held`. */
-const forward = async (
+/**
+ * The body: its turn waited for until `deadline`, then read in time, held as counted for the job
+ * and the isolate, and decided in one synchronous step. The bytes read, their text and their parse
+ * live only in this function, which awaits nothing after the read: what it returns is the encoding
+ * that is sent, with its room cut to its length, or the answer when it is not sent.
+ */
+const prepare = async (
   held: Held,
-  access: Access,
-  credential: Credential,
   length: number,
+  deadline: AbortSignal,
+  grant: Grant,
   a: Forwarding,
-): Promise<Response> => {
+): Promise<Prepared | Response> => {
   const { api, time } = a;
-  const grant = { provider: access.provider, model: access.model, credential };
-  // The job's deadline, as the latest read of its access says it: the first read's for the body and
-  // the wait for room; once admitted, the earlier of the last read's and the call's lease.
-  let deadline = after(time, access.deadline - time.now());
-  // The body: its turn waited for until the deadline, then read in time; held as counted, for the
-  // job and the isolate; decided in one step, then only its encoding kept.
   const hold = await held.room(length, deadline);
   if (hold === undefined) return await held.leave(a.over());
   const reading = AbortSignal.any([deadline, after(time, a.bodyMs)]);
@@ -713,33 +716,47 @@ const forward = async (
           : answer(api, 400, "invalid_request_error", "a body not of its stated length"),
     );
   }
-  // Decided in one synchronous step: one body is parsed at a time in an isolate, by construction.
-  let prepared: Prepared | Exclude<Decided, { readonly _tag: "Forward" }> | undefined = (() => {
-    const d = decide({ ...a.blank, body: raw }, grant, a.shapes, a.upstreams);
-    if (d._tag !== "Forward") return d;
-    const r = reserve(d.api, grant, d.value, d.body.length);
-    // Only what is sent is kept: the parsed value and the bytes read are let go here.
-    return {
-      _tag: "Prepared" as const,
-      api: d.api,
-      url: d.url,
-      headers: d.headers,
-      body: d.body,
-      reservation: r,
-    };
-  })();
-  if (prepared._tag !== "Prepared") {
-    held.let();
+  const d = decide({ ...a.blank, body: raw }, grant, a.shapes, a.upstreams);
+  if (d._tag !== "Forward") {
     // Refused: the one route answered here, the hello, was answered by `handle` before its body.
-    return await held.refused(prepared as Refused);
+    // Its room is kept while the refusal is recorded, as the bytes read are still alive.
+    const refused = await held.refused(d as Refused);
+    held.let();
+    return refused;
   }
   // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer where
   // their offered search was taken out. One longer than what was read is no CLI's, and is not sent.
-  if (prepared.body.length > length) {
+  if (d.body.length > length) {
     held.let();
     return answer(api, 400, "invalid_request_error", "a body that encodes longer than it was sent");
   }
-  held.let(length - prepared.body.length);
+  held.let(length - d.body.length);
+  return {
+    _tag: "Prepared",
+    api: d.api,
+    url: d.url,
+    headers: d.headers,
+    body: d.body,
+    reservation: reserve(d.api, grant, d.value, d.body.length),
+  };
+};
+
+/** The call from its body to the provider's answer, everything it takes owned by `held`. */
+const forward = async (
+  held: Held,
+  access: Access,
+  credential: Credential,
+  length: number,
+  a: Forwarding,
+): Promise<Response> => {
+  const { api, time } = a;
+  const grant = { provider: access.provider, model: access.model, credential };
+  // The job's deadline, as the latest read of its access says it: the first read's for the body and
+  // the wait for room; once admitted, the earlier of the last read's and the call's lease.
+  let deadline = after(time, access.deadline - time.now());
+  // The body, read and decided (`prepare`): from here only its encoding is kept, counted.
+  let prepared: Prepared | undefined | Response = await prepare(held, length, deadline, grant, a);
+  if (prepared instanceof Response) return prepared;
   const { api: sent, url: to, headers: upstreamHeaders, reservation } = prepared;
   let body: Uint8Array | undefined = prepared.body;
   prepared = undefined;

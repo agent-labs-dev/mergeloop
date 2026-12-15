@@ -10,21 +10,27 @@
 //   value it parsed, re-encoded; or, for data that is no JSON (a trailing `[DONE]`), the text as
 //   it is, split on its line feeds, so no line of it can be a field of its own. Data that is JSON
 //   the strict reader (`json.ts`) refuses (a key twice, too deep, an inexact number, a lone
-//   surrogate) is relayed as it came, and scanned as it is read by `JSON.parse`; but an event that
-//   decides the money (its usage, its end, an error frame) is cut if the strict reader refuses it,
-//   as its reading decides what the call costs. An error frame is
-//   written here (`reduce.ts`), after what was sent, and ends the stream. Before an event is
+//   surrogate) is relayed as it came, and scanned as `JSON.parse` reads it. The `event:` line
+//   written is the event's own name, else its data's `type` where that is not empty and holds no
+//   line break, else none: a standard reader reads back the event this proxy read. An error frame
+//   is written here (`reduce.ts`), after what was sent, and ends the stream. Before an event is
 //   written, `scan.ts` checks that it does not complete a credential or token in what the CLI
 //   will read: a second line, whose limits it states;
 // - any other answer is the provider's error, written here, and settled at nothing.
 //
 // Only the few events about money are read: `message_start` (its input usage), `message_delta`
 // (usage, held) and `message_stop` (settled); `response.completed` and `response.incomplete`
-// (usage, held and settled); and the error frames (`ERRORS`). An event is one of these when its
-// `event:` name or its data's `type` says so: the CLIs read the one or the other.
+// (usage, held and settled); and the error frames (`ERRORS`). An event is about money (`MONEY`)
+// when its `event:` name or its data's `type` says so, as the CLIs read the one or the other. It
+// is then that one kind only if the strict reader takes its data as an object whose `type` is the
+// kind and its name, where it has one, is the same; any other is cut, as its reading decides what
+// the call costs, and the reservation spent is never less than any reading would charge. A
+// stream has one `message_start`: a second could name less input, and is cut too.
 //
 // One bound, in bytes as received (`MAX_LINE`): an event, every line of it and its line feeds; a
-// line not yet ended; and the events held for the usage, together.
+// line not yet ended; and the events held for the usage, together. The smallest event held is 7
+// bytes, so at most `MAX_LINE / 7` are held; what is held or written is text, joined once when it
+// goes. No walk over an event's data recurses (`scan.ts`), so no depth of it reaches the stack.
 //
 // The usage is held: Messages' `message_delta` events, cumulative, are held with everything after
 // them until `message_stop`, then settled at their last counts; a Responses `response.completed`
@@ -133,6 +139,22 @@ const SETTLED: Readonly<Record<Api, ReadonlySet<string>>> = {
   responses: new Set(["response.completed", "response.incomplete"]),
 };
 
+/** Every kind of event about money: by its name or its data's `type`, read strictly or cut. */
+const MONEY: Readonly<Record<Api, ReadonlySet<string>>> = {
+  messages: new Set([
+    ...ERRORS.messages,
+    ...START.messages,
+    ...USAGE.messages,
+    ...SETTLED.messages,
+  ]),
+  responses: new Set([
+    ...ERRORS.responses,
+    ...START.responses,
+    ...USAGE.responses,
+    ...SETTLED.responses,
+  ]),
+};
+
 type Obj = { readonly [k: string]: Json };
 const isObj = (v: Json | undefined): v is Obj =>
   v !== undefined && v !== null && typeof v === "object" && !Array.isArray(v);
@@ -163,9 +185,9 @@ const cost = (
   if (call.api === "messages") {
     const deltas = usages.map((d) => (isObj(d) ? (d.usage ?? null) : null));
     const output = deltas.some((d) => counts(d, "output_tokens"));
-    const input = [start, ...deltas].some((d) => counts(d ?? null, "input_tokens"));
+    const input = [start ?? null, ...deltas].some((d) => counts(d, "input_tokens"));
     return output && input
-      ? settle(call.grant, messagesUsage(call.writes, start ?? null, ...deltas))
+      ? settle(call.grant, messagesUsage(call.writes, start ?? null, deltas))
       : undefined;
   }
   const final = usages.at(-1);
@@ -350,7 +372,9 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
   headers.set("content-type", "text/event-stream");
   const reader = upstream.body.getReader();
   const scan = new SecretScan(secrets);
+  /** The `message_start`'s usage; a stream has one, and a second is cut (`onEvent`). */
   let start: Json | undefined;
+  let started = false;
   let output = false;
   /** An error frame written before any output: what it says the call was. */
   let frame: Outcome | undefined;
@@ -373,7 +397,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
   let unsent = false;
   /** A stop found after output that is still to be sent: done at the next read, once it is. */
   let stopping: { readonly byProvider: boolean; readonly how: "close" | "error" } | undefined;
-  const held: Array<Uint8Array> = [];
+  /** The events held, as written: text, joined once when they go. */
+  const held: Array<string> = [];
   let heldSize = 0;
   const usages: Array<Json> = [];
   let closed = false;
@@ -388,7 +413,9 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
   return new Response(
     new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const out: Array<Uint8Array> = [];
+        // What is to be written, as text, encoded once when it goes: one string per event, however
+        // many events a chunk holds.
+        const out: Array<string> = [];
         const emit = async () => {
           if (out.length === 0 || closed) return;
           // Told before the CLI can read it. A CLI that hangs up while it is told gets nothing, and
@@ -396,13 +423,13 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           if (unsent) await first();
           else if (frame !== undefined) await tell(frame);
           unsent = false;
-          if (!closed) controller.enqueue(concat(out.splice(0)));
+          if (!closed) controller.enqueue(encoder.encode(out.splice(0).join("")));
         };
-        /** `bytes` held, the event's `size` as received counted against `MAX_LINE`. */
-        const keep = (bytes: Uint8Array, size: number) => {
+        /** `text` held, the event's `size` as received counted against `MAX_LINE`. */
+        const keep = (text: string, size: number) => {
           heldSize += size;
           if (heldSize > MAX_LINE) throw new Stop();
-          held.push(bytes);
+          held.push(text);
         };
         /**
          * A whole event: its name, its data's lines joined. One with no data is none, as the
@@ -419,30 +446,38 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           const data = dataOf(received);
           const v = "json" in data ? data.json : undefined;
           const typed = isObj(v) && typeof v.type === "string" ? v.type : undefined;
-          const kinds = [name, typed].filter((k) => k !== undefined);
+          // An empty name is none, as the event-stream format reads it.
+          const named = name === "" ? undefined : name;
+          const kinds = [named, typed].filter((k) => k !== undefined);
+          // An event about money, by either name, is read one way only: the strict reader takes its
+          // data as an object, and its name, where it has one, is its `type`. Any other is cut, and
+          // the call with it, its reservation spent: never less than the usage, whatever reading
+          // it would have had. So a money event is exactly one kind, and every other kind is none.
+          if (
+            kinds.some((k) => MONEY[call.api].has(k)) &&
+            !("json" in data && data.strict && typed !== undefined && (named ?? typed) === typed)
+          )
+            throw new Stop();
           const is = (set: Readonly<Record<Api, ReadonlySet<string>>>) =>
             kinds.find((k) => set[call.api].has(k));
           // An error frame is the stream's last word: written here, after what was sent, and the call
           // is cut. What was held is not sent: it was never settled.
-          // What decides the money (an error frame, the usage, the answer's end) is read one way only:
-          // one the strict reader refuses (a key twice, too deep, an inexact number, a lone
-          // surrogate) is cut, and the call with it, its reservation spent: never less than the
-          // usage, whatever reading it would have had. Any other event is relayed as received.
-          const money = is(ERRORS) ?? is(START) ?? is(USAGE) ?? is(SETTLED);
-          if ("json" in data && !data.strict && money !== undefined) throw new Stop();
           const error = is(ERRORS);
           if (error !== undefined) {
             // Output before it, sent or still to be, is the model's answer whatever the frame says.
             if (!output && !unsent)
               frame = v !== undefined && refusingFrame(v) ? "refusal" : "other";
             const written = `event: ${error}\ndata: ${reduceFrame(call.api, error, v, secrets, call.grant.model)}\n\n`;
-            out.push(encoder.encode(written));
+            out.push(written);
             throw new Stop(true, "close");
           }
           // The value it parsed, re-encoded; what the strict reader refuses, or what is no JSON, as
           // it came: re-encoding a number past 2^53 would change it.
           const body = "json" in data && data.strict ? JSON.stringify(data.json) : received;
-          const kind = name ?? typed;
+          // The name written is the one it was read by: a `type` that is empty, or has a line break
+          // in it, would read back as no name or as more lines than one, so it names nothing.
+          const kind =
+            named ?? (typed !== undefined && /^[^\r\n]+$/.test(typed) ? typed : undefined);
           const text = `${kind === undefined ? "" : `event: ${kind}\n`}${body
             .split("\n")
             .map((l) => `data: ${l}\n`)
@@ -450,17 +485,20 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           // Checked before it is written: with what came before, it must not complete a secret.
           if (scan.holds(text, kind ?? "", "json" in data ? data.json : data.text))
             throw new Stop();
-          const raw = encoder.encode(text);
           if (!settled) {
-            if (is(START) !== undefined)
+            if (is(START) !== undefined) {
+              // A second start could name less input than the first: it is no stream's, and cut.
+              if (started) throw new Stop();
+              started = true;
               start = isObj(v) && isObj(v.message) ? v.message.usage : undefined;
+            }
             if (is(USAGE) !== undefined) {
               holding = true;
               usages.push(v ?? null);
             }
           }
           if (holding) {
-            keep(raw, size);
+            keep(text, size);
             if (is(SETTLED) === undefined) return;
             await emit();
             holding = false;
@@ -470,13 +508,14 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             settled = true;
             usages.length = 0;
             start = undefined;
-            out.push(...held.splice(0));
+            out.push(held.join(""));
+            held.length = 0;
             unsent = true;
             return;
           }
           // Output unless every name it has is the stream's opening.
           if (!(kinds.length > 0 && kinds.every((k) => OPENING[call.api].has(k)))) unsent = true;
-          out.push(raw);
+          out.push(text);
         };
         const onLine = async (line: string) => {
           const read = readLine(line);

@@ -43,7 +43,7 @@ export const secretForms = (secret: string): ReadonlyArray<string> => {
     // all come from the secret are its own.
     const framed = new Uint8Array(at + bytes.length + 2);
     framed.set(bytes, at);
-    const b64 = btoa(String.fromCharCode(...framed));
+    const b64 = btoa(Array.from(framed, (b) => String.fromCharCode(b)).join(""));
     const own = b64.slice(Math.ceil((8 * at) / 6), Math.floor((8 * (at + bytes.length)) / 6));
     out.add(own);
     out.add(own.replaceAll("+", "-").replaceAll("/", "_"));

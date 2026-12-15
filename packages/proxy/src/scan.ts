@@ -26,7 +26,9 @@
 //
 // Memory per stream: four windows; at most `MAX_CHANNELS` channels, each two windows and a name
 // of at most `MAX_CHANNEL_NAME` characters; and the one event being read (`MAX_LINE`, `relay.ts`).
-// Every tail is copied flat, so none keeps its whole input alive.
+// Every tail is copied flat, so none keeps its whole input alive. The walk over an event's data
+// keeps a stack of its own, holding only containers with items still to come, so no depth of data
+// reaches the call stack; a channel's name is built a step at a time and stops at its cap.
 
 import type { Json } from "./json.ts";
 import { secretForms } from "./reduce.ts";
@@ -155,24 +157,60 @@ export const knownSecrets = () => known.size;
 
 type Obj = { readonly [k: string]: Json };
 
-/** Every string value in `v`, in the order it is written, with its path (array items `null`). */
+/**
+ * A channel's name, `JSON.stringify([kind, ...path])` as far as `MAX_CHANNEL_NAME` characters, built
+ * a step at a time: `open` is the name without its closing bracket, never longer than the cap.
+ */
+const opened = (kind: string): string => capped(`[${JSON.stringify(kind)}`);
+const capped = (open: string): string =>
+  open.length > MAX_CHANNEL_NAME ? flat(open.slice(0, MAX_CHANNEL_NAME)) : open;
+const step = (open: string, key: string | null): string =>
+  open.length >= MAX_CHANNEL_NAME ? open : capped(`${open},${JSON.stringify(key)}`);
+const closed = (open: string): string => (open.length >= MAX_CHANNEL_NAME ? open : `${open}]`);
+
+/**
+ * Every string value in `v`, in the order it is written: with the key it is under (an array's
+ * items none, the whole value undefined) and its channel's name. Walked with a stack of its own,
+ * so no depth of data reaches the call stack; a container is let go as its last item is entered,
+ * so the stack holds only containers with items still to come.
+ */
 const stringsOf = (
   v: Json,
-  path: Array<string | null>,
-  each: (s: string, path: ReadonlyArray<string | null>) => boolean,
+  kind: string,
+  each: (s: string, key: string | null | undefined, channel: string) => boolean,
 ): boolean => {
-  if (typeof v === "string") return each(v, path);
-  if (v === null || typeof v !== "object") return false;
-  const entries: ReadonlyArray<readonly [string | null, Json]> = Array.isArray(v)
-    ? (v as ReadonlyArray<Json>).map((x) => [null, x] as const)
-    : Object.entries(v as Obj);
-  for (const [step, x] of entries) {
-    path.push(step);
-    const found = stringsOf(x, path, each);
-    path.pop();
-    if (found) return true;
+  type Frame = {
+    readonly items: ReadonlyArray<Json> | Obj;
+    readonly keys: ReadonlyArray<string> | undefined;
+    at: number;
+    readonly open: string;
+  };
+  const frames: Array<Frame> = [];
+  let x: Json = v;
+  let key: string | null | undefined;
+  let open = opened(kind);
+  for (;;) {
+    if (typeof x === "string") {
+      if (each(x, key, closed(open))) return true;
+    } else if (x !== null && typeof x === "object") {
+      const keys = Array.isArray(x) ? undefined : Object.keys(x);
+      frames.push({ items: x, keys, at: 0, open });
+    }
+    let top = frames.at(-1);
+    while (top !== undefined && top.at >= (top.keys ?? (top.items as ReadonlyArray<Json>)).length) {
+      frames.pop();
+      top = frames.at(-1);
+    }
+    if (top === undefined) return false;
+    const i = top.at++;
+    key = top.keys === undefined ? null : (top.keys[i] as string);
+    x =
+      top.keys === undefined
+        ? ((top.items as ReadonlyArray<Json>)[i] as Json)
+        : ((top.items as Obj)[key as string] as Json);
+    open = step(top.open, key);
+    if (top.at >= (top.keys ?? (top.items as ReadonlyArray<Json>)).length) frames.pop();
   }
-  return false;
 };
 
 /** A kind's name or an id, left to the raw window: the text between two pieces of what the CLI reads. */
@@ -192,7 +230,7 @@ export class SecretScan {
 
   constructor(secrets: ReadonlyArray<string>) {
     this.forms = [...new Set(secrets.flatMap(formsOf))];
-    this.width = Math.max(0, ...this.forms.map((f) => f.length));
+    this.width = this.forms.reduce((w, f) => Math.max(w, f.length), 0);
   }
 
   /** How many channels this scan keeps now: never more than `MAX_CHANNELS`. */
@@ -209,20 +247,18 @@ export class SecretScan {
     if (forms.length === 0) return false;
     if (this.raw.completes(forms, width, raw)) return true;
     if (this.rawJson.completes(forms, width, raw)) return true;
-    return stringsOf(data, [], (s, path) => {
+    return stringsOf(data, kind, (s, key, name) => {
       // Nothing is kept for an empty value: it completes nothing.
-      if (s === "" || leftToRaw(path.at(-1))) return false;
+      if (s === "" || leftToRaw(key)) return false;
       if (this.strings.completes(forms, width, s)) return true;
       if (this.json.completes(forms, width, s)) return true;
-      const c = this.channel(kind, path);
+      const c = this.channel(name);
       return c.values.completes(forms, width, s) || c.json.completes(forms, width, s);
     });
   }
 
-  /** The channel of `kind` and `path`, made the most recently used; the least, let go past the cap. */
-  private channel(kind: string, path: ReadonlyArray<string | null>): Channel {
-    const full = JSON.stringify([kind, ...path]);
-    const name = full.length > MAX_CHANNEL_NAME ? flat(full.slice(0, MAX_CHANNEL_NAME)) : full;
+  /** The channel named `name`, made the most recently used; the least, let go past the cap. */
+  private channel(name: string): Channel {
     const c = this.channels.get(name) ?? new Channel();
     this.channels.delete(name);
     this.channels.set(name, c);

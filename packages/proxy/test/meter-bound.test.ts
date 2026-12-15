@@ -26,7 +26,7 @@ it("covers an unsplit Messages cache write when the request asks for the short T
   const usage = messagesUsage(
     reservation.writes,
     { input_tokens: 0, cache_creation_input_tokens: reservation.inputTokens },
-    { output_tokens: reservation.outputTokens },
+    [{ output_tokens: reservation.outputTokens }],
   );
   expect(settle(grant, usage)).toBeLessThanOrEqual(reservation.amount + 1e-12);
 });

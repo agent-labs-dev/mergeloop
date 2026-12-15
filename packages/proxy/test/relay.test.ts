@@ -155,7 +155,7 @@ const expected = (api: Api, grant: Grant, c: Captured): number => {
   if (api === "messages") {
     const start = dataOf(c, "message_start") as { message: { usage: Json } };
     const delta = dataOf(c, "message_delta") as { usage: Json };
-    return settle(grant, messagesUsage("none", start.message.usage, delta.usage));
+    return settle(grant, messagesUsage("none", start.message.usage, [delta.usage]));
   }
   const done = dataOf(c, "response.completed") as { response: { usage: Json } };
   return settle(grant, responsesUsage(done.response.usage));
@@ -464,7 +464,7 @@ describe("a cut", () => {
       ),
     );
     expect(state.settled).toBe(
-      settle(anthropic, messagesUsage("none", start.message.usage, { output_tokens: 40 })),
+      settle(anthropic, messagesUsage("none", start.message.usage, [{ output_tokens: 40 }])),
     );
   });
 
@@ -970,7 +970,7 @@ describe("the usage", () => {
     expect(state.settled).toBe(
       settle(
         anthropic,
-        messagesUsage("none", start.message.usage, { ...delta.usage, output_tokens: 50_000 }),
+        messagesUsage("none", start.message.usage, [{ ...delta.usage, output_tokens: 50_000 }]),
       ),
     );
     state.commit();
@@ -1603,7 +1603,7 @@ describe("a stop after only the opening, in the same chunk (review 5, M20)", () 
   });
 });
 
-describe("an event naming two kinds, one of them an error, is an error frame built here (review 5, G8)", () => {
+describe("an event naming two kinds, one of them an error, is cut (review 5, G8; review 11, f2)", () => {
   it("whether its name or its data's type is the error, the provider's words never reach the CLI", async () => {
     const RAW = "PLANTED0provider0words";
     const cases: ReadonlyArray<readonly [Api, string, string]> = [
@@ -1627,8 +1627,8 @@ describe("an event naming two kinds, one of them an error, is an error frame bui
         unkind({ status: 200, headers: {}, bytes }).response,
       );
       const got = await drain(res);
-      // The frame is this proxy's own, and ends the stream; the names disagreeing cut nothing.
-      expect([name, got.ended, str(got.bytes).includes(RAW)]).toEqual([name, "close", false]);
+      // Its names disagree, one of them about money: it is no one kind, and the call is cut.
+      expect([name, got.ended, str(got.bytes).includes(RAW)]).toEqual([name, "error", false]);
     }
   });
 });
@@ -1749,7 +1749,7 @@ describe("a cache write named by no TTL is priced as the call's own reservation 
     // At the long TTL's price it would not fit: which TTL is read is what this test shows.
     const long = settle(
       anthropic,
-      messagesUsage("long", start, { output_tokens: reservation.outputTokens }),
+      messagesUsage("long", start, [{ output_tokens: reservation.outputTokens }]),
     );
     expect(long).toBeGreaterThan(reservation.amount);
   });
@@ -2034,7 +2034,7 @@ describe("data that is no JSON is relayed as the text it is, its own lines", () 
   });
 });
 
-describe("an event is about money when its name or its data's type says so: the CLIs read the one or the other", () => {
+describe("an event is about money when its name or its data's type says so: the CLIs read the one or the other, so the two must agree (review 11, f2)", () => {
   const START =
     'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}\n\n';
   const USAGE =
@@ -2049,7 +2049,7 @@ describe("an event is about money when its name or its data's type says so: the 
     return { ended, log: state.log, outcomes: state.outcomes, got: str(bytes) };
   };
 
-  it("a usage named so by its data alone, or by its name alone, is held and settled", async () => {
+  it("a usage named so by its data alone, or by its name alone, is cut", async () => {
     for (const usage of [
       `event: ping\ndata: ${USAGE}\n\n`,
       `event: message_delta\ndata: ${USAGE.replace('"message_delta"', '"ping"')}\n\n`,
@@ -2057,22 +2057,27 @@ describe("an event is about money when its name or its data's type says so: the 
       const r = await relayed(
         `${START}${usage}event: message_stop\ndata: {"type":"message_stop"}\n\n`,
       );
-      expect([usage, r.ended, r.log, r.got.includes(usage)]).toEqual([
+      expect([usage, r.ended, r.log, r.got.includes('"output_tokens":5')]).toEqual([
         usage,
-        "close",
-        ["settle"],
-        true,
+        "error",
+        ["cut"],
+        false,
       ]);
     }
   });
 
-  it("an end named so by its data alone, or by its name alone, settles", async () => {
+  it("an end named so by its data alone, or by its name alone, is cut, the usage held never sent", async () => {
     for (const stop of [
       'event: ping\ndata: {"type":"message_stop"}\n\n',
       'event: message_stop\ndata: {"type":"ping"}\n\n',
     ]) {
       const r = await relayed(`${START}event: message_delta\ndata: ${USAGE}\n\n${stop}`);
-      expect([stop, r.ended, r.log]).toEqual([stop, "close", ["settle"]]);
+      expect([stop, r.ended, r.log, r.got.includes('"output_tokens":5')]).toEqual([
+        stop,
+        "error",
+        ["cut"],
+        false,
+      ]);
     }
   });
 
@@ -2166,5 +2171,24 @@ describe("named mutants of review 10 (R2a, R2b, R10, R11b, R12, R16, R18, R20, R
       const res = await relay(call("messages", anthropic, failing), new Response(body, { status }));
       expect([status, res.status]).toEqual([status, shown]);
     }
+  });
+});
+
+describe("a stream's start is read once (review 11)", () => {
+  it("a second message_start, naming less input, is cut: the first's input is never lowered", async () => {
+    const { state, ledger } = record();
+    const start = (input: number) =>
+      `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: input, output_tokens: 1 } } })}\n\n`;
+    const res = await relay(
+      call("messages", anthropic, ledger),
+      new Response(
+        text(
+          `${start(100_000)}${start(1)}event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n`,
+        ),
+        { status: 200 },
+      ),
+    );
+    const { ended } = await drain(res);
+    expect([ended, state.log]).toEqual(["error", ["cut"]]);
   });
 });

@@ -163,7 +163,7 @@ describe("the reservation", () => {
                   ],
                 ];
           for (const [start, ...deltas] of streams) {
-            const read = messagesUsage(res.writes, start, ...deltas);
+            const read = messagesUsage(res.writes, start, deltas);
             expect(
               read.input + read.cacheWrite + read.cacheWriteLong,
               "no token named is read as fewer",
@@ -362,27 +362,25 @@ describe("the settle", () => {
       cache_creation: { ephemeral_5m_input_tokens: 10, ephemeral_1h_input_tokens: 20 },
       output_tokens: 1,
     };
-    expect(messagesUsage("long", start, { output_tokens: 77 })).toEqual(
+    expect(messagesUsage("long", start, [{ output_tokens: 77 }])).toEqual(
       usage({ input: 10, cacheRead: 400, cacheWrite: 10, cacheWriteLong: 20, output: 77 }),
     );
     // A write the API does not split, on a request that asked for the long TTL: the long one.
     expect(
-      messagesUsage(
-        "long",
-        { input_tokens: 1, cache_creation_input_tokens: 30 },
+      messagesUsage("long", { input_tokens: 1, cache_creation_input_tokens: 30 }, [
         { output_tokens: 2 },
-      ),
+      ]),
     ).toEqual(usage({ input: 1, cacheWriteLong: 30, output: 2 }));
     // Counts are cumulative: a later, higher one is read, and a later zero lowers nothing.
-    expect(messagesUsage("long", start, { input_tokens: 12, output_tokens: 3 }).input).toBe(12);
-    expect(messagesUsage("long", start, { input_tokens: 0, output_tokens: 3 }).input).toBe(10);
+    expect(messagesUsage("long", start, [{ input_tokens: 12, output_tokens: 3 }]).input).toBe(12);
+    expect(messagesUsage("long", start, [{ input_tokens: 0, output_tokens: 3 }]).input).toBe(10);
     expect(
-      messagesUsage("long", start, { cache_creation_input_tokens: 0, output_tokens: 3 })
+      messagesUsage("long", start, [{ cache_creation_input_tokens: 0, output_tokens: 3 }])
         .cacheWriteLong,
     ).toBe(20);
     // Several deltas: the last, highest count.
     expect(
-      messagesUsage("long", start, { output_tokens: 1 }, { output_tokens: 50_000 }).output,
+      messagesUsage("long", start, [{ output_tokens: 1 }, { output_tokens: 50_000 }]).output,
     ).toBe(50_000);
     // Only the short writes split out: the rest, on such a request, are the long ones.
     expect(
@@ -393,7 +391,7 @@ describe("the settle", () => {
           cache_creation_input_tokens: 30,
           cache_creation: { ephemeral_5m_input_tokens: 20 },
         },
-        { output_tokens: 1 },
+        [{ output_tokens: 1 }],
       ),
     ).toEqual(usage({ input: 1, cacheWrite: 20, cacheWriteLong: 10, output: 1 }));
   });

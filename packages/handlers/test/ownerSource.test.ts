@@ -112,22 +112,22 @@ describe("the rule's reads within RULE_DEADLINE_MS", () => {
         Effect.gen(function* () {
           yield* session(COOKIE);
           const fiber = yield* Effect.forkChild(a.fetch(remove()));
-          // A second at a time, the request let run between: how long until it is answered.
-          let waited = 0;
-          for (;;) {
-            yield* Effect.promise(() => new Promise<void>((r) => setTimeout(r, 1)));
-            if (fiber.pollUnsafe() !== undefined || waited > 60) break;
-            yield* TestClock.adjust("1 second");
-            waited++;
-          }
-          // Answered at the deadline, counted from the rule's first read: within the second the
-          // clock stepped past it, never before it, never at the pages' own 40 seconds.
-          const answeredAt = yield* Clock.currentTimeMillis;
-          const took = answeredAt - (firstRead ?? answeredAt);
-          expect(took).toBeGreaterThanOrEqual(RULE_DEADLINE_MS);
-          expect(took).toBeLessThanOrEqual(RULE_DEADLINE_MS + 1_000);
-          expect(waited).toBeLessThan(60);
+          // The request runs in real time, the rule's deadline on the test's clock. So the clock
+          // moves only twice, and how long the request takes to be scheduled decides nothing.
+          const real = (ms: number) =>
+            Effect.promise(() => new Promise<void>((r) => setTimeout(r, ms)));
+          for (let i = 0; i < 5_000 && firstRead === undefined; i++) yield* real(1);
+          const began = firstRead;
+          if (began === undefined) throw new Error("the rule never read the installations");
+          // A millisecond short of the deadline, with time to answer if it were going to: nothing.
+          yield* TestClock.adjust(RULE_DEADLINE_MS - 1);
+          yield* real(50);
+          expect(fiber.pollUnsafe()).toBeUndefined();
+          // At the deadline it answers, and the clock moves no further: so never at the pages' own
+          // 40 seconds, which this clock does not reach.
+          yield* TestClock.adjust(1);
           const answer = yield* Fiber.join(fiber);
+          expect((yield* Clock.currentTimeMillis) - began).toBe(RULE_DEADLINE_MS);
           expect([answer.status, answer.text]).toEqual([
             502,
             `GitHub failed while MergeLoop ${OWNER_STEP}.`,

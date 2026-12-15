@@ -34,7 +34,10 @@ export interface Containers {
     run: number,
     inactivityTimeoutMs?: number,
   ) => Effect.Effect<boolean | undefined>;
-  /** Destroys whatever runs for the attempt, and touches nothing else. */
+  /**
+   * Destroys whatever runs for the attempt, and any start of it still in flight: once it has
+   * answered, no run of the attempt comes up. Touches nothing else.
+   */
   readonly destroy: (attempt: number) => Effect.Effect<void>;
 }
 
@@ -147,8 +150,11 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
         }
         case "StartContainer": {
           const started = yield* ports.containers.start(c);
-          return started ? undefined : { _tag: "NotStarted", attempt, run: c.run };
+          return { _tag: started ? "ContainerStarted" : "NotStarted", attempt, run: c.run };
         }
+        case "DestroyRuns":
+          yield* ports.containers.destroy(attempt);
+          return { _tag: "RunsDestroyed", attempt, run: c.run };
         case "StopContainer":
           return yield* Effect.as(ports.containers.stop(attempt, c.run), undefined);
         case "CheckContainer": {

@@ -94,7 +94,8 @@ describe("a failing head-of-line outbox row blocks subsequent commands and alarm
               return Effect.succeed({ _tag: "LeaseAcquired", attempt: c.attempt });
             if (c._tag === "ReadPr")
               return Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr });
-            if (c._tag === "StartContainer") return Effect.succeed(undefined);
+            if (c._tag === "StartContainer")
+              return Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
             if (c._tag === "CheckContainer")
               return Effect.succeed({
                 _tag: "ContainerStatus",

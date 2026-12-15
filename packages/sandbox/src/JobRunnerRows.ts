@@ -26,11 +26,11 @@ export const streamBody = (stream: ReadableStream<Uint8Array>): StreamBody => ({
 });
 
 const TABLES = [
-  "CREATE TABLE IF NOT EXISTS runner_one (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS runner_one (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
   // AUTOINCREMENT: an id is never used again, even once the row is gone.
   // `at`: when it is next tried; `tries`: how many times it was picked to run.
-  "CREATE TABLE IF NOT EXISTS runner_owed (id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS runner_chunk (part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq))",
+  "CREATE TABLE IF NOT EXISTS runner_owed (id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT",
+  "CREATE TABLE IF NOT EXISTS runner_chunk (part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq)) STRICT",
 ];
 
 /** The rows, over the object's SQLite. Creates its tables first. */
@@ -205,14 +205,14 @@ export const make = Effect.gen(function* () {
           bytes: Uint8Array | ArrayBuffer;
         }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
       ),
+      // Each chunk copied once, straight from its row into the whole.
       (rows) => {
         if (rows.length === 0) return undefined;
-        const chunks = rows.map((r) => new Uint8Array(r.bytes));
-        const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+        const out = new Uint8Array(rows.reduce((n, r) => n + r.bytes.byteLength, 0));
         let at = 0;
-        for (const c of chunks) {
-          out.set(c, at);
-          at += c.length;
+        for (const r of rows) {
+          out.set(r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes), at);
+          at += r.bytes.byteLength;
         }
         return out;
       },

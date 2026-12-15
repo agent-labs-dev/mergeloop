@@ -34,7 +34,9 @@ export default class ProbeWorker extends Cloudflare.Worker<ProbeWorker>()(
         const runner = runners.getByName(name) as unknown as Calls<RunnerShape>;
         if (call === "upload") {
           const raw = req.source as Request;
-          const length = Number(raw.headers.get("content-length"));
+          // No Content-Length is no length, which the mailbox refuses as such: not a length of 0.
+          const header = raw.headers.get("content-length");
+          const length = header === null ? undefined : Number(header);
           const caller = { attempt: Number(attempt), run: Number(run) };
           return yield* answer(
             yield* (runner.upload as RunnerShape["upload"])(

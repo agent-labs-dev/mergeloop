@@ -10,8 +10,9 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
+import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
-import type * as M from "../../src/mailbox.ts";
+import * as M from "../../src/mailbox.ts";
 import * as R from "../../src/runner.ts";
 import type { World } from "./Runner.ts";
 import Stack from "./stack.ts";
@@ -88,7 +89,23 @@ const runner = (name: string) =>
         while (!(yield* world).log.includes(line) && Date.now() < until) yield* sleep(50);
         return (yield* world).log.includes(line);
       });
-    return { call, again, upload, state, reaches, world, logged };
+    /** An upload with no Content-Length: its body streamed in chunks. */
+    const unsized = (file: string, bytes: Uint8Array) =>
+      Effect.promise(async () => {
+        const body = new ReadableStream<Uint8Array>({
+          start: (c) => {
+            c.enqueue(bytes);
+            c.close();
+          },
+        });
+        const res = await fetch(`${url}/runner/${name}/upload/1/1/${file}`, {
+          method: "PUT",
+          body,
+          duplex: "half",
+        } as RequestInit);
+        return JSON.parse(await res.text()) as M.Answer;
+      });
+    return { call, again, upload, unsized, state, reaches, world, logged };
   });
 
 const sha256 = (bytes: Uint8Array) =>
@@ -210,6 +227,13 @@ test(
     );
     expect(longer).toMatchObject({ left: false, cancelled: true });
     expect(longer.failed).toContain("longer than its length");
+    const shorter = yield* r.call<{ failed: string; left: boolean }>(
+      "brokenPart",
+      "shorter",
+      2.5 * 1024 * 1024,
+    );
+    expect(shorter.failed).toContain("shorter than its length");
+    expect(shorter.left).toBe(false);
   }),
 );
 
@@ -306,4 +330,42 @@ test(
     yield* r.call("setWorld", { hold: [] });
     expect(yield* Fiber.join(start)).toMatchObject({ _tag: "Accepted" });
   }),
+);
+
+test(
+  "a part with no length is refused for that; one at each bound is stored whole, up to the last part",
+  Effect.gen(function* () {
+    const r = yield* runner("bounds");
+    yield* r.call("start", request());
+    yield* r.call("spec", first);
+    expect(yield* r.unsized("result.bundle", new Uint8Array(10))).toMatchObject({
+      _tag: "Refused",
+      status: 411,
+    });
+    const sizes = [Rows.CHUNK, Rows.CHUNK + 1, M.PART_MAX];
+    for (const size of sizes) {
+      const bytes = new Uint8Array(size);
+      for (let at = 0; at < size; at += 65_536)
+        bytes.set(crypto.getRandomValues(new Uint8Array(Math.min(65_536, size - at))), at);
+      const sha = yield* sha256(bytes);
+      const stored = yield* r.upload("result.bundle", bytes);
+      expect(stored, `${size} bytes`).toMatchObject({
+        _tag: "Stored",
+        part: { length: size, sha256: sha },
+      });
+      const { seq } = (stored as { part: M.Part }).part;
+      expect(yield* r.call("part", { ...first, name: "result.bundle", seq })).toEqual({
+        length: size,
+        sha256: sha,
+      });
+    }
+    // The rest of the parts, one byte each, then one past them.
+    for (let i = sizes.length; i < M.PARTS_MAX; i++)
+      expect(yield* r.upload("result.json", new Uint8Array(1))).toMatchObject({ _tag: "Stored" });
+    expect(yield* r.upload("result.json", new Uint8Array(1))).toMatchObject({
+      _tag: "Refused",
+      status: 413,
+    });
+  }),
+  { timeout: 300_000 },
 );

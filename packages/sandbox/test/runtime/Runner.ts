@@ -72,7 +72,7 @@ export interface RunnerShape {
   readonly upload: (
     caller: M.Caller,
     name: string,
-    length: number,
+    length: number | undefined,
     stream: ReadableStream<Uint8Array>,
   ) => Effect.Effect<M.Answer>;
   readonly done: (caller: M.Caller) => Effect.Effect<M.Answer>;
@@ -83,17 +83,18 @@ export interface RunnerShape {
   readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
   /**
    * Moves the object's clock on by `ms`. The platform keeps the alarm in its own time, so with
-   * `fire` the alarm is moved to now and runs at once; without, it runs when that time comes.
+   * `fire` an alarm the object armed that is due by its clock is moved to now and runs at once;
+   * one not armed, or not yet due, is left as it is. Without, it runs when that time comes.
    */
   readonly warp: (ms: number, fire: boolean) => Effect.Effect<void>;
   readonly evict: () => Effect.Effect<void>;
   /**
-   * Stores a part straight into the rows from a stream of `bytes` that then breaks off, or that
-   * runs one byte past its length: whether it failed, whether any chunk is left, and whether the
-   * stream was cancelled.
+   * Stores a part straight into the rows from a stream of `bytes` that then breaks off, ends one
+   * byte short of its length, or runs one byte past it: whether it failed, whether any chunk is
+   * left, and whether the stream was cancelled.
    */
   readonly brokenPart: (
-    how: "breaks" | "longer",
+    how: "breaks" | "longer" | "shorter",
     bytes: number,
   ) => Effect.Effect<{ failed: string | null; left: boolean; cancelled: boolean }>;
   /** A transaction that writes the spec, then dies: what the spec is after. */
@@ -255,7 +256,11 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           Effect.gen(function* () {
             ahead += ms;
             yield* change((w) => ({ ...w, ahead }));
-            if (fire) yield* Effect.promise(() => native.storage.setAlarm(Date.now()));
+            // Only an alarm the object armed, and only once it is due by the object's clock.
+            if (!fire) return;
+            const armed = yield* Effect.promise(() => native.storage.getAlarm());
+            if (armed !== null && armed <= Date.now() + ahead)
+              yield* Effect.promise(() => native.storage.setAlarm(Date.now()));
           }),
         brokenPart: (how, bytes) =>
           Effect.gen(function* () {
@@ -265,6 +270,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               pull: (c) => {
                 if (sent >= bytes) {
                   if (how === "breaks") c.error(new Error("the client went away"));
+                  else if (how === "shorter") c.close();
                   else c.enqueue(new Uint8Array(1));
                   return;
                 }
@@ -277,7 +283,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               },
             });
             const key = { attempt: 9, run: 9, name: "result.bundle" as const, seq: 0 };
-            const length = how === "breaks" ? bytes + 1 : bytes;
+            const length = how === "longer" ? bytes : bytes + 1;
             const exit = yield* Effect.exit(rows.parts.put(key, Rows.streamBody(stream), length));
             return {
               failed: Exit.isFailure(exit)

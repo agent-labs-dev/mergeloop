@@ -1,12 +1,13 @@
 // `done` answers once, generated over interleavings: one schedule, by its seed. Every storage
 // transaction, every check of a run's files and every part stored waits at a gate, and the
-// schedule picks which goes next, so the calls interleave at every await. The calls: one to three `done`s of the run, and any of a cancel,
-// an upload, and the run's deadline passing (the clock, just before, at or just after it, then the
-// alarm). Every other schedule first lets time pass after the spec is fetched: the next crossing of
-// a time the package counts by (`gapOf`), so the sweeps take every one. After every schedule:
+// schedule picks which goes next, so the calls interleave at every await. The calls: one to three
+// `done`s of the run, and any of a cancel, an upload, a later run of the attempt taking the box,
+// and the run's deadline passing (the clock, just before, at or just after it, then the alarm).
+// Every other schedule first lets time pass after the spec is fetched: the next crossing of a time
+// the package counts by (`gapOf`), so the sweeps take every one. After every schedule:
 // - the first answer recorded for the run is never replaced;
-// - every `done` that was answered `Done` or "past its time" was answered what is recorded, and so
-//   is a `done` asked once all is over, of a fresh instance;
+// - every `done` that was answered, whatever the answer, was answered what is recorded for the
+//   run, and so is a `done` asked once all is over, of a fresh instance;
 // - the run's files are checked at most once by each instance, but again once after a commit
 //   whose outcome its call could not know;
 // - what is recorded is what the machine took: `Done` only if it took the run's output.
@@ -22,7 +23,7 @@ import * as Semaphore from "effect/Semaphore";
 import { TestClock } from "effect/testing";
 import * as JR from "../../src/JobRunner.ts";
 import type * as J from "../../src/job.ts";
-import type * as M from "../../src/mailbox.ts";
+import * as M from "../../src/mailbox.ts";
 import type * as O from "../../src/RunnerObject.ts";
 import type * as R from "../../src/runner.ts";
 import { requestOf } from "./request.ts";
@@ -129,9 +130,20 @@ const world = (fault: Fault, at: number) => {
       box: op(() => s.box),
       putBox: (box) =>
         op(() => {
-          const was = s.box?.answered;
-          if (was !== undefined && JSON.stringify(box?.answered) !== JSON.stringify(was))
-            replaced.push(`${JSON.stringify(was)} -> ${JSON.stringify(box?.answered)}`);
+          // Every run's stored answer, as the box before it held them, is still there after.
+          const before = s.box;
+          const runs = [
+            ...(before === undefined ? [] : [{ attempt: before.attempt, run: before.run }]),
+            ...(before?.earlier ?? []),
+          ];
+          for (const c of runs) {
+            const was = M.storedAnswer(before, c);
+            const now = M.storedAnswer(box, c);
+            if (was !== undefined && JSON.stringify(now) !== JSON.stringify(was))
+              replaced.push(
+                `${c.attempt}/${c.run}: ${JSON.stringify(was)} -> ${JSON.stringify(now)}`,
+              );
+          }
           s.box = box;
         }),
       transaction: (effect) =>
@@ -235,14 +247,14 @@ export const memoryWorld = () => {
 /** How long passes between the spec's fetch and the calls: none, or the seed's crossing. */
 export const gapOf = (seed: number) => (seed % 2 === 0 ? crossing(seed / 2) : 0);
 
-type Call = "done" | "cancel" | "upload" | "deadline";
+type Call = "done" | "cancel" | "upload" | "deadline" | "a later run";
 
 /** The calls of a schedule: one to three dones, then each other call or not. */
 const callsOf = (next: () => number): ReadonlyArray<Call> => {
   const calls: Array<Call> = [];
   const dones = 1 + Math.floor(next() * 3);
   for (let i = 0; i < dones; i++) calls.push("done");
-  for (const other of ["cancel", "upload", "deadline"] as const)
+  for (const other of ["cancel", "upload", "deadline", "a later run"] as const)
     if (next() < 0.5) calls.push(other);
   return calls;
 };
@@ -276,17 +288,46 @@ export const schedule = (seed: number) =>
                   call,
                   answer: undefined,
                 })
-              : // The deadline: the clock past it, then the alarm the runtime fires.
-                Effect.gen(function* () {
-                  const go = Deferred.makeUnsafe<void>();
-                  w.waiting.push({ what: "the deadline", go });
-                  yield* Deferred.await(go);
-                  const at = deadline - 1 + Math.floor(next() * 3);
-                  if (at > (yield* Clock.currentTimeMillis)) yield* TestClock.setTime(at);
-                  w.s.alarm = null;
-                  yield* runner.alarm;
-                  return { call, answer: undefined };
-                });
+              : call === "a later run"
+                ? // A later run of the attempt takes the box, as its spec fetch would: this run is
+                  // no longer live, and an answer stored for it after is kept beside the box.
+                  Effect.gen(function* () {
+                    const go = Deferred.makeUnsafe<void>();
+                    w.waiting.push({ what: "a later run", go });
+                    yield* Deferred.await(go);
+                    const job = w.s.job;
+                    if (job !== undefined) {
+                      const later = job.runs + 1;
+                      w.s.job = {
+                        ...job,
+                        runs: later,
+                        phase: { ...job.phase, run: later } as R.Job["phase"],
+                      };
+                      const box = w.s.box;
+                      if (box !== undefined)
+                        w.s.box = {
+                          ...M.fresh({ attempt: box.attempt, run: later }),
+                          earlier: [
+                            ...(box.earlier ?? []),
+                            ...(box.answered === undefined
+                              ? []
+                              : [{ attempt: box.attempt, run: box.run, answer: box.answered }]),
+                          ],
+                        };
+                    }
+                    return { call, answer: undefined };
+                  })
+                : // The deadline: the clock past it, then the alarm the runtime fires.
+                  Effect.gen(function* () {
+                    const go = Deferred.makeUnsafe<void>();
+                    w.waiting.push({ what: "the deadline", go });
+                    yield* Deferred.await(go);
+                    const at = deadline - 1 + Math.floor(next() * 3);
+                    if (at > (yield* Clock.currentTimeMillis)) yield* TestClock.setTime(at);
+                    w.s.alarm = null;
+                    yield* runner.alarm;
+                    return { call, answer: undefined };
+                  });
       fibers.push(yield* Effect.forkChild(Effect.exit(effect)));
     }
     const order: Array<string> = [];
@@ -309,7 +350,7 @@ export const schedule = (seed: number) =>
       exits.push(exit);
     }
     const bad: Array<string> = [];
-    const recorded = w.s.box?.answered;
+    const recorded = M.storedAnswer(w.s.box, caller);
     for (const r of w.replaced) bad.push(`${label}: the recorded answer replaced, ${r}`);
     // A transaction that fails as it commits leaves its outcome unknown to its call: a done whose
     // answer's commit failed so has the files checked again. Else once by each instance.
@@ -323,8 +364,8 @@ export const schedule = (seed: number) =>
       }
       const { call, answer } = exit.value.value;
       if (call !== "done" || answer === undefined) continue;
-      const fixed = answer._tag === "Done" || (answer._tag === "Refused" && answer.status === 410);
-      if (fixed && JSON.stringify(answer) !== JSON.stringify(recorded))
+      // Every answer a done gave, whatever it is, is the one stored.
+      if (JSON.stringify(answer) !== JSON.stringify(recorded))
         bad.push(`${label}: done told ${JSON.stringify(answer)}, ${JSON.stringify(recorded)} kept`);
     }
     if (recorded !== undefined) {
@@ -339,4 +380,73 @@ export const schedule = (seed: number) =>
         bad.push(`${label}: ${recorded._tag} kept, the machine ${took ? "took" : "refused"} it`);
     }
     return bad;
+  });
+
+/** Every state a run can be in when its first done comes. */
+export const STATES = [
+  "before its spec is fetched",
+  "live",
+  "a moment before its deadline",
+  "at its deadline",
+  "a moment past its deadline",
+  "cancelled",
+  "its attempt moved on",
+  "a later run of its attempt holds the box",
+  "its box purged",
+] as const;
+export type State = (typeof STATES)[number];
+
+/**
+ * A run's first done in `state`, the alarm run after reaching it or not; then the object evicted,
+ * and a second done of a fresh instance. What it breaks, as text: the two answers differ, or
+ * differ from what is stored, or nothing is stored for a run the record still holds, or the files
+ * are checked more than once.
+ */
+export const firstDone = (state: State, alarm: boolean) =>
+  Effect.gen(function* () {
+    const w = world("none", 0);
+    const label = `first done ${state}${alarm ? ", the alarm run" : ""}`;
+    const runner = yield* JR.make(w.storageOf(0), w.alarmOf(0), w.ports);
+    yield* runner.start(request);
+    const caller = { attempt: 1, run: ((w.s.job as R.Job).phase as { run: number }).run };
+    if (state !== "before its spec is fetched") yield* runner.spec(caller);
+    const deadline = ((w.s.job as R.Job).phase as { deadline: number | null }).deadline;
+    const to = (at: number) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        at > now ? TestClock.setTime(at) : Effect.void,
+      );
+    if (deadline !== null && state === "a moment before its deadline") yield* to(deadline - 1);
+    if (deadline !== null && state === "at its deadline") yield* to(deadline);
+    if (deadline !== null && state === "a moment past its deadline") yield* to(deadline + 1);
+    if (state === "cancelled") yield* runner.cancel(w.s.job?.digest as string);
+    if (state === "its attempt moved on" && w.s.job !== undefined)
+      // A later attempt's record, as a start that replaced this one stores it.
+      w.s.job = { ...w.s.job, attempt: 2, runs: w.s.job.runs + 1 };
+    if (state === "a later run of its attempt holds the box" && w.s.job !== undefined) {
+      // A later run's box, as its spec fetch makes one: this run no longer live, its box replaced.
+      const run = w.s.job.runs + 1;
+      w.s.job = { ...w.s.job, runs: run, phase: { ...w.s.job.phase, run } as R.Job["phase"] };
+      if (w.s.box !== undefined) w.s.box = { ...w.s.box, run, done: false, parts: [] };
+    }
+    if (state === "its box purged") yield* w.storageOf(0).transaction(w.storageOf(0).purge(1));
+    if (alarm) {
+      w.s.alarm = null;
+      yield* runner.alarm;
+    }
+    const bad: Array<string> = [];
+    const first = yield* runner.done(caller);
+    const fresh = yield* JR.make(w.storageOf(0), w.alarmOf(0), w.ports);
+    const second = yield* fresh.done(caller);
+    const stored = M.storedAnswer(w.s.box, caller);
+    if (JSON.stringify(first) !== JSON.stringify(second))
+      bad.push(`${label}: told ${JSON.stringify(first)}, then ${JSON.stringify(second)}`);
+    // The record holds the run, so its answer is stored; else it is derived, and none is.
+    const held = w.s.job !== undefined && w.s.job.attempt === caller.attempt;
+    if (held && JSON.stringify(stored) !== JSON.stringify(first))
+      bad.push(`${label}: told ${JSON.stringify(first)}, ${JSON.stringify(stored)} stored`);
+    if (!held && stored !== undefined && JSON.stringify(stored) !== JSON.stringify(first))
+      bad.push(`${label}: told ${JSON.stringify(first)}, ${JSON.stringify(stored)} stored`);
+    for (const [g, n] of w.checks) if (n > 1) bad.push(`${label}: checked ${n} times by ${g}`);
+    for (const r of w.replaced) bad.push(`${label}: an answer replaced, ${r}`);
+    return { bad, first };
   });

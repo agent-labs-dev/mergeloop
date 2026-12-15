@@ -86,11 +86,34 @@ export interface Box extends Caller {
   readonly abandoned: ReadonlyArray<Abandoned>;
   readonly done: boolean;
   /**
-   * What done was answered, once the machine took its result or refused it: what done says, asked
-   * again. None while its files are being checked, or before.
+   * What done was first answered: what done says, asked again. None while its files are being
+   * checked, or before done is asked.
    */
   readonly answered?: Answer;
+  /** What done was first answered for each other run: the runs this box replaced, and any since. */
+  readonly earlier?: ReadonlyArray<Answered>;
 }
+
+/** A run's first answer to done. */
+export interface Answered extends Caller {
+  readonly answer: Answer;
+}
+
+/** The answer stored for `c`'s run, if one is. */
+export const storedAnswer = (box: Box | undefined, c: Caller): Answer | undefined =>
+  box === undefined
+    ? undefined
+    : same(box, c)
+      ? box.answered
+      : box.earlier?.find((e) => same(e, c))?.answer;
+
+/** `box` with `answer` stored as `c`'s run's: in the box if it is that run's, else beside it. */
+export const withAnswer = (box: Box | undefined, c: Caller, answer: Answer): Box =>
+  box === undefined
+    ? { ...fresh(c), answered: answer }
+    : same(box, c)
+      ? { ...box, answered: answer }
+      : { ...box, earlier: [...(box.earlier ?? []), { attempt: c.attempt, run: c.run, answer }] };
 
 /** The bytes a run's file has taken: what is open, committed, and abandoned but not yet deleted. */
 export const used = (box: Box, name: OutputFile): number => {
@@ -144,6 +167,10 @@ export type Answer =
 
 const refused = (status: number, reason: string): Answer => ({ _tag: "Refused", status, reason });
 const NOT_YOURS = refused(404, "not this job's running container");
+/** Done of a run the machine no longer waits on: past its time, or ended. */
+export const PAST: Answer = refused(410, "the run is past its time");
+/** Done of a run that has not fetched its spec. */
+const SPEC_FIRST = refused(409, "the spec was not fetched");
 
 const isOutput = (name: string): name is OutputFile =>
   (OUTPUT_FILES as ReadonlyArray<string>).includes(name);
@@ -176,11 +203,19 @@ export const make = (storage: Storage, parts: Parts) =>
         if (!(yield* live(c, now))) return undefined;
         const box = yield* storage.box;
         if (box !== undefined && same(box, c)) return box;
-        // Another run's box: what it had open or abandoned stays recorded, as abandoned.
+        // Another run's box: what it had open or abandoned stays recorded, as abandoned, and what
+        // done answered it, beside this one.
         const left =
           box === undefined ? [] : [...box.abandoned, ...box.open.map((r) => ({ ...box, ...r }))];
+        const earlier = [
+          ...(box?.earlier ?? []),
+          ...(box?.answered === undefined
+            ? []
+            : [{ attempt: box.attempt, run: box.run, answer: box.answered }]),
+        ];
         return {
           ...fresh(c),
+          ...(earlier.length > 0 ? { earlier } : {}),
           abandoned: left.map(({ attempt, run, name, seq, length }) => ({
             attempt,
             run,
@@ -379,14 +414,30 @@ export const make = (storage: Storage, parts: Parts) =>
      * again once done was answered, the same answer; until then, the parts again. Then `sweep`,
      * once it has committed.
      */
+    /**
+     * Done, inside the caller's transaction, at the time it read. A run's first answer is stored
+     * and is what every later done of it is told, whatever the answer, until its attempt is
+     * purged: a run of the record's attempt, or one a box holds an answer for. Any other run (of an
+     * attempt the record no longer holds, or none, or never started) is refused, unrecorded, as not
+     * this job's; nothing makes it the record's again.
+     */
     const doneIn = (c: Caller, now: number): Effect.Effect<Answer> =>
       Effect.gen(function* () {
         const held = yield* storage.box;
-        if (held !== undefined && same(held, c) && held.answered !== undefined)
-          return held.answered;
+        const stored = storedAnswer(held, c);
+        if (stored !== undefined) return stored;
         const box = held !== undefined && same(held, c) && held.done ? held : yield* mine(c, now);
-        if (box === undefined) return NOT_YOURS;
-        if (!box.specServed) return refused(409, "the spec was not fetched");
+        if (box === undefined) {
+          const job = yield* storage.job;
+          if (job === undefined || c.attempt !== job.attempt || c.run < 1 || c.run > job.runs)
+            return NOT_YOURS;
+          yield* storage.putBox(withAnswer(held, c, PAST));
+          return PAST;
+        }
+        if (!box.specServed) {
+          yield* storage.putBox({ ...box, answered: SPEC_FIRST });
+          return SPEC_FIRST;
+        }
         if (!box.done) yield* storage.putBox({ ...box, done: true });
         return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
       });
@@ -399,7 +450,8 @@ export const make = (storage: Storage, parts: Parts) =>
     return { spec, specIn, upload, done, doneIn, sweep };
   });
 
-const fresh = (c: Caller): Box => ({
+/** A run's box before it has made any call. */
+export const fresh = (c: Caller): Box => ({
   ...c,
   specServed: false,
   nextSeq: 0,

@@ -120,7 +120,7 @@ export class InvalidRequest extends Data.TaggedError("InvalidRequest")<{
 }> {}
 
 /** What done is answered when the machine no longer waits on the run: its time is past. */
-const PAST: Mailbox.Answer = { _tag: "Refused", status: 410, reason: "the run is past its time" };
+const PAST = Mailbox.PAST;
 
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = (ports: Ports, storage: Storage): O.World => ({
@@ -253,8 +253,9 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
        * at one time: only while the machine waits on this run's result are its files checked.
        * Their result is then the machine's event, and done is answered as the machine took it at
        * the time that transaction reads: refused, the run past its time, if it no longer waited.
-       * The first answer stored with the box is the answer, for ever: every transaction that would
-       * store one reads it first, and keeps it if one is there. Asked again, it is what done says.
+       * A run's first answer, whatever it is, is stored, and is the answer for ever: every
+       * transaction that would store one reads it first, and keeps it if one is there; the
+       * mailbox's `doneIn` says which runs have one. Asked again, it is what done says.
        * One check of a run's files runs in an instance, and a done meanwhile is told its answer;
        * one evicted while its files were checked is checked again, while the machine still waits.
        */
@@ -264,16 +265,15 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
             job !== undefined &&
             job.attempt === caller.attempt &&
             Mailbox.jobboxRun(job, now)?.run === caller.run;
-          const mine = (box: Mailbox.Box | undefined): box is Mailbox.Box =>
-            box !== undefined && box.attempt === caller.attempt && box.run === caller.run;
           /**
            * Stores `answer` as this run's, in a transaction that has read none stored: each that
-           * would store one reads the box first, and an answer stored there stands, for ever.
+           * would store one reads the box first, and an answer stored there stands, for ever. A
+           * box purged meanwhile is left purged.
            */
           const keep = (answer: Mailbox.Answer) =>
             Effect.gen(function* () {
               const box = yield* storage.box;
-              if (mine(box)) yield* storage.putBox({ ...box, answered: answer });
+              if (box !== undefined) yield* storage.putBox(Mailbox.withAnswer(box, caller, answer));
               return answer;
             });
           const fixed = yield* storage.transaction(
@@ -282,7 +282,7 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
               const held = yield* storage.box;
               // Asked again once answered: the answer, which `doneIn` gives.
               const answer = yield* mailbox.doneIn(caller, now);
-              if ((mine(held) && held.answered !== undefined) || answer._tag !== "Done")
+              if (Mailbox.storedAnswer(held, caller) !== undefined || answer._tag !== "Done")
                 return { answer, job: undefined };
               const job = yield* storage.job;
               if (waits(job, now)) return { answer, job };
@@ -305,8 +305,8 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
             return yield* object.transact((step, now) =>
               Effect.gen(function* () {
                 // An answer stored since this done read the box stands: nothing is stepped.
-                const box = yield* storage.box;
-                if (mine(box) && box.answered !== undefined) return box.answered;
+                const stored = Mailbox.storedAnswer(yield* storage.box, caller);
+                if (stored !== undefined) return stored;
                 // The machine takes it only while it waits on the run; past its time, the step
                 // records the deadline instead. The answer is that, judged at the same time.
                 const taken = waits(yield* storage.job, now);

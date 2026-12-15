@@ -45,7 +45,7 @@ describe("a PR's label events", () => {
   it("theReadAsksForTheLast20LabelEventsOfThePr", () => {
     expect(Q.LABEL_EVENTS).toBe(20);
     expect(Q.PR_FIELDS).toContain(
-      "labelEvents: timelineItems(last: 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT])",
+      "labelEvents: timelineItems(last: 20, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { totalCount nodes",
     );
   });
 
@@ -109,6 +109,73 @@ describe("a PR's label events", () => {
     }
   });
 
+  // Not recorded: the recording above predates the selection of `id` and `actor`. These are
+  // written as GitHub's schema gives them: every event has an `id`; `actor` names a bot by its
+  // slug, with `__typename` `Bot`.
+  describe("where an event falls and who made it", () => {
+    const event = (extra: { [k: string]: Json }): Json => ({
+      __typename: "LabeledEvent",
+      createdAt: "2026-12-02T15:49:56Z",
+      label: { name: "mergeloop" },
+      ...extra,
+    });
+    const read = (nodes: ReadonlyArray<Json>, bot?: string) =>
+      readPullRequest(node({ labelEvents: { nodes: [...nodes] } }), bot).labelEvents;
+
+    it("anEventCarriesItsNodeId", () => {
+      expect(read([event({ id: "LE_1" })])).toEqual([
+        { kind: "labeled", label: "mergeloop", at: Date.parse("2026-12-02T15:49:56Z"), id: "LE_1" },
+      ]);
+    });
+
+    it("anEventOfThisAppsBotIsTheAppsByItsSlugOrItsLoginInAnyCase", () => {
+      const bot = "mergeloop[bot]";
+      for (const login of ["mergeloop", "MergeLoop", "mergeloop[bot]"]) {
+        const [e] = read([event({ id: "x", actor: { __typename: "Bot", login } })], bot);
+        expect(e).toMatchObject({ byApp: true });
+      }
+    });
+
+    it("anEventOfAPersonAnotherBotOrNoActorIsNotTheApps", () => {
+      const bot = "mergeloop[bot]";
+      const events = read(
+        [
+          event({ id: "1", actor: { __typename: "User", login: "mergeloop" } }),
+          event({ id: "2", actor: { __typename: "Bot", login: "dependabot" } }),
+          event({ id: "3", actor: null }),
+          event({ id: "4" }),
+        ],
+        bot,
+      );
+      for (const e of events) expect(e).not.toHaveProperty("byApp");
+      // Without the App's login, no event is the App's.
+      const [e] = read([event({ id: "5", actor: { __typename: "Bot", login: "mergeloop" } })]);
+      expect(e).not.toHaveProperty("byApp");
+    });
+
+    it("anEventWithAnEmptyIdHasNoPlace", () => {
+      const [e] = read([event({ id: "" })]);
+      expect(e).not.toHaveProperty("id");
+    });
+
+    it("aReadCountsThePrsLabelEventsInAll", () => {
+      const pr = (count: Json) =>
+        readPullRequest(node({ labelEvents: { totalCount: count, nodes: [event({ id: "1" })] } }));
+      expect(pr(47).labelEventCount).toBe(47);
+      expect(pr(0).labelEventCount).toBe(0);
+      for (const bad of [null, -1, 1.5, "47"] as ReadonlyArray<Json>) {
+        expect(pr(bad)).not.toHaveProperty("labelEventCount");
+      }
+      expect(readPullRequest(node({})).labelEventCount).toBeUndefined();
+    });
+
+    it("anItemOfALabelGoneKeepsItsPlace", () => {
+      expect(read([event({ id: "LE_9", label: null })])).toEqual([
+        { kind: "unreadable", id: "LE_9" },
+      ]);
+    });
+  });
+
   it("aReadWithoutLabelEventsHasNone", () => {
     expect(readPullRequest(node({})).labelEvents).toEqual([]);
   });
@@ -148,6 +215,52 @@ describe("a PR's label events", () => {
         expect(pr.number).toBe(377);
         expect(pr.labelEvents[0]).toEqual({ kind: "unreadable" });
         expect(pr.labelEvents).toHaveLength(5);
+      }),
+    );
+
+    it.effect("readsTheAppsLoginOnlyForALabelEventABotMade", () =>
+      Effect.gen(function* () {
+        const prOf = (actor: Json) =>
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequest: node({
+                  labelEvents: {
+                    nodes: [
+                      {
+                        __typename: "LabeledEvent",
+                        id: "LE_1",
+                        createdAt: "2026-12-02T15:49:56Z",
+                        actor,
+                        label: { name: "mergeloop" },
+                      },
+                    ],
+                  },
+                }),
+                defaultBranchRef: { name: "main", rules: { nodes: [] } },
+                codeowners0: null,
+                codeowners1: null,
+                codeowners2: null,
+              },
+            },
+          });
+        const person = serve([[200, "", prOf({ __typename: "User", login: "a" })]]);
+        const read = yield* Effect.provide(
+          GitHub.use((gh) => gh.pullRequest(repo(), 377)),
+          person.layer,
+        );
+        expect(read.labelEvents[0]).not.toHaveProperty("byApp");
+        expect(person.lines()).toHaveLength(1);
+        const bot = serve([
+          [200, "", prOf({ __typename: "Bot", login: "mergeloop" })],
+          [200, "", JSON.stringify({ slug: "mergeloop" })],
+        ]);
+        const ours = yield* Effect.provide(
+          GitHub.use((gh) => gh.pullRequest(repo(), 377)),
+          bot.layer,
+        );
+        expect(ours.labelEvents[0]).toMatchObject({ byApp: true, id: "LE_1" });
+        expect(bot.lines()[1]).toBe("GET /app");
       }),
     );
 

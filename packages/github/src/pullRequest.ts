@@ -87,14 +87,19 @@ export interface StackRef {
  * milliseconds since the epoch (GitHub's are to the second). `unreadable`: an item the read could
  * not take for an event of a named label at a time (a null item, one with no label, of another
  * kind); it keeps its place, and says nothing of which label it was or when.
+ *
+ * `id`: the event's node id, which places it in the PR's history; none when the answer gave none.
+ * `byApp`: made by this App's installation, as its `actor` says; absent, someone else's.
  */
 export type LabelEvent =
   | {
       readonly kind: "labeled" | "unlabeled";
       readonly label: string;
       readonly at: number;
+      readonly id?: string;
+      readonly byApp?: true;
     }
-  | { readonly kind: "unreadable" };
+  | { readonly kind: "unreadable"; readonly id?: string };
 
 export interface PullRequest {
   readonly number: PrNumber;
@@ -112,6 +117,12 @@ export interface PullRequest {
   readonly labels: ReadonlyArray<string>;
   /** The last label events on its timeline, oldest first: what says who labeled it when. */
   readonly labelEvents: ReadonlyArray<LabelEvent>;
+  /**
+   * How many label events the PR has in all, as the same read counts them: the `i`-th of
+   * `labelEvents` is the PR's `labelEventCount - labelEvents.length + i`-th. None when the
+   * answer gave no count.
+   */
+  readonly labelEventCount?: number;
   /**
    * The changed files, up to 100: what the trunk's code owners are checked against. Empty when
    * the query did not ask.
@@ -262,6 +273,11 @@ export interface RepoSnapshot {
   readonly failed: ReadonlyArray<PullRequest>;
   /** Queue labels the repo does not have yet, of trigger, priority and failed, in that order. */
   readonly missingLabels: ReadonlyArray<string>;
+  /**
+   * PRs a reader of the snapshot needed and could not read this time: neither listed nor known
+   * not to be. GitHub's own snapshot names none.
+   */
+  readonly unread?: ReadonlyArray<PrNumber>;
 }
 
 /**

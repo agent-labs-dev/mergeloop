@@ -11,7 +11,7 @@ import { refPath } from "../http/paths.ts";
 import type { MergeState, PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
 import { commitsOf, diffIdOf } from "../wire/compare.ts";
 import { arr, at, bool, isNull, type Json, obj, str, u64, WireError } from "../wire/json.ts";
-import { fromNode, fromParts } from "../wire/pullRequestNode.ts";
+import { fromNode, fromParts, hasBotLabelEvent } from "../wire/pullRequestNode.ts";
 
 type Api_ = Api["Service"];
 
@@ -143,16 +143,29 @@ export const snapshotParts = (
     return { repository, prs: deduped };
   });
 
+/** This App's login, read only for an answer with a label event a bot made. */
+type Bot = Effect.Effect<string, GitHubError>;
+
+const botFor = (nodes: ReadonlyArray<Json>, bot: Bot | undefined) =>
+  bot !== undefined && nodes.some(hasBotLabelEvent)
+    ? Effect.map(bot, (b): string | undefined => b)
+    : Effect.succeed(undefined);
+
+/** The repo and its queued PRs, the label events of `bot` (this App's login) marked the App's. */
 export const snapshot = (
   api: Api_,
   repo: RepoName,
   labels: RepoConfig.Labels,
+  bot?: Bot,
 ): Effect.Effect<RepoSnapshot, GitHubError> =>
-  Effect.flatMap(snapshotParts(api, repo, labels), (parts) =>
-    parsing("snapshot", () =>
-      fromParts(parts.repository as Json, parts.prs as ReadonlyArray<Json>, labels),
-    ),
-  );
+  Effect.gen(function* () {
+    const parts = yield* snapshotParts(api, repo, labels);
+    const prs = parts.prs as ReadonlyArray<Json>;
+    const login = yield* botFor(prs, bot);
+    return yield* parsing("snapshot", () =>
+      fromParts(parts.repository as Json, prs, labels, login),
+    );
+  });
 
 /** A PR's node, whatever its state and labels. A PR GitHub does not have is not found. */
 export const pullRequestNode = (
@@ -173,11 +186,15 @@ export const pullRequestNode = (
     return pr;
   });
 
-/** A PR, queued or not, its code owners checked against the trunk's. */
+/**
+ * A PR, queued or not, its code owners checked against the trunk's, the label events of `bot`
+ * (this App's login) marked the App's.
+ */
 export const pullRequest = (
   api: Api_,
   repo: RepoName,
   number: PrNumber,
+  bot?: Bot,
 ): Effect.Effect<PullRequest, GitHubError> =>
   Effect.gen(function* () {
     const data = yield* api.graphql("pull request", Q.PULL_REQUEST, vars(repo, { number }));
@@ -185,7 +202,8 @@ export const pullRequest = (
     if (obj(at(r, "pullRequest")) === undefined) {
       return yield* new GitHubNotFound({ what: `no PR #${number} in ${repo.toString()}` });
     }
-    return yield* parsing("pull request", () => fromNode(at(r, "pullRequest"), r));
+    const login = yield* botFor([at(r, "pullRequest")], bot);
+    return yield* parsing("pull request", () => fromNode(at(r, "pullRequest"), r, login));
   });
 
 /** How many of the PR's first 100 review threads are unresolved, as GitHub has them now. */

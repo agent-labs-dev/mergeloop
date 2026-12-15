@@ -23,8 +23,10 @@ const github = Layer.effect(
     return GitHub.of({
       installationId: api.installationId,
       configFile: (repo) => R.configFile(api, repo),
-      snapshot: (repo, labels) => R.snapshot(api, repo, labels),
-      pullRequest: (repo, number) => R.pullRequest(api, repo, number),
+      // A label event says who made it: this App's bot is the queue's own writes. Its login is
+      // read once, and only when a bot made a label event the read shows.
+      snapshot: (repo, labels) => R.snapshot(api, repo, labels, app.botLogin),
+      pullRequest: (repo, number) => R.pullRequest(api, repo, number, app.botLogin),
       stackLayers: (repo, stack) => R.stackLayers(api, repo, stack),
       branchSha: (repo, branch) => R.branchSha(api, repo, branch),
       pullHead: (repo, number) => R.pullHead(api, repo, number),

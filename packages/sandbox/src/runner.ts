@@ -159,6 +159,11 @@ export interface Job {
   /** Container checks this attempt has issued: the last is check `checks`. Only grows. */
   readonly checks: number;
   readonly phase: Phase;
+  /**
+   * When the machine's alarm is next due: `nextAlarm` as of the step that stored this record or
+   * took its tick. The shell's, written as it stores the record; no other event moves it.
+   */
+  readonly tickAt?: number;
 }
 
 export type Reply =

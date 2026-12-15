@@ -109,11 +109,23 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      */
     let draining = false;
     let idle: Deferred.Deferred<void> | undefined;
+    /** When the machine's alarm is due for `job`: as stored, or, for a record from before, now. */
+    const tickOf = (job: R.Job, now: number) => job.tickAt ?? machine.nextAlarm(job, now);
+    /** The drain is over: the alarm is set for what is left, now no drain will run it. */
     const settle = Effect.suspend(() => {
       draining = false;
       const d = idle;
       idle = undefined;
-      return d === undefined ? Effect.void : Deferred.succeed(d, undefined);
+      return Effect.andThen(
+        Effect.ignore(
+          storage.transaction(
+            Effect.gen(function* () {
+              yield* schedule(yield* storage.job, yield* Clock.currentTimeMillis);
+            }),
+          ),
+        ),
+        d === undefined ? Effect.void : Deferred.succeed(d, undefined),
+      );
     });
     /** Waits until no drain runs. */
     const settled = Effect.suspend(() => {
@@ -124,34 +136,49 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
 
     /**
      * Sets the alarm to the first of the machine's next for `job` and when what is owed is next to
-     * be tried: never later, nor deleted while anything is owed. An alarm already due is left to
-     * fire, since moving it would put it back.
+     * be tried: never later, nor deleted while anything is owed. While a drain runs, what is due is
+     * its to send, and the alarm is only there should the object be evicted: never before
+     * `STOP_TICK_MS` from now, so an alarm that fires meanwhile cannot set itself for now again.
+     * With no drain running, an alarm already due is left to fire, since moving it would put back
+     * what is due; while one runs, the drain is doing that, and it is moved to the floor.
      */
     const schedule = (job: R.Job | undefined, now: number) =>
       Effect.gen(function* () {
         const set = yield* alarm.get;
-        if (set !== null && set <= now) return;
+        if (set !== null && set <= now && !draining) return;
         const owed = yield* storage.owed;
-        const times = [
-          ...(job === undefined ? [] : [machine.nextAlarm(job, now)]),
-          ...owed.map((o) => Math.max(now, o.at)),
-        ];
-        const want = times.length === 0 ? null : Math.min(...times);
+        const times = [...(job === undefined ? [] : [tickOf(job, now)]), ...owed.map((o) => o.at)];
+        const floor = draining ? now + R.STOP_TICK_MS : now;
+        const want = times.length === 0 ? null : Math.max(floor, Math.min(...times));
         if (want === null) {
           if (set !== null) yield* alarm.delete;
         } else if (want !== set) yield* alarm.set(want);
       });
 
-    /** One step, inside the caller's transaction: what it replies, with the record stored. */
-    const stepIn = (e: R.Event) =>
+    /**
+     * One step, inside the caller's transaction, at the time it read: what it replies, with the
+     * record stored.
+     */
+    const stepIn = (e: R.Event, now: number) =>
       Effect.gen(function* () {
         const job = yield* storage.job;
-        const now = yield* Clock.currentTimeMillis;
         const next = machine.step(job, e, now);
-        if (next.job !== job) yield* storage.putJob(next.job);
+        // The machine's next tick, fixed as the record enters a state, or takes its tick: only
+        // then, so no step that only counts, as a send recorded, puts it back.
+        const moved =
+          e._tag === "Alarm" ||
+          (next.job !== undefined &&
+            (job === undefined ||
+              job.attempt !== next.job.attempt ||
+              R.stateOf(job) !== R.stateOf(next.job)));
+        const stored =
+          next.job === undefined || !moved
+            ? next.job
+            : { ...next.job, tickAt: machine.nextAlarm(next.job, now) };
+        if (stored !== job) yield* storage.putJob(stored);
         const owed = next.effects.filter((c): c is Action => !isReply(c));
         if (owed.length > 0) yield* storage.owe(owed, now + retryAfter(0));
-        yield* schedule(next.job, now);
+        yield* schedule(stored, now);
         return next.effects.filter(isReply).map((c) => c.reply);
       });
 
@@ -189,7 +216,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
               // Every send recorded before it is made, in the transaction that finds it current:
               // one run again after an eviction is told apart from the first.
               const record = machine.sent(c);
-              if (record !== undefined) yield* stepIn(record);
+              if (record !== undefined) yield* stepIn(record, now);
               // The record may have moved the job on: sent only while still the job's.
               const recorded = yield* storage.job;
               if (machine.current(recorded, c)) {
@@ -216,7 +243,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
               yield* schedule(yield* storage.job, now);
               return [];
             }
-            return yield* stepIn(answered.value);
+            return yield* stepIn(answered.value, now);
           }),
         );
         if (answered.value !== undefined) yield* answer(attemptOf(answered.value), replies);
@@ -233,7 +260,12 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     /** An event from outside: stepped, stored, then what it owes run. */
     const event = (e: R.Event) =>
       Effect.gen(function* () {
-        yield* answer(attemptOf(e), yield* storage.transaction(stepIn(e)));
+        yield* answer(
+          attemptOf(e),
+          yield* storage.transaction(
+            Effect.flatMap(Clock.currentTimeMillis, (now) => stepIn(e, now)),
+          ),
+        );
         yield* drain;
       });
 
@@ -247,7 +279,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         const { attempt, replies } = yield* storage.transaction(
           Effect.gen(function* () {
             const attempt = (yield* storage.lastAttempt) + 1;
-            const replies = yield* stepIn({ _tag: "Start", request, digest, attempt });
+            const now = yield* Clock.currentTimeMillis;
+            const replies = yield* stepIn({ _tag: "Start", request, digest, attempt }, now);
             if ((yield* storage.job)?.attempt === attempt) yield* storage.setLastAttempt(attempt);
             return { attempt, replies };
           }),
@@ -261,8 +294,35 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         return (yield* Deferred.isDone(d)) ? yield* Deferred.await(d) : UNANSWERED;
       });
 
-    /** The alarm: the machine's tick first, whatever is owed, then what is owed and due. */
-    const tick = event({ _tag: "Alarm" });
+    /**
+     * The alarm. While a drain runs, it does nothing but set the alarm again, past the floor: what
+     * is due is the drain's. Else the machine's tick, only when the machine's own alarm is due, not
+     * when the alarm woke for what is owed; then what is owed and due.
+     */
+    const tick = Effect.suspend(() =>
+      Effect.gen(function* () {
+        if (draining) {
+          yield* storage.transaction(
+            Effect.gen(function* () {
+              yield* schedule(yield* storage.job, yield* Clock.currentTimeMillis);
+            }),
+          );
+          return;
+        }
+        const replies = yield* storage.transaction(
+          Effect.gen(function* () {
+            const job = yield* storage.job;
+            const now = yield* Clock.currentTimeMillis;
+            if (job !== undefined && tickOf(job, now) <= now)
+              return yield* stepIn({ _tag: "Alarm" }, now);
+            // Woken for what is owed: the drain runs it, and sets the alarm once it is over.
+            return [];
+          }),
+        );
+        yield* answer(undefined, replies);
+        yield* drain;
+      }),
+    );
 
     // A rebuilt object owes what its last instance did not finish: each at its time, on the alarm.
     yield* storage.transaction(
@@ -275,6 +335,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
       start,
       event,
       alarm: tick,
+      /** Whether a drain runs now: what the alarm's floor reads. */
+      draining: Effect.sync(() => draining),
       /** The record as it is stored. */
       job: storage.transaction(storage.job),
     };

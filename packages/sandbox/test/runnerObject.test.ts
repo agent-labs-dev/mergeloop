@@ -2,6 +2,7 @@
 // visible, each command checked as current before it runs, and a rebuild after a crash at any
 // operation re-issuing what is owed and nothing else.
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -259,19 +260,24 @@ describe("the runner's object", () => {
       const m = memory();
       const { storage, alarm, world: w } = m.build(world([]));
       const obj = yield* O.serve(storage, alarm, w);
+      // The machine's next alarm, as of the step that stored the record: no later event moves it.
       const check = Effect.gen(function* () {
         const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
         if (m.s.job === undefined) return expect(m.s.alarm).toBe(null);
-        expect(m.s.alarm).toBe(R.nextAlarm(m.s.job, now));
+        expect(m.s.alarm).toBe(m.s.job.tickAt);
+        expect(m.s.alarm).toBeGreaterThanOrEqual(now);
       });
       yield* obj.start(request(), "d1");
       yield* check;
       const job = m.s.job as R.Job;
       yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run: runOf(job) });
       yield* check;
+      const before = m.s.alarm;
       yield* TestClock.adjust(10_000);
+      // A cancel of another job is not this record's: the alarm stays where the record put it.
       yield* obj.event({ _tag: "Cancel", digest: "other" });
       yield* check;
+      expect(m.s.alarm).toBe(before);
     }),
   );
 
@@ -359,6 +365,74 @@ describe("the runner's object", () => {
         "ReleaseLease",
         "Deliver",
       ]);
+    }),
+  );
+
+  it.effect("takes the machine's tick before it runs what is owed, however long that runs", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const blocked = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const {
+        storage,
+        alarm,
+        world: w,
+      } = m.build((c, s) =>
+        c._tag === "Revoke"
+          ? Effect.andThen(
+              Deferred.succeed(blocked, undefined),
+              Effect.as(Deferred.await(release), undefined),
+            )
+          : world([])(c, s),
+      );
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* obj.start(request(), "d1");
+      const job = m.s.job as R.Job;
+      yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run: runOf(job) });
+      // A command owed and due, whose call does not end until it is let go.
+      m.s.owed.push({ id: 99, command: { _tag: "Revoke", attempt: 0 }, at: 0, tries: 0 });
+      // Past the run's deadline, the alarm: the deadline is taken before the call goes out.
+      yield* TestClock.adjust(R.RUN_MS);
+      m.s.alarm = null;
+      const ticking = yield* Effect.forkChild(obj.alarm);
+      yield* Deferred.await(blocked);
+      expect(m.s.job?.phase._tag).toBe("Stopping");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(ticking);
+    }),
+  );
+
+  it.effect("takes the machine's tick only at its time, not when the alarm wakes for a retry", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      // An update that never answers: owed, and tried again 5 s on.
+      const {
+        storage,
+        alarm,
+        world: w,
+      } = m.build((c, s) =>
+        c._tag === "UpdateBranch" ? Effect.die("no answer") : world([])(c, s),
+      );
+      const obj = yield* O.serve(storage, alarm, w);
+      yield* obj.start(request({ task: "rebase" }), "d1");
+      const job = m.s.job as R.Job;
+      const run = runOf(job);
+      yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
+      yield* obj.event({
+        _tag: "Prepared",
+        attempt: job.attempt,
+        run,
+        report: { _tag: "Clean", created: "new" },
+      });
+      for (let i = 0; i < 5 && R.stateOf(m.s.job as R.Job) !== "Moving:updating"; i++)
+        yield* fire(m, obj);
+      expect(R.stateOf(m.s.job as R.Job)).toBe("Moving:updating");
+      // The alarm wakes for the update's retry, before the machine's own tick: still updating.
+      yield* fire(m, obj);
+      const tickAt = (m.s.job as R.Job).tickAt as number;
+      const now = yield* Clock.currentTimeMillis;
+      expect(now).toBeLessThan(tickAt);
+      expect(R.stateOf(m.s.job as R.Job)).toBe("Moving:updating");
     }),
   );
 

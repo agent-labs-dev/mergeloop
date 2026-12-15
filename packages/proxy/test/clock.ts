@@ -4,8 +4,11 @@
 // call waiting for room goes through its waits at once; without it, only the test moves it.
 import type { Clock } from "../src/handler.ts";
 
-/** Any instant: the tests' deadlines are counted from it. */
-export const T0 = 1_800_000_000_000;
+/**
+ * The tests' instant, their deadlines counted from it: long past the machine's own, so a deadline
+ * read from the machine's clock instead of this one has already gone, and a test says so.
+ */
+export const T0 = 1_000_000_000_000;
 
 interface Timer {
   readonly at: number;
@@ -49,6 +52,19 @@ export class TestClock implements Clock {
       // The step that slept has run: its wait is over at once, as far as this clock goes.
       if (this.auto) queueMicrotask(() => this.advance(Math.max(0, at - this.t)));
     });
+
+  /** A tick every `ms`, from now, until `signal` aborts: moved only by `advance`, never by a sleep. */
+  readonly every = (ms: number, tick: () => void, signal: AbortSignal) => {
+    const at = (from: number): Timer => ({
+      at: from + ms,
+      fire: () => {
+        if (signal.aborted) return;
+        tick();
+        this.timers.push(at(this.t));
+      },
+    });
+    if (!signal.aborted) this.timers.push(at(this.t));
+  };
 
   /** Moves the clock `ms` on, firing every timer due by then, in order. */
   advance(ms: number) {

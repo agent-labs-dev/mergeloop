@@ -167,6 +167,10 @@ const world = (
           return { _tag: "LeaseAcquired", attempt: c.attempt } as const;
         case "ReadPr":
           return { _tag: "PrRead", attempt: c.attempt, pr } as const;
+        case "StartContainer":
+          return { _tag: "ContainerStarted", attempt: c.attempt, run: c.run } as const;
+        case "DestroyRuns":
+          return { _tag: "RunsDestroyed", attempt: c.attempt, run: c.run } as const;
         case "CheckContainer":
           return {
             _tag: "ContainerStatus",

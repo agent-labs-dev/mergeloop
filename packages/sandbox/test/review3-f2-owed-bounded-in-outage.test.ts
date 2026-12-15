@@ -87,9 +87,7 @@ describe("R3-F2: runner_owed stays bounded during a failing Stopping outage", ()
             : c._tag === "ReadPr"
               ? Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr })
               : c._tag === "StartContainer"
-                ? Effect.succeed(
-                    undefined,
-                  ) /* Changed, at this layer: no ContainerStarted event before #528 */
+                ? Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run })
                 : c._tag === "StopContainer" || c._tag === "CheckContainer"
                   ? Effect.fail("container api down")
                   : Effect.succeed(undefined),

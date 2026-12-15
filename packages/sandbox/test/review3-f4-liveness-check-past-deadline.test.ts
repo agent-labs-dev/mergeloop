@@ -19,8 +19,6 @@ const request = (task: J.Task): J.Request =>
     task,
     // Changed: a review's params added, as it now requires (R3-F5).
     ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
-    // Changed: a review's params added, as it now requires (R3-F5).
-    ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
     agent: true,
     publishMode: "move",
   }) as J.Request;
@@ -105,9 +103,7 @@ describe("R3-F4: a liveness check past its deadlines", () => {
             if (c._tag === "ReadPr")
               return Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr });
             if (c._tag === "StartContainer")
-              return Effect.succeed(
-                undefined,
-              ) /* Changed, at this layer: no ContainerStarted event before #528 */;
+              return Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
             if (c._tag === "CheckContainer") {
               if (failChecks) return Effect.fail("unanswered");
               sentPastDeadline.push(c);

@@ -115,6 +115,36 @@ const drive = (more: Partial<J.Request>, ...steps: Array<Make | [number, Make]>)
 const accepted = [ev.lease, ev.pr()];
 
 describe("step, rule by rule", () => {
+  it("a box still working at the job's ceiling ends there, whatever its own deadline", () => {
+    // A rebase's Publisher finds a conflict; its agent's run begins an hour on, so the run's own
+    // deadline falls past the job's ceiling.
+    const { job } = drive(
+      { task: "rebase" },
+      ...accepted,
+      ev.fetched,
+      ev.conflict,
+      [59 * MIN, ev.status(false)],
+      [60 * MIN, ev.fetched],
+      [R.JOB_CEILING_MS, ev.alarm],
+    );
+    expect(job?.phase).toMatchObject({
+      _tag: "Stopping",
+      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
+    });
+  });
+
+  it("no phase is begun at or past the job's ceiling", () => {
+    const { job, last } = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict, [
+      R.JOB_CEILING_MS,
+      ev.status(false),
+    ]);
+    expect(tags(last)).not.toContain("StartContainer");
+    expect(job?.phase).toMatchObject({
+      _tag: "Notifying",
+      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
+    });
+  });
+
   it("ends a run whose files fail their checks as invalid, and publishes nothing", () => {
     const invalid: Make = (j) => ({
       _tag: "Done",

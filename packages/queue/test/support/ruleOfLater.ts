@@ -6,7 +6,7 @@ import type { PullRequest } from "@mergeloop/github";
 import { type Baseline, type LabelEffect, QueueStore, RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { laterThan, opposed, Reads, settles } from "../../src/Labels.ts";
+import { fresh, laterThan, opposed, Reads, settles } from "../../src/Labels.ts";
 import { Fake, TRIGGER } from "./FakeGitHub.ts";
 import { Run } from "./Run.ts";
 
@@ -63,10 +63,14 @@ export const ruleOfLater = (N: ReadonlyArray<number>) =>
       const shownEvents = history.slice(start, end);
       const truth = shownEvents.filter((_, i) => start + i >= b);
       const r = read(shownEvents, end);
-      expect(laterThan(r, after)).toEqual(truth);
+      const f = fresh(r, 0);
+      if (f === undefined) throw new Error("a read that adds up is fresh at 0");
+      expect(laterThan(f, after)).toEqual(truth);
       // A short window whose count is not its own, or a count below its events: placed nowhere.
       const off = shownEvents.length < 20 ? read(shownEvents, end + 1) : read(shownEvents, 19);
-      expect(laterThan(off, after)).toBeUndefined();
+      expect(fresh(off, 0)).toBeUndefined();
+      // Behind a count the queue saw: not fresh, however it adds up.
+      expect(fresh(r, end + 1)).toBeUndefined();
       for (const change of ["add", "remove"] as const) {
         const against = change === "remove" ? "labeled" : "unlabeled";
         const w = { ...effect(change, TRIGGER), after };
@@ -74,12 +78,11 @@ export const ruleOfLater = (N: ReadonlyArray<number>) =>
           (e) => e.kind === against && e.label === TRIGGER && e.byApp !== true,
         );
         // A read that lags the baseline cannot say; nor one whose window starts past it unseen.
-        expect(opposed(w, r)).toBe(
+        expect(opposed(w, f)).toBe(
           end < b ? undefined : seen ? true : start > b ? undefined : false,
         );
-        expect(opposed(w, off)).toBeUndefined();
         // Unmade, it is settled exactly by someone else's later change of its label.
-        expect(settles([w], { ...r, labels: [] }).seqs.length > 0).toBe(
+        expect(settles([w], f, []).seqs.length > 0).toBe(
           truth.some((e) => e.kind !== "unreadable" && e.label === TRIGGER && e.byApp !== true),
         );
       }

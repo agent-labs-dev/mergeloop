@@ -25,15 +25,14 @@ import {
   type GitHubError,
   GitHubFailed,
   isBudgetExceeded,
-  LABEL_EVENTS,
   LABEL_HISTORY_MOST,
 } from "@mergeloop/github";
-import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import { type LabelEffect, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { baselineOf, opposed } from "./Labels.ts";
+import { fresh, opposed } from "./Labels.ts";
 import { limitUntil, META, metaNumber } from "./Meta.ts";
 import { Billing } from "./Seams.ts";
 
@@ -81,68 +80,102 @@ type Made =
   | { readonly kind: "billing" };
 
 /**
- * Makes `op`. A label write is made only if the PR's history shows no change of its label by
- * another actor, later than the write's baseline, that opposes it (`Labels.opposed`): whoever put
- * the trigger back after the queue decided to take it off decided later, and that stands
- * (`retired`). Nor is a label put on a PR closed or merged since. A read that cannot say whether
- * the write is opposed decides nothing: one that lags behind the count the queue has read of the
- * PR waits; when its window starts past the baseline, the history is read again as far back as
- * the baseline, up to `LABEL_HISTORY_MOST` events; when that cannot say either, the write waits,
- * and is tried again.
+ * Whether label write `self` is opposed, and whether its PR is open, from reads of its PR each
+ * `fresh` against everything the queue saw of it before: its baseline, the count the queue stored,
+ * and each count read before in this delivery. A read that cannot say fails the try, which is
+ * made again later: one behind any of those, or not adding up; or a history whose window starts
+ * past the baseline, read again as far back as the baseline, up to `LABEL_HISTORY_MOST` events,
+ * that still cannot.
+ */
+type Verdict = { readonly against: boolean; readonly open: boolean };
+
+/** A read that cannot decide the write: the try fails, and is made again later. */
+const cannot = (why: string) => new GitHubFailed({ reason: why });
+
+const decide = (
+  repo: RepoName,
+  self: LabelEffect,
+): Effect.Effect<Verdict, GitHubError | StoreError, GitHub | QueueStore> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const q = yield* QueueStore;
+    const pr = yield* gh.pullRequest(repo, self.pr as PrNumber);
+    let floor = Math.max(self.after, (yield* q.labelReads([self.pr])).get(self.pr) ?? 0);
+    const first = fresh(pr, floor);
+    if (first === undefined) return yield* cannot("its read is behind one the queue made");
+    let against = opposed(self, first);
+    if (against === undefined) {
+      floor = Math.max(floor, first.count);
+      const back = Math.min(first.count - self.after, LABEL_HISTORY_MOST);
+      const history = yield* gh.labelHistory(repo, self.pr as PrNumber, back);
+      const longer = fresh(history, floor, back);
+      if (longer === undefined) {
+        return yield* cannot("its longer read is behind one the queue made");
+      }
+      against = opposed(self, longer);
+    }
+    if (against === undefined) {
+      return yield* cannot("its label history does not reach back to where it was decided");
+    }
+    return { against, open: pr.state === "OPEN" };
+  });
+
+/**
+ * Makes `op`, of PR `op.pr`: a failure of it names the PR. A label write is made only if the PR's
+ * history shows no change of its label by another actor, later than the write's baseline, that
+ * opposes it (`Labels.opposed`): whoever put the trigger back after the queue decided to take it
+ * off decided later, and that stands (`retired`). Nor is a label put on a PR closed or merged
+ * since. A read that cannot decide it fails the try (`decide`).
  */
 const make = (
   repo: RepoName,
   seq: number,
   op: Op,
-): Effect.Effect<Made, GitHubError | StoreError, GitHub | QueueStore | Billing> =>
-  Effect.gen(function* () {
-    const gh = yield* GitHub;
-    switch (op.op) {
-      case "comment": {
-        const known = yield* (yield* QueueStore).stickyComment(op.pr);
-        const id = yield* gh.stickyComment(repo, op.pr, op.body, known);
-        return {
-          kind: "comment",
-          id: Option.contains(known, id) ? Option.none() : Option.some(id),
-        };
+): Effect.Effect<Made, GitHubError | StoreError, GitHub | QueueStore | Billing> => {
+  const made: Effect.Effect<Made, GitHubError | StoreError, GitHub | QueueStore | Billing> =
+    Effect.gen(function* () {
+      const gh = yield* GitHub;
+      switch (op.op) {
+        case "comment": {
+          const known = yield* (yield* QueueStore).stickyComment(op.pr);
+          const id = yield* gh.stickyComment(repo, op.pr, op.body, known);
+          return {
+            kind: "comment",
+            id: Option.contains(known, id) ? Option.none() : Option.some(id),
+          };
+        }
+        case "label": {
+          const q = yield* QueueStore;
+          const found = yield* q.labelEffect(seq);
+          if (Option.isNone(found)) return { kind: "label", retired: true };
+          const self = found.value;
+          // A read that failed, or could not decide it, fails this try: requests were made for
+          // it. What says to stop (GitHub's limit, a spent budget) stops the delivery with no try
+          // counted, and GitHub's answer that the PR is not there settles its writes (`deliver`).
+          const read = yield* decide(repo, self);
+          // A merged PR carries none of the queue's labels, as the Rust's: nothing is put on one, nor
+          // on one closed, which no step queues.
+          if (read.against || (op.change === "add" && !read.open)) {
+            return { kind: "label", retired: true };
+          }
+          yield* op.change === "add"
+            ? gh.addLabel(repo, op.pr, op.label)
+            : gh.removeLabel(repo, op.pr, op.label);
+          return { kind: "label", retired: false };
+        }
+        case "billing":
+          yield* (yield* Billing).queued(op.isPrivate, op.authors);
+          return { kind: "billing" };
       }
-      case "label": {
-        const q = yield* QueueStore;
-        const pr = yield* gh.pullRequest(repo, op.pr);
-        const found = yield* q.labelEffect(seq);
-        if (Option.isNone(found)) return { kind: "label", retired: true };
-        const self = found.value;
-        const count = baselineOf(pr);
-        // A read behind one the queue made already may not show a change since: it waits.
-        const known = (yield* q.labelReads([op.pr])).get(op.pr);
-        if (count !== undefined && known !== undefined && count < known) {
-          return yield* new GitHubFailed({ reason: "its read lags one the queue made already" });
-        }
-        let against = opposed(self, pr);
-        if (against === undefined && count !== undefined && count - self.after > LABEL_EVENTS) {
-          const back = Math.min(count - self.after, LABEL_HISTORY_MOST);
-          against = opposed(self, yield* gh.labelHistory(repo, op.pr, back), back);
-        }
-        if (against === undefined) {
-          return yield* new GitHubFailed({
-            reason: "its label history does not reach back to where the write was decided",
-          });
-        }
-        // A merged PR carries none of the queue's labels, as the Rust's: nothing is put on one, nor
-        // on one closed, which no step queues.
-        if (against || (op.change === "add" && pr.state !== "OPEN")) {
-          return { kind: "label", retired: true };
-        }
-        yield* op.change === "add"
-          ? gh.addLabel(repo, op.pr, op.label)
-          : gh.removeLabel(repo, op.pr, op.label);
-        return { kind: "label", retired: false };
-      }
-      case "billing":
-        yield* (yield* Billing).queued(op.isPrivate, op.authors);
-        return { kind: "billing" };
-    }
-  });
+    });
+  return made.pipe(
+    Effect.mapError((e) =>
+      e._tag === "GitHubFailed" && e.of === undefined && !isBudgetExceeded(e)
+        ? new GitHubFailed({ reason: e.reason, of: op.pr })
+        : e,
+    ),
+  );
+};
 
 /** What an alarm may still make: one budget, shared by every delivery of the alarm. */
 export interface Budget {

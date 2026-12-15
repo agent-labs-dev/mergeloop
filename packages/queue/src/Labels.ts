@@ -45,6 +45,7 @@ import {
   GitHub,
   type GitHubError,
   GitHubFailed,
+  isBudgetExceeded,
   LABEL_EVENTS,
   PullRequest,
 } from "@mergeloop/github";
@@ -79,52 +80,58 @@ export const baselineOf = (history: History, page = LABEL_EVENTS): Baseline | un
   return shown < page && count !== shown ? undefined : count;
 };
 
-/** The named events of `history` with their indexes in the PR's whole history, if it is placed. */
-const placed = (
-  history: History,
-  page: number,
-):
-  | { readonly first: number; readonly events: ReadonlyArray<readonly [number, Event]> }
-  | undefined => {
+declare const usable: unique symbol;
+
+/**
+ * A read of a PR's label history a decision may use: placed, and behind nothing the queue has seen
+ * of the PR. Only `fresh` makes one; every decision about the queue's label writes takes one.
+ */
+export interface Fresh {
+  readonly [usable]: true;
+  /** How many label events the PR has, as this read counts them. */
+  readonly count: Baseline;
+  /** The index of its first event in the PR's whole history. */
+  readonly first: number;
+  /** Its named events, each with its index. */
+  readonly events: ReadonlyArray<readonly [number, Event]>;
+}
+
+/**
+ * The one way a read of a PR's label history (`history`, which asked for its last `page` events)
+ * becomes something a decision may use. None when it does not add up (`baselineOf`), or when it is
+ * behind what the queue has seen of the PR: a count below `floor`, which each caller makes the
+ * largest of the count the queue stored for the PR, every count read of it earlier in the same
+ * operation, and the baseline of the write it decides.
+ */
+export const fresh = (history: History, floor: number, page = LABEL_EVENTS): Fresh | undefined => {
   const count = baselineOf(history, page);
-  if (count === undefined) return undefined;
+  if (count === undefined || count < floor) return undefined;
   const first = count - history.labelEvents.length;
   return {
+    count,
     first,
     events: history.labelEvents.flatMap((e, i) =>
       e.kind === "unreadable" ? [] : [[first + i, e] as const],
     ),
-  };
+  } as unknown as Fresh;
 };
 
-/** The events of `history` later than `after`, in order; `undefined` when the read is unplaced. */
-export const laterThan = (
-  history: History,
-  after: Baseline,
-  page = LABEL_EVENTS,
-): ReadonlyArray<Event> | undefined =>
-  placed(history, page)
-    ?.events.filter(([i]) => i >= after)
-    .map(([, e]) => e);
+/** The events of `read` later than `after`, in order. */
+export const laterThan = (read: Fresh, after: Baseline): ReadonlyArray<Event> =>
+  read.events.filter(([i]) => i >= after).map(([, e]) => e);
 
 /**
- * Whether another actor changed `effect`'s label against it later than its baseline, as the read
- * `history` shows: then the write is not made. `undefined` when the read cannot say: it is
- * unplaced; it lags, counting fewer events than the baseline; or it shows no opposing event and
- * starts past the baseline, so events it does not show could oppose.
+ * Whether another actor changed `effect`'s label against it later than its baseline, as `read`
+ * shows: then the write is not made. `undefined` when the read cannot say: it counts fewer events
+ * than the baseline, or it shows no opposing event and starts past the baseline, so events it does
+ * not show could oppose.
  */
-export const opposed = (
-  effect: LabelEffect,
-  history: History,
-  page = LABEL_EVENTS,
-): boolean | undefined => {
-  const read = placed(history, page);
-  if (read === undefined || (history.labelEventCount ?? 0) < effect.after) return undefined;
+export const opposed = (effect: LabelEffect, read: Fresh): boolean | undefined => {
+  if (read.count < effect.after) return undefined;
   const op = opOf(effect);
   const against = op.change === "remove" ? "labeled" : "unlabeled";
-  const seen = read.events.some(
-    ([i, ev]) =>
-      i >= effect.after && ev.label === op.label && ev.kind === against && ev.byApp !== true,
+  const seen = laterThan(read, effect.after).some(
+    (ev) => ev.label === op.label && ev.kind === against && ev.byApp !== true,
   );
   if (seen) return true;
   return read.first > effect.after ? undefined : false;
@@ -136,13 +143,17 @@ interface Settled {
   readonly claimed: ReadonlyMap<number, string>;
 }
 
+/** What a read that cannot be used settles: nothing. */
+const nothing: Settled = { seqs: [], claimed: new Map() };
+
 /**
  * What a read settles of `effects`, one PR's label writes in order, settled ones too: by its
  * history, and its `labels`, which must show a write of the queue's its history shows.
  */
 export const settles = (
   effects: ReadonlyArray<LabelEffect>,
-  read: History & { readonly labels: ReadonlyArray<string> },
+  read: Fresh,
+  labels: ReadonlyArray<string>,
 ): Settled => {
   const taken = new Set(effects.flatMap((e) => Option.toArray(e.claimed)));
   const seqs = new Set<number>();
@@ -150,7 +161,6 @@ export const settles = (
   for (const e of effects) {
     if (Option.isSome(e.settled)) continue;
     const later = laterThan(read, e.after);
-    if (later === undefined) continue;
     const op = opOf(e);
     const ofLabel = later.filter((ev) => ev.label === op.label);
     if (ofLabel.some((ev) => ev.byApp !== true)) {
@@ -158,7 +168,7 @@ export const settles = (
       continue;
     }
     // Only a write GitHub took shows as an event of the queue's, on labels that show it.
-    if (Option.isNone(e.delivered) || read.labels.includes(op.label) !== (op.change === "add")) {
+    if (Option.isNone(e.delivered) || labels.includes(op.label) !== (op.change === "add")) {
       continue;
     }
     const own = ofLabel.find(
@@ -208,9 +218,10 @@ export const LabelReads = Context.Reference<Reads>("@mergeloop/queue/LabelReads"
 export const shown = (
   pr: PullRequest.PullRequest,
   effects: ReadonlyArray<LabelEffect>,
+  read: Fresh | undefined,
 ): readonly [PullRequest.PullRequest, Settled] => {
   const own = effects.filter((e) => e.pr === pr.number);
-  const settled = settles(own, pr);
+  const settled = read === undefined ? nothing : settles(own, read, pr.labels);
   const last = new Map<string, LabelOp["change"]>();
   for (const e of own) {
     if (Option.isSome(e.settled) || settled.seqs.includes(e.seq)) continue;
@@ -240,30 +251,35 @@ export const ShowLabels = Context.Reference<Show>("@mergeloop/queue/ShowLabels",
 /** `show`'s view of `pr`, with the labels GitHub showed it with. */
 const asShown =
   (show: Show): Show =>
-  (pr, effects) => {
-    const [view, settled] = show(pr, effects);
+  (pr, effects, read) => {
+    const [view, settled] = show(pr, effects, read);
     return [{ ...view, onGitHub: pr.labels }, settled];
   };
 
 /**
  * A repo's snapshot as the queue decided it: each listed PR as `show` shows it, kept in a list
- * while it shows that list's label. A PR whose read does not add up is named in `unread`.
+ * while it shows that list's label. A PR whose read is not `fresh` (it does not add up, or is
+ * behind the count `stored` for it) is named in `unread`; `counts`, of the fresh ones.
  */
 const shownSnapshot = (
   snap: PullRequest.RepoSnapshot,
   labels: RepoConfig.Labels,
   effects: ReadonlyArray<LabelEffect>,
+  stored: ReadonlyMap<number, Baseline>,
   show: Show,
-): readonly [PullRequest.RepoSnapshot, ReadonlyArray<Settled>] => {
+): readonly [PullRequest.RepoSnapshot, ReadonlyArray<Settled>, Map<number, Baseline>] => {
   const settled: Array<Settled> = [];
   const seen = new Map<number, PullRequest.PullRequest>();
   const unread: Array<PrNumber> = [];
+  const counts = new Map<number, Baseline>();
   for (const pr of [...snap.labeled, ...snap.failed]) {
     if (seen.has(pr.number)) continue;
-    const [view, s] = show(pr, effects);
+    const read = fresh(pr, stored.get(pr.number) ?? 0);
+    const [view, s] = show(pr, effects, read);
     settled.push(s);
     seen.set(pr.number, view);
-    if (baselineOf(pr) === undefined) unread.push(pr.number);
+    if (read === undefined) unread.push(pr.number);
+    else counts.set(pr.number, read.count);
   }
   // Each list is of the PRs GitHub listed that show its label, in the order GitHub listed them.
   const listed = [...seen.values()];
@@ -272,20 +288,24 @@ const shownSnapshot = (
     labeled: listed.filter((pr) => PullRequest.hasLabel(pr, labels.trigger)),
     failed: listed.filter((pr) => PullRequest.hasLabel(pr, labels.failed)),
   };
-  return [unread.length === 0 ? view : { ...view, unread }, settled];
+  return [unread.length === 0 ? view : { ...view, unread }, settled, counts];
 };
 
 /**
  * GitHub as the steps read it: every PR as the queue decided it (`shown`), each read counting
  * where the PR's label history stands (`reads`, kept by the store too).
  *
- * A read whose count and events do not add up counts nothing and settles nothing: a label write
- * of its PR stands on the count the queue kept, or is not decided (`Pending.commit`). In a
- * snapshot, such a PR is named in `unread`, and nothing is decided of it this time.
+ * Every read of a PR's label history goes through `fresh`, against the count the queue stored for
+ * the PR. One that is not fresh counts nothing and settles nothing: a label write of its PR stands
+ * on the count the queue kept, or is not decided (`Pending.commit`). In a snapshot, such a PR is
+ * named in `unread`, and nothing is decided of it this time.
  *
  * What a read settles, and the counts it saw, commit in a transaction of their own: what GitHub
  * shows is true whatever the step then does. A store that fails the view fails the read, as
- * GitHub failing it would: its step runs again.
+ * GitHub failing it would: its step runs again. A read of one PR names that PR in whatever fails
+ * it (`GitHubFailed.of`), the store's part too; what says nothing was sent, or to stop for now (a
+ * spent request budget, GitHub's rate limit), and GitHub's answer that a PR is not there, pass as
+ * they are.
  */
 export const asDecided = (
   gh: GitHub["Service"],
@@ -299,15 +319,15 @@ export const asDecided = (
       q.labelEffects,
       (e) => new GitHubFailed({ reason: `the label view's read: ${e.message}` }),
     );
-    /** Commits what reads of `prs` settled and counted. */
-    const record = (prs: ReadonlyArray<PullRequest.PullRequest>, settled: ReadonlyArray<Settled>) =>
+    const stored = (prs: ReadonlyArray<number>) =>
+      Effect.mapError(
+        q.labelReads(prs),
+        (e) => new GitHubFailed({ reason: `the label view's read: ${e.message}` }),
+      );
+    /** Commits what reads settled, and the counts of the fresh ones. */
+    const record = (counts: ReadonlyMap<number, Baseline>, settled: ReadonlyArray<Settled>) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        const counts = new Map<number, Baseline>();
-        for (const pr of prs) {
-          const count = baselineOf(pr);
-          if (count !== undefined) counts.set(pr.number, count);
-        }
         const seqs = settled.flatMap((s) => s.seqs);
         const claimed = new Map(settled.flatMap((s) => [...s.claimed]));
         const known = yield* store.transaction(
@@ -323,10 +343,14 @@ export const asDecided = (
           (e) => new GitHubFailed({ reason: `the label view's record: ${e.message}` }),
         ),
       );
-    /** `read`, of PR `n`: failing otherwise than by GitHub's limit, it names the PR it failed for. */
-    const ofPr = <A>(n: number, read: Effect.Effect<A, GitHubError>) =>
-      Effect.mapError(read, (e) =>
-        e._tag === "GitHubFailed" && e.of === undefined
+    /**
+     * `op`, all of it, about PR `n`: a failure of it names `n`. What says nothing was sent (a spent
+     * budget) or to stop for now (GitHub's rate limit), and GitHub's answer that something is not
+     * there, pass as they are: each keeps its own class.
+     */
+    const ofPr = <A, R>(n: number, op: Effect.Effect<A, GitHubError, R>) =>
+      Effect.mapError(op, (e) =>
+        e._tag === "GitHubFailed" && e.of === undefined && !isBudgetExceeded(e)
           ? new GitHubFailed({ reason: e.reason, of: n })
           : e,
       );
@@ -337,28 +361,37 @@ export const asDecided = (
       mergedAs: (repo, n, head) => ofPr(n, gh.mergedAs(repo, n, head)),
       unresolvedThreads: (repo, n) => ofPr(n, gh.unresolvedThreads(repo, n)),
       fixesUsed: (repo, n) => ofPr(n, gh.fixesUsed(repo, n)),
+      labelHistory: (repo, n, last) => ofPr(n, gh.labelHistory(repo, n, last)),
       snapshot: (repo, labels) =>
         Effect.gen(function* () {
           const snap = yield* gh.snapshot(repo, labels);
           const all = yield* effects;
-          const [view, settled] = shownSnapshot(snap, labels, all, show);
+          const listed = [...snap.labeled, ...snap.failed].map((pr) => pr.number);
+          const kept = yield* stored([...new Set(listed)]);
+          for (const [pr, count] of kept) reads.saw(pr, count);
+          const [view, settled, counts] = shownSnapshot(snap, labels, all, kept, show);
           // A label the repo no longer has is on no PR: the writes of it are settled.
           const gone = all
             .filter((e) => Option.isNone(e.settled) && snap.missingLabels.includes(opOf(e).label))
             .map((e) => e.seq);
-          yield* record(
-            [...snap.labeled, ...snap.failed],
-            [...settled, { seqs: gone, claimed: new Map() }],
-          );
+          yield* record(counts, [...settled, { seqs: gone, claimed: new Map() }]);
           return view;
         }),
       pullRequest: (repo, number) =>
-        Effect.gen(function* () {
-          const pr = yield* ofPr(number, gh.pullRequest(repo, number));
-          const all = yield* effects;
-          const [view, settled] = show(pr, all);
-          yield* record([pr], [settled]);
-          return view;
-        }),
+        ofPr(
+          number,
+          Effect.gen(function* () {
+            const pr = yield* gh.pullRequest(repo, number);
+            const all = yield* effects;
+            const kept = (yield* stored([number])).get(number);
+            if (kept !== undefined) reads.saw(number, kept);
+            const read = fresh(pr, kept ?? 0);
+            const [view, settled] = show(pr, all, read);
+            yield* record(read === undefined ? new Map() : new Map([[number, read.count]]), [
+              settled,
+            ]);
+            return view;
+          }),
+        ),
     });
   });

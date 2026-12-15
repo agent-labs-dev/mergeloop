@@ -7,7 +7,7 @@ import type { PrNumber } from "@mergeloop/core";
 import type { PullRequest } from "@mergeloop/github";
 import type { Baseline, LabelEffect } from "@mergeloop/store";
 import * as Option from "effect/Option";
-import { baselineOf, type History, opposed, Reads, settles, shown } from "../src/Labels.ts";
+import { baselineOf, fresh, type History, opposed, Reads, settles, shown } from "../src/Labels.ts";
 import { ruleOfLater } from "./support/ruleOfLater.ts";
 
 const TRIGGER = "mergeloop";
@@ -65,6 +65,25 @@ const pr = (
     labelEventCount: labelEvents.length,
   }) as unknown as PullRequest.PullRequest;
 
+/** `opposed` on `history` as `fresh` takes it, behind nothing: `undefined` when it cannot. */
+const oppose = (effect: LabelEffect, history: History, page?: number) => {
+  const read = fresh(history, 0, page);
+  return read === undefined ? undefined : opposed(effect, read);
+};
+
+/** `settles` on `read` as `fresh` takes it: nothing when it cannot. */
+const settle = (
+  effects: ReadonlyArray<LabelEffect>,
+  read: History & { readonly labels: ReadonlyArray<string> },
+) => {
+  const f = fresh(read, 0);
+  return f === undefined ? { seqs: [], claimed: new Map() } : settles(effects, f, read.labels);
+};
+
+/** `shown` on `pr`'s read as `fresh` takes it. */
+const showRead = (pr: PullRequest.PullRequest, effects: ReadonlyArray<LabelEffect>) =>
+  shown(pr, effects, fresh(pr, 0));
+
 /** A person's labeling, before any decision: where each decision below stands (one event). */
 const start = ev("E0", "labeled", TRIGGER);
 
@@ -72,33 +91,33 @@ describe("a write is opposed by another actor's change against it after its base
   const take = effect(1, "remove", TRIGGER, 1);
 
   it("isOpposedByAPersonPuttingTheLabelBackAfterIt", () => {
-    expect(opposed(take, read([start, ev("P", "labeled", TRIGGER)]))).toBe(true);
+    expect(oppose(take, read([start, ev("P", "labeled", TRIGGER)]))).toBe(true);
   });
 
   it("isNotOpposedByTheQueuesOwnEventHoweverLateItLanded", () => {
     // The queue's own earlier write landing late, after an eviction or with GitHub's clock off by
     // any amount: its actor says it is the queue's.
-    expect(opposed(take, read([start, ev("Q", "labeled", TRIGGER, true)]))).toBe(false);
+    expect(oppose(take, read([start, ev("Q", "labeled", TRIGGER, true)]))).toBe(false);
   });
 
   it("isNotOpposedByWhatItsDecidingReadShowedAlready", () => {
     // A person's change the deciding read showed, however close in time to the decision.
     const seen = effect(1, "remove", TRIGGER, 2);
-    expect(opposed(seen, read([start, ev("P", "labeled", TRIGGER)]))).toBe(false);
+    expect(oppose(seen, read([start, ev("P", "labeled", TRIGGER)]))).toBe(false);
   });
 
   it("isOpposedByAPersonsChangeTheDecidingReadDidNotShowEvenInTheSameSecond", () => {
     // GitHub dates events to the second: the change and the decision share one. Only the place
     // in the history counts.
-    expect(opposed(take, read([start, ev("P", "labeled", TRIGGER)]))).toBe(true);
+    expect(oppose(take, read([start, ev("P", "labeled", TRIGGER)]))).toBe(true);
   });
 
   it("isNotOpposedByAChangeOfAnotherLabelOrInItsOwnDirection", () => {
-    expect(opposed(take, read([start, ev("P", "labeled", "bug")]))).toBe(false);
-    expect(opposed(take, read([start, ev("P", "unlabeled", TRIGGER)]))).toBe(false);
+    expect(oppose(take, read([start, ev("P", "labeled", "bug")]))).toBe(false);
+    expect(oppose(take, read([start, ev("P", "unlabeled", TRIGGER)]))).toBe(false);
     const put = effect(1, "add", TRIGGER, 1);
-    expect(opposed(put, read([start, ev("P", "unlabeled", TRIGGER)]))).toBe(true);
-    expect(opposed(put, read([start, ev("P", "labeled", TRIGGER)]))).toBe(false);
+    expect(oppose(put, read([start, ev("P", "unlabeled", TRIGGER)]))).toBe(true);
+    expect(oppose(put, read([start, ev("P", "labeled", TRIGGER)]))).toBe(false);
   });
 
   it("placesAWindowThatMovedOnByItsCount", () => {
@@ -107,50 +126,50 @@ describe("a write is opposed by another actor's change against it after its base
       ...Array.from({ length: 19 }, (_, i) => ev(`X${i}`, "labeled", "bug")),
       ev("P", "labeled", TRIGGER),
     ];
-    expect(opposed(take, read(window, 30))).toBe(true);
+    expect(oppose(take, read(window, 30))).toBe(true);
     // Decided at 30, the same person's event is not later.
-    expect(opposed(effect(1, "remove", TRIGGER, 30), read(window, 30))).toBe(false);
+    expect(oppose(effect(1, "remove", TRIGGER, 30), read(window, 30))).toBe(false);
   });
 
   it("cannotSayOnAReadThatLags", () => {
     // Decided at 2: a read that ends at 1, or at 0, cannot show what came after the decision.
     const decided = effect(1, "remove", TRIGGER, 2);
-    expect(opposed(decided, read([start]))).toBeUndefined();
-    expect(opposed(decided, read([]))).toBeUndefined();
+    expect(oppose(decided, read([start]))).toBeUndefined();
+    expect(oppose(decided, read([]))).toBeUndefined();
     // One that ends at the baseline shows that nothing came after.
-    expect(opposed(decided, read([start, ev("Q", "labeled", "bug")]))).toBe(false);
+    expect(oppose(decided, read([start, ev("Q", "labeled", "bug")]))).toBe(false);
   });
 
   it("cannotSayWhenTheReadIsUnplaced", () => {
     const uncounted = { labelEvents: [start, ev("P", "labeled", TRIGGER)] };
-    expect(opposed(take, uncounted)).toBeUndefined();
+    expect(oppose(take, uncounted)).toBeUndefined();
     // A count less than the events shown is no count.
-    expect(opposed(take, read([start, ev("P", "labeled", TRIGGER)], 1))).toBeUndefined();
+    expect(oppose(take, read([start, ev("P", "labeled", TRIGGER)], 1))).toBeUndefined();
     // Fewer events than a page, and a count that is not theirs: GitHub counted at another moment
     // than it listed, so the events cannot be placed.
-    expect(opposed(take, read([start], 2))).toBeUndefined();
+    expect(oppose(take, read([start], 2))).toBeUndefined();
   });
 
   it("cannotSayWhenTheWindowStartsPastTheBaselineAndShowsNoOpposition", () => {
     // 30 events, the read showing 11 to 30, the write decided at 3: events 3 to 10 are unseen.
     const window = Array.from({ length: 20 }, (_, i) => ev(`X${i}`, "labeled", "bug"));
-    expect(opposed(effect(1, "remove", TRIGGER, 3), read(window, 30))).toBeUndefined();
+    expect(oppose(effect(1, "remove", TRIGGER, 3), read(window, 30))).toBeUndefined();
     // Read back far enough, as the delivery does, it can say.
     const longer = [
       ...Array.from({ length: 10 }, (_, i) => ev(`Y${i}`, "labeled", "bug")),
       ...window,
     ];
-    expect(opposed(effect(1, "remove", TRIGGER, 3), read(longer, 30), 100)).toBe(false);
-    expect(opposed(effect(1, "remove", TRIGGER, 10), read(window, 30))).toBe(false);
+    expect(oppose(effect(1, "remove", TRIGGER, 3), read(longer, 30), 100)).toBe(false);
+    expect(oppose(effect(1, "remove", TRIGGER, 10), read(window, 30))).toBe(false);
   });
 
   it("skipsAnItemTheReadCouldNotTakeAndKeepsItsPlace", () => {
     const gone: PullRequest.LabelEvent = { kind: "unreadable", id: "X" };
-    expect(opposed(take, read([start, gone, ev("P", "labeled", TRIGGER)]))).toBe(true);
-    expect(opposed(take, read([start, gone]))).toBe(false);
+    expect(oppose(take, read([start, gone, ev("P", "labeled", TRIGGER)]))).toBe(true);
+    expect(oppose(take, read([start, gone]))).toBe(false);
     // The unreadable item takes index 1: a write decided after it is opposed only by what follows.
     expect(
-      opposed(effect(1, "remove", TRIGGER, 3), read([start, gone, ev("P", "labeled", TRIGGER)])),
+      oppose(effect(1, "remove", TRIGGER, 3), read([start, gone, ev("P", "labeled", TRIGGER)])),
     ).toBe(false);
   });
 });
@@ -158,7 +177,7 @@ describe("a write is opposed by another actor's change against it after its base
 describe("a write is settled by its own event, or by anyone else's later change of its label", () => {
   it("isSettledByItsOwnEventAfterItsBaselineAndClaimsIt", () => {
     const take = effect(1, "remove", TRIGGER, 1, delivered);
-    expect(settles([take], read([start, ev("Q", "unlabeled", TRIGGER, true)]))).toEqual({
+    expect(settle([take], read([start, ev("Q", "unlabeled", TRIGGER, true)]))).toEqual({
       seqs: [1],
       claimed: new Map([[1, "Q"]]),
     });
@@ -174,19 +193,19 @@ describe("a write is settled by its own event, or by anyone else's later change 
     });
     const fresh = effect(2, "remove", TRIGGER, 3);
     const history = [start, ev("Q", "unlabeled", TRIGGER, true), ev("P", "labeled", TRIGGER)];
-    expect(settles([old, fresh], read(history, 3, [TRIGGER])).seqs).toEqual([]);
+    expect(settle([old, fresh], read(history, 3, [TRIGGER])).seqs).toEqual([]);
   });
 
   it("isNotSettledByItsOwnKindOfEventBeforeGitHubTookIt", () => {
     // A removal like it, made by the queue after the baseline: not this write's, not yet made.
     const take = effect(1, "remove", TRIGGER, 1);
-    expect(settles([take], read([start, ev("Q", "unlabeled", TRIGGER, true)])).seqs).toEqual([]);
+    expect(settle([take], read([start, ev("Q", "unlabeled", TRIGGER, true)])).seqs).toEqual([]);
   });
 
   it("isSettledByNothingWhenUnplaced", () => {
     const placed = effect(1, "remove", TRIGGER, 0, delivered);
     expect(
-      settles([placed], { labelEvents: [ev("P", "unlabeled", TRIGGER)], labels: [] }).seqs,
+      settle([placed], { labelEvents: [ev("P", "unlabeled", TRIGGER)], labels: [] }).seqs,
     ).toEqual([]);
   });
 
@@ -194,7 +213,7 @@ describe("a write is settled by its own event, or by anyone else's later change 
     // Two removals the same, both made, one event GitHub shows: it is the first's.
     const first = effect(1, "remove", TRIGGER, 1, delivered);
     const second = effect(2, "remove", TRIGGER, 1, delivered);
-    expect(settles([first, second], read([start, ev("Q", "unlabeled", TRIGGER, true)]))).toEqual({
+    expect(settle([first, second], read([start, ev("Q", "unlabeled", TRIGGER, true)]))).toEqual({
       seqs: [1],
       claimed: new Map([[1, "Q"]]),
     });
@@ -208,29 +227,29 @@ describe("a write is settled by its own event, or by anyone else's later change 
     });
     const again = effect(2, "remove", TRIGGER, 1, delivered);
     const history = [start, ev("Q", "unlabeled", TRIGGER, true)];
-    expect(settles([old, again], read(history)).seqs).toEqual([]);
+    expect(settle([old, again], read(history)).seqs).toEqual([]);
     const own = [
       ...history,
       ev("L", "labeled", TRIGGER, true),
       ev("R", "unlabeled", TRIGGER, true),
     ];
-    expect(settles([old, again], read(own)).claimed).toEqual(new Map([[2, "R"]]));
+    expect(settle([old, again], read(own)).claimed).toEqual(new Map([[2, "R"]]));
   });
 
   it("isNotSettledByAnEventOfTheQueuesInTheOtherDirection", () => {
     const take = effect(1, "remove", TRIGGER, 1, delivered);
     expect(
-      settles([take], read([start, ev("Q", "labeled", TRIGGER, true)], 2, [TRIGGER])).seqs,
+      settle([take], read([start, ev("Q", "labeled", TRIGGER, true)], 2, [TRIGGER])).seqs,
     ).toEqual([]);
   });
 
   it("isSettledByAnotherActorsLaterChangeOfItsLabelWhetherMadeOrRefused", () => {
     const refused = effect(1, "remove", TRIGGER, 1, { refused: true });
-    expect(settles([refused], read([start, ev("P", "unlabeled", TRIGGER)])).seqs).toEqual([1]);
-    expect(settles([refused], read([start, ev("P", "labeled", "bug")], 2, [TRIGGER])).seqs).toEqual(
+    expect(settle([refused], read([start, ev("P", "unlabeled", TRIGGER)])).seqs).toEqual([1]);
+    expect(settle([refused], read([start, ev("P", "labeled", "bug")], 2, [TRIGGER])).seqs).toEqual(
       [],
     );
-    expect(settles([refused], read([start], 1, [TRIGGER])).seqs).toEqual([]);
+    expect(settle([refused], read([start], 1, [TRIGGER])).seqs).toEqual([]);
   });
 
   it("isSettledWhenALaterWriteOfTheQueuesForItsLabelShowsAndNoOtherLabels", () => {
@@ -239,7 +258,7 @@ describe("a write is settled by its own event, or by anyone else's later change 
     const first = effect(1, "remove", TRIGGER, 1, delivered);
     const later = effect(2, "add", TRIGGER, 1, delivered);
     const other = effect(3, "add", FAILED, 1, delivered);
-    const { seqs } = settles(
+    const { seqs } = settle(
       [first, later, other],
       read([start, ev("Q", "labeled", TRIGGER, true)], 2, [TRIGGER]),
     );
@@ -248,77 +267,77 @@ describe("a write is settled by its own event, or by anyone else's later change 
     const failedFirst = effect(1, "add", FAILED, 1);
     const removal = effect(2, "remove", TRIGGER, 1, delivered);
     const history = read([start, ev("Q", "unlabeled", TRIGGER, true)], 2, []);
-    expect(settles([failedFirst, removal], history).seqs).toEqual([2]);
+    expect(settle([failedFirst, removal], history).seqs).toEqual([2]);
   });
 
   it("settlesNothingByAReadOlderThanItsWrite", () => {
     // GraphQL lagging a REST write: the read shows nothing after the baseline.
     const take = effect(1, "remove", TRIGGER, 1, delivered);
-    expect(settles([take], read([start], 1, [TRIGGER])).seqs).toEqual([]);
+    expect(settle([take], read([start], 1, [TRIGGER])).seqs).toEqual([]);
   });
 
   it("settlesNothingByAReadThatLagsBehindItsBaseline", () => {
     // Decided at 2; the read ends at 1: the person's old labeling in it is no later change.
     const take = effect(1, "remove", TRIGGER, 2);
-    expect(settles([take], read([start], 1, [TRIGGER])).seqs).toEqual([]);
+    expect(settle([take], read([start], 1, [TRIGGER])).seqs).toEqual([]);
   });
 
   it("settlesNothingByAReadWhoseLabelsLagItsHistory", () => {
     // The history shows the removal; the labels, read with it, still the trigger.
     const take = effect(1, "remove", TRIGGER, 1, delivered);
     const history = [start, ev("Q", "unlabeled", TRIGGER, true)];
-    expect(settles([take], read(history, 2, [TRIGGER])).seqs).toEqual([]);
-    expect(settles([take], read(history, 2, [])).seqs).toEqual([1]);
+    expect(settle([take], read(history, 2, [TRIGGER])).seqs).toEqual([]);
+    expect(settle([take], read(history, 2, [])).seqs).toEqual([1]);
   });
 });
 
 describe("a read shows the writes not settled", () => {
   it("isShownUntilSettledAndNotAfterEvenIfTheHistoryNoLongerShowsIt", () => {
     const take = effect(1, "remove", TRIGGER, 1, delivered);
-    const [view] = shown(pr([TRIGGER], []), [take]);
+    const [view] = showRead(pr([TRIGGER], []), [take]);
     expect(view.labels).toEqual([]);
     const settled = { ...take, settled: Option.some(1) };
-    const [shownAfter] = shown(pr([TRIGGER], []), [settled]);
+    const [shownAfter] = showRead(pr([TRIGGER], []), [settled]);
     expect(shownAfter.labels).toEqual([TRIGGER]);
   });
 
   it("showsGitHubAsItIsOnTheReadThatSettlesIt", () => {
     const take = effect(1, "remove", TRIGGER, 1, delivered);
-    const [view, settled] = shown(pr([TRIGGER], [start, ev("P", "labeled", TRIGGER)]), [take]);
+    const [view, settled] = showRead(pr([TRIGGER], [start, ev("P", "labeled", TRIGGER)]), [take]);
     expect(view.labels).toEqual([TRIGGER]);
     expect(settled.seqs).toEqual([1]);
   });
 
   it("takesOffWhatItRemovesAndNeverShowsOnWhatItAdds", () => {
     const writes = [effect(1, "add", FAILED, 1), effect(2, "remove", TRIGGER, 1)];
-    const [view] = shown(pr([TRIGGER, "bug"], [start]), writes);
+    const [view] = showRead(pr([TRIGGER, "bug"], [start]), writes);
     expect(view.labels).toEqual(["bug"]);
     expect(view.adding).toEqual([FAILED]);
   });
 
   it("namesAnAddGitHubDoesNotShowInAddingOnly", () => {
     const put = effect(1, "add", TRIGGER, 1, delivered);
-    const [off] = shown(pr([], [start]), [put]);
+    const [off] = showRead(pr([], [start]), [put]);
     expect(off.labels).toEqual([]);
     expect(off.adding).toEqual([TRIGGER]);
     // GitHub shows it: as GitHub shows it, nothing more.
-    const [on] = shown(pr([TRIGGER], [start]), [put]);
+    const [on] = showRead(pr([TRIGGER], [start]), [put]);
     expect(on.labels).toEqual([TRIGGER]);
     expect(on.adding).toBeUndefined();
   });
 
   it("goesByTheLastWriteOfEachLabel", () => {
     const addThenRemove = [effect(1, "add", TRIGGER, 1), effect(2, "remove", TRIGGER, 1)];
-    const [taken] = shown(pr([], [start]), addThenRemove);
+    const [taken] = showRead(pr([], [start]), addThenRemove);
     expect([taken.labels, taken.adding]).toEqual([[], undefined]);
     const removeThenAdd = [effect(1, "remove", TRIGGER, 1), effect(2, "add", TRIGGER, 1)];
-    const [put] = shown(pr([TRIGGER], [start]), removeThenAdd);
+    const [put] = showRead(pr([TRIGGER], [start]), removeThenAdd);
     expect([put.labels, put.adding]).toEqual([[TRIGGER], undefined]);
   });
 
   it("appliesOnlyThePrsOwnWrites", () => {
     const another = { ...effect(1, "remove", TRIGGER, 1), pr: 2 };
-    const [view] = shown(pr([TRIGGER], [start]), [another]);
+    const [view] = showRead(pr([TRIGGER], [start]), [another]);
     expect(view.labels).toEqual([TRIGGER]);
   });
 });

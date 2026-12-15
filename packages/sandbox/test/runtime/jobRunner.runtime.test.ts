@@ -294,12 +294,13 @@ test(
       result: { failure: "DeadlineExceeded" },
     });
     expect((yield* p.world).log.some((l) => l.startsWith("update"))).toBe(false);
-    // The JobBox's done, past the run's deadline: it no longer speaks; the alarm then ends it.
+    // The JobBox's done, past the run's deadline: the run is past its time, and that is its
+    // answer, stored; the alarm then ends it.
     const j = yield* runner("late-done");
     yield* j.call("start", request());
     yield* j.call("spec", first);
     yield* j.call("warp", R.RUN_MS, false);
-    expect(yield* j.call("done", first)).toMatchObject({ _tag: "Refused", status: 404 });
+    expect(yield* j.call("done", first)).toMatchObject({ _tag: "Refused", status: 410 });
     expect((yield* j.call<R.Job>("job")).phase).not.toHaveProperty("ending");
     yield* j.call("warp", 0, true);
     expect(yield* j.reaches(["Notifying"])).toBe("Notifying");
@@ -368,6 +369,7 @@ test(
     expect(yield* r.call("purgeEarlier")).toEqual({
       record: 2,
       box: 2,
+      answers: ["2/0"],
       spec: true,
       parts: { 1: false, 2: true, 10: true },
     });

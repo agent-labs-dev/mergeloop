@@ -97,14 +97,17 @@ export const make = Effect.gen(function* () {
     strike: (id) => run(sql`DELETE FROM runner_owed WHERE id = ${id}`).pipe(Effect.asVoid),
     lastAttempt: Effect.map(last.get, (n) => n ?? 0),
     setLastAttempt: last.put,
-    // The record of that attempt or an earlier one, with the box and parts of those attempts, and
-    // the spec once no record is left to serve it; never what is owed, nor the last attempt.
+    // The record of that attempt or an earlier one, with the box and parts of those attempts and
+    // the answers done gave their runs, and the spec once no record is left to serve it; never
+    // what is owed, nor the last attempt.
     purge: (attempt) =>
       Effect.gen(function* () {
         const record = yield* job.get;
         if (record !== undefined && record.attempt <= attempt) yield* job.put(undefined);
         const kept = yield* box.get;
         if (kept !== undefined && kept.attempt <= attempt) yield* box.put(undefined);
+        else if (kept?.earlier?.some((e) => e.attempt <= attempt))
+          yield* box.put({ ...kept, earlier: kept.earlier.filter((e) => e.attempt > attempt) });
         if ((yield* job.get) === undefined) yield* spec.put(undefined);
         yield* run(
           sql`DELETE FROM runner_chunk WHERE CAST(substr(part, 1, instr(part, '/') - 1) AS INTEGER) <= ${attempt}`,

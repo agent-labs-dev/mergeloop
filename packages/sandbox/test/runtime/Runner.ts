@@ -17,7 +17,7 @@ import type * as JR from "../../src/JobRunner.ts";
 import * as JO from "../../src/JobRunnerObject.ts";
 import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
-import type * as M from "../../src/mailbox.ts";
+import * as M from "../../src/mailbox.ts";
 import type * as R from "../../src/runner.ts";
 
 export interface World {
@@ -101,11 +101,13 @@ export interface RunnerShape {
   readonly failedTransaction: () => Effect.Effect<string | null>;
   /**
    * Stores a record of attempt 2, with its box, its spec and its part, and parts of attempts 1
-   * and 10; then purges attempt 1: what is left of each.
+   * and 10, and the box keeping done's answers of a run of each attempt; then purges attempt 1:
+   * what is left of each.
    */
   readonly purgeEarlier: () => Effect.Effect<{
     record: number | null;
     box: number | null;
+    answers: Array<string>;
     spec: boolean;
     parts: Record<string, boolean>;
   }>;
@@ -344,6 +346,10 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
                   parts: [],
                   abandoned: [],
                   done: false,
+                  earlier: [
+                    { attempt: 1, run: 1, answer: M.PAST },
+                    { attempt: 2, run: 0, answer: M.PAST },
+                  ],
                 });
               }),
             );
@@ -353,6 +359,9 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             return {
               record: (yield* rows.storage.job)?.attempt ?? null,
               box: (yield* rows.storage.box)?.attempt ?? null,
+              answers: ((yield* rows.storage.box)?.earlier ?? []).map(
+                (e) => `${e.attempt}/${e.run}`,
+              ),
               spec: (yield* rows.storage.spec) !== undefined,
               parts,
             };

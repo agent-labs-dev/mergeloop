@@ -19,8 +19,8 @@ const PLANTS = {
     [
       [
         "src/RunnerObject.ts",
-        "...owed.map((o) => o.at)]",
-        "...(job === undefined ? [] : owed.map((o) => o.at))]",
+        "for (const o of yield* storage.owed) if (o.at < first) first = o.at;",
+        "if (job !== undefined) for (const o of yield* storage.owed) if (o.at < first) first = o.at;",
       ],
     ],
   ],
@@ -145,7 +145,7 @@ const PLANTS = {
     [
       [
         "src/RunnerObject.ts",
-        "const floor = draining ? now + R.STOP_TICK_MS : now;",
+        "const floor = flying ? now + R.STOP_TICK_MS : now;",
         "const floor = now;",
       ],
       [

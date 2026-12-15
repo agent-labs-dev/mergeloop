@@ -76,10 +76,7 @@ export interface Slots {
 export interface GitHub {
   /** GitHub's record of the PR. */
   readonly readPr: (request: J.Request) => Effect.Effect<Answer<J.Pr>>;
-  /**
-   * Moves the branch under the intent; did not: GitHub refused. Unknown: it may still land.
-   * Bounded in time well inside `R.CONFIRM_MS`.
-   */
+  /** Moves the branch under the intent; did not: GitHub refused. Unknown: it may still land. */
   readonly updateBranch: (intent: R.Intent) => Effect.Effect<Answer<undefined, undefined>>;
   /** The ref's commit. */
   readonly branchSha: (ref: string) => Effect.Effect<Answer<string>>;
@@ -148,6 +145,18 @@ export class InvalidRequest extends Data.TaggedError("InvalidRequest")<{
   readonly reason: string;
 }> {}
 
+/**
+ * How long a port's call is waited for: past it, its answer is `Unknown`, and what it did may
+ * still land. So no port, however slow, holds the drain, nor the machine's deadlines behind it,
+ * longer than this; well inside `R.CONFIRM_MS`, so an update unanswered is one the confirmation's
+ * reads already allow for.
+ */
+export const PORT_MS = 60_000;
+
+/** A port's answer, or `Unknown` once it has taken `PORT_MS`. */
+const asked = <D, N>(call: Effect.Effect<Answer<D, N>>): Effect.Effect<Answer<D, N>> =>
+  Effect.map(Effect.timeoutOption(call, PORT_MS), (a) => (a._tag === "Some" ? a.value : Unknown));
+
 /** A port's call whose answer is not known: the command stays owed, to be tried again. */
 export class Unanswered extends Data.TaggedError("Unanswered")<{ readonly command: string }> {}
 
@@ -188,33 +197,35 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
       const none = () => undefined;
       switch (c._tag) {
         case "AcquireLease":
-          return yield* heard(c, yield* ports.slots.acquire(attempt, c.acceptedAt), {
+          return yield* heard(c, yield* asked(ports.slots.acquire(attempt, c.acceptedAt)), {
             did: () => ({ _tag: "LeaseAcquired", attempt }),
             didNot: () => ({ _tag: "AtCapacity", attempt }),
           });
         case "ReleaseLease":
-          return yield* heard(c, yield* ports.slots.release(attempt), { did: none });
+          return yield* heard(c, yield* asked(ports.slots.release(attempt)), { did: none });
         case "ReadPr":
           // GitHub not answering is the machine's own event: the start is refused for now.
-          return yield* heard(c, yield* ports.github.readPr((yield* job).request), {
+          return yield* heard(c, yield* asked(ports.github.readPr((yield* job).request)), {
             did: (pr) => ({ _tag: "PrRead", attempt, pr }),
             unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
           });
         case "StartContainer":
-          return yield* heard(c, yield* ports.containers.start(c), {
+          return yield* heard(c, yield* asked(ports.containers.start(c)), {
             did: () => ({ _tag: "ContainerStarted", attempt, run: c.run }),
             didNot: () => ({ _tag: "NotStarted", attempt, run: c.run }),
           });
         case "DestroyRuns":
-          return yield* heard(c, yield* ports.containers.destroy(attempt, c.run), {
+          return yield* heard(c, yield* asked(ports.containers.destroy(attempt, c.run)), {
             did: () => ({ _tag: "RunsDestroyed", attempt, run: c.run }),
           });
         case "StopContainer":
-          return yield* heard(c, yield* ports.containers.stop(attempt, c.run), { did: none });
+          return yield* heard(c, yield* asked(ports.containers.stop(attempt, c.run)), {
+            did: none,
+          });
         case "CheckContainer":
           return yield* heard(
             c,
-            yield* ports.containers.status(attempt, c.run, c.inactivityTimeoutMs),
+            yield* asked(ports.containers.status(attempt, c.run, c.inactivityTimeoutMs)),
             {
               did: (running) => ({
                 _tag: "ContainerStatus",
@@ -226,18 +237,18 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             },
           );
         case "UpdateBranch":
-          return yield* heard(c, yield* ports.github.updateBranch(c.intent), {
+          return yield* heard(c, yield* asked(ports.github.updateBranch(c.intent)), {
             did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
             didNot: () => ({ _tag: "BranchUpdateFailed", attempt, update: c.update }),
           });
         case "ReadBranch":
-          return yield* heard(c, yield* ports.github.branchSha(c.ref), {
+          return yield* heard(c, yield* asked(ports.github.branchSha(c.ref)), {
             did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
           });
         case "Revoke":
-          return yield* heard(c, yield* ports.revoke(attempt), { did: none });
+          return yield* heard(c, yield* asked(ports.revoke(attempt)), { did: none });
         case "Deliver":
-          return yield* heard(c, yield* ports.deliver(attempt, c.result), {
+          return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {
             did: none,
             didNot: () => ({ _tag: "DeliveryFailed", attempt }),
           });
@@ -411,7 +422,8 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
       reconcile: (lease: Lease) =>
         Effect.gen(function* () {
-          if ((yield* now) > lease.ceiling) yield* ports.containers.destroyAttempt(lease.attempt);
+          if ((yield* now) > lease.ceiling)
+            yield* asked(ports.containers.destroyAttempt(lease.attempt));
           return yield* confirm(lease);
         }),
       /** Every run of the attempt destroyed; a failure when that is not known to be done. */

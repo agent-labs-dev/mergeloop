@@ -513,13 +513,19 @@ describe("the runner's object, from outside", () => {
       const m = memory();
       const f = fakes();
       const begun = yield* Deferred.make<void>();
+      let from: number | undefined;
+      // The requester never answers until a day has passed, then refuses: no call is waited for
+      // longer than `PORT_MS`, so the day passes over calls tried again.
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
         deliver: () =>
-          Deferred.succeed(begun, undefined).pipe(
-            Effect.andThen(Effect.sleep(R.NOTIFY_FOR_MS + 1)),
-            Effect.as(JR.DidNot()),
-          ),
+          Effect.gen(function* () {
+            yield* Deferred.succeed(begun, undefined);
+            const now = yield* Clock.currentTimeMillis;
+            from ??= now;
+            if (now <= from + R.NOTIFY_FOR_MS) return yield* Effect.never;
+            return JR.DidNot();
+          }),
       });
       yield* runner.start(request());
       const caller = { attempt: 1, run: runOf(m.s.job) };
@@ -527,8 +533,13 @@ describe("the runner's object, from outside", () => {
       const done = yield* Effect.forkChild(runner.done(caller));
       // The result is taken, and its delivery begun, before the day passes.
       yield* Deferred.await(begun);
-      yield* TestClock.adjust(R.NOTIFY_FOR_MS + 1);
+      for (let i = 0; i < 20 && done.pollUnsafe() === undefined; i++)
+        yield* TestClock.adjust(JR.PORT_MS);
       yield* Fiber.join(done);
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Notifying" });
+      yield* TestClock.adjust(R.NOTIFY_FOR_MS);
+      m.s.alarm = null;
+      yield* runner.alarm;
       expect(yield* runner.status).toEqual({ attempt: 1, state: "Undeliverable" });
     }),
   );

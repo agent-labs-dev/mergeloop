@@ -2,6 +2,7 @@
 // above. The generated tests take their call durations and gaps from `CROSSINGS`, in turn, so a
 // full sweep of each crosses every one, which each checks; `test/time-constants.test.ts` checks this
 // list against the constants the modules declare.
+import * as JR from "../../src/JobRunner.ts";
 import * as JobSlots from "../../src/JobSlots.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
@@ -30,6 +31,7 @@ export const TIMES: ReadonlyArray<readonly [string, number]> = [
   ["JobSlots ANSWER_WITHIN_MS", JobSlots.ANSWER_WITHIN_MS],
   ["JobSlots RETRY_MS", JobSlots.RETRY_MS],
   ["SlotsObject RETRY_MS", SlotsObject.RETRY_MS],
+  ["JobRunner PORT_MS", JR.PORT_MS],
   ...[0, 1, 2, 3, 4, 5, 6, 7].map(
     (k) => [`RunnerObject retryAfter(${k})`, O.retryAfter(k)] as const,
   ),

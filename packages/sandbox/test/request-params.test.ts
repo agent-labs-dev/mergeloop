@@ -183,22 +183,23 @@ describe("what a job is asked", () => {
             let evicted = false;
             const ports = (first: boolean): JR.Ports => ({
               containers: {
-                start: () => (first ? Effect.die("evicted") : Effect.succeed(true)),
-                stop: () => Effect.void,
-                status: () => Effect.succeed(true),
-                destroy: () => Effect.void,
+                start: () => (first ? Effect.die("evicted") : Effect.succeed(JR.Did())),
+                stop: () => Effect.succeed(JR.Did()),
+                status: () => Effect.succeed(JR.Did(true)),
+                destroy: () => Effect.succeed(JR.Did()),
+                destroyAttempt: () => Effect.succeed(JR.Did()),
               },
               slots: {
-                acquire: () => Effect.succeed("acquired" as const),
-                release: () => Effect.void,
+                acquire: () => Effect.succeed(JR.Did()),
+                release: () => Effect.succeed(JR.Did()),
               },
               github: {
-                readPr: () => Effect.succeed(pr),
-                updateBranch: () => Effect.succeed("updated" as const),
-                branchSha: () => Effect.succeed("head0"),
+                readPr: () => Effect.succeed(JR.Did(pr)),
+                updateBranch: () => Effect.succeed(JR.Did()),
+                branchSha: () => Effect.succeed(JR.Did("head0")),
               },
-              revoke: () => Effect.void,
-              deliver: () => Effect.succeed(true),
+              revoke: () => Effect.succeed(JR.Did()),
+              deliver: () => Effect.succeed(JR.Did()),
               specOf: (job) => {
                 made.push(job.request);
                 evicted = first;

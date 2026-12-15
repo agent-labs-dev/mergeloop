@@ -375,3 +375,31 @@ test(
     });
   }),
 );
+
+test(
+  "evicted with its record gone and commands owed, its alarm alone wakes it to run them",
+  Effect.gen(function* () {
+    const r = yield* runner("alarm-only");
+    yield* r.call("start", request());
+    yield* r.call("spec", first);
+    yield* r.upload("result.json", new Uint8Array(10));
+    yield* r.call("done", first);
+    yield* r.call("ack", 1);
+    expect(yield* r.reaches(["Delivered"])).toBe("Delivered");
+    // A week on, the purge: its revoke and release answer nothing, and stay owed.
+    yield* r.call("setWorld", { unknown: ["revoke", "release"] });
+    yield* r.call("warp", R.PURGE_AFTER_MS, true);
+    expect(yield* r.reaches([undefined])).toBeUndefined();
+    const owing = (yield* r.world).log.length;
+    yield* Effect.exit(r.call("evict"));
+    yield* r.call("setWorld", { unknown: [] });
+    // No call runs what is owed: only the alarm the object armed, once it is due.
+    expect((yield* r.world).log.length).toBe(owing);
+    yield* r.call("warp", R.STOP_TICK_MS * 64, true);
+    yield* r.logged("release 1");
+    const after = (yield* r.world).log.slice(owing);
+    expect(after).toContain("revoke 1");
+    expect(after).toContain("release 1");
+  }),
+  { timeout: 120_000 },
+);

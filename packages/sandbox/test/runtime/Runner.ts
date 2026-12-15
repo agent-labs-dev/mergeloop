@@ -30,6 +30,8 @@ export interface World {
   readonly hold: ReadonlyArray<string>;
   /** The port call, counted from 1, at which the object is evicted; then it is cleared. */
   readonly evictAt: number | null;
+  /** Ports whose calls answer that nothing is known: the command stays owed. */
+  readonly unknown: ReadonlyArray<string>;
   readonly calls: number;
   readonly log: ReadonlyArray<string>;
   readonly branch: string;
@@ -41,6 +43,7 @@ const WORLD: World = {
   upOnStart: true,
   hold: [],
   evictAt: null,
+  unknown: [],
   calls: 0,
   log: [],
   branch: "head0",
@@ -229,9 +232,9 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               JR.Did(),
             ),
           release: (a) =>
-            Effect.as(
-              port("release", `release ${a}`, () => undefined),
-              JR.Did(),
+            Effect.map(
+              port("release", `release ${a}`, (w) => w.unknown.includes("release")),
+              (u) => (u ? JR.Unknown : JR.Did()),
             ),
         },
         github: {
@@ -253,9 +256,9 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             ),
         },
         revoke: (a) =>
-          Effect.as(
-            port("revoke", `revoke ${a}`, () => undefined),
-            JR.Did(),
+          Effect.map(
+            port("revoke", `revoke ${a}`, (w) => w.unknown.includes("revoke")),
+            (u) => (u ? JR.Unknown : JR.Did()),
           ),
         deliver: (a, result) =>
           Effect.as(

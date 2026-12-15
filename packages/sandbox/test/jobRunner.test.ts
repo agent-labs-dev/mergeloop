@@ -725,6 +725,8 @@ describe("the runner's object, from outside", () => {
         yield* runner.cancel(yield* JR.digestOf(request()));
         expect(reads).toBe(1);
       }),
+  );
+
   it.effect("done answers what the machine recorded, wherever the run's deadline falls", () =>
     Effect.gen(function* () {
       // The deadline one before, at, or one after done is asked; or crossed while its files are
@@ -757,6 +759,30 @@ describe("the runner's object, from outside", () => {
         expect(yield* runner.done(caller), `${label}, asked again`).toEqual(answer);
       }
     }),
+  );
+
+  it.effect(
+    "tells the slots an attempt's containers are destroyed only when the platform did",
+    () =>
+      Effect.gen(function* () {
+        const lease = { key: "k", attempt: 1, ceiling: 0 };
+        for (const [answer, done] of [
+          [JR.Did(), true],
+          [JR.DidNot(), false],
+          [JR.Unknown, false],
+        ] as const) {
+          const m = memory();
+          const f = fakes({
+            containers: {
+              ...fakes().ports.containers,
+              destroyAttempt: () => Effect.succeed(answer),
+            },
+          });
+          const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+          const exit = yield* Effect.exit(runner.destroy(lease));
+          expect(exit._tag === "Success", answer._tag).toBe(done);
+        }
+      }),
   );
 
   // "Stopped" only from a record of the attempt that owes no start and no run.

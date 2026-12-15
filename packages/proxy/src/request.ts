@@ -10,7 +10,8 @@
 //    by field;
 // 4. what is never sent, at every depth (`deny.ts`), after the one tool a CLI always offers in a
 //    supported mode is taken out;
-// 5. the model, exactly the granted one; for the Responses API, `store: false` present, since
+// 5. the model, exactly the granted one; `stream: true`, since the relay meters a stream and every
+//    recorded generation request streams; for the Responses API, `store: false` present, since
 //    the API stores by default;
 // 6. headers rebuilt: what the CLI sent, as checked, less its token, with the credential added.
 // A refusal is in the API's own shape, naming the place and the pinned CLI, with an event for the
@@ -165,6 +166,8 @@ export const decide = (
   if (d !== undefined) return refuse(400, d.at, d.why);
   const body = value as { readonly [k: string]: Json };
   if (body.model !== grant.model) return refuse(400, "body.model", "a model other than the job's");
+  if (body.stream !== true)
+    return refuse(400, "body.stream", "a request that does not stream its answer");
   if (api === "responses" && body.store !== false)
     return refuse(400, "body.store", "storage not turned off");
   const credential = credentialHeaders(grant, api);

@@ -185,16 +185,8 @@ export const pullRequestNode = (
   number: PrNumber,
 ): Effect.Effect<Json, GitHubError> =>
   Effect.gen(function* () {
-    const data = yield* api.graphql(
-      "pull request node",
-      Q.PULL_REQUEST_NODE,
-      vars(repo, { number }),
-    );
-    const pr = at(data, "repository", "pullRequest");
-    if (obj(pr) === undefined) {
-      return yield* new GitHubNotFound({ what: `no PR #${number} in ${repo.toString()}` });
-    }
-    return pr;
+    const r = yield* prAnswer(api, "pull request node", Q.PULL_REQUEST_NODE, repo, number);
+    return at(r, "pullRequest");
   });
 
 /**
@@ -208,18 +200,28 @@ export const pullRequest = (
   bot?: Bot,
 ): Effect.Effect<PullRequest, GitHubError> =>
   Effect.gen(function* () {
-    const data = yield* api.graphql("pull request", Q.PULL_REQUEST, vars(repo, { number }));
-    const r = yield* prOf(data, repo, number);
+    const r = yield* prAnswer(api, "pull request", Q.PULL_REQUEST, repo, number);
     const login = yield* botFor([at(r, "pullRequest")], bot);
     return yield* parsing("pull request", () => fromNode(at(r, "pullRequest"), r, login));
   });
 
 /**
- * The `repository` of an answer about PR `number`: not found as the repo when GitHub has none by
- * that name, and as the PR, naming it, only when the repo answered with no such PR.
+ * The `repository` of GitHub's answer to `query` about PR `number`, every read of one PR's node
+ * asks through here. GitHub answers a PR or a repo it does not have with `NOT_FOUND` errors beside
+ * the data, which is let through (`graphqlMissingOk`) to say which: not found as the repo when the
+ * answer has no repository (missing, renamed, or not the installation's), and as the PR, naming
+ * it, only when the repository answered with no such PR. Any other error fails the read.
  */
-const prOf = (data: Json, repo: RepoName, number: PrNumber) =>
+const prAnswer = (
+  api: Api_,
+  name: string,
+  query: string,
+  repo: RepoName,
+  number: PrNumber,
+  more: { readonly [k: string]: Json } = {},
+) =>
   Effect.gen(function* () {
+    const data = yield* api.graphqlMissingOk(name, query, vars(repo, { number, ...more }));
     const r = at(data, "repository");
     if (obj(r) === undefined) {
       return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
@@ -246,12 +248,7 @@ export const labelHistory = (
 ): Effect.Effect<LabelHistory, GitHubError> =>
   Effect.gen(function* () {
     const n = Math.max(1, Math.min(Math.floor(last), Q.LABEL_HISTORY_MOST));
-    const data = yield* api.graphql(
-      "label history",
-      Q.LABEL_HISTORY,
-      vars(repo, { number, last: n }),
-    );
-    const r = yield* prOf(data, repo, number);
+    const r = yield* prAnswer(api, "label history", Q.LABEL_HISTORY, repo, number, { last: n });
     const login = yield* botFor([at(r, "pullRequest")], bot);
     return yield* parsing("label history", () => readLabelHistory(at(r, "pullRequest"), login));
   });
@@ -263,15 +260,8 @@ export const unresolvedThreads = (
   number: PrNumber,
 ): Effect.Effect<number, GitHubError> =>
   Effect.gen(function* () {
-    const data = yield* api.graphql(
-      "unresolved threads",
-      Q.UNRESOLVED_THREADS,
-      vars(repo, { number }),
-    );
-    const pr = at(data, "repository", "pullRequest");
-    if (obj(pr) === undefined) {
-      return yield* new GitHubNotFound({ what: `no PR #${number} in ${repo.toString()}` });
-    }
+    const r = yield* prAnswer(api, "unresolved threads", Q.UNRESOLVED_THREADS, repo, number);
+    const pr = at(r, "pullRequest");
     return yield* parsing("unresolved threads", () => {
       const nodes = arr(at(pr, "reviewThreads", "nodes"));
       if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
@@ -410,15 +400,10 @@ export const commitMessages = (
     const messages: Array<string> = [];
     const cursors = new Cursors(`commits of PR #${number}`, COMMIT_PAGES);
     for (let after: Json | undefined = null; after !== undefined; ) {
-      const data = yield* api.graphql(
-        "commit_messages",
-        Q.COMMIT_MESSAGES,
-        vars(repo, { number, after }),
-      );
-      if (obj(at(data, "repository", "pullRequest")) === undefined) {
-        return yield* new GitHubNotFound({ what: `no PR #${number} in ${repo.toString()}` });
-      }
-      const c = at(data, "repository", "pullRequest", "commits");
+      const r = yield* prAnswer(api, "commit_messages", Q.COMMIT_MESSAGES, repo, number, {
+        after,
+      });
+      const c = at(r, "pullRequest", "commits");
       const nodes = yield* required(arr(at(c, "nodes")), "the PR's commits");
       for (const n of nodes) {
         const m = str(at(n, "commit", "message"));

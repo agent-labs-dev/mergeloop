@@ -91,8 +91,8 @@ const PLANTS = {
     [
       [
         "src/JobRunner.ts",
-        "yield* heard(c, yield* ports.containers.destroy(attempt, c.run), {",
-        "yield* heard(c, yield* ports.containers.destroyAttempt(attempt), {",
+        "yield* heard(c, yield* asked(ports.containers.destroy(attempt, c.run)), {",
+        "yield* heard(c, yield* asked(ports.containers.destroyAttempt(attempt)), {",
       ],
     ],
   ],

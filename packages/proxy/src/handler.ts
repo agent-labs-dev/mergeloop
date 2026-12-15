@@ -13,11 +13,11 @@
 //    at the job's end (polled every `POLL_MS`);
 // 7. the answer relayed (`relay.ts`), its settle or cut, and what it was, written to the record.
 //
-// Memory: a body is held as at most one copy once decided, its encoding, and that copy is let go
-// as soon as the upstream call has taken it, before the answer is relayed. While it is read and
-// decided it is held twice (the bytes read and their encoding), and `Bodies` counts both: at most
-// `ISOLATE_BODIES` of body bytes are held in one isolate. A body is parsed and decided in one
-// synchronous step, so one parse tree at most is alive in an isolate at a time.
+// Memory: `Bodies` counts one copy of each body, its stated length, against the job's bound and the
+// isolate's (`bodies.ts`). The bytes read are let go once decided, and their encoding, never longer,
+// is held until the upstream call has taken it, before the answer is relayed. A body is parsed and
+// decided in one synchronous step, so the second copy and its parse tree live only within that
+// step, and at most one such step runs in an isolate at a time.
 //
 // Every write to the record is awaited and handed to `waitUntil`, the platform's own keeping past
 // the response (the Worker's `ctx.waitUntil`): none rests on a timer or on the isolate living on.
@@ -274,15 +274,16 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
     );
     if (admitted._tag !== "Wait") break;
     ticket = admitted.ticket;
-    const left = access.deadline - Date.now();
-    if (waited >= (proxy.waitMs ?? CAPS.waitMs) || left <= 0) break;
-    await sleep(Math.min(step, left), request.signal);
-    waited += step;
+    // A CLI that hung up, now or while it was asked, leaves its place and no cap.
     if (request.signal.aborted) {
       hold.release();
       await durable(proxy.record.withdraw(ticket));
       return gone();
     }
+    const left = access.deadline - Date.now();
+    if (waited >= (proxy.waitMs ?? CAPS.waitMs) || left <= 0) break;
+    await sleep(Math.min(step, left), request.signal);
+    waited += step;
   }
   if (admitted._tag !== "Admitted") {
     hold.release();

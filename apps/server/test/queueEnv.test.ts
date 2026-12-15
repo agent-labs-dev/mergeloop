@@ -5,6 +5,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
+import { forQueue, QueueBilling } from "@mergeloop/billing";
 import { type RepoConfig, RepoName, ReviewSettings } from "@mergeloop/core";
 import { GitHub, GitHubFailed, RequestCount } from "@mergeloop/github";
 import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
@@ -23,7 +24,7 @@ import {
 } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
-import { Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -36,7 +37,14 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { devApp } from "../src/DevApi.ts";
 import { failingGitHub, GITHUB_METHODS } from "../src/GitHubMethods.ts";
-import { appGitHub, billingOn, queueEnv, readApp, webhooksOn } from "../src/QueueEnv.ts";
+import {
+  appGitHub,
+  type BillingSetup,
+  billingSetup,
+  queueEnv,
+  readApp,
+  webhooksOn,
+} from "../src/QueueEnv.ts";
 
 const held = {
   repo: Option.getOrThrow(RepoName.parse("o/r")),
@@ -61,7 +69,47 @@ interface World {
   readonly settingsDown?: boolean;
   /** The workspace's model keys cannot be read. */
   readonly keysDown?: boolean;
+  /** The workspace subscribes. */
+  readonly subscribed?: boolean;
+  /** Its plan cannot be read. */
+  readonly planDown?: boolean;
+  /** Its billing store, for a test to read back; else one of its own. */
+  readonly plans?: BillingStore["Service"];
 }
+
+/** The workspace's billing store, in memory: its subscription as `w.subscribed` says. */
+const plansOf = (w: World) => {
+  const seats = new Set<string>();
+  const counts = new Map<string, number>();
+  return {
+    subscription: (installationId: number) =>
+      w.planDown
+        ? Effect.fail(new Store.StoreError({ message: "D1 is down" }))
+        : Effect.sync(() => {
+            asked.push(["subscription", installationId]);
+            return w.subscribed
+              ? Option.some({ status: "active", trialEnd: Option.none() })
+              : Option.none();
+          }),
+    addSeat: (_: number, login: string) =>
+      Effect.sync(() => {
+        const had = seats.has(login);
+        seats.add(login);
+        return !had;
+      }),
+    countOnce: (_: number, kind: string, key: string, at: number) =>
+      Effect.sync(() => {
+        const k = `${kind} ${key}`;
+        if (counts.has(k)) return false;
+        counts.set(k, at);
+        return true;
+      }),
+    uncount: (_: number, kind: string, key: string) =>
+      Effect.sync(() => counts.delete(`${kind} ${key}`)),
+    fairUseSince: (_: number, kind: string) =>
+      Effect.sync(() => [...counts.keys()].filter((k) => k.startsWith(`${kind} `)).length),
+  } as unknown as BillingStore["Service"];
+};
 
 /** The world around the object: the vault, the workspace's stores. */
 const around = (w: World = {}) =>
@@ -101,6 +149,7 @@ const around = (w: World = {}) =>
       setConfigError: (installationId: number, repoId: number, error: Option.Option<string>) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
     } as unknown as Workspaces["Service"]),
+    Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
     Layer.succeed(InstanceDefaults, RUST_DEFAULTS),
     FetchHttpClient.layer,
   );
@@ -110,11 +159,12 @@ const objectStores = Store.layer.pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
-const env = (w: World = {}, billing = false, sandbox?: Sandbox["Service"]) =>
+const env = (w: World = {}, billing: BillingSetup = "off", sandbox?: Sandbox["Service"]) =>
   queueEnv(held, {
     github: failingGitHub(held.installationId, "no call expected"),
     webhooks: false,
     billing,
+    publicUrl: "https://mergeloop.test",
     ...(sandbox === undefined ? {} : { sandbox }),
   }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
@@ -178,7 +228,8 @@ describe("the queue's world in a repository's object", () => {
         queueEnv(held, {
           github: failingGitHub(7, "no call expected"),
           webhooks: false,
-          billing: false,
+          billing: "off",
+          publicUrl: "https://mergeloop.test",
           sandbox,
         }).pipe(Layer.provide(around()), Layer.provide(objectStores)),
       ),
@@ -272,7 +323,7 @@ describe("the review gate", () => {
       for (const w of rows) yield* w;
       const r = yield* store.latestReview(1 as never);
       expect(Option.map(r, (x) => [x.headSha, x.status])).toEqual(Option.some(["h", "pending"]));
-    }).pipe(Effect.provide(env({}, false, aSandbox))),
+    }).pipe(Effect.provide(env({}, "off", aSandbox))),
   );
 
   // The settings the gate decides on keep every override: the workspace's saved ones, and the
@@ -319,7 +370,7 @@ describe("the review gate", () => {
           )
           .pipe(Effect.provideService(GitHub, failingGitHub(held.installationId, "none")));
         expect(answer).toEqual(Option.none());
-      }).pipe(Effect.provide(env(w, false, aSandbox))),
+      }).pipe(Effect.provide(env(w, "off", aSandbox))),
     );
   }
 
@@ -366,34 +417,91 @@ describe("the review gate", () => {
 });
 
 describe("the billing gate", () => {
-  it.effect("refusesWhereTheDeploymentBills", () =>
+  const KEY = { repo: "o/r", pr: 1, enqueue: "enqueue 1" };
+
+  it.effect("checksThePlanWhereAllOfStripesBindingsAreSet", () => {
+    const store = plansOf({});
+    return Effect.gen(function* () {
+      const billing = yield* Billing;
+      // A private repo of a workspace with no subscription: held, told where to subscribe.
+      const held = yield* billing.gate(true);
+      expect(Option.map(held, (h) => h.reason.kind)).toEqual(Option.some("no_subscription"));
+      expect(Option.getOrThrow(held).comment).toContain("https://mergeloop.test/o/settings");
+      // A public one is free within the hour: an enqueue told twice counts once.
+      expect(yield* billing.gate(false)).toEqual(Option.none());
+      yield* billing.queued(false, ["ada"], KEY);
+      yield* billing.queued(false, ["ada"], KEY);
+      yield* billing.jobStarted(false, "node/main/1/1/0");
+      yield* billing.jobStarted(false, "node/main/1/1/0");
+      expect([
+        yield* store.fairUseSince(7, "pr", 0),
+        yield* store.fairUseSince(7, "job", 0),
+      ]).toEqual([1, 1]);
+    }).pipe(Effect.provide(env({ plans: store }, "on")));
+  });
+
+  it.effect("passesAPayingWorkspace", () =>
+    Effect.gen(function* () {
+      expect(yield* (yield* Billing).gate(true)).toEqual(Option.none());
+    }).pipe(Effect.provide(env({ subscribed: true }, "on"))),
+  );
+
+  it.effect("saysAPlanItCannotReadIsUnavailableNeverAnAnswer", () =>
+    Effect.gen(function* () {
+      const failed = yield* Effect.flip((yield* Billing).gate(true));
+      expect(failed).toMatchObject({ _tag: "BillingUnavailable" });
+      expect(failed.message).toBe("the workspace's plan could not be read: D1 is down");
+    }).pipe(Effect.provide(env({ planDown: true }, "on"))),
+  );
+
+  it.effect("refusesLoudlyWhereStripesBindingsAreSetWrong", () =>
     Effect.gen(function* () {
       const refused = yield* Effect.flip((yield* Billing).gate(true));
       expect(refused).toMatchObject({ _tag: "NotPorted", feature: "billing" });
-    }).pipe(Effect.provide(env({}, true))),
+      expect(refused.message).toContain("MERGELOOP_STRIPE_SECRET_KEY");
+      // Public repos too: nothing passes a deployment whose billing is set wrong.
+      expect(yield* Effect.flip((yield* Billing).gate(false))).toMatchObject({ _tag: "NotPorted" });
+    }).pipe(Effect.provide(env({}, "set wrong"))),
   );
 
-  const billsWith = (env: Record<string, string>) =>
-    billingOn.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))));
+  const setupWith = (env: Record<string, string>) =>
+    billingSetup.pipe(Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))));
 
-  it.effect("billsWhereStripesBindingsAreSetAndWhereTheyCannotBeRead", () =>
+  it.effect("readsTheSetupFromStripesBindings", () =>
     Effect.gen(function* () {
       const all = {
         MERGELOOP_STRIPE_SECRET_KEY: "sk",
         MERGELOOP_STRIPE_WEBHOOK_SECRET: "wh",
         MERGELOOP_STRIPE_PRICE: "p",
       };
-      expect(yield* billsWith({})).toBe(false);
-      expect(yield* billsWith(all)).toBe(true);
-      // Some but not all: the deployment's billing is broken, so it counts as on.
-      expect(yield* billsWith({ MERGELOOP_STRIPE_SECRET_KEY: "sk" })).toBe(true);
+      expect(yield* setupWith({})).toBe("off");
+      expect(yield* setupWith(all)).toBe("on");
+      // Some but not all: the deployment's billing is set wrong, never off.
+      expect(yield* setupWith({ MERGELOOP_STRIPE_SECRET_KEY: "sk" })).toBe("set wrong");
+      expect(yield* setupWith({ ...all, MERGELOOP_STRIPE_PRICE: "" })).toBe("set wrong");
     }),
   );
 
   it.effect("holdsNothingWhereItDoesNot", () =>
     Effect.gen(function* () {
       expect(yield* (yield* Billing).gate(true)).toEqual(Option.none());
-    }).pipe(Effect.provide(env({}, false))),
+    }).pipe(Effect.provide(env({}, "off"))),
+  );
+
+  it.effect("satisfiesTheQueuesSeamAsTheQueueDefinesIt", () =>
+    Effect.gen(function* () {
+      // Checked by the compiler, with no cast: `forQueue` is the queue's `Billing` seam.
+      const seam: Billing["Service"] = forQueue(
+        QueueBilling.of({
+          gate: () => Effect.succeedNone,
+          queued: () => Effect.void,
+          jobStarted: () => Effect.void,
+          jobEnded: () => Effect.void,
+        }),
+        { installationId: 7, account: "o" },
+      );
+      expect(yield* seam.gate(true)).toEqual(Option.none());
+    }),
   );
 });
 
@@ -544,9 +652,12 @@ describe("an alarm's cap on requests to GitHub", () => {
       const queue = yield* Layer.build(
         Queue.layer(held.repo).pipe(
           Layer.provide(
-            queueEnv(held, { github: counting, webhooks: false, billing: false }).pipe(
-              Layer.provide(around()),
-            ),
+            queueEnv(held, {
+              github: counting,
+              webhooks: false,
+              billing: "off",
+              publicUrl: "https://mergeloop.test",
+            }).pipe(Layer.provide(around())),
           ),
           Layer.provideMerge(
             Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(

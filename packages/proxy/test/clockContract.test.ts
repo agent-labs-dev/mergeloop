@@ -38,6 +38,38 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/**
+ * The delays `REAL_CLOCK` asks the platform's `setTimeout` and `setInterval` for, for a fraction
+ * and two lengths past the longest timer, neither timer run.
+ */
+const platformDelays = () => {
+  const timeouts: Array<number> = [];
+  const intervals: Array<number> = [];
+  const timeout = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    _fn: unknown,
+    ms?: number,
+  ) => {
+    timeouts.push(ms as number);
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout);
+  const interval = vi.spyOn(globalThis, "setInterval").mockImplementation(((
+    _fn: unknown,
+    ms?: number,
+  ) => {
+    intervals.push(ms as number);
+    return 0 as unknown as ReturnType<typeof setInterval>;
+  }) as typeof setInterval);
+  const ac = new AbortController();
+  for (const ms of [0.5, 2 ** 31, 1e15]) {
+    void REAL_CLOCK.sleep(ms, ac.signal);
+    REAL_CLOCK.every(ms, () => {}, ac.signal);
+  }
+  ac.abort();
+  timeout.mockRestore();
+  interval.mockRestore();
+  return { timeouts, intervals };
+};
+
 describe("one clock contract, both clocks (review 8, J8a)", () => {
   it("says what each boundary length is", () => {
     for (const [ms, t] of TABLE) expect([ms, timer(ms)]).toEqual([ms, t]);
@@ -167,6 +199,8 @@ describe("one clock contract, both clocks (review 8, J8a)", () => {
     ];
     const want = TABLE.map(([ms]) => [ms, SMALL.has(ms) ? 10 : 0]);
     const half: ReadonlyArray<readonly [number, Timer]> = [[0.5, { kind: "in", ms: 1 }]];
+    // A period under a millisecond would tick without end under fake timers: fail, never hang.
+    expect(platformDelays().intervals).toEqual([1, MAX_TIMER_MS, MAX_TIMER_MS]);
     vi.useFakeTimers();
     expect(ticks(REAL_CLOCK, () => vi.advanceTimersByTime(10))).toEqual(want);
     expect(farTicks(REAL_CLOCK, (ms) => vi.advanceTimersByTime(ms))).toEqual(wantFar);
@@ -176,5 +210,23 @@ describe("one clock contract, both clocks (review 8, J8a)", () => {
     expect(farTicks(clock, (ms) => clock.advance(ms))).toEqual(wantFar);
     expect(ticks(clock, () => clock.advance(0.5), half)).toEqual([[0.5, 0]]);
     expect(clock.polls()).toBe(0);
+  });
+
+  // Review 9, Section F: R9-HA1 and the two clock mutants that only hung (no `Math.ceil` in
+  // `timer`; a raw period in `REAL_CLOCK.every`).
+  it("REAL_CLOCK passes whole, clamped delays to setTimeout and setInterval", () => {
+    const { timeouts, intervals } = platformDelays();
+    expect(timeouts).toEqual([1, MAX_TIMER_MS, MAX_TIMER_MS]);
+    expect(intervals).toEqual([1, MAX_TIMER_MS, MAX_TIMER_MS]);
+  });
+
+  // Review 9, R9-HA3: a time already past asks no clock.
+  it("`after` asks no clock for a time already past", () => {
+    const spy = { after: vi.fn((_ms: number) => new AbortController().signal) };
+    for (const [ms, t] of TABLE)
+      expect([ms, abortsAfter(spy, ms).aborted]).toEqual([ms, t.kind === "past"]);
+    expect(spy.after.mock.calls.map(([ms]) => ms)).toEqual(
+      TABLE.filter(([, t]) => t.kind !== "past").map(([ms]) => ms),
+    );
   });
 });

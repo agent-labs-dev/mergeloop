@@ -1,47 +1,48 @@
 // Every turn of every other way a call goes (review 8, family 6), the companion of
 // `handlerInterleavings.test.ts`: the CLI hanging up, the job's deadline, the call's lease and the
-// job's end, each at every microtask turn, on each path that file does not take, from a token
-// refused to a CLI cancelling mid-read. Each path records which of `Held`'s methods it reaches, and
-// the last test fails if any method on `Held`'s prototype is reached by none. The checks are that
-// file's: (a) the usage reaches the CLI only after a settle committed, never after a cut began;
-// (b) a provider's error is never charged; (c) the CLI's stream ends with no write in flight; at
-// most one end commits, nothing stays in flight, nothing polls on, nothing is asked after a
-// hang-up; and `handle` never throws.
-import * as Redacted from "effect/Redacted";
+// job's end, each at every microtask turn, on each path that file does not take, from a job over at
+// its first ask to a CLI cancelling mid-read; on each path that sends, for each way the record's
+// end writes go. Each path records which of `Held`'s methods it reaches, and the last test fails
+// if any method on `Held`'s prototype is reached by none. The checks are `handlerHarness.ts`'s
+// (`checked`), and the body's room is given back whole.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Bodies, JOB_BODIES } from "../src/bodies.ts";
-import { type Credential, UPSTREAMS } from "../src/grant.ts";
-import { Held, handle, MAX_BODY, type ModelProxy } from "../src/handler.ts";
-import { type Access, CAPS, type JobRecord, memoryRecord, mintToken } from "../src/job.ts";
-import type { Shapes } from "../src/shape.ts";
-import shapesJson from "../src/shapes.json" with { type: "json" };
-import { T0, TestClock } from "./clock.ts";
-import { type Captured, capture, text } from "./upstream.ts";
-
-const shapes = shapesJson as unknown as Shapes;
-const TOKEN = mintToken();
-const MODEL = "claude-opus-5-5";
-const credential: Credential = { kind: "apiKey", key: Redacted.make("sk-ant-api03-PLANTED0paths") };
-const bodyOf = (model: string) =>
-  text(
-    JSON.stringify({
-      model,
-      max_tokens: 1024,
-      stream: true,
-      messages: [{ role: "user", content: "hi" }],
-      thinking: { type: "adaptive" },
-      output_config: { effort: "high" },
-    }),
-  );
-const BODY = bodyOf(MODEL);
+import { Bodies, JOB_BODIES } from "../../src/bodies.ts";
+import { UPSTREAMS } from "../../src/grant.ts";
+import { Held, handle, MAX_BODY, type ModelProxy } from "../../src/handler.ts";
+import { CAPS, memoryRecord, mintToken } from "../../src/job.ts";
+import { MAX_ERROR } from "../../src/reduce.ts";
+import { T0, TestClock } from "../clock.ts";
+import {
+  access,
+  answerOf,
+  BODY,
+  bodyOf,
+  checked,
+  credential,
+  ERROR_FRAME,
+  eventsOf,
+  fire,
+  HEADERS,
+  MODEL,
+  recorder,
+  shapes,
+  TRIGGERS,
+  type Trigger,
+  turns,
+  WRITES,
+  type Writes,
+} from "../handlerHarness.ts";
+import { type Captured, capture, text } from "../upstream.ts";
 
 const PATHS = [
+  "the job over at its first ask",
   "the token refused",
   "a front refusal",
   "no length (411)",
   "a length that is no number (400)",
   "a length too long (413)",
   "no credential",
+  "a body longer than its length",
   "a body refused",
   "the body's room waited for",
   "the body's read timing out",
@@ -49,6 +50,7 @@ const PATHS = [
   "an admit that waits, then withdrawn and capped",
   "capped at once",
   "the provider unreachable",
+  "an error past MAX_ERROR",
   "a 204",
   "an error frame before output",
   "an error frame after output",
@@ -60,31 +62,23 @@ type Path = (typeof PATHS)[number];
 const SENT: ReadonlySet<Path> = new Set([
   "an admit that waits, then admitted",
   "the provider unreachable",
+  "an error past MAX_ERROR",
   "a 204",
   "an error frame before output",
   "an error frame after output",
   "a stream in one chunk",
   "the CLI cancelling during a read",
 ]);
-const TRIGGERS = ["hang-up", "deadline", "lease", "job end"] as const;
-const WRITES = ["at once", "failing once", "slow"] as const;
-type Trigger = (typeof TRIGGERS)[number];
-type Writes = (typeof WRITES)[number];
 
-const turns = async (n: number) => {
-  for (let i = 0; i < n; i++) await Promise.resolve();
-};
+/** What the CLI is answered on the paths review 9 found unreached (Section C.6), untriggered. */
+const ANSWERED: ReadonlyMap<Path, number> = new Map([
+  ["the job over at its first ask", 400],
+  ["a body longer than its length", 400],
+  ["an error past MAX_ERROR", 500],
+  ["a 204", 502],
+]);
 
 let streamed: Captured;
-/** The captured stream's events, each with its blank line. */
-const events = () =>
-  new TextDecoder()
-    .decode(streamed.bytes)
-    .split("\n\n")
-    .filter((e) => e.length > 0)
-    .map((e) => `${e}\n\n`);
-const ERROR_FRAME =
-  'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"x"}}\n\n';
 
 /** The `Held` methods reached: by every run, and by each path's. */
 const reached = new Set<string>();
@@ -111,13 +105,6 @@ afterAll(() => {
 
 const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | undefined) => {
   const clock = new TestClock();
-  const access: Access = {
-    token: TOKEN,
-    running: true,
-    deadline: T0 + 60_000,
-    provider: "anthropic",
-    model: MODEL,
-  };
   const callMs = trigger === "lease" ? 30_000 : 120_000;
   const waits = path.startsWith("an admit that waits");
   const caps = {
@@ -126,78 +113,28 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
     ...(waits ? { inFlight: 1 } : {}),
     ...(path === "capped at once" ? { requests: 0 } : {}),
   };
-  const { record, memory } = memoryRecord(access, caps);
+  const { record, memory } = memoryRecord(
+    path === "the job over at its first ask" ? { ...access(), running: false } : access(),
+    caps,
+  );
   // Another call holding the one place: it ends at the first wait, or never.
   const other = waits ? await record.admit("generation", "usd", 0.01, T0) : undefined;
   const leaving = new AbortController();
   const log: Array<string> = [];
   let hungUp = -1;
-  let inFlight = 0;
-  const failed = new Set<string>();
-  const end =
-    (kind: "settle" | "cut", f: (id: number, ...a: Array<number>) => Promise<void>) =>
-    async (id: number, ...a: Array<number>) => {
-      log.push(`${kind}:start`);
-      inFlight++;
-      try {
-        if (writes === "slow") await turns(20);
-        if (writes === "failing once" && !failed.has(kind)) {
-          failed.add(kind);
-          throw new Error(`${kind} failed`);
-        }
-        await f(id, ...a);
-        log.push(`${kind}:commit`);
-      } catch (e) {
-        log.push(`${kind}:fail`);
-        throw e;
-      } finally {
-        inFlight--;
-      }
-    };
-  const port =
-    <A extends Array<unknown>, R>(name: string, f: (...a: A) => Promise<R>) =>
-    async (...a: A): Promise<R> => {
-      log.push(name);
-      return f(...a);
-    };
-  const recorded: JobRecord = {
-    access: port("record.access", record.access),
-    admit: port("record.admit", record.admit),
-    withdraw: port("record.withdraw", record.withdraw),
-    settle: end("settle", record.settle as never),
-    cut: end("cut", record.cut as never),
-    answered: async (o) => {
-      log.push(`record.answered:${o}`);
-      return record.answered(o);
-    },
-    event: port("record.event", record.event),
-    ended: port("record.ended", record.ended),
-  };
+  let handedOff = false;
+  const { recorded, port, inFlight } = recorder(record, writes, log);
   let upstreamSignal: AbortSignal | undefined;
   let whole = false;
+  let erred = false;
   const half = (b: Uint8Array) => [b.slice(0, b.length >> 1), b.slice(b.length >> 1)];
-  const answerOf = (chunks: ReadonlyArray<Uint8Array>, slow: number) => {
-    let i = 0;
-    return new ReadableStream<Uint8Array>(
-      {
-        async pull(c) {
-          log.push("answer.read");
-          await turns(slow);
-          if (i < chunks.length) c.enqueue(chunks[i++] as Uint8Array);
-          else {
-            whole = true;
-            c.close();
-          }
-        },
-      },
-      { highWaterMark: 0 },
-    );
-  };
   const sse = (status: number, chunks: ReadonlyArray<Uint8Array>, slow = 1) =>
-    new Response(answerOf(chunks, slow), {
-      status,
-      headers: { "content-type": "text/event-stream" },
-    });
+    new Response(
+      answerOf(log, chunks, slow, false, () => {
+        whole = true;
+      }),
+      { status, headers: { "content-type": "text/event-stream" } },
+    );
   const bodies = new Bodies(undefined, undefined, clock.now);
   // The job's own room taken by another body, given back once this one waits for its turn.
   const taken =
@@ -245,7 +182,13 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
         whole = true;
         return new Response(null, { status: 204 });
       }
-      const e = events();
+      if (path === "an error past MAX_ERROR") {
+        // Read until it passes the bound, then let go: the CLI gets the provider's status.
+        erred = true;
+        const piece = new Uint8Array((MAX_ERROR >> 1) + 1).fill(0x20);
+        return sse(500, [piece, piece, piece]);
+      }
+      const e = eventsOf(streamed);
       if (path === "an error frame before output")
         return sse(200, [text(e[0] as string), text(ERROR_FRAME)]);
       if (path === "an error frame after output")
@@ -255,40 +198,33 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
       return sse(200, half(streamed.bytes));
     },
   };
-  const fire = () => {
-    if (trigger === "hang-up") {
-      hungUp = log.length;
-      leaving.abort();
-    } else if (trigger === "deadline") clock.advance(61_000);
-    else if (trigger === "lease") clock.advance(31_000);
-    else {
-      if (memory.access !== undefined) memory.access = { ...memory.access, running: false };
-      clock.advance(10_000);
-    }
-  };
   let ticks = 0;
   let done = false;
   const ticking = (async () => {
     while (!done) {
-      if (ticks === at) fire();
+      if (ticks === at) {
+        const aborted = upstreamSignal?.aborted;
+        if (trigger === "hang-up") hungUp = log.length;
+        fire(trigger, leaving, clock, memory);
+        // A call sent whose provider's call the hang-up did not abort: its answer was the CLI's.
+        handedOff = aborted !== undefined && (aborted || upstreamSignal?.aborted === false);
+      }
       ticks++;
       await Promise.resolve();
     }
   })();
   const sent = path === "a body refused" ? bodyOf("claude-other-model") : BODY;
   const headers: Record<string, string> = {
-    "content-type": "application/json",
+    ...HEADERS,
     "content-length": String(sent.length),
-    "x-api-key": path === "the token refused" ? mintToken() : TOKEN,
-    "anthropic-version": "2023-06-01",
-    "anthropic-beta": "claude-code-20250219",
-    accept: "application/json",
-    "x-app": "cli",
+    "x-api-key": path === "the token refused" ? mintToken() : (HEADERS["x-api-key"] as string),
   };
   if (path === "a front refusal") headers["x-unrecorded"] = "1";
   if (path === "no length (411)") delete headers["content-length"];
   if (path === "a length that is no number (400)") headers["content-length"] = "12x";
   if (path === "a length too long (413)") headers["content-length"] = String(MAX_BODY + 1);
+  // More bytes than it states: the read stops at the first past the length.
+  if (path === "a body longer than its length") headers["content-length"] = String(sent.length - 1);
   // A body that never comes: its read's time runs out, moved on as the read begins.
   const stalled = new ReadableStream<Uint8Array>(
     {
@@ -316,7 +252,7 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
       if (reader === undefined) break;
       if (leaving.signal.aborted) {
         await reader.cancel().catch(() => {});
-        log.push(`cli:cancel:${inFlight}`);
+        log.push(`cli:cancel:${inFlight()}`);
         break;
       }
       const reading = reader.read().then(
@@ -328,16 +264,16 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
         await turns(3);
         await reader.cancel().catch(() => {});
         await reading;
-        log.push(`cli:cancel:${inFlight}`);
+        log.push(`cli:cancel:${inFlight()}`);
         break;
       }
       const r = await reading;
       if (r === undefined) {
-        log.push(`cli:error:${inFlight}`);
+        log.push(`cli:error:${inFlight()}`);
         break;
       }
       if (r.done) {
-        log.push(`cli:close:${inFlight}`);
+        log.push(`cli:close:${inFlight()}`);
         break;
       }
       const s = new TextDecoder().decode(r.value);
@@ -355,13 +291,26 @@ const run = async (path: Path, trigger: Trigger, writes: Writes, at: number | un
   // left is this call's.
   if (other?._tag === "Admitted") await record.settle(other.id, 0);
   taken?.release();
-  return { log, memory, clock, ticks, hungUp, upstreamSignal, whole, status, bodies };
+  return {
+    log,
+    memory,
+    clock,
+    writes,
+    ticks,
+    hungUp,
+    upstreamSignal,
+    erred,
+    whole,
+    handedOff,
+    status,
+    bodies,
+  };
 };
 
 describe("every turn of every other way a call goes (review 8, family 6)", () => {
   it("records a stream to relay", async () => {
     streamed = await capture("messages", { text: "Done." }, MODEL);
-    expect(events().length).toBe(6);
+    expect(eventsOf(streamed).length).toBe(6);
   });
 
   for (const path of PATHS)
@@ -373,57 +322,19 @@ describe("every turn of every other way a call goes (review 8, family 6)", () =>
         for (const writes of SENT.has(path) ? WRITES : WRITES.slice(0, 1)) {
           current = mine;
           const dry = await run(path, trigger, writes, undefined);
-          expect(dry.ticks).toBeGreaterThan(20);
+          expect(dry.ticks).toBeGreaterThan(path === "the job over at its first ask" ? 5 : 20);
+          if (ANSWERED.has(path) && trigger !== "lease")
+            expect([path, writes, dry.status]).toEqual([path, writes, ANSWERED.get(path)]);
           for (let at = 0; at <= dry.ticks; at++) {
             const r = await run(path, trigger, writes, at);
             const label = JSON.stringify({ path, trigger, writes, at });
-            const i = (s: string) => r.log.indexOf(s);
-            // `handle` never throws: whatever the record does, the CLI gets an answer.
-            expect([label, r.log.filter((x) => x.startsWith("cli:threw"))]).toEqual([label, []]);
-            // (a) The usage reaches the CLI only after a settle has committed, never after a cut began.
-            const usage = i("cli:usage");
-            if (usage >= 0) {
-              const before = r.log.slice(0, usage);
-              expect([
-                label,
-                before.includes("settle:commit"),
-                before.includes("cut:start"),
-              ]).toEqual([label, true, false]);
-            }
-            // (b) No path here is a provider's error status: only a stream's own end charges it.
-            // (c) The CLI's stream ends with no write to the record in flight.
-            for (const e of r.log.filter((x) => /^cli:(close|error|cancel):/.test(x)))
-              expect([label, e.endsWith(":0")]).toEqual([label, true]);
-            const commits = r.log.filter((x) => x.endsWith(":commit")).length;
-            expect([
-              label,
-              commits <= 1,
-              r.memory.inFlight.size,
-              r.clock.polls(),
-              r.bodies.used,
-            ]).toEqual([label, true, 0, 0, 0]);
-            if (trigger === "hang-up" && r.hungUp >= 0) {
-              const after = r.log.slice(r.hungUp);
-              const letsGo =
-                /^(settle|cut):|^record\.withdraw$|^record\.answered:(other|model-response)$|^answer\.read$|^body\.read$|^cli:/;
-              // Once the answer is the CLI's, the relay hears the CLI go only at its stream's cancel:
-              // a refusal the provider gave before then (its error frame) is the provider's.
-              const handedOff = r.log.slice(0, r.hungUp).includes("cli:chunk");
-              const cancel = after.findIndex((x) => x.startsWith("cli:cancel"));
-              const provider = (x: string, k: number) =>
-                handedOff && x === "record.answered:refusal" && (cancel < 0 || k < cancel);
-              expect([label, after.filter((x, k) => !letsGo.test(x) && !provider(x, k))]).toEqual([
-                label,
-                [],
-              ]);
-              if (r.upstreamSignal !== undefined && !r.whole)
-                expect([label, r.upstreamSignal.aborted]).toEqual([label, true]);
-            }
+            checked(r, label, trigger);
+            expect([label, r.bodies.used]).toEqual([label, 0]);
             cases++;
           }
         }
       current = undefined;
-      expect(cases).toBeGreaterThan(80);
+      expect(cases).toBeGreaterThan(path === "the job over at its first ask" ? 20 : 80);
     });
 
   it("reaches every one of `Held`'s methods", () => {

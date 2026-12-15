@@ -22,23 +22,27 @@
 // the CLI before asking and after: a CLI gone before is asked nothing, and one gone during ends the
 // call after it; what lets go asks all the same, and a CLI gone while the provider answers is heard
 // once the relay has the answer, so a provider's error is settled at nothing, not cut (`Held`).
-// `handlerInterleavings.test.ts` and `handlerPaths.test.ts` hang up at every turn of every way a
-// call goes, and fail if any of the scope's methods is reached by none. Whichever way
-// the call leaves, the scope lets go of what it still holds, once: the room, the place withdrawn,
-// the reservation settled at nothing when nothing was sent, or cut once sent and not yet the
-// relay's. Once the CLI has gone (once its answer is the relay's: once its cancel reaches the
-// relay), nothing more is asked of the provider, nothing is recorded but what lets go, and the
-// provider's call is aborted. A call is charged only if it was sent while the
-// CLI was there and the job before its deadline.
+// The sweeps (`sweeps/handlerInterleavings.test.ts`, `sweeps/handlerPaths.test.ts`, a fixed sample
+// of them in `handlerSample.test.ts`) bring each trigger at every turn of every way a call goes,
+// for each way the record's end writes go, and fail if any of the scope's methods is reached by
+// none. Whichever way the call leaves, the scope lets go of what it still holds, once: the room,
+// the place withdrawn, the reservation settled at nothing when nothing was sent, or cut once sent
+// and not yet the relay's. Once the CLI has gone (once its answer is the relay's: once its cancel
+// reaches the relay), nothing more is asked of the provider, nothing is recorded but what lets go,
+// and the provider's call is aborted. A call is charged only if it was sent while the CLI was there
+// and the job before its deadline.
 //
 // Every end write, the handler's and the relay's, is asked as one policy says (`asked`, `endAt` in
-// `relay.ts`): up to twice; a settle at nothing is never followed by a cut. One the record does not
-// take never throws out of `handle`: the CLI still gets its answer, and what the call was is still
-// recorded, and the record cuts the call once its lease (`job.ts`) has passed. A sent call ends at
-// the record once (`Held.sent`): the first settle or cut asked for, which every later caller waits
-// for; a settle after a cut fails. The deadline, the lease and the job's end abort the call; the
-// relay then ends it, a provider's error settled at nothing, and once its answer is the CLI's the
-// call is cut, whether or not it is being read. A call is never sent at or after its lease.
+// `relay.ts`): up to twice; a settle at nothing is never followed by a cut. A sent call ends at the
+// record once (`Held.sent`): the first settle or cut asked for, which every later caller waits
+// for; a settle after a cut fails, and a cut after a settle at nothing asks nothing, so no path,
+// the scope's letting go included, cuts a provider's error. An end write, or a record of what the
+// call was, that the record does not take never throws out of `handle`: the CLI still gets its
+// answer, and a call the record took no end for is cut by the record once its lease (`job.ts`)
+// has passed. The deadline, the lease and the job's end abort the call; the relay then ends it, a
+// provider's error settled at nothing, and once its answer is the CLI's the call is cut, whether
+// or not it is being read, unless a settle at nothing was asked for it. A call is never sent at or
+// after its lease.
 //
 // Memory: `Bodies` counts one copy of each body, its stated length, against the job's bound and the
 // isolate's (`bodies.ts`). The bytes read are let go once decided, and their encoding, never longer,
@@ -365,9 +369,12 @@ class Gone extends Error {}
  * Each method that asks something of a port checks for the CLI before asking (none is asked of a
  * CLI gone) and after (a CLI gone meanwhile ends the call, `Gone`), except what lets go
  * (`withdraw`, `cut`, `release`), which asks for a CLI gone too, the poll, which only stops asking,
- * and the provider's answer: a CLI gone while it is sent is heard by the next of `cut`, `answered`
- * or `handOff`, so the relay can settle a provider's error at nothing rather than have it cut. Every end write is asked as the relay's end policy says
- * (`asked`), and one the record does not take never throws: the call is left to its lease.
+ * and the provider's answer: a CLI gone while it is sent is heard after it, by `answered` once an
+ * unreached call is cut, or by `handOff` once the relay has the answer, so the relay settles a
+ * provider's error at nothing; once a settle at nothing is asked, no cut follows it (`sent`). Every
+ * end write is asked as the relay's end policy says (`asked`), and one the record does not take
+ * never throws: the call is left to its lease. What the call was (`answered`), if the record does
+ * not take it, is let be.
  */
 export class Held {
   private hold: Hold | undefined;
@@ -424,11 +431,16 @@ export class Held {
   credential(provider: Provider): Promise<Credential | null> {
     return this.step(() => this.proxy.credential(provider));
   }
-  /** What the call was, recorded: by the sent call's ledger once there is one. */
+  /**
+   * What the call was, recorded: by the sent call's ledger once there is one. One the record does
+   * not take is let be: the CLI still gets its answer.
+   */
   async answered(outcome: Outcome): Promise<void> {
     const ledger = this.ledger;
     await this.write(() =>
-      ledger === undefined ? this.proxy.record.answered(outcome) : ledger.answered(outcome),
+      (ledger === undefined ? this.proxy.record.answered(outcome) : ledger.answered(outcome)).catch(
+        () => {},
+      ),
     );
   }
   /** One of the job's events, recorded. */
@@ -531,35 +543,35 @@ export class Held {
   }
   /**
    * The reservation, sent: settled or cut once, the first asked for, which every later caller waits
-   * for (a write that fails leaves the end to be asked for again). What the call was is recorded
-   * for a `generation` call, unless the CLI went before its answer was the relay's stream: from
-   * then, the relay hears the CLI go as its stream's cancel, which tells no refusal. Each write ends
-   * `stop`.
+   * for (a write that fails leaves the end to be asked for again), and no cut after a settle at
+   * nothing. What the call was is recorded for a `generation` call, unless the CLI went before its
+   * answer was the relay's stream: from then, the relay hears the CLI go as its stream's cancel,
+   * which tells no refusal. Each write ends `stop`.
    */
   sent(route: Route, stop: () => void): Ledger {
     const id = this.admitted as number;
     this.admitted = undefined;
     // The call's one end. Its kind is the first asked for, except that a cut, once asked, is the
     // end even if it failed: a settle after a cut never takes effect, so nothing held for the
-    // usage is released after a cut began. A write in flight is waited for by every later caller;
-    // one that fails may be asked again, of its own kind, or yield to a cut.
+    // usage is released after a cut began. A settle at nothing, once asked, is never followed by
+    // a cut (`endAt`'s rule): a cut asked after it asks nothing, and the call is the lease's if
+    // the record took neither. Every write in flight is waited for by every later caller; one that
+    // fails may be asked again, of its own kind, or yield to a cut.
     let kind: "settle" | "cut" | undefined;
     let done: Promise<void> | undefined;
     let committed = false;
-    const once = async (asked: "settle" | "cut", write: () => Promise<void>) => {
-      const cut = () => new Error("the call was cut");
-      if (done !== undefined)
+    let atNothing = false;
+    const once = async (asked: "settle" | "cut", write: () => Promise<void>, nothing = false) => {
+      while (done !== undefined)
         try {
           await done;
         } catch (e) {
           if (kind === asked) throw e;
         }
-      if (committed) {
-        if (asked === "settle" && kind === "cut") throw cut();
-        return;
-      }
-      if (asked === "settle" && kind === "cut") throw cut();
+      if (asked === "settle" && kind === "cut") throw new Error("the call was cut");
+      if (committed || (asked === "cut" && atNothing)) return;
       kind = asked;
+      if (nothing) atNothing = true;
       stop();
       const mine = this.durable(write());
       done = mine;
@@ -572,7 +584,7 @@ export class Held {
     };
     const record = this.proxy.record;
     const ledger: Ledger = {
-      settle: (amount) => once("settle", () => record.settle(id, amount)),
+      settle: (amount) => once("settle", () => record.settle(id, amount), amount === 0),
       cut: () => once("cut", () => record.cut(id)),
       answered: async (outcome) => {
         if (route !== "generation") return;
@@ -637,7 +649,7 @@ export class Held {
       if (ticket !== undefined)
         await this.durable(this.proxy.record.withdraw(ticket)).catch(() => {});
       // Admitted and never sent: nothing was spent, settled at nothing, never cut. Sent, and not
-      // the relay's: cut, unless it has ended. Each asked as the end policy says (`asked`); what the
+      // the relay's: cut, unless it has ended or was settled at nothing (`sent`). Each asked as the end policy says (`asked`); what the
       // record does not take it cuts at the call's lease.
       if (admitted !== undefined)
         await asked(() => this.durable(this.proxy.record.settle(admitted, 0)));
@@ -718,9 +730,8 @@ const forward = async (
   })();
   if (prepared._tag !== "Prepared") {
     held.let();
-    return prepared._tag === "Local"
-      ? new Response(null, { status: prepared.status })
-      : await held.refused(prepared);
+    // Refused: the one route answered here, the hello, was answered by `handle` before its body.
+    return await held.refused(prepared as Refused);
   }
   // What is sent is the encoding of what was checked: the pinned CLIs' own bytes, or fewer where
   // their offered search was taken out. One longer than what was read is no CLI's, and is not sent.

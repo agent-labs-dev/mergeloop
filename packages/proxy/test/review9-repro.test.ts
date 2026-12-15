@@ -1,14 +1,20 @@
-// Review 9's K1, from its drop-in file (its K2 is added with the handler). Its K4 and K6 cases are in `notCaught.test.ts`: the
+// Review 9's K1 and K2, from its drop-in file. Its K4 and K6 cases are in `notCaught.test.ts`: the
 // reduced design relays both.
 import * as Redacted from "effect/Redacted";
 import { createParser, type EventSourceMessage } from "eventsource-parser";
 import { describe, expect, it } from "vitest";
-import type { Grant } from "../src/grant.ts";
+import { Bodies } from "../src/bodies.ts";
+import { type Credential, type Grant, UPSTREAMS } from "../src/grant.ts";
+import { handle, type ModelProxy } from "../src/handler.ts";
+import { CAPS, memoryRecord, mintToken } from "../src/job.ts";
 import { type Call, type Ledger, relay } from "../src/relay.ts";
+import type { Shapes } from "../src/shape.ts";
+import shapesJson from "../src/shapes.json" with { type: "json" };
+import { T0, TestClock } from "./clock.ts";
 import { drain, text } from "./upstream.ts";
 
 const KEY = "sk-ant-api03-Q7vX2mN9pL4kR8tY6wE1zA5sD3fG0hJ";
-const TOKEN = "job_cmV2aWV3LW5pbmUtcmVwcm8tdG9rZW4tZm9yLXRlc3RzLTA";
+const TOKEN = mintToken();
 const mid = Math.floor(KEY.length / 2);
 const P1 = KEY.slice(0, mid);
 const P2 = KEY.slice(mid);
@@ -141,5 +147,68 @@ describe("review 9 K1: canonical .done / output_item.done / message_start / mcp_
       })
       .join("");
     expect([ended, decoded.includes(KEY)]).toEqual(["error", false]);
+  });
+});
+
+describe("review 9 K2: Held.release() must not cut and charge a provider 500 when settle(0) fails twice and CLI hangs up", () => {
+  it("never calls record.cut() or charges spend on a 500 error after settle(0) fails twice", async () => {
+    const clock = new TestClock();
+    const shapes = shapesJson as unknown as Shapes;
+    const MODEL = "claude-opus-5-5";
+    const cred: Credential = { kind: "apiKey", key: Redacted.make(KEY) };
+    const { record, memory } = memoryRecord(
+      { token: TOKEN, running: true, deadline: T0 + 60_000, provider: "anthropic", model: MODEL },
+      CAPS,
+    );
+    const leaving = new AbortController();
+    let settles = 0;
+    let cuts = 0;
+    const proxy: ModelProxy = {
+      job: "job-k2",
+      record: {
+        ...record,
+        settle: async () => {
+          if (++settles === 2) leaving.abort();
+          throw new Error("DO settle down");
+        },
+        cut: async (id) => {
+          cuts++;
+          return record.cut(id);
+        },
+      },
+      credential: async () => cred,
+      shapes,
+      upstreams: UPSTREAMS,
+      bodies: new Bodies(undefined, undefined, clock.now),
+      waitUntil: () => {},
+      clock,
+      fetch: async () => new Response('{"type":"error"}', { status: 500 }),
+    };
+    const bytes = text(
+      JSON.stringify({
+        model: MODEL,
+        max_tokens: 1024,
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+      }),
+    );
+    const req = new Request("http://proxy/anthropic/v1/messages?beta=true", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(bytes.length),
+        "x-api-key": TOKEN,
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "claude-code-20250219",
+        accept: "application/json",
+        "x-app": "cli",
+      },
+      body: bytes,
+      signal: leaving.signal,
+    });
+    await handle(proxy, req);
+    expect([cuts, memory.spent]).toEqual([0, 0]);
   });
 });

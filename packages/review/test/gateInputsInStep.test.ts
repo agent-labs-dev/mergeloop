@@ -1,8 +1,10 @@
 // Generated: a decision of the gate stands in a step only while everything it read is the same.
 // For each input a decision reads (the unresolved threads the PR read shows, the threads GitHub
 // says are open now, the diff id of the head, the head of the layer below, the commits on top of
-// an approved head) and for the stack's own shape, the step asks twice, the input changed between
-// the asks, in each direction. The rows and events it commits, and what GitHub is shown after the
+// an approved head, the store's reviews), for each setting it is asked with (the review on or
+// off, resolved threads required or not, a deployment that can run it or not: every way the gate
+// answers) and for the stack's own shape, the step asks twice, the input changed between the asks,
+// in each direction it can change. The rows and events it commits, and what GitHub is shown after the
 // commit, are those of a fresh step asked once with the second inputs: nothing of the first
 // decision survives. Over the real gate and the queue's own step (`Pending`), on SQLite.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
@@ -34,6 +36,12 @@ interface Ask {
   readonly heads: ReadonlyArray<readonly [number, string, number]>;
   readonly world: World;
   readonly requireResolved?: boolean;
+  /** The review off; on unless said. */
+  readonly enabled?: boolean;
+  /** A deployment that cannot run the review; one that can unless said. */
+  readonly noSandbox?: boolean;
+  /** What changes in the store before this ask. */
+  readonly before?: Effect.Effect<void, Store.StoreError, Store.ReviewStore>;
 }
 
 const finding = (sentBack: boolean) =>
@@ -126,18 +134,19 @@ const step = (asks: ReadonlyArray<Ask>) => {
     const p = new Pending("inputs", NOW);
     for (const ask of asks) {
       world = ask.world;
+      if (ask.before !== undefined) yield* ask.before;
       const g = yield* reviewGate({
         repo: REPO,
-        sandbox: true,
+        sandbox: ask.noSandbox !== true,
         settingsOf: () =>
           Effect.succeed({
             ...ReviewSettings.DEFAULT_SETTINGS,
-            enabled: true,
+            enabled: ask.enabled ?? true,
             require_resolved: ask.requireResolved ?? false,
           }),
         now: Effect.succeed(NOW),
       });
-      yield* g.hold(
+      const asked = g.hold(
         defaultSettings(),
         ask.heads.length > 1,
         ask.heads.map(([n, h, u]) => [pr(n), h, u] as const),
@@ -145,6 +154,8 @@ const step = (asks: ReadonlyArray<Ask>) => {
         p.gate,
         ask.heads.map(([n]) => layer(n)),
       );
+      // A deployment that cannot run it refuses the unit, which the queue ejects.
+      yield* Effect.catchTag(asked, "NotPorted", () => Effect.void);
     }
     yield* p.commit(Option.none());
     const rows: Array<string> = [];
@@ -213,6 +224,31 @@ const INPUTS: Record<string, readonly [Ask, Ask]> = {
       world: { ...quiet, commits: { "main..a3": ["c1", "a3"], "main..x": ["c9", "c3"] } },
     },
   ],
+  // The review on, then off: a resolved review approves, or nothing is decided at all.
+  reviewOff: [
+    { heads: [[1, "c", 0]], world: quiet },
+    { heads: [[1, "c", 0]], world: quiet, enabled: false },
+  ],
+  // Resolved threads asked for, or not: an approved head with a thread open holds, or passes.
+  requireResolved: [
+    { heads: [[1, "h1", 1]], world: quiet },
+    { heads: [[1, "h1", 1]], world: quiet, requireResolved: true },
+  ],
+  // A deployment that runs the review, then one that cannot: the unit is refused.
+  noSandbox: [
+    { heads: [[1, "c", 0]], world: quiet },
+    { heads: [[1, "c", 0]], world: quiet, noSandbox: true },
+  ],
+  // A newer review of PR 3, of another head, asked for changes: its approval is no longer the
+  // newest finished, and nothing carries.
+  earlierReview: [
+    { heads: [[3, "x", 0]], world: { ...quiet, diffIds: { "main..x": "d3" } } },
+    {
+      heads: [[3, "x", 0]],
+      world: { ...quiet, diffIds: { "main..x": "d3" } },
+      before: finished(3, "y", "changes", Option.some("dy"), false, NOW - 5_000),
+    },
+  ],
   // The unit's shape: a stack of two, then its lower layer alone.
   stackShape: [
     {
@@ -226,8 +262,15 @@ const INPUTS: Record<string, readonly [Ask, Ask]> = {
   ],
 };
 
+/** Why an input changes in one direction only. */
+const ONE_WAY: Record<string, string> = {
+  earlierReview: "a review the store kept is never taken back",
+};
+
 const cases = Object.keys(INPUTS).flatMap((input) =>
-  (["forth", "back"] as const).map((way) => ({ input, way })),
+  (["forth", "back"] as const)
+    .filter((way) => way === "forth" || ONE_WAY[input] === undefined)
+    .map((way) => ({ input, way })),
 );
 
 describe("a gate's decision within one step, its inputs changed between two asks", () => {

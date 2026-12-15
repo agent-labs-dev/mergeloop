@@ -365,23 +365,29 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     /**
      * `f`, given the machine's step and the one time the transaction reads, in one transaction
      * with what it reads and writes: a call's own state and the machine's event commit together,
-     * or neither does. Then what it owes runs.
+     * or neither does.
      */
+    const transact = <A>(
+      f: (
+        step: (e: R.Event) => Effect.Effect<ReadonlyArray<R.Reply>>,
+        now: number,
+      ) => Effect.Effect<A>,
+    ) => commit((now) => f((e) => stepIn(e, now), now));
+    /** `transact`, then what it owes runs. */
     const within = <A>(
       f: (
         step: (e: R.Event) => Effect.Effect<ReadonlyArray<R.Reply>>,
         now: number,
       ) => Effect.Effect<A>,
-    ) =>
-      Effect.andThen(
-        commit((now) => f((e) => stepIn(e, now), now)),
-        (a) => Effect.as(drain, a),
-      );
+    ) => Effect.andThen(transact(f), (a) => Effect.as(drain, a));
 
     return {
       start,
       event,
+      transact,
       within,
+      /** Runs what is owed, unless a drain already runs it. */
+      drain,
       alarm: tick,
       /** Whether a drain runs now: what the alarm's floor reads. */
       draining: Effect.sync(() => draining),

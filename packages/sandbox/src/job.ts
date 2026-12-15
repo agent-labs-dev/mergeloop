@@ -57,21 +57,33 @@ export type Request =
 
 export type Task = Request["task"];
 
+/** The most a request's text may hold, in UTF-16 code units: what is stored, settings and all. */
+export const REQUEST_MAX_CHARS = 64 * 1024;
+/** The deepest a request's JSON may nest, its settings included. */
+export const REQUEST_MAX_DEPTH = 32;
+
+/** How deep JSON `text` nests, read in one pass: no recursion, whatever the text. */
+const depthOf = (text: string): number => {
+  let depth = 0;
+  let most = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (quoted) {
+      if (ch === 0x5c) i++;
+      else if (ch === 0x22) quoted = false;
+    } else if (ch === 0x22) quoted = true;
+    else if (ch === 0x5b || ch === 0x7b) most = Math.max(most, ++depth);
+    else if (ch === 0x5d || ch === 0x7d) depth--;
+  }
+  return most;
+};
+
 const isObject = (u: unknown): u is Record<string, unknown> =>
-  typeof u === "object" &&
-  u !== null &&
-  !Array.isArray(u) &&
-  (Object.getPrototypeOf(u) === Object.prototype || Object.getPrototypeOf(u) === null);
+  typeof u === "object" && u !== null && !Array.isArray(u);
 /** Exactly `keys`, every one of them present: no more, no fewer. */
 const exactly = (u: Record<string, unknown>, keys: ReadonlyArray<string>) =>
   Object.keys(u).length === keys.length && keys.every((k) => Object.hasOwn(u, k));
-const isJson = (u: unknown): u is Json =>
-  u === null ||
-  typeof u === "boolean" ||
-  typeof u === "string" ||
-  (typeof u === "number" && Number.isFinite(u)) ||
-  (Array.isArray(u) && u.every(isJson)) ||
-  (isObject(u) && Object.values(u).every(isJson));
 const isInt = (u: unknown): u is number => Number.isSafeInteger(u);
 const isString = (u: unknown): u is string => typeof u === "string";
 const ASKED = [
@@ -87,10 +99,33 @@ const ASKED = [
 ] as const;
 
 /**
- * `u` as a request, if it is one, exactly: the fields of its task and no others, each of its type,
- * every number a whole one but the settings' JSON. Else why not.
+ * `u` as a request, if it is one, exactly. It is written as JSON once, here; a value that cannot
+ * be, as a cycle, a big integer or a getter that throws, is refused, as is a text past
+ * `REQUEST_MAX_CHARS` or nesting past `REQUEST_MAX_DEPTH`. From then on the request is that text,
+ * read back: what the code holds, stores and digests is what JSON says, never the caller's object.
+ * It must have the fields of its task and no others, each of its type, every number a whole one
+ * but the settings'. Else why not.
  */
 export const decodeRequest = (
+  u: unknown,
+):
+  | { readonly _tag: "Request"; readonly request: Request }
+  | { readonly _tag: "Invalid"; readonly reason: string } => {
+  const invalid = (reason: string) => ({ _tag: "Invalid", reason }) as const;
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(u);
+  } catch {
+    return invalid("not JSON");
+  }
+  if (text === undefined) return invalid("not JSON");
+  if (text.length > REQUEST_MAX_CHARS) return invalid("too large");
+  if (depthOf(text) > REQUEST_MAX_DEPTH) return invalid("too deep");
+  return shaped(JSON.parse(text) as unknown);
+};
+
+/** A value read from JSON text, as a request, if it has its task's shape exactly. */
+const shaped = (
   u: unknown,
 ):
   | { readonly _tag: "Request"; readonly request: Request }
@@ -111,13 +146,12 @@ export const decodeRequest = (
   const p = u.params;
   if (task === "review") {
     if (!isObject(p) || !exactly(p, ["base", "since", "settings"])) return invalid("params");
-    if (!isString(p.base) || !(p.since === null || isString(p.since)) || !isJson(p.settings))
-      return invalid("params");
+    if (!isString(p.base) || !(p.since === null || isString(p.since))) return invalid("params");
   }
   if (task === "answer") {
     if (!isObject(p) || !exactly(p, ["reviewId", "question", "settings"])) return invalid("params");
     const q = p.question;
-    if (!isInt(p.reviewId) || !isJson(p.settings) || !isObject(q)) return invalid("params");
+    if (!isInt(p.reviewId) || !isObject(q)) return invalid("params");
     if (!exactly(q, ["id", "finding", "body"]) || !isString(q.id) || !isString(q.body))
       return invalid("params");
     if (!(q.finding === null || isString(q.finding))) return invalid("params");

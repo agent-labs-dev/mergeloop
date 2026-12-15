@@ -89,7 +89,11 @@ export interface Lease {
   readonly ceiling: number;
 }
 
-/** A JSON value as text with every object's keys in order, at every depth: one text per value. */
+/**
+ * A JSON value as text with every object's keys in order, at every depth: one text per value. It
+ * recurses on depth: given a request, read back from text nesting no deeper than
+ * `J.REQUEST_MAX_DEPTH`.
+ */
 export const canonical = (value: J.Json): string => {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -99,8 +103,9 @@ export const canonical = (value: J.Json): string => {
 
 /**
  * The request's digest: the whole request, a review's or an answer's parameters with it, hashed
- * as canonical JSON. A request is JSON by type and by decoding, so its digest is the same once
- * stored and read back; two requests have one digest only if every field of them is the same.
+ * as canonical JSON. A request is the JSON text it was decoded from, read back, so its digest is
+ * the same once stored and read back; two requests have one digest only if every field of them is
+ * the same.
  */
 export const digestOf = (r: J.Request) =>
   Effect.promise(async () => {
@@ -204,7 +209,6 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
     const now = Effect.clockWith((c) => c.currentTimeMillis);
 
     return {
-      /** The requester's start. */
       /**
        * A requester's start, decoded first: anything but a request, exactly, is refused before the
        * record sees it.
@@ -233,8 +237,10 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
         object.event({ _tag: "Prepared", attempt, run, report }),
       published: (attempt: number, run: number, report: R.PublishReport) =>
         object.event({ _tag: "Published", attempt, run, report }),
-      /** The JobBox's mailbox, called as the run the platform bound to its intercept. */
-      /** Served, marked served, and the machine's event: one commit. */
+      /**
+       * The JobBox's mailbox, called as the run the platform bound to its intercept. The spec:
+       * served, marked served, and the machine's event, in one commit.
+       */
       spec: (caller: Mailbox.Caller) =>
         object.within((step, now) =>
           Effect.tap(mailbox.specIn(caller, now), (a) =>
@@ -247,10 +253,10 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
        * at one time: only while the machine waits on this run's result are its files checked.
        * Their result is then the machine's event, and done is answered as the machine took it at
        * the time that transaction reads: refused, the run past its time, if it no longer waited.
-       * The first answer recorded with the box is the answer, for ever: no later one replaces it,
-       * and asked again, it is what done says. One check of a run's files runs at a time in an
-       * instance, and a done meanwhile is told its answer. One evicted while its files were
-       * checked is checked again, while the machine still waits.
+       * The first answer stored with the box is the answer, for ever: every transaction that would
+       * store one reads it first, and keeps it if one is there. Asked again, it is what done says.
+       * One check of a run's files runs in an instance, and a done meanwhile is told its answer;
+       * one evicted while its files were checked is checked again, while the machine still waits.
        */
       done: (caller: Mailbox.Caller) =>
         Effect.gen(function* () {
@@ -261,8 +267,8 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
           const mine = (box: Mailbox.Box | undefined): box is Mailbox.Box =>
             box !== undefined && box.attempt === caller.attempt && box.run === caller.run;
           /**
-           * Records `answer` with the box. Only ever the first: a done reads it before anything
-           * else, and a done after one that checks the files is told that one's.
+           * Stores `answer` as this run's, in a transaction that has read none stored: each that
+           * would store one reads the box first, and an answer stored there stands, for ever.
            */
           const keep = (answer: Mailbox.Answer) =>
             Effect.gen(function* () {
@@ -286,17 +292,21 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
           yield* mailbox.sweep;
           const { answer, job } = fixed;
           if (answer._tag !== "Done" || job === undefined) return answer;
-          // One check of the run's files at a time in this instance: a done meanwhile is told
-          // what that check's done is.
+          // The files of a run are checked once in an instance: a done meanwhile, or after, is
+          // told that check's answer once it is stored. Only to save a second check: what is
+          // stored decides the answer.
           const key = `${caller.attempt}/${caller.run}`;
           const running = checking.get(key);
           if (running !== undefined) return yield* Deferred.await(running);
           const told = Deferred.makeUnsafe<Mailbox.Answer>();
           checking.set(key, told);
-          return yield* Effect.gen(function* () {
+          const said = yield* Effect.gen(function* () {
             const result = yield* ports.check(job, answer.parts);
-            return yield* object.within((step, now) =>
+            return yield* object.transact((step, now) =>
               Effect.gen(function* () {
+                // An answer stored since this done read the box stands: nothing is stepped.
+                const box = yield* storage.box;
+                if (mine(box) && box.answered !== undefined) return box.answered;
                 // The machine takes it only while it waits on the run; past its time, the step
                 // records the deadline instead. The answer is that, judged at the same time.
                 const taken = waits(yield* storage.job, now);
@@ -305,8 +315,8 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
               }),
             );
           }).pipe(
-            // Kept once answered, so a done that read the box before it was is told the same; a
-            // check that failed is let go, for a done asked again to check again.
+            // Stored: a done that read the box before it was is told the same. Not stored: let
+            // go, for a done asked again to check again.
             Effect.onExit((exit) =>
               Effect.andThen(
                 Effect.sync(() => {
@@ -316,6 +326,10 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
               ),
             ),
           );
+          // What the answer owes runs after it is stored; a failure there is the caller's, and
+          // leaves the stored answer as it is.
+          yield* object.drain;
+          return said;
         }),
       confirm,
       /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */

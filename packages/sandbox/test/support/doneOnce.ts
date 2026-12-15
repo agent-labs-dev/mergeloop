@@ -4,9 +4,14 @@
 // an upload, and the run's deadline passing (the clock, then the alarm). After every schedule:
 // - the first answer recorded for the run is never replaced;
 // - every `done` that was answered `Done` or "past its time" was answered what is recorded, and so
-//   is a `done` asked once all is over;
-// - the run's files are checked at most once;
+//   is a `done` asked once all is over, of a fresh instance;
+// - the run's files are checked at most once by each instance, but again once after a commit
+//   whose outcome its call could not know;
 // - what is recorded is what the machine took: `Done` only if it took the run's output.
+// A schedule runs with no fault, with a failure after any one of its committed transactions (the
+// drain's after a done's answer among them: its writes stay, the call fails), or with the object
+// evicted at any one of its gates (every operation of that instance dies from then on). With no
+// fault, no call fails.
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -48,7 +53,9 @@ interface Waiting {
   readonly go: Deferred.Deferred<void>;
 }
 
-const world = () => {
+type Fault = "none" | "after a commit" | "evicted";
+
+const world = (fault: Fault, at: number) => {
   const s = {
     job: undefined as R.Job | undefined,
     owed: [] as Array<O.Owed>,
@@ -68,79 +75,99 @@ const world = () => {
       return Deferred.await(go);
     });
   const replaced: Array<string> = [];
-  let checks = 0;
+  /** Files checked, by the instance that checked them. */
+  const checks = new Map<number, number>();
+  /** The live instance: an evicted one's every operation dies. */
+  let gen = 0;
+  let committed = 0;
+  let gates = 0;
   const lock = Semaphore.makeUnsafe(1);
-  const op = <A>(f: () => A) => Effect.sync(f);
-  const storage: JR.Storage = {
-    job: op(() => s.job),
-    putJob: (job) =>
-      op(() => {
-        s.job = job;
+  const storageOf = (mine: number): JR.Storage => {
+    const op = <A>(f: () => A): Effect.Effect<A> =>
+      Effect.suspend(() => (mine === gen ? Effect.sync(f) : Effect.die("evicted")));
+    const storage: JR.Storage = {
+      job: op(() => s.job),
+      putJob: (job) =>
+        op(() => {
+          s.job = job;
+        }),
+      owed: op(() => [...s.owed]),
+      owe: (cs, at) =>
+        op(() => {
+          for (const command of cs) s.owed.push({ id: s.nextId++, command, at, tries: 0 });
+        }),
+      retry: (id, at) =>
+        op(() => {
+          s.owed = s.owed.map((o) => (o.id === id ? { ...o, at, tries: o.tries + 1 } : o));
+        }),
+      strike: (id) =>
+        op(() => {
+          s.owed = s.owed.filter((o) => o.id !== id);
+        }),
+      lastAttempt: op(() => s.last),
+      setLastAttempt: (n) =>
+        op(() => {
+          s.last = n;
+        }),
+      purge: (attempt) =>
+        op(() => {
+          if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
+          if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
+        }),
+      spec: op(() => s.spec),
+      putSpec: (spec) =>
+        op(() => {
+          s.spec = spec;
+        }),
+      forgetSpec: op(() => {
+        s.spec = undefined;
       }),
-    owed: op(() => [...s.owed]),
-    owe: (cs, at) =>
-      op(() => {
-        for (const command of cs) s.owed.push({ id: s.nextId++, command, at, tries: 0 });
-      }),
-    retry: (id, at) =>
-      op(() => {
-        s.owed = s.owed.map((o) => (o.id === id ? { ...o, at, tries: o.tries + 1 } : o));
-      }),
-    strike: (id) =>
-      op(() => {
-        s.owed = s.owed.filter((o) => o.id !== id);
-      }),
-    lastAttempt: op(() => s.last),
-    setLastAttempt: (n) =>
-      op(() => {
-        s.last = n;
-      }),
-    purge: (attempt) =>
-      op(() => {
-        if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
-        if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
-      }),
-    spec: op(() => s.spec),
-    putSpec: (spec) =>
-      op(() => {
-        s.spec = spec;
-      }),
-    forgetSpec: op(() => {
-      s.spec = undefined;
-    }),
-    box: op(() => s.box),
-    putBox: (box) =>
-      op(() => {
-        const was = s.box?.answered;
-        if (was !== undefined && JSON.stringify(box?.answered) !== JSON.stringify(was))
-          replaced.push(`${JSON.stringify(was)} -> ${JSON.stringify(box?.answered)}`);
-        s.box = box;
-      }),
-    transaction: (effect) =>
-      Effect.andThen(
-        gate("a transaction"),
-        Semaphore.withPermit(
-          lock,
-          Effect.suspend(() => {
-            const saved = { ...s, owed: [...s.owed] };
-            return Effect.onExit(effect, (exit) =>
-              Effect.sync(() => {
-                if (exit._tag === "Failure") Object.assign(s, saved);
+      box: op(() => s.box),
+      putBox: (box) =>
+        op(() => {
+          const was = s.box?.answered;
+          if (was !== undefined && JSON.stringify(box?.answered) !== JSON.stringify(was))
+            replaced.push(`${JSON.stringify(was)} -> ${JSON.stringify(box?.answered)}`);
+          s.box = box;
+        }),
+      transaction: (effect) =>
+        Effect.andThen(
+          gate("a transaction"),
+          Effect.flatMap(
+            Semaphore.withPermit(
+              lock,
+              Effect.suspend(() => {
+                const saved = { ...s, owed: [...s.owed] };
+                return Effect.onExit(effect, (exit) =>
+                  Effect.sync(() => {
+                    if (exit._tag === "Failure") Object.assign(s, saved);
+                  }),
+                );
               }),
-            );
-          }),
+            ),
+            // Committed, its writes kept; then, once, the call fails.
+            (a) =>
+              fault === "after a commit" && gated && ++committed === at
+                ? Effect.fail("failed after its commit" as never)
+                : Effect.succeed(a),
+          ),
         ),
-      ),
+    };
+    return storage;
   };
-  const alarm: O.Alarm = {
-    get: op(() => s.alarm),
-    set: (at) =>
-      op(() => {
-        s.alarm = at;
+  const alarmOf = (mine: number): O.Alarm => {
+    const op = <A>(f: () => A): Effect.Effect<A> =>
+      Effect.suspend(() => (mine === gen ? Effect.sync(f) : Effect.die("evicted")));
+    return {
+      get: op(() => s.alarm),
+      set: (when) =>
+        op(() => {
+          s.alarm = when;
+        }),
+      delete: op(() => {
+        s.alarm = null;
       }),
-    delete: op(() => {
-      s.alarm = null;
-    }),
+    };
   };
   const ports: JR.Ports = {
     containers: {
@@ -165,7 +192,7 @@ const world = () => {
       Effect.andThen(
         gate("a check"),
         Effect.sync(() => {
-          checks++;
+          checks.set(gen, (checks.get(gen) ?? 0) + 1);
           return { _tag: "Output", output: "out" } as const;
         }),
       ),
@@ -176,16 +203,29 @@ const world = () => {
   };
   return {
     s,
-    storage,
-    alarm,
+    storageOf,
+    alarmOf,
     ports,
     waiting,
     replaced,
-    checks: () => checks,
+    checks,
+    gen: () => gen,
+    /** A gate let go: the one `at` evicts the object instead, if that is the fault. */
+    release: (picked: Waiting) =>
+      Effect.suspend(() => {
+        if (fault === "evicted" && ++gates === at) gen++;
+        return Deferred.succeed(picked.go, undefined);
+      }),
     gate: (on: boolean) => {
       gated = on;
     },
   };
+};
+
+/** An object's storage, alarm and ports in memory, with no fault and no gate. */
+export const memoryWorld = () => {
+  const w = world("none", 0);
+  return { s: w.s, storage: w.storageOf(0), alarm: w.alarmOf(0), ports: w.ports };
 };
 
 type Call = "done" | "cancel" | "upload" | "deadline";
@@ -204,8 +244,10 @@ const callsOf = (next: () => number): ReadonlyArray<Call> => {
 export const schedule = (seed: number) =>
   Effect.gen(function* () {
     const next = prng(seed);
-    const w = world();
-    const runner = yield* JR.make(w.storage, w.alarm, w.ports);
+    const fault: Fault = (["none", "after a commit", "evicted"] as const)[seed % 3] ?? "none";
+    const w = world(fault, 1 + Math.floor(next() * 12));
+    const instance = () => JR.make(w.storageOf(w.gen()), w.alarmOf(w.gen()), w.ports);
+    const runner = yield* instance();
     yield* runner.start(request);
     const run = ((w.s.job as R.Job).phase as { run: number }).run;
     const caller = { attempt: 1, run };
@@ -244,10 +286,10 @@ export const schedule = (seed: number) =>
       if (w.waiting.length === 0) break;
       const [picked] = w.waiting.splice(Math.floor(next() * w.waiting.length), 1);
       order.push(picked?.what ?? "");
-      if (picked !== undefined) yield* Deferred.succeed(picked.go, undefined);
+      if (picked !== undefined) yield* w.release(picked);
     }
     w.gate(false);
-    const label = `seed ${seed}, calls ${calls.join(",")}, order ${order.join(" | ")}`;
+    const label = `seed ${seed}, ${fault}, calls ${calls.join(",")}, order ${order.join(" | ")}`;
     const exits = [];
     for (const f of fibers) {
       const exit = f.pollUnsafe();
@@ -260,10 +302,14 @@ export const schedule = (seed: number) =>
     const bad: Array<string> = [];
     const recorded = w.s.box?.answered;
     for (const r of w.replaced) bad.push(`${label}: the recorded answer replaced, ${r}`);
-    if (w.checks() > 1) bad.push(`${label}: the files checked ${w.checks()} times`);
+    // A transaction that fails as it commits leaves its outcome unknown to its call: a done whose
+    // answer's commit failed so has the files checked again. Else once by each instance.
+    for (const [g, n] of w.checks)
+      if (n > (fault === "after a commit" ? 2 : 1))
+        bad.push(`${label}: the files checked ${n} times by instance ${g}`);
     for (const exit of exits) {
       if (exit._tag !== "Success" || exit.value._tag !== "Success") {
-        bad.push(`${label}: a call failed`);
+        if (fault === "none") bad.push(`${label}: a call failed`);
         continue;
       }
       const { call, answer } = exit.value.value;
@@ -273,7 +319,9 @@ export const schedule = (seed: number) =>
         bad.push(`${label}: done told ${JSON.stringify(answer)}, ${JSON.stringify(recorded)} kept`);
     }
     if (recorded !== undefined) {
-      const again = yield* runner.done(caller);
+      // Asked again of an instance built now: what is stored is the answer.
+      const fresh = fault === "evicted" ? yield* instance() : runner;
+      const again = yield* fresh.done(caller);
       if (JSON.stringify(again) !== JSON.stringify(recorded))
         bad.push(`${label}: done asked again told ${JSON.stringify(again)}`);
       const p = w.s.job?.phase as { ending?: R.Result; result?: R.Result } | undefined;

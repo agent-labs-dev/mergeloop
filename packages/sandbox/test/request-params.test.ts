@@ -11,6 +11,7 @@ import * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
+import { memoryWorld } from "./support/doneOnce.ts";
 
 const prng = (seed: number) => {
   let a = seed >>> 0;
@@ -253,33 +254,17 @@ describe("what a job is asked", () => {
     }),
   );
 
-  it("refuses anything but a request, one leaf or field at a time", () => {
-    class Settings {
-      readonly model = "m";
-    }
-    const notJson: ReadonlyArray<[string, unknown]> = [
-      ["a date", new Date(1_000)],
-      ["undefined", undefined],
-      ["NaN", Number.NaN],
-      ["Infinity", Number.POSITIVE_INFINITY],
-      ["a class instance", new Settings()],
-      ["a function", () => 1],
-      ["a big integer", 1n],
-    ];
+  it("refuses what is not its task's shape, one field at a time", () => {
     let cases = 0;
     for (let seed = 1; seed <= 5; seed++)
       for (const task of TASKS) {
         const r = requestOf(task, prng(seed * 31 + task.length));
         expect(J.decodeRequest(r)._tag, task).toBe("Request");
-        const fields = Object.keys(r);
         const refused = (what: string, u: unknown) => {
           cases++;
           expect(J.decodeRequest(u)._tag, `${task}: ${what}`).toBe("Invalid");
         };
-        for (const [path] of changedAlone(r))
-          for (const [kind, v] of notJson)
-            refused(`${path} as ${kind}`, setAt(r, path.split("."), v));
-        for (const f of fields) {
+        for (const f of Object.keys(r)) {
           const { [f]: _, ...without } = r as unknown as Record<string, unknown>;
           refused(`without ${f}`, without);
         }
@@ -293,9 +278,146 @@ describe("what a job is asked", () => {
             refused(`as ${other}`, { ...r, task: other });
         refused("a fractional repo id", { ...r, repoId: 4.2 });
         refused("not an object", [r]);
+        for (const [path] of changedAlone(r))
+          if (!path.startsWith("params.settings"))
+            refused(`${path} as an object`, setAt(r, path.split("."), { a: 1 }));
       }
-    expect(cases).toBeGreaterThan(400);
+    expect(cases).toBeGreaterThan(200);
   });
+
+  it("takes a request at its bounds, and refuses one past them", () => {
+    const base = requestOf("review", prng(3)) as Extract<J.Request, { task: "review" }>;
+    const withSettings = (settings: J.Json) => ({
+      ...base,
+      params: { ...base.params, settings },
+    });
+    // Its text at the size bound, then one over.
+    const fill = J.REQUEST_MAX_CHARS - JSON.stringify(withSettings("")).length;
+    expect(J.decodeRequest(withSettings("x".repeat(fill)))._tag).toBe("Request");
+    expect(J.decodeRequest(withSettings("x".repeat(fill + 1)))._tag).toBe("Invalid");
+    // Its nesting at the depth bound, then one deeper: the request nests two, its settings the rest.
+    const nested = (n: number): J.Json => {
+      let v: J.Json = 1;
+      for (let i = 0; i < n; i++) v = [v];
+      return v;
+    };
+    const room = J.REQUEST_MAX_DEPTH - 2;
+    expect(J.decodeRequest(withSettings(nested(room)))._tag).toBe("Request");
+    expect(J.decodeRequest(withSettings(nested(room + 1)))._tag).toBe("Invalid");
+    // Brackets and escaped quotes in a string nest nothing.
+    const text = `\\"${"[{".repeat(J.REQUEST_MAX_DEPTH)}\\"`;
+    expect(
+      J.decodeRequest(withSettings({ text: nested(room - 1) as J.Json, also: text }))._tag,
+    ).toBe("Request");
+  });
+
+  it.effect(
+    "a request is what its text says: any value, at any leaf, is refused or stored as its JSON",
+    () =>
+      Effect.gen(function* () {
+        let deep: unknown = 1;
+        for (let i = 0; i < 100_000; i++) deep = [deep];
+        let over: unknown = 1;
+        for (let i = 0; i <= J.REQUEST_MAX_DEPTH; i++) over = { a: over };
+        let reads = 0;
+        class Settings {
+          readonly model = "m";
+        }
+        const sparse: Array<unknown> = [];
+        sparse[2] = "x";
+        const kinds: ReadonlyArray<[string, () => unknown]> = [
+          [
+            "a cycle",
+            () => {
+              const o: Record<string, unknown> = {};
+              o.self = o;
+              return o;
+            },
+          ],
+          ["100,000 deep", () => deep],
+          ["one past the depth bound", () => over],
+          ["a sparse array", () => sparse],
+          ["an enumerable toJSON", () => ({ a: 1, toJSON: () => "t" })],
+          [
+            "a toJSON not enumerable",
+            () => Object.defineProperty({ a: 1 }, "toJSON", { value: () => "t" }),
+          ],
+          [
+            "a getter that throws",
+            () =>
+              Object.defineProperty({}, "g", {
+                enumerable: true,
+                get: () => {
+                  throw new Error("no");
+                },
+              }),
+          ],
+          [
+            "a getter that changes between reads",
+            () => Object.defineProperty({}, "g", { enumerable: true, get: () => ++reads }),
+          ],
+          ["undefined", () => undefined],
+          ["a function", () => () => 1],
+          ["a symbol", () => Symbol("s")],
+          ["a big integer", () => 1n],
+          ["a date", () => new Date(1_000)],
+          ["a map", () => new Map([["a", 1]])],
+          ["NaN", () => Number.NaN],
+          ["Infinity", () => Number.POSITIVE_INFINITY],
+          ["-Infinity", () => Number.NEGATIVE_INFINITY],
+          ["-0", () => -0],
+          ["keys in another order", () => ({ b: 1, a: { d: 2, c: 3 } })],
+          ["keys the same once normalised", () => ({ "\u00e9": 1, "e\u0301": 2 })],
+          ["a lone surrogate", () => "\ud800x"],
+          ["an object with no prototype", () => Object.assign(Object.create(null), { a: 1 })],
+          ["a class instance", () => new Settings()],
+          ["a text past the size bound", () => "x".repeat(J.REQUEST_MAX_CHARS)],
+        ];
+        let stored = 0;
+        let refused = 0;
+        for (const [kind, make] of kinds)
+          for (const task of TASKS) {
+            const r = requestOf(task, prng(7));
+            // At every leaf, the settings among them, and as the whole input.
+            const inputs: Array<[string, unknown]> = [
+              ["the whole request", make()],
+              ...changedAlone(r).map(([path]): [string, unknown] => [
+                path,
+                setAt(r, path.split("."), make()),
+              ]),
+            ];
+            if (task === "review" || task === "answer")
+              inputs.push([
+                "params.settings",
+                setAt(r, ["params", "settings"], { nested: [make(), { deeper: make() }] }),
+              ]);
+            for (const [where, input] of inputs) {
+              const label = `${kind} at ${where}, ${task}`;
+              const w = memoryWorld();
+              const runner = yield* JR.make(w.storage, w.alarm, w.ports);
+              const exit = yield* Effect.exit(runner.start(input));
+              if (exit._tag === "Failure") {
+                // Refused: as a request it is not, and nothing else.
+                expect(String(exit.cause), label).toContain("InvalidRequest");
+                expect(w.s.job, label).toBeUndefined();
+                refused++;
+                continue;
+              }
+              stored++;
+              const job = w.s.job as R.Job;
+              // What was stored is the request's text read back, not the caller's object; read
+              // back again after an eviction, it is the same, with the same digest.
+              expect(job.request, label).not.toBe(input);
+              const read = JSON.parse(JSON.stringify(job)) as R.Job;
+              expect(read.request, label).toEqual(job.request);
+              expect(yield* JR.digestOf(read.request), label).toBe(job.digest);
+              expect(JR.canonical(read.request), label).toBe(JR.canonical(job.request));
+            }
+          }
+        expect(stored).toBeGreaterThan(100);
+        expect(refused).toBeGreaterThan(100);
+      }),
+  );
 
   it.effect("start refuses a request that does not decode, and stores nothing", () =>
     Effect.gen(function* () {
@@ -326,9 +448,9 @@ describe("what a job is asked", () => {
     expect(JR.canonical({ b: 1, a: [2, { d: 3, c: 4 }] })).toBe('{"a":[2,{"c":4,"d":3}],"b":1}');
   });
 
-  // The reviewer's round-3 test of R3-F5. Changed: `canonical` now takes JSON only, by type, so a
-  // date cannot be handed to it; the assertions are made where a date would come in, the decoding
-  // of a request, and on the digest of what is stored and read back.
+  // The reviewer's round-3 test of R3-F5. Changed: `canonical` takes JSON only, by type, so a date
+  // cannot be handed to it; and a request is written as JSON once, as `start` takes it, so a date
+  // in it is stored as its JSON, a text. The assertions are made on the decoded requests.
   it("R3-F5: canonical respects toJSON so Date values match JSON round-trip and do not collide with {}", () => {
     const d1 = new Date(1_000);
     const d2 = new Date(2_000);
@@ -336,12 +458,55 @@ describe("what a job is asked", () => {
       ...requestOf("review", prng(1)),
       params: { base: "main", since: null, settings },
     });
-    expect(J.decodeRequest(withSettings(d1))._tag).toBe("Invalid");
-    expect(J.decodeRequest(withSettings(d2))._tag).toBe("Invalid");
-    expect(J.decodeRequest(withSettings({}))._tag).toBe("Request");
+    const one = J.decodeRequest(withSettings(d1));
+    const two = J.decodeRequest(withSettings(d2));
+    const none = J.decodeRequest(withSettings({}));
+    if (one._tag !== "Request" || two._tag !== "Request" || none._tag !== "Request")
+      throw new Error("a date is stored as its JSON");
+    expect(JR.canonical(one.request)).not.toBe(JR.canonical(two.request));
+    expect(JR.canonical(one.request)).not.toBe(JR.canonical(none.request));
     expect(J.decodeRequest(withSettings(JSON.parse(JSON.stringify(d1))))._tag).toBe("Request");
     expect(JR.canonical(JSON.parse(JSON.stringify(d1)))).not.toBe(
       JR.canonical(JSON.parse(JSON.stringify(d2))),
     );
+  });
+
+  // The reviewer's round-4 test of R4-F2, as written.
+  it("R4-F2: decodeRequest refuses deeply nested or cyclic settings without overflowing the stack", () => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 6_000; i++) deep = [deep];
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    for (const settings of [deep, cyclic]) {
+      const res = J.decodeRequest({
+        ...requestOf("review", prng(1)),
+        params: { base: "main", since: null, settings },
+      });
+      expect(res._tag).toBe("Invalid");
+    }
+  });
+
+  // The reviewer's round-4 test of R4-F3. Changed: the one assertion. A request is written as JSON
+  // once, as `start` takes it, and is that text from then on: a hole is stored as `null`, and a
+  // `toJSON`, enumerable or not, as what it gives. What is digested is what is stored, read back.
+  it("R4-F3: decodeRequest refuses sparse arrays and non-enumerable toJSON so digest survives JSON round-trip", () => {
+    const sparse: Array<unknown> = [];
+    sparse[1] = "x";
+    const hiddenToJson = Object.defineProperty({}, "toJSON", {
+      value: () => "boom",
+      enumerable: false,
+    });
+    for (const settings of [sparse, hiddenToJson]) {
+      const req = {
+        ...requestOf("review", prng(1)),
+        params: { base: "main", since: null, settings },
+      };
+      const decoded = J.decodeRequest(req);
+      expect(decoded._tag).toBe("Request");
+      if (decoded._tag !== "Request") continue;
+      const read = JSON.parse(JSON.stringify(decoded.request)) as J.Request;
+      expect(JR.canonical(read)).toBe(JR.canonical(decoded.request));
+      expect(decoded.request).toEqual(JSON.parse(JSON.stringify(req)));
+    }
   });
 });

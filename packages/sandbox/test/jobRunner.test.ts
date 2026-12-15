@@ -871,4 +871,60 @@ describe("the runner's object, from outside", () => {
       expect(m.s.box?.answered).toEqual(a1);
     }),
   );
+
+  // The reviewer's round-4 test of R4-F1, as written.
+  it.effect(
+    "R4-F1: concurrent done() does not clobber box.answered when Call 1's post-commit drain fails",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        let checks = 0;
+        const holdCheck1 = yield* Deferred.make<void>();
+        const holdSweep2 = yield* Deferred.make<void>();
+        const baseTxn = m.storage.transaction;
+        let trackingDone = false;
+        let doneTxns = 0;
+        let failDrain = false;
+        const storage: JR.Storage = {
+          ...m.storage,
+          transaction: (e) =>
+            Effect.suspend(() => {
+              if (trackingDone) {
+                const n = ++doneTxns;
+                // 1: Call 1 Txn 1, 2: Call 1 sweep, 3: Call 2 Txn 1,
+                // 4: Call 2 sweep (hold), 5: Call 1 Txn 2 (commits Done), 6: Call 1 drain (fail)
+                if (n === 4) return Effect.andThen(Deferred.await(holdSweep2), baseTxn(e));
+                if (n === 6 && failDrain) return Effect.fail("sqlite busy in drain" as never);
+              }
+              return baseTxn(e);
+            }),
+        };
+        const f = fakes({
+          check: () =>
+            Effect.gen(function* () {
+              if (++checks === 1) yield* Deferred.await(holdCheck1);
+              return { _tag: "Output", output: "ok" } as const;
+            }),
+        });
+        const runner = yield* JR.make(storage, m.alarm, f.ports);
+        yield* runner.start(request());
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        yield* runner.spec(caller);
+        trackingDone = true;
+        failDrain = true;
+        const f1 = yield* Effect.forkChild(Effect.exit(runner.done(caller)));
+        for (let i = 0; i < 10; i++) yield* Effect.yieldNow;
+        const f2 = yield* Effect.forkChild(Effect.exit(runner.done(caller)));
+        for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+        yield* Deferred.succeed(holdCheck1, undefined);
+        yield* Fiber.join(f1);
+        failDrain = false;
+        yield* Deferred.succeed(holdSweep2, undefined);
+        const e2 = yield* Fiber.join(f2);
+        const a3 = yield* runner.done(caller);
+        expect(e2._tag === "Success" && e2.value._tag === "Done").toBe(true);
+        expect(a3._tag).toBe("Done");
+        expect(m.s.box?.answered?._tag).toBe("Done");
+      }),
+  );
 });

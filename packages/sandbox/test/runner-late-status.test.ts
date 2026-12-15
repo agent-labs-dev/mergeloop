@@ -36,7 +36,7 @@ for (const phase of ["working", "ending", "stopping"] as const) {
     const tick = R.step(job, { _tag: "Alarm" }, R.TICK_MS);
     const check = tick.effects.find((c) => c._tag === "CheckContainer");
     if (check === undefined) throw new Error("no container check");
-    expect(R.current(tick.job, check)).toBe(true);
+    expect(R.current(tick.job, check, R.TICK_MS)).toBe(true);
     const world = { running: false };
     const notAllocated: R.Event = {
       _tag: "ContainerStatus",
@@ -50,7 +50,7 @@ for (const phase of ["working", "ending", "stopping"] as const) {
     expect(job?.phase._tag).toBe("Running");
 
     // Reissuing the start is explicitly allowed by current while booting.
-    expect(R.current(job, start)).toBe(true);
+    expect(R.current(job, start, R.TICK_MS)).toBe(true);
     world.running = true;
     job = R.step(job, { _tag: "SpecFetched", attempt: 1, run: 1 }, R.TICK_MS + 1).job;
 

@@ -28,7 +28,7 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
   expect(Slots.acquire(leases, seen, acquire, 1, limits)._tag).toBe("AtCapacity");
   // The other job finishes, and the still-current command is replayed before that response.
   leases.delete(other.key);
-  expect(R.current(started.job, command)).toBe(true);
+  expect(R.current(started.job, command, 0)).toBe(true);
   const replay = Slots.acquire(leases, seen, acquire, 2, limits);
   if (replay._tag !== "Acquired") throw new Error("replay did not acquire");
   leases.set(acquire.key, replay.lease);

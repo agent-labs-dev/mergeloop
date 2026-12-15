@@ -147,29 +147,31 @@ const memory = () => {
 
 /** A world in which a lease is granted, the PR read, a delivery taken; the rest answers nothing. */
 const world =
-  (ran: Array<{ command: O.Action; job: R.Job | undefined; owed: boolean }>) =>
+  (ran: Array<{ command: O.Action; job: R.Job | undefined; owed: boolean; now: number }>) =>
   (c: O.Action, s: State): Effect.Effect<R.Event | undefined> =>
-    Effect.sync(() => {
-      ran.push({ command: c, job: s.job, owed: s.owed.some((o) => o.command === c) });
-      switch (c._tag) {
-        case "AcquireLease":
-          return { _tag: "LeaseAcquired", attempt: c.attempt };
-        case "ReadPr":
-          return { _tag: "PrRead", attempt: c.attempt, pr };
-        case "CheckContainer":
-          return {
-            _tag: "ContainerStatus",
-            attempt: c.attempt,
-            run: c.run,
-            check: c.check,
-            running: false,
-          };
-        case "Deliver":
-          return { _tag: "Ack", attempt: c.attempt };
-        default:
-          return undefined;
-      }
-    });
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      Effect.sync(() => {
+        ran.push({ command: c, job: s.job, owed: s.owed.some((o) => o.command === c), now });
+        switch (c._tag) {
+          case "AcquireLease":
+            return { _tag: "LeaseAcquired", attempt: c.attempt };
+          case "ReadPr":
+            return { _tag: "PrRead", attempt: c.attempt, pr };
+          case "CheckContainer":
+            return {
+              _tag: "ContainerStatus",
+              attempt: c.attempt,
+              run: c.run,
+              check: c.check,
+              running: false,
+            };
+          case "Deliver":
+            return { _tag: "Ack", attempt: c.attempt };
+          default:
+            return undefined;
+        }
+      }),
+    );
 
 const phaseOf = (m: { s: State }) => m.s.job?.phase._tag;
 
@@ -241,7 +243,7 @@ describe("the runner's object", () => {
       // Each ran while it was owed, by the record stored at the time, and still the job's.
       for (const r of ran) {
         expect(r.owed, r.command._tag).toBe(true);
-        expect(R.current(r.job, r.command), r.command._tag).toBe(true);
+        expect(R.current(r.job, r.command, r.now), r.command._tag).toBe(true);
       }
       expect(m.s.job?.phase._tag).toBe("Delivered");
       expect(m.s.owed).toEqual([]);
@@ -306,10 +308,13 @@ describe("the runner's object", () => {
       const obj = yield* O.serve(storage, alarm, w);
       yield* obj.start(request(), "d1");
       yield* TestClock.adjust(60_000);
-      // Due, and not yet fired: an event meanwhile does not move it.
-      const due = m.s.alarm;
+      // Due, and not yet fired: an event meanwhile leaves it due.
+      const now = yield* Clock.currentTimeMillis;
+      expect(m.s.alarm).not.toBeNull();
+      expect(m.s.alarm as number).toBeLessThanOrEqual(now);
       yield* obj.event({ _tag: "Cancel", digest: "other" });
-      expect(m.s.alarm).toBe(due);
+      expect(m.s.alarm).not.toBeNull();
+      expect(m.s.alarm as number).toBeLessThanOrEqual(now);
     }),
   );
 
@@ -603,13 +608,20 @@ describe("the runner's object", () => {
           }
           m.s.alarm = null;
           yield* Effect.exit(obj.alarm.pipe(Effect.andThen(Effect.void)));
-          // What ran first is what was owed, in order, less what was no longer the job's.
-          const reissued = ran.slice(before, before + owed.length).map((r) => r.command);
-          expect(reissued, `crash ${k}`).toEqual(
-            owed.filter((c) => reissued.includes(c)).slice(0, reissued.length),
-          );
+          // What was owed ran, in order, unless the record no longer wanted it: superseded by
+          // what the machine's tick issued, or past its time. Nothing ran that was not current.
+          const sent = ran.slice(before).map((r) => r.command);
+          const after = yield* Effect.clockWith((c) => c.currentTimeMillis);
+          const reissued = owed.filter((c) => sent.includes(c));
+          expect(
+            sent.filter((c) => owed.includes(c)),
+            `crash ${k}`,
+          ).toEqual(reissued);
+          for (const c of owed)
+            if (!sent.includes(c))
+              expect(R.current(m.s.job, c, after), `crash ${k}: ${c._tag} not run`).toBe(false);
           for (const r of ran.slice(before))
-            expect(R.current(r.job, r.command), `crash ${k}`).toBe(true);
+            expect(R.current(r.job, r.command, r.now), `crash ${k}`).toBe(true);
           // The requester and the container say again what they said: the job ends as uncrashed.
           for (let i = 0; i < 4 && m.s.job?.phase._tag !== "Delivered"; i++) {
             const job = m.s.job;

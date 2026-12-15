@@ -64,7 +64,7 @@
 // (the Worker's `waitUntil`) so none is lost when the response ends.
 import * as Redacted from "effect/Redacted";
 import type { Api, Grant } from "./grant.ts";
-import { type Json, parse } from "./json.ts";
+import { ANSWER_DEPTH, type Json, parse } from "./json.ts";
 import { messagesUsage, type Reservation, responsesUsage, settle } from "./meter.ts";
 import {
   MAX_ERROR,
@@ -167,7 +167,8 @@ const counts = (o: Json | undefined, k: string): boolean =>
 const dataOf = (
   text: string,
 ): { readonly json: Json; readonly strict: boolean } | { readonly text: string } => {
-  const r = parse(new TextEncoder().encode(text));
+  // As deep as a part of any request this proxy sends, echoed (`ANSWER_DEPTH`).
+  const r = parse(new TextEncoder().encode(text), ANSWER_DEPTH);
   if ("value" in r) return { json: r.value, strict: true };
   try {
     return { json: JSON.parse(text) as Json, strict: false };

@@ -12,7 +12,8 @@
 //    supported mode is taken out;
 // 5. the model, exactly the granted one; `stream: true`, since the relay meters a stream and every
 //    recorded generation request streams; for the Responses API, `store: false` present, since
-//    the API stores by default;
+//    the API stores by default, and what its answer echoes (every field but `input`) within
+//    `ECHO_MAX`, so the events that echo it fit the relay's bound on one event;
 // 6. headers rebuilt: what the CLI sent, as checked, less its token, with the credential added.
 // A refusal is in the API's own shape, naming the place and the pinned CLI, with an event for the
 // job's record so a person sees why a CLI update broke a job.
@@ -27,8 +28,18 @@ import {
   upstreamUrl,
 } from "./grant.ts";
 import { encode, type Json, parse } from "./json.ts";
+import { MAX_LINE } from "./relay.ts";
 import type { RouteShape, Shapes } from "./shape.ts";
 import { TRANSPORT_HEADERS } from "./shape.ts";
+
+/**
+ * The most a Responses request's echoed fields (every one but `input`) may encode to. The
+ * `Response` echoes them in `response.created` and again in `response.completed`, each an event
+ * the relay reads whole within `MAX_LINE`. The provider's own encoding of the same values is at
+ * most three times as long (a character outside the BMP, four bytes here, written as two `\u`
+ * escapes, twelve), so a quarter of the bound leaves a quarter for the rest of the event.
+ */
+export const ECHO_MAX = MAX_LINE / 4;
 
 /** The pinned CLI each API's requests were recorded from: what a refusal names. */
 export const PINNED: Readonly<Record<Api, string>> = {
@@ -170,6 +181,11 @@ export const decide = (
     return refuse(400, "body.stream", "a request that does not stream its answer");
   if (api === "responses" && body.store !== false)
     return refuse(400, "body.store", "storage not turned off");
+  if (api === "responses") {
+    const { input: _, ...echoed } = body;
+    if (encode(echoed).length > ECHO_MAX)
+      return refuse(400, "body", `fields the answer echoes longer than ${ECHO_MAX} bytes`);
+  }
   const credential = credentialHeaders(grant, api);
   if (credential === undefined)
     return {

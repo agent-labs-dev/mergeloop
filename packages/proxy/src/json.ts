@@ -4,7 +4,8 @@
 //   parsers keep the first);
 // - the bytes must be UTF-8, with no byte-order mark, and a string may not hold a lone surrogate;
 // - a number must be finite and, if whole, exact (at most 2^53), so its encoding is its value;
-// - nesting deeper than `MAX_DEPTH` is refused;
+// - nesting deeper than the depth asked for is refused: `MAX_DEPTH` for a request, and
+//   `ANSWER_DEPTH` for an answer's event, which may echo a part of the request a level deeper;
 // - objects have no prototype, so a key named `__proto__` is a key like any other.
 // What is sent is `encode` of the value: `JSON.stringify`, keys in the order they came.
 
@@ -19,6 +20,21 @@ export type Json =
 
 /** Deeper than any recorded request (16), and shallow enough to walk without care. */
 export const MAX_DEPTH = 64;
+
+/**
+ * How much deeper an answer's event wraps a part of the request it echoes. Every event of the
+ * Responses API about money (`response.created`, `.in_progress`, `.queued`, `.completed`,
+ * `.incomplete`, `.failed`) carries the `Response`, which echoes the request's `tools`, `text`,
+ * `reasoning`, `tool_choice`, `metadata`, `instructions` and `prompt` as its own fields: each part
+ * one level below where the request had it (openai/openai-node, `src/resources/responses/
+ * responses.ts`: `Response`, `ResponseCreateParamsBase`). The Messages API echoes no part of the
+ * request but strings (`model`, `stop_sequence`), so no deeper (anthropics/anthropic-sdk-typescript,
+ * `src/resources/messages/messages.ts`: `RawMessageStartEvent`, `RawMessageDeltaEvent`).
+ */
+export const ECHO_DEPTH = 1;
+
+/** The deepest an answer's event is read: any request this proxy sends, echoed. */
+export const ANSWER_DEPTH = MAX_DEPTH + ECHO_DEPTH;
 
 /** Why a body is not JSON as the proxy reads it, and where. */
 export interface ParseError {
@@ -41,6 +57,7 @@ class Fail extends Error {
 /** `bytes` as one JSON value, or why not. */
 export const parse = (
   bytes: Uint8Array,
+  maxDepth: number = MAX_DEPTH,
 ): { readonly value: Json } | { readonly error: ParseError } => {
   let text: string;
   try {
@@ -121,7 +138,7 @@ export const parse = (
     return n;
   };
   const value = (depth: number): Json => {
-    if (depth > MAX_DEPTH) fail("nested too deep");
+    if (depth > maxDepth) fail("nested too deep");
     ws();
     const c = text[i];
     if (c === "{") {

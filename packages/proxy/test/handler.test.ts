@@ -8,7 +8,14 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
 import type { Credential, Provider } from "../src/grant.ts";
 import { handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
-import { type Access, CAPS, type Caps, memoryRecord, unavailable } from "../src/job.ts";
+import {
+  type Access,
+  CAPS,
+  type Caps,
+  type JobRecord,
+  memoryRecord,
+  unavailable,
+} from "../src/job.ts";
 import type { Json } from "../src/json.ts";
 import { messagesUsage, reserve, responsesUsage, settle } from "../src/meter.ts";
 import { leaks as leaksIn } from "../src/reduce.ts";
@@ -962,5 +969,202 @@ describe("the deadline and the CLI, at their edges (review 4)", () => {
     await reader?.cancel();
     await waiting?.catch(() => {});
     expect([memory.refusals, unavailable(memory)]).toEqual([0, false]);
+  });
+});
+
+describe("letting go, counted (review 5, G6, G7, M32, M38, M43, M45)", () => {
+  /** The record, its calls counted, and any of them made to fail. */
+  const counted = (record: JobRecord, fail: Partial<Record<keyof JobRecord, true>> = {}) => {
+    const calls: Record<string, number> = {};
+    const wrapped = Object.fromEntries(
+      Object.entries(record).map(([k, f]) => [
+        k,
+        async (...a: Array<unknown>) => {
+          calls[k] = (calls[k] ?? 0) + 1;
+          if (fail[k as keyof JobRecord]) throw new Error(`${k} failed`);
+          return (f as (...x: Array<unknown>) => Promise<unknown>)(...a);
+        },
+      ]),
+    ) as unknown as JobRecord;
+    return { wrapped, calls };
+  };
+
+  it("a call admitted after waiting withdraws nothing: its place became its admission (M32)", async () => {
+    const { proxy, memory, record } = proxyOf(opus(), upstream(messagesText).fetch, {
+      caps: { ...CAPS, inFlight: 1, waitMs: 10_000 },
+    });
+    const other = await record.admit("generation", "usd", 0.01, T0);
+    const { wrapped, calls } = counted(record);
+    let asked = 0;
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...wrapped,
+          admit: async (...a) => {
+            if (++asked === 2 && other._tag === "Admitted") await record.settle(other.id, 0);
+            return wrapped.admit(...a);
+          },
+        },
+      },
+      request(claude),
+    );
+    await drain(res);
+    expect([res.status, calls.withdraw ?? 0, memory.inFlight.size]).toEqual([200, 0, 0]);
+  });
+
+  it("a call that waited too long withdraws its place once (M43)", async () => {
+    const { proxy, record } = proxyOf(opus(), upstream("hang").fetch, {
+      caps: { ...CAPS, inFlight: 1, waitMs: 10 },
+    });
+    await record.admit("generation", "usd", 0.01, T0);
+    const { wrapped, calls } = counted(record);
+    const res = await handle({ ...proxy, record: wrapped, waitMs: 10 }, request(claude));
+    expect([res.status, calls.withdraw]).toEqual([400, 1]);
+  });
+
+  it("a release whose own writes fail still answers, and still asks each (M38a, M38b)", async () => {
+    // Admitted, then the job ends before sending: its reservation is settled at nothing, and that
+    // settle fails.
+    const a = proxyOf(opus(), upstream(messagesText).fetch);
+    const ending = counted(a.record, { settle: true });
+    let accesses = 0;
+    const res = await handle(
+      {
+        ...a.proxy,
+        record: {
+          ...ending.wrapped,
+          access: async () => {
+            const got = await a.record.access();
+            return ++accesses === 2 && got !== undefined ? { ...got, running: false } : got;
+          },
+        },
+      },
+      request(claude),
+    );
+    expect([res.status, ending.calls.settle]).toEqual([400, 1]);
+    // A call waiting for room whose CLI goes: its place withdrawn, and that withdraw fails.
+    const b = proxyOf(opus(), upstream("hang").fetch, {
+      caps: { ...CAPS, inFlight: 1, waitMs: 10_000 },
+      clock: new TestClock(false),
+    });
+    await b.record.admit("generation", "usd", 0.01, T0);
+    const leaving = counted(b.record, { withdraw: true });
+    const going = new AbortController();
+    const waiting = handle(
+      { ...b.proxy, record: leaving.wrapped },
+      request(claude, TOKEN, undefined, going.signal),
+    );
+    await until(() => b.clock.sleeps === 1);
+    going.abort();
+    expect([(await waiting).status, leaving.calls.withdraw]).toEqual([400, 1]);
+  });
+
+  it("a body's room that fails to let go still leaves the reservation settled (G6)", async () => {
+    const { proxy, memory, record } = proxyOf(opus(), upstream(messagesText).fetch);
+    const real = new Bodies();
+    const bodies = {
+      acquire: async (job: string, n: number, signal?: AbortSignal) => {
+        const hold = await real.acquire(job, n, signal);
+        return {
+          release: (bytes?: number) => {
+            hold.release(bytes);
+            if (bytes === undefined) throw new Error("the room could not be given back");
+          },
+        };
+      },
+    } as unknown as Bodies;
+    let accesses = 0;
+    await handle(
+      {
+        ...proxy,
+        bodies,
+        record: {
+          ...record,
+          access: async () => {
+            if (++accesses === 2) throw new Error("the record failed");
+            return record.access();
+          },
+        },
+      },
+      request(claude),
+    ).catch(() => undefined);
+    expect(memory.inFlight.size).toBe(0);
+  });
+
+  it("the deadline a call is sent under is the latest read's: one extended meanwhile is not cut (G7, M45)", async () => {
+    const up = upstream(messagesText);
+    const { proxy, memory, record, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 10 }),
+      up.fetch,
+    );
+    let accesses = 0;
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          access: async () => {
+            if (++accesses === 2 && memory.access !== undefined) {
+              // The first deadline passes; the job's is extended before the last read.
+              memory.access = { ...memory.access, deadline: T0 + 60_000 };
+              clock.advance(20);
+            }
+            return record.access();
+          },
+        },
+      },
+      request(claude),
+    );
+    const { ended } = await drain(res);
+    expect([res.status, ended, up.sent[0]?.aborted, memory.inFlight.size]).toEqual([
+      200,
+      "close",
+      false,
+      0,
+    ]);
+  });
+});
+
+describe("one settle or one cut, whichever way the call ends (review 5, G4)", () => {
+  it("a CLI going while the provider's error is read: settled at nothing once, the relay's own settle after it ignored", async () => {
+    let unblock!: () => void;
+    const slow = async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(c) {
+            return new Promise<void>((resolve) => {
+              unblock = () => {
+                c.enqueue(text("{}"));
+                c.close();
+                resolve();
+              };
+            });
+          },
+        }),
+        { status: 500 },
+      );
+    const { proxy, record, memory } = proxyOf(opus(), upstream(slow).fetch);
+    let settles = 0;
+    const going = new AbortController();
+    const res = handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          settle: async (...a) => {
+            settles++;
+            return record.settle(...a);
+          },
+        },
+      },
+      request(claude, TOKEN, undefined, going.signal),
+    );
+    await until(() => unblock !== undefined);
+    going.abort();
+    await res;
+    unblock();
+    await new Promise((r) => setImmediate(r));
+    expect([settles, memory.inFlight.size, memory.refusals]).toEqual([1, 0, 0]);
   });
 });

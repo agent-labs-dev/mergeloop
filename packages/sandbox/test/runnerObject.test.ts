@@ -620,7 +620,7 @@ describe("the runner's object", () => {
       );
       const one = yield* O.serve(first.storage, first.alarm, first.world);
       yield* one.start(request({ task: "rebase" }), "d1");
-      yield* one.event({ _tag: "SpecFetched", attempt: 1, run: 1 });
+      yield* one.event({ _tag: "PublisherFetched", attempt: 1, run: 1 });
       yield* Effect.forkChild(
         one.event({
           _tag: "Prepared",

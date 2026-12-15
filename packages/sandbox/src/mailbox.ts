@@ -240,19 +240,21 @@ export const make = (storage: Storage, parts: Parts) =>
     );
     yield* sweep;
 
-    const spec = (c: Caller): Effect.Effect<Answer> =>
-      storage.transaction(
-        Effect.gen(function* () {
-          const box = yield* mine(c);
-          if (box === undefined) return NOT_YOURS;
-          // Served once: it is forgotten as it is served.
-          const body = yield* storage.spec;
-          if (body === undefined) return refused(410, "the spec was served");
-          yield* storage.putBox({ ...box, specServed: true });
-          yield* storage.forgetSpec;
-          return { _tag: "Spec", body, event: { _tag: "SpecFetched", ...c } } as const;
-        }),
-      );
+    /**
+     * The spec, inside the caller's transaction, which takes its event with it. Served once: marked
+     * served and forgotten as it is served, and refused once served, whatever is stored.
+     */
+    const specIn = (c: Caller): Effect.Effect<Answer> =>
+      Effect.gen(function* () {
+        const box = yield* mine(c);
+        if (box === undefined) return NOT_YOURS;
+        const body = yield* storage.spec;
+        if (box.specServed || body === undefined) return refused(410, "the spec was served");
+        yield* storage.putBox({ ...box, specServed: true });
+        yield* storage.forgetSpec;
+        return { _tag: "Spec", body, event: { _tag: "SpecFetched", ...c } } as const;
+      });
+    const spec = (c: Caller): Effect.Effect<Answer> => storage.transaction(specIn(c));
 
     /**
      * A place for the part, recorded with its bytes counted and marked as being written, in one
@@ -370,23 +372,20 @@ export const make = (storage: Storage, parts: Parts) =>
      * stored is abandoned when it lands. The same caller asking again gets the same answer, even
      * once the machine has taken it.
      */
-    const done = (c: Caller): Effect.Effect<Answer> =>
+    /** Done, inside the caller's transaction; then `sweep`, once it has committed. */
+    const doneIn = (c: Caller): Effect.Effect<Answer> =>
       Effect.gen(function* () {
-        const answer = yield* storage.transaction(
-          Effect.gen(function* () {
-            const now = yield* storage.box;
-            const box = now !== undefined && same(now, c) && now.done ? now : yield* mine(c);
-            if (box === undefined) return NOT_YOURS;
-            if (!box.specServed) return refused(409, "the spec was not fetched");
-            if (!box.done) yield* storage.putBox({ ...box, done: true });
-            return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
-          }),
-        );
-        yield* sweep;
-        return answer;
+        const now = yield* storage.box;
+        const box = now !== undefined && same(now, c) && now.done ? now : yield* mine(c);
+        if (box === undefined) return NOT_YOURS;
+        if (!box.specServed) return refused(409, "the spec was not fetched");
+        if (!box.done) yield* storage.putBox({ ...box, done: true });
+        return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
       });
+    const done = (c: Caller): Effect.Effect<Answer> =>
+      Effect.andThen(storage.transaction(doneIn(c)), (a) => Effect.as(sweep, a));
 
-    return { spec, upload, done };
+    return { spec, specIn, upload, done, doneIn, sweep };
   });
 
 const fresh = (c: Caller): Box => ({

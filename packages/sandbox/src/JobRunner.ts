@@ -3,9 +3,11 @@
 // port, its answer becoming the next event (`RunnerObject.ts`). The mailbox runs here, so a part's
 // store runs in this object's instance, which made its reservation.
 //
-// One exception, by the slots' design (§8): `reconcile` and `destroy` stop the attempt's
-// containers without the record, before reading it, so a runner whose storage is broken still
-// stops what it runs. `confirm` only reads.
+// Every call is judged against the attempt and run it names, in the transaction that takes it,
+// with the machine's event when it makes one: a call for an attempt or run that moved on changes
+// nothing and runs no port. One exception, by the slots' design (§8): `reconcile` and `destroy`
+// stop the attempt's containers without the record, before reading it, so a runner whose storage
+// is broken still stops what it runs. `confirm` only reads.
 import * as Effect from "effect/Effect";
 import type * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
@@ -62,8 +64,6 @@ export interface Ports {
   readonly revoke: (attempt: number) => Effect.Effect<void>;
   /** Hands the requester the result; false when it was not taken. */
   readonly deliver: (attempt: number, result: R.Result) => Effect.Effect<boolean>;
-  /** Deletes the job's stored output. */
-  readonly purgeOutput: Effect.Effect<void>;
   /** The spec the JobBox run of `job` fetches. */
   readonly specOf: (job: R.Job) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
@@ -71,7 +71,10 @@ export interface Ports {
   readonly parts: Mailbox.Parts;
 }
 
-/** The object's storage: the runner's, the mailbox's, and the spec it keeps for the JobBox. */
+/**
+ * The object's storage: the runner's, the mailbox's, and the spec it keeps for the JobBox. Its
+ * purge deletes, with the record, the box and the parts of that attempt and every earlier one.
+ */
 export interface Storage extends O.Storage, Omit<Mailbox.Storage, "job" | "transaction"> {
   readonly putSpec: (spec: string) => Effect.Effect<void>;
 }
@@ -126,8 +129,6 @@ export const world = (ports: Ports, storage: Storage): O.World => ({
             : { _tag: "PrRead", attempt, pr };
         }
         case "StartContainer": {
-          if (c.container === "jobbox")
-            yield* storage.transaction(storage.putSpec(ports.specOf(yield* job)));
           const started = yield* ports.containers.start(c);
           return started ? undefined : { _tag: "NotStarted", attempt, run: c.run };
         }
@@ -155,8 +156,16 @@ export const world = (ports: Ports, storage: Storage): O.World => ({
           return taken ? undefined : { _tag: "DeliveryFailed", attempt };
         }
         case "Purge":
-          return yield* Effect.as(ports.purgeOutput, undefined);
+          return yield* Effect.die("the object purges itself");
       }
+    }),
+  // A JobBox's spec is stored as its start is recorded, while that run has not been served it.
+  record: (c, job) =>
+    Effect.gen(function* () {
+      if (c._tag !== "StartContainer" || c.container !== "jobbox") return;
+      const box = yield* storage.box;
+      const served = box?.attempt === c.attempt && box.run === c.run && box.specServed;
+      if (!served) yield* storage.putSpec(ports.specOf(job));
     }),
 });
 
@@ -166,16 +175,17 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
     // The mailbox reads the record inside its own transactions.
     const mailbox = yield* Mailbox.make(storage, ports.parts);
 
-    /** Whether the attempt's containers are confirmed stopped, touching nothing. */
+    /**
+     * Whether the attempt's containers are stopped, from the record alone, in one transaction:
+     * stopped only when no record of that attempt is left, or its phase is one no container of it
+     * can be in, past the stop the machine confirmed before it left the last. Touches nothing.
+     */
     const confirm = (lease: Lease) =>
-      Effect.gen(function* () {
-        const job = yield* object.job;
-        if (job === undefined || job.attempt !== lease.attempt) return "stopped" as const;
-        const p = job.phase;
-        if (!("run" in p)) return "stopped" as const;
-        const running = yield* ports.containers.status(job.attempt, p.run);
-        return running === false ? ("stopped" as const) : ("running" as const);
-      });
+      Effect.map(object.job, (job) =>
+        job === undefined || job.attempt !== lease.attempt || !R.containersMay(job)
+          ? ("stopped" as const)
+          : ("running" as const),
+      );
 
     const now = Effect.clockWith((c) => c.currentTimeMillis);
 
@@ -194,32 +204,47 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
        * stand for the JobBox's, which only the mailbox serves.
        */
       publisherFetched: (attempt: number, run: number) =>
-        Effect.gen(function* () {
-          const phase = (yield* object.job)?.phase._tag;
-          if (phase === "Preparing" || phase === "Publishing")
-            yield* object.event({ _tag: "SpecFetched", attempt, run });
-        }),
+        object.event({ _tag: "PublisherFetched", attempt, run }),
       /** The Publisher's reports, each about the attempt and run it was started as. */
       prepared: (attempt: number, run: number, report: R.PrepareReport) =>
         object.event({ _tag: "Prepared", attempt, run, report }),
       published: (attempt: number, run: number, report: R.PublishReport) =>
         object.event({ _tag: "Published", attempt, run, report }),
       /** The JobBox's mailbox, called as the run the platform bound to its intercept. */
+      /** Served, marked served, and the machine's event: one commit. */
       spec: (caller: Mailbox.Caller) =>
-        Effect.tap(mailbox.spec(caller), (a) =>
-          a._tag === "Spec" ? object.event(a.event) : Effect.void,
+        object.within((step) =>
+          Effect.tap(mailbox.specIn(caller), (a) =>
+            a._tag === "Spec" ? step(a.event) : Effect.void,
+          ),
         ),
       upload: mailbox.upload,
+      /**
+       * Done, and whether the machine still waits on this run's result, judged in one transaction:
+       * only then are the files checked, and their result the machine's next event. Asked again
+       * once the machine has its result, or has moved on, it is answered and checks nothing.
+       */
       done: (caller: Mailbox.Caller) =>
-        Effect.tap(mailbox.done(caller), (a) =>
-          Effect.gen(function* () {
-            if (a._tag !== "Done") return;
-            const job = yield* object.job;
-            if (job === undefined) return;
-            const result = yield* ports.check(job, a.parts);
+        Effect.gen(function* () {
+          const { answer, job } = yield* object.within(() =>
+            Effect.gen(function* () {
+              const answer = yield* mailbox.doneIn(caller);
+              const job = yield* storage.job;
+              const waits =
+                answer._tag === "Done" &&
+                job !== undefined &&
+                Mailbox.jobboxRun(job, yield* now)?.run === caller.run &&
+                job.attempt === caller.attempt;
+              return { answer, job: waits ? job : undefined };
+            }),
+          );
+          yield* mailbox.sweep;
+          if (answer._tag === "Done" && job !== undefined) {
+            const result = yield* ports.check(job, answer.parts);
             yield* object.event({ _tag: "Done", ...caller, result });
-          }),
-        ),
+          }
+          return answer;
+        }),
       confirm,
       /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
       reconcile: (lease: Lease) =>

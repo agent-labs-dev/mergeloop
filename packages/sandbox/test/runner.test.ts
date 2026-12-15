@@ -52,7 +52,11 @@ const ev = {
     (more: Partial<J.Pr> = {}): Make =>
     (j) => ({ _tag: "PrRead", attempt: j.attempt, pr: pr(more) }),
   down: (j: R.Job): R.Event => ({ _tag: "GitHubUnavailable", attempt: j.attempt }),
-  fetched: (j: R.Job): R.Event => ({ _tag: "SpecFetched", ...id(j) }),
+  /** Its container has its spec: the JobBox's from the mailbox, a Publisher's by its own word. */
+  fetched: (j: R.Job): R.Event => ({
+    _tag: j.phase._tag === "Running" ? "SpecFetched" : "PublisherFetched",
+    ...id(j),
+  }),
   notStarted: (j: R.Job): R.Event => ({ _tag: "NotStarted", ...id(j) }),
   done:
     (output = "o"): Make =>
@@ -960,7 +964,8 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   GitHubUnavailable: ev.down,
   PrRead: ev.pr(),
   NotStarted: ev.notStarted,
-  SpecFetched: ev.fetched,
+  SpecFetched: (j: R.Job): R.Event => ({ _tag: "SpecFetched", ...id(j) }),
+  PublisherFetched: (j: R.Job): R.Event => ({ _tag: "PublisherFetched", ...id(j) }),
   Done: ev.done(),
   Prepared: ev.clean,
   Published: ev.created,
@@ -975,7 +980,8 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
 
 const box = (name: string) => ({
   NotStarted: "Stopping [StopContainer CheckContainer]",
-  SpecFetched: `${name}:working []`,
+  // Its container's word that it has its spec: the JobBox's from the mailbox, a Publisher's own.
+  [name === "Running" ? "SpecFetched" : "PublisherFetched"]: `${name}:working []`,
   ContainerStatus: `${name}:booting []`,
   Alarm: `${name}:booting [CheckContainer]`,
 });
@@ -1427,7 +1433,10 @@ describe("the runner over interleavings", () => {
         const phase = job.phase;
         if (b.fetchedAt === undefined) {
           b.fetchedAt = world.now;
-          return feed({ _tag: "SpecFetched", ...at });
+          return feed({
+            _tag: phase._tag === "Running" ? "SpecFetched" : "PublisherFetched",
+            ...at,
+          });
         }
         if (phase._tag === "Preparing") {
           const report = pick([

@@ -93,7 +93,19 @@ const memory = () => {
       op(() => {
         s.box = box;
       }),
-    transaction: (effect) => Semaphore.withPermit(lock, effect),
+    // All of it or none: a failure rolls back what it wrote.
+    transaction: (effect) =>
+      Semaphore.withPermit(
+        lock,
+        Effect.suspend(() => {
+          const saved = { ...s, owed: [...s.owed] };
+          return Effect.onExit(effect, (exit) =>
+            Effect.sync(() => {
+              if (exit._tag === "Failure") Object.assign(s, saved);
+            }),
+          );
+        }),
+      ),
   };
   const alarm: O.Alarm = {
     get: op(() => s.alarm),
@@ -154,7 +166,6 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
     revoke: (attempt) => note(`revoke ${attempt}`, undefined),
     deliver: (attempt, result) =>
       note(`deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`, true),
-    purgeOutput: note("purgeOutput", undefined),
     specOf: (job) => `spec of ${job.attempt}`,
     check: (_job, parts) =>
       note(`check ${parts.map((p) => p.name).join(",")}`, { _tag: "Output", output: "out" }),
@@ -419,11 +430,13 @@ describe("the runner's object, from outside", () => {
       });
       runner = r;
       expect(yield* r.start(request())).toEqual({ _tag: "Accepted", acceptedAt: 0 });
-      expect(asked).toEqual(["stopped", "stopped"]);
-      // Once its container runs, it says so, touching nothing.
+      // The earlier attempt has no record: stopped. This one is accepting: a container of it may
+      // yet start, so not stopped.
+      expect(asked).toEqual(["stopped", "running"]);
+      // Once its container runs, it says so from its record, touching nothing, asking nothing.
       f.log.length = 0;
       expect(yield* r.confirm({ key: "k", attempt: 1, ceiling: 0 })).toBe("running");
-      expect(f.log).toEqual(["status 1/1"]);
+      expect(f.log).toEqual([]);
     }),
   );
 
@@ -551,9 +564,9 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request());
       f.log.length = 0;
       const lease = { key: "k", attempt: 1, ceiling: 1_000 };
-      // Within its ceiling, a reconcile only confirms.
+      // Within its ceiling, a reconcile only confirms, from the record alone.
       expect(yield* runner.reconcile(lease)).toBe("running");
-      expect(f.log).toEqual(["status 1/1"]);
+      expect(f.log).toEqual([]);
       // At its ceiling, still within it.
       yield* TestClock.adjust(1_000);
       expect(yield* runner.reconcile(lease)).toBe("running");
@@ -567,5 +580,135 @@ describe("the runner's object, from outside", () => {
       yield* runner.destroy({ ...lease, attempt: 2 });
       expect(f.log).toEqual(["destroy 1", "destroy 2"]);
     }),
+  );
+
+  // What is served once is served once, and its serving is one commit with the machine's event.
+  it.effect("serves the spec, marks it served and takes its event in one commit, or none", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      let crash = false;
+      const storage: JR.Storage = {
+        ...m.storage,
+        transaction: (e) =>
+          m.storage.transaction(
+            Effect.andThen(e, (a) =>
+              crash ? Effect.die("evicted before it commits") : Effect.succeed(a),
+            ),
+          ),
+      };
+      yield* Effect.andThen(JR.make(storage, m.alarm, f.ports), (r) => r.start(request()));
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      const first = yield* JR.make(storage, m.alarm, f.ports);
+      crash = true;
+      expect((yield* Effect.exit(first.spec(caller)))._tag).toBe("Failure");
+      crash = false;
+      // None of it committed: the spec is there, unserved, and the run still boots.
+      expect(m.s.spec).toBe("spec of 1");
+      expect(m.s.box?.specServed ?? false).toBe(false);
+      expect(R.stateOf(m.s.job as R.Job)).toBe("Running:booting");
+      const again = yield* JR.make(storage, m.alarm, f.ports);
+      expect(yield* again.spec(caller)).toMatchObject({ _tag: "Spec", body: "spec of 1" });
+      expect(yield* again.status).toEqual({ attempt: 1, state: "Running:working" });
+    }),
+  );
+
+  it.effect("serves the spec once, whatever is written of it after, or sent again", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      const job = m.s.job as R.Job;
+      const caller = { attempt: 1, run: runOf(job) };
+      expect(yield* runner.spec(caller)).toMatchObject({ _tag: "Spec" });
+      // A start of the run recorded again writes nothing: its spec was served.
+      const start = {
+        _tag: "StartContainer",
+        attempt: 1,
+        run: caller.run,
+        container: "jobbox",
+        inactivityTimeoutMs: R.JOB_CEILING_MS,
+      } as const;
+      yield* JR.world(f.ports, m.storage).record?.(start, job) ?? Effect.void;
+      expect(m.s.spec).toBeUndefined();
+      // And a spec stored however it was is not served again.
+      m.s.spec = "spec of 1";
+      expect(yield* runner.spec(caller)).toMatchObject({ _tag: "Refused", status: 410 });
+    }),
+  );
+
+  // Every call is judged against the attempt and run it names, as it is taken.
+  it.effect("takes a Publisher's word it has its spec only in a Publisher's phase", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+      yield* runner.publisherFetched(1, runOf(m.s.job));
+      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+    }),
+  );
+
+  it.effect(
+    "checks a run's files once: done asked again once the machine moved on checks none",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        const f = fakes();
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* runner.start(request());
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        yield* runner.spec(caller);
+        yield* runner.upload(caller, "result.json", 2, body);
+        expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
+        yield* runner.ack(1);
+        expect(yield* runner.status).toEqual({ attempt: 1, state: "Delivered" });
+        expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
+        expect(f.log.filter((l) => l.startsWith("check"))).toEqual(["check result.json"]);
+      }),
+  );
+
+  // "Stopped" only from a record of the attempt that owes no start and no run.
+  it.effect(
+    "is not stopped while a later phase may still start, and starts none past its ceiling",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        // Its container stops only when it is told to, and its stop is seen only once it is.
+        let up = false;
+        const f = fakes({
+          containers: {
+            start: () => Effect.sync(() => (up = true)),
+            stop: () => Effect.void,
+            status: () => Effect.sync(() => up),
+            destroy: () =>
+              Effect.sync(() => {
+                up = false;
+              }),
+          },
+        });
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* runner.start(request({ task: "fix" }));
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        yield* runner.spec(caller);
+        yield* TestClock.adjust(R.RUN_MS - 1_000);
+        yield* runner.upload(caller, "result.json", 2, body);
+        yield* runner.done(caller);
+        // Its result in, its run not yet confirmed stopped: a Publisher may follow.
+        expect(yield* runner.status).toMatchObject({ state: "Running:ending" });
+        const lease = { key: "k", attempt: 1, ceiling: 0 };
+        expect(yield* runner.reconcile(lease)).toBe("running");
+        // Its stop seen only past the job's ceiling: no Publisher starts, and the job ends.
+        yield* TestClock.adjust(R.JOB_CEILING_MS);
+        up = false;
+        for (let i = 0; i < 5; i++) yield* runner.alarm;
+        expect(up).toBe(false);
+        expect(m.s.job?.phase).toMatchObject({
+          result: { _tag: "Failure", failure: "DeadlineExceeded" },
+        });
+        expect(yield* runner.confirm(lease)).toBe("stopped");
+      }),
   );
 });

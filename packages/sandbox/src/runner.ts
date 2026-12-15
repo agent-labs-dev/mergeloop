@@ -226,7 +226,8 @@ export type Event =
   /** The shell is about to send an execution of `update`: a first, or one again. */
   | ({ readonly _tag: "UpdateSent"; readonly update: number } & Of)
   | ({ readonly _tag: "BranchRead"; readonly read: number; readonly sha: string } & Of)
-  | ({ readonly _tag: "NotStarted" | "SpecFetched" } & OfRun)
+  /** The JobBox's spec served by the mailbox; the Publisher's word that it has its own. */
+  | ({ readonly _tag: "NotStarted" | "SpecFetched" | "PublisherFetched" } & OfRun)
   /** The job's files at done, as checked: its output, or why they were refused. */
   | ({ readonly _tag: "Done"; readonly result: Result } & OfRun)
   | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
@@ -270,10 +271,11 @@ type Tag = Event["_tag"];
 const box = (
   report: Tag,
   cancel: boolean,
+  fetched: Tag,
 ): Record<"booting" | "working" | "ending", Array<Tag>> => ({
   booting: [
     "NotStarted",
-    "SpecFetched",
+    fetched,
     "ContainerStatus",
     "Alarm",
     ...(cancel ? ["Cancel" as const] : []),
@@ -281,9 +283,10 @@ const box = (
   working: [report, "ContainerStatus", "Alarm", ...(cancel ? ["Cancel" as const] : [])],
   ending: ["ContainerStatus", "Alarm"],
 });
-const PREPARING = box("Prepared", true);
-const RUNNING = box("Done", true);
-const PUBLISHING = box("Published", false);
+// A Publisher's word counts only in a Publisher's phase; the JobBox's only from its mailbox.
+const PREPARING = box("Prepared", true, "PublisherFetched");
+const RUNNING = box("Done", true, "SpecFetched");
+const PUBLISHING = box("Published", false, "PublisherFetched");
 
 /**
  * The events each state accepts, besides `Start`, whose rules are its own. A cancel is accepted
@@ -545,6 +548,7 @@ const overdue = (job: Job, now: number): Out | undefined => {
   // ends the trying, in its own state.
   const b = boxOf(p);
   if (b === undefined || b.ending !== undefined) return undefined;
+  if (pastCeiling(job, now)) return finish(job, fail("DeadlineExceeded", CEILING), now, b);
   if (!b.fetched && now >= b.bootDeadline) return finish(job, fail("BootFailed"), now, b);
   if (b.deadline !== null && now >= b.deadline)
     return finish(job, fail("DeadlineExceeded"), now, b);
@@ -581,23 +585,36 @@ const moving = (job: Job, created: string, now: number): Out => {
   );
 };
 
+/** The job's own: past it, no phase is begun, and none that runs goes on. */
+const pastCeiling = (job: Job, now: number) => now >= job.acceptedAt + JOB_CEILING_MS;
+const CEILING = "past the job's ceiling";
+
+/**
+ * Whether a container of the job's attempt may run, or still be started: from its acceptance until
+ * the machine confirms the last stopped, and moves on to a phase that starts none.
+ */
+export const containersMay = (job: Job): boolean =>
+  job.phase._tag === "Accepting" || job.phase._tag === "Stopping" || boxOf(job.phase) !== undefined;
+
 /** Where a container phase goes once its container is confirmed stopped. */
 const leave = (job: Job, tag: BoxTag, b: Box, now: number): Out => {
   const end = b.ending;
+  const next = (to: BoxTag) =>
+    pastCeiling(job, now)
+      ? finish(job, fail("DeadlineExceeded", CEILING), now)
+      : startBox(job, to, now);
   if (end === undefined) return finish(job, b.fetched ? fail("Lost") : fail("BootFailed"), now);
   switch (end._tag) {
     case "Clean":
     case "Created":
       return moving(job, end.created, now);
     case "Conflict":
-      return job.derived?.agent === true
-        ? startBox(job, "Running", now)
-        : finish(job, fail("Conflict"), now);
+      return job.derived?.agent === true ? next("Running") : finish(job, fail("Conflict"), now);
     case "Rejected":
       return finish(job, fail("Rejected", end.reason), now);
     case "Output":
       return tag === "Running" && (job.request.task === "rebase" || job.request.task === "fix")
-        ? startBox(job, "Publishing", now)
+        ? next("Publishing")
         : finish(job, end, now);
     case "Failure":
       return finish(job, end, now);
@@ -691,7 +708,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       const at = (b: Partial<Box>) => out({ ...job, phase: { ...p, ...b } });
       if (e._tag === "Cancel") return finish(job, fail("Cancelled"), now, p);
       if (e._tag === "NotStarted") return finish(job, fail("NotStarted"), now, p);
-      if (e._tag === "SpecFetched")
+      if (e._tag === "SpecFetched" || e._tag === "PublisherFetched")
         return at({ fetched: true, deadline: p.deadline ?? now + RUN_MS, aliveAt: job.checks });
       if (e._tag === "Done")
         return check({ ...job, phase: { ...p, ending: e.result } }, p.run, true);
@@ -813,6 +830,7 @@ export const nextAlarm = (job: Job, now: number): number => {
         return Math.min(
           p.fetched ? Infinity : p.bootDeadline,
           p.deadline ?? Infinity,
+          job.acceptedAt + JOB_CEILING_MS,
           now + TICK_MS,
         );
       case "Moving":

@@ -11,6 +11,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../../src/job.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
+import { requestOf } from "./request.ts";
 import { CROSSINGS } from "./times.ts";
 
 /** No time, a moment, and every time the package counts by crossed. */
@@ -20,17 +21,7 @@ export const OUTCOMES = ["fails twice", "dies once", "fails until the port recov
 export type Outcome = (typeof OUTCOMES)[number];
 
 /** A start, which waits on the drain to answer. */
-const request: J.Request = {
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "review",
-  agent: true,
-  publishMode: "move",
-};
+const request: J.Request = requestOf();
 
 /** After this many calls in all the port answers every call. */
 const RECOVERS_AFTER = 40;

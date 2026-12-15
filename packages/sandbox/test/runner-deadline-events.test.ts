@@ -10,6 +10,8 @@ const request: Request = {
   prNumber: 5,
   expectedHead: "head0",
   task: "review",
+  // Changed: params added, as a review now requires (R3-F5).
+  params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
 };

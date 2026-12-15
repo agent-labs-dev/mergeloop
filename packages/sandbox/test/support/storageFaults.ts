@@ -16,6 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../../src/job.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
+import { requestOf } from "./request.ts";
 
 export type Mode = "fail" | "die" | "slow";
 export const MODES: ReadonlyArray<Mode> = ["fail", "die", "slow"];
@@ -60,21 +61,7 @@ const pr: J.Pr = {
   headRef: "feat",
   maintainerCanModify: true,
 };
-const request = (task: Task): J.Request => ({
-  ...{
-    requesterTag: "queue",
-    installationId: 7,
-    repoId: 42,
-    requesterId: "w1",
-    prNumber: 5,
-    expectedHead: "head0",
-    task: "review",
-    agent: true,
-    publishMode: "move",
-  },
-  task,
-  agent: task !== "rebase",
-});
+const request = (task: Task): J.Request => requestOf(task, { agent: task !== "rebase" });
 
 /**
  * How long a slow operation takes, and the world's first command, while a start races it; and when
@@ -223,13 +210,13 @@ const next = (job: R.Job | undefined, variant: Variant, said: Set<string>): R.Ev
       return { _tag: "SpecFetched", ...of };
     case "Preparing:booting":
     case "Publishing:booting":
-      return { _tag: "SpecFetched", ...of };
+      return { _tag: "PublisherFetched", ...of };
     case "Running:working":
       if (variant === "cancelled" && !said.has("cancel")) {
         said.add("cancel");
         return { _tag: "Cancel", digest: "d1" };
       }
-      return { _tag: "Done", ...of, output: "{}" };
+      return { _tag: "Done", ...of, result: { _tag: "Output", output: "{}" } };
     case "Preparing:working":
       return {
         _tag: "Prepared",

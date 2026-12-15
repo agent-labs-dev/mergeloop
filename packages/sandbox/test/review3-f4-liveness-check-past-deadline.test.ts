@@ -7,19 +7,23 @@ import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
 
-const request = (task: J.Task): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task,
-  // Changed: a review's params added, as it now requires (R3-F5).
-  ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
-  agent: true,
-  publishMode: "move",
-});
+// Changed: the result cast, as the shape now depends on the task (R3-F5).
+const request = (task: J.Task): J.Request =>
+  ({
+    requesterTag: "queue",
+    installationId: 7,
+    repoId: 42,
+    requesterId: "w1",
+    prNumber: 5,
+    expectedHead: "head0",
+    task,
+    // Changed: a review's params added, as it now requires (R3-F5).
+    ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
+    // Changed: a review's params added, as it now requires (R3-F5).
+    ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
+    agent: true,
+    publishMode: "move",
+  }) as J.Request;
 
 const pr: J.Pr = {
   number: 5,

@@ -13,19 +13,10 @@ import type * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "./support/request.ts";
 
-const request = (more: Partial<J.Request> = {}): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "review",
-  agent: true,
-  publishMode: "move",
-  ...more,
-});
+const request = (more: Partial<J.Request> = {}): J.Request =>
+  requestOf(more.task ?? "review", more);
 
 const pr: J.Pr = {
   number: 5,
@@ -238,7 +229,7 @@ describe("the runner's object, from outside", () => {
         "put 1/1/review.json/1 3",
         "check result.json,review.json",
         "stop 1/1",
-        `status 1/1 ${R.JOB_CEILING_MS}`,
+        "status 1/1",
         "revoke 1",
         "release 1",
         "deliver 1 out",
@@ -289,7 +280,7 @@ describe("the runner's object, from outside", () => {
         "readPr",
         `start publisher 1/1 ${R.JOB_CEILING_MS}`,
         "stop 1/1",
-        `status 1/1 ${R.JOB_CEILING_MS}`,
+        "status 1/1",
         "update refs/heads/feat head0->new0",
         "revoke 1",
         "release 1",
@@ -745,5 +736,139 @@ describe("the runner's object, from outside", () => {
         });
         expect(yield* runner.confirm(lease)).toBe("stopped");
       }),
+  );
+
+  it.effect(
+    "a done evicted while its files were checked, asked again past the deadline, is refused, kept, and not checked again",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        let checks = 0;
+        const f = fakes({
+          check: () =>
+            Effect.andThen(
+              Effect.sync(() => checks++),
+              Effect.never,
+            ),
+        });
+        const first = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* first.start(request());
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        yield* first.spec(caller);
+        // Done is fixed, and the instance is evicted while its files are checked.
+        const checking = yield* Effect.forkChild(first.done(caller));
+        for (let i = 0; i < 50 && checks === 0; i++) yield* Effect.yieldNow;
+        expect(checks).toBe(1);
+        yield* Fiber.interrupt(checking);
+        const deadline = ((m.s.job as R.Job).phase as { deadline: number }).deadline;
+        yield* TestClock.setTime(deadline);
+        const second = yield* JR.make(m.storage, m.alarm, f.ports);
+        const answer = yield* second.done(caller);
+        expect(answer).toMatchObject({ _tag: "Refused", status: 410 });
+        expect(checks).toBe(1);
+        expect(m.s.box?.answered).toEqual(answer);
+      }),
+  );
+
+  it.effect(
+    "done reads the clock once: what it answers is what the machine took, each ms apart",
+    () =>
+      Effect.gen(function* () {
+        for (const at of [-3, -2, -1, 0]) {
+          const m = memory();
+          const f = fakes();
+          const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+          yield* runner.start(request());
+          const caller = { attempt: 1, run: runOf(m.s.job) };
+          yield* runner.spec(caller);
+          const deadline = ((m.s.job as R.Job).phase as { deadline: number }).deadline;
+          yield* TestClock.setTime(deadline + at);
+          // A clock a millisecond on at every read: a transaction that read it twice would judge
+          // the deadline at two times.
+          const clock = yield* Clock.Clock;
+          let t = deadline + at;
+          const stepping: Clock.Clock = {
+            ...clock,
+            currentTimeMillisUnsafe: () => t++,
+            currentTimeMillis: Effect.sync(() => t++),
+          };
+          const answer = yield* Effect.provideService(runner.done(caller), Clock.Clock, stepping);
+          const p = m.s.job?.phase as { ending?: R.Result; result?: R.Result } | undefined;
+          const took = (p?.ending ?? p?.result)?._tag === "Output";
+          expect(answer._tag === "Done", `deadline ${at}`).toBe(took);
+        }
+      }),
+  );
+
+  it.effect("a check of a run's files that fails is checked again by the next done", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      let checks = 0;
+      const f = fakes({
+        check: () =>
+          Effect.suspend(() =>
+            ++checks === 1
+              ? Effect.die("the check failed")
+              : Effect.succeed<R.Result>({ _tag: "Output", output: "out" }),
+          ),
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      yield* runner.spec(caller);
+      expect((yield* Effect.exit(runner.done(caller)))._tag).toBe("Failure");
+      expect((yield* runner.done(caller))._tag).toBe("Done");
+      expect(checks).toBe(2);
+    }),
+  );
+
+  it.effect("a start of anything but a request is refused: nothing is stored, nothing asked", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const f = fakes();
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      const { params: _, ...noParams } = request() as Extract<J.Request, { task: "review" }>;
+      const exit = yield* Effect.exit(runner.start(noParams));
+      expect(exit._tag).toBe("Failure");
+      if (exit._tag === "Failure") expect(String(exit.cause)).toContain("InvalidRequest");
+      expect(m.s.job).toBeUndefined();
+      expect(m.s.owed).toEqual([]);
+      expect(f.log).toEqual([]);
+    }),
+  );
+
+  // The reviewer's round-3 test of R3-F3, as written.
+  it.effect("R3-F3: concurrent done() calls do not clobber box.answered with 410 PAST", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      let checks = 0;
+      const d1 = yield* Deferred.make<void>();
+      const d2 = yield* Deferred.make<void>();
+      const f = fakes({
+        check: () =>
+          Effect.gen(function* () {
+            const n = ++checks;
+            if (n === 1) yield* Deferred.await(d1);
+            if (n === 2) yield* Deferred.await(d2);
+            return { _tag: "Output", output: "ok" } as const;
+          }),
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      yield* runner.spec(caller);
+      const f1 = yield* Effect.forkChild(runner.done(caller));
+      const f2 = yield* Effect.forkChild(runner.done(caller));
+      for (let i = 0; i < 20 && checks < 2; i++) yield* Effect.yieldNow;
+      yield* Deferred.succeed(d1, undefined);
+      const a1 = yield* Fiber.join(f1);
+      yield* Deferred.succeed(d2, undefined);
+      const a2 = yield* Fiber.join(f2);
+      const a3 = yield* runner.done(caller);
+      expect(a1._tag).toBe("Done");
+      expect(a2).toEqual(a1);
+      expect(a3).toEqual(a1);
+      expect(m.s.box?.answered).toEqual(a1);
+    }),
   );
 });

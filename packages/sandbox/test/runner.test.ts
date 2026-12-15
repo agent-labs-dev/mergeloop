@@ -5,21 +5,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import type * as J from "../src/job.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "./support/request.ts";
 
 const MIN = 60_000;
 
-const request = (more: Partial<J.Request> = {}): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "fix",
-  agent: true,
-  publishMode: "move",
-  ...more,
-});
+const request = (more: Partial<J.Request> = {}): J.Request => requestOf(more.task ?? "fix", more);
 
 const pr = (more: Partial<J.Pr> = {}): J.Pr => ({
   number: 5,
@@ -125,6 +115,36 @@ const drive = (more: Partial<J.Request>, ...steps: Array<Make | [number, Make]>)
 const accepted = [ev.lease, ev.pr()];
 
 describe("step, rule by rule", () => {
+  it("a box still working at the job's ceiling ends there, whatever its own deadline", () => {
+    // A rebase's Publisher finds a conflict; its agent's run begins an hour on, so the run's own
+    // deadline falls past the job's ceiling.
+    const { job } = drive(
+      { task: "rebase" },
+      ...accepted,
+      ev.fetched,
+      ev.conflict,
+      [59 * MIN, ev.status(false)],
+      [60 * MIN, ev.fetched],
+      [R.JOB_CEILING_MS, ev.alarm],
+    );
+    expect(job?.phase).toMatchObject({
+      _tag: "Stopping",
+      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
+    });
+  });
+
+  it("no phase is begun at or past the job's ceiling", () => {
+    const { job, last } = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict, [
+      R.JOB_CEILING_MS,
+      ev.status(false),
+    ]);
+    expect(tags(last)).not.toContain("StartContainer");
+    expect(job?.phase).toMatchObject({
+      _tag: "Notifying",
+      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
+    });
+  });
+
   it("ends a run whose files fail their checks as invalid, and publishes nothing", () => {
     const invalid: Make = (j) => ({
       _tag: "Done",

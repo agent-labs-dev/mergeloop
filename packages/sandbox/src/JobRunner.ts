@@ -9,8 +9,10 @@
 // stop the attempt's containers without the record, before reading it, so a runner whose storage
 // is broken still stops what it runs. `confirm` only reads.
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type * as J from "./job.ts";
+import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
@@ -87,19 +89,18 @@ export interface Lease {
   readonly ceiling: number;
 }
 
-/** `value` as JSON with every object's keys in order, at every depth: one text per value. */
-export const canonical = (value: unknown): string => {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+/** A JSON value as text with every object's keys in order, at every depth: one text per value. */
+export const canonical = (value: J.Json): string => {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
 };
 
 /**
  * The request's digest: the whole request, a review's or an answer's parameters with it, hashed
- * as canonical JSON. Two requests have one digest only if every field of them is the same.
+ * as canonical JSON. A request is JSON by type and by decoding, so its digest is the same once
+ * stored and read back; two requests have one digest only if every field of them is the same.
  */
 export const digestOf = (r: J.Request) =>
   Effect.promise(async () => {
@@ -107,6 +108,11 @@ export const digestOf = (r: J.Request) =>
     const digest = await crypto.subtle.digest("SHA-256", bytes);
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
   });
+
+/** A start given anything but a request: refused before the record sees it. */
+export class InvalidRequest extends Data.TaggedError("InvalidRequest")<{
+  readonly reason: string;
+}> {}
 
 /** What done is answered when the machine no longer waits on the run: its time is past. */
 const PAST: Mailbox.Answer = { _tag: "Refused", status: 410, reason: "the run is past its time" };
@@ -178,6 +184,8 @@ export const world = (ports: Ports, storage: Storage): O.World => ({
 export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O.MACHINE) =>
   Effect.gen(function* () {
     const object = yield* O.serve(storage, alarm, world(ports, storage), machine);
+    /** The checks of a run's files this instance began, by attempt and run, with their answer. */
+    const checking = new Map<string, Deferred.Deferred<Mailbox.Answer>>();
     // The mailbox reads the record inside its own transactions.
     const mailbox = yield* Mailbox.make(storage, ports.parts);
 
@@ -197,8 +205,17 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
 
     return {
       /** The requester's start. */
-      start: (request: J.Request) =>
-        Effect.flatMap(digestOf(request), (digest) => object.start(request, digest)),
+      /**
+       * A requester's start, decoded first: anything but a request, exactly, is refused before the
+       * record sees it.
+       */
+      start: (input: unknown) =>
+        Effect.gen(function* () {
+          const decoded = J.decodeRequest(input);
+          if (decoded._tag === "Invalid")
+            return yield* Effect.fail(new InvalidRequest({ reason: decoded.reason }));
+          return yield* object.start(decoded.request, yield* digestOf(decoded.request));
+        }),
       cancel: (digest: string) => object.event({ _tag: "Cancel", digest }),
       ack: (attempt: number) => object.event({ _tag: "Ack", attempt }),
       /** The job's state, for whoever asked for it. */
@@ -230,8 +247,10 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
        * at one time: only while the machine waits on this run's result are its files checked.
        * Their result is then the machine's event, and done is answered as the machine took it at
        * the time that transaction reads: refused, the run past its time, if it no longer waited.
-       * The answer is kept with the box, and asked again, it is the answer. One evicted while its
-       * files were checked is checked again, while the machine still waits.
+       * The first answer recorded with the box is the answer, for ever: no later one replaces it,
+       * and asked again, it is what done says. One check of a run's files runs at a time in an
+       * instance, and a done meanwhile is told its answer. One evicted while its files were
+       * checked is checked again, while the machine still waits.
        */
       done: (caller: Mailbox.Caller) =>
         Effect.gen(function* () {
@@ -239,43 +258,63 @@ export const make = (storage: Storage, alarm: O.Alarm, ports: Ports, machine = O
             job !== undefined &&
             job.attempt === caller.attempt &&
             Mailbox.jobboxRun(job, now)?.run === caller.run;
+          const mine = (box: Mailbox.Box | undefined): box is Mailbox.Box =>
+            box !== undefined && box.attempt === caller.attempt && box.run === caller.run;
+          /**
+           * Records `answer` with the box. Only ever the first: a done reads it before anything
+           * else, and a done after one that checks the files is told that one's.
+           */
           const keep = (answer: Mailbox.Answer) =>
             Effect.gen(function* () {
               const box = yield* storage.box;
-              if (box !== undefined && box.attempt === caller.attempt && box.run === caller.run)
-                yield* storage.putBox({ ...box, answered: answer });
+              if (mine(box)) yield* storage.putBox({ ...box, answered: answer });
+              return answer;
             });
           const fixed = yield* storage.transaction(
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;
               const held = yield* storage.box;
-              const answered =
-                held !== undefined &&
-                held.attempt === caller.attempt &&
-                held.run === caller.run &&
-                held.answered !== undefined;
+              // Asked again once answered: the answer, which `doneIn` gives.
               const answer = yield* mailbox.doneIn(caller, now);
-              if (answered || answer._tag !== "Done") return { answer, job: undefined };
+              if ((mine(held) && held.answered !== undefined) || answer._tag !== "Done")
+                return { answer, job: undefined };
               const job = yield* storage.job;
               if (waits(job, now)) return { answer, job };
-              yield* keep(PAST);
-              return { answer: PAST, job: undefined };
+              return { answer: yield* keep(PAST), job: undefined };
             }),
           );
           yield* mailbox.sweep;
           const { answer, job } = fixed;
           if (answer._tag !== "Done" || job === undefined) return answer;
-          const result = yield* ports.check(job, answer.parts);
-          return yield* object.within((step, now) =>
-            Effect.gen(function* () {
-              // The machine takes it only while it waits on the run; past its time, the step
-              // records the deadline instead. The answer is that, judged at the same time.
-              const taken = waits(yield* storage.job, now);
-              yield* step({ _tag: "Done", ...caller, result });
-              const said = taken ? answer : PAST;
-              yield* keep(said);
-              return said;
-            }),
+          // One check of the run's files at a time in this instance: a done meanwhile is told
+          // what that check's done is.
+          const key = `${caller.attempt}/${caller.run}`;
+          const running = checking.get(key);
+          if (running !== undefined) return yield* Deferred.await(running);
+          const told = Deferred.makeUnsafe<Mailbox.Answer>();
+          checking.set(key, told);
+          return yield* Effect.gen(function* () {
+            const result = yield* ports.check(job, answer.parts);
+            return yield* object.within((step, now) =>
+              Effect.gen(function* () {
+                // The machine takes it only while it waits on the run; past its time, the step
+                // records the deadline instead. The answer is that, judged at the same time.
+                const taken = waits(yield* storage.job, now);
+                yield* step({ _tag: "Done", ...caller, result });
+                return yield* keep(taken ? answer : PAST);
+              }),
+            );
+          }).pipe(
+            // Kept once answered, so a done that read the box before it was is told the same; a
+            // check that failed is let go, for a done asked again to check again.
+            Effect.onExit((exit) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  if (exit._tag === "Failure") checking.delete(key);
+                }),
+                Deferred.done(told, exit),
+              ),
+            ),
           );
         }),
       confirm,

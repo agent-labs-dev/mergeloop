@@ -3,47 +3,127 @@
 // record of the PR, never from the request.
 import * as Effect from "effect/Effect";
 
-export type Task = "rebase" | "fix" | "review" | "answer";
+/** A JSON value: all a request's settings can hold. */
+export type Json =
+  | null
+  | boolean
+  | number
+  | string
+  | ReadonlyArray<Json>
+  | { readonly [key: string]: Json };
 
-/**
- * What a review or an answer needs past the PR, kept with the request, so the record holds it
- * whatever is evicted before its container starts, and the request's digest covers it.
- */
-export type Params =
-  | {
-      readonly _tag: "Review";
-      /** Where its changes start: the trunk, or the layer below. */
-      readonly base: string;
-      /** Review only the commits after this one. */
-      readonly since: string | null;
-      /** The review's settings, with its model, as the requester encoded them. */
-      readonly settings: unknown;
-    }
-  | {
-      readonly _tag: "Answer";
-      readonly reviewId: number;
-      readonly question: {
-        readonly id: string;
-        readonly finding: string | null;
-        readonly body: string;
-      };
-      readonly settings: unknown;
-    };
-
-export interface Request {
+/** What every request names: who asks, about which PR and head, and how it publishes. */
+type Asked = {
   readonly requesterTag: string;
   readonly installationId: number;
   readonly repoId: number;
   readonly requesterId: string;
   readonly prNumber: number;
   readonly expectedHead: string;
-  readonly task: Task;
   readonly agent: boolean;
   /** `createOnly`: a stack layer, whose refs the adapter moves together. */
   readonly publishMode: "move" | "createOnly";
-  /** A review's or an answer's own: what the job's spec is made with. */
-  readonly params?: Params;
-}
+};
+
+/** A review's own: what its spec is made with, past the PR. */
+export type ReviewParams = {
+  /** Where its changes start: the trunk, or the layer below. */
+  readonly base: string;
+  /** Review only the commits after this one. */
+  readonly since: string | null;
+  /** The review's settings, with its model, as the requester encoded them. */
+  readonly settings: Json;
+};
+
+/** An answer's own: the review it answers about, and the question. */
+export type AnswerParams = {
+  readonly reviewId: number;
+  readonly question: {
+    readonly id: string;
+    readonly finding: string | null;
+    readonly body: string;
+  };
+  readonly settings: Json;
+};
+
+/**
+ * A job asked for: one shape per task, a review's and an answer's with their parameters, and every
+ * leaf a JSON value. What the record keeps, and what its digest covers, is exactly this.
+ */
+export type Request =
+  | (Asked & { readonly task: "rebase" | "fix" })
+  | (Asked & { readonly task: "review"; readonly params: ReviewParams })
+  | (Asked & { readonly task: "answer"; readonly params: AnswerParams });
+
+export type Task = Request["task"];
+
+const isObject = (u: unknown): u is Record<string, unknown> =>
+  typeof u === "object" &&
+  u !== null &&
+  !Array.isArray(u) &&
+  (Object.getPrototypeOf(u) === Object.prototype || Object.getPrototypeOf(u) === null);
+/** Exactly `keys`, every one of them present: no more, no fewer. */
+const exactly = (u: Record<string, unknown>, keys: ReadonlyArray<string>) =>
+  Object.keys(u).length === keys.length && keys.every((k) => Object.hasOwn(u, k));
+const isJson = (u: unknown): u is Json =>
+  u === null ||
+  typeof u === "boolean" ||
+  typeof u === "string" ||
+  (typeof u === "number" && Number.isFinite(u)) ||
+  (Array.isArray(u) && u.every(isJson)) ||
+  (isObject(u) && Object.values(u).every(isJson));
+const isInt = (u: unknown): u is number => Number.isSafeInteger(u);
+const isString = (u: unknown): u is string => typeof u === "string";
+const ASKED = [
+  "requesterTag",
+  "installationId",
+  "repoId",
+  "requesterId",
+  "prNumber",
+  "expectedHead",
+  "agent",
+  "publishMode",
+  "task",
+] as const;
+
+/**
+ * `u` as a request, if it is one, exactly: the fields of its task and no others, each of its type,
+ * every number a whole one but the settings' JSON. Else why not.
+ */
+export const decodeRequest = (
+  u: unknown,
+):
+  | { readonly _tag: "Request"; readonly request: Request }
+  | { readonly _tag: "Invalid"; readonly reason: string } => {
+  const invalid = (reason: string) => ({ _tag: "Invalid", reason }) as const;
+  if (!isObject(u)) return invalid("not an object");
+  const task = u.task;
+  if (task !== "rebase" && task !== "fix" && task !== "review" && task !== "answer")
+    return invalid("task");
+  const withParams = task === "review" || task === "answer";
+  if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
+  if (!isString(u.requesterTag) || !isString(u.requesterId) || !isString(u.expectedHead))
+    return invalid("a text field");
+  if (!isInt(u.installationId) || !isInt(u.repoId) || !isInt(u.prNumber))
+    return invalid("a number field");
+  if (typeof u.agent !== "boolean") return invalid("agent");
+  if (u.publishMode !== "move" && u.publishMode !== "createOnly") return invalid("publishMode");
+  const p = u.params;
+  if (task === "review") {
+    if (!isObject(p) || !exactly(p, ["base", "since", "settings"])) return invalid("params");
+    if (!isString(p.base) || !(p.since === null || isString(p.since)) || !isJson(p.settings))
+      return invalid("params");
+  }
+  if (task === "answer") {
+    if (!isObject(p) || !exactly(p, ["reviewId", "question", "settings"])) return invalid("params");
+    const q = p.question;
+    if (!isInt(p.reviewId) || !isJson(p.settings) || !isObject(q)) return invalid("params");
+    if (!exactly(q, ["id", "finding", "body"]) || !isString(q.id) || !isString(q.body))
+      return invalid("params");
+    if (!(q.finding === null || isString(q.finding))) return invalid("params");
+  }
+  return { _tag: "Request", request: u as unknown as Request };
+};
 
 /** What GitHub says of the PR. */
 export interface Pr {

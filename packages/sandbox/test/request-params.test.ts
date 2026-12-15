@@ -1,6 +1,8 @@
-// What a job is asked, kept: for every task, every field of the request, a review's and an
-// answer's parameters among them, is covered by its digest, and is what the spec is made from
-// after an eviction before the container starts.
+// What a job is asked, kept: a request is exactly its task's shape, every leaf JSON, decoded as
+// the runner takes it. For every task, every field of the request, a review's and an answer's
+// parameters among them, is covered by its digest; stored and read back, it has the same digest;
+// and it is what the spec is made from after an eviction before the container starts. Anything
+// else, one leaf or field at a time, is refused before the record sees it.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
@@ -22,7 +24,7 @@ const prng = (seed: number) => {
 };
 
 /** Settings as a requester may encode them: any JSON, nested. */
-const settingsOf = (rand: () => number, depth = 0): unknown => {
+const settingsOf = (rand: () => number, depth = 0): J.Json => {
   const r = rand();
   if (depth > 2 || r < 0.3) return pick(rand, ["a", 1, true, null, "deep"]);
   if (r < 0.6) return [settingsOf(rand, depth + 1), settingsOf(rand, depth + 1)];
@@ -31,36 +33,35 @@ const settingsOf = (rand: () => number, depth = 0): unknown => {
 const pick = <A>(rand: () => number, xs: ReadonlyArray<A>): A =>
   xs[Math.floor(rand() * xs.length)] as A;
 
-const requestOf = (task: J.Task, rand: () => number): J.Request => ({
-  requesterTag: task === "review" || task === "answer" ? task : "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task,
-  agent: true,
-  publishMode: "move",
-  ...(task === "review"
-    ? {
-        params: {
-          _tag: "Review" as const,
-          base: "base0",
-          since: rand() < 0.5 ? null : "since0",
-          settings: settingsOf(rand),
-        },
-      }
-    : task === "answer"
+const requestOf = (task: J.Task, rand: () => number): J.Request =>
+  ({
+    requesterTag: task === "review" || task === "answer" ? task : "queue",
+    installationId: 7,
+    repoId: 42,
+    requesterId: "w1",
+    prNumber: 5,
+    expectedHead: "head0",
+    task,
+    agent: true,
+    publishMode: "move",
+    ...(task === "review"
       ? {
           params: {
-            _tag: "Answer" as const,
-            reviewId: 9,
-            question: { id: "q1", finding: rand() < 0.5 ? null : "f1", body: "why?" },
+            base: "base0",
+            since: rand() < 0.5 ? null : "since0",
             settings: settingsOf(rand),
           },
         }
-      : {}),
-});
+      : task === "answer"
+        ? {
+            params: {
+              reviewId: 9,
+              question: { id: "q1", finding: rand() < 0.5 ? null : "f1", body: "why?" },
+              settings: settingsOf(rand),
+            },
+          }
+        : {}),
+  }) as J.Request;
 
 /** Every leaf of `value`, by its path, each changed alone. */
 const changedAlone = (
@@ -226,5 +227,121 @@ describe("what a job is asked", () => {
       const got = J.derive(requestOf(task, prng(1)), { ...pr, headSha: "head1" });
       expect(got._tag, task).toBe(task === "answer" ? "Job" : "Refused");
     }
+  });
+
+  it.effect("stored and read back, every request has the same digest, whatever leaf changed", () =>
+    Effect.gen(function* () {
+      let cases = 0;
+      for (let seed = 1; seed <= 25; seed++)
+        for (const task of TASKS) {
+          const r = requestOf(task, prng(seed * 13 + task.length));
+          for (const [path, to] of [["", undefined] as const, ...changedAlone(r)]) {
+            const one = (path === "" ? r : setAt(r, path.split("."), to)) as J.Request;
+            // A change that makes no request, a task or a mode unknown, is the decoder's to refuse.
+            if (J.decodeRequest(one)._tag !== "Request") continue;
+            const read = JSON.parse(JSON.stringify(one)) as unknown;
+            const decoded = J.decodeRequest(read);
+            expect(decoded._tag, `${task}: ${path}`).toBe("Request");
+            if (decoded._tag !== "Request") continue;
+            cases++;
+            expect(yield* JR.digestOf(decoded.request), `${task}: ${path}`).toBe(
+              yield* JR.digestOf(one),
+            );
+          }
+        }
+      expect(cases).toBeGreaterThan(400);
+    }),
+  );
+
+  it("refuses anything but a request, one leaf or field at a time", () => {
+    class Settings {
+      readonly model = "m";
+    }
+    const notJson: ReadonlyArray<[string, unknown]> = [
+      ["a date", new Date(1_000)],
+      ["undefined", undefined],
+      ["NaN", Number.NaN],
+      ["Infinity", Number.POSITIVE_INFINITY],
+      ["a class instance", new Settings()],
+      ["a function", () => 1],
+      ["a big integer", 1n],
+    ];
+    let cases = 0;
+    for (let seed = 1; seed <= 5; seed++)
+      for (const task of TASKS) {
+        const r = requestOf(task, prng(seed * 31 + task.length));
+        expect(J.decodeRequest(r)._tag, task).toBe("Request");
+        const fields = Object.keys(r);
+        const refused = (what: string, u: unknown) => {
+          cases++;
+          expect(J.decodeRequest(u)._tag, `${task}: ${what}`).toBe("Invalid");
+        };
+        for (const [path] of changedAlone(r))
+          for (const [kind, v] of notJson)
+            refused(`${path} as ${kind}`, setAt(r, path.split("."), v));
+        for (const f of fields) {
+          const { [f]: _, ...without } = r as unknown as Record<string, unknown>;
+          refused(`without ${f}`, without);
+        }
+        refused("an extra field", { ...r, extra: 1 });
+        // Another task, with this one's params or none: only a rebase and a fix share a shape.
+        for (const other of TASKS)
+          if (
+            other !== task &&
+            !(["rebase", "fix"].includes(task) && ["rebase", "fix"].includes(other))
+          )
+            refused(`as ${other}`, { ...r, task: other });
+        refused("a fractional repo id", { ...r, repoId: 4.2 });
+        refused("not an object", [r]);
+      }
+    expect(cases).toBeGreaterThan(400);
+  });
+
+  it.effect("start refuses a request that does not decode, and stores nothing", () =>
+    Effect.gen(function* () {
+      const s = { job: undefined as R.Job | undefined };
+      const storage = { job: Effect.sync(() => s.job) } as unknown as JR.Storage;
+      const runner = yield* Effect.exit(
+        Effect.flatMap(
+          JR.make(
+            {
+              ...storage,
+              owed: Effect.succeed([]),
+              transaction: (e) => e,
+            } as JR.Storage,
+            { get: Effect.succeed(null), set: () => Effect.void, delete: Effect.void },
+            {} as JR.Ports,
+          ),
+          (r) => r.start({ ...requestOf("review", prng(1)), params: { base: new Date(0) } }),
+        ),
+      );
+      expect(runner._tag).toBe("Failure");
+      expect(s.job).toBeUndefined();
+    }),
+  );
+
+  it("canonical text tells an array from an object with the same entries", () => {
+    expect(JR.canonical(["a"])).not.toBe(JR.canonical({ "0": "a" }));
+    expect(JR.canonical([])).not.toBe(JR.canonical({}));
+    expect(JR.canonical({ b: 1, a: [2, { d: 3, c: 4 }] })).toBe('{"a":[2,{"c":4,"d":3}],"b":1}');
+  });
+
+  // The reviewer's round-3 test of R3-F5. Changed: `canonical` now takes JSON only, by type, so a
+  // date cannot be handed to it; the assertions are made where a date would come in, the decoding
+  // of a request, and on the digest of what is stored and read back.
+  it("R3-F5: canonical respects toJSON so Date values match JSON round-trip and do not collide with {}", () => {
+    const d1 = new Date(1_000);
+    const d2 = new Date(2_000);
+    const withSettings = (settings: unknown) => ({
+      ...requestOf("review", prng(1)),
+      params: { base: "main", since: null, settings },
+    });
+    expect(J.decodeRequest(withSettings(d1))._tag).toBe("Invalid");
+    expect(J.decodeRequest(withSettings(d2))._tag).toBe("Invalid");
+    expect(J.decodeRequest(withSettings({}))._tag).toBe("Request");
+    expect(J.decodeRequest(withSettings(JSON.parse(JSON.stringify(d1))))._tag).toBe("Request");
+    expect(JR.canonical(JSON.parse(JSON.stringify(d1)))).not.toBe(
+      JR.canonical(JSON.parse(JSON.stringify(d2))),
+    );
   });
 });

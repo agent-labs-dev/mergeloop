@@ -3,19 +3,9 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as J from "../src/job.ts";
+import { requestOf } from "./support/request.ts";
 
-const request = (more: Partial<J.Request> = {}): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "fix",
-  agent: true,
-  publishMode: "move",
-  ...more,
-});
+const request = (more: Partial<J.Request> = {}): J.Request => requestOf(more.task ?? "fix", more);
 
 const pr = (more: Partial<J.Pr> = {}): J.Pr => ({
   number: 5,

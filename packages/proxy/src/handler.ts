@@ -16,15 +16,21 @@
 // One scope (`Held`) owns what a call takes: its room for the body, its place waiting for room, and
 // its reservation once admitted, then sent; and it hears the CLI hang up, from the call's start
 // until its answer's body is the relay's stream, whose cancel then hears it. Every wait of the
-// handler is one of the scope's (a test reads this file for any other), each saying what a CLI
-// gone meanwhile does. Whichever way the call leaves, the scope lets go of what it still holds,
-// once: the room, the place withdrawn, the reservation settled at nothing when nothing was sent, or
-// cut once sent and not yet settled. Once the CLI has gone, nothing more is asked of the provider,
+// handler is one of the scope's, each given what to ask, not a question already asked: a CLI gone
+// before is asked nothing, and one gone during ends the call after it
+// (`handlerInterleavings.test.ts` hangs up at every turn of a call). Whichever way the call leaves,
+// the scope lets go of what it still holds, once: the room, the place withdrawn, the reservation
+// settled at nothing when nothing was sent, or cut once sent and not yet the relay's; each write
+// asked once more if it fails. Once the CLI has gone, nothing more is asked of the provider,
 // nothing is recorded but what lets go, and the provider's call is aborted. A call is charged only
-// if it was sent while the CLI was there and the job before its deadline. A sent call ends at its
-// lease (`job.ts`) at the latest: aborted, and cut, whether or not its answer is still being read.
-// What the record admitted in a reply that never came back, or a settle or cut that never reached
-// it, the record cuts once that lease has passed.
+// if it was sent while the CLI was there and the job before its deadline.
+//
+// A sent call ends at the record once (`Held.sent`): the first settle or cut asked for, which every
+// later caller waits for and whose failure it sees; a settle after a cut fails. The deadline, the
+// lease and the job's end abort the call; the relay then ends it, a provider's error settled at
+// nothing, and once its answer is the CLI's the call is cut, whether or not it is being read. A call
+// is never sent at or after its lease (`job.ts`); what the record admitted in a reply that never
+// came back, or a settle or cut that never reached it, the record cuts once that lease has passed.
 //
 // Memory: `Bodies` counts one copy of each body, its stated length, against the job's bound and the
 // isolate's (`bodies.ts`). The bytes read are let go once decided, and their encoding, never longer,
@@ -104,6 +110,13 @@ export const REAL_CLOCK: Clock = {
   },
 };
 
+/**
+ * A signal that aborts `ms` from now by `clock`, or is aborted already when that is not in the
+ * future: no clock is asked for a time already past, so every clock agrees at the boundary.
+ */
+export const after = (clock: Clock, ms: number): AbortSignal =>
+  ms <= 0 ? AbortSignal.abort() : clock.after(ms);
+
 /** Runs `then` when `signal` aborts, at once if it already has. */
 const onAbort = (signal: AbortSignal, then: () => void) => {
   if (signal.aborted) then();
@@ -112,8 +125,8 @@ const onAbort = (signal: AbortSignal, then: () => void) => {
 
 /**
  * `res`, its body failing as soon as `signal` aborts, whatever the platform's fetch does with the
- * signal: no read of the provider's answer outlives the call. The provider's own stream is left to
- * the abort, not cancelled.
+ * signal: no read of the provider's answer outlives the call. An abort leaves the provider's own
+ * stream to the platform; the relay's cancel cancels it.
  */
 const failingOn = (res: Response, signal: AbortSignal): Response => {
   if (res.body === null) return res;
@@ -127,6 +140,10 @@ const failingOn = (res: Response, signal: AbortSignal): Response => {
         const r = await source.read();
         if (r.done) c.close();
         else c.enqueue(r.value);
+      },
+      // The relay's cancel reaches the provider's stream; the abort is left to the platform.
+      cancel(reason) {
+        return source.cancel(reason).catch(() => {});
       },
     },
     { highWaterMark: 0 },
@@ -240,7 +257,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
 
   const clock = proxy.clock ?? REAL_CLOCK;
   try {
-    const access = await held.step(proxy.record.access());
+    const access = await held.step(() => proxy.record.access());
     if (!live(access, clock.now())) return await held.leave(over());
     const blank: Incoming = { method: request.method, path, headers, body: undefined };
     const front = decideWithoutGrant(blank, proxy.shapes);
@@ -262,7 +279,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
         answer(api, 413, "request_too_large", `a body over ${MAX_BODY} bytes`),
       );
 
-    const credential = await held.step(proxy.credential(access.provider));
+    const credential = await held.step(() => proxy.credential(access.provider));
     if (credential === null) {
       await held.write(() => proxy.record.answered("refusal"));
       return await held.leave(
@@ -288,6 +305,15 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   }
 };
 
+/** `write` asked, and once more if it fails; a second failure is let be. */
+const twice = async (write: () => Promise<void>) => {
+  try {
+    await write();
+  } catch {
+    await write().catch(() => {});
+  }
+};
+
 /** The CLI hung up: the call leaves, holding nothing. */
 class Gone extends Error {}
 
@@ -299,9 +325,11 @@ export class Held {
   private hold: Hold | undefined;
   private ticket: number | undefined;
   private admitted: number | undefined;
-  /** The sent call's settle or cut, until the relay's stream is the CLI's. */
+  /** The sent call's settle or cut. */
   private ledger: Ledger | undefined;
   private handedOff = false;
+  /** Stops the call's poll of the job: once the call is the relay's, its end does. */
+  private stopping: (() => void) | undefined;
   private readonly record: JobRecord;
   private readonly durable: <T>(p: Promise<T>) => Promise<T>;
   /** The CLI's request: its body is the upload. */
@@ -325,10 +353,15 @@ export class Held {
     this.signal.addEventListener("abort", this.heard, { once: true });
   }
   /** `p` awaited; then, if the CLI has gone meanwhile, the call leaves (`Gone`). */
-  async step<T>(p: Promise<T>): Promise<T> {
-    const v = await p;
-    if (this.signal.aborted) throw new Gone();
+  async step<T>(ask: () => Promise<T>): Promise<T> {
+    this.here();
+    const v = await ask();
+    this.here();
     return v;
+  }
+  /** The CLI is still there: else the call leaves (`Gone`), before anything more is asked. */
+  private here() {
+    if (this.signal.aborted) throw new Gone();
   }
   /** A write of what the CLI caused, before it went: none once it has (`Gone`). */
   async write<T>(write: () => Promise<T>): Promise<T> {
@@ -349,8 +382,9 @@ export class Held {
     );
   }
   /** Room for the body, once its turn has come (none if it never did): held here. */
-  async room(p: Promise<Hold>): Promise<Hold | undefined> {
-    this.hold = await p.catch(() => undefined);
+  async room(ask: () => Promise<Hold>): Promise<Hold | undefined> {
+    this.here();
+    this.hold = await ask().catch(() => undefined);
     if (this.signal.aborted) throw new Gone();
     return this.hold;
   }
@@ -359,8 +393,9 @@ export class Held {
     this.hold?.release(bytes);
   }
   /** The record's admission: the call admitted, or its place waiting, held here first. */
-  async admission(p: Promise<Admission>): Promise<Admission> {
-    const a = await this.durable(p);
+  async admission(ask: () => Promise<Admission>): Promise<Admission> {
+    this.here();
+    const a = await this.durable(ask());
     this.ticket = a._tag === "Wait" ? a.ticket : undefined;
     if (a._tag === "Admitted") this.admitted = a.id;
     if (this.signal.aborted) throw new Gone();
@@ -373,35 +408,47 @@ export class Held {
     this.ticket = undefined;
     if (this.signal.aborted) throw new Gone();
   }
+  /** The call polls the job until `stop`: stopped on the way out, unless the relay has the call. */
+  polling(stop: () => void) {
+    this.stopping = stop;
+  }
   /** `f` run if the CLI hangs up while this scope hears it, at once if it already has. */
   onHangUp(f: () => void) {
     if (this.signal.aborted) f();
     else this.hangUps.add(f);
   }
   /**
-   * The reservation, sent: settled or cut once, the first asked for (a settle that fails leaves the
-   * cut to be asked for). What the call was is recorded for a `generation` call, unless the CLI
+   * The reservation, sent: settled or cut once, the first asked for, which every later caller waits
+   * for (a write that fails leaves the end to be asked for again). What the call was is recorded for a `generation` call, unless the CLI
    * went before its answer was the relay's stream: from then, the relay hears the CLI go as its
    * stream's cancel, which tells no refusal. Each write ends `stop`.
    */
   sent(route: "generation" | "count", stop: () => void): Ledger {
     const id = this.admitted as number;
     this.admitted = undefined;
-    let ended = false;
-    const once = async (write: () => Promise<void>) => {
-      if (ended) return;
-      ended = true;
+    let ending: { readonly kind: "settle" | "cut"; readonly done: Promise<void> } | undefined;
+    const once = async (kind: "settle" | "cut", write: () => Promise<void>) => {
+      const first = ending;
+      if (first !== undefined) {
+        // Every later caller waits for the end in flight, and sees its failure; a settle after a
+        // cut fails, so nothing held for the usage is ever released after a cut.
+        await first.done;
+        if (kind === "settle" && first.kind === "cut") throw new Error("the call was cut");
+        return;
+      }
       stop();
+      const mine = { kind, done: this.durable(write()) };
+      ending = mine;
       try {
-        await this.durable(write());
+        await mine.done;
       } catch (e) {
-        ended = false;
+        if (ending === mine) ending = undefined;
         throw e;
       }
     };
     const ledger: Ledger = {
-      settle: (amount) => once(() => this.record.settle(id, amount)),
-      cut: () => once(() => this.record.cut(id)),
+      settle: (amount) => once("settle", () => this.record.settle(id, amount)),
+      cut: () => once("cut", () => this.record.cut(id)),
       answered: async (outcome) => {
         if (route !== "generation") return;
         if (this.signal.aborted && !this.handedOff) return;
@@ -415,8 +462,9 @@ export class Held {
    * The provider's answer, or none when it could not be reached. A CLI gone meanwhile is heard at
    * the next wait, `handOff` or a `write`, which lets the answer go.
    */
-  async answer(p: Promise<Response>): Promise<Response | undefined> {
-    const res = await p.catch(() => undefined);
+  async answer(ask: () => Promise<Response>): Promise<Response | undefined> {
+    this.here();
+    const res = await ask().catch(() => undefined);
     // The upstream call has taken the body: its room is let go before the answer is read.
     this.let();
     return res;
@@ -425,17 +473,31 @@ export class Held {
   async cut() {
     await this.ledger?.cut();
   }
+  /**
+   * The deadline or the job's end has come: once the answer is the CLI's, the call is cut, whether
+   * or not it is being read. Before, the abort ends the relay's read, and the relay ends the call: a
+   * provider's error is settled at nothing, never charged.
+   */
+  ended() {
+    if (this.handedOff) void this.cutLater();
+  }
   /** The relay's answer, the CLI's from here: its body's cancel hears the CLI, and ends the call. */
-  async handOff(p: Promise<Response>): Promise<Response> {
-    const res = await p;
+  async handOff(ask: () => Promise<Response>): Promise<Response> {
+    // The answer has come: the relay ends the call even for a CLI gone (it asks the provider
+    // nothing more), and its answer is let go here.
+    const res = await ask();
     if (this.signal.aborted) {
       await res.body?.cancel().catch(() => {});
       throw new Gone();
     }
     this.handedOff = true;
-    this.ledger = undefined;
     this.deaf();
     return res;
+  }
+  /** The relay's call cut, asked once more if it fails: no one waits for it here. */
+  private async cutLater() {
+    const ledger = this.ledger;
+    if (ledger !== undefined) await twice(() => ledger.cut());
   }
   private deaf() {
     this.signal.removeEventListener("abort", this.heard);
@@ -444,22 +506,24 @@ export class Held {
   /** Everything still held, let go: each part whatever another part does. */
   async release() {
     this.deaf();
-    const { hold, ticket, admitted, ledger } = this;
+    const { hold, ticket, admitted } = this;
+    // Once handed off, the call is the relay's to end, and the deadline's to cut (`ended`).
+    const ledger = this.handedOff ? undefined : this.ledger;
     this.hold = undefined;
     this.ticket = undefined;
     this.admitted = undefined;
-    this.ledger = undefined;
     try {
       hold?.release();
     } finally {
       // Asked once here, whether or not the call's own ask failed: a waiter that stops asking is
       // forgotten by the record in time all the same (`STALE_MS`).
       if (ticket !== undefined) await this.durable(this.record.withdraw(ticket)).catch(() => {});
-      // Admitted and never sent: nothing was spent.
-      if (admitted !== undefined)
-        await this.durable(this.record.settle(admitted, 0)).catch(() => {});
-      // Sent, and not the relay's: cut, unless it has ended.
-      await ledger?.cut().catch(() => {});
+      // Admitted and never sent: nothing was spent. Sent, and not the relay's: cut, unless it has
+      // ended. Each is asked once more if it fails, so a passing failure of the record's leaves
+      // nothing in flight; what fails twice the record cuts at its lease.
+      if (admitted !== undefined) await twice(() => this.durable(this.record.settle(admitted, 0)));
+      if (ledger !== undefined) await twice(() => ledger.cut());
+      if (!this.handedOff) this.stopping?.();
     }
   }
 }
@@ -491,15 +555,15 @@ const forward = async (
   const grant = { provider: access.provider, model: access.model, credential };
   // The job's deadline, as the latest read of its access says it: the first read's for the body and
   // the wait for room; once admitted, the earlier of the last read's and the call's lease.
-  let deadline = clock.after(access.deadline - clock.now());
+  let deadline = after(clock, access.deadline - clock.now());
   // The body: its turn waited for until the deadline, then read in time; held as counted, for the
   // job and the isolate; decided in one step, then only its encoding kept.
-  const hold = await held.room(
+  const hold = await held.room(() =>
     proxy.bodies.acquire(proxy.job, length, AbortSignal.any([held.signal, deadline])),
   );
   if (hold === undefined) return await held.leave(a.over());
-  const reading = AbortSignal.any([held.signal, deadline, clock.after(proxy.bodyMs ?? BODY_MS)]);
-  const raw = await held.step(readExactly(held.request.body, length, reading));
+  const reading = AbortSignal.any([held.signal, deadline, after(clock, proxy.bodyMs ?? BODY_MS)]);
+  const raw = await held.step(() => readExactly(held.request.body, length, reading));
   if (raw === undefined) {
     held.let();
     return await held.leave(
@@ -548,14 +612,14 @@ const forward = async (
   let admitted: Admission;
   let ticket: number | undefined;
   for (let step = first, waited = 0; ; step = Math.min(2 * step, last)) {
-    admitted = await held.admission(
+    admitted = await held.admission(() =>
       proxy.record.admit(route, reservation.unit, reservation.amount, clock.now(), ticket),
     );
     if (admitted._tag !== "Wait") break;
     ticket = admitted.ticket;
     const left = access.deadline - clock.now();
     if (waited >= (proxy.waitMs ?? CAPS.waitMs) || left <= 0) break;
-    await held.step(clock.sleep(Math.min(step, left), held.signal));
+    await held.step(() => clock.sleep(Math.min(step, left), held.signal));
     waited += step;
   }
   if (admitted._tag !== "Admitted") {
@@ -571,36 +635,30 @@ const forward = async (
     return answer(api, CAPPED.status, CAPPED.type, `proxy-cap: ${cap}: the job reached its cap`);
   }
 
-  // The job asked again at the last moment: nothing is sent for a job that has ended, and the
-  // deadline is the earlier of the one this read gives and the call's lease.
-  const now = await held.step(proxy.record.access());
+  // The job asked again at the last moment: nothing is sent for a job that has ended, or at or
+  // after the call's lease; the deadline is the earlier of the one this read gives and the lease.
+  const now = await held.step(() => proxy.record.access());
   const at = clock.now();
-  if (!live(now, at)) return await held.leave(a.over());
-  deadline = clock.after(Math.min(now.deadline, admitted.until) - at);
+  if (!live(now, at) || at >= admitted.until) return await held.leave(a.over());
+  deadline = after(clock, Math.min(now.deadline, admitted.until) - at);
 
   const controller = new AbortController();
   const abort = () => controller.abort();
   let jobEnded = false;
   const stopped = new AbortController();
   const stop = () => stopped.abort();
-  let ledger: Ledger | undefined;
-  // The deadline or the job's end: the call is aborted and, once sent, cut, whether or not its
-  // answer is being read.
+  // The deadline or the job's end: the call is aborted, which ends any read of its answer, and the
+  // relay ends the call; once its answer is the CLI's, it is cut (`Held.ended`).
   const end = () => {
     if (stopped.signal.aborted) return;
     jobEnded = true;
     stop();
     abort();
-    void ledger?.cut().catch(() => {});
+    held.ended();
   };
+  // Neither is past yet: both were read just now, before the lease and the deadline.
   onAbort(deadline, end);
   held.onHangUp(abort);
-  // Sent only while the CLI is there and the job before its deadline: else nothing is charged.
-  if (controller.signal.aborted) {
-    stop();
-    if (jobEnded) return await held.leave(a.over());
-    throw new Gone();
-  }
   clock.every(
     proxy.pollMs ?? POLL_MS,
     () => {
@@ -611,8 +669,9 @@ const forward = async (
     },
     stopped.signal,
   );
-  ledger = held.sent(route, stop);
-  const upstream = await held.answer(
+  held.polling(stop);
+  // Sent only now, the CLI there: from here the reservation is the call's to settle or cut.
+  const upstream = await held.answer(() =>
     proxy.fetch(to, {
       method: "POST",
       headers: upstreamHeaders,
@@ -622,6 +681,7 @@ const forward = async (
     }),
   );
   body = undefined;
+  const ledger = held.sent(route, stop);
   if (upstream === undefined) {
     await held.cut();
     // Not reached, before any output: the provider's failure, unless the job ended it.
@@ -639,5 +699,5 @@ const forward = async (
   };
   // A 2xx answer is relayed as it streams; any other is read whole first, and a CLI that goes
   // meanwhile ends the call, settled at nothing, as the provider did not run it.
-  return await held.handOff(relay(call, failingOn(upstream, controller.signal)));
+  return await held.handOff(() => relay(call, failingOn(upstream, controller.signal)));
 };

@@ -7,7 +7,15 @@ import * as Redacted from "effect/Redacted";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
 import type { Credential, Provider } from "../src/grant.ts";
-import { Held, handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
+import {
+  after,
+  type Clock,
+  Held,
+  handle,
+  MAX_BODY,
+  type ModelProxy,
+  REAL_CLOCK,
+} from "../src/handler.ts";
 import {
   type Access,
   CAPS,
@@ -1042,7 +1050,8 @@ describe("letting go, counted (review 5, G6, G7, M32, M38, M43, M45)", () => {
       },
       request(claude),
     );
-    expect([res.status, ending.calls.settle]).toEqual([400, 1]);
+    // A settle at nothing that fails is asked once more (review 7).
+    expect([res.status, ending.calls.settle]).toEqual([400, 2]);
     // A call waiting for room whose CLI goes: its place withdrawn, and that withdraw fails.
     const b = proxyOf(opus(), upstream("hang").fetch, {
       caps: { ...CAPS, inFlight: 1, waitMs: 10_000 },
@@ -1312,5 +1321,212 @@ describe("named mutants of review 6 (H7, H9, H10.2, H14, H17, H18)", () => {
     await h.release();
     leaving.abort();
     expect(ran).toBe(0);
+  });
+});
+
+describe("review 7: one clock behaviour, a cancel that reaches the provider, and named survivors (I5, I9, H1, H6, H10, H14)", () => {
+  const sse = (events: ReadonlyArray<Record<string, unknown>>) =>
+    text(events.map((e) => `event: ${e.type as string}\ndata: ${JSON.stringify(e)}\n\n`).join(""));
+  const START = {
+    type: "message_start",
+    message: { id: "m", model: "claude-opus-5-5", usage: { input_tokens: 10, output_tokens: 1 } },
+  };
+  const said = (t: string) => ({
+    type: "content_block_delta",
+    index: 0,
+    delta: { type: "text_delta", text: t },
+  });
+
+  for (const edge of ["lease", "deadline"] as const)
+    for (const d of [-1, 0, 1])
+      it(`the last read ${d < 0 ? "a moment before" : d === 0 ? "at" : "a moment after"} the ${edge}: the same on the platform's clock and a test's (I5)`, async () => {
+        const results: Array<unknown> = [];
+        for (const real of [true, false]) {
+          let t = T0;
+          const test = new TestClock(false);
+          const clock: Clock = real
+            ? { ...REAL_CLOCK, now: () => t }
+            : { ...test, now: () => t, after: test.after, sleep: test.sleep, every: test.every };
+          let fetched = 0;
+          const { proxy, record } = proxyOf(
+            access("anthropic", "claude-opus-5-5", { deadline: T0 + 60_000 }),
+            async () => {
+              fetched++;
+              return new Response(text('{"type":"error"}'), { status: 500 });
+            },
+            { caps: { ...CAPS, callMs: edge === "lease" ? 1_000 : 10 * 60_000 } },
+          );
+          let accesses = 0;
+          const res = await handle(
+            {
+              ...proxy,
+              clock,
+              record: {
+                ...record,
+                access: async () => {
+                  if (++accesses === 2) t = (edge === "lease" ? T0 + 1_000 : T0 + 60_000) + d;
+                  return record.access();
+                },
+              },
+            },
+            request(claude),
+          );
+          results.push([res.status, fetched]);
+        }
+        const sent = d < 0;
+        expect(results).toEqual([
+          [sent ? 500 : 400, sent ? 1 : 0],
+          [sent ? 500 : 400, sent ? 1 : 0],
+        ]);
+      });
+
+  /** An upstream whose body is `bytes`, then nothing more, telling when it is cancelled. */
+  const cancellable = (status: number, bytes: Uint8Array) => {
+    const seen = { cancelled: false };
+    const fetch = upstream(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(bytes);
+            },
+            pull: () => new Promise(() => {}),
+            cancel() {
+              seen.cancelled = true;
+            },
+          }),
+          {
+            status,
+            headers: { "content-type": status === 200 ? "text/event-stream" : "application/json" },
+          },
+        ),
+    ).fetch;
+    return { seen, fetch };
+  };
+
+  it("a cancel reaches the provider's stream on every path that cancels it (I9)", async () => {
+    const paths: Record<string, { status: number; bytes: Uint8Array; cli: "reads" | "cancels" }> = {
+      "the CLI cancels": { status: 200, bytes: sse([START, said("hi")]), cli: "cancels" },
+      "a secret stops it": { status: 200, bytes: sse([START, said(KEY)]), cli: "reads" },
+      "an error frame ends it": {
+        status: 200,
+        bytes: sse([START, { type: "error", error: { type: "overloaded_error", message: "x" } }]),
+        cli: "reads",
+      },
+      "a provider's error past its bound": {
+        status: 500,
+        bytes: new Uint8Array(70 * 1024),
+        cli: "reads",
+      },
+    };
+    for (const [name, p] of Object.entries(paths)) {
+      const up = cancellable(p.status, p.bytes);
+      const { proxy } = proxyOf(opus(), up.fetch);
+      const res = await handle(proxy, request(claude));
+      const reader = res.body?.getReader();
+      if (p.cli === "cancels") {
+        await reader?.read();
+        await reader?.cancel();
+      } else
+        for (;;) {
+          const r = await reader?.read().catch(() => ({ done: true }));
+          if (r === undefined || r.done) break;
+        }
+      await until(() => up.seen.cancelled);
+      expect([name, up.seen.cancelled]).toEqual([name, true]);
+    }
+  });
+
+  it("a time not in the future is past on every clock at once: neither is asked for it (I5)", () => {
+    for (const clock of [REAL_CLOCK, new TestClock(false)])
+      for (const ms of [-1, 0, 1]) expect([ms, after(clock, ms).aborted]).toEqual([ms, ms <= 0]);
+  });
+
+  it("an answer of no body is no stream: a 502, nothing left in flight (H1)", async () => {
+    const { proxy, memory } = proxyOf(
+      opus(),
+      upstream(async () => new Response(null, { status: 204 })).fetch,
+    );
+    const res = await handle(proxy, request(claude));
+    expect([res.status, memory.inFlight.size]).toEqual([502, 0]);
+  });
+
+  it("once the answer is the CLI's, what the call was is recorded though its request has gone (H6)", async () => {
+    const { proxy, memory, record } = proxyOf(opus(), upstream("hang").fetch);
+    const told: Array<string> = [];
+    const leaving = new AbortController();
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          answered: async (o) => {
+            told.push(o);
+            return record.answered(o);
+          },
+        },
+      },
+      request(claude, TOKEN, undefined, leaving.signal),
+    );
+    const reader = res.body?.getReader();
+    await reader?.read();
+    leaving.abort();
+    await reader?.cancel();
+    // Its opening read, no output: neither, told though the request has gone.
+    expect([told, memory.refusals, memory.inFlight.size]).toEqual([["other"], 0, 0]);
+    // Output reached the CLI before it went: the model ran, and the record says so.
+    const up = cancellable(200, sse([START, said("hi")]));
+    const b = proxyOf(opus(), up.fetch);
+    const going = new AbortController();
+    const got = await handle(b.proxy, request(claude, TOKEN, undefined, going.signal));
+    const r = got.body?.getReader();
+    await r?.read();
+    going.abort();
+    await r?.cancel();
+    expect([b.memory.responses, b.memory.inFlight.size]).toEqual([1, 0]);
+  });
+
+  it("a cut that fails once on the way out is asked again, so nothing stays in flight (H10)", async () => {
+    const { proxy, memory, record } = proxyOf(opus(), upstream("unreachable").fetch);
+    let cuts = 0;
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          cut: async (id) => {
+            if (++cuts === 1) throw new Error("the record did not answer");
+            return record.cut(id);
+          },
+        },
+      },
+      request(claude),
+    ).catch(() => undefined);
+    expect([res?.status, cuts, memory.inFlight.size]).toEqual([undefined, 2, 0]);
+  });
+
+  it("a lease passed at the last read is told as the job's end, not as a CLI gone (H14)", async () => {
+    const { proxy, record, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 4 * CAPS.callMs }),
+      upstream(messagesText).fetch,
+    );
+    let accesses = 0;
+    const res = await handle(
+      {
+        ...proxy,
+        record: {
+          ...record,
+          access: async () => {
+            if (++accesses === 2) clock.advance(CAPS.callMs);
+            return record.access();
+          },
+        },
+      },
+      request(claude),
+    );
+    expect([res.status, str((await drain(res)).bytes).includes("the job has ended")]).toEqual([
+      400,
+      true,
+    ]);
   });
 });

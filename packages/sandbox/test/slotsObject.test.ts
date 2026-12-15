@@ -185,7 +185,17 @@ describe("the slots' object", () => {
       // Released at MIN: its attempt may be forgotten SEEN_FOR on, before b's expiry.
       yield* slots.release("a", 1);
       expect(alarm.at).toBe(MIN + Slots.SEEN_FOR_MS);
+      // a's acquire, stamped 0, is stale for good by MIN: nothing to fence. b's, stamped MIN, is
+      // not until MIN + ACQUIRE_WITHIN: its key is fenced until then, and the alarm is set to lift it.
+      expect((yield* rows.fences).has("a")).toBe(false);
       yield* slots.release("b", 1);
+      expect(yield* rows.fences).toEqual(
+        new Map([["b", { attempt: 1, until: MIN + Slots.ACQUIRE_WITHIN_MS }]]),
+      );
+      expect(alarm.at).toBe(MIN + Slots.ACQUIRE_WITHIN_MS);
+      yield* TestClock.setTime(MIN + Slots.ACQUIRE_WITHIN_MS);
+      yield* slots.alarm;
+      expect((yield* rows.fences).size).toBe(0);
       expect(alarm.at).toBe(MIN + Slots.SEEN_FOR_MS);
       yield* TestClock.setTime(MIN + Slots.SEEN_FOR_MS);
       yield* slots.alarm;

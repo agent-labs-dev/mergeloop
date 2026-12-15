@@ -16,6 +16,10 @@ export interface Storage {
   readonly seen: Effect.Effect<Slots.Seens>;
   readonly see: (key: string, seen: Slots.Seen) => Effect.Effect<void>;
   readonly forget: (key: string) => Effect.Effect<void>;
+  /** Each key's fence, raised as its attempts are released (`Slots.Fence`). */
+  readonly fences: Effect.Effect<Slots.Fences>;
+  readonly fence: (key: string, fence: Slots.Fence) => Effect.Effect<void>;
+  readonly lift: (key: string) => Effect.Effect<void>;
   readonly transaction: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
 
@@ -80,36 +84,51 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
 
     /**
      * Frees the lease of `attempt`, once its containers are confirmed stopped. A release from
-     * another attempt, earlier or late, frees nothing. One with no lease yet still marks its attempt
-     * released, so an acquire of it still on its way takes nothing. Idempotent.
+     * another attempt, earlier or late, frees nothing. Either way the key is fenced against an
+     * acquire of the attempt still on its way, until its stamp, `acceptedAt`, is past
+     * `ACQUIRE_WITHIN_MS` on this clock; with no stamp, for ever. Idempotent.
      */
-    const release = (key: string, attempt: number) =>
+    const release = (key: string, attempt: number, acceptedAt?: number) =>
       storage.transaction(
         Effect.gen(function* () {
           const held = (yield* storage.all).get(key);
-          if (held !== undefined && held.attempt > attempt) return false;
+          const until = acceptedAt === undefined ? null : Slots.fenceOf(acceptedAt);
           if (held?.attempt !== attempt) {
-            yield* released(key, attempt);
+            yield* released(key, attempt, until);
             return false;
           }
-          yield* free(key, attempt);
+          yield* free(held);
           return true;
         }),
       );
 
-    /** Frees a lease, and remembers its attempt was released, so it never comes back. */
-    const free = (key: string, attempt: number) =>
+    /**
+     * Frees a lease, and remembers its attempt was released, so it never comes back: its stamp is
+     * its ceiling's, less the ceiling.
+     */
+    const free = (lease: Slots.Lease) =>
       Effect.gen(function* () {
-        yield* storage.remove(key);
-        yield* released(key, attempt);
+        yield* storage.remove(lease.key);
+        yield* released(
+          lease.key,
+          lease.attempt,
+          Slots.fenceOf(lease.ceiling - Slots.JOB_CEILING_MS),
+        );
       });
 
     /**
-     * Remembers `attempt` released, unless a later one of the key has been seen, or it already
-     * is: a release said again writes nothing.
+     * Fences the key against `attempt`, until `until`, then remembers it released, unless a later
+     * one of the key has been seen, or it already is. A release said again writes nothing.
      */
-    const released = (key: string, attempt: number) =>
+    const released = (key: string, attempt: number, until: number | null) =>
       Effect.gen(function* () {
+        // A fence already past its time stops nothing: every acquire it would is stale for good.
+        const now = yield* Clock.currentTimeMillis;
+        const was = (yield* storage.fences).get(key);
+        const fence = Slots.raised(was, attempt, until);
+        const moved =
+          was === undefined || was.attempt !== fence.attempt || was.until !== fence.until;
+        if (moved && (fence.until === null || fence.until > now)) yield* storage.fence(key, fence);
         const last = (yield* storage.seen).get(key);
         if (
           last !== undefined &&
@@ -124,7 +143,14 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
       storage.transaction(
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
-          const got = Slots.acquire(yield* storage.all, yield* storage.seen, req, now, limits);
+          const got = Slots.acquire(
+            yield* storage.all,
+            yield* storage.seen,
+            req,
+            now,
+            limits,
+            (yield* storage.fences).get(req.key),
+          );
           const replacing =
             got._tag === "Confirm" &&
             confirmed !== undefined &&
@@ -190,7 +216,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
                   ...verdict.lease,
                   expiresAt: Math.max(verdict.lease.expiresAt, began + RETRY_MS),
                 })
-              : free(lease.key, lease.attempt);
+              : free(lease);
           return {
             key: lease.key,
             verdict,
@@ -211,14 +237,15 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
         // Freed only once its containers are known gone: a destroy not known to be done keeps the
         // lease, asked about again next round, as a runner that keeps it running is.
         const write = destroyed
-          ? free(lease.key, lease.attempt)
+          ? free(lease)
           : storage.put({ ...lease, expiresAt: Math.max(lease.expiresAt, began + RETRY_MS) });
         const applied = yield* ifUnchanged(lease, write);
         return { key: lease.key, verdict, destroyed, applied };
       });
 
     /**
-     * A round: forgets attempts seen long enough, and asks about every lease due. A lease it keeps
+     * A round: forgets attempts seen long enough, lifts fences past their time, and asks about
+     * every lease due. A lease it keeps
      * is next due `RETRY_MS` after the round began, so its failures count once a round, however
      * often a round is run.
      */
@@ -229,6 +256,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
           for (const key of Slots.forgotten(yield* storage.seen, yield* storage.all, now)) {
             yield* storage.forget(key);
           }
+          for (const key of Slots.lifted(yield* storage.fences, now)) yield* storage.lift(key);
         }),
       );
       const due = Slots.due(yield* storage.transaction(storage.all), now);
@@ -251,6 +279,7 @@ export const make = (storage: Storage, runner: Runner, limits = Slots.LIMITS) =>
 export const memoryStorage = () => {
   let leases = new Map<string, Slots.Lease>();
   let seen = new Map<string, Slots.Seen>();
+  let fences = new Map<string, Slots.Fence>();
   const lock = Semaphore.makeUnsafe(1);
   // Each yields first, as a storage call over the network would, so a call outside a
   // transaction can land between another's read and write.
@@ -258,6 +287,7 @@ export const memoryStorage = () => {
   const storage: Storage & {
     readonly snapshot: () => Slots.Leases;
     readonly seenSnapshot: () => Slots.Seens;
+    readonly fencesSnapshot: () => Slots.Fences;
   } = {
     all: op(() => new Map(leases)),
     put: (lease) => op(() => void leases.set(lease.key, lease)),
@@ -265,15 +295,18 @@ export const memoryStorage = () => {
     seen: op(() => new Map(seen)),
     see: (key, s) => op(() => void seen.set(key, s)),
     forget: (key) => op(() => void seen.delete(key)),
+    fences: op(() => new Map(fences)),
+    fence: (key, f) => op(() => void fences.set(key, f)),
+    lift: (key) => op(() => void fences.delete(key)),
     transaction: (effect) =>
       Semaphore.withPermit(
         lock,
         Effect.suspend(() => {
-          const saved = [new Map(leases), new Map(seen)] as const;
+          const saved = [new Map(leases), new Map(seen), new Map(fences)] as const;
           return effect.pipe(
             Effect.onError(() =>
               Effect.sync(() => {
-                [leases, seen] = saved;
+                [leases, seen, fences] = saved;
               }),
             ),
           );
@@ -281,6 +314,7 @@ export const memoryStorage = () => {
       ),
     snapshot: () => new Map(leases),
     seenSnapshot: () => new Map(seen),
+    fencesSnapshot: () => new Map(fences),
   };
   return storage;
 };

@@ -91,7 +91,11 @@ export const leaseOf = (req: AcquireRequest): Lease => {
 
 /** The longest an acquire may take to arrive after its attempt was accepted. */
 export const ACQUIRE_WITHIN_MS = 60_000;
-/** How long a key's highest attempt is remembered once no lease holds it: past any stale one. */
+/**
+ * How long a key's highest attempt is remembered once no lease holds it: an earlier attempt's
+ * acquire arriving meanwhile is superseded. A released attempt's is stopped by the key's fence,
+ * whenever it arrives.
+ */
 export const SEEN_FOR_MS = 10 * 60_000;
 
 /** A key's highest attempt seen, whether it was released, and when that last changed. */
@@ -103,16 +107,49 @@ export interface Seen {
 
 export type Seens = ReadonlyMap<string, Seen>;
 
+/**
+ * A key's fence, raised as an attempt is released: no acquire of `attempt`, or of an earlier
+ * attempt of the key, is granted while it stands. It stands until `until` on the slots' clock,
+ * past which every such acquire is stale for good, its stamp then further than
+ * `ACQUIRE_WITHIN_MS` behind; for ever when an attempt was released with no stamp. It is judged by
+ * the acquire's own stamp against this clock alone, so no difference between the runner's clock
+ * and this one, nor any delay of either message, lets a released attempt take a lease.
+ */
+export interface Fence {
+  readonly attempt: number;
+  readonly until: number | null;
+}
+
+export type Fences = ReadonlyMap<string, Fence>;
+
+/** Past this, on the slots' clock, an acquire stamped `acceptedAt` is never granted. */
+export const fenceOf = (acceptedAt: number) => acceptedAt + ACQUIRE_WITHIN_MS;
+
+/** `fence` raised for a release of `attempt`, whose acquires are all stale past `until`. */
+export const raised = (fence: Fence | undefined, attempt: number, until: number | null): Fence =>
+  fence === undefined
+    ? { attempt, until }
+    : {
+        attempt: Math.max(fence.attempt, attempt),
+        until: fence.until === null || until === null ? null : Math.max(fence.until, until),
+      };
+
+/** The keys whose fence may be lifted: past its `until`, every acquire it stops is stale. */
+export const lifted = (fences: Fences, now: number): Array<string> =>
+  [...fences.entries()].filter(([, f]) => f.until !== null && f.until <= now).map(([key]) => key);
+
 export const acquire = (
   leases: Leases,
   seen: Seens,
   req: AcquireRequest,
   now: number,
   limits = LIMITS,
+  fence?: Fence,
 ): Acquired => {
-  // Either way: nothing ties the runner's clock to this one, and a request from far ahead of it
-  // could outlive the time a released attempt is remembered.
+  // Either way: nothing ties the runner's clock to this one.
   if (Math.abs(now - req.acceptedAt) > ACQUIRE_WITHIN_MS) return { _tag: "Stale" };
+  // Released: whatever its stamp, and whenever it comes.
+  if (fence !== undefined && req.attempt <= fence.attempt) return { _tag: "Superseded" };
   const held = leases.get(req.key);
   if (held !== undefined && held.installationId !== req.installationId)
     return { _tag: "KeyReused" };

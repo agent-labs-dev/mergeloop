@@ -223,6 +223,7 @@ export const run = (seed: number) =>
     const ss = {
       leases: new Map<string, Slots.Lease>(),
       seen: new Map<string, Slots.Seen>(),
+      fences: new Map<string, Slots.Fence>(),
       lastRound: null as number | null,
       alarm: null as number | null,
     };
@@ -260,6 +261,9 @@ export const run = (seed: number) =>
         seen: op(() => new Map(ss.seen)),
         see: (key, s) => op(() => void ss.seen.set(key, s)),
         forget: (key) => op(() => void ss.seen.delete(key)),
+        fences: op(() => new Map(ss.fences)),
+        fence: (key, f) => op(() => void ss.fences.set(key, f)),
+        lift: (key) => op(() => void ss.fences.delete(key)),
         lastRound: op(() => ss.lastRound),
         roundBegan: (at) =>
           op(() => {
@@ -272,6 +276,7 @@ export const run = (seed: number) =>
               const saved = {
                 leases: new Map(ss.leases),
                 seen: new Map(ss.seen),
+                fences: new Map(ss.fences),
                 lastRound: ss.lastRound,
                 alarm: ss.alarm,
               };
@@ -690,14 +695,18 @@ export const run = (seed: number) =>
                 JR.Unknown,
               ),
             ),
-          release: (attempt) =>
+          release: (attempt, acceptedAt) =>
             breaks("ReleaseLease")
               ? Effect.succeed(JR.Unknown)
               : inflight(
                   x,
                   gen,
                   Effect.map(
-                    Effect.exit(skewed(Effect.flatMap(slotsNow, (s) => s.release(x.key, attempt)))),
+                    Effect.exit(
+                      skewed(
+                        Effect.flatMap(slotsNow, (s) => s.release(x.key, attempt, acceptedAt)),
+                      ),
+                    ),
                     (got): JR.Answer => {
                       if (got._tag === "Failure") return JR.Unknown;
                       x.released.add(attempt);

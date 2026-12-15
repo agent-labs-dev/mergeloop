@@ -70,7 +70,8 @@ export interface Slots {
     attempt: number,
     acceptedAt: number,
   ) => Effect.Effect<Answer<undefined, undefined>>;
-  readonly release: (attempt: number) => Effect.Effect<Answer>;
+  /** Its lease freed, with the stamp its acquire carried. */
+  readonly release: (attempt: number, acceptedAt: number) => Effect.Effect<Answer>;
 }
 
 export interface GitHub {
@@ -202,7 +203,9 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             didNot: () => ({ _tag: "AtCapacity", attempt }),
           });
         case "ReleaseLease":
-          return yield* heard(c, yield* asked(ports.slots.release(attempt)), { did: none });
+          return yield* heard(c, yield* asked(ports.slots.release(attempt, c.acceptedAt)), {
+            did: none,
+          });
         case "ReadPr":
           // GitHub not answering is the machine's own event: the start is refused for now.
           return yield* heard(c, yield* asked(ports.github.readPr((yield* job).request)), {

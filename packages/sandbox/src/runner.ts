@@ -202,7 +202,9 @@ export type Command =
   /** Answers the start being served. */
   | { readonly _tag: "Reply"; readonly reply: Reply }
   | ({ readonly _tag: "AcquireLease"; readonly acceptedAt: number } & Of)
-  | ({ readonly _tag: "ReleaseLease" | "ReadPr" | "Revoke" | "Purge" } & Of)
+  /** Its stamp is the acquire's: the slots remember the release until no acquire of it can land. */
+  | ({ readonly _tag: "ReleaseLease"; readonly acceptedAt: number } & Of)
+  | ({ readonly _tag: "ReadPr" | "Revoke" | "Purge" } & Of)
   | ({
       readonly _tag: "StartContainer";
       readonly container: Container;
@@ -526,9 +528,9 @@ const check = (job: Job, run: number, stop: boolean): Out => {
 };
 /** Checks after the returned count are the only ones whose "stopped" is believed. */
 const since = (job: Job, b: Box): number => b.aliveAt ?? job.checks;
-const ending = (job: Job, attempt = job.attempt): Array<Command> => [
-  { _tag: "Revoke", attempt },
-  { _tag: "ReleaseLease", attempt },
+const ending = (job: Job): Array<Command> => [
+  { _tag: "Revoke", attempt: job.attempt },
+  { _tag: "ReleaseLease", attempt: job.attempt, acceptedAt: job.acceptedAt },
 ];
 
 const LIMIT: Record<BoxTag, number | null> = {
@@ -767,7 +769,11 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         // A refusal can outrun the answer of the same acquire sent again, which a freed slot
         // let through: the attempt's lease, if it has one, goes with the record.
         if (e._tag === "AtCapacity") {
-          const release: Command = { _tag: "ReleaseLease", attempt: job.attempt };
+          const release: Command = {
+            _tag: "ReleaseLease",
+            attempt: job.attempt,
+            acceptedAt: job.acceptedAt,
+          };
           return out(undefined, release, refused("AtCapacity"));
         }
         if (e._tag === "LeaseAcquired") {

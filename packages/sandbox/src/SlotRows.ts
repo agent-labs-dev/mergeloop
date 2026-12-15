@@ -1,6 +1,7 @@
 // The job slots' rows in their object's own SQLite, over an `effect/sql` client: the leases, the
-// attempts seen, and when the last reconcile round began.
-// Times are unix milliseconds; `released` is 0 or 1. Tables are STRICT.
+// attempts seen, the keys' fences, and when the last reconcile round began.
+// Times are unix milliseconds; `released` is 0 or 1; a fence's `until` is null for ever. Tables are
+// STRICT.
 import * as Effect from "effect/Effect";
 import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -30,9 +31,18 @@ const tables = Effect.gen(function* () {
   ) STRICT`;
 });
 
+const fences = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`CREATE TABLE slot_fences (
+    key TEXT PRIMARY KEY,
+    attempt INTEGER NOT NULL,
+    until INTEGER
+  ) STRICT`;
+});
+
 /** Brings the slots' tables up to date. Run it on activation, before any call. */
 export const migrate = Migrator.make({})({
-  loader: Migrator.fromRecord({ "1_slots": tables }),
+  loader: Migrator.fromRecord({ "1_slots": tables, "2_fences": fences }),
   table: "slot_migrations",
 });
 
@@ -104,6 +114,20 @@ export const storage = Effect.gen(function* () {
             released = excluded.released, at = excluded.at`),
       ),
     forget: (key) => Effect.asVoid(run(sql`DELETE FROM slot_seen WHERE key = ${key}`)),
+    fences: run(
+      sql<{ key: string; attempt: number; until: number | null }>`SELECT * FROM slot_fences`,
+    ).pipe(
+      Effect.map(
+        (rs): Slots.Fences =>
+          new Map(rs.map((r) => [r.key, { attempt: r.attempt, until: r.until }])),
+      ),
+    ),
+    fence: (key, f) =>
+      Effect.asVoid(
+        run(sql`INSERT INTO slot_fences (key, attempt, until) VALUES (${key}, ${f.attempt}, ${f.until})
+          ON CONFLICT (key) DO UPDATE SET attempt = excluded.attempt, until = excluded.until`),
+      ),
+    lift: (key) => Effect.asVoid(run(sql`DELETE FROM slot_fences WHERE key = ${key}`)),
     lastRound: run(
       sql<{ value: number }>`SELECT value FROM slot_meta WHERE key = 'last_round'`,
     ).pipe(Effect.map((rs) => rs[0]?.value ?? null)),

@@ -19,8 +19,8 @@ export interface Storage extends JobSlots.Storage {
 }
 
 /**
- * When the object next has something to do: a lease's expiry, or the time an attempt seen with no
- * lease may be forgotten, each at its own time, a time already past included, which fires at once.
+ * When the object next has something to do: a lease's expiry, the time an attempt seen with no
+ * lease may be forgotten, or the time a key's fence may be lifted, each at its own time, a time already past included, which fires at once.
  * What was due when the last round began was asked about then: it is next due `RETRY_MS` after.
  * Never read from the clock, so a call that changes nothing leaves the alarm where it was.
  */
@@ -28,6 +28,7 @@ export const nextAlarm = (
   leases: Slots.Leases,
   seen: Slots.Seens,
   lastRound: number | null,
+  fences: Slots.Fences = new Map(),
 ): number | null => {
   let next: number | null = null;
   const at = (due: number) => {
@@ -36,6 +37,7 @@ export const nextAlarm = (
   };
   for (const l of leases.values()) at(l.expiresAt);
   for (const [key, s] of seen) if (!leases.has(key)) at(s.at + Slots.SEEN_FOR_MS);
+  for (const f of fences.values()) if (f.until !== null) at(f.until);
   return next;
 };
 
@@ -84,7 +86,12 @@ export const serve = (
      * would push it back.
      */
     const schedule = Effect.gen(function* () {
-      const want = nextAlarm(yield* storage.all, yield* storage.seen, yield* storage.lastRound);
+      const want = nextAlarm(
+        yield* storage.all,
+        yield* storage.seen,
+        yield* storage.lastRound,
+        yield* storage.fences,
+      );
       const now = yield* Clock.currentTimeMillis;
       const set = yield* alarm.get;
       if (want === null) {

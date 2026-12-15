@@ -147,6 +147,34 @@ describe("JobSlots", () => {
     }),
   );
 
+  it.effect("a key's fence only rises: a later release of an earlier attempt lowers nothing", () =>
+    Effect.gen(function* () {
+      const { storage, slots } = yield* setup;
+      // Attempt 2, stamped later, released; then attempt 1's release, stamped earlier, arrives.
+      yield* slots.release("k", 2, 2 * MIN);
+      yield* slots.release("k", 1, MIN);
+      expect((yield* storage.fences).get("k")).toEqual({
+        attempt: 2,
+        until: 2 * MIN + Slots.ACQUIRE_WITHIN_MS,
+      });
+      // Attempt 1 stamped later than attempt 2: the fence stands until the later of the two.
+      yield* slots.release("k", 1, 5 * MIN);
+      expect((yield* storage.fences).get("k")).toEqual({
+        attempt: 2,
+        until: 5 * MIN + Slots.ACQUIRE_WITHIN_MS,
+      });
+      // Either attempt's acquire, arriving in its window, takes nothing.
+      for (const [attempt, at] of [
+        [2, 2 * MIN],
+        [1, 5 * MIN],
+      ] as const) {
+        yield* TestClock.setTime(at);
+        expect((yield* slots.acquire(request("k", 1, at, attempt)))._tag).toBe("Superseded");
+      }
+      expect(storage.snapshot().has("k")).toBe(false);
+    }),
+  );
+
   it.effect("a late release from an earlier attempt leaves a later attempt's lease", () =>
     Effect.gen(function* () {
       const { storage, slots } = yield* setup;

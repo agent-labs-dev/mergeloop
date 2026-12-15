@@ -130,13 +130,13 @@ const PLANTS = {
       ],
       [
         "src/JobRunner.ts",
-        'if ((mine(held) && held.answered !== undefined) || answer._tag !== "Done")',
+        'if (Mailbox.storedAnswer(held, caller) !== undefined || answer._tag !== "Done")',
         'if (answer._tag !== "Done")',
       ],
       [
         "src/mailbox.ts",
-        "held.answered !== undefined)\n          return held.answered;",
-        "false)\n          return held.answered;",
+        "if (stored !== undefined) return stored;",
+        'if (stored !== undefined && stored._tag === "Spec") return stored;',
       ],
     ],
   ],
@@ -192,7 +192,7 @@ const PLANTS = {
     [
       [
         "src/JobSlots.ts",
-        "          if (held?.attempt !== attempt) {\n            yield* released(key, attempt);\n            return false;\n          }",
+        "          if (held?.attempt !== attempt) {\n            yield* released(key, attempt, until);\n            return false;\n          }",
         "          if (held?.attempt !== attempt) {\n            return false;\n          }",
       ],
     ],

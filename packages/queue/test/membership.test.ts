@@ -12,6 +12,7 @@ import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake } from "./support/FakeGitHub.ts";
 import { type Env, Run, WriteOutsideTransaction } from "./support/Run.ts";
+import { rateLimitCuts } from "./support/rateLimitCuts.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -28,41 +29,6 @@ const FAILING_CI = "version: 1\nfix_ci: { enabled: false }\n";
 const RELEASE = "version: 1\nbranches: [release]\nfix_ci: { enabled: false }\n";
 
 /** A failed PR, ejected at `old`, whose new head `new-<n>` passed its checks. */
-/** Two lanes, the first `branchSha` refused for 10 minutes, and every call with its time. */
-const rateLimited = () => {
-  const run = Run.new(
-    new Fake((s) => {
-      s.addBranch("release");
-      s.config = Option.some(RELEASE);
-      s.addPr(1);
-      s.addPr(2);
-      s.retarget(2, "release");
-    }),
-  );
-  const state = { limitedAt: -1, calls: [] as Array<readonly [number, number, string]> };
-  run.onCall = (_, name) =>
-    Effect.map(now, (at) => {
-      state.calls.push([at, run.committed, name]);
-      if (name === "branchSha" && state.limitedAt < 0) {
-        state.limitedAt = at;
-        run.gh.state.rateLimitNext = Option.some(["branchSha", at + 10 * MIN]);
-      }
-    });
-  return [run, state] as const;
-};
-
-/** How many commits that scenario makes whole, played once as the tests are collected. */
-const RATE_CHUNK = 10;
-const rateCommits = await Effect.runPromise(
-  Effect.provide(
-    Effect.gen(function* () {
-      const [whole] = rateLimited();
-      yield* against(whole, Effect.andThen(whole.webhook(), whole.quiet()));
-      return whole.commits;
-    }),
-    TestClock.layer(),
-  ),
-);
 
 const failedWithNewHead = (s: Fake["state"], n: number) => {
   s.addPr(n);
@@ -185,28 +151,9 @@ describe("membership", () => {
     );
   });
 
-  // The tick committed, then wrote the limit apart: an eviction between them lost it. Each test
-  // cuts `RATE_CHUNK` of the scenario's commits, one at a time.
-  for (let from = 1; from <= rateCommits; from += RATE_CHUNK) {
-    const to = Math.min(rateCommits, from + RATE_CHUNK - 1);
-    it.effect(`aRateLimitIsCommittedWithTheTickThatMetIt: commits ${from} to ${to}`, () =>
-      Effect.gen(function* () {
-        for (let at = from; at <= to; at++) {
-          const [run, state] = rateLimited();
-          run.commitFault = at;
-          yield* against(run, Effect.andThen(run.webhook(), run.quiet()));
-          // Once a transaction committed after GitHub refused a call, none is made until it lifts.
-          const refused = state.calls.findIndex(([, , name]) => name === "branchSha");
-          if (refused < 0) continue;
-          const committed = state.calls[refused]?.[1] ?? 0;
-          const after = state.calls
-            .slice(refused + 1)
-            .filter(([t, c]) => c > committed && t < state.limitedAt + 10 * MIN);
-          expect(after, `commit ${at}`).toEqual([]);
-        }
-      }),
-    );
-  }
+  // The tick committed, then wrote the limit apart: an eviction between them lost it. Every fifth
+  // of the scenario's commits cut here; every one in the sweeps (`support/rateLimitCuts.ts`).
+  rateLimitCuts((at) => at % 5 === 1);
 
   // A `resume` run made by `resumeMerge` never noted its failure at the bound.
   it.effect("aResumeRunFromALostRunNotesItsFailureAtItsBound", () => {

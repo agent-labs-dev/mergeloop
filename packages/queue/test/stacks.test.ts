@@ -61,8 +61,9 @@ describe("a stack as one unit", () => {
     );
   });
 
-  // Rule 2: a stack whose labels GitHub refuses is left for the tick, and holds nothing else.
-  it.effect("aStackWhoseLabelGitHubRefusesHoldsNoOtherAndIsLabeledAtTheNextTick", () => {
+  // Rule 2: a stack whose layer's label GitHub refuses once is queued as decided, the label made
+  // again, and holds nothing else.
+  it.effect("aStackWhoseLabelGitHubRefusesOnceIsQueuedAsDecidedAndHoldsNoOther", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(3);
@@ -74,20 +75,17 @@ describe("a stack as one unit", () => {
       run,
       Effect.gen(function* () {
         yield* run.tick();
-        expect(run.merged()).toEqual([3]);
-        // Between the two ticks a person sees #2 labeled and #1 not: the stack is not queued.
-        expect(run.labels(1)).toEqual([]);
-        expect(run.labels(2)).toEqual([TRIGGER]);
-        expect(yield* run.lane()).toEqual([]);
+        // Queued as decided, the stack is first in its place.
+        expect(run.merged()).toEqual([1, 2]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect(run.merged()).toEqual([3, 1, 2]);
+        expect(run.merged()).toEqual([1, 2, 3]);
       }),
     );
   });
 
-  // A person takes the label off one layer of a waiting stack; GitHub refuses the next removal.
-  // The entry stays until every layer's label is off, so nothing reads it as a stack to label.
+  // A person takes the label off one layer of a waiting stack; GitHub refuses the other's removal
+  // once. The stack leaves in one commit; the removal is made again, and nothing labels it again.
   it.effect("aStackTakenOutWhoseRemovalGitHubRefusesIsNeverLabeledAgain", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -104,9 +102,6 @@ describe("a stack as one unit", () => {
         run.gh.state.failNext = ["removeLabel"];
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // Refused: #1 keeps the label, and the stack its place, as GitHub showed it.
-        expect(run.labels(1)).toEqual([TRIGGER]);
-        expect((yield* run.lane()).map(([n]) => n)).toEqual([10]);
         for (let i = 0; i < 3; i++) {
           yield* TestClock.adjust(MIN);
           yield* run.tick();
@@ -222,6 +217,9 @@ describe("a stack as one unit", () => {
     );
   });
 
+  // Differs from the Rust on purpose: a removal GitHub refuses once holds nothing. The stack
+  // GitHub would not merge is ejected in one commit, its removal made again, and it waits for a
+  // person to label it again; then its merge takes the failed label off every layer.
   it.effect("aMergeOfAStackTakesFailedOffEveryLayer", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -233,6 +231,12 @@ describe("a stack as one unit", () => {
     return against(
       run,
       Effect.gen(function* () {
+        yield* wake;
+        yield* run.quiet();
+        expect(run.merged()).toEqual([]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([FAILED]);
+        yield* TestClock.adjust(MIN);
+        run.gh.state.pr(2).labels = [FAILED, TRIGGER];
         yield* wake;
         yield* run.quiet();
         expect(run.merged()).toEqual([1, 2]);
@@ -268,7 +272,7 @@ describe("a stack as one unit", () => {
     );
   });
 
-  it.effect("aRetriedStackEjectionSeesALayerClosedMeanwhile", () => {
+  it.effect("aStackEjectionStandsThoughALayerIsClosedBeforeItsLabels", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [2]);
@@ -278,8 +282,8 @@ describe("a stack as one unit", () => {
     let closed = false;
     run.onCall = (_, name, args) =>
       Effect.sync(() => {
-        // The ejection's first write is refused, and #1 is closed before it is tried again: the
-        // stack leaves, and #2, the stack's only open layer now, joins again on its own.
+        // The ejection's first write is refused, and #1 is closed before it is made again: the
+        // ejection, recorded in its commit, stands for both layers.
         if (name === "addLabel" && args[2] === FAILED && !closed) {
           closed = true;
           run.gh.state.failNext.push("addLabel");
@@ -293,8 +297,11 @@ describe("a stack as one unit", () => {
         yield* wake;
         yield* run.quiet();
         expect(closed).toBe(true);
-        expect((yield* exits(run)).filter(([, o]) => o === "ejected")).toEqual([]);
-        for (const n of [1, 2]) expect(run.labels(n)).not.toContain(FAILED);
+        expect((yield* exits(run)).filter(([, o]) => o === "ejected")).toEqual([
+          [1, "ejected"],
+          [2, "ejected"],
+        ]);
+        expect(run.labels(2)).toEqual([FAILED]);
       }),
     );
   });
@@ -373,6 +380,12 @@ describe("a stack as one unit", () => {
     return against(
       run,
       Effect.gen(function* () {
+        yield* run.tick();
+        // Labeled as GitHub shows it: the layer the queue labeled once GitHub shows its label.
+        const first = Option.getOrThrow(yield* run.savedLane("main"));
+        expect(first.entries.map((e) => [e.number, e.layers, e.labeled])).toEqual([
+          [10, [1, 2], [2]],
+        ]);
         yield* run.tick();
         const lane = Option.getOrThrow(yield* run.savedLane("main"));
         expect(lane.entries.map((e) => [e.number, e.layers, e.labeled])).toEqual([

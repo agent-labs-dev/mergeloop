@@ -350,8 +350,26 @@ describe("QueueStore", () => {
         yield* store.record(pr, "enqueued", "added", T0);
       }
       const summary = Lane.emptyPrSummary;
-      yield* store.recordExit("main", 1, "merged", "s", Option.none(), summary, T0 + 1);
-      yield* store.recordExit("main", 2, "merged", "s", Option.none(), summary, T0 + 1);
+      yield* store.recordExit(
+        "main",
+        1,
+        "merged",
+        "s",
+        Option.none(),
+        summary,
+        T0 + 1,
+        yield* store.openEnqueue(1 as never),
+      );
+      yield* store.recordExit(
+        "main",
+        2,
+        "merged",
+        "s",
+        Option.none(),
+        summary,
+        T0 + 1,
+        yield* store.openEnqueue(2 as never),
+      );
       // #2 came back since, at the very time it left; #3 never left.
       yield* store.record(2, "enqueued", "again", T0 + 1);
       expect(yield* q.pruneStickyComments(T0 + 10)).toBe(1);

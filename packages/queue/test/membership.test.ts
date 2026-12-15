@@ -127,7 +127,7 @@ describe("membership", () => {
 
   // A re-queue whose label write GitHub refused held every trunk. It holds none: the PR is
   // skipped for the tick, and tried again at the next, for as long as GitHub refuses.
-  it.effect("aReQueueGitHubKeepsRefusingHoldsNoTrunk", () => {
+  it.effect("aReQueueGitHubKeepsRefusingJoinsNoLaneAndHoldsNoTrunk", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
@@ -149,9 +149,9 @@ describe("membership", () => {
         yield* retryMarker(1);
         yield* wake;
         yield* until(run, () => 60 * MIN);
-        expect(run.merged()).toEqual([2]);
+        // Never queued while GitHub shows no trigger on it, and no trunk is held.
+        expect([...run.merged()].sort()).toEqual([2]);
         expect(adds.length).toBeGreaterThan(3);
-        expect(run.labels(1)).toEqual([FAILED]);
       }),
     );
   });

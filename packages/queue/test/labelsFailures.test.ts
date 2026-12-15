@@ -321,3 +321,33 @@ describe("a write delivered", () => {
     });
   }
 });
+
+describe("a PR in a lane whose read does not add up", () => {
+  it.effect("keepsItsEntryAsItWasUntilAReadAddsUp", () => {
+    const run = Run.new(new Fake((s) => s.addPr(pr(1))));
+    let hold = true;
+    run.review = {
+      hold: () => (hold ? Effect.succeedSome({ kind: "reviewing" } as const) : Effect.succeedNone),
+    };
+    return Effect.provide(
+      Effect.gen(function* () {
+        const store = yield* RepoStore;
+        const inLane = Effect.map(store.loadLane("main"), (l) => l.entries.map((e) => e.number));
+        yield* run.tick();
+        expect(yield* inLane).toEqual([1]);
+        // Free to merge now; but every read of the PR miscounts its label events.
+        hold = false;
+        run.gh.state.miscounted.set(1, 1_000);
+        yield* run.tick();
+        yield* run.tick();
+        expect(yield* inLane).toEqual([1]);
+        expect(run.merged()).toEqual([]);
+        // Read right, it goes on.
+        run.gh.state.miscounted.delete(1);
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+      }),
+      run.layer,
+    );
+  });
+});

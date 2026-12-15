@@ -76,15 +76,6 @@ export interface JobRun {
   /** How many sandbox jobs it started: the next job's id. */
   readonly jobs: number;
   /**
-   * An ejection whose labels are being written, kept before the first: its reason and the heads
-   * judged. A step cut once the trigger label is off finds the PR without it, each layer with
-   * the failed label, and ends as this ejection. Gone with the run's next save.
-   */
-  readonly ejecting?: {
-    readonly reason: Job.EjectReasonEncoded;
-    readonly heads: ReadonlyArray<string>;
-  };
-  /**
    * How many times the job asked again after GitHub refused its merge for a required check that
    * read passed: `CHECK_REFUSALS` bounds them outright, whatever its heads do.
    */

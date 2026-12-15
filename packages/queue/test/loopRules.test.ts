@@ -52,12 +52,6 @@ describe("the loop's rules", () => {
       }),
     );
   });
-  it.effect("aRefusedLabelSaysWhatGitHubSaid", () =>
-    Effect.sync(() => {
-      const refused = new Loop.LabelsRefused({ reason: "DELETE: 502 Bad Gateway" });
-      expect(Loop.describe(refused)).toContain("502 Bad Gateway");
-    }),
-  );
   it.effect("aReadWhileAJobRunsWritesNothing", () => {
     const run = Run.new(new Fake(failedWithGreenHead));
     return against(
@@ -190,6 +184,8 @@ describe("the loop's rules", () => {
         yield* marked(1);
         yield* run.tick();
         expect(yield* run.kinds(1)).toContain("requeued");
+        // It joins once GitHub shows the trigger the re-queue put on: the next tick.
+        yield* run.tick();
         expect(run.merged()).toEqual([1]);
       }),
     );

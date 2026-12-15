@@ -43,10 +43,11 @@ export interface LoopBillingTyped {
  * The seam as it is, whose type says it cannot fail. A plan or count that cannot be read or made
  * fails the step with the loop's own `StoreError`, which its `LoopError` already holds and it
  * handles as a store failure: from `gate`, in the repo's read, the repo's tick fails and runs
- * again at the next poll, as the Rust's did; from `queued`, one trunk's step fails and the others
- * go on. Never a defect (it would escape the loop's per-trunk isolation), never an answer. Goes
- * when the loop's seam takes `typed`. Until the loop names its enqueues, each is counted under a
- * key of its own, as the Rust counted each call.
+ * again at the next poll, as the Rust's did; from `queued`, which the loop's outbox calls after
+ * the step that queued the PR commits, the delivery stops and the count is tried again at the next
+ * alarm. Never a defect (it would escape the loop's per-trunk isolation), never an answer. Goes
+ * when the loop's seam takes `typed`. Until then each count has a key of its own, so a count
+ * delivered again, after a restart cut its delivery short, counts twice.
  */
 const toLoop = (billing: QueueBillingShape, repo: RepoOfWorkspace): LoopBilling => {
   const asStoreFailure = <A>(e: Effect.Effect<A, BillingUnavailable>) =>

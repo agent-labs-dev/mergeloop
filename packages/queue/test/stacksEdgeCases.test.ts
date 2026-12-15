@@ -16,10 +16,9 @@ const exits = (run: Run) => Effect.map(run.exits(), (es) => es.map(([n, o]) => [
 
 // A stack's edge cases, each as what must hold; those marked as the Rust's are its ways, kept.
 describe("a stack's edge cases", () => {
-  // A waiting/restarted stack at the head of its lane whose labelLayers write is refused
-  // stays `Waiting` in `lane` via `read.left`, is omitted from `read.units`, and crashes `tickLane`
-  // with `QueueFailed("the lane's next entry is not on GitHub")`, rolling back the whole trunk!
-  it.effect("aWaitingStackWhoseLabelIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
+  // A waiting stack whose new layer's label GitHub refuses once is queued as decided; the trunk
+  // goes on, and every PR merges.
+  it.effect("aWaitingStackWhoseLabelIsRefusedOnceIsQueuedAsDecidedAndTheTrunkGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -27,7 +26,7 @@ describe("a stack's edge cases", () => {
         s.checksOn.set("pr-2-r1", new Map([["ci", "Pending"]]));
       }),
     );
-    // While Stack 10 runs, #3 is stacked on top -> job restarts -> entry 10 is now `Waiting`!
+    // While Stack 10 runs, #3 is stacked on top: the job restarts, and entry 10 waits.
     run.gh.andThen(() => {});
     run.gh.andThen((s) => {
       s.addPr(3);
@@ -43,24 +42,18 @@ describe("a stack's edge cases", () => {
       Effect.gen(function* () {
         yield* run.tick();
         expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
-        // Also queue PR #4 behind Stack 10; GitHub refuses addLabel on #3 once.
         run.gh.state.addPr(4);
         run.gh.state.failNext = ["addLabel"];
         yield* TestClock.adjust(MIN);
-        // The stack is left for the next tick; the trunk syncs, and #4 goes on.
-        expect(yield* run.tick()).toBe("job");
-        expect(run.merged()).toEqual([4]);
-        expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
-        yield* TestClock.adjust(MIN);
-        yield* run.tick();
-        expect(run.merged()).toEqual([4, 1, 2, 3]);
+        yield* run.drain();
+        expect([...run.merged()].sort()).toEqual([1, 2, 3, 4]);
       }),
     );
   });
 
-  // A waiting stack at the front of its lane has a layer unlabeled by a person; GitHub
-  // refuses removing trigger from the other layer -> crashes tickLane with QueueFailed and blocks PR #4!
-  it.effect("aWaitingStackWhoseRemovalIsRefusedIsSetAsideAndTheTrunkGoesOn", () => {
+  // A waiting stack has a layer unlabeled by a person, and GitHub refuses the other layer's removal
+  // once: the stack leaves in one commit, the removal is made again, and #4 merges.
+  it.effect("aWaitingStackWhoseRemovalIsRefusedOnceLeavesAndTheTrunkGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -70,20 +63,15 @@ describe("a stack's edge cases", () => {
     return against(
       run,
       Effect.gen(function* () {
-        // Tick 1 merges #1 and leaves Stack 10 Waiting at the front of `main`.
         yield* run.tick();
         expect(run.merged()).toEqual([1]);
         expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
-        // Person takes trigger off #3; GitHub refuses removeLabel(2, trigger); #4 also wants to merge.
         run.gh.state.pr(3).labels = [];
         run.gh.state.addPr(4);
         run.gh.state.failNext = ["removeLabel"];
         yield* TestClock.adjust(MIN);
         expect(yield* run.tick()).toBe("job");
         expect(run.merged()).toEqual([1, 4]);
-        expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
-        yield* TestClock.adjust(MIN);
-        yield* run.tick();
         expect(yield* run.lane()).toEqual([]);
         expect(run.labels(2)).toEqual([]);
         expect(run.gh.writes("addLabel")).toEqual([]);
@@ -91,26 +79,21 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // An `Active` stack whose run was deleted by `laneFailed` (within JOB_ERRORS_FOR) has
-  // a refused label write on the next tick -> `Lane.active` picks it, `us.find` returns undefined
-  // -> crashes `tickLane` with `QueueFailed`!
-  it.effect("anActiveStackWhoseRemovalIsRefusedIsSetAsideWithoutFailingItsTrunk", () => {
+  // An active stack whose run a failed step deleted has a layer unlabeled by a person; GitHub
+  // refuses the other layer's removal once: the stack leaves, the removal is made again.
+  it.effect("anActiveStackWhoseRemovalIsRefusedOnceLeavesWithoutFailingItsTrunk", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
-    run.gh.state.outage = 1; // fail the first pullRequest in laneStep -> laneFailed deletes run, keeps Active!
+    run.gh.state.outage = 1;
     return against(
       run,
       Effect.gen(function* () {
         const first = yield* run.tryTick();
         expect(Result.isFailure(first)).toBe(true);
         expect(yield* run.lane()).toEqual([[10, "Active"]]);
-        // Before next tick, person removes trigger from #2 and GitHub refuses removeLabel(1, trigger):
         run.gh.state.pr(2).labels = [];
         run.gh.state.failNext = ["removeLabel"];
         yield* TestClock.adjust(MIN);
         expect(Result.isSuccess(yield* run.tryTick())).toBe(true);
-        expect(yield* run.lane()).toEqual([[10, "Active"]]);
-        yield* TestClock.adjust(MIN);
-        yield* run.tick();
         expect(yield* run.lane()).toEqual([]);
         expect(run.labels(1)).toEqual([]);
       }),
@@ -193,9 +176,9 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // Fork stack `eject` in `syncLane` does not catch `LabelsRefused` -> fails the whole
-  // trunk and blocks PR #3 on `main`!
-  it.effect("aForkStackWhoseEjectionIsRefusedHoldsNoOtherPr", () => {
+  // A fork stack's ejection is recorded in its commit, whatever its label writes meet, and holds no
+  // other PR.
+  it.effect("aForkStackWhoseLabelIsRefusedOnceIsEjectedAndHoldsNoOtherPr", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(3);
@@ -211,10 +194,10 @@ describe("a stack's edge cases", () => {
         expect(run.merged()).toEqual([3]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect(yield* exits(run)).toEqual([
-          [3, "merged"],
+        expect([...(yield* exits(run))].sort()).toEqual([
           [1, "ejected"],
           [2, "ejected"],
+          [3, "merged"],
         ]);
       }),
     );
@@ -292,6 +275,9 @@ describe("a stack's edge cases", () => {
         // Author fixes #1 and pushes a green commit (leaving #2 at old head with FAILED):
         run.gh.state.push(1, "pr-1-v2");
         run.gh.state.checksOn.set("pr-1-v2", new Map([["ci", "Passed"]]));
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        // It joins once GitHub shows the trigger the re-queue put on: the next tick.
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2]);
@@ -383,14 +369,19 @@ describe("a stack's edge cases", () => {
         s.trunk = "merge-2";
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // #2 got merged + cleaned up; #1 was NOT given a bogus merged exit and queued next tick.
-        expect(yield* exits(run)).toEqual([[2, "merged"]]);
+        // #2 got merged + cleaned up; #1 was NOT given a bogus merged exit: its stack enqueue
+        // ends, not merged with it, and it is queued as its own next tick.
+        expect(yield* exits(run)).toEqual([
+          [2, "merged"],
+          [1, "dequeued"],
+        ]);
         expect(run.labels(2)).toEqual([]);
         expect(run.labels(1)).toEqual([TRIGGER]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(yield* exits(run)).toEqual([
           [2, "merged"],
+          [1, "dequeued"],
           [1, "merged"],
         ]);
       }),
@@ -452,9 +443,9 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // As the Rust's: a stack half labeled, then the label off the layer a person labeled, is
-  // labeled again whole, its entry never having saved which layers were labeled.
-  it.effect("aHalfLabeledStackWhoseFirstLabelComesOffIsLabeledAgain", () => {
+  // A stack whose layer's label GitHub refuses once is queued as decided: the label is made again,
+  // and the stack merges whole.
+  it.effect("aStackWhoseLayerLabelIsRefusedOnceIsQueuedAsDecided", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2, 3], [3])));
     let adds = 0;
     run.onCall = (_, name) =>
@@ -465,17 +456,8 @@ describe("a stack's edge cases", () => {
       run,
       Effect.gen(function* () {
         yield* run.tick();
-        // #1 got TRIGGER, #2 failed, #3 still has TRIGGER; stack not in lane.
-        expect(run.labels(1)).toEqual([TRIGGER]);
-        expect(run.labels(2)).toEqual([]);
-        expect(run.labels(3)).toEqual([TRIGGER]);
-        expect(yield* run.lane()).toEqual([]);
-        // Person removes TRIGGER from #3 (the only PR they labeled):
-        run.gh.state.pr(3).labels = [];
-        yield* TestClock.adjust(MIN);
-        yield* run.tick();
-        // As the Rust's: #1 still had TRIGGER with queued = [], so stack is re-labeled and merged!
         expect(run.merged()).toEqual([1, 2, 3]);
+        for (const n of [1, 2, 3]) expect(run.labels(n)).toEqual([]);
       }),
     );
   });
@@ -570,9 +552,9 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // As the Rust's: a layer unstacked while it keeps its label leaves the stack's entry as
-  // dequeued after it joined on its own, so its merge records no merged exit.
-  it.effect("anUnstackedLayerKeepingItsLabelMergesWithNoMergedExit", () => {
+  // A layer unstacked while it keeps its label ends its stack enqueue, dequeued, and joins on its
+  // own as another enqueue, whose merge records its merged exit. The Rust recorded none.
+  it.effect("anUnstackedLayerKeepingItsLabelEndsItsStackEnqueueAndMergesAsItsOwn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -585,20 +567,20 @@ describe("a stack's edge cases", () => {
       Effect.gen(function* () {
         yield* run.tick();
         const s = run.gh.state;
-        // Unstack #2 into a standalone PR into main, keeping TRIGGER:
         s.stacks.set(10, [1]);
         s.pr(2).stack = Option.none();
         s.pr(2).baseRefName = "main";
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // Now un-draft both and drain!
         s.pr(1).isDraft = false;
         s.pr(2).isDraft = false;
         yield* TestClock.adjust(MIN);
         yield* run.drain();
         expect(run.merged().sort()).toEqual([1, 2]);
-        // As the Rust's: #2's `merged` exit was suppressed by `hasLeft(2) === true`!
-        expect((yield* exits(run)).filter(([n]) => n === 2)).toEqual([[2, "dequeued"]]);
+        expect((yield* exits(run)).filter(([n]) => n === 2)).toEqual([
+          [2, "dequeued"],
+          [2, "merged"],
+        ]);
       }),
     );
   });
@@ -645,8 +627,9 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // As the Rust's: a fork layer stacked on a queued stack leaves twice in its history.
-  it.effect("aForkLayerAddedToAQueuedStackHasTwoExits", () => {
+  // A fork layer stacked on a queued stack leaves once, ejected: the Rust's records a second exit
+  // as the stack's entry leaves, which held no enqueue of it.
+  it.effect("aForkLayerAddedToAQueuedStackLeavesOnce", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
@@ -666,10 +649,7 @@ describe("a stack's edge cases", () => {
         s.stacks.get(10)?.push(3);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect((yield* exits(run)).filter(([n]) => n === 3)).toEqual([
-          [3, "ejected"],
-          [3, "dequeued"],
-        ]);
+        expect((yield* exits(run)).filter(([n]) => n === 3)).toEqual([[3, "ejected"]]);
       }),
     );
   });

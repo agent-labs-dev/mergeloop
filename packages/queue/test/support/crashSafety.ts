@@ -10,9 +10,8 @@
 // was lost; nothing else may repeat. The fake fails on a label created twice, a merge asked again
 // while pending, and a second status comment; and on a merge of a merged PR even after an eviction,
 // as the loop asks whether its merge landed before it asks for it again.
-import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
-import { Loop } from "@mergeloop/queue";
+import { Loop, Queue, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -20,7 +19,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./FakeGitHub.ts";
-import { ENQUEUED, type Env, type Fault, onHold, Run, seed } from "./Run.ts";
+import { type Env, type Fault, onHold, Run, seed } from "./Run.ts";
 
 interface Scenario {
   readonly name: string;
@@ -39,29 +38,7 @@ interface Scenario {
    * each compared in order, but not with each other: an eviction moves when the outbox delivers.
    */
   readonly apart?: boolean;
-  /**
-   * A known gap, as the Rust's: an eviction between a step's label writes and its commit leaves
-   * what the Rust's crash there leaves. A cut with `write` among the calls GitHub took since the
-   * last commit may end as one of `ends` makes of the whole run, which differ from it in the gap's
-   * named difference alone; every other cut ends as the whole run.
-   */
-  readonly gap?: Gap;
 }
-
-/**
- * A known gap: a cut in its `window` may end differently from the whole run, as `ends` makes the
- * whole run end, or as the whole run once `forgive` takes the gap's named difference out of the
- * cut; and in nothing else.
- */
-interface Gap {
-  readonly window: (cut: Run) => boolean;
-  readonly ends?: (whole: Ended) => ReadonlyArray<Ended>;
-  readonly forgive?: (cut: Ended) => Ended;
-}
-
-/** The window of a gap opened by `write`, a call GitHub took since the cut's last commit. */
-const took = (write: ReadonlyArray<unknown>) => (cut: Run) =>
-  cut.repeatable.includes(JSON.stringify(write));
 
 /** What a play leaves, and GitHub's write log. */
 interface Ended {
@@ -70,233 +47,6 @@ interface Ended {
 }
 
 const PRIORITY = "mergeloop:priority";
-const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
-
-/**
- * An ejection's labels written, its commit cut: the replay reads the PRs `prs` as a person's
- * removal. They leave cancelled, with the comment that says so, and the step's own records (its
- * check listings, the exits' heads) are not written. A stack's layers still labeled lose the label
- * to the cancel, as they would have to the ejection. All else is the whole run's.
- */
-export const ejectedReadAsCancelled = (prs: ReadonlyArray<number>): Gap => ({
-  window: took(["removeLabel", prs[0], TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Ejected");
-    const of = (n: unknown) => prs.includes(n as number);
-    return [
-      {
-        outcome: {
-          ...o,
-          comments: o.comments.map(([n, b]) => [n, of(n) && said(b) ? LEFT : b] as const),
-          statusComments: o.statusComments.map((c) =>
-            of(c.pr) && said(c.body) ? { ...c, body: LEFT } : c,
-          ),
-          events: o.events
-            .filter(([n, k]) => !(of(n) && k === "checks-read"))
-            .map(([n, k, m]) =>
-              of(n) && k === "ejected"
-                ? ([n, "cancelled", "the label was removed"] as const)
-                : ([n, k, m] as const),
-            ),
-          exits: o.exits.map(([n, k, t]) => [n, of(n) ? "cancelled" : k, t] as const),
-          exitHeads: o.exitHeads.map(([n, h]) => [n, of(n) ? undefined : h] as const),
-        },
-        log: log.map((e) =>
-          e[0] === "stickyComment" && of(e[1]) && said(e[2])
-            ? [e[0], e[1], LEFT, ...e.slice(3)]
-            : e,
-        ),
-      },
-    ];
-  },
-});
-
-/**
- * A fork stack's labels written, the tick's commit cut: its layers carry `failed`, neither the
- * trigger, and no exit, event or comment says why; nothing reads them again. The Rust's crash
- * between its labels and its exits leaves the same. All else is the whole run's.
- */
-const forkStackUnsaid: Gap = {
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) =>
-      typeof b === "string" && b.startsWith("Stacks with a PR from a fork");
-    const of = (n: unknown) => n === 1 || n === 2;
-    return [
-      {
-        outcome: {
-          ...o,
-          comments: o.comments.filter(([n, b]) => !(of(n) && said(b))),
-          statusComments: o.statusComments.filter((c) => !(of(c.pr) && said(c.body))),
-          events: o.events.filter(([n, k]) => !(of(n) && k === "ejected")),
-          exits: o.exits.filter(([n]) => !of(n)),
-          exitHeads: o.exitHeads.filter(([n]) => !of(n)),
-        },
-        log: log.filter((e) => !(e[0] === "stickyComment" && of(e[1]) && said(e[2]))),
-      },
-    ];
-  },
-};
-
-/**
- * A fork PR's drop in a sync, its trigger label off, the tick's commit cut: the replay reads it
- * no longer labeled, so it is out with no event or comment of why; its priority label came off
- * first. The Rust's crash there leaves the drop recorded, and
- * nothing said either. All else is the whole run's.
- */
-const forkDropUnsaid = (kind: string, pin?: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
-      statusComments: o.statusComments.filter((c) => !(c.pr === 1 && said(c.body))),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      // The drop's clearing of its pin is lost with its commit: the row stays, and counts for
-      // nothing, the timeline showing the label off.
-      marks:
-        pin === undefined
-          ? o.marks
-          : [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-              a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-            ),
-    };
-    const unsaid = log.filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])));
-    return [{ outcome, log: unsaid }];
-  },
-});
-
-/**
- * A queued fork's drop in a sync, its trigger label off, the tick's commit cut: the replay reads
- * the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`): it leaves the
- * queue with the comment that says so, the drop's own record lost, and its pin's row kept, which
- * counts for nothing, the timeline showing the label off. The Rust's crash there leaves the drop
- * recorded, and the same comment.
- */
-const syncDropReadAsLeft = (kind: string, pin: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
-      statusComments: o.statusComments.map((c) =>
-        c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
-      ),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      marks: [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-        a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-      ),
-    };
-    const left = log.map((e) =>
-      e[0] === "stickyComment" && e[1] === 1 && said(e[2]) ? [e[0], e[1], LEFT, ...e.slice(3)] : e,
-    );
-    return [{ outcome, log: left }];
-  },
-});
-
-/**
- * A fork PR's drop for a push while its job ran, its trigger label off, the step's commit cut:
- * the replay reads the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`).
- * It leaves cancelled, with the comment that says so. The Rust's crash there leaves the same, and
- * the drop recorded before it.
- */
-const pushedReadAsCancelled: Gap = {
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
-      statusComments: o.statusComments.map((c) =>
-        c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
-      ),
-      events: o.events
-        .filter(([n, k]) => !(n === 1 && k === "pushed"))
-        .map(([n, k, m]) =>
-          n === 1 && k === "dequeued"
-            ? ([n, "cancelled", "the label was removed"] as const)
-            : ([n, k, m] as const),
-        ),
-      exits: o.exits.map(([n, k, t]) => [n, n === 1 ? "cancelled" : k, t] as const),
-    };
-    const left = log.map((e) =>
-      e[0] === "stickyComment" && e[1] === 1 && said(e[2]) ? [e[0], e[1], LEFT, ...e.slice(3)] : e,
-    );
-    return [{ outcome, log: left }];
-  },
-};
-
-/**
- * A stack merge that landed its first layer and was refused the next, cut right after: the
- * replay reads the stack anew, the landed layer as left, so the open layer leaves and joins the
- * queue again, where the run not cut sees the merge through with `resume_merge` and keeps the
- * layer's place. Both are the Rust's. The named difference: #2's exit as dequeued, its events
- * dequeued and enqueued, and its comment that it joined again.
- */
-const prefixReplayedAsLeft: Gap = {
-  window: (cut) => cut.evictedAfter === "merge",
-  forgive: ({ outcome: o, log }) => {
-    // The first match of `is` at or after `from`, taken out.
-    const drop = <T>(xs: ReadonlyArray<T>, is: (x: T) => boolean, from = 0): Array<T> => {
-      const i = xs.findIndex((x, j) => j >= from && is(x));
-      return i < 0 ? [...xs] : xs.filter((_, j) => j !== i);
-    };
-    const joined = (n: unknown, b: unknown) => n === 2 && b === ENQUEUED;
-    const left = o.events.findIndex(([n, k]) => n === 2 && k === "dequeued");
-    const events = drop(
-      drop(o.events, ([n, k]) => n === 2 && k === "dequeued"),
-      ([n, k]) => n === 2 && k === "enqueued",
-      left,
-    );
-    const first = o.comments.findIndex(([n, b]) => joined(n, b));
-    const comments = drop(o.comments, ([n, b]) => joined(n, b), first + 1);
-    const exit = o.exits.findIndex(([n, k]) => n === 2 && k === "dequeued");
-    const said = log.findIndex((e) => e[0] === "stickyComment" && joined(e[1], e[2]));
-    return {
-      outcome: {
-        ...o,
-        comments,
-        events,
-        exits: o.exits.filter((_, i) => i !== exit),
-        exitHeads: o.exitHeads.filter((_, i) => i !== exit),
-      },
-      log: drop(log, (e) => e[0] === "stickyComment" && joined(e[1], e[2]), said + 1),
-    };
-  },
-};
-
-/**
- * A re-queue's trigger label on, the tick's commit cut: the next tick reads #1 queued, as the
- * Rust's after a crash there, with no event or comment of why, so its next comment is the first;
- * and, cut before the failed label came off, that label comes off with the merge's clean-up.
- */
-const requeuedUnsaid: Gap = {
-  window: took(["addLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("CI on the new head");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === "requeued")),
-    };
-    // The status comment is then first made by the PR's next comment, with no id to edit yet.
-    let posted = false;
-    const unsaid = log
-      .filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])))
-      .map((e) => {
-        if (e[0] !== "stickyComment" || e[1] !== 1 || posted) return e;
-        posted = true;
-        return [e[0], e[1], e[2], Option.none()];
-      });
-    const first = unsaid.findIndex((e) => e[0] === "removeLabel" && e[1] === 1 && e[2] === FAILED);
-    return [
-      { outcome, log: unsaid },
-      { outcome, log: unsaid.filter((_, i) => i !== first) },
-    ];
-  },
-};
 
 export const MIN = 60_000;
 
@@ -371,7 +121,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         }),
       ),
     check: (run) => Effect.sync(() => expect(run.labels(1)).toEqual([FAILED])),
-    gap: ejectedReadAsCancelled([1]),
   },
   {
     name: "aLabelRemovedWhileTheRebaseRunsCancelsTheJob",
@@ -434,7 +183,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.merged()).toEqual([1]);
         expect(run.gh.writes("addLabel")).toEqual([[1, TRIGGER]]);
       }),
-    gap: requeuedUnsaid,
   },
   {
     name: "aRunLostWhileItsMergeIsPendingSeesItThrough",
@@ -495,7 +243,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.labels(1)).toEqual([FAILED]);
         expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
       }),
-    gap: ejectedReadAsCancelled([1]),
   },
   {
     name: "aMergedPrsLabelsGitHubRefusesOnceComeOffAtTheNextPoll",
@@ -560,7 +307,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
           expect(mark).toEqual(Option.some(`pr-${n}-r1`));
         }
       }),
-    gap: ejectedReadAsCancelled([1, 2]),
   },
   {
     name: "aStackWithAStaleFailedLabelIsLabeledAndMerged",
@@ -662,7 +408,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
           [2, "ejected"],
         ]);
       }),
-    gap: forkStackUnsaid,
   },
   {
     name: "aForkPrPinnedByALateWebhookMerges",
@@ -693,7 +438,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["pushed"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("pushed", "pr-1-v0"),
   },
   {
     name: "aForkPrWhoseWebhookNeverComesLeavesWhenItsWaitRunsOut",
@@ -707,7 +451,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aForkPrPushedToWhileQueuedIsDropped",
@@ -726,7 +469,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.labels(1)).toEqual([]);
         expect(run.merged()).toEqual([]);
       }),
-    gap: pushedReadAsCancelled,
   },
   {
     name: "aForkPrWhoseCheckFailsIsEjected",
@@ -739,7 +481,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
       }),
     seed: pinnedAt("pr-1-v0"),
     check: (run) => Effect.sync(() => expect(run.labels(1)).toEqual([FAILED])),
-    gap: ejectedReadAsCancelled([1]),
   },
   {
     name: "aWaitingForkPushedToIsDroppedInTheSync",
@@ -757,7 +498,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["enqueued", "held", "pushed", "dequeued"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: syncDropReadAsLeft("pushed", "pr-1-v0"),
   },
   {
     name: "aForkCarryingThePriorityLabelIsDropped",
@@ -774,7 +514,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aLayerJoinsAndLeavesAStandingStack",
@@ -844,7 +583,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
           [2, "merged"],
         ]);
       }),
-    gap: prefixReplayedAsLeft,
   },
   {
     name: "twoTrunksAtOnce",
@@ -986,8 +724,7 @@ export const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, c
 export type Played = Effect.Success<ReturnType<typeof play>>;
 
 /**
- * `cut` against `whole`: the same, but for the calls its evictions let repeat; or, cut in a known
- * gap's window, the same but for the gap's named difference.
+ * `cut` against `whole`: the same, but for the calls its evictions let repeat.
  */
 export const same = (scenario: Scenario, cut: Played, whole: Played, what: string) => {
   const repeatable = cut.run.repeatable;
@@ -1014,16 +751,6 @@ export const same = (scenario: Scenario, cut: Played, whole: Played, what: strin
   } else {
     const ended: Ended = { outcome: { ...cut.outcome, comments }, log };
     const wholly: Ended = { outcome: whole.outcome, log: wholeLog };
-    const gap = scenario.gap;
-    if (gap !== undefined && !isDeepStrictEqual(ended, wholly) && gap.window(cut.run)) {
-      if (gap.forgive !== undefined) {
-        expect(gap.forgive(ended), `${what}, in the gap`).toEqual(wholly);
-        return;
-      }
-      const ways = gap.ends?.(wholly) ?? [];
-      if (ways.some((way) => isDeepStrictEqual(ended, way))) return;
-      expect(ended, `${what}, in the gap`).toEqual(ways[0]);
-    }
     expect(ended.outcome, what).toEqual(wholly.outcome);
     expect(ended.log, what).toEqual(wholly.log);
   }
@@ -1117,3 +844,49 @@ export const sweep = async (part: number, parts: number) => {
     }
   });
 };
+
+/**
+ * A webhook while a step waits on GitHub is not lost: the first scenario, with a webhook at every
+ * `every`th call. The wakeup it sets outlives the step's commit, and runs; the run ends as a run
+ * without it.
+ */
+export const webhookWhileWaiting = (every: number) =>
+  Effect.gen(function* () {
+    const [scenario] = scenarios;
+    if (scenario === undefined) throw new Error("no scenario");
+    const whole = yield* play(scenario);
+    let tried = 0;
+    let exercised = 0;
+    for (let at = 1; at <= whole.run.calls; at += every) {
+      tried += 1;
+      const run = scenario.make();
+      let woke = false;
+      const played = yield* Effect.provide(
+        Effect.gen(function* () {
+          const queue = yield* Queue;
+          const q = yield* QueueStore;
+          let pending = false;
+          run.onCall = (n) =>
+            n === at
+              ? Effect.gen(function* () {
+                  yield* queue.wake;
+                  pending = (yield* q.wakeups).some((w) => w.key === WAKE);
+                  woke = true;
+                })
+              : Effect.void;
+          yield* run.drain();
+          if (woke) expect(pending, `call ${at}`).toBe(true);
+          expect(
+            (yield* q.wakeups).some((w) => w.key === WAKE),
+            `call ${at}`,
+          ).toBe(false);
+          return yield* outcome(run);
+        }),
+        run.layer,
+      );
+      // A webhook can end a wait sooner, so the run makes fewer calls: a late one never comes.
+      if (woke) exercised += 1;
+      expect(played, `call ${at}`).toEqual(whole.outcome);
+    }
+    expect(exercised).toBeGreaterThan(tried / 2);
+  });

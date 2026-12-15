@@ -92,8 +92,9 @@ describe("the loop's edge cases", () => {
     );
   });
 
-  // a retried ejection after a sandbox result reads the PR again.
-  it.effect("aRetriedEjectionAfterARebaseSeesThePrMergedMeanwhile", () => {
+  // An ejection is recorded in its one commit; a PR merged outside before its failed label went on
+  // gets none: a merged PR carries none of the queue's labels.
+  it.effect("anEjectionWhoseLabelMeetsAnOutsideMergePutsNoFailedLabelOnIt", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -120,44 +121,33 @@ describe("the loop's edge cases", () => {
         yield* run.quiet();
         expect(merged).toBe(true);
         expect(run.labels(1)).not.toContain(FAILED);
-        expect(yield* ejected(run)).toEqual([]);
-        expect(run.commentsOn(1).some((c) => c.startsWith("Ejected"))).toBe(false);
+        expect((yield* ejected(run)).map(([n]) => n)).toEqual([1]);
       }),
     );
   });
 
-  it.effect("aRetriedEjectionAtTheJobErrorBoundSeesThePrTakenOut", () => {
+  // At the job's error bound in an outage of GitHub's, the ejection is recorded in its one commit,
+  // which needs nothing of GitHub; its labels wait for GitHub, and every read shows them as decided.
+  it.effect("anEjectionAtTheJobErrorBoundInAnOutageIsRecordedOnce", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
         s.outage = Number.MAX_SAFE_INTEGER;
       }),
     );
-    let refused = false;
-    run.onCall = (_, name) =>
-      Effect.sync(() => {
-        if (name === "addLabel" && !refused) {
-          refused = true;
-          const s = run.gh.state;
-          s.failNext.push("addLabel");
-          s.outage = 0;
-          s.pr(1).labels = [];
-          s.pr(1).state = "CLOSED";
-        }
-      });
     return against(
       run,
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 35 * MIN);
-        expect(refused).toBe(true);
-        expect(run.labels(1)).toEqual([]);
-        expect(yield* ejected(run)).toEqual([]);
+        expect((yield* ejected(run)).map(([n]) => n)).toEqual([1]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 
-  it.effect("aRetriedEjectionOfARejectedMergeSeesThePrClosed", () => {
+  it.effect("aRejectedMergesEjectionIsRecordedOnceThoughThePrIsClosedBeforeItsLabels", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -181,14 +171,14 @@ describe("the loop's edge cases", () => {
         yield* wake;
         yield* run.quiet();
         expect(closed).toBe(true);
-        expect(run.labels(1)).toEqual([]);
-        expect(yield* ejected(run)).toEqual([]);
+        expect((yield* ejected(run)).map(([n]) => n)).toEqual([1]);
       }),
     );
   });
 
-  // a merged PR carries no failed label.
-  it.effect("aMergeAfterAHalfWrittenEjectionTakesTheFailedLabelOff", () => {
+  // A rejected merge ejects the PR in one commit, whatever its label writes meet: GitHub refusing
+  // the trigger's removal once only delays it.
+  it.effect("aRejectedMergeIsEjectedWhateverItsLabelWritesMeet", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -201,11 +191,10 @@ describe("the loop's edge cases", () => {
       Effect.gen(function* () {
         yield* wake;
         yield* run.quiet();
-        // Asked again after the rejection, as the Rust's job run again asks: it merges.
-        expect(run.gh.writes("merge")).toHaveLength(2);
-        expect(run.merged()).toEqual([1]);
-        expect(run.labels(1)).toEqual([]);
-        expect(yield* run.exits()).toEqual([[1, "merged", "PR 1"]]);
+        expect(run.gh.writes("merge")).toHaveLength(1);
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
       }),
     );
   });
@@ -415,7 +404,9 @@ describe("the loop's known gaps", () => {
 // A known gap: a rejected merge whose ejection labels GitHub refuses runs into the pending-merge
 // bound, and its job starts over, half an hour on; the Rust ran it again at the next tick.
 describe("a rejected merge whose labels are refused", () => {
-  it.effect("aRejectedMergeWhoseLabelsAreRefusedStartsOverAtThePendingBound", () => {
+  // A rejected merge whose trigger removal GitHub refuses for half an hour is ejected once; it stays
+  // out of the queue as decided meanwhile, and the removal is made once GitHub takes it.
+  it.effect("aRejectedMergeWhoseRemovalIsRefusedAWhileIsEjectedOnceAndStaysOut", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -432,17 +423,18 @@ describe("a rejected merge whose labels are refused", () => {
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 40 * MIN);
-        expect(run.rebase.started.length).toBeGreaterThanOrEqual(2);
-        expect(run.gh.writes("merge").length).toBeGreaterThanOrEqual(2);
-        expect(run.merged()).toEqual([1]);
-        expect(run.labels(1)).toEqual([]);
+        expect(run.rebase.started).toHaveLength(1);
+        expect(run.merged()).toEqual([]);
+        expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 });
 
 describe("the loop's edge cases, more", () => {
-  it.effect("aMergeRejectedWhoseLabelsAreRefusedHoldsItsLane", () => {
+  it.effect("aMergeRejectedWhoseRemovalIsRefusedIsEjectedOnceAndTheLaneIsFree", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -457,15 +449,18 @@ describe("the loop's edge cases, more", () => {
         yield* until(run, 100 * MIN);
         const kinds = yield* run.kinds(1);
         expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
-        expect(kinds).not.toContain("parked");
+        expect(kinds.filter((k) => k === "ejected")).toHaveLength(1);
         expect(run.rebase.started).toHaveLength(1);
-        expect(run.gh.writes("merge").length).toBeGreaterThan(90);
+        expect(run.gh.writes("merge")).toHaveLength(1);
         expect(run.labels(1)).toEqual([TRIGGER, FAILED]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 
-  it.effect("aPrRetargetedWhileItsLabelsAreRefusedMovesToItsNewLane", () => {
+  // Ejected once, its trigger's removal refused, then retargeted: the PR stays out of the queue as
+  // decided until a person changes its labels; it joins no lane.
+  it.effect("aPrEjectedThenRetargetedWhileItsRemovalIsRefusedJoinsNoLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addBranch("release");
@@ -488,13 +483,13 @@ describe("the loop's edge cases, more", () => {
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 35 * MIN);
-        expect(yield* run.kinds(1)).toContain("restarted");
-        expect(yield* run.laneInto("release")).toEqual(Option.some([1]));
+        expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
+        expect(yield* run.laneInto("release")).toEqual(Option.none());
       }),
     );
   });
 
-  it.effect("aJobErrorEjectionWhoseLabelsAreRefusedHoldsItsLane", () => {
+  it.effect("aJobErrorEjectionWhoseRemovalIsRefusedIsRecordedOnce", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -513,13 +508,14 @@ describe("the loop's edge cases, more", () => {
         yield* until(run, 100 * MIN);
         const kinds = yield* run.kinds(1);
         expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
+        expect(kinds.filter((k) => k === "ejected")).toHaveLength(1);
         expect(run.labels(1)).toEqual([TRIGGER, FAILED]);
-        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 
-  it.effect("aChecksEjectionOnALaggingPrWhoseLabelsAreRefusedHoldsItsLane", () => {
+  it.effect("aChecksEjectionOnALaggingPrWhoseRemovalIsRefusedIsRecordedOnce", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -537,14 +533,17 @@ describe("the loop's edge cases, more", () => {
         yield* until(run, 70 * MIN);
         const kinds = yield* run.kinds(1);
         expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
+        expect(kinds.filter((k) => k === "ejected")).toHaveLength(1);
         expect(run.rebase.started).toHaveLength(1);
         expect(run.labels(1)).toEqual([TRIGGER, FAILED]);
-        expect(yield* run.lane()).toEqual([[1, "Active"]]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 
-  it.effect("aReQueueWhoseFailedLabelStaysIsQueuedWithIt", () => {
+  // A re-queue whose failed label GitHub will not take off is queued, as decided, and merges; the
+  // removal is tried a bounded number of times.
+  it.effect("aReQueueWhoseFailedLabelStaysIsQueuedAsDecided", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -560,7 +559,9 @@ describe("the loop's edge cases, more", () => {
         yield* wake;
         yield* until(run, 15 * MIN);
         expect(run.merged()).toEqual([1]);
-        expect(run.gh.writes("removeLabel").filter(([, l]) => l === FAILED)).toHaveLength(1);
+        const tries = run.gh.writes("removeLabel").filter(([, l]) => l === FAILED).length;
+        expect(tries).toBeGreaterThanOrEqual(1);
+        expect(tries).toBeLessThanOrEqual(10);
       }),
     );
   });
@@ -651,7 +652,9 @@ describe("the loop's edge cases, more", () => {
     );
   });
 
-  it.effect("aReQueueRefusedIsTriedOnceAPoll", () => {
+  // A re-queue's label GitHub refuses once is made again by the outbox, with its backoff: the
+  // re-queue itself is decided once.
+  it.effect("aReQueueRefusedOnceIsDecidedOnceAndWrittenAgain", () => {
     const run = Run.new(
       new Fake((s) => {
         for (let n = 1; n <= 21; n++) {
@@ -661,11 +664,11 @@ describe("the loop's edge cases, more", () => {
         }
       }),
     );
-    const times: Array<number> = [];
+    let refused = false;
     run.onCall = (_, name, args) =>
-      Effect.map(now, (at) => {
-        if (name === "addLabel" && args[1] === 1) {
-          times.push(at);
+      Effect.sync(() => {
+        if (name === "addLabel" && args[1] === 1 && !refused) {
+          refused = true;
           run.gh.state.failNext.push("addLabel");
         }
       });
@@ -676,13 +679,16 @@ describe("the loop's edge cases, more", () => {
         for (let n = 1; n <= 21; n++) yield* seed(store.setLabelHead(n, MARK, "old"));
         yield* wake;
         yield* until(run, 3 * MIN);
-        expect(times.length).toBeGreaterThanOrEqual(3);
-        expect((times[1] ?? 0) - (times[0] ?? 0)).toBeGreaterThanOrEqual(MIN);
+        expect(refused).toBe(true);
+        expect((yield* run.kinds(1)).filter((k) => k === "requeued")).toEqual(["requeued"]);
+        expect(run.gh.writes("addLabel").filter(([n]) => n === 1).length).toBeGreaterThanOrEqual(1);
       }),
     );
   });
 
-  it.effect("anEjectionRetriedAfterAnOutsideMergeSaysMergedOutside", () => {
+  // The ejection was decided before the outside merge: its record stands, and the merged PR gets no
+  // failed label.
+  it.effect("anEjectionBeforeAnOutsideMergeStandsAndPutsNoFailedLabel", () => {
     const run = Run.new(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
@@ -707,7 +713,8 @@ describe("the loop's edge cases, more", () => {
         yield* wake;
         yield* run.quiet();
         expect(run.labels(1)).not.toContain(FAILED);
-        expect(yield* run.kinds(1)).toContain("merged-outside");
+        expect(yield* run.kinds(1)).toContain("ejected");
+        expect(yield* run.kinds(1)).not.toContain("merged-outside");
       }),
     );
   });

@@ -9,8 +9,8 @@
 // - GitHub's rate limit is the repo's: `rate_limit_until` in meta, written in the transaction of
 //   what hit it, a step's or a delivery's. Until then nothing runs, nothing is delivered, and the
 //   alarm is no sooner.
-// - Nothing waits on the outbox: a PR's membership labels are written by the step that decides
-//   them, before it commits, as the Rust writes them before it saves.
+// - Nothing waits on the outbox: a PR's labels, comments and billing count go out after the
+//   commit that decided them, and every step reads GitHub as decided (`Labels.ts`).
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import { asDecided, LabelReads, Reads } from "./Labels.ts";
 import {
   LABEL_QUIET,
   type LoopEnv,
@@ -45,7 +46,7 @@ import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
-import { Pending } from "./Step.ts";
+import { Pending, SetAside } from "./Step.ts";
 
 /** The wakeup that has the outbox delivered when a write's next try comes. */
 export const OUTBOX = "outbox";
@@ -185,6 +186,15 @@ export class Queue extends Context.Service<
         const context = Context.add(base, GitHub, counted as unknown as GitHub["Service"]);
         const provide = <A, E>(self: Effect.Effect<A, E, QueueEnv>) =>
           Effect.provideContext(self, context);
+        // The steps read GitHub as the queue decided it: its own label writes the outbox has not
+        // made, or GitHub does not show yet, applied (`Labels.ts`). The outbox writes to GitHub.
+        const reads = new Reads();
+        const decided = yield* asDecided(counted as unknown as GitHub["Service"], reads);
+        const steps = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+          self.pipe(
+            Effect.provideService(GitHub, decided),
+            Effect.provideService(LabelReads, reads),
+          );
 
         const rateLimitedUntil = metaNumber(META.rateLimitUntil);
         const failure = (key: string) => (error: unknown) => new StepFailed({ key, error });
@@ -228,7 +238,7 @@ export class Queue extends Context.Service<
               : Option.none<string>();
 
             if (due.key === TICK) {
-              const ran = yield* Effect.result(tickStep(repo, consumed, seq, now));
+              const ran = yield* Effect.result(steps(tickStep(repo, consumed, seq, now)));
               if (Result.isSuccess(ran)) {
                 // A trunk's limit committed with the tick: nothing is delivered under it.
                 yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
@@ -238,7 +248,7 @@ export class Queue extends Context.Service<
                 }
                 return Option.some<StepReport>({ key: due.key, result: "idle" });
               }
-              const failed = new Pending(`${due.key}@${seq}`, now);
+              const failed = new Pending(`${due.key}@${seq}`, now, reads);
               failed.setMeta(META.steps, String(seq + 1));
               // The tick began, failed or not: a webhook's tick keeps its gap from it.
               failed.setMeta(META.tickAt, String(now));
@@ -253,30 +263,68 @@ export class Queue extends Context.Service<
               return yield* new StepFailed({ key: due.key, error: ran.failure });
             }
 
-            const p = new Pending(`${due.key}@${seq}`, now);
-            p.setMeta(META.steps, String(seq + 1));
-            // What it reads of the results, it takes their wakeup for only if no result came since.
-            if (due.key === RESULTS) {
-              const generation = yield* metaNumber(META.results).pipe(
-                Effect.mapError(failure(due.key)),
-              );
-              p.consumeOnlyAt(META.results, generation);
-            }
-            const ran: Effect.Effect<StepResult, LoopError, LoopEnv> = Option.isSome(lane)
-              ? laneStep(repo, lane.value, p)
-              : due.key === WAKE || due.key === RESULTS
-                ? wakeStep(p, due.key === WAKE)
-                : Effect.succeed("idle" as const);
-            const outcome = yield* Effect.result(ran);
+            /**
+             * The step, run with a fresh `Pending`; with `refused`, again without the PRs a check
+             * of its commit set aside, which come back `WAKE_RETRY` on, as they were.
+             */
+            const attempt = (refused?: SetAside) =>
+              Effect.gen(function* () {
+                const p = new Pending(`${due.key}@${seq}`, now, reads, new Set(refused?.prs ?? []));
+                p.setMeta(META.steps, String(seq + 1));
+                if (refused !== undefined) {
+                  p.setAsideFor(refused);
+                  p.arm(due.key, now + WAKE_RETRY);
+                }
+                // What it reads of the results, it takes their wakeup for only if no result came
+                // since.
+                if (due.key === RESULTS) {
+                  const generation = yield* metaNumber(META.results).pipe(
+                    Effect.mapError(failure(due.key)),
+                  );
+                  p.consumeOnlyAt(META.results, generation);
+                }
+                const ran: Effect.Effect<StepResult, LoopError, LoopEnv> = steps(
+                  Option.isSome(lane)
+                    ? laneStep(repo, lane.value, p)
+                    : due.key === WAKE || due.key === RESULTS
+                      ? wakeStep(p, due.key === WAKE)
+                      : Effect.succeed("idle" as const),
+                );
+                return [p, yield* Effect.result(ran)] as const;
+              });
+            let [p, outcome] = yield* attempt();
             if (Result.isSuccess(outcome)) {
-              yield* p.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
-              yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
-              return Option.some<StepReport>({ key: due.key, result: outcome.success });
+              let committed = yield* Effect.result(p.commit(Option.some(consumed)));
+              // Done again while its commit sets more PRs aside, each time without all of them.
+              let refused: SetAside | undefined;
+              while (Result.isFailure(committed) && committed.failure._tag === "SetAside") {
+                const more = committed.failure;
+                if (more.prs.every((n) => refused?.prs.includes(n) === true)) break;
+                refused = SetAside.joined(refused, more);
+                [p, outcome] = yield* attempt(refused);
+                if (Result.isFailure(outcome)) break;
+                committed = yield* Effect.result(p.commit(Option.some(consumed)));
+              }
+              if (Result.isSuccess(outcome)) {
+                if (Result.isFailure(committed)) {
+                  // A commit refused, by its checks or by the store, is the step's to run again,
+                  // `WAKE_RETRY` on: never at once, as one refused for good would run each alarm.
+                  const failed = new Pending(`${due.key}@${seq}`, now, reads);
+                  failed.setMeta(META.steps, String(seq + 1));
+                  failed.arm(due.key, now + WAKE_RETRY);
+                  yield* failed
+                    .commit(Option.some(consumed))
+                    .pipe(Effect.mapError(failure(due.key)));
+                  return yield* new StepFailed({ key: due.key, error: committed.failure });
+                }
+                yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
+                return Option.some<StepReport>({ key: due.key, result: outcome.success });
+              }
             }
             const error = outcome.failure;
             // A step that failed commits only where it goes next, as the Rust's tick that failed
             // waits for the next.
-            const failed = new Pending(`${due.key}@${seq}`, now);
+            const failed = new Pending(`${due.key}@${seq}`, now, reads);
             failed.setMeta(META.steps, String(seq + 1));
             if (error._tag === "GitHubRateLimited") {
               // The wakeup stays due, for when the limit lifts, which commits with the failure.

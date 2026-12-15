@@ -372,7 +372,7 @@ describe("mutants", () => {
     );
   });
 
-  it.effect("aReQueueDecidedForAHeadThatMovedWaitsForTheNewHeadsChecks", () => {
+  it.effect("aReQueueDecidedBeforeAPushStandsAndTheJobJudgesItsOwnHead", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -402,8 +402,10 @@ describe("mutants", () => {
           500,
         );
         expect(pushed).toBe(true);
-        expect(yield* run.kinds(1)).not.toContain("requeued");
-        expect(run.labels(1)).toEqual([FAILED]);
+        // Queued again as decided on the head whose checks passed; the job then judges what it
+        // merges by its own rebased head's checks.
+        expect((yield* run.kinds(1)).filter((k) => k === "requeued")).toEqual(["requeued"]);
+        expect(run.merged()).toEqual([1]);
       }),
     );
   });

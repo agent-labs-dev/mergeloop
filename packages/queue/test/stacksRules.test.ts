@@ -80,7 +80,9 @@ describe("a stack's rules", () => {
       Effect.gen(function* () {
         const p = new Pending("read", 0);
         yield* Loop.readRepo(REPO, p, true);
-        expect(run.labels(1)).toEqual([TRIGGER]);
+        expect(p.labelWrites.map((o) => `${o.pr} ${o.change} ${o.label}`)).toEqual([
+          `1 remove ${FAILED}`,
+        ]);
       }),
     );
   });
@@ -101,9 +103,9 @@ describe("a stack's rules", () => {
     );
   });
 
-  // labeling puts the trigger on every layer before any loses `failed`: stopped between the
-  // two, the stack is wholly labeled, and the next tick finishes it.
-  it.effect("aLabelingStoppedBeforeTheFailedLabelsComeOffLeavesEveryLayerLabeled", () => {
+  // labeling a stack queues it as decided: a stale `failed` GitHub refuses to take off once is
+  // taken off again, and the stack merges.
+  it.effect("aLabelingWhoseFailedLabelRemovalIsRefusedOnceIsMadeAgain", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [2]);
@@ -123,11 +125,10 @@ describe("a stack's rules", () => {
       Effect.gen(function* () {
         yield* run.tick();
         expect(refused).toBe(true);
-        for (const n of [1, 2]) expect(run.labels(n)).toContain(TRIGGER);
-        expect(yield* run.lane()).toEqual([]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2]);
+        for (const n of [1, 2]) expect(run.labels(n)).toEqual([]);
       }),
     );
   });
@@ -368,8 +369,8 @@ describe("a stack's rules", () => {
     );
   });
 
-  // A queued stack whose fork-layer ejection GitHub refuses keeps its place for the next tick.
-  it.effect("aQueuedStackWhoseForkLayerEjectionIsRefusedKeepsItsEntry", () => {
+  // A queued stack a fork layer joins is ejected in one commit, whatever its label writes meet.
+  it.effect("aQueuedStackWhoseForkLayerEjectionIsRefusedOnceIsEjectedInOneCommit", () => {
     const run = Run.new(new Fake(held));
     return against(
       run,
@@ -379,16 +380,12 @@ describe("a stack's rules", () => {
         run.gh.state.failNext = ["addLabel"];
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect((yield* run.lane()).map(([n]) => n)).toEqual([10]);
-        expect(yield* exits(run)).toEqual([]);
-        yield* TestClock.adjust(MIN);
-        yield* run.tick();
-        // #3 leaves twice, as the Rust's does.
+        expect(yield* run.lane()).toEqual([]);
+        // #3, never queued, leaves once, ejected: the stack's entry that left held only #1 and #2.
         expect(yield* exits(run)).toEqual([
           [1, "ejected"],
           [2, "ejected"],
           [3, "ejected"],
-          [3, "dequeued"],
         ]);
       }),
     );

@@ -76,6 +76,28 @@ describe("a fork PR merges only at a head a maintainer queued", () => {
     );
   });
 
+  // A fork pushed while queued is dropped in one commit with its pin: its old head is no pin
+  // to come back to, and only a maintainer's labelling queues it again.
+  it.effect("aForkDroppedForAPushLosesItsPinInTheSameCommit", () => {
+    const run = webhooks(Run.new(new Fake(fork)));
+    run.gh.state.checks.set("ci", "Pending");
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* until(run, MIN);
+        const store = yield* RepoStore;
+        expect(Option.map(yield* store.labelling(1, TRIGGER), (l) => l.head)).toEqual(
+          Option.some("pr-1-v0"),
+        );
+        push(run, "pr-1-v1");
+        yield* until(run, 3 * MIN);
+        expect(yield* run.kinds(1)).toContain("dequeued");
+        expect(yield* store.labelling(1, TRIGGER)).toEqual(Option.none());
+      }),
+    );
+  });
+
   // Rust: the poll waits for the webhook; it joins once the webhook comes.
   it.effect("aPollBeforeTheWebhookWaitsForIt", () => {
     const run = webhooks(Run.new(new Fake(fork)));
@@ -633,9 +655,9 @@ describe("a fork PR's rules", () => {
     );
   });
 
-  // The fork ejection in a sync: a refusal sets the fork aside for the tick, and the trunk goes
-  // on; the next tick ejects it. The Rust failed the tick.
-  it.effect("aForkEjectionGitHubRefusesSetsTheForkAsideAndTheTrunkGoesOn", () => {
+  // The fork ejection in a sync is recorded in its commit; GitHub refusing its label once only
+  // delays the label, and the trunk goes on. The Rust failed the tick.
+  it.effect("aForkEjectionGitHubRefusesOnceIsRecordedAndTheTrunkGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         fork(s);
@@ -653,7 +675,6 @@ describe("a fork PR's rules", () => {
       run,
       Effect.gen(function* () {
         expect(yield* run.tick()).toBe("job");
-        expect(run.labels(1)).toEqual([TRIGGER]);
         yield* run.drain();
         expect(run.merged()).toEqual([2]);
         expect(run.labels(1)).toEqual([FAILED]);
@@ -662,8 +683,8 @@ describe("a fork PR's rules", () => {
     );
   });
 
-  // The same for a drop: GitHub refusing its label sets the fork aside, the trunk goes on.
-  it.effect("aDropGitHubRefusesSetsTheForkAsideAndTheTrunkGoesOn", () => {
+  // The same for a drop: GitHub refusing its label once only delays it; the trunk goes on.
+  it.effect("aDropGitHubRefusesOnceIsRecordedAndTheTrunkGoesOn", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -679,7 +700,6 @@ describe("a fork PR's rules", () => {
         yield* TestClock.adjust(PIN_WAIT);
         run.gh.state.failingLabelRemovals = 1;
         yield* run.tick();
-        expect(run.labels(1)).toEqual([TRIGGER]);
         yield* run.drain();
         expect(run.merged()).toEqual([2]);
         expect(yield* run.kinds(1)).toContain("unpinned");

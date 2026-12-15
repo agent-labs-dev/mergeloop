@@ -472,6 +472,10 @@ describe("a healthy fork is not ejected by what nobody did", () => {
         run.gh.state.laggingTimelines.set(1, [[], 10_000]);
         yield* until(run, 10 * SEC + PIN_WAIT + 2 * MIN);
         expect(yield* run.kinds(1)).toContain("unpinned");
+        // Its label write, and the comment behind it, wait for a read that does not lag behind
+        // one the queue made: they go once the timeline catches up.
+        run.gh.state.laggingTimelines.delete(1);
+        yield* until(run, 10 * SEC + PIN_WAIT + 30 * MIN);
         expect(run.lastComment()).toContain("GitHub has not yet shown the labelling");
         expect(run.merged()).toEqual([]);
       }),

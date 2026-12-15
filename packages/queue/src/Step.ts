@@ -5,10 +5,17 @@
 // Object's input gate requires. Reads of what the step itself wrote go through here, so it sees
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
-import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import {
+  type Baseline,
+  type JobRecord,
+  QueueStore,
+  RepoStore,
+  type StoreError,
+} from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { Reads } from "./Labels.ts";
 import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
 import { Analytics } from "./Seams.ts";
@@ -29,6 +36,8 @@ type Logged =
       readonly head: Option.Option<string>;
       readonly summary: Lane.PrSummary;
       readonly reason: Option.Option<string>;
+      /** Whether it ends the PR's enqueue, the one open as it commits: not for one never queued. */
+      readonly ends: boolean;
     };
 
 type JobWrite =
@@ -44,6 +53,31 @@ const encodeLane = Schema.encodeSync(Lane.Lane);
 /** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
 export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
+
+/**
+ * A commit refused for what its step decided of `prs`: a check of the commit (`check`) found it
+ * wrong. The step is done again without them (`Pending.aside`): they stay as they were this time,
+ * their events say why, and every other PR goes on. Only a step that fails so again fails.
+ */
+export class SetAside extends Schema.TaggedError<SetAside>()("SetAside", {
+  prs: Schema.Array(Schema.Number),
+  check: Schema.String,
+}) {
+  override get message(): string {
+    return `${this.prs.map((n) => `#${n}`).join(", ")} set aside: ${this.check}`;
+  }
+  /** `more` after `before`: every PR either named, and each check. */
+  static joined(before: SetAside | undefined, more: SetAside): SetAside {
+    if (before === undefined) return more;
+    return new SetAside({
+      prs: [...new Set([...before.prs, ...more.prs])],
+      check: `${before.check}; ${more.check}`,
+    });
+  }
+}
+
+/** How much longer than the steps' own records a PR's count of label events is kept. */
+export const LABEL_COUNTS_LONGER = 29 * 24 * 60 * 60 * 1000;
 
 export class Pending {
   private readonly lanes = new Map<string, Lane.Lane | null>();
@@ -72,11 +106,28 @@ export class Pending {
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
   private pruneBefore: Option.Option<number> = Option.none();
 
+  /** Each label write's baseline, by the write: where its PR's history stood when it was decided. */
+  private readonly baselines = new Map<Op, Baseline | undefined>();
+
   constructor(
     /** What the effect keys of its events start with: the same for a replay of the step. */
     readonly key: string,
     readonly now: number,
+    /** What the step's reads showed of each PR's label history: where its label writes stand. */
+    readonly reads: Reads = new Reads(),
+    /**
+     * The PRs a check set aside (`SetAside`): the step decides nothing of them, and each lane
+     * entry holding one stays as it was (`Loop.withheld`).
+     */
+    readonly aside: ReadonlySet<number> = new Set(),
   ) {}
+
+  /** This step is `refused`'s again, without its PRs: each one's events say which check. */
+  setAsideFor(refused: SetAside): void {
+    for (const n of refused.prs) {
+      this.record(n as PrNumber, "set-aside", `left as it was this time: ${refused.check}`);
+    }
+  }
 
   // Reads, through what the step wrote.
 
@@ -200,6 +251,16 @@ export class Pending {
   record(pr: PrNumber, event: string, message: string): void {
     this.log.push({ kind: "event", pr, event, message });
   }
+  /** The PRs whose merge GitHub has yet to confirm: each leaves its lane, its enqueue open. */
+  private readonly unsettled = new Set<PrNumber>();
+  /** PR `pr` leaves its lane merged, unconfirmed: the tick ends its enqueue once GitHub says. */
+  settling(pr: PrNumber): void {
+    this.unsettled.add(pr);
+  }
+  /** Whether the step recorded an exit of PR `pr`. */
+  ended(pr: PrNumber): boolean {
+    return this.log.some((l) => l.kind === "exit" && l.pr === pr);
+  }
   /** The exit itself; its event is `record`ed before it, as the Rust's `exit` logs it. */
   exit(exit: Omit<Extract<Logged, { kind: "exit" }>, "kind">): void {
     this.log.push({ kind: "exit", ...exit });
@@ -214,6 +275,19 @@ export class Pending {
   /** A GitHub write no step reads back, to make once this commits, after its PR's earlier ones. */
   write(op: Op): void {
     this.ops.push(op);
+  }
+  /**
+   * A label of `pr` to put on or take off once the step has committed (`Outbox.ts`), decided from
+   * the step's last read of it: its baseline.
+   */
+  label(pr: PrNumber, change: "add" | "remove", label: string): void {
+    const op: Op = { op: "label", pr, change, label };
+    this.ops.push(op);
+    this.baselines.set(op, this.reads.baseline(pr));
+  }
+  /** The label writes this step queued, in order: what its own later reads are shown. */
+  get labelWrites(): ReadonlyArray<Extract<Op, { op: "label" }>> {
+    return this.ops.filter((o): o is Extract<Op, { op: "label" }> => o.op === "label");
   }
   /** The queue waits for fork PR `pr`'s pin from `since`, unless it waits already. */
   startForkWait(pr: PrNumber, since: number): void {
@@ -279,17 +353,19 @@ export class Pending {
   absorb(other: Pending): void {
     for (const [trunk, lane] of other.lanes) this.lanes.set(trunk, lane);
     for (const [trunk, run] of other.runs) this.runs.set(trunk, run);
-    this.log.push(...other.log);
-    this.labelHeads.push(...other.labelHeads);
-    this.ops.push(...other.ops);
-    this.merges.push(...other.merges);
-    this.waits.push(...other.waits);
+    for (const x of other.log) this.log.push(x);
+    for (const x of other.labelHeads) this.labelHeads.push(x);
+    for (const x of other.ops) this.ops.push(x);
+    for (const [op, after] of other.baselines) this.baselines.set(op, after);
+    for (const n of other.unsettled) this.unsettled.add(n);
+    for (const x of other.merges) this.merges.push(x);
+    for (const x of other.waits) this.waits.push(x);
     this.limit = Math.max(this.limit, other.limit);
-    this.arms.push(...other.arms);
-    this.jobs.push(...other.jobs);
-    this.failing.push(...other.failing);
-    this.spends.push(...other.spends);
-    this.metas.push(...other.metas);
+    for (const x of other.arms) this.arms.push(x);
+    for (const x of other.jobs) this.jobs.push(x);
+    for (const x of other.failing) this.failing.push(x);
+    for (const x of other.spends) this.spends.push(x);
+    for (const x of other.metas) this.metas.push(x);
     const later = (a: Option.Option<number>, b: Option.Option<number>) =>
       Option.isNone(b)
         ? a
@@ -305,12 +381,80 @@ export class Pending {
   }
 
   /**
+   * Every ending is whole, checked as the step commits, once its exits and lanes are written: a
+   * PR of a lane it writes is in no other entry of any lane; a PR whose enqueue the step ended is
+   * in no lane's entry; and each PR it took out of a lane (`before`, its lanes as they were) has
+   * no enqueue left open. Any otherwise sets aside the PRs it names (`SetAside`): nothing of the
+   * step is stored, and it is done again without them.
+   */
+  private wholeEndings(
+    before: ReadonlyMap<string, Lane.Lane>,
+  ): Effect.Effect<void, StoreError | SetAside, RepoStore> {
+    const log = this.log;
+    const unsettled = this.unsettled;
+    return Effect.gen(function* () {
+      if (before.size === 0 && !log.some((l) => l.kind === "exit")) return;
+      const store = yield* RepoStore;
+      const lanes = yield* store.lanes;
+      const held = new Set(lanes.flatMap((l) => l.lane.entries.flatMap((e) => Lane.prs(e))));
+      const wrong: Array<readonly [PrNumber, string]> = [];
+      // A PR is in one entry of one lane: no lane this step writes holds one another entry holds.
+      const holders = new Map<PrNumber, Array<string>>();
+      for (const l of lanes) {
+        for (const e of l.lane.entries) {
+          for (const n of Lane.prs(e)) {
+            holders.set(n, [...(holders.get(n) ?? []), `${l.trunk}:${e.number}`]);
+          }
+        }
+      }
+      for (const l of lanes.filter((l) => before.has(l.trunk))) {
+        for (const n of l.lane.entries.flatMap((e) => Lane.prs(e))) {
+          const of = holders.get(n) ?? [];
+          if (of.length > 1) {
+            wrong.push([n, `#${n} in ${of.join(" and ")}: a PR is in one entry of one lane`]);
+          }
+        }
+      }
+      for (const [i, l] of log.entries()) {
+        // A PR may join again in the step that ended it, as a layer gone from its stack: then
+        // the entry it is in is of its new enqueue.
+        const again = log.some(
+          (o, j) => j > i && o.kind === "event" && o.pr === l.pr && o.event === "enqueued",
+        );
+        if (l.kind === "exit" && l.ends && held.has(l.pr) && !again) {
+          wrong.push([
+            l.pr,
+            `#${l.pr} ${l.outcome}, and still in a lane: an ending left its entry`,
+          ]);
+        }
+      }
+      for (const [trunk, lane] of before) {
+        for (const n of lane.entries.flatMap((e) => Lane.prs(e))) {
+          if (held.has(n) || unsettled.has(n) || Option.isNone(yield* store.openEnqueue(n))) {
+            continue;
+          }
+          wrong.push([
+            n,
+            `#${n} out of the ${trunk} lane with no exit: an entry left without its end`,
+          ]);
+        }
+      }
+      if (wrong.length > 0) {
+        return yield* new SetAside({
+          prs: [...new Set(wrong.map(([n]) => n))],
+          check: [...new Set(wrong.map(([, why]) => why))].join("; "),
+        });
+      }
+    });
+  }
+
+  /**
    * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
    * `consumed`, then tells analytics.
    */
   commit(
     consumed: Option.Option<readonly [string, number]>,
-  ): Effect.Effect<void, StoreError, RepoStore | QueueStore | Analytics> {
+  ): Effect.Effect<void, StoreError | SetAside, RepoStore | QueueStore | Analytics> {
     const self = this;
     return Effect.gen(function* () {
       const store = yield* RepoStore;
@@ -323,10 +467,43 @@ export class Pending {
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
           });
           if (Option.isSome(consumed) && unchanged) yield* q.consume(...consumed.value);
+          // The events first: an enqueue's `enqueued` event, which its exit will name, before any
+          // exit of the step names the enqueue it ends.
+          let i = 0;
+          for (const l of self.log) {
+            if (l.kind === "event") {
+              yield* store.record(l.pr, l.event, l.message, self.now, `${self.key}:${i++}`);
+            } else {
+              // An exit that ends an enqueue names its open one. With none open, its last has its
+              // exit already: a second sets the PR aside (`recordExit` refuses one too). A PR with
+              // no enqueue at all (a lane kept from before enqueues were recorded) names none.
+              const open = l.ends ? yield* store.openEnqueue(l.pr) : Option.none<number>();
+              const named = l.ends && Option.isNone(open) ? yield* store.lastEnqueue(l.pr) : open;
+              if (l.ends && Option.isNone(open) && Option.isSome(named)) {
+                return yield* new SetAside({
+                  prs: [l.pr],
+                  check: `#${l.pr} ${l.outcome}: a second exit of the enqueue it ends`,
+                });
+              }
+              yield* store.recordExit(
+                l.trunk,
+                l.pr,
+                l.outcome,
+                l.detail,
+                l.head,
+                l.summary,
+                self.now,
+                named,
+              );
+            }
+          }
+          const before = new Map<string, Lane.Lane>();
+          for (const [trunk] of self.lanes) before.set(trunk, yield* store.loadLane(trunk));
           for (const [trunk, lane] of self.lanes) {
             if (lane === null) yield* store.deleteLane(trunk);
             else yield* store.saveLane(trunk, lane);
           }
+          yield* self.wholeEndings(before);
           for (const [trunk, run] of self.runs) {
             if (run === null) yield* q.deleteRun(trunk);
             else yield* q.saveRun(trunk, run);
@@ -344,31 +521,49 @@ export class Pending {
                 break;
             }
           }
-          let i = 0;
-          for (const l of self.log) {
-            if (l.kind === "event") {
-              yield* store.record(l.pr, l.event, l.message, self.now, `${self.key}:${i++}`);
-            } else {
-              yield* store.recordExit(
-                l.trunk,
-                l.pr,
-                l.outcome,
-                l.detail,
-                l.head,
-                l.summary,
-                self.now,
-              );
-            }
-          }
           for (const [pr, label, head] of self.labelHeads) {
             yield* Option.match(head, {
               onNone: () => store.clearLabelHead(pr, label),
               onSome: ([sha, at]) => store.setLabelHead(pr, label, sha, Option.getOrUndefined(at)),
             });
           }
-          // A status comment shows its last write only: one GitHub refused gives way to the next.
-          for (const op of self.ops) {
-            yield* q.enqueue({ pr: op.pr, op, replaces: "comment" }, self.now);
+          // The billing counts after the GitHub writes: nothing waits on them.
+          const ordered = [
+            ...self.ops.filter((o) => o.op !== "billing"),
+            ...self.ops.filter((o) => o.op === "billing"),
+          ];
+          const known = yield* q.labelReads([
+            ...new Set(
+              self.labelWrites
+                .filter((op) => self.baselines.get(op) === undefined)
+                .map((o) => o.pr),
+            ),
+          ]);
+          for (const op of ordered) {
+            switch (op.op) {
+              // A status comment shows its last write only: one GitHub refused gives way to the next.
+              case "comment":
+                yield* q.enqueue({ pr: op.pr, op, replaces: "comment" }, self.now);
+                break;
+              // A label write is the step's decision, placed by the read it was decided from; one
+              // decided with no read of its PR in this step, by the queue's last read of it. With
+              // neither, the step decides no write of that PR: it is set aside.
+              case "label": {
+                const after = self.baselines.get(op) ?? known.get(op.pr);
+                if (after === undefined) {
+                  return yield* new SetAside({
+                    prs: [op.pr],
+                    check: `#${op.pr}'s label write has no count of its label history to stand on`,
+                  });
+                }
+                yield* q.enqueue({ pr: op.pr, op, label: { decided: self.now, after } }, self.now);
+                break;
+              }
+              // A count of an enqueue this commit made.
+              case "billing":
+                yield* q.enqueue({ pr: op.pr, op }, self.now);
+                break;
+            }
           }
           for (const w of self.waits) {
             if (w.kind === "start") yield* q.startForkWait(w.pr, w.since);
@@ -390,6 +585,10 @@ export class Pending {
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);
+            yield* q.pruneLabelWrites(self.pruneBefore.value);
+            // A PR's count of label events goes once no read has seen it for a month: every PR the
+            // queue holds or decides of is read each tick.
+            yield* q.pruneLabelReads(self.pruneBefore.value - LABEL_COUNTS_LONGER);
           }
           if (Option.isSome(self.stickyBefore))
             yield* q.pruneStickyComments(self.stickyBefore.value);

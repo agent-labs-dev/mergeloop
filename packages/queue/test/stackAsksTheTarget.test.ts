@@ -55,10 +55,13 @@ describe("a stack whose layers' branches have no rules of their own", () => {
             for (const n of layers) {
               yield* seed(store.setLabelHead(n, `retry-checks:${FAILED}`, `pr-${n}-v0`));
             }
-            yield* Loop.readRepo(REPO, new Pending("requeue", 0), true);
+            const p = new Pending("requeue", 0);
+            yield* Loop.readRepo(REPO, p, true);
+            // Queued again: its labels decided, to be written once the step commits.
+            const decided = p.labelWrites.map((o) => `${o.pr} ${o.change} ${o.label}`);
             for (const n of layers) {
-              expect(run.labels(n)).toContain(TRIGGER);
-              expect(run.labels(n)).not.toContain(FAILED);
+              expect(decided).toContain(`${n} add ${TRIGGER}`);
+              expect(decided).toContain(`${n} remove ${FAILED}`);
             }
           } else {
             yield* run.settle();

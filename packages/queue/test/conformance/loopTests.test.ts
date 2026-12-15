@@ -3,13 +3,15 @@
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
 import { Hold, Job, Lane } from "@mergeloop/core";
-import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
+import { GitHub } from "@mergeloop/github";
+import { Loop, Outbox, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
+import { asDecided, Reads } from "../../src/Labels.ts";
 import { test } from "../support/conformance.ts";
 import { FAILED, Fake, type State, TRIGGER } from "../support/FakeGitHub.ts";
 import { debugState, onHold, REPO, Run, seed } from "../support/Run.ts";
@@ -560,6 +562,7 @@ describe("loop_tests", () => {
         yield* run.tick();
         expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
         // The author pushes and queues it again, and the new head is still without `sift`.
+        yield* TestClock.adjust(Duration.seconds(5));
         run.gh.state.push(1, "pr-1-v9");
         run.gh.state.pr(1).labels = [TRIGGER];
         renamedSift(run, false);
@@ -853,10 +856,25 @@ describe("loop_tests", () => {
         });
         for (const n of [1, 2]) yield* seed(store.record(n, "enqueued", "added to the queue", 0));
         yield* seed(store.record(1, "merged", "merge-1", 1));
-        yield* seed(store.recordExit("main", 1, "merged", "merge-1", Option.none(), summary(1), 1));
+        yield* seed(
+          Effect.flatMap(store.openEnqueue(1), (joined) =>
+            store.recordExit("main", 1, "merged", "merge-1", Option.none(), summary(1), 1, joined),
+          ),
+        );
         yield* seed(store.record(2, "merged-outside", "merge-2", 1));
         yield* seed(
-          store.recordExit("main", 2, "merged-outside", "merge-2", Option.none(), summary(2), 1),
+          Effect.flatMap(store.openEnqueue(2), (joined) =>
+            store.recordExit(
+              "main",
+              2,
+              "merged-outside",
+              "merge-2",
+              Option.none(),
+              summary(2),
+              1,
+              joined,
+            ),
+          ),
         );
         const [synced] = Lane.sync(Lane.emptyLane, [candidate(1), candidate(2)]);
         yield* seed(
@@ -936,8 +954,14 @@ describe("loop_tests", () => {
         expect(Result.isFailure(yield* run.tryTick())).toBe(true);
         yield* TestClock.adjust(1000);
         expect(yield* run.tick()).toBe("job");
-        expect(yield* run.kinds(1)).toEqual(["enqueued", "ejected"]);
-        expect(run.labels(1)).toEqual([FAILED]);
+        // GitHub is out: the ejection's comments are dropped, its labels wait for GitHub, and it is
+        // out of the queue meanwhile.
+        expect((yield* run.kinds(1)).filter((k) => k !== "write-dropped")).toEqual([
+          "enqueued",
+          "ejected",
+        ]);
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        expect(yield* run.lane()).toEqual([]);
       }),
   );
 
@@ -1527,7 +1551,9 @@ describe("loop_tests", () => {
             if (oldHead !== undefined) {
               yield* seed((yield* RepoStore).setLabelHead(1, `retry-checks:${FAILED}`, oldHead));
             }
-            // Queued again, it joins on this tick, as the Rust's read did.
+            // Queued again, it joins once GitHub shows its trigger: the next tick. The Rust's read
+            // took it in on the tick that labeled it.
+            yield* run.tick();
             yield* run.tick();
             // The tick then runs its job, which waits for `heavy` until it is ejected again.
             const kinds = yield* run.kinds(1);
@@ -1603,10 +1629,10 @@ describe("loop_tests", () => {
     (run) =>
       Effect.gen(function* () {
         yield* run.tick();
-        // Labeled again, now in a stack with a PR from a fork: ejected before it joins.
+        // Labeled again a minute on, now in a stack with a PR from a fork: ejected before it joins.
+        yield* TestClock.adjust(MIN);
         run.gh.state.addStack(10, [1, 2], [1]);
         run.gh.state.pr(2).isCrossRepository = true;
-        yield* TestClock.adjust(MIN);
         yield* run.tick();
         const of1 = (yield* run.exits()).filter(([n]) => n === 1).map(([, o]) => o);
         expect(of1).toEqual(["ejected", "ejected"]);
@@ -1797,7 +1823,12 @@ describe("loop_tests", () => {
         expect(run.labels(1)).toContain(TRIGGER);
         expect(run.labels(1)).not.toContain(FAILED);
         expect(run.labels(2)).not.toContain(FAILED);
-        expect(read.units[0]?.layers.every((pr) => pr.labels.includes(TRIGGER))).toBe(true);
+        // The read the labels were decided from shows the layers as GitHub did: a layer is read as
+        // labeled only once GitHub shows it.
+        expect(read.units[0]?.layers.map((pr) => pr.labels.includes(TRIGGER))).toEqual([
+          false,
+          true,
+        ]);
 
         // A lane saved before the queue kept which layers were labeled reads as no removal.
         for (const [saved, leaves] of [
@@ -2219,12 +2250,18 @@ function withWebhooks(run: Run): Run {
   return run;
 }
 
-/** Rust's `read_repo` as a tick makes it, committed: what it read. */
+/** Rust's `read_repo` as a tick makes it, committed, and its label writes made: what it read. */
+/** A tick's read of the repo, through the label view as every step reads, committed and delivered. */
 function readRepoNow() {
   return Effect.gen(function* () {
-    const p = new Pending("read", yield* now);
-    const read = Option.getOrThrow(yield* Loop.readRepo(REPO, p, true));
+    const reads = new Reads();
+    const view = yield* asDecided(yield* GitHub, reads);
+    const p = new Pending("read", yield* now, reads);
+    const read = Option.getOrThrow(
+      yield* Loop.readRepo(REPO, p, true).pipe(Effect.provideService(GitHub, view)),
+    );
     yield* p.commit(Option.none());
+    yield* Outbox.deliver(REPO, { left: 1_000 });
     return read;
   });
 }

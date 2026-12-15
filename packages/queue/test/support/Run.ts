@@ -1,7 +1,7 @@
 // The driver: the Rust tests' `Run`, over the step machine. A fault mode evicts a step at a GitHub
 // or sandbox call of choice, as a Durable Object may be evicted between any two awaits.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
-import { Hold, type Lane, type PrNumber, type RepoConfig, RepoName } from "@mergeloop/core";
+import { Hold, Lane, type PrNumber, type RepoConfig, RepoName, type Steps } from "@mergeloop/core";
 import {
   Analytics,
   Billing,
@@ -17,7 +17,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
-import { Migrations, QueueStore, RepoStore } from "@mergeloop/store";
+import { Migrations, QueueStore, RepoStore, StoreError } from "@mergeloop/store";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -123,6 +123,24 @@ export class Run {
    * whatever makes it.
    */
   commitFault: number | undefined;
+  /** Fails these transactions, from 1, as store writes that fail: each one's step runs again. */
+  commitFails: ReadonlyArray<number> = [];
+  /**
+   * A defect planted in the store's writes, for what a commit's checks do with one: each lane
+   * saved as this returns it, each exit written as many times as this says (0 for none), and a
+   * PR's enqueue read as ended, inside a commit, where `open` says it is not.
+   */
+  defect: {
+    lane?: (trunk: string, lane: Lane.Lane) => Lane.Lane;
+    exits?: (pr: number) => number;
+    open?: (pr: number) => boolean;
+    /** Whether the store's read of `prs`' counts of label events fails. */
+    counts?: (prs: ReadonlyArray<number>) => boolean;
+  } = {};
+  /** The transactions, from 1, that did not commit: evicted, failed, or their body failed. */
+  readonly uncommitted = new Set<number>();
+  /** The transaction, from 1, in which each PR's first exit was written. */
+  readonly exitCommit = new Map<number, number>();
   /** How long a step evicted waits before its replay: a Durable Object restarted later. */
   replayDelay = 0;
   commits = 0;
@@ -216,10 +234,17 @@ export class Run {
   }
 
   /** Before each outermost transaction of the store: where a commit fault evicts. */
-  private beforeTransaction(): Effect.Effect<void> {
+  private beforeTransaction(): Effect.Effect<void, StoreError> {
     return Effect.suspend(() => {
       this.commits += 1;
-      if (this.commits === this.commitFault) return this.evict(-this.commits);
+      if (this.commits === this.commitFault) {
+        this.uncommitted.add(this.commits);
+        return this.evict(-this.commits);
+      }
+      if (this.commitFails.includes(this.commits)) {
+        this.uncommitted.add(this.commits);
+        return Effect.fail(new StoreError({ message: "the commit failed" }));
+      }
       this.sinceCommit = [];
       return Effect.void;
     });
@@ -239,18 +264,53 @@ export class Run {
       Effect.map(RepoStore, (store) =>
         RepoStore.of({
           ...store,
+          saveLane: (trunk, lane) => store.saveLane(trunk, self.defect.lane?.(trunk, lane) ?? lane),
+          openEnqueue: (pr) =>
+            Effect.flatMap(Hooked, (inCommit) =>
+              inCommit && self.defect.open?.(pr) === false
+                ? Effect.succeed(Option.none<number>())
+                : store.openEnqueue(pr),
+            ),
+          recordExit: (trunk, pr, ...rest) =>
+            Effect.andThen(
+              Effect.sync(() => {
+                if (!self.exitCommit.has(pr)) self.exitCommit.set(pr, self.commits);
+              }),
+              Effect.gen(function* () {
+                // Written as often as the defect says, the store's answer is the last write's.
+                const times = self.defect.exits?.(pr) ?? 1;
+                let last = Option.none<Steps.StepTimes>();
+                for (let i = 0; i < times; i++) last = yield* store.recordExit(trunk, pr, ...rest);
+                return last;
+              }),
+            ),
           transaction: (body) =>
             Effect.gen(function* () {
               if (yield* Hooked) return yield* store.transaction(body);
               yield* self.beforeTransaction();
-              const done = yield* store.transaction(Effect.provideService(body, Hooked, true));
+              const at = self.commits;
+              const done = yield* store
+                .transaction(Effect.provideService(body, Hooked, true))
+                .pipe(Effect.onError(() => Effect.sync(() => self.uncommitted.add(at))));
               self.committed += 1;
               return done;
             }),
         }),
       ),
     ).pipe(Layer.provide(RepoStore.layer));
-    const stores = Layer.mergeAll(hooked, QueueStore.layer).pipe(Layer.provideMerge(db));
+    const queueStore = Layer.effect(
+      QueueStore,
+      Effect.map(QueueStore, (q) =>
+        QueueStore.of({
+          ...q,
+          labelReads: (prs) =>
+            self.defect.counts?.(prs) === true
+              ? Effect.fail(new StoreError({ message: "the store failed a read" }))
+              : q.labelReads(prs),
+        }),
+      ),
+    ).pipe(Layer.provide(QueueStore.layer));
+    const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({
@@ -560,13 +620,20 @@ export class Run {
   entry<A, E, R>(call: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
     const self = this;
     return Effect.gen(function* () {
-      for (;;) {
+      // Its sender delivers again what the object did not take: after an eviction, and after a
+      // store write that failed, a few times.
+      for (let failed = 0; ; ) {
         const exit = yield* Effect.exit(call);
         if (Exit.isSuccess(exit)) return exit.value;
         const defect = Result.getOrUndefined(Cause.findDefect(exit.cause));
-        if (!(defect instanceof Evicted)) return yield* Effect.failCause(exit.cause);
-        self.evictions += 1;
-        self.untolerate();
+        if (defect instanceof Evicted) {
+          self.evictions += 1;
+          self.untolerate();
+          continue;
+        }
+        const error = Result.getOrUndefined(Cause.findError(exit.cause));
+        if (error instanceof StoreError && ++failed < 3) continue;
+        return yield* Effect.failCause(exit.cause);
       }
     });
   }
@@ -646,14 +713,17 @@ export class Run {
     return Effect.gen(function* () {
       const lanes = yield* (yield* RepoStore).lanes;
       const q = yield* QueueStore;
+      // Every PR of an entry, a stack's layers too, is in at most one entry of one lane.
       const seen = new Map<number, string>();
       for (const { trunk, lane } of lanes) {
         for (const e of lane.entries) {
-          const other = seen.get(e.number);
-          if (other !== undefined) {
-            return yield* Effect.die(new Error(`#${e.number} is in ${other} and ${trunk}`));
+          for (const n of [e.number, ...Lane.prs(e).filter((n) => n !== e.number)]) {
+            const other = seen.get(n);
+            if (other !== undefined) {
+              return yield* Effect.die(new Error(`#${n} is in ${other} and ${trunk}`));
+            }
+            seen.set(n, trunk);
           }
-          seen.set(e.number, trunk);
         }
       }
       for (const trunk of yield* q.runs) {
@@ -669,7 +739,7 @@ export class Run {
   }
 
   /** The job results due by now, handed to the queue as a job's callback does; and timed changes. */
-  private results(queue: Queue["Service"]) {
+  results(queue: Queue["Service"]) {
     const self = this;
     return Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;

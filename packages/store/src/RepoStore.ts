@@ -19,7 +19,7 @@ import {
   option,
   rowFits,
 } from "./internal.ts";
-import { type StoreError, transaction, wrap } from "./StoreError.ts";
+import { StoreError, transaction, wrap } from "./StoreError.ts";
 
 export interface EventRecord {
   readonly pr: PrNumber;
@@ -145,6 +145,10 @@ export class RepoStore extends Context.Service<
       now: number,
       effectKey?: string,
     ) => Effect.Effect<boolean, StoreError>;
+    /** The `seq` of PR `pr`'s last `enqueued` event, while no exit names it. */
+    readonly openEnqueue: (pr: PrNumber) => Effect.Effect<Option.Option<number>, StoreError>;
+    /** The `seq` of PR `pr`'s last `enqueued` event, whether or not an exit names it. */
+    readonly lastEnqueue: (pr: PrNumber) => Effect.Effect<Option.Option<number>, StoreError>;
     /** The newest events first, of one PR or all. */
     readonly events: (
       pr: Option.Option<PrNumber>,
@@ -153,9 +157,10 @@ export class RepoStore extends Context.Service<
     /** When the PR last joined the queue: its newest `enqueued` event. */
     readonly lastEnqueued: (pr: PrNumber) => Effect.Effect<Option.Option<string>, StoreError>;
     /**
-     * A PR left the queue. Its time in the queue runs from its last `enqueued` event. Returns
-     * where that time went: none for a PR that left before it joined. `head` is the PR head an
-     * ejection judged.
+     * A PR left the queue, ending the enqueue `joined` (its `enqueued` event's `seq`), or none,
+     * for a PR that left before it joined. Its time in the queue runs from that event. Returns
+     * where that time went. `head` is the PR head an ejection judged. An enqueue ends once: a
+     * second exit naming it fails, and is never recorded.
      */
     readonly recordExit: (
       trunk: string,
@@ -165,6 +170,7 @@ export class RepoStore extends Context.Service<
       head: Option.Option<string>,
       summary: Lane.PrSummary,
       now: number,
+      joined: Option.Option<number>,
     ) => Effect.Effect<Option.Option<Steps.StepTimes>, StoreError>;
     /**
      * Whether the PR left the queue since it last joined: its exit is recorded. `false` for a
@@ -298,6 +304,21 @@ export class RepoStore extends Context.Service<
               RETURNING seq`;
             return rows.length === 1;
           }).pipe(wrap("record event")),
+        openEnqueue: (pr) =>
+          sql<{ seq: number }>`SELECT j.seq FROM (
+              SELECT max(seq) AS seq FROM events WHERE pr = ${pr} AND kind = 'enqueued'
+            ) j
+            WHERE j.seq IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM exits WHERE pr = ${pr} AND joined_seq = j.seq)`.pipe(
+            Effect.map((rows) => option(rows[0]?.seq)),
+            wrap("read an open enqueue"),
+          ),
+        lastEnqueue: (pr) =>
+          sql<{ seq: number | null }>`SELECT max(seq) AS seq FROM events
+            WHERE pr = ${pr} AND kind = 'enqueued'`.pipe(
+            Effect.map((rows) => option(rows[0]?.seq)),
+            wrap("read the last enqueue"),
+          ),
         events: (pr, limit) =>
           Effect.gen(function* () {
             yield* naturals({ limit });
@@ -319,16 +340,23 @@ export class RepoStore extends Context.Service<
             Effect.map((rows) => Option.map(option(rows[0]?.at), iso)),
             wrap("read last enqueued"),
           ),
-        recordExit: (trunk, pr, outcome, detail, head, summary, now) =>
+        recordExit: (trunk, pr, outcome, detail, head, summary, now, joined) =>
           Effect.gen(function* () {
             yield* naturals({ pr, now });
             const summaryJson = yield* encodeSummary(summary);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                // From the time it last joined: none for a PR ejected before it joined.
-                const joined = yield* sql<{ seq: number | null }>`SELECT max(seq) AS seq
-                  FROM events WHERE pr = ${pr} AND kind = 'enqueued'`;
-                const joinedSeq = joined[0]?.seq ?? null;
+                // From the enqueue it ends: none for a PR that left before it joined.
+                const joinedSeq = Option.getOrNull(joined);
+                if (joinedSeq !== null) {
+                  const twice = yield* sql<{ n: number }>`SELECT count(*) AS n FROM exits
+                    WHERE pr = ${pr} AND joined_seq = ${joinedSeq}`;
+                  if ((twice[0]?.n ?? 0) > 0) {
+                    return yield* new StoreError({
+                      message: `the enqueue ${joinedSeq} of #${pr} has its exit already`,
+                    });
+                  }
+                }
                 const events =
                   joinedSeq === null
                     ? []

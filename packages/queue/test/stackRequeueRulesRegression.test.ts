@@ -27,11 +27,13 @@ describe("a failed stack's automatic re-queue", () => {
         const store = yield* RepoStore;
         yield* seed(store.setLabelHead(1, `retry-checks:${FAILED}`, run.gh.state.head(1)));
         yield* seed(store.setLabelHead(2, `retry-checks:${FAILED}`, "pr-2-v0"));
-        yield* Loop.readRepo(REPO, new Pending("requeue", 0), true);
+        const p = new Pending("requeue", 0);
+        yield* Loop.readRepo(REPO, p, true);
         // Only main's required CI matters; preview is optional there. The upper layer's
         // immediate base is pr-1, whose lack of branch rules must not make preview required.
-        expect(run.labels(2)).toContain(TRIGGER);
-        expect(run.labels(1)).toContain(TRIGGER);
+        const decided = p.labelWrites.map((o) => `${o.pr} ${o.change} ${o.label}`);
+        expect(decided).toContain(`2 add ${TRIGGER}`);
+        // The lower layer is labeled by the stack's own read, once GitHub shows the upper's.
       }),
       run.layer,
     );

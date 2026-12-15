@@ -41,13 +41,61 @@ describe("RepoStore", () => {
       expect(yield* store.hasLeft(7)).toBe(false);
       yield* store.record(7, "enqueued", "added", T0);
       expect(yield* store.hasLeft(7)).toBe(false);
-      yield* store.recordExit("main", 7, "merged", "s", Option.none(), summary(), T0 + 1);
+      yield* store.recordExit(
+        "main",
+        7,
+        "merged",
+        "s",
+        Option.none(),
+        summary(),
+        T0 + 1,
+        yield* store.openEnqueue(7 as never),
+      );
       expect(yield* store.hasLeft(7)).toBe(true);
       // Queued again: a new stay, not left yet.
       yield* store.record(7, "enqueued", "added", T0 + 2);
       expect(yield* store.hasLeft(7)).toBe(false);
       // Another PR is its own.
       expect(yield* store.hasLeft(8)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("anEnqueueIsOpenUntilItsExitAndEndsOnce", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const exit = (pr: number, joined: Option.Option<number>, at: number) =>
+        store.recordExit("main", pr, "dequeued", "s", Option.none(), summary(), at, joined);
+      const open = (pr: number) => store.openEnqueue(pr as PrNumber);
+      expect(yield* open(7)).toEqual(Option.none());
+      yield* store.record(7, "enqueued", "added", T0, "k1");
+      // The same effect again is the same event.
+      expect(yield* store.record(7, "enqueued", "added", T0 + 1, "k1")).toBe(false);
+      yield* store.record(8, "enqueued", "added", T0);
+      const first = Option.getOrThrow(yield* open(7));
+      const other = Option.getOrThrow(yield* open(8));
+      expect(other).toBeGreaterThan(first);
+      yield* exit(7, Option.some(first), T0 + 2);
+      expect(yield* open(7)).toEqual(Option.none());
+      expect(yield* open(8)).toEqual(Option.some(other));
+      // A second exit of that enqueue is refused, and leaves nothing behind.
+      const twice = yield* exit(7, Option.some(first), T0 + 3).pipe(Effect.flip);
+      expect(twice.message).toContain(`enqueue ${first}`);
+      expect((yield* store.exits(query, T0 + 10)).length).toBe(1);
+      // An exit before joining names none, as often as it happens.
+      yield* exit(7, Option.none(), T0 + 4);
+      yield* exit(7, Option.none(), T0 + 5);
+      expect((yield* store.exits(query, T0 + 10)).length).toBe(3);
+      // Joined again: a new enqueue, open until its own exit; the open one is the last.
+      yield* store.record(7, "enqueued", "added", T0 + 6);
+      const again = Option.getOrThrow(yield* open(7));
+      expect(again).toBeGreaterThan(other);
+      yield* store.record(7, "enqueued", "added", T0 + 7);
+      expect(yield* open(7)).toEqual(Option.some(again + 1));
+      // The last enqueue, ended or not: what a second exit is refused by.
+      expect(yield* store.lastEnqueue(7 as PrNumber)).toEqual(Option.some(again + 1));
+      yield* exit(7, Option.some(again + 1), T0 + 8);
+      expect(yield* store.lastEnqueue(7 as PrNumber)).toEqual(Option.some(again + 1));
+      expect(yield* store.lastEnqueue(9 as PrNumber)).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -136,14 +184,50 @@ describe("RepoStore", () => {
       yield* store.record(1, "enqueued", "", T0 - HOUR);
       yield* store.record(1, "rebasing", "", T0);
       yield* store.record(1, "published", "", T0);
-      const steps = yield* store.recordExit("main", 1, "merged", "abc", Option.none(), fixIt, T0);
+      const steps = yield* store.recordExit(
+        "main",
+        1,
+        "merged",
+        "abc",
+        Option.none(),
+        fixIt,
+        T0,
+        yield* store.openEnqueue(1 as never),
+      );
       expect(Option.map(steps, (s) => s.waiting)).toEqual(Option.some(3600));
       yield* store.record(2, "enqueued", "", T0);
-      yield* store.recordExit("main", 2, "ejected", "no", Option.some("h2"), fixIt, T0);
+      yield* store.recordExit(
+        "main",
+        2,
+        "ejected",
+        "no",
+        Option.some("h2"),
+        fixIt,
+        T0,
+        yield* store.openEnqueue(2 as never),
+      );
       // Ejected before it joined.
-      const none = yield* store.recordExit("main", 3, "ejected", "fork", Option.none(), fixIt, T0);
+      const none = yield* store.recordExit(
+        "main",
+        3,
+        "ejected",
+        "fork",
+        Option.none(),
+        fixIt,
+        T0,
+        yield* store.openEnqueue(3 as never),
+      );
       expect(none).toEqual(Option.none());
-      yield* store.recordExit("main", 4, "dequeued", "", Option.none(), fixIt, T0);
+      yield* store.recordExit(
+        "main",
+        4,
+        "dequeued",
+        "",
+        Option.none(),
+        fixIt,
+        T0,
+        yield* store.openEnqueue(4 as never),
+      );
 
       const prs = (q: ExitQuery) =>
         Effect.map(store.exits(q, T0), (exits) => exits.map((e) => e.pr));
@@ -180,7 +264,16 @@ describe("RepoStore", () => {
 
       // PR 2 joined again, and left again: its last exit counts.
       yield* store.record(2, "enqueued", "", T0);
-      yield* store.recordExit("main", 2, "merged", "def", Option.none(), fixIt, T0);
+      yield* store.recordExit(
+        "main",
+        2,
+        "merged",
+        "def",
+        Option.none(),
+        fixIt,
+        T0,
+        yield* store.openEnqueue(2 as never),
+      );
       const last = yield* store.lastExits([2, 3, 9]);
       expect(last.map((e) => [e.pr, e.outcome, e.detail])).toEqual([
         [2, "merged", "def"],
@@ -195,11 +288,38 @@ describe("RepoStore", () => {
       const by = (login: string) =>
         summary({ author: Option.some({ login, avatarUrl: "", bot: false }) });
       yield* store.record(1, "enqueued", "", T0);
-      yield* store.recordExit("main", 1, "merged", "abc", Option.none(), by("ann"), T0);
+      yield* store.recordExit(
+        "main",
+        1,
+        "merged",
+        "abc",
+        Option.none(),
+        by("ann"),
+        T0,
+        yield* store.openEnqueue(1 as never),
+      );
       yield* store.record(3, "enqueued", "", T0);
-      yield* store.recordExit("main", 3, "merged", "def", Option.none(), by("bob"), T0);
+      yield* store.recordExit(
+        "main",
+        3,
+        "merged",
+        "def",
+        Option.none(),
+        by("bob"),
+        T0,
+        yield* store.openEnqueue(3 as never),
+      );
       // A deleted account is nobody's.
-      yield* store.recordExit("main", 4, "dequeued", "", Option.none(), summary(), T0);
+      yield* store.recordExit(
+        "main",
+        4,
+        "dequeued",
+        "",
+        Option.none(),
+        summary(),
+        T0,
+        yield* store.openEnqueue(4 as never),
+      );
       const exits = yield* store.exits({ ...query, author: Option.some("bob") }, T0);
       expect(exits.map((e) => e.pr)).toEqual([3]);
       const anns = yield* store.exits({ ...query, author: Option.some("ann") }, T0);
@@ -247,7 +367,16 @@ describe("RepoStore", () => {
       // Postgres compared times; a Worker's clock stands still within a step, so the store
       // compares the `enqueued` event the exit left from.
       yield* store.record(7, "enqueued", "", T0);
-      yield* store.recordExit("main", 7, "ejected", "", Option.none(), summary(), T0);
+      yield* store.recordExit(
+        "main",
+        7,
+        "ejected",
+        "",
+        Option.none(),
+        summary(),
+        T0,
+        yield* store.openEnqueue(7 as never),
+      );
       expect(yield* store.hasLeft(7)).toBe(true);
       yield* store.record(7, "enqueued", "", T0);
       expect(yield* store.hasLeft(7)).toBe(false);
@@ -259,7 +388,16 @@ describe("RepoStore", () => {
       const store = yield* RepoStore;
       const prs = Array.from({ length: 250 }, (_, i) => i + 1);
       for (const pr of [1, 120, 250]) {
-        yield* store.recordExit("main", pr, "dequeued", "", Option.none(), summary(), T0);
+        yield* store.recordExit(
+          "main",
+          pr,
+          "dequeued",
+          "",
+          Option.none(),
+          summary(),
+          T0,
+          yield* store.openEnqueue(pr as never),
+        );
       }
       expect((yield* store.lastExits(prs)).map((e) => e.pr)).toEqual([1, 120, 250]);
       expect(yield* store.lastExits([])).toEqual([]);
@@ -276,7 +414,16 @@ describe("RepoStore", () => {
         [2, "ejected"],
         [3, "dequeued"],
       ] as const) {
-        yield* store.recordExit("main", pr, outcome, "", Option.none(), summary(), T0);
+        yield* store.recordExit(
+          "main",
+          pr,
+          outcome,
+          "",
+          Option.none(),
+          summary(),
+          T0,
+          yield* store.openEnqueue(pr as never),
+        );
       }
       const exits = yield* store.exits({ ...query, outcomes: ["merged", "dequeued"] }, T0);
       expect(exits.map((e) => e.pr)).toEqual([3, 1]);

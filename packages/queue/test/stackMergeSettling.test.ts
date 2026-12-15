@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Fake, TRIGGER } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
@@ -93,10 +94,24 @@ describe("a merged stack's lower layer", () => {
             expect(timesMerged).toBe(1);
             expect(run.labels(1)).not.toContain(TRIGGER);
             expect(run.commentsOn(1).at(-1)).toMatch(/^Merged as /);
+            // The merged exit, a later step's too, ends the layer's enqueue.
+            const sql = yield* SqlClient.SqlClient;
+            const named = yield* sql<{ n: number }>`SELECT count(*) AS n FROM exits x
+              JOIN events e ON e.seq = x.joined_seq AND e.pr = 1 AND e.kind = 'enqueued'
+              WHERE x.pr = 1 AND x.outcome = 'merged'`;
+            expect(named[0]?.n).toBe(1);
             const recorded = (yield* run.exitHeads()).filter(([n]) => n === 1);
             expect(recorded).toEqual([[1, run.gh.state.head(1)]]);
           } else if (timesMerged === 0) {
             expect(run.labels(1)).toContain(TRIGGER);
+          }
+          if (!merges) {
+            // Not merged with its stack: the stack's enqueue of the layer ends, dequeued, named.
+            const sql = yield* SqlClient.SqlClient;
+            const ended = yield* sql<{ outcome: string }>`SELECT x.outcome FROM exits x
+              WHERE x.pr = 1 AND x.joined_seq = (SELECT min(seq) FROM events
+                WHERE pr = 1 AND kind = 'enqueued')`;
+            expect(ended.map((e) => e.outcome)).toEqual(["dequeued"]);
           }
         }),
         run.layer,

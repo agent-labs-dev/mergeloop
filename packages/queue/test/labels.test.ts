@@ -1,7 +1,6 @@
-// Who is in the queue, as the Rust decides it: GitHub's labels, read fresh each tick. The queue's
-// own label writes are made where the Rust makes them, and a write GitHub refuses does what the
-// Rust's does. Three fixes over the Rust, each a test that fails without it; and the Rust's known
-// gaps, each a test that shows it.
+// Who is in the queue, as the Rust decides it: GitHub's labels, read fresh each tick, as the queue
+// decided them. The queue's own label writes go out after the commit that records why, and one
+// GitHub refuses ends nothing a second time: the Rust's three gaps there are closed.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, Queue } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
@@ -142,6 +141,9 @@ describe("who is in the queue", () => {
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(yield* run.kinds(1)).toContain("requeued");
+        // It joins once GitHub shows the trigger the re-queue put on: the next tick.
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
         expect(run.merged()).toEqual([1]);
       }),
     );
@@ -175,7 +177,7 @@ describe("who is in the queue", () => {
 
   // The Rust's way with a re-queue half written: the trigger label went on, the failed one did not
   // come off. The PR is queued as GitHub shows it, with both, until it merges.
-  it.effect("aReQueueHalfWrittenIsQueuedAsGitHubShowsIt", () => {
+  it.effect("aReQueueWhoseFailedLabelRemovalIsRefusedOnceIsMadeAgain", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -189,13 +191,13 @@ describe("who is in the queue", () => {
       Effect.gen(function* () {
         yield* seed((yield* RepoStore).setLabelHead(1, MARK, "old"));
         yield* run.tick();
-        expect(run.labels(1)).toEqual([FAILED, TRIGGER]);
+        // The re-queue is recorded with its labels to write; the failed label's removal GitHub
+        // refused once is made again.
+        expect(yield* run.kinds(1)).toContain("requeued");
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1]);
-        // The merge takes the failed label off with the others.
         expect(run.labels(1)).toEqual([]);
-        expect(yield* run.kinds(1)).not.toContain("requeued");
       }),
     );
   });
@@ -273,124 +275,78 @@ describe("who is in the queue", () => {
 
 // The Rust's known gaps, kept as the Rust has them. Each is shown twice: as it behaves now, and,
 // marked `fails`, as a fix would have it behave, so the fix has a test to turn green.
-describe("known gaps, as the Rust's", () => {
-  // Gap 1. An ejection whose labels GitHub keeps refusing holds its lane on that PR, tried again
-  // each poll, for as long as GitHub refuses. The Rust ran the PR's whole job again each tick; the
-  // lane here keeps the job's result and tries only the step that writes the labels.
-  it.effect("anEjectionGitHubKeepsRefusingHoldsItsLaneTriedOnceAPoll", () => {
-    const run = Run.new(new Fake(oneFailsOnePasses));
-    const refused = refuseRemovalsFrom1(run);
+describe("the queue's own label writes", () => {
+  // A merged PR's labels are never read again, so no read settles its writes: they go a day after
+  // they were made, as the rest of what a merge leaves.
+  it.effect("aMergedPrsLabelWritesGoADayAfterTheyWereMade", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
     return against(
       run,
       Effect.gen(function* () {
-        yield* wake;
-        yield* until(run, 60 * MIN);
-        expect(run.merged()).toEqual([]);
-        expect(yield* run.lane()).toEqual([
-          [1, "Active"],
-          [2, "Waiting"],
-        ]);
-        expect(refused()).toBeGreaterThan(50);
-        expect(refused()).toBeLessThanOrEqual(61);
-        // The rebase ran once: the job's result is kept.
-        expect(run.rebase.started).toHaveLength(1);
-        expect(run.labels(1)).toEqual([TRIGGER, FAILED]);
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        const q = yield* QueueStore;
+        const made = yield* q.labelEffects;
+        expect(made.length).toBeGreaterThan(0);
+        expect(made.every((e) => e.pr === 1 && Option.isNone(e.settled))).toBe(true);
+        yield* TestClock.adjust(Duration.hours(23));
+        yield* run.tick();
+        expect((yield* q.labelEffects).length).toBe(made.length);
+        yield* TestClock.adjust(Duration.hours(2));
+        yield* run.tick();
+        expect(yield* q.labelEffects).toEqual([]);
       }),
     );
   });
+});
 
-  it.effect.fails("knownGap: a PR behind an ejection GitHub keeps refusing still merges", () => {
+describe("a label write GitHub refuses", () => {
+  // An ejection whose trigger removal GitHub keeps refusing is recorded and explained as any, in
+  // its one commit; the lane goes on, and the PR behind it merges. The write is tried again, and
+  // once refused for good every read shows the PR as the queue decided it: out of the queue, until
+  // a person changes its labels. The Rust held its lane, running the job again each tick.
+  it.effect("anEjectionGitHubKeepsRefusingEndsAndTheLaneGoesOn", () => {
     const run = Run.new(new Fake(oneFailsOnePasses));
-    refuseRemovalsFrom1(run);
+    const refused = refuseRemovalsFrom1(run);
     return against(
       run,
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 60 * MIN);
         expect(run.merged()).toEqual([2]);
+        expect((yield* run.kinds(1)).filter((k) => k === "ejected")).toEqual(["ejected"]);
+        expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toEqual(["enqueued"]);
+        expect(refused()).toBeGreaterThan(5);
+        expect(run.labels(1)).toEqual([TRIGGER, FAILED]);
+        expect(yield* run.lane()).toEqual([]);
       }),
     );
   });
 
-  // Gap 2. A merge whose clean-up GitHub keeps refusing holds its lane the same way: the merge is
-  // seen through again each poll, its labels written again, and the next PR waits.
-  it.effect("aMergesCleanUpGitHubKeepsRefusingHoldsItsLaneTriedOnceAPoll", () => {
+  // A merge whose clean-up GitHub keeps refusing is recorded as merged, and the PR behind it merges.
+  it.effect("aMergesCleanUpGitHubKeepsRefusingIsMergedAndTheLaneGoesOn", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
         s.addPr(2);
       }),
     );
-    const refused = refuseRemovalsFrom1(run);
+    refuseRemovalsFrom1(run);
     return against(
       run,
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 60 * MIN);
-        expect(run.merged()).toEqual([1]);
-        expect(run.gh.writes("merge")).toHaveLength(1);
-        expect(refused()).toBeGreaterThan(50);
-        expect(refused()).toBeLessThanOrEqual(61);
-        expect(yield* run.kinds(1)).not.toContain("merged");
-        expect(yield* run.lane()).toEqual([
-          [1, "Active"],
-          [2, "Waiting"],
-        ]);
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.gh.writes("merge")).toHaveLength(2);
+        expect(yield* run.kinds(1)).toContain("merged");
       }),
     );
   });
 
-  it.effect.fails(
-    "knownGap: a PR behind a merge whose clean-up GitHub refuses still merges",
-    () => {
-      const run = Run.new(
-        new Fake((s) => {
-          s.addPr(1);
-          s.addPr(2);
-        }),
-      );
-      refuseRemovalsFrom1(run);
-      return against(
-        run,
-        Effect.gen(function* () {
-          yield* wake;
-          yield* until(run, 60 * MIN);
-          expect(run.merged()).toEqual([1, 2]);
-        }),
-      );
-    },
-  );
-
-  // Gap 3. A re-queue GitHub keeps refusing is tried at every tick, for as long as it refuses, and
-  // nobody is told. The Rust failed the whole tick; here only that PR is skipped for the tick.
-  it.effect("aReQueueGitHubKeepsRefusingIsTriedEveryTickAndSaysNothing", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addPr(1);
-        s.pr(1).labels = [FAILED];
-        s.push(1, "new-1");
-        s.failingAlways = ["addLabel"];
-      }),
-    );
-    let adds = 0;
-    run.onCall = (_, name) =>
-      Effect.sync(() => {
-        if (name === "addLabel") adds += 1;
-      });
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* seed((yield* RepoStore).setLabelHead(1, MARK, "old"));
-        yield* wake;
-        yield* until(run, 30 * MIN);
-        expect(adds).toBeGreaterThan(25);
-        expect(run.commentsOn(1)).toEqual([]);
-        expect(run.labels(1)).toEqual([FAILED]);
-      }),
-    );
-  });
-
-  it.effect.fails("knownGap: a re-queue GitHub keeps refusing says so on the PR", () => {
+  // A re-queue whose trigger GitHub keeps refusing is recorded once, and the PR never joins: the
+  // queue takes in only a PR GitHub itself shows labeled.
+  it.effect("aReQueueGitHubKeepsRefusingIsRecordedOnceAndNeverJoins", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -405,7 +361,9 @@ describe("known gaps, as the Rust's", () => {
         yield* seed((yield* RepoStore).setLabelHead(1, MARK, "old"));
         yield* wake;
         yield* until(run, 30 * MIN);
-        expect(run.commentsOn(1).length).toBeGreaterThan(0);
+        expect((yield* run.kinds(1)).filter((k) => k === "requeued")).toEqual(["requeued"]);
+        expect(yield* run.kinds(1)).not.toContain("enqueued");
+        expect(run.merged()).toEqual([]);
       }),
     );
   });

@@ -93,7 +93,8 @@ describe("review 7 I4: end() racing with relay via once() breaks held-usage and 
       for (let i = 0; i < n; i++) await Promise.resolve();
     };
     const res = await handle(proxy, claudeReq());
-    const reader = res.body!.getReader();
+    if (res.body === null) throw new Error("no body");
+    const reader = res.body.getReader();
     const chunks: Array<Uint8Array> = [];
     const stopped = () => {
       const all = new Uint8Array(chunks.reduce((a, b) => a + b.length, 0));

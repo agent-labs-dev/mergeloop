@@ -332,6 +332,40 @@ describe("a forwarded call", () => {
     expect(memory.requests).toBe(0);
   });
 
+  // Review 10, L2: a request that does not stream is refused before the record sees it.
+  for (const [api, r, a, answer] of [
+    ["messages", () => claude, opus, () => messagesText],
+    ["responses", () => codex, () => access("openai", "gpt-6.1-sol"), () => responsesText],
+  ] as const)
+    for (const [name, stream] of [
+      ["false", false],
+      ["absent", undefined],
+      ['"true"', "true"],
+    ] as const)
+      it(`${api}: stream ${name} is refused with nothing reserved, sent or charged`, async () => {
+        const up = upstream(answer());
+        const { proxy, memory } = proxyOf(a(), up.fetch);
+        const b = JSON.parse(r().body) as Record<string, Json>;
+        if (stream === undefined) delete b.stream;
+        else b.stream = stream;
+        const res = await handle(proxy, request({ ...r(), body: JSON.stringify(b) }));
+        expect({
+          status: res.status,
+          sent: up.sent.length,
+          requests: memory.requests,
+          inFlight: memory.inFlight.size,
+          spent: memory.spent,
+          events: memory.events.map((e) => e.kind),
+        }).toEqual({
+          status: 400,
+          sent: 0,
+          requests: 0,
+          inFlight: 0,
+          spent: 0,
+          events: ["proxy-refused"],
+        });
+      });
+
   it("Claude Code's hello is answered here, with no token, while the job runs", async () => {
     const up = upstream(messagesText);
     const running = proxyOf(opus(), up.fetch);

@@ -29,11 +29,12 @@ export interface ParseError {
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 class Fail extends Error {
-  constructor(
-    readonly at: number,
-    readonly why: string,
-  ) {
+  readonly at: number;
+  readonly why: string;
+  constructor(at: number, why: string) {
     super(why);
+    this.at = at;
+    this.why = why;
   }
 }
 

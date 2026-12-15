@@ -2,7 +2,10 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "types": ["node"],
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    // Node runs this package's scripts as TypeScript with its types stripped (`record/`,
+    // `test/heap/`): only syntax that strips away is allowed.
+    "erasableSyntaxOnly": true
   },
   "include": ["src", "test", "record", "vitest.config.ts"]
 }

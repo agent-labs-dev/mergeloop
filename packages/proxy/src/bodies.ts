@@ -124,3 +124,106 @@ export class Bodies {
     }
   }
 }
+
+/**
+ * One request body and its room in `Bodies`, owned together: the bytes are reachable only through
+ * this object, and `letGo` gives back both at once, once. Nothing else holds them, so no path can
+ * keep the bytes without their room, or give back the room while the bytes are kept.
+ *
+ * The room is held first, for the stated length; `fill` reads the upload into it; `swap` replaces
+ * the bytes read by what is sent (never longer, the room cut to fit), or lets go of both; `send`
+ * hands the bytes to the upstream call and lets go of both once it has answered or failed, as the
+ * platform's fetch has sent the body by then (workerd and Node's fetch keep a `Uint8Array` body
+ * only until it is written to the connection).
+ */
+export class Body {
+  #hold: Hold | undefined;
+  #bytes: Uint8Array | undefined;
+  #size: number;
+  constructor(hold: Hold, size: number) {
+    this.#hold = hold;
+    this.#size = size;
+  }
+
+  /** Whether the bytes and room are still held. */
+  get held(): boolean {
+    return this.#hold !== undefined;
+  }
+
+  /** `stream` read into the bytes: whether it was exactly the stated size before `signal` aborts. */
+  async fill(stream: ReadableStream<Uint8Array> | null, signal: AbortSignal): Promise<boolean> {
+    if (this.#hold === undefined) return false;
+    const out = new Uint8Array(this.#size);
+    this.#bytes = out;
+    if (stream === null) return this.#size === 0;
+    const reader = stream.getReader();
+    const gone = () => void reader.cancel().catch(() => {});
+    if (signal.aborted) {
+      gone();
+      return false;
+    }
+    signal.addEventListener("abort", gone, { once: true });
+    let at = 0;
+    // One chunk read and copied in a call of its own, so the chunk is let go before the next read:
+    // never a second copy of the upload alive beside the counted one.
+    const next = async (): Promise<boolean | undefined> => {
+      const { done, value } = await reader.read();
+      if (signal.aborted || this.#bytes !== out) return false;
+      if (done) return at === out.length;
+      if (at + value.length > out.length) {
+        await reader.cancel().catch(() => {});
+        return false;
+      }
+      out.set(value, at);
+      at += value.length;
+      return undefined;
+    };
+    try {
+      for (;;) {
+        const whole = await next();
+        if (whole !== undefined) return whole;
+      }
+    } catch {
+      return false;
+    } finally {
+      signal.removeEventListener("abort", gone);
+    }
+  }
+
+  /**
+   * `f` of the bytes, in one synchronous step: it gives what is sent in their place, or none, and
+   * its result, which must not hold them. What is sent is never longer than what was read, and the
+   * room is cut to its length; none lets go of both.
+   */
+  swap<T>(f: (bytes: Uint8Array) => readonly [Uint8Array | undefined, T]): T {
+    const bytes = this.#bytes;
+    if (bytes === undefined || this.#hold === undefined) throw new Error("no body to decide");
+    const [next, result] = f(bytes);
+    if (next === undefined || next.length > bytes.length) {
+      this.letGo();
+      return result;
+    }
+    this.#hold.release(bytes.length - next.length);
+    this.#bytes = next;
+    return result;
+  }
+
+  /** The bytes handed to `f`, the upstream call; both let go once it has answered or failed. */
+  async send<T>(f: (bytes: Uint8Array) => Promise<T>): Promise<T> {
+    const bytes = this.#bytes;
+    if (bytes === undefined) throw new Error("no body to send");
+    try {
+      return await f(bytes);
+    } finally {
+      this.letGo();
+    }
+  }
+
+  /** The bytes and their room given back together: once, whatever calls it again. */
+  letGo(): void {
+    const hold = this.#hold;
+    this.#hold = undefined;
+    this.#bytes = undefined;
+    hold?.release();
+  }
+}

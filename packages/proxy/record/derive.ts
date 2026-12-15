@@ -1,6 +1,7 @@
 // Writes `src/shapes.json`, the closed shape of every recorded request (`src/shape.ts`), from
-// `recordings/`. Run after a re-record; the diff it makes is what review reads:
-//   node record/derive.ts
+// `recordings/`. Run after a re-record, then format it as the repo does, so the diff it makes is
+// the shapes' alone, which is what review reads:
+//   node record/derive.ts && pnpm exec biome format --write src/shapes.json
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { derive, type Recorded } from "../src/shape.ts";

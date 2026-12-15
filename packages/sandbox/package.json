@@ -6,8 +6,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
-    "./object": "./src/JobSlotsObject.ts",
-    "./runner-object": "./src/JobRunnerObject.ts"
+    "./object": "./src/JobSlotsObject.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

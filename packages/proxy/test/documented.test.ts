@@ -145,3 +145,18 @@ describe("every honest Responses shape its readers allow is relayed unchanged, s
       });
     });
 });
+
+describe("data the strict reader refuses but JSON.parse reads is relayed byte for byte, settled once (review 10, L1)", () => {
+  for (const { name, api, sse } of HONEST.raw)
+    it(name, async () => {
+      const log: Array<string> = [];
+      const { bytes, ended } = await drain(
+        await relay(call(api, log), new Response(text(sse), { status: 200 })),
+      );
+      expect({ ended, written: new TextDecoder().decode(bytes), log }).toEqual({
+        ended: "close",
+        written: sse,
+        log: ["settle"],
+      });
+    });
+});

@@ -17,6 +17,9 @@
 //   `item_id` or else `call_id`; a late `data: [DONE]`; an unknown kind skipped).
 // Each stream opens with `response.created` and ends with a `response.completed` carrying usage.
 // An event that is the string `[DONE]` is data that is no JSON, sent with no `event:` line.
+// `raw`: whole streams as text, for data only text can hold (review 10, L1): a surrogate pair split
+// across two deltas, an integer past 2^53 in metadata, a tool schema echoed one level deeper than
+// a request may nest. `JSON.parse` reads each; the strict reader refuses each.
 import honest from "./honest.json" with { type: "json" };
 
 export type HonestEvent = ({ readonly type: string } & Record<string, unknown>) | "[DONE]";
@@ -26,5 +29,11 @@ export const HONEST = honest as unknown as {
     readonly name: string;
     readonly source: string;
     readonly events: ReadonlyArray<HonestEvent>;
+  }>;
+  readonly raw: ReadonlyArray<{
+    readonly name: string;
+    readonly api: "messages" | "responses";
+    readonly source: string;
+    readonly sse: string;
   }>;
 };

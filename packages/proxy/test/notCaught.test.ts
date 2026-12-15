@@ -1,4 +1,4 @@
-// The design's limits, recorded (job-sandbox-design-v6, §5.4): cases earlier reviews asserted were
+// The design's stated limits, recorded: cases earlier reviews asserted were
 // cut, which the reduced scan relays. Each is moved here from its file, its name kept, and asserts
 // what now happens, so a change in behaviour is noticed. The scan states the same (`scan.ts`).
 import * as Redacted from "effect/Redacted";

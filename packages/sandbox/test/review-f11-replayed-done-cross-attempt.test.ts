@@ -108,22 +108,23 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
         const checkCalls: Array<{ attempt: number; state: R.State }> = [];
         const ports: JR.Ports = {
           containers: {
-            start: () => Effect.succeed(true),
-            stop: () => Effect.void,
-            status: () => Effect.succeed(false),
-            destroy: () => Effect.void,
+            start: () => Effect.succeed(JR.Did()),
+            stop: () => Effect.succeed(JR.Did()),
+            status: () => Effect.succeed(JR.Did(false)),
+            destroy: () => Effect.succeed(JR.Did()),
+            destroyAttempt: () => Effect.succeed(JR.Did()),
           },
           slots: {
-            acquire: () => Effect.succeed("acquired" as const),
-            release: () => Effect.void,
+            acquire: () => Effect.succeed(JR.Did()),
+            release: () => Effect.succeed(JR.Did()),
           },
           github: {
-            readPr: () => Effect.succeed(pr),
-            updateBranch: () => Effect.succeed("updated" as const),
-            branchSha: () => Effect.succeed("head0"),
+            readPr: () => Effect.succeed(JR.Did(pr)),
+            updateBranch: () => Effect.succeed(JR.Did()),
+            branchSha: () => Effect.succeed(JR.Did("head0")),
           },
-          revoke: () => Effect.void,
-          deliver: () => Effect.succeed(true),
+          revoke: () => Effect.succeed(JR.Did()),
+          deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,
           check: (job) =>
             Effect.sync(() => {

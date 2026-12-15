@@ -122,16 +122,23 @@ describe("confirm and reconcile do not free a lease while the runner can still s
             start: (c) =>
               Effect.sync(() => {
                 running.add(`${c.attempt}/${c.run}`);
-                return true;
+                return JR.Did();
               }),
             stop: (attempt, run) =>
               Effect.sync(() => {
                 if (stopWorks) running.delete(`${attempt}/${run}`);
+                return JR.Did();
               }),
-            status: (attempt, run) => Effect.sync(() => running.has(`${attempt}/${run}`)),
-            destroy: (attempt) =>
+            status: (attempt, run) => Effect.sync(() => JR.Did(running.has(`${attempt}/${run}`))),
+            destroy: (attempt, run) =>
+              Effect.sync(() => {
+                running.delete(`${attempt}/${run}`);
+                return JR.Did();
+              }),
+            destroyAttempt: (attempt) =>
               Effect.sync(() => {
                 for (const k of [...running]) if (k.startsWith(`${attempt}/`)) running.delete(k);
+                return JR.Did();
               }),
           },
           slots: {
@@ -143,17 +150,17 @@ describe("confirm and reconcile do not free a lease while the runner can still s
                   attempt,
                   acceptedAt,
                 }),
-                (got) => (got._tag === "Acquired" || got._tag === "Held" ? "acquired" : "full"),
+                (got) => (got._tag === "Acquired" || got._tag === "Held" ? JR.Did() : JR.DidNot()),
               ),
-            release: (attempt) => Effect.asVoid(slots.release(KEY, attempt)),
+            release: (attempt) => Effect.as(slots.release(KEY, attempt), JR.Did()),
           },
           github: {
-            readPr: () => Effect.succeed(pr),
-            updateBranch: () => Effect.succeed("updated" as const),
-            branchSha: () => Effect.succeed("head0"),
+            readPr: () => Effect.succeed(JR.Did(pr)),
+            updateBranch: () => Effect.succeed(JR.Did()),
+            branchSha: () => Effect.succeed(JR.Did("head0")),
           },
-          revoke: () => Effect.void,
-          deliver: () => Effect.succeed(true),
+          revoke: () => Effect.succeed(JR.Did()),
+          deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {

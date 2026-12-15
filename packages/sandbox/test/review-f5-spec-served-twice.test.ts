@@ -118,23 +118,24 @@ describe("one-time spec is never served twice on replayed StartContainer", () =>
               startCalls++;
               // First execution writes spec, starts container, and object is evicted before strike.
               if (startCalls === 1) return Effect.die("evicted after start #1");
-              return Effect.succeed(true);
+              return Effect.succeed(JR.Did());
             },
-            stop: () => Effect.void,
-            status: () => Effect.succeed(true),
-            destroy: () => Effect.void,
+            stop: () => Effect.succeed(JR.Did()),
+            status: () => Effect.succeed(JR.Did(true)),
+            destroy: () => Effect.succeed(JR.Did()),
+            destroyAttempt: () => Effect.succeed(JR.Did()),
           },
           slots: {
-            acquire: () => Effect.succeed("acquired" as const),
-            release: () => Effect.void,
+            acquire: () => Effect.succeed(JR.Did()),
+            release: () => Effect.succeed(JR.Did()),
           },
           github: {
-            readPr: () => Effect.succeed(pr),
-            updateBranch: () => Effect.succeed("updated" as const),
-            branchSha: () => Effect.succeed("head0"),
+            readPr: () => Effect.succeed(JR.Did(pr)),
+            updateBranch: () => Effect.succeed(JR.Did()),
+            branchSha: () => Effect.succeed(JR.Did("head0")),
           },
-          revoke: () => Effect.void,
-          deliver: () => Effect.succeed(true),
+          revoke: () => Effect.succeed(JR.Did()),
+          deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {

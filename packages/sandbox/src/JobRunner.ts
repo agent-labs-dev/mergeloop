@@ -17,49 +17,72 @@ import * as Mailbox from "./mailbox.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
 
+/**
+ * What a port says of what it was asked: it did it, it did not, or nothing is known of it, as when
+ * its call failed or timed out and the act may still land. Every port that acts answers so; the
+ * world reads each answer in one place (`heard`), and never reads `Unknown` as either.
+ */
+export type Answer<D = undefined, N = never> =
+  | { readonly _tag: "Did"; readonly value: D }
+  | { readonly _tag: "DidNot"; readonly value: N }
+  | { readonly _tag: "Unknown" };
+export const Did = <D = undefined>(value?: D): Answer<D, never> =>
+  ({ _tag: "Did", value }) as Answer<D, never>;
+export const DidNot = <N = undefined>(value?: N): Answer<never, N> =>
+  ({ _tag: "DidNot", value }) as Answer<never, N>;
+export const Unknown: Answer<never, never> = { _tag: "Unknown" };
+
 /** The containers of the job's attempts, each run told apart by its attempt and run. */
 export interface Containers {
   /**
-   * Starts the run, with its inactivity timer set at once. False when the platform refused it
-   * before it ran (no instance, rate limited): the machine's "not started".
+   * Starts the run, with its inactivity timer set at once. Did not: the platform refused it
+   * before it ran (no instance, rate limited), the machine's "not started".
    */
-  readonly start: (c: Extract<R.Command, { _tag: "StartContainer" }>) => Effect.Effect<boolean>;
-  readonly stop: (attempt: number, run: number) => Effect.Effect<void>;
+  readonly start: (
+    c: Extract<R.Command, { _tag: "StartContainer" }>,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
+  readonly stop: (attempt: number, run: number) => Effect.Effect<Answer>;
   /**
-   * Whether the run runs, or nothing when that cannot be told. Given a timeout, a run found
-   * running gets its inactivity timer again; without one, nothing is touched.
+   * Whether the run runs. Given a timeout, a run found running gets its inactivity timer again;
+   * without one, nothing is touched.
    */
   readonly status: (
     attempt: number,
     run: number,
     inactivityTimeoutMs?: number,
-  ) => Effect.Effect<boolean | undefined>;
+  ) => Effect.Effect<Answer<boolean>>;
   /**
-   * Destroys whatever runs for the attempt, and any start of it still in flight: once it has
-   * answered, no run of the attempt comes up. Touches nothing else.
+   * Destroys the run, and any start of it still in flight: once it did, that run never comes up.
+   * Touches no other run, of this attempt or any other.
    */
-  readonly destroy: (attempt: number) => Effect.Effect<void>;
+  readonly destroy: (attempt: number, run: number) => Effect.Effect<Answer<undefined, undefined>>;
+  /**
+   * Destroys every run of the attempt, and any start of it in flight: the slots' word, once the
+   * attempt's lease is past its ceiling, that nothing of it may run again. Never asked by the
+   * machine, whose destroys each name a run.
+   */
+  readonly destroyAttempt: (attempt: number) => Effect.Effect<Answer<undefined, undefined>>;
 }
 
-/** The job slots, as the runner's lease is kept there; nothing when they did not answer. */
+/** The job slots, as the runner's lease is kept there. Did not acquire: they are full. */
 export interface Slots {
   readonly acquire: (
     attempt: number,
     acceptedAt: number,
-  ) => Effect.Effect<"acquired" | "full" | undefined>;
-  readonly release: (attempt: number) => Effect.Effect<void>;
+  ) => Effect.Effect<Answer<undefined, undefined>>;
+  readonly release: (attempt: number) => Effect.Effect<Answer>;
 }
 
 export interface GitHub {
-  /** GitHub's record of the PR, or nothing when GitHub did not answer. */
-  readonly readPr: (request: J.Request) => Effect.Effect<J.Pr | undefined>;
+  /** GitHub's record of the PR. */
+  readonly readPr: (request: J.Request) => Effect.Effect<Answer<J.Pr>>;
   /**
-   * Moves the branch under the intent: GitHub moved it, refused to, or did not answer, when it
-   * may still. Bounded in time well inside `R.CONFIRM_MS`.
+   * Moves the branch under the intent; did not: GitHub refused. Unknown: it may still land.
+   * Bounded in time well inside `R.CONFIRM_MS`.
    */
-  readonly updateBranch: (intent: R.Intent) => Effect.Effect<"updated" | "refused" | undefined>;
-  /** The ref's commit, or nothing when GitHub did not answer. */
-  readonly branchSha: (ref: string) => Effect.Effect<string | undefined>;
+  readonly updateBranch: (intent: R.Intent) => Effect.Effect<Answer<undefined, undefined>>;
+  /** The ref's commit. */
+  readonly branchSha: (ref: string) => Effect.Effect<Answer<string>>;
 }
 
 export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
@@ -67,9 +90,12 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly slots: Slots;
   readonly github: GitHub;
   /** Revokes the attempt's tokens: the fetch's, the proxy's. */
-  readonly revoke: (attempt: number) => Effect.Effect<void>;
-  /** Hands the requester the result; false when it was not taken. */
-  readonly deliver: (attempt: number, result: R.Result) => Effect.Effect<boolean>;
+  readonly revoke: (attempt: number) => Effect.Effect<Answer>;
+  /** Hands the requester the result; did not: the requester did not take it. */
+  readonly deliver: (
+    attempt: number,
+    result: R.Result,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
   /** The spec the JobBox run of `job` fetches. */
   readonly specOf: (job: R.Job) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
@@ -122,62 +148,99 @@ export class InvalidRequest extends Data.TaggedError("InvalidRequest")<{
   readonly reason: string;
 }> {}
 
+/** A port's call whose answer is not known: the command stays owed, to be tried again. */
+export class Unanswered extends Data.TaggedError("Unanswered")<{ readonly command: string }> {}
+
+/**
+ * Each answer, read: what it did, or did not, as the machine's event; and `Unknown`, never read as
+ * either, unless the machine has an event of its own for it, fails the command, which stays owed
+ * and is tried again on its schedule while still the job's. A "did not" with no event is not done:
+ * tried again too.
+ */
+const heard = <D, N>(
+  c: O.Action,
+  answer: Answer<D, N>,
+  on: {
+    readonly did: (d: D) => R.Event | undefined;
+    readonly didNot?: (n: N) => R.Event | undefined;
+    readonly unknown?: () => R.Event;
+  },
+): Effect.Effect<R.Event | undefined, Unanswered> => {
+  if (answer._tag === "Did") return Effect.succeed(on.did(answer.value));
+  if (answer._tag === "DidNot" && on.didNot !== undefined)
+    return Effect.succeed(on.didNot(answer.value));
+  if (answer._tag === "Unknown" && on.unknown !== undefined) return Effect.succeed(on.unknown());
+  return Effect.fail(new Unanswered({ command: c._tag }));
+};
+
 /** What done is answered when the machine no longer waits on the run: its time is past. */
 const PAST = Mailbox.PAST;
 
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   run: (c, record) =>
-    Effect.gen(function* (): Effect.fn.Return<R.Event | undefined> {
+    Effect.gen(function* (): Effect.fn.Return<R.Event | undefined, Unanswered> {
       const { attempt } = c;
       // A read of the PR, or a start, is current only while the job has a record.
       const job = Effect.suspend(() =>
         record === undefined ? Effect.die(`${c._tag} with no record`) : Effect.succeed(record),
       );
+      const none = () => undefined;
       switch (c._tag) {
-        case "AcquireLease": {
-          const got = yield* ports.slots.acquire(attempt, c.acceptedAt);
-          if (got === undefined) return undefined;
-          return { _tag: got === "acquired" ? "LeaseAcquired" : "AtCapacity", attempt };
-        }
+        case "AcquireLease":
+          return yield* heard(c, yield* ports.slots.acquire(attempt, c.acceptedAt), {
+            did: () => ({ _tag: "LeaseAcquired", attempt }),
+            didNot: () => ({ _tag: "AtCapacity", attempt }),
+          });
         case "ReleaseLease":
-          return yield* Effect.as(ports.slots.release(attempt), undefined);
-        case "ReadPr": {
-          const pr = yield* ports.github.readPr((yield* job).request);
-          return pr === undefined
-            ? { _tag: "GitHubUnavailable", attempt }
-            : { _tag: "PrRead", attempt, pr };
-        }
-        case "StartContainer": {
-          const started = yield* ports.containers.start(c);
-          return { _tag: started ? "ContainerStarted" : "NotStarted", attempt, run: c.run };
-        }
+          return yield* heard(c, yield* ports.slots.release(attempt), { did: none });
+        case "ReadPr":
+          // GitHub not answering is the machine's own event: the start is refused for now.
+          return yield* heard(c, yield* ports.github.readPr((yield* job).request), {
+            did: (pr) => ({ _tag: "PrRead", attempt, pr }),
+            unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
+          });
+        case "StartContainer":
+          return yield* heard(c, yield* ports.containers.start(c), {
+            did: () => ({ _tag: "ContainerStarted", attempt, run: c.run }),
+            didNot: () => ({ _tag: "NotStarted", attempt, run: c.run }),
+          });
         case "DestroyRuns":
-          yield* ports.containers.destroy(attempt);
-          return { _tag: "RunsDestroyed", attempt, run: c.run };
+          return yield* heard(c, yield* ports.containers.destroy(attempt, c.run), {
+            did: () => ({ _tag: "RunsDestroyed", attempt, run: c.run }),
+          });
         case "StopContainer":
-          return yield* Effect.as(ports.containers.stop(attempt, c.run), undefined);
-        case "CheckContainer": {
-          const running = yield* ports.containers.status(attempt, c.run, c.inactivityTimeoutMs);
-          if (running === undefined) return undefined;
-          return { _tag: "ContainerStatus", attempt, run: c.run, check: c.check, running };
-        }
-        case "UpdateBranch": {
-          const answer = yield* ports.github.updateBranch(c.intent);
-          if (answer === undefined) return undefined;
-          const _tag = answer === "updated" ? "BranchUpdated" : "BranchUpdateFailed";
-          return { _tag, attempt, update: c.update };
-        }
-        case "ReadBranch": {
-          const sha = yield* ports.github.branchSha(c.ref);
-          return sha === undefined ? undefined : { _tag: "BranchRead", attempt, read: c.read, sha };
-        }
+          return yield* heard(c, yield* ports.containers.stop(attempt, c.run), { did: none });
+        case "CheckContainer":
+          return yield* heard(
+            c,
+            yield* ports.containers.status(attempt, c.run, c.inactivityTimeoutMs),
+            {
+              did: (running) => ({
+                _tag: "ContainerStatus",
+                attempt,
+                run: c.run,
+                check: c.check,
+                running,
+              }),
+            },
+          );
+        case "UpdateBranch":
+          return yield* heard(c, yield* ports.github.updateBranch(c.intent), {
+            did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
+            didNot: () => ({ _tag: "BranchUpdateFailed", attempt, update: c.update }),
+          });
+        case "ReadBranch":
+          return yield* heard(c, yield* ports.github.branchSha(c.ref), {
+            did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
+          });
         case "Revoke":
-          return yield* Effect.as(ports.revoke(attempt), undefined);
-        case "Deliver": {
-          const taken = yield* ports.deliver(attempt, c.result);
-          return taken ? undefined : { _tag: "DeliveryFailed", attempt };
-        }
+          return yield* heard(c, yield* ports.revoke(attempt), { did: none });
+        case "Deliver":
+          return yield* heard(c, yield* ports.deliver(attempt, c.result), {
+            did: none,
+            didNot: () => ({ _tag: "DeliveryFailed", attempt }),
+          });
         case "Purge":
           return yield* Effect.die("the object purges itself");
       }
@@ -348,10 +411,16 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
       reconcile: (lease: Lease) =>
         Effect.gen(function* () {
-          if ((yield* now) > lease.ceiling) yield* ports.containers.destroy(lease.attempt);
+          if ((yield* now) > lease.ceiling) yield* ports.containers.destroyAttempt(lease.attempt);
           return yield* confirm(lease);
         }),
-      destroy: (lease: Lease) => ports.containers.destroy(lease.attempt),
+      /** Every run of the attempt destroyed; a failure when that is not known to be done. */
+      destroy: (lease: Lease) =>
+        Effect.flatMap(ports.containers.destroyAttempt(lease.attempt), (a) =>
+          a._tag === "Did"
+            ? Effect.void
+            : Effect.fail(new Unanswered({ command: "destroyAttempt" })),
+        ),
       draining: object.draining,
       alarm: object.alarm,
     };

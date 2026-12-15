@@ -13,7 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
-import type * as JR from "../../src/JobRunner.ts";
+import * as JR from "../../src/JobRunner.ts";
 import * as JO from "../../src/JobRunnerObject.ts";
 import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
@@ -199,40 +199,72 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
                 port("start", `start ${c.container} ${up(c.attempt, c.run)}`, () => true),
                 change((w) => (w.upOnStart ? { ...w, up: [...w.up, up(c.attempt, c.run)] } : w)),
               ),
-              true,
+              JR.Did(),
             ),
           stop: (a, r) =>
             Effect.andThen(
               port("stop", `stop ${up(a, r)}`, () => undefined),
               change((w) => ({ ...w, up: w.up.filter((x) => x !== up(a, r)) })),
-            ).pipe(Effect.asVoid),
-          status: (a, r) => port("status", `status ${up(a, r)}`, (w) => w.up.includes(up(a, r))),
-          destroy: (a) =>
+            ).pipe(Effect.as(JR.Did())),
+          status: (a, r) =>
+            Effect.map(
+              port("status", `status ${up(a, r)}`, (w) => w.up.includes(up(a, r))),
+              (running) => JR.Did(running),
+            ),
+          destroy: (a, r) =>
+            Effect.andThen(
+              port("destroy", `destroy ${up(a, r)}`, () => undefined),
+              change((w) => ({ ...w, up: w.up.filter((x) => x !== up(a, r)) })),
+            ).pipe(Effect.as(JR.Did())),
+          destroyAttempt: (a) =>
             Effect.andThen(
               port("destroy", `destroy ${a}`, () => undefined),
               change((w) => ({ ...w, up: w.up.filter((x) => !x.startsWith(`${a}/`)) })),
-            ).pipe(Effect.asVoid),
+            ).pipe(Effect.as(JR.Did())),
         },
         slots: {
-          acquire: (a) => port("acquire", `acquire ${a}`, () => "acquired" as const),
-          release: (a) => Effect.asVoid(port("release", `release ${a}`, () => undefined)),
+          acquire: (a) =>
+            Effect.as(
+              port("acquire", `acquire ${a}`, () => undefined),
+              JR.Did(),
+            ),
+          release: (a) =>
+            Effect.as(
+              port("release", `release ${a}`, () => undefined),
+              JR.Did(),
+            ),
         },
         github: {
-          readPr: () => port("readPr", "readPr", () => pr),
+          readPr: () =>
+            Effect.as(
+              port("readPr", "readPr", () => undefined),
+              JR.Did(pr),
+            ),
           updateBranch: (i) =>
             Effect.tap(
               port("update", `update ${i.expectedOld}->${i.newSha}`, (w) => w.branch),
               (b) =>
                 b === i.expectedOld ? change((w) => ({ ...w, branch: i.newSha })) : Effect.void,
-            ).pipe(Effect.map((b) => (b === i.expectedOld ? "updated" : "refused"))),
-          branchSha: () => port("read", "read", (w) => w.branch),
+            ).pipe(Effect.map((b) => (b === i.expectedOld ? JR.Did() : JR.DidNot()))),
+          branchSha: () =>
+            Effect.map(
+              port("read", "read", (w) => w.branch),
+              (sha) => JR.Did(sha),
+            ),
         },
-        revoke: (a) => Effect.asVoid(port("revoke", `revoke ${a}`, () => undefined)),
+        revoke: (a) =>
+          Effect.as(
+            port("revoke", `revoke ${a}`, () => undefined),
+            JR.Did(),
+          ),
         deliver: (a, result) =>
-          port(
-            "deliver",
-            `deliver ${a} ${result._tag === "Output" ? result.output : result.failure}`,
-            () => true,
+          Effect.as(
+            port(
+              "deliver",
+              `deliver ${a} ${result._tag === "Output" ? result.output : result.failure}`,
+              () => true,
+            ),
+            JR.Did(),
           ),
         specOf: (job) => `spec of ${job.attempt}`,
         check: (_job, parts) =>

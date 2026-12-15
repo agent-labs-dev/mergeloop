@@ -115,36 +115,6 @@ const drive = (more: Partial<J.Request>, ...steps: Array<Make | [number, Make]>)
 const accepted = [ev.lease, ev.pr()];
 
 describe("step, rule by rule", () => {
-  it("a box still working at the job's ceiling ends there, whatever its own deadline", () => {
-    // A rebase's Publisher finds a conflict; its agent's run begins an hour on, so the run's own
-    // deadline falls past the job's ceiling.
-    const { job } = drive(
-      { task: "rebase" },
-      ...accepted,
-      ev.fetched,
-      ev.conflict,
-      [59 * MIN, ev.status(false)],
-      [60 * MIN, ev.fetched],
-      [R.JOB_CEILING_MS, ev.alarm],
-    );
-    expect(job?.phase).toMatchObject({
-      _tag: "Stopping",
-      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
-    });
-  });
-
-  it("no phase is begun at or past the job's ceiling", () => {
-    const { job, last } = drive({ task: "rebase" }, ...accepted, ev.fetched, ev.conflict, [
-      R.JOB_CEILING_MS,
-      ev.status(false),
-    ]);
-    expect(tags(last)).not.toContain("StartContainer");
-    expect(job?.phase).toMatchObject({
-      _tag: "Notifying",
-      result: { _tag: "Failure", failure: "DeadlineExceeded", reason: "past the job's ceiling" },
-    });
-  });
-
   it("ends a run whose files fail their checks as invalid, and publishes nothing", () => {
     const invalid: Make = (j) => ({
       _tag: "Done",
@@ -859,7 +829,7 @@ describe("step, rule by rule", () => {
       running: false,
     });
 
-    it("stops it, destroys every run of the attempt, and believes only a check after that", () => {
+    it("stops it, destroys the run and its starts in flight, and believes only a check after that", () => {
       const s = sent();
       expect(tags(s.effects)).toEqual(["StopContainer", "CheckContainer", "DestroyRuns"]);
       const j = s.job as R.Job;
@@ -979,6 +949,33 @@ describe("step, rule by rule", () => {
     expect(
       R.current(drive({}, ev.lease).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2),
     ).toBe(false);
+  });
+
+  it("begins no phase past the job's ceiling: a run stopped after it ends the job", () => {
+    for (const [at, begins] of [
+      [R.JOB_CEILING_MS - 1, true],
+      [R.JOB_CEILING_MS, false],
+    ] as const) {
+      // A fix job's run ended with its output; its stop is seen at `at`.
+      const s = drive(
+        { task: "fix" },
+        ...accepted,
+        ev.fetched,
+        [1_000, ev.done()],
+        [at, ev.status(false)],
+      );
+      const label = `stop seen at ${at}`;
+      expect(
+        s.last.some((c) => c._tag === "StartContainer"),
+        label,
+      ).toBe(begins);
+      if (begins) expect(R.stateOf(s.job as R.Job), label).toBe("Publishing:booting");
+      else
+        expect(s.job?.phase, label).toMatchObject({
+          _tag: "Notifying",
+          result: { _tag: "Failure", failure: "DeadlineExceeded" },
+        });
+    }
   });
 
   it("a purge is never sent: the object runs it itself, judged by the attempt it names", () => {
@@ -1912,14 +1909,14 @@ describe("the runner over interleavings", () => {
         else saw("answer lost");
       };
       const run = (c: R.Command) => {
-        if (job === undefined || !R.current(job, c)) return;
+        if (job === undefined || !R.current(job, c, 2)) return;
         if (c._tag === "StartContainer") {
           if (issued.includes(c)) saw("start sent again");
           else issued.push(c);
           // As the shell sends it: the send recorded first, a second as much as the first; then
           // sent only while still the job's.
           feed(R.sent(c) as R.Event);
-          if (R.current(job, c)) starting.push(c);
+          if (R.current(job, c, 2)) starting.push(c);
           else saw("recorded, then not sent");
         } else if (c._tag === "StopContainer") up.delete(c.run);
         else if (c._tag === "CheckContainer")

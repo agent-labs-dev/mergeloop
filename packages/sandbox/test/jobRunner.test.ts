@@ -127,37 +127,47 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
         Effect.sync(() => {
           log.push(`start ${c.container} ${c.attempt}/${c.run} ${c.inactivityTimeoutMs}`);
           running.set(`${c.attempt}/${c.run}`, { timeoutMs: c.inactivityTimeoutMs });
-          return true;
+          return JR.Did();
         }),
       stop: (attempt, run) =>
         Effect.sync(() => {
           log.push(`stop ${attempt}/${run}`);
           running.delete(`${attempt}/${run}`);
+          return JR.Did();
         }),
       status: (attempt, run, timeoutMs) =>
         Effect.sync(() => {
           log.push(`status ${attempt}/${run}${timeoutMs === undefined ? "" : ` ${timeoutMs}`}`);
-          return running.has(`${attempt}/${run}`);
+          return JR.Did(running.has(`${attempt}/${run}`));
         }),
-      destroy: (attempt) =>
+      destroy: (attempt, run) =>
+        Effect.sync(() => {
+          log.push(`destroy ${attempt}/${run}`);
+          running.delete(`${attempt}/${run}`);
+          return JR.Did();
+        }),
+      destroyAttempt: (attempt) =>
         Effect.sync(() => {
           log.push(`destroy ${attempt}`);
           for (const k of running.keys()) if (k.startsWith(`${attempt}/`)) running.delete(k);
+          return JR.Did();
         }),
     },
     slots: {
-      acquire: (attempt) => note(`acquire ${attempt}`, "acquired" as const),
-      release: (attempt) => note(`release ${attempt}`, undefined),
+      acquire: (attempt) => note(`acquire ${attempt}`, JR.Did()),
+      release: (attempt) => note(`release ${attempt}`, JR.Did()),
     },
     github: {
-      readPr: () => note("readPr", pr),
-      updateBranch: (i) =>
-        note(`update ${i.ref} ${i.expectedOld}->${i.newSha}`, "updated" as const),
-      branchSha: () => note("branchSha", undefined),
+      readPr: () => note("readPr", JR.Did(pr)),
+      updateBranch: (i) => note(`update ${i.ref} ${i.expectedOld}->${i.newSha}`, JR.Did()),
+      branchSha: () => note("branchSha", JR.Unknown),
     },
-    revoke: (attempt) => note(`revoke ${attempt}`, undefined),
+    revoke: (attempt) => note(`revoke ${attempt}`, JR.Did()),
     deliver: (attempt, result) =>
-      note(`deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`, true),
+      note(
+        `deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`,
+        JR.Did(),
+      ),
     specOf: (job) => `spec of ${job.attempt}`,
     check: (_job, parts) =>
       note(`check ${parts.map((p) => p.name).join(",")}`, { _tag: "Output", output: "out" }),
@@ -325,7 +335,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        containers: { ...f.ports.containers, status: () => Effect.succeed(undefined) },
+        containers: { ...f.ports.containers, status: () => Effect.succeed(JR.Unknown) },
       });
       yield* runner.start(request());
       yield* runner.spec({ attempt: 1, run: 1 });
@@ -341,7 +351,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        slots: { ...f.ports.slots, acquire: () => Effect.succeed(undefined) },
+        slots: { ...f.ports.slots, acquire: () => Effect.succeed(JR.Unknown) },
       });
       expect(yield* runner.start(request())).toEqual({
         _tag: "Refused",
@@ -376,7 +386,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        containers: { ...f.ports.containers, start: () => Effect.succeed(false) },
+        containers: { ...f.ports.containers, start: () => Effect.succeed(JR.DidNot()) },
       });
       yield* runner.start(request());
       expect(f.log.filter((l) => l.startsWith("deliver"))).toEqual(["deliver 1 NotStarted"]);
@@ -389,7 +399,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        github: { ...f.ports.github, readPr: () => Effect.succeed(undefined) },
+        github: { ...f.ports.github, readPr: () => Effect.succeed(JR.Unknown) },
       });
       expect(yield* runner.start(request())).toEqual({
         _tag: "Refused",
@@ -416,7 +426,7 @@ describe("the runner's object, from outside", () => {
               const it = runner as NonNullable<typeof runner>;
               asked.push(yield* it.confirm({ key: "k", attempt: 0, ceiling: 0 }));
               asked.push(yield* it.confirm({ key: "k", attempt: 1, ceiling: 0 }));
-              return "acquired" as const;
+              return JR.Did();
             }),
         },
       });
@@ -438,7 +448,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        slots: { ...f.ports.slots, acquire: () => Effect.succeed("full" as const) },
+        slots: { ...f.ports.slots, acquire: () => Effect.succeed(JR.DidNot()) },
       });
       expect(yield* runner.start(request())).toEqual({ _tag: "Refused", reason: "AtCapacity" });
     }),
@@ -450,7 +460,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        github: { ...f.ports.github, updateBranch: () => Effect.succeed("refused" as const) },
+        github: { ...f.ports.github, updateBranch: () => Effect.succeed(JR.DidNot()) },
       });
       yield* runner.start(request({ task: "rebase" }));
       yield* runner.publisherFetched(1, 1);
@@ -465,7 +475,7 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, {
         ...f.ports,
-        github: { ...f.ports.github, updateBranch: () => Effect.succeed(undefined) },
+        github: { ...f.ports.github, updateBranch: () => Effect.succeed(JR.Unknown) },
       });
       yield* runner.start(request({ task: "rebase" }));
       yield* runner.publisherFetched(1, 1);
@@ -485,8 +495,8 @@ describe("the runner's object, from outside", () => {
         ...f.ports,
         github: {
           ...f.ports.github,
-          updateBranch: () => Effect.succeed("refused" as const),
-          branchSha: () => Effect.succeed("head0"),
+          updateBranch: () => Effect.succeed(JR.DidNot()),
+          branchSha: () => Effect.succeed(JR.Did("head0")),
         },
       });
       yield* runner.start(request({ task: "rebase" }));
@@ -508,7 +518,7 @@ describe("the runner's object, from outside", () => {
         deliver: () =>
           Deferred.succeed(begun, undefined).pipe(
             Effect.andThen(Effect.sleep(R.NOTIFY_FOR_MS + 1)),
-            Effect.as(false),
+            Effect.as(JR.DidNot()),
           ),
       });
       yield* runner.start(request());
@@ -533,7 +543,7 @@ describe("the runner's object, from outside", () => {
         containers: {
           ...f.ports.containers,
           status: (a, r, t) =>
-            known ? f.ports.containers.status(a, r, t) : Effect.succeed(undefined),
+            known ? f.ports.containers.status(a, r, t) : Effect.succeed(JR.Unknown),
         },
       });
       yield* runner.start(request());
@@ -662,6 +672,59 @@ describe("the runner's object, from outside", () => {
       }),
   );
 
+  it.effect("sends no start owed past its boot deadline, whatever call runs what is owed", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      // The first start answers nothing: it stays owed, to be tried again.
+      let starts = 0;
+      const f = fakes({
+        containers: {
+          ...fakes().ports.containers,
+          start: () =>
+            Effect.sync(() => {
+              starts++;
+              return JR.Unknown;
+            }),
+        },
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      expect(starts).toBe(1);
+      expect(m.s.owed.map((o) => o.command._tag)).toContain("StartContainer");
+      // Past the boot deadline, a start asked again, not the alarm, runs what is owed first.
+      yield* TestClock.adjust(R.BOOT_MS);
+      yield* runner.start(request());
+      expect(starts).toBe(1);
+    }),
+  );
+
+  it.effect(
+    "sends no PR read owed past the start's staleness, whatever call runs what is owed",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        // The read dies as it is made, as with an eviction: it stays owed, to be tried again.
+        let reads = 0;
+        const f = fakes({
+          github: {
+            ...fakes().ports.github,
+            readPr: () =>
+              Effect.suspend(() => {
+                reads++;
+                return Effect.die("evicted as it read");
+              }),
+          },
+        });
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* Effect.exit(runner.start(request()));
+        expect(reads).toBe(1);
+        expect(m.s.owed.map((o) => o.command._tag)).toContain("ReadPr");
+        // Past the start's staleness, a call the record does not take runs what is owed: a
+        // cancel, which moves nothing while it accepts.
+        yield* TestClock.adjust(R.STALE_MS);
+        yield* runner.cancel(yield* JR.digestOf(request()));
+        expect(reads).toBe(1);
+      }),
   it.effect("done answers what the machine recorded, wherever the run's deadline falls", () =>
     Effect.gen(function* () {
       // The deadline one before, at, or one after done is asked; or crossed while its files are
@@ -706,12 +769,22 @@ describe("the runner's object, from outside", () => {
         let up = false;
         const f = fakes({
           containers: {
-            start: () => Effect.sync(() => (up = true)),
-            stop: () => Effect.void,
-            status: () => Effect.sync(() => up),
+            start: () =>
+              Effect.sync(() => {
+                up = true;
+                return JR.Did();
+              }),
+            stop: () => Effect.succeed(JR.Did()),
+            status: () => Effect.sync(() => JR.Did(up)),
             destroy: () =>
               Effect.sync(() => {
                 up = false;
+                return JR.Did();
+              }),
+            destroyAttempt: () =>
+              Effect.sync(() => {
+                up = false;
+                return JR.Did();
               }),
           },
         });

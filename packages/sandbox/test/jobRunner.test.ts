@@ -70,7 +70,7 @@ const memory = () => {
       op(() => {
         if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
         if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
-        s.spec = undefined;
+        if (s.job === undefined) s.spec = undefined;
       }),
     spec: op(() => s.spec),
     putSpec: (spec) =>

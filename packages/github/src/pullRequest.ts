@@ -88,7 +88,8 @@ export interface StackRef {
  * not take for an event of a named label at a time (a null item, one with no label, of another
  * kind); it keeps its place, and says nothing of which label it was or when.
  *
- * `id`: the event's node id, which places it in the PR's history; none when the answer gave none.
+ * `id`: the event's node id, by which a write of the queue's claims the event its own write made;
+ * none when the answer gave none. Where an event falls in the PR's history is `labelEventCount`'s.
  * `byApp`: made by this App's installation, as its `actor` says; absent, someone else's.
  */
 export type LabelEvent =
@@ -100,6 +101,9 @@ export type LabelEvent =
       readonly byApp?: true;
     }
   | { readonly kind: "unreadable"; readonly id?: string };
+
+/** A PR's last label events, oldest first, and how many it has in all, as one read gives them. */
+export type LabelHistory = Pick<PullRequest, "labelEvents" | "labelEventCount">;
 
 export interface PullRequest {
   readonly number: PrNumber;
@@ -123,6 +127,17 @@ export interface PullRequest {
    * answer gave no count.
    */
   readonly labelEventCount?: number;
+  /**
+   * Labels a write of the queue's puts on that GitHub does not show on the PR yet. Never set by a
+   * read of GitHub, and never in `labels`: only the queue's label view sets it, so a step can tell
+   * a label on its way from one a person took off.
+   */
+  readonly adding?: ReadonlyArray<string>;
+  /**
+   * The labels GitHub's own read showed, under the queue's label view: what admits a PR, starts
+   * its job and merges it. Absent on a read of GitHub itself, whose `labels` are GitHub's.
+   */
+  readonly onGitHub?: ReadonlyArray<string>;
   /**
    * The changed files, up to 100: what the trunk's code owners are checked against. Empty when
    * the query did not ask.
@@ -274,8 +289,9 @@ export interface RepoSnapshot {
   /** Queue labels the repo does not have yet, of trigger, priority and failed, in that order. */
   readonly missingLabels: ReadonlyArray<string>;
   /**
-   * PRs a reader of the snapshot needed and could not read this time: neither listed nor known
-   * not to be. GitHub's own snapshot names none.
+   * PRs whose read a reader of the snapshot cannot use this time (their label history does not add
+   * up): nothing is decided of them, and they are read again next time. GitHub's own snapshot
+   * names none.
    */
   readonly unread?: ReadonlyArray<PrNumber>;
 }

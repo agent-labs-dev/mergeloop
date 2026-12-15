@@ -154,6 +154,161 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aLabelWriteKeepsWhereItsHistoryStoodAndTheEventThatSettledIt", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.enqueue({ pr: 1, op: "a", label: { decided: T0, after: 7 } }, T0);
+      yield* q.enqueue({ pr: 1, op: "b", label: { decided: T0, after: 0 } }, T0);
+      yield* q.enqueue({ pr: 1, op: "c", label: { decided: T0, after: 9 } }, T0);
+      expect((yield* q.labelEffects).map((e) => e.after)).toEqual([7, 0, 9]);
+      const [a, b, c] = yield* q.labelEffects;
+      expect(Option.map(yield* q.labelEffect(b?.seq ?? 0), (e) => e.op)).toEqual(Option.some("b"));
+      yield* q.enqueue({ pr: 2, op: "comment" }, T0);
+      expect(yield* q.labelEffect((c?.seq ?? 0) + 1)).toEqual(Option.none());
+      yield* q.settle([a?.seq ?? 0, b?.seq ?? 0], T0 + 1, new Map([[a?.seq ?? 0, "LE_9"]]));
+      // A claim stays the first one.
+      yield* q.settle([a?.seq ?? 0], T0 + 2, new Map([[a?.seq ?? 0, "LE_10"]]));
+      expect((yield* q.labelEffects).map((e) => [e.settled, e.claimed])).toEqual([
+        [Option.some(T0 + 1), Option.some("LE_9")],
+        [Option.some(T0 + 1), Option.none()],
+        [Option.none(), Option.none()],
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPrsCountOfLabelEventsMovesOnlyForward", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.sawLabels(
+        [
+          [1, 5],
+          [2, 3],
+        ],
+        T0,
+      );
+      // A read that lags moves no count back; its time is the PR's last read.
+      yield* q.sawLabels(
+        [
+          [1, 4],
+          [3, 0],
+        ],
+        T0 + 1,
+      );
+      expect(yield* q.labelReads([1, 2, 3, 4])).toEqual(
+        new Map([
+          [1, 5],
+          [2, 3],
+          [3, 0],
+        ]),
+      );
+      // Only the PRs asked for.
+      expect(yield* q.labelReads([2])).toEqual(new Map([[2, 3]]));
+      yield* q.pruneLabelReads(T0 + 1);
+      expect(yield* q.labelReads([1, 2, 3])).toEqual(
+        new Map([
+          [1, 5],
+          [3, 0],
+        ]),
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // Every list a store function takes is one bound JSON text, under a Durable Object's 100
+  // parameters at any length.
+  for (const n of [0, 1, 99, 100, 101, 1000]) {
+    it.effect(`takesListsOf${n}WithinADurableObjectsLimits`, () =>
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        const prs = Array.from({ length: n }, (_, i) => i + 1);
+        for (const pr of prs) {
+          yield* q.enqueue({ pr, op: { op: "label", pr }, label: { decided: T0, after: 0 } }, T0);
+        }
+        const seqs = (yield* q.labelEffects).map((e) => e.seq);
+        yield* q.settle(seqs, T0 + 1, new Map(seqs.map((s) => [s, `LE_${s}`] as const)));
+        const effects = yield* q.labelEffects;
+        expect(effects.filter((e) => Option.isSome(e.settled))).toHaveLength(n);
+        expect(effects.filter((e) => Option.isSome(e.claimed))).toHaveLength(n);
+        yield* q.sawLabels(
+          prs.map((pr) => [pr, pr] as const),
+          T0,
+        );
+        expect((yield* q.labelReads(prs)).size).toBe(n);
+        yield* q.keepForkWaits(prs);
+      }).pipe(Effect.provide(Stores)),
+    );
+  }
+
+  it.effect("aBillingCountHoldsBackNoGitHubWriteOfItsPrNorOneACount", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.enqueue({ pr: 1, op: { op: "billing" } }, T0);
+      yield* q.enqueue({ pr: 1, op: { op: "comment" } }, T0);
+      yield* q.enqueue({ pr: 1, op: { op: "billing", n: 2 } }, T0);
+      const [count] = yield* q.outbox(10);
+      yield* q.retry(count?.seq ?? 0, T0 + 1_000_000);
+      // The comment goes behind no count; the second count waits behind the first.
+      expect((yield* q.due(T0, 10)).map((o) => o.op)).toEqual([{ op: "comment" }]);
+      yield* q.done((yield* q.due(T0, 10))[0]?.seq ?? 0);
+      expect(yield* q.due(T0, 10)).toEqual([]);
+      expect(yield* q.nextWrite).toEqual(Option.some(T0 + 1_000_000));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aLabelWriteStaysAsAnEffectUntilAReadSettlesItOrItsTimeIsPast", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.enqueue({ pr: 1, op: "add", label: { decided: T0, after: 0 } }, T0);
+      yield* q.enqueue({ pr: 1, op: "comment" }, T0);
+      yield* q.enqueue({ pr: 2, op: "remove", label: { decided: T0, after: 0 } }, T0);
+      yield* q.enqueue({ pr: 3, op: "add", label: { decided: T0 + 1, after: 0 } }, T0 + 1);
+      const [add, comment, remove, other] = yield* q.outbox(10);
+      expect(add?.decided).toEqual(Option.some(T0));
+      expect(comment?.decided).toEqual(Option.none());
+      // Delivered or refused for good, a label write is no longer to make, and its PR's next
+      // write is due behind it; a comment is no label effect.
+      yield* q.delivered(add?.seq ?? 0, T0 + 5);
+      yield* q.refused(remove?.seq ?? 0);
+      expect((yield* q.outbox(10)).map((o) => o.op)).toEqual(["comment", "add"]);
+      expect((yield* q.due(T0 + 5, 10)).map((o) => o.op)).toEqual(["comment", "add"]);
+      expect(yield* q.nextWrite).toEqual(Option.some(T0));
+      expect(
+        (yield* q.labelEffects).map((e) => [
+          e.pr,
+          e.op,
+          e.decided,
+          e.delivered,
+          e.refused,
+          e.settled,
+        ]),
+      ).toEqual([
+        [1, "add", T0, Option.some(T0 + 5), false, Option.none()],
+        [2, "remove", T0, Option.none(), true, Option.none()],
+        [3, "add", T0 + 1, Option.none(), false, Option.none()],
+      ]);
+      // A read settles a write once, at its first time; one settled before not yet made is gone
+      // from the writes to make.
+      yield* q.settle([], T0 + 6);
+      yield* q.settle([add?.seq ?? 0, other?.seq ?? 0], T0 + 10);
+      yield* q.settle([add?.seq ?? 0], T0 + 20);
+      expect((yield* q.labelEffects).map((e) => [e.pr, e.settled])).toEqual([
+        [1, Option.some(T0 + 10)],
+        [2, Option.none()],
+        [3, Option.some(T0 + 10)],
+      ]);
+      expect((yield* q.outbox(10)).map((o) => o.op)).toEqual(["comment"]);
+      // Settled or made ones go after their time; a refused one stays until settled.
+      yield* q.enqueue({ pr: 4, op: "add", label: { decided: T0 + 1, after: 0 } }, T0 + 1);
+      const [made] = (yield* q.outbox(10)).filter((o) => o.pr === 4);
+      yield* q.delivered(made?.seq ?? 0, T0 + 12);
+      yield* q.pruneLabelWrites(T0 + 10);
+      expect((yield* q.labelEffects).map((e) => e.pr)).toEqual([2, 3, 4]);
+      yield* q.pruneLabelWrites(T0 + 11);
+      expect((yield* q.labelEffects).map((e) => e.pr)).toEqual([2, 4]);
+      yield* q.pruneLabelWrites(T0 + 13);
+      expect((yield* q.labelEffects).map((e) => e.pr)).toEqual([2]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("aForksWaitKeepsItsStartUntilItEndsOrItsPrIsNoLongerLabeled", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

@@ -40,6 +40,33 @@ export interface OutboxEntry {
   readonly attempts: number;
   /** Not before then. */
   readonly nextAt: number;
+  /** A label write's: the time of the commit that decided it. */
+  readonly decided: Option.Option<number>;
+}
+
+/**
+ * Where a PR's label history stood in the read a label write was decided from: how many label
+ * events the PR had then. Its events from that index on are later than the write.
+ */
+export type Baseline = number;
+
+/** A label write of the outbox, made or not: what reads of GitHub may not show yet. */
+export interface LabelEffect {
+  readonly seq: number;
+  readonly pr: number;
+  readonly op: unknown;
+  /** The time of the commit that decided it: for the record, no rule compares it. */
+  readonly decided: number;
+  /** Where the PR's label history stood when it was decided. */
+  readonly after: Baseline;
+  /** When GitHub took it, if it did. */
+  readonly delivered: Option.Option<number>;
+  /** GitHub refused it for good. */
+  readonly refused: boolean;
+  /** When a read of GitHub first showed its label changed after `after`. */
+  readonly settled: Option.Option<number>;
+  /** The event of its own write that settled it, if one did. */
+  readonly claimed: Option.Option<string>;
 }
 
 type JobRow = {
@@ -60,10 +87,48 @@ type OutboxRow = {
   op: string;
   attempts: number;
   next_at: number;
+  decided: number | null;
 };
 
-/** The first write left of its PR: a PR's writes go out in order. */
-const FIRST_OF_ITS_PR = `NOT EXISTS (SELECT 1 FROM outbox e WHERE e.pr = o.pr AND e.seq < o.seq)`;
+/** A write still to make: not delivered, nor refused for good, nor settled by a read of GitHub. */
+const PENDING = (t: string) =>
+  `${t}.delivered IS NULL AND ${t}.refused = 0 AND ${t}.settled IS NULL`;
+
+/** Whether a row is a billing count, not a GitHub write. */
+const BILLING = (t: string) => `coalesce(json_extract(${t}.op, '$.op') = 'billing', 0)`;
+
+/**
+ * The first write left of its PR: a PR's writes go out in order. A billing count has an order of
+ * its own: one waiting for billing never holds back a GitHub write, nor one a count.
+ */
+const FIRST_OF_ITS_PR = `NOT EXISTS (SELECT 1 FROM outbox e WHERE e.pr = o.pr AND e.seq < o.seq
+  AND ${PENDING("e")} AND ${BILLING("e")} = ${BILLING("o")})`;
+
+type LabelEffectRow = {
+  seq: number;
+  pr: number;
+  op: string;
+  decided: number;
+  delivered: number | null;
+  refused: number;
+  settled: number | null;
+  /** Set on every row whose `decided` is: the table's CHECK. */
+  after_count: number;
+  claimed: string | null;
+};
+
+const labelEffect = (r: LabelEffectRow): Effect.Effect<LabelEffect, StoreError> =>
+  Effect.map(parseJson(r.op, "outbox op"), (op) => ({
+    seq: r.seq,
+    pr: r.pr,
+    op,
+    decided: r.decided,
+    after: r.after_count,
+    delivered: option(r.delivered),
+    refused: r.refused === 1,
+    settled: option(r.settled),
+    claimed: option(r.claimed),
+  }));
 
 const outboxEntry = (r: OutboxRow): Effect.Effect<OutboxEntry, StoreError> =>
   Effect.map(parseJson(r.op, "outbox op"), (op) => ({
@@ -72,6 +137,7 @@ const outboxEntry = (r: OutboxRow): Effect.Effect<OutboxEntry, StoreError> =>
     op,
     attempts: r.attempts,
     nextAt: r.next_at,
+    decided: option(r.decided),
   }));
 
 const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
@@ -154,9 +220,51 @@ export class QueueStore extends Context.Service<
      * status comment shows only its last, and one GitHub keeps refusing piles up no rows.
      */
     readonly enqueue: (
-      write: { readonly pr: number; readonly op: unknown; readonly replaces?: string },
+      write: {
+        readonly pr: number;
+        readonly op: unknown;
+        readonly replaces?: string;
+        /**
+         * A label write's: the commit's time, for the record, and where its PR's label history
+         * stood in the read it was decided from. A label write has both, or it is not stored.
+         */
+        readonly label?: { readonly decided: number; readonly after: Baseline };
+      },
       now: number,
     ) => Effect.Effect<void, StoreError>;
+    /** Every label write, to make or made, settled or not: what the reads of GitHub compare. */
+    readonly labelEffects: Effect.Effect<ReadonlyArray<LabelEffect>, StoreError>;
+    /** The label write `seq`, if it is one. */
+    readonly labelEffect: (seq: number) => Effect.Effect<Option.Option<LabelEffect>, StoreError>;
+    /** Each of `prs`' count of label events at the queue's last read of it, of those it read. */
+    readonly labelReads: (
+      prs: ReadonlyArray<number>,
+    ) => Effect.Effect<ReadonlyMap<number, Baseline>, StoreError>;
+    /** Reads at `at` counted each PR's label events so: a count moves forward only. */
+    readonly sawLabels: (
+      counts: ReadonlyArray<readonly [pr: number, count: Baseline]>,
+      at: number,
+    ) => Effect.Effect<void, StoreError>;
+    /** Lets go of the counts of PRs no read saw since `before`. */
+    readonly pruneLabelReads: (before: number) => Effect.Effect<void, StoreError>;
+    /** GitHub took the label write `seq` at `at`: it stays until a read shows it. */
+    readonly delivered: (seq: number, at: number) => Effect.Effect<void, StoreError>;
+    /** GitHub refused the label write `seq` for good: it stays until a person's change settles it. */
+    readonly refused: (seq: number) => Effect.Effect<void, StoreError>;
+    /**
+     * A read at `at` showed the label writes `seqs`' labels changed after they were decided; with
+     * `claimed`, by the event of each one's own write, which no other write of the queue's takes.
+     */
+    readonly settle: (
+      seqs: ReadonlyArray<number>,
+      at: number,
+      claimed?: ReadonlyMap<number, string>,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * Lets go of the label writes settled, or made, before `before`: a read older than that is
+     * none the steps make. One refused for good stays until a read settles it.
+     */
+    readonly pruneLabelWrites: (before: number) => Effect.Effect<void, StoreError>;
     /** Up to `limit` writes left to make, in order, due or not. */
     readonly outbox: (limit: number) => Effect.Effect<ReadonlyArray<OutboxEntry>, StoreError>;
     /** Up to `limit` writes that can be made at `now`: due, and the first left of their PR. */
@@ -349,28 +457,98 @@ export class QueueStore extends Context.Service<
               yield* sql`DELETE FROM outbox
                 WHERE pr = ${write.pr} AND replaces = ${replaces} AND attempts > 0`;
             }
-            yield* sql`INSERT INTO outbox (pr, op, replaces, next_at, at)
-              VALUES (${write.pr}, ${json}, ${replaces}, ${now}, ${now})`;
+            const decided = write.label?.decided ?? null;
+            const after = write.label?.after ?? null;
+            if (after !== null) yield* naturals({ after });
+            yield* sql`INSERT INTO outbox (pr, op, replaces, next_at, at, decided, after_count)
+              VALUES (${write.pr}, ${json}, ${replaces}, ${now}, ${now}, ${decided}, ${after})`;
           }).pipe(wrap("enqueue write")),
+        labelEffects: Effect.gen(function* () {
+          const rows = yield* sql<LabelEffectRow>`SELECT seq, pr, op, decided, delivered,
+              refused, settled, after_count, claimed
+            FROM outbox WHERE decided IS NOT NULL ORDER BY seq`;
+          return yield* Effect.forEach(rows, labelEffect);
+        }).pipe(wrap("read label writes")),
+        labelEffect: (seq) =>
+          Effect.gen(function* () {
+            const [row] = yield* sql<LabelEffectRow>`SELECT seq, pr, op, decided, delivered,
+                refused, settled, after_count, claimed
+              FROM outbox WHERE seq = ${seq} AND decided IS NOT NULL`;
+            return row === undefined ? Option.none() : Option.some(yield* labelEffect(row));
+          }).pipe(wrap("read a label write")),
+        labelReads: (prs) =>
+          Effect.gen(function* () {
+            if (prs.length === 0) return new Map<number, Baseline>();
+            const rows = yield* sql<{ pr: number; count: number }>`SELECT pr, count FROM label_reads
+              WHERE pr IN (SELECT value FROM json_each(${JSON.stringify(prs)}))`;
+            return new Map(rows.map((r) => [r.pr, r.count] as const));
+          }).pipe(wrap("read label counts")),
+        sawLabels: (counts, at) =>
+          Effect.gen(function* () {
+            if (counts.length === 0) return;
+            yield* naturals({ at });
+            for (const [pr, count] of counts) yield* naturals({ pr, count });
+            yield* sql`INSERT INTO label_reads (pr, count, at)
+              SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), ${at}
+                FROM json_each(${JSON.stringify(counts)}) WHERE true
+              ON CONFLICT (pr) DO UPDATE SET count = max(count, excluded.count), at = excluded.at`;
+          }).pipe(wrap("record label counts")),
+        pruneLabelReads: (before) =>
+          sql`DELETE FROM label_reads WHERE at < ${before}`.pipe(
+            Effect.asVoid,
+            wrap("prune label counts"),
+          ),
+        delivered: (seq, at) =>
+          sql`UPDATE outbox SET delivered = ${at} WHERE seq = ${seq}`.pipe(
+            Effect.asVoid,
+            wrap("deliver label write"),
+          ),
+        refused: (seq) =>
+          sql`UPDATE outbox SET refused = 1 WHERE seq = ${seq}`.pipe(
+            Effect.asVoid,
+            wrap("refuse label write"),
+          ),
+        // A list of any length is one bound JSON text: a Durable Object takes at most 100.
+        settle: (seqs, at, claimed) =>
+          Effect.gen(function* () {
+            if (seqs.length === 0) return;
+            yield* sql`UPDATE outbox SET settled = ${at}
+              WHERE seq IN (SELECT value FROM json_each(${JSON.stringify(seqs)}))
+                AND settled IS NULL`;
+            const claims = [...(claimed ?? [])];
+            if (claims.length === 0) return;
+            yield* sql`UPDATE outbox SET claimed = (SELECT json_extract(c.value, '$[1]')
+                FROM json_each(${JSON.stringify(claims)}) c
+                WHERE json_extract(c.value, '$[0]') = outbox.seq)
+              WHERE seq IN (SELECT json_extract(value, '$[0]')
+                FROM json_each(${JSON.stringify(claims)})) AND claimed IS NULL`;
+          }).pipe(wrap("settle label writes")),
+        pruneLabelWrites: (before) =>
+          sql`DELETE FROM outbox WHERE settled < ${before} OR delivered < ${before}`.pipe(
+            Effect.asVoid,
+            wrap("prune label writes"),
+          ),
         outbox: (limit) =>
           Effect.gen(function* () {
             yield* naturals({ limit });
-            const rows = yield* sql<OutboxRow>`SELECT seq, pr, op, attempts, next_at
-              FROM outbox ORDER BY seq LIMIT ${limit}`;
+            const rows = yield* sql<OutboxRow>`SELECT seq, pr, op, attempts, next_at, decided
+              FROM outbox o WHERE ${sql.literal(PENDING("o"))} ORDER BY seq LIMIT ${limit}`;
             return yield* Effect.forEach(rows, outboxEntry);
           }).pipe(wrap("read outbox")),
         // By `outbox_due`, in its order: the scan stops at the first rows that qualify.
         due: (now, limit) =>
           Effect.gen(function* () {
             yield* naturals({ now, limit });
-            const rows = yield* sql<OutboxRow>`SELECT o.seq, o.pr, o.op, o.attempts, o.next_at
+            const rows = yield* sql<OutboxRow>`SELECT o.seq, o.pr, o.op, o.attempts, o.next_at,
+                o.decided
               FROM outbox o
-              WHERE o.next_at <= ${now} AND ${sql.literal(FIRST_OF_ITS_PR)}
+              WHERE o.next_at <= ${now} AND ${sql.literal(PENDING("o"))}
+                AND ${sql.literal(FIRST_OF_ITS_PR)}
               ORDER BY o.next_at, o.seq LIMIT ${limit}`;
             return yield* Effect.forEach(rows, outboxEntry);
           }).pipe(wrap("read due writes")),
         nextWrite: sql<{ at: number }>`SELECT o.next_at AS at FROM outbox o
-          WHERE ${sql.literal(FIRST_OF_ITS_PR)}
+          WHERE ${sql.literal(PENDING("o"))} AND ${sql.literal(FIRST_OF_ITS_PR)}
           ORDER BY o.next_at, o.seq LIMIT 1`.pipe(
           Effect.map((rows) => option(rows[0]?.at)),
           wrap("read next write"),

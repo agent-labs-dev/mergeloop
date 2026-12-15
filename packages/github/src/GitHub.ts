@@ -20,6 +20,7 @@ import type { BranchRules, CheckListing, Checks, FailedJob, RerunOutcome } from 
 import type { GitHubError } from "./errors.ts";
 import type {
   BranchMerge,
+  LabelHistory,
   MergeOutcome,
   MergeState,
   PullRequest,
@@ -56,6 +57,17 @@ export class GitHub extends Context.Service<
       repo: RepoName,
       number: PrNumber,
     ) => Effect.Effect<PullRequest, GitHubError>;
+    /**
+     * PR `number`'s last `last` label events, at most `LABEL_HISTORY_MOST`, and how many it has in
+     * all: a longer look back than `pullRequest`'s, for a write whose baseline its window passed.
+     *
+     * Requests: 1.
+     */
+    readonly labelHistory: (
+      repo: RepoName,
+      number: PrNumber,
+      last: number,
+    ) => Effect.Effect<LabelHistory, GitHubError>;
     /**
      * The open PRs of a stack, bottom to top. Every layer that is not open is left out: merged,
      * and closed without merging too.

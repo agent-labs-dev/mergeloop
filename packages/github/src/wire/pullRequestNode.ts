@@ -10,6 +10,7 @@ import {
   type Actor,
   checkCodeOwners,
   type LabelEvent,
+  type LabelHistory,
   type PullRequest,
   type RepoSnapshot,
   type ReviewNode,
@@ -130,6 +131,12 @@ const labelEventCount = (node: Json): { readonly labelEventCount?: number } => {
   const n = u64(at(node, "labelEvents", "totalCount"));
   return n === undefined ? {} : { labelEventCount: n };
 };
+
+/** A PR node's label events and their count: `LabelHistory`. */
+export const readLabelHistory = (node: Json, bot?: string): LabelHistory => ({
+  labelEvents: labelEvents(node, bot),
+  ...labelEventCount(node),
+});
 
 /**
  * A PR node read, without its code owners checked: serde's `PullRequest`, and its label events,

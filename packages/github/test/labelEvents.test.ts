@@ -276,3 +276,66 @@ describe("a PR's label events", () => {
     );
   });
 });
+
+describe("a PR's label history, read further back", () => {
+  const history = (nodes: Array<Json>, totalCount: number) =>
+    JSON.stringify({
+      data: { repository: { pullRequest: { labelEvents: { totalCount, nodes } } } },
+    });
+  const event = (i: number): Json => ({
+    __typename: "LabeledEvent",
+    id: `LE_${i}`,
+    createdAt: "2026-12-02T15:49:56Z",
+    actor: { __typename: "User", login: "a" },
+    label: { name: "bug" },
+  });
+
+  it.effect("asksForTheLastEventsItIsToldUpToAPage", () =>
+    Effect.gen(function* () {
+      const fake = serve([
+        [200, "", history([event(1), event(2)], 40)],
+        [200, "", history([], 0)],
+      ]);
+      const read = yield* Effect.provide(
+        GitHub.use((gh) => gh.labelHistory(repo(), 377, 35)),
+        fake.layer,
+      );
+      expect(read.labelEventCount).toBe(40);
+      expect(read.labelEvents.map((e) => e.id)).toEqual(["LE_1", "LE_2"]);
+      yield* Effect.provide(
+        GitHub.use((gh) => gh.labelHistory(repo(), 377, 500)),
+        fake.layer,
+      );
+      const asked = fake.calls.map((c) => JSON.parse(c.body) as { variables: { last: number } });
+      expect(asked.map((b) => b.variables.last)).toEqual([35, Q.LABEL_HISTORY_MOST]);
+      expect(Q.LABEL_HISTORY).toContain("timelineItems(last: $last");
+    }),
+  );
+
+  it.effect("isNotFoundAsThePrOnlyWhenTheRepoAnswered", () =>
+    Effect.gen(function* () {
+      const noPr = serve([
+        [200, "", JSON.stringify({ data: { repository: { pullRequest: null } } })],
+      ]);
+      const pr = yield* Effect.flip(
+        Effect.provide(
+          GitHub.use((gh) => gh.labelHistory(repo(), 377, 30)),
+          noPr.layer,
+        ),
+      );
+      expect(pr).toMatchObject({ _tag: "GitHubNotFound", pr: 377 });
+      const noRepo = serve([
+        [200, "", JSON.stringify({ data: { repository: null } })],
+        [200, "", JSON.stringify({ data: { repository: null } })],
+      ]);
+      for (const read of [
+        GitHub.use((gh) => gh.labelHistory(repo(), 377, 30)),
+        GitHub.use((gh) => gh.pullRequest(repo(), 377)),
+      ]) {
+        const e = yield* Effect.flip(Effect.provide(read, noRepo.layer));
+        expect(e._tag).toBe("GitHubNotFound");
+        expect(e._tag === "GitHubNotFound" && e.pr).toBeUndefined();
+      }
+    }),
+  );
+});

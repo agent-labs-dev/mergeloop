@@ -8,10 +8,21 @@ import * as Q from "../graphql/queries.ts";
 import type { Api } from "../http/Api.ts";
 import { Cursors } from "../http/paging.ts";
 import { refPath } from "../http/paths.ts";
-import type { MergeState, PullRequest, RepoSnapshot, SnapshotParts } from "../pullRequest.ts";
+import type {
+  LabelHistory,
+  MergeState,
+  PullRequest,
+  RepoSnapshot,
+  SnapshotParts,
+} from "../pullRequest.ts";
 import { commitsOf, diffIdOf } from "../wire/compare.ts";
 import { arr, at, bool, isNull, type Json, obj, str, u64, WireError } from "../wire/json.ts";
-import { fromNode, fromParts, hasBotLabelEvent } from "../wire/pullRequestNode.ts";
+import {
+  fromNode,
+  fromParts,
+  hasBotLabelEvent,
+  readLabelHistory,
+} from "../wire/pullRequestNode.ts";
 
 type Api_ = Api["Service"];
 
@@ -198,12 +209,51 @@ export const pullRequest = (
 ): Effect.Effect<PullRequest, GitHubError> =>
   Effect.gen(function* () {
     const data = yield* api.graphql("pull request", Q.PULL_REQUEST, vars(repo, { number }));
-    const r = at(data, "repository");
-    if (obj(at(r, "pullRequest")) === undefined) {
-      return yield* new GitHubNotFound({ what: `no PR #${number} in ${repo.toString()}` });
-    }
+    const r = yield* prOf(data, repo, number);
     const login = yield* botFor([at(r, "pullRequest")], bot);
     return yield* parsing("pull request", () => fromNode(at(r, "pullRequest"), r, login));
+  });
+
+/**
+ * The `repository` of an answer about PR `number`: not found as the repo when GitHub has none by
+ * that name, and as the PR, naming it, only when the repo answered with no such PR.
+ */
+const prOf = (data: Json, repo: RepoName, number: PrNumber) =>
+  Effect.gen(function* () {
+    const r = at(data, "repository");
+    if (obj(r) === undefined) {
+      return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
+    }
+    if (obj(at(r, "pullRequest")) === undefined) {
+      return yield* new GitHubNotFound({
+        what: `no PR #${number} in ${repo.toString()}`,
+        pr: number,
+      });
+    }
+    return r;
+  });
+
+/**
+ * PR `number`'s last `last` label events (at most `LABEL_HISTORY_MOST`), and their count, those
+ * of `bot` (this App's login) marked the App's.
+ */
+export const labelHistory = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+  last: number,
+  bot?: Bot,
+): Effect.Effect<LabelHistory, GitHubError> =>
+  Effect.gen(function* () {
+    const n = Math.max(1, Math.min(Math.floor(last), Q.LABEL_HISTORY_MOST));
+    const data = yield* api.graphql(
+      "label history",
+      Q.LABEL_HISTORY,
+      vars(repo, { number, last: n }),
+    );
+    const r = yield* prOf(data, repo, number);
+    const login = yield* botFor([at(r, "pullRequest")], bot);
+    return yield* parsing("label history", () => readLabelHistory(at(r, "pullRequest"), login));
   });
 
 /** How many of the PR's first 100 review threads are unresolved, as GitHub has them now. */

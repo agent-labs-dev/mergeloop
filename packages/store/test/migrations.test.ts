@@ -51,6 +51,7 @@ describe("Migrations", () => {
         [1, "repo_store"],
         [2, "heard"],
         [3, "queue_steps"],
+        [4, "outbox_effects"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -70,6 +71,7 @@ describe("Migrations", () => {
         "job_errors",
         "jobs",
         "label_heads",
+        "label_reads",
         "lane_runs",
         "lanes",
         "merged_recently",
@@ -91,6 +93,24 @@ describe("Migrations", () => {
     expect(digest(HEARD_DDL)).toBe(HEARD_DIGEST);
   });
 
+  it.effect("refuseALabelWriteWithNoBaseline", () =>
+    Effect.gen(function* () {
+      yield* migrate;
+      const insert = (decided: number | null, after: number | null) =>
+        Effect.exit(
+          exec(
+            "INSERT INTO outbox (pr, op, next_at, at, decided, after_count) VALUES (1, '{}', 0, 0, ?, ?)",
+            decided,
+            after,
+          ),
+        );
+      expect(Exit.isSuccess(yield* insert(5, 3))).toBe(true);
+      expect(Exit.isSuccess(yield* insert(null, null))).toBe(true);
+      expect(Exit.isFailure(yield* insert(5, null))).toBe(true);
+      expect(Exit.isFailure(yield* insert(null, 3))).toBe(true);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
   it.effect("bringTheLabelHeadsUpToDateFromMainsMigrations", () =>
     Effect.gen(function* () {
       yield* migrateWith({
@@ -98,7 +118,10 @@ describe("Migrations", () => {
         "2_heard": migrations["2_heard"],
       });
       yield* exec("INSERT INTO label_heads (pr, label, head_sha) VALUES (9, 'mp', 'old')");
-      expect(yield* migrate).toEqual([[3, "queue_steps"]]);
+      expect(yield* migrate).toEqual([
+        [3, "queue_steps"],
+        [4, "outbox_effects"],
+      ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
         return yield* (yield* RepoStore).labelling(9, "mp");

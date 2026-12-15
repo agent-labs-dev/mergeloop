@@ -113,7 +113,7 @@ describe("a failing head-of-line outbox row blocks subsequent commands and alarm
             _tag: "Done",
             attempt: 1,
             run: 1,
-            output: "{}",
+            result: { _tag: "Output", output: "{}" },
           }),
         );
 

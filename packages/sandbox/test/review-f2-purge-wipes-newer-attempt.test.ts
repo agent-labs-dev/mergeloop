@@ -129,7 +129,7 @@ describe("Purge does not wipe owed commands of a newer attempt", () => {
           _tag: "Done",
           attempt: 1,
           run: 1,
-          output: "{}",
+          result: { _tag: "Output", output: "{}" },
         });
         expect(s.job?.phase._tag).toBe("Delivered");
 

@@ -196,7 +196,12 @@ const life = (m: ReturnType<typeof memory>, obj: Effect.Success<ReturnType<typeo
     const job = m.s.job as R.Job;
     const run = runOf(job);
     yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
-    yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+    yield* obj.event({
+      _tag: "Done",
+      attempt: job.attempt,
+      run,
+      result: { _tag: "Output", output: "{}" },
+    });
     return reply;
   });
 
@@ -448,7 +453,12 @@ describe("the runner's object", () => {
       const tick = yield* Effect.forkChild(fire(m, obj));
       while (!inFlight) yield* Effect.yieldNow;
       // Done is stored at once, and what it owes left to the drain in flight.
-      yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+      yield* obj.event({
+        _tag: "Done",
+        attempt: job.attempt,
+        run,
+        result: { _tag: "Output", output: "{}" },
+      });
       expect(m.s.job?.phase).toMatchObject({ ending: { _tag: "Output" } });
       // Interrupting the tick waits for its drain, which runs to the end once the check answers.
       const interrupted = yield* Effect.forkChild(Fiber.interrupt(tick));
@@ -723,7 +733,12 @@ describe("the runner's object", () => {
             else {
               const run = runOf(job);
               yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
-              yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+              yield* obj.event({
+                _tag: "Done",
+                attempt: job.attempt,
+                run,
+                result: { _tag: "Output", output: "{}" },
+              });
               if (phaseOf(m) !== "Delivered") yield* fire(m, obj);
             }
           }
@@ -809,7 +824,12 @@ describe("the runner's object", () => {
       const job = yield* Effect.andThen(obj.start(request(), "d1"), storage.job);
       const run = runOf(job);
       yield* obj.event({ _tag: "SpecFetched", attempt: 1, run });
-      yield* obj.event({ _tag: "Done", attempt: 1, run, output: "{}" });
+      yield* obj.event({
+        _tag: "Done",
+        attempt: 1,
+        run,
+        result: { _tag: "Output", output: "{}" },
+      });
       yield* fire(m, obj);
       // Behind the Revoke that never answers, the release and the delivery ran.
       expect(ran.map((r) => r.command._tag)).toContain("ReleaseLease");

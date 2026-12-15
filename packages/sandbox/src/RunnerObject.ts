@@ -75,10 +75,18 @@ export interface World {
   /**
    * Runs `command`, and gives what it learned as the machine's event, or nothing when it learned
    * nothing. One that fails, or dies, did not answer: it is tried again on its own schedule. Each
-   * is bounded in time by its port: nothing cuts a command short once it runs. Never runs a
-   * purge: the object does that itself.
+   * is bounded in time by its port: nothing cuts a command short once it runs. `job`: the record
+   * it was found current against. Never runs a purge: the object does that itself.
    */
-  readonly run: (command: Action) => Effect.Effect<R.Event | undefined, unknown>;
+  readonly run: (
+    command: Action,
+    job: R.Job | undefined,
+  ) => Effect.Effect<R.Event | undefined, unknown>;
+  /**
+   * What is written of a command about to run, in the transaction that finds it current and
+   * records its send: what it needs stored before it is sent, judged against the same record.
+   */
+  readonly record?: (command: Action, job: R.Job) => Effect.Effect<void>;
 }
 
 /** The machine the object runs: `runner.ts`'s, unless a test gives another. */
@@ -243,10 +251,12 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
               // The record may have moved the job on: sent only while still the job's.
               const recorded = yield* storage.job;
               if (machine.current(recorded, c, now)) {
+                if (recorded !== undefined && world.record !== undefined)
+                  yield* world.record(c, recorded);
                 yield* storage.retry(first.id, now + retryAfter(first.tries));
                 // In flight from here: this transaction's alarm is past the floor.
                 flying = true;
-                return first;
+                return { ...first, job: recorded };
               }
             }
             yield* storage.strike(first.id);
@@ -262,7 +272,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         }
         if (next === "done") continue;
         tried.add(next.id);
-        const answered = yield* Effect.exit(world.run(next.command));
+        const answered = yield* Effect.exit(world.run(next.command, next.job));
         flying = false;
         // Not answered: left owed, to be tried at its retry.
         if (answered._tag === "Failure") continue;
@@ -352,9 +362,26 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     // A rebuilt object owes what its last instance did not finish: each at its time, on the alarm.
     yield* commit(() => Effect.void);
 
+    /**
+     * `f`, given the machine's step and the one time the transaction reads, in one transaction
+     * with what it reads and writes: a call's own state and the machine's event commit together,
+     * or neither does. Then what it owes runs.
+     */
+    const within = <A>(
+      f: (
+        step: (e: R.Event) => Effect.Effect<ReadonlyArray<R.Reply>>,
+        now: number,
+      ) => Effect.Effect<A>,
+    ) =>
+      Effect.andThen(
+        commit((now) => f((e) => stepIn(e, now), now)),
+        (a) => Effect.as(drain, a),
+      );
+
     return {
       start,
       event,
+      within,
       alarm: tick,
       /** Whether a drain runs now: what the alarm's floor reads. */
       draining: Effect.sync(() => draining),

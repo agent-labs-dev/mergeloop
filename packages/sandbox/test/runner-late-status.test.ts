@@ -55,7 +55,11 @@ for (const phase of ["working", "ending", "stopping"] as const) {
     job = R.step(job, { _tag: "SpecFetched", attempt: 1, run: 1 }, R.TICK_MS + 1).job;
 
     if (phase === "ending") {
-      job = R.step(job, { _tag: "Done", attempt: 1, run: 1, output: "out" }, R.TICK_MS + 2).job;
+      job = R.step(
+        job,
+        { _tag: "Done", attempt: 1, run: 1, result: { _tag: "Output", output: "out" } },
+        R.TICK_MS + 2,
+      ).job;
     } else if (phase === "stopping") {
       job = R.step(job, { _tag: "Cancel", digest: "d" }, R.TICK_MS + 2).job;
     }

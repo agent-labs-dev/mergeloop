@@ -144,7 +144,7 @@ describe("alarm stays armed while owed commands remain", () => {
         _tag: "Done",
         attempt: 1,
         run: 1,
-        output: "{}",
+        result: { _tag: "Output", output: "{}" },
       });
       expect(s.job?.phase._tag).toBe("Delivered");
       evictOnRevoke = true;

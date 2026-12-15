@@ -61,7 +61,9 @@ describe("review 7 I4: end() racing with relay via once() breaks held-usage and 
       { token: TOKEN, running: true, deadline: T0 + 60_000, provider: "anthropic", model: MODEL },
       CAPS,
     );
-    let rejectCut!: (e: Error) => void;
+    // Changed from review 7 (review 8, J9b): every ask of the cut is held until the test fails it,
+    // so nothing rests on elapsed time; the end policy asks a cut more than once, so each fails.
+    const rejects: Array<(e: Error) => void> = [];
     const proxy: ModelProxy = {
       job: "job-a",
       record: {
@@ -72,10 +74,7 @@ describe("review 7 I4: end() racing with relay via once() breaks held-usage and 
         },
         cut: () =>
           new Promise<void>((_, reject) => {
-            rejectCut = reject;
-            // Changed from review 7: the CLI's stream waits for the record's write, so a write
-            // that never settles leaves the read pending; it fails on its own here instead.
-            setTimeout(() => reject(new Error("DO write failed")), 20);
+            rejects.push(reject);
           }),
       },
       credential: async () => cred,
@@ -90,28 +89,47 @@ describe("review 7 I4: end() racing with relay via once() breaks held-usage and 
           headers: { "content-type": "text/event-stream" },
         }),
     };
+    const turns = async (n: number) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
     const res = await handle(proxy, claudeReq());
     const reader = res.body!.getReader();
     const chunks: Array<Uint8Array> = [];
-    let gotStopBeforeCutSettled = false;
-    for (;;) {
-      const r = await reader.read().catch(() => ({ done: true as const, value: undefined }));
-      if (r.done) break;
-      chunks.push(r.value);
+    const stopped = () => {
       const all = new Uint8Array(chunks.reduce((a, b) => a + b.length, 0));
       let at = 0;
       for (const c of chunks) {
         all.set(c, at);
         at += c.length;
       }
-      if (parseSse(all).some((e) => e.event === "message_stop")) {
-        gotStopBeforeCutSettled = true;
-        break;
-      }
+      return parseSse(all).some((e) => e.event === "message_stop");
+    };
+    // What the CLI reads before the usage; then a read pending on the usage's settle.
+    const first = await reader.read();
+    if (!first.done) chunks.push(first.value);
+    let settled = false;
+    const next = reader.read().then(
+      (r) => {
+        if (!r.done) chunks.push(r.value);
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    // The deadline's cut is asked, and the CLI's read waits on it across turns.
+    for (let i = 0; i < 1_000 && rejects.length === 0; i++) await Promise.resolve();
+    expect(rejects.length).toBe(1);
+    await turns(100);
+    expect([settled, stopped()]).toEqual([false, false]);
+    // Then the cut fails, every time it is asked.
+    let failed = 0;
+    for (let i = 0; i < 1_000 && !settled; i++) {
+      while (failed < rejects.length) rejects[failed++]?.(new Error("DO write failed"));
+      await Promise.resolve();
     }
-    rejectCut(new Error("DO write failed"));
-    await new Promise((r) => setTimeout(r, 10));
-    expect([gotStopBeforeCutSettled, memory.inFlight.size]).toEqual([false, 1]);
+    await next;
+    expect([settled, failed > 1, stopped(), memory.inFlight.size]).toEqual([true, true, false, 1]);
   });
 
   it("does not charge the full reservation when deadline passes during a slow 400 error body", async () => {

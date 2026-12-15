@@ -5,8 +5,9 @@
 // (a) the usage held reaches the CLI only after a settle has committed, never after a cut began;
 // (b) a provider's error is never charged;
 // (c) the CLI's stream ends only once no write to the record is in flight;
-// the call ends at the record at most once, nothing stays in flight, nothing polls on, and once
-// the CLI has hung up nothing is asked of the provider and nothing recorded but what lets go.
+// the call ends at the record at most once, nothing stays in flight, nothing polls on, once the
+// CLI has hung up nothing is asked of the provider and nothing recorded but what lets go, and
+// `handle` never throws. The other ways a call goes are in `handlerPaths.test.ts`.
 import * as Redacted from "effect/Redacted";
 import { describe, expect, it } from "vitest";
 import { Bodies } from "../src/bodies.ts";
@@ -238,8 +239,9 @@ const run = async (
       if (s.includes("message_delta") || s.includes("message_stop")) log.push("cli:usage");
       else log.push("cli:chunk");
     }
-  } catch {
-    log.push("cli:threw");
+  } catch (e) {
+    // Never: whatever the record does, `handle` answers the CLI (review 8, J7).
+    log.push(`cli:threw:${String(e)}`);
   }
   // Writes still settling after the response: let them, as the platform's keeping does.
   await turns(200);
@@ -271,6 +273,7 @@ describe("every turn of a call, every trigger, every answer, every way the recor
               const r = await run(trigger, answer, writes, at, reads);
               const label = JSON.stringify({ trigger, answer, writes, at, reads });
               const i = (s: string) => r.log.indexOf(s);
+              expect([label, r.log.filter((x) => x.startsWith("cli:threw"))]).toEqual([label, []]);
               // (a) The usage reaches the CLI only after a settle has committed, never after a cut began.
               const usage = i("cli:usage");
               if (usage >= 0) {

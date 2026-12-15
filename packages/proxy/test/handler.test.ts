@@ -933,7 +933,8 @@ describe("a wait already over before it starts (review 4, F5, F8)", () => {
       going.abort();
       vi.advanceTimersByTime(100);
       expect(ticks).toBe(3);
-      expect(REAL_CLOCK.after(-1).aborted).toBe(false);
+      // A time already past is past at once, synchronously, by the clock contract (`timer`).
+      expect(REAL_CLOCK.after(-1).aborted).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -1301,8 +1302,8 @@ describe("named mutants of review 6 (H7, H9, H10.2, H14, H17, H18)", () => {
   });
 
   const held = (signal: AbortSignal) => {
-    const { record } = memoryRecord(opus());
-    return new Held(record, (p) => p, { signal, body: null });
+    const { proxy, clock } = proxyOf(opus(), upstream(messagesText).fetch);
+    return new Held(proxy, clock, { signal, body: null });
   };
 
   it("what is to run on a hang-up already heard runs at once (H7)", () => {
@@ -1330,6 +1331,12 @@ describe("review 7: one clock behaviour, a cancel that reaches the provider, and
   const START = {
     type: "message_start",
     message: { id: "m", model: "claude-opus-5-5", usage: { input_tokens: 10, output_tokens: 1 } },
+  };
+  // A text block opened, so that its text is a fragment of it.
+  const OPENED = {
+    type: "content_block_start",
+    index: 0,
+    content_block: { type: "text", text: "" },
   };
   const said = (t: string) => ({
     type: "content_block_delta",
@@ -1406,8 +1413,8 @@ describe("review 7: one clock behaviour, a cancel that reaches the provider, and
 
   it("a cancel reaches the provider's stream on every path that cancels it (I9)", async () => {
     const paths: Record<string, { status: number; bytes: Uint8Array; cli: "reads" | "cancels" }> = {
-      "the CLI cancels": { status: 200, bytes: sse([START, said("hi")]), cli: "cancels" },
-      "a secret stops it": { status: 200, bytes: sse([START, said(KEY)]), cli: "reads" },
+      "the CLI cancels": { status: 200, bytes: sse([START, OPENED, said("hi")]), cli: "cancels" },
+      "a secret stops it": { status: 200, bytes: sse([START, OPENED, said(KEY)]), cli: "reads" },
       "an error frame ends it": {
         status: 200,
         bytes: sse([START, { type: "error", error: { type: "overloaded_error", message: "x" } }]),
@@ -1475,7 +1482,7 @@ describe("review 7: one clock behaviour, a cancel that reaches the provider, and
     // Its opening read, no output: neither, told though the request has gone.
     expect([told, memory.refusals, memory.inFlight.size]).toEqual([["other"], 0, 0]);
     // Output reached the CLI before it went: the model ran, and the record says so.
-    const up = cancellable(200, sse([START, said("hi")]));
+    const up = cancellable(200, sse([START, OPENED, said("hi")]));
     const b = proxyOf(opus(), up.fetch);
     const going = new AbortController();
     const got = await handle(b.proxy, request(claude, TOKEN, undefined, going.signal));
@@ -1501,8 +1508,9 @@ describe("review 7: one clock behaviour, a cancel that reaches the provider, and
         },
       },
       request(claude),
-    ).catch(() => undefined);
-    expect([res?.status, cuts, memory.inFlight.size]).toEqual([undefined, 2, 0]);
+    );
+    // Asked again under the end policy, and never thrown out: the CLI gets its 502 (review 8, J7).
+    expect([res.status, cuts, memory.inFlight.size, memory.refusals]).toEqual([502, 2, 0, 1]);
   });
 
   it("a lease passed at the last read is told as the job's end, not as a CLI gone (H14)", async () => {

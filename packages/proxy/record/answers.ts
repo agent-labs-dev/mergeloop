@@ -3,9 +3,9 @@
 // the refund, no credential left to ask the provider with. Each CLI
 // runs through the job program's own driver against the proxy (`handle`), with the local fake
 // (`fake.ts`) behind it: no provider is called. Run with the pinned CLIs first on PATH:
-//   PATH=<dir>:$PATH node record/answers.ts
+//   PATH=<dir>:$PATH node record/answers.ts && pnpm exec biome format --write record/answers.json
 // It prints, per answer and CLI, how many calls reached the proxy, how long the CLI took, and how
-// the driver read the run, and writes them to `answers.json`.
+// the driver read the run, and writes them to `answers.json`, formatted then as the repo does.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";

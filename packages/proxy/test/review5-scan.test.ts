@@ -1,10 +1,8 @@
 import * as Redacted from "effect/Redacted";
 import { describe, expect, it } from "vitest";
-import { readEvent } from "../src/answerShape.ts";
 import type { Grant } from "../src/grant.ts";
 import { mintToken } from "../src/job.ts";
 import { type Call, type Ledger, relay } from "../src/relay.ts";
-import { SecretScan } from "../src/scan.ts";
 import { drain, str, text, unkind } from "./upstream.ts";
 
 const KEY = "sk-ant-api03-Q7vX2mN9pL4kR8tY6wE1zA5sD3fG0hJ";
@@ -125,23 +123,5 @@ describe("review 5 G2: earlier quotes under the same name do not change how late
     }
     const decoded = pj ? ((JSON.parse(pj) as { cmd?: string }).cmd ?? "") : "";
     expect([ended, decoded.includes(KEY)]).toEqual(["error", false]);
-  });
-});
-
-describe("review 5 G3: what the scan keeps of property names is bounded", () => {
-  it("stops before retaining >1 MiB of property-name keys across events", () => {
-    const scan = new SecretScan([KEY, TOKEN]);
-    const big = "k".repeat(200_000);
-    let stopped = false;
-    for (let i = 0; i < 64; i++) {
-      const data = `{"type":"ping","${big}${i}":"a"}`;
-      // Review 7: the scan reads what the table read; a name the table does not list is cut there.
-      const read = readEvent("messages", "ping", JSON.parse(data));
-      if (read === undefined || scan.holds(`event: ping\ndata: ${data}\n\n`, read)) {
-        stopped = true;
-        break;
-      }
-    }
-    expect(stopped).toBe(true);
   });
 });

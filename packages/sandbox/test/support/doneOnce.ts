@@ -1,7 +1,9 @@
-// `done` answers once, generated over interleavings: one schedule, by its seed. Every storage transaction, every check of a
-// run's files and every part stored waits at a gate, and the schedule picks which goes next, so the
-// calls interleave at every await. The calls: one to three `done`s of the run, and any of a cancel,
-// an upload, and the run's deadline passing (the clock, then the alarm). After every schedule:
+// `done` answers once, generated over interleavings: one schedule, by its seed. Every storage
+// transaction, every check of a run's files and every part stored waits at a gate, and the
+// schedule picks which goes next, so the calls interleave at every await. The calls: one to three `done`s of the run, and any of a cancel,
+// an upload, and the run's deadline passing (the clock, just before, at or just after it, then the
+// alarm). Every other schedule first lets time pass after the spec is fetched: the next crossing of
+// a time the package counts by (`gapOf`), so the sweeps take every one. After every schedule:
 // - the first answer recorded for the run is never replaced;
 // - every `done` that was answered `Done` or "past its time" was answered what is recorded, and so
 //   is a `done` asked once all is over, of a fresh instance;
@@ -12,6 +14,7 @@
 // drain's after a done's answer among them: its writes stay, the call fails), or with the object
 // evicted at any one of its gates (every operation of that instance dies from then on). With no
 // fault, no call fails.
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -23,6 +26,7 @@ import type * as M from "../../src/mailbox.ts";
 import type * as O from "../../src/RunnerObject.ts";
 import type * as R from "../../src/runner.ts";
 import { requestOf } from "./request.ts";
+import { crossing } from "./times.ts";
 
 const request: J.Request = requestOf();
 const pr: J.Pr = {
@@ -228,6 +232,9 @@ export const memoryWorld = () => {
   return { s: w.s, storage: w.storageOf(0), alarm: w.alarmOf(0), ports: w.ports };
 };
 
+/** How long passes between the spec's fetch and the calls: none, or the seed's crossing. */
+export const gapOf = (seed: number) => (seed % 2 === 0 ? crossing(seed / 2) : 0);
+
 type Call = "done" | "cancel" | "upload" | "deadline";
 
 /** The calls of a schedule: one to three dones, then each other call or not. */
@@ -252,6 +259,7 @@ export const schedule = (seed: number) =>
     const run = ((w.s.job as R.Job).phase as { run: number }).run;
     const caller = { attempt: 1, run };
     yield* runner.spec(caller);
+    yield* TestClock.adjust(gapOf(seed));
     const deadline = ((w.s.job as R.Job).phase as { deadline: number }).deadline;
     const calls = callsOf(next);
     const digest = w.s.job?.digest as string;
@@ -273,7 +281,8 @@ export const schedule = (seed: number) =>
                   const go = Deferred.makeUnsafe<void>();
                   w.waiting.push({ what: "the deadline", go });
                   yield* Deferred.await(go);
-                  yield* TestClock.setTime(deadline + Math.floor(next() * 2));
+                  const at = deadline - 1 + Math.floor(next() * 3);
+                  if (at > (yield* Clock.currentTimeMillis)) yield* TestClock.setTime(at);
                   w.s.alarm = null;
                   yield* runner.alarm;
                   return { call, answer: undefined };

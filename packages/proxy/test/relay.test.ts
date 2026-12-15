@@ -1503,11 +1503,11 @@ describe("the model ran only once the CLI has its output (review 4, F4)", () => 
   // A text block opened, then its text: the output.
   const hello =
     'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}\n\n';
-  // Whatever stops the stream right after the output, in the same chunk: a line of no stream,
-  // data that does not read as JSON, an event past its bound, a credential.
+  // Whatever stops the stream right after the output, in the same chunk: a line of no stream, an
+  // event about money the strict reader refuses, an event past its bound, a credential.
   const stops = [
     "GARBAGE_NOT_SSE_LINE\n",
-    'event: content_block_delta\ndata: {"_":0,"_":1}\n\n',
+    'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5},"_":0,"_":1}\n\n',
     `: ${"x".repeat(MAX_LINE)}\n`,
     `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${KEY}"}}\n\n`,
   ];
@@ -1586,7 +1586,10 @@ describe("a stop after only the opening, in the same chunk (review 5, M20)", () 
       'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}\n\n';
     for (const [stop, outcome] of [
       ["GARBAGE_NOT_SSE_LINE\n", "refusal"],
-      ['event: content_block_delta\ndata: {"_":0,"_":1}\n\n', "other"],
+      [
+        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":5},"_":0,"_":1}\n\n',
+        "other",
+      ],
     ] as const) {
       const { state, ledger } = record();
       const bytes = text(start + stop);
@@ -1971,14 +1974,43 @@ describe("data that is no JSON is relayed as the text it is, its own lines", () 
     );
   });
 
-  it("JSON the strict reader refuses is cut: the CLI would read it another way", async () => {
-    for (const data of ['{"type":"ping","a":1,"a":2}', '{"type":"ping","n":1e400}']) {
-      const { ledger } = record();
+  it("JSON the strict reader refuses is relayed as it came, unless it is about money (review 10, L1)", async () => {
+    // Any other event: relayed byte for byte as received, as `JSON.parse` and the CLIs read it.
+    for (const data of [
+      '{"type":"ping","a":1,"a":2}',
+      '{"type":"ping","n":12345678901234567890}',
+      '{"type":"ping","s":"\\ud83d"}',
+    ]) {
+      const { state, ledger } = record();
       const res = await relay(
         call("messages", anthropic, ledger),
         new Response(text(`event: ping\ndata: ${data}\n\n`), { status: 200 }),
       );
-      expect([data, (await drain(res)).ended]).toEqual([data, "error"]);
+      const { bytes, ended } = await drain(res);
+      expect([data, ended, str(bytes), state.log]).toEqual([
+        data,
+        "close",
+        `event: ping\ndata: ${data}\n\n`,
+        ["cut"],
+      ]);
+    }
+    // The usage, the answer's end, an error frame: read one way only, or the call is cut, its
+    // reservation spent, never less than what any reading of the usage would charge.
+    for (const data of [
+      '{"type":"message_delta","usage":{"output_tokens":5,"output_tokens":6}}',
+      '{"type":"message_stop","n":1e400}',
+      '{"type":"error","error":{"type":"overloaded_error","type":"x"}}',
+    ]) {
+      const { state, ledger } = record();
+      const res = await relay(
+        call("messages", anthropic, ledger),
+        new Response(text(`event: x\ndata: ${data}\n\n`), { status: 200 }),
+      );
+      expect([data, (await drain(res)).ended, state.log.includes("settle")]).toEqual([
+        data,
+        "error",
+        false,
+      ]);
     }
   });
 
@@ -2049,5 +2081,90 @@ describe("an event is about money when its name or its data's type says so: the 
       `${START}event: ping\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}\n\n`,
     );
     expect([r.ended, r.outcomes]).toEqual(["close", ["model-response"]]);
+  });
+});
+
+describe("named mutants of review 10 (R2a, R2b, R10, R11b, R12, R16, R18, R20, R24a)", () => {
+  const ev = (o: Record<string, unknown>, name: string | undefined = o.type as string) =>
+    `${name === undefined ? "" : `event: ${name}\n`}data: ${JSON.stringify(o)}\n\n`;
+  const run = async (api: Api, body: string, ledger = record()) => {
+    const res = await relay(
+      call(api, api === "messages" ? anthropic : openai, ledger.ledger),
+      new Response(text(body), { status: 200 }),
+    );
+    return { ...(await drain(res)), state: ledger.state };
+  };
+
+  for (const opening of ["response.in_progress", "response.queued"])
+    it(`a stream that ends after \`${opening}\`, its opening, gave no output: a refusal (R2a, R2b)`, async () => {
+      const body =
+        ev({ type: "response.created", response: { id: "r" } }) +
+        ev({ type: opening, response: { id: "r" } });
+      expect((await run("responses", body)).state.outcomes).toEqual(["refusal"]);
+    });
+
+  it("an event named only by its data's type is written with that name (R16)", async () => {
+    // No `event:` line at all: the data's `type` is its only name.
+    const body = `data: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`;
+    expect(str((await run("messages", body)).bytes)).toMatch(/^event: message_start\ndata: /);
+  });
+
+  it("data with no kind at all is output: the model's answer (R24a)", async () => {
+    expect((await run("messages", "data: hello\n\n")).state.outcomes).toEqual(["model-response"]);
+  });
+
+  it("comments and blank lines between events write nothing of their own (R12)", async () => {
+    const body = `: keep-alive\n\n\n${ev({ type: "ping" })}: again\n\n`;
+    expect(str((await run("messages", body)).bytes)).toBe('event: ping\ndata: {"type":"ping"}\n\n');
+  });
+
+  it("each kind of event is its own channel: one kind's text between another's halves hides nothing (R18)", async () => {
+    const delta = (type: string, d: string) => ev({ type, item_id: "i", delta: d });
+    const body =
+      delta("response.output_text.delta", KEY.slice(0, 20)) +
+      delta("response.reasoning_text.delta", "Z") +
+      delta("response.output_text.delta", KEY.slice(20));
+    expect((await run("responses", body)).ended).toBe("error");
+  });
+
+  it("the output before the usage is told the record before the settle is asked (R20)", async () => {
+    const order: Array<string> = [];
+    const ledger: Ledger = {
+      settle: async () => {
+        order.push("settle");
+      },
+      cut: async () => {
+        order.push("cut");
+      },
+      answered: async (o) => {
+        order.push(o);
+      },
+    };
+    const body =
+      ev({ type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } }) +
+      ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hi" } }) +
+      ev({ type: "message_delta", delta: {}, usage: { output_tokens: 5 } }) +
+      ev({ type: "message_stop" });
+    await drain(
+      await relay(call("messages", anthropic, ledger), new Response(text(body), { status: 200 })),
+    );
+    expect(order).toEqual(["model-response", "settle"]);
+  });
+
+  it("a record that fails to take what the call was never turns the provider's answer into an error (R10, R11b)", async () => {
+    for (const [status, body, shown] of [
+      [500, '{"type":"error"}', 500],
+      [204, null, 502],
+    ] as const) {
+      const r = record();
+      const failing: Ledger = {
+        ...r.ledger,
+        answered: async () => {
+          throw new Error("the record did not answer");
+        },
+      };
+      const res = await relay(call("messages", anthropic, failing), new Response(body, { status }));
+      expect([status, res.status]).toEqual([status, shown]);
+    }
   });
 });

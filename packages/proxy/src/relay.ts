@@ -10,7 +10,9 @@
 //   value it parsed, re-encoded; or, for data that is no JSON (a trailing `[DONE]`), the text as
 //   it is, split on its line feeds, so no line of it can be a field of its own. Data that is JSON
 //   the strict reader (`json.ts`) refuses (a key twice, too deep, an inexact number, a lone
-//   surrogate) is cut: the CLI would read it one way and this proxy another. An error frame is
+//   surrogate) is relayed as it came, and scanned as it is read by `JSON.parse`; but an event that
+//   decides the money (its usage, its end, an error frame) is cut if the strict reader refuses it,
+//   as its reading decides what the call costs. An error frame is
 //   written here (`reduce.ts`), after what was sent, and ends the stream. Before an event is
 //   written, `scan.ts` checks that it does not complete a credential or token in what the CLI
 //   will read: a second line, whose limits it states;
@@ -137,19 +139,19 @@ const isObj = (v: Json | undefined): v is Obj =>
 const counts = (o: Json | undefined, k: string): boolean =>
   isObj(o) && typeof o[k] === "number" && Number.isSafeInteger(o[k]) && (o[k] as number) >= 0;
 /**
- * An event's data as the CLI decodes it: its JSON value; or the text itself, when it is no JSON at
- * all; or none, when it is JSON the strict reader refuses, which a CLI would read one way and this
- * proxy another.
+ * An event's data as the CLI decodes it: its JSON value, and whether the strict reader (`json.ts`)
+ * takes it (else as `JSON.parse` reads it, as the CLIs do); or the text itself, when it is no JSON.
  */
-const dataOf = (text: string): { readonly json: Json } | { readonly text: string } | undefined => {
+const dataOf = (
+  text: string,
+): { readonly json: Json; readonly strict: boolean } | { readonly text: string } => {
   const r = parse(new TextEncoder().encode(text));
-  if ("value" in r) return { json: r.value };
+  if ("value" in r) return { json: r.value, strict: true };
   try {
-    JSON.parse(text);
+    return { json: JSON.parse(text) as Json, strict: false };
   } catch {
     return { text };
   }
-  return undefined;
 };
 
 /** What a call cost, from the usage the provider reported, or none when it names no input or output. */
@@ -413,8 +415,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
           size: number,
         ) => {
           if (dataLines.length === 0) return;
-          const data = dataOf(dataLines.join("\n"));
-          if (data === undefined) throw new Stop();
+          const received = dataLines.join("\n");
+          const data = dataOf(received);
           const v = "json" in data ? data.json : undefined;
           const typed = isObj(v) && typeof v.type === "string" ? v.type : undefined;
           const kinds = [name, typed].filter((k) => k !== undefined);
@@ -422,6 +424,12 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             kinds.find((k) => set[call.api].has(k));
           // An error frame is the stream's last word: written here, after what was sent, and the call
           // is cut. What was held is not sent: it was never settled.
+          // What decides the money (an error frame, the usage, the answer's end) is read one way only:
+          // one the strict reader refuses (a key twice, too deep, an inexact number, a lone
+          // surrogate) is cut, and the call with it, its reservation spent: never less than the
+          // usage, whatever reading it would have had. Any other event is relayed as received.
+          const money = is(ERRORS) ?? is(START) ?? is(USAGE) ?? is(SETTLED);
+          if ("json" in data && !data.strict && money !== undefined) throw new Stop();
           const error = is(ERRORS);
           if (error !== undefined) {
             // Output before it, sent or still to be, is the model's answer whatever the frame says.
@@ -431,7 +439,9 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             out.push(encoder.encode(written));
             throw new Stop(true, "close");
           }
-          const body = "json" in data ? JSON.stringify(data.json) : data.text;
+          // The value it parsed, re-encoded; what the strict reader refuses, or what is no JSON, as
+          // it came: re-encoding a number past 2^53 would change it.
+          const body = "json" in data && data.strict ? JSON.stringify(data.json) : received;
           const kind = name ?? typed;
           const text = `${kind === undefined ? "" : `event: ${kind}\n`}${body
             .split("\n")
@@ -462,7 +472,6 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
             start = undefined;
             out.push(...held.splice(0));
             unsent = true;
-            heldSize = 0;
             return;
           }
           // Output unless every name it has is the stream's opening.

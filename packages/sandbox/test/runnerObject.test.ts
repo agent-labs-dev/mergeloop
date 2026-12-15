@@ -11,19 +11,10 @@ import { TestClock } from "effect/testing";
 import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "./support/request.ts";
 
-const request = (more: Partial<J.Request> = {}): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "review",
-  agent: true,
-  publishMode: "move",
-  ...more,
-});
+const request = (more: Partial<J.Request> = {}): J.Request =>
+  requestOf(more.task ?? "review", more);
 
 const pr: J.Pr = {
   number: 5,
@@ -157,6 +148,10 @@ const world =
             return { _tag: "LeaseAcquired", attempt: c.attempt };
           case "ReadPr":
             return { _tag: "PrRead", attempt: c.attempt, pr };
+          case "StartContainer":
+            return { _tag: "ContainerStarted", attempt: c.attempt, run: c.run };
+          case "DestroyRuns":
+            return { _tag: "RunsDestroyed", attempt: c.attempt, run: c.run };
           case "CheckContainer":
             return {
               _tag: "ContainerStatus",
@@ -196,7 +191,12 @@ const life = (m: ReturnType<typeof memory>, obj: Effect.Success<ReturnType<typeo
     const job = m.s.job as R.Job;
     const run = runOf(job);
     yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
-    yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+    yield* obj.event({
+      _tag: "Done",
+      attempt: job.attempt,
+      run,
+      result: { _tag: "Output", output: "{}" },
+    });
     return reply;
   });
 
@@ -448,7 +448,12 @@ describe("the runner's object", () => {
       const tick = yield* Effect.forkChild(fire(m, obj));
       while (!inFlight) yield* Effect.yieldNow;
       // Done is stored at once, and what it owes left to the drain in flight.
-      yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+      yield* obj.event({
+        _tag: "Done",
+        attempt: job.attempt,
+        run,
+        result: { _tag: "Output", output: "{}" },
+      });
       expect(m.s.job?.phase).toMatchObject({ ending: { _tag: "Output" } });
       // Interrupting the tick waits for its drain, which runs to the end once the check answers.
       const interrupted = yield* Effect.forkChild(Fiber.interrupt(tick));
@@ -515,7 +520,7 @@ describe("the runner's object", () => {
       yield* obj.start(request({ task: "rebase" }), "d1");
       const job = m.s.job as R.Job;
       const run = runOf(job);
-      yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
+      yield* obj.event({ _tag: "PublisherFetched", attempt: job.attempt, run });
       yield* obj.event({
         _tag: "Prepared",
         attempt: job.attempt,
@@ -610,7 +615,7 @@ describe("the runner's object", () => {
       );
       const one = yield* O.serve(first.storage, first.alarm, first.world);
       yield* one.start(request({ task: "rebase" }), "d1");
-      yield* one.event({ _tag: "SpecFetched", attempt: 1, run: 1 });
+      yield* one.event({ _tag: "PublisherFetched", attempt: 1, run: 1 });
       yield* Effect.forkChild(
         one.event({
           _tag: "Prepared",
@@ -640,6 +645,37 @@ describe("the runner's object", () => {
       expect(m.s.job?.phase).toMatchObject({
         result: { _tag: "Failure", failure: "MoveUnknown" },
       });
+    }),
+  );
+
+  it.effect("sends no start the record of its sending made no longer the job's", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const ran: Parameters<typeof world>[0] = [];
+      // The first instance records the start and is evicted as it sends it.
+      const evicted = yield* Deferred.make<void>();
+      const first = m.build((c, s) =>
+        c._tag === "StartContainer"
+          ? Effect.andThen(Deferred.await(evicted), Effect.die("evicted"))
+          : world([])(c, s),
+      );
+      const one = yield* O.serve(first.storage, first.alarm, first.world);
+      const starting = yield* Effect.forkChild(one.start(request(), "d1"));
+      for (let i = 0; i < 80 && (m.s.job?.phase as { starts?: number })?.starts !== 1; i++)
+        yield* Effect.yieldNow;
+      expect(m.s.job?.phase).toMatchObject({ _tag: "Running", starts: 1 });
+      yield* Deferred.succeed(evicted, undefined);
+      // The instance is gone: nothing more of it runs.
+      yield* Fiber.join(starting);
+      // Rebuilt past the boot deadline, the alarm ends the boot before the start it still owes
+      // is tried: it is not sent.
+      yield* TestClock.adjust(R.BOOT_MS);
+      const second = m.build(world(ran));
+      const two = yield* O.serve(second.storage, second.alarm, second.world);
+      yield* fire(m, two);
+      expect(ran.map((r) => r.command._tag)).not.toContain("StartContainer");
+      // A send recorded and never answered: it destroys before it believes the run stopped.
+      expect(ran.map((r) => r.command._tag)).toContain("DestroyRuns");
     }),
   );
 
@@ -723,7 +759,12 @@ describe("the runner's object", () => {
             else {
               const run = runOf(job);
               yield* obj.event({ _tag: "SpecFetched", attempt: job.attempt, run });
-              yield* obj.event({ _tag: "Done", attempt: job.attempt, run, output: "{}" });
+              yield* obj.event({
+                _tag: "Done",
+                attempt: job.attempt,
+                run,
+                result: { _tag: "Output", output: "{}" },
+              });
               if (phaseOf(m) !== "Delivered") yield* fire(m, obj);
             }
           }
@@ -809,7 +850,12 @@ describe("the runner's object", () => {
       const job = yield* Effect.andThen(obj.start(request(), "d1"), storage.job);
       const run = runOf(job);
       yield* obj.event({ _tag: "SpecFetched", attempt: 1, run });
-      yield* obj.event({ _tag: "Done", attempt: 1, run, output: "{}" });
+      yield* obj.event({
+        _tag: "Done",
+        attempt: 1,
+        run,
+        result: { _tag: "Output", output: "{}" },
+      });
       yield* fire(m, obj);
       // Behind the Revoke that never answers, the release and the delivery ran.
       expect(ran.map((r) => r.command._tag)).toContain("ReleaseLease");

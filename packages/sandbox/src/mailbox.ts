@@ -85,7 +85,35 @@ export interface Box extends Caller {
   /** This run's, and any earlier run's whose box this one replaced. */
   readonly abandoned: ReadonlyArray<Abandoned>;
   readonly done: boolean;
+  /**
+   * What done was first answered: what done says, asked again. None while its files are being
+   * checked, or before done is asked.
+   */
+  readonly answered?: Answer;
+  /** What done was first answered for each other run: the runs this box replaced, and any since. */
+  readonly earlier?: ReadonlyArray<Answered>;
 }
+
+/** A run's first answer to done. */
+export interface Answered extends Caller {
+  readonly answer: Answer;
+}
+
+/** The answer stored for `c`'s run, if one is. */
+export const storedAnswer = (box: Box | undefined, c: Caller): Answer | undefined =>
+  box === undefined
+    ? undefined
+    : same(box, c)
+      ? box.answered
+      : box.earlier?.find((e) => same(e, c))?.answer;
+
+/** `box` with `answer` stored as `c`'s run's: in the box if it is that run's, else beside it. */
+export const withAnswer = (box: Box | undefined, c: Caller, answer: Answer): Box =>
+  box === undefined
+    ? { ...fresh(c), answered: answer }
+    : same(box, c)
+      ? { ...box, answered: answer }
+      : { ...box, earlier: [...(box.earlier ?? []), { attempt: c.attempt, run: c.run, answer }] };
 
 /** The bytes a run's file has taken: what is open, committed, and abandoned but not yet deleted. */
 export const used = (box: Box, name: OutputFile): number => {
@@ -119,11 +147,11 @@ export class PartFailed extends Data.TaggedError("PartFailed")<{ readonly reason
  * that made the reservation, so no store outlives that instance: once the object is activated
  * again, nothing the last instance reserved can still be writing.
  */
-export interface Parts {
+export interface Parts<B extends Body = Body> {
   /** Stores exactly `length` bytes of `body`; any other count fails and keeps nothing. */
   readonly put: (
     key: PartKey,
-    body: Body,
+    body: B,
     length: number,
   ) => Effect.Effect<{ readonly sha256: string }, PartFailed>;
   /** Deletes the part, if it is there. */
@@ -139,6 +167,10 @@ export type Answer =
 
 const refused = (status: number, reason: string): Answer => ({ _tag: "Refused", status, reason });
 const NOT_YOURS = refused(404, "not this job's running container");
+/** Done of a run the machine no longer waits on: past its time, or ended. */
+export const PAST: Answer = refused(410, "the run is past its time");
+/** Done of a run that has not fetched its spec. */
+const SPEC_FIRST = refused(409, "the spec was not fetched");
 
 const isOutput = (name: string): name is OutputFile =>
   (OUTPUT_FILES as ReadonlyArray<string>).includes(name);
@@ -153,29 +185,37 @@ const same = (a: Caller, b: Caller) => a.attempt === b.attempt && a.run === b.ru
  * deletion that fails leaves the record, and its bytes counted, for the next: at the next
  * activation, after an upload ends abandoned, or at done.
  */
-export const make = (storage: Storage, parts: Parts) =>
+export const make = <B extends Body = Body>(storage: Storage, parts: Parts<B>) =>
   Effect.gen(function* () {
     /** The parts this instance is storing: not to be deleted until their store returns. */
     const writing = new Set<string>();
 
-    /** Whether the machine says `c` may speak. */
-    const live = (c: Caller) =>
+    /** Whether the machine says `c` may speak, at the time its transaction read. */
+    const live = (c: Caller, now: number) =>
       Effect.gen(function* () {
-        const run = jobboxRun(yield* storage.job, yield* Clock.currentTimeMillis);
+        const run = jobboxRun(yield* storage.job, now);
         return run !== undefined && same(run, c);
       });
 
     /** The caller's box, if it may speak; a fresh one on its first call. */
-    const mine = (c: Caller) =>
+    const mine = (c: Caller, now: number) =>
       Effect.gen(function* () {
-        if (!(yield* live(c))) return undefined;
+        if (!(yield* live(c, now))) return undefined;
         const box = yield* storage.box;
         if (box !== undefined && same(box, c)) return box;
-        // Another run's box: what it had open or abandoned stays recorded, as abandoned.
+        // Another run's box: what it had open or abandoned stays recorded, as abandoned, and what
+        // done answered it, beside this one.
         const left =
           box === undefined ? [] : [...box.abandoned, ...box.open.map((r) => ({ ...box, ...r }))];
+        const earlier = [
+          ...(box?.earlier ?? []),
+          ...(box?.answered === undefined
+            ? []
+            : [{ attempt: box.attempt, run: box.run, answer: box.answered }]),
+        ];
         return {
           ...fresh(c),
+          ...(earlier.length > 0 ? { earlier } : {}),
           abandoned: left.map(({ attempt, run, name, seq, length }) => ({
             attempt,
             run,
@@ -240,19 +280,22 @@ export const make = (storage: Storage, parts: Parts) =>
     );
     yield* sweep;
 
+    /**
+     * The spec, inside the caller's transaction, which takes its event with it. Served once: marked
+     * served and forgotten as it is served, and refused once served, whatever is stored.
+     */
+    const specIn = (c: Caller, now: number): Effect.Effect<Answer> =>
+      Effect.gen(function* () {
+        const box = yield* mine(c, now);
+        if (box === undefined) return NOT_YOURS;
+        const body = yield* storage.spec;
+        if (box.specServed || body === undefined) return refused(410, "the spec was served");
+        yield* storage.putBox({ ...box, specServed: true });
+        yield* storage.forgetSpec;
+        return { _tag: "Spec", body, event: { _tag: "SpecFetched", ...c } } as const;
+      });
     const spec = (c: Caller): Effect.Effect<Answer> =>
-      storage.transaction(
-        Effect.gen(function* () {
-          const box = yield* mine(c);
-          if (box === undefined) return NOT_YOURS;
-          // Served once: it is forgotten as it is served.
-          const body = yield* storage.spec;
-          if (body === undefined) return refused(410, "the spec was served");
-          yield* storage.putBox({ ...box, specServed: true });
-          yield* storage.forgetSpec;
-          return { _tag: "Spec", body, event: { _tag: "SpecFetched", ...c } } as const;
-        }),
-      );
+      storage.transaction(Effect.flatMap(Clock.currentTimeMillis, (now) => specIn(c, now)));
 
     /**
      * A place for the part, recorded with its bytes counted and marked as being written, in one
@@ -261,7 +304,7 @@ export const make = (storage: Storage, parts: Parts) =>
     const reserve = (c: Caller, name: OutputFile, length: number) =>
       storage.transaction(
         Effect.gen(function* () {
-          const box = yield* mine(c);
+          const box = yield* mine(c, yield* Clock.currentTimeMillis);
           if (box === undefined) return NOT_YOURS;
           if (!box.specServed) return refused(409, "the spec was not fetched");
           if (box.done) return refused(409, "done already");
@@ -290,7 +333,7 @@ export const make = (storage: Storage, parts: Parts) =>
             // Another run's box took it over, as abandoned, while it was stored.
             if (box === undefined || held === undefined)
               return refused(409, "the part was dropped");
-            const speaks = yield* live(c);
+            const speaks = yield* live(c, yield* Clock.currentTimeMillis);
             if (!speaks || box.done) {
               yield* abandon(c, r);
               return refused(
@@ -333,7 +376,7 @@ export const make = (storage: Storage, parts: Parts) =>
       c: Caller,
       name: string,
       length: number | undefined,
-      body: Body,
+      body: B,
     ): Effect.Effect<Answer> =>
       Effect.uninterruptibleMask((restore) =>
         stored(c, name, length, body, restore).pipe(
@@ -347,7 +390,7 @@ export const make = (storage: Storage, parts: Parts) =>
       c: Caller,
       name: string,
       length: number | undefined,
-      body: Body,
+      body: B,
       restore: <A, E, R>(e: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
     ): Effect.Effect<Answer> =>
       Effect.gen(function* () {
@@ -366,30 +409,49 @@ export const make = (storage: Storage, parts: Parts) =>
       });
 
     /**
-     * Fixes the result: the parts committed so far, in the order reserved. A part still being
-     * stored is abandoned when it lands. The same caller asking again gets the same answer, even
-     * once the machine has taken it.
+     * Fixes the result, inside the caller's transaction, at the time it read: the parts committed
+     * so far, in the order reserved. A part still being stored is abandoned when it lands. Asked
+     * again once done was answered, the same answer; until then, the parts again. Then `sweep`,
+     * once it has committed.
      */
-    const done = (c: Caller): Effect.Effect<Answer> =>
+    /**
+     * Done, inside the caller's transaction, at the time it read. A run's first answer is stored
+     * and is what every later done of it is told, whatever the answer, until its attempt is
+     * purged: a run of the record's attempt, or one a box holds an answer for. Any other run (of an
+     * attempt the record no longer holds, or none, or never started) is refused, unrecorded, as not
+     * this job's; nothing makes it the record's again.
+     */
+    const doneIn = (c: Caller, now: number): Effect.Effect<Answer> =>
       Effect.gen(function* () {
-        const answer = yield* storage.transaction(
-          Effect.gen(function* () {
-            const now = yield* storage.box;
-            const box = now !== undefined && same(now, c) && now.done ? now : yield* mine(c);
-            if (box === undefined) return NOT_YOURS;
-            if (!box.specServed) return refused(409, "the spec was not fetched");
-            if (!box.done) yield* storage.putBox({ ...box, done: true });
-            return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
-          }),
-        );
-        yield* sweep;
-        return answer;
+        const held = yield* storage.box;
+        const stored = storedAnswer(held, c);
+        if (stored !== undefined) return stored;
+        const box = held !== undefined && same(held, c) && held.done ? held : yield* mine(c, now);
+        if (box === undefined) {
+          const job = yield* storage.job;
+          if (job === undefined || c.attempt !== job.attempt || c.run < 1 || c.run > job.runs)
+            return NOT_YOURS;
+          yield* storage.putBox(withAnswer(held, c, PAST));
+          return PAST;
+        }
+        if (!box.specServed) {
+          yield* storage.putBox({ ...box, answered: SPEC_FIRST });
+          return SPEC_FIRST;
+        }
+        if (!box.done) yield* storage.putBox({ ...box, done: true });
+        return { _tag: "Done", parts: [...box.parts].sort((a, b) => a.seq - b.seq) } as const;
       });
+    const done = (c: Caller): Effect.Effect<Answer> =>
+      Effect.andThen(
+        storage.transaction(Effect.flatMap(Clock.currentTimeMillis, (now) => doneIn(c, now))),
+        (a) => Effect.as(sweep, a),
+      );
 
-    return { spec, upload, done };
+    return { spec, specIn, upload, done, doneIn, sweep };
   });
 
-const fresh = (c: Caller): Box => ({
+/** A run's box before it has made any call. */
+export const fresh = (c: Caller): Box => ({
   ...c,
   specServed: false,
   nextSeq: 0,

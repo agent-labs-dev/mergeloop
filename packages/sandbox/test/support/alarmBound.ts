@@ -10,19 +10,10 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../../src/job.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
+import { requestOf } from "./request.ts";
 import { CROSSINGS } from "./times.ts";
 
-const request: J.Request = {
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task: "review",
-  agent: true,
-  publishMode: "move",
-};
+const request: J.Request = requestOf();
 const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,

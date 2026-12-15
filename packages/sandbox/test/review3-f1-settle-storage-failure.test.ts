@@ -19,6 +19,8 @@ const req: J.Request = {
   prNumber: 5,
   expectedHead: "head0",
   task: "review",
+  // Changed: params added, as a review now requires (R3-F5).
+  params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
 };
@@ -95,9 +97,7 @@ describe("R3-F1: settle storage failure loses alarm or hangs start()", () => {
             : c._tag === "ReadPr"
               ? Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr })
               : c._tag === "StartContainer"
-                ? Effect.succeed(
-                    undefined,
-                  ) /* Changed, at this layer: no ContainerStarted event before #528 */
+                ? Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run })
                 : Effect.succeed(undefined),
       };
       const obj = yield* O.serve(storage, alarm, world);
@@ -192,9 +192,7 @@ describe("R3-F1: settle storage failure loses alarm or hangs start()", () => {
             : c._tag === "ReadPr"
               ? Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr })
               : c._tag === "StartContainer"
-                ? Effect.succeed(
-                    undefined,
-                  ) /* Changed, at this layer: no ContainerStarted event before #528 */
+                ? Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run })
                 : Effect.succeed(undefined),
       };
       const obj = yield* O.serve(storage, alarm, world);

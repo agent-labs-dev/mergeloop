@@ -10,6 +10,8 @@ const request: Request = {
   prNumber: 5,
   expectedHead: "head0",
   task: "review",
+  // Changed: params added, as a review now requires (R3-F5).
+  params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
 };
@@ -53,7 +55,7 @@ describe("deadlines apply when an external event beats a delayed alarm", () => {
     const working = R.step(booting(), { _tag: "SpecFetched", attempt: 1, run: 1 }, 1).job;
     const late = R.step(
       working,
-      { _tag: "Done", attempt: 1, run: 1, output: "too late" },
+      { _tag: "Done", attempt: 1, run: 1, result: { _tag: "Output", output: "too late" } },
       1 + R.RUN_MS + 1,
     );
     expect(late.job?.phase).toMatchObject({

@@ -15,6 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "./support/request.ts";
 import { CROSSINGS, crossing } from "./support/times.ts";
 import { wanted } from "./support/wanted.ts";
 
@@ -28,20 +29,7 @@ const pr: J.Pr = {
   headRef: "feat",
   maintainerCanModify: true,
 };
-const request = (task: J.Task): J.Request => ({
-  ...{
-    requesterTag: "queue",
-    installationId: 7,
-    repoId: 42,
-    requesterId: "w1",
-    prNumber: 5,
-    expectedHead: "head0",
-    task: "review",
-    agent: true,
-    publishMode: "move",
-  },
-  task,
-});
+const request = (task: J.Task): J.Request => requestOf(task);
 
 const prng = (seed: number) => {
   let a = seed >>> 0;
@@ -90,10 +78,14 @@ const walk = (seed: number): Array<Sent> => {
       { _tag: "LeaseAcquired", attempt: j.attempt },
       { _tag: "PrRead", attempt: j.attempt, pr },
       { _tag: "SpecFetched", ...id },
-      { _tag: "Done", ...id, output: "o" },
+      { _tag: "PublisherFetched", ...id },
+      { _tag: "ContainerStarted", ...id },
+      { _tag: "StartSent", ...id },
+      { _tag: "Done", ...id, result: { _tag: "Output", output: "o" } },
       { _tag: "Prepared", ...id, report: { _tag: "Clean", created: "new" } },
       { _tag: "Published", ...id, report: { _tag: "Created", created: "new" } },
       { _tag: "ContainerStatus", ...id, check: j.checks, running: rand() < 0.3 },
+      { _tag: "RunsDestroyed", ...id },
       { _tag: "UpdateSent", attempt: j.attempt, update: p.updates ?? 0 },
       { _tag: "BranchUpdateFailed", attempt: j.attempt, update: p.updates ?? 0 },
       { _tag: "BranchRead", attempt: j.attempt, read: p.reads ?? 0, sha: pick(["head0", "other"]) },

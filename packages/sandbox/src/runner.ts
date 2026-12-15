@@ -7,6 +7,12 @@
 // event advances anything: an outcome follows when an event arrived, not whether the alarm or the
 // event was taken first. A result recorded before its deadline stands.
 //
+// Starts: the shell records each execution of a start before it sends it (`sent`), a second as
+// much as the first, and each answers "started" or "not started", or never. While one has not
+// answered, it may still bring the container up, so "stopped" is not believed: the job asks for
+// the run, and any start of it in flight, to be destroyed, and believes only a check issued after
+// that answered done.
+//
 // Evidence: an answer about a container is true only of the moment it was asked. Each check has a
 // number, from a count on the record that only grows, and its answer carries it; "stopped" is
 // believed only from a check issued after the last thing that could have started the container or
@@ -65,15 +71,23 @@ export type Failure =
   | "MoveUnknown"
   | "Refused"
   | "Conflict"
-  | "Rejected";
+  | "Rejected"
+  /** The job's files failed the checks at done. */
+  | "Invalid";
 export type Result =
   | { readonly _tag: "Output"; readonly output: string }
-  | { readonly _tag: "Failure"; readonly failure: Failure; readonly reason: string };
+  | {
+      readonly _tag: "Failure";
+      readonly failure: Failure;
+      readonly reason: string;
+      /** The agent that could not be had, when that is why: the requester says so. */
+      readonly agentUnavailable?: string;
+    };
 
-type PrepareReport =
+export type PrepareReport =
   | { readonly _tag: "Clean"; readonly created: string }
   | { readonly _tag: "Conflict" };
-type PublishReport =
+export type PublishReport =
   | { readonly _tag: "Created"; readonly created: string }
   | { readonly _tag: "Rejected"; readonly reason: string };
 
@@ -94,6 +108,10 @@ interface Box {
   readonly aliveAt?: number;
   /** What it reported: then it is stopped, and left. Nothing takes it back. */
   readonly ending?: Result | PrepareReport | PublishReport;
+  /** Executions of its start sent and not yet answered: while any is, it may still come up. */
+  readonly starts: number;
+  /** The check count when the run, and any start of it in flight, was destroyed, if it was. */
+  readonly destroyedAt?: number;
 }
 
 export interface Intent {
@@ -124,12 +142,18 @@ export type Phase =
       readonly updates: number;
       readonly unanswered: ReadonlyArray<number>;
     }
-  /** `run`: the container to confirm stopped first, by a check after `aliveAt`. */
+  /**
+   * `run`: the container to confirm stopped first, by a check after `aliveAt`. `starts`, as a
+   * box's; while any is unanswered, by a check after `destroyedAt`, the check count when the run
+   * was destroyed.
+   */
   | {
       readonly _tag: "Stopping";
       readonly result: Result;
       readonly run: number;
       readonly aliveAt: number;
+      readonly starts: number;
+      readonly destroyedAt?: number;
     }
   | {
       readonly _tag: "Notifying";
@@ -187,6 +211,11 @@ export type Command =
   /** Stops the run; issued with check `check`, and wanted only until a later check is. */
   | ({ readonly _tag: "StopContainer"; readonly check: number } & OfRun)
   /**
+   * Destroys the run, and any start of it still in flight, and no other run; issued with check
+   * `check`, and wanted only until a later check is, or the run is destroyed.
+   */
+  | ({ readonly _tag: "DestroyRuns"; readonly check: number } & OfRun)
+  /**
    * Asks whether the run still runs. Its answer names `check`. With `inactivityTimeoutMs`, a
    * liveness check while the run works: one found running gets that inactivity timeout again.
    * Without, a check that it stopped: it touches nothing.
@@ -224,8 +253,15 @@ export type Event =
   /** The shell is about to send an execution of `update`: a first, or one again. */
   | ({ readonly _tag: "UpdateSent"; readonly update: number } & Of)
   | ({ readonly _tag: "BranchRead"; readonly read: number; readonly sha: string } & Of)
-  | ({ readonly _tag: "NotStarted" | "SpecFetched" } & OfRun)
-  | ({ readonly _tag: "Done"; readonly output: string } & OfRun)
+  /** The JobBox's spec served by the mailbox; the Publisher's word that it has its own. */
+  | ({ readonly _tag: "NotStarted" | "SpecFetched" | "PublisherFetched" } & OfRun)
+  /**
+   * The shell is about to send an execution of the run's start, a first or one again; one of
+   * them started it; the run, and any start of it in flight, was destroyed.
+   */
+  | ({ readonly _tag: "StartSent" | "ContainerStarted" | "RunsDestroyed" } & OfRun)
+  /** The job's files at done, as checked: its output, or why they were refused. */
+  | ({ readonly _tag: "Done"; readonly result: Result } & OfRun)
   | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
   | ({ readonly _tag: "Published"; readonly report: PublishReport } & OfRun)
   | ({
@@ -267,20 +303,31 @@ type Tag = Event["_tag"];
 const box = (
   report: Tag,
   cancel: boolean,
+  fetched: Tag,
 ): Record<"booting" | "working" | "ending", Array<Tag>> => ({
   booting: [
+    "StartSent",
+    "ContainerStarted",
     "NotStarted",
-    "SpecFetched",
+    fetched,
     "ContainerStatus",
     "Alarm",
     ...(cancel ? ["Cancel" as const] : []),
   ],
-  working: [report, "ContainerStatus", "Alarm", ...(cancel ? ["Cancel" as const] : [])],
-  ending: ["ContainerStatus", "Alarm"],
+  working: [
+    report,
+    "ContainerStarted",
+    "NotStarted",
+    "ContainerStatus",
+    "Alarm",
+    ...(cancel ? ["Cancel" as const] : []),
+  ],
+  ending: ["ContainerStarted", "NotStarted", "RunsDestroyed", "ContainerStatus", "Alarm"],
 });
-const PREPARING = box("Prepared", true);
-const RUNNING = box("Done", true);
-const PUBLISHING = box("Published", false);
+// A Publisher's word counts only in a Publisher's phase; the JobBox's only from its mailbox.
+const PREPARING = box("Prepared", true, "PublisherFetched");
+const RUNNING = box("Done", true, "SpecFetched");
+const PUBLISHING = box("Published", false, "PublisherFetched");
 
 /**
  * The events each state accepts, besides `Start`, whose rules are its own. A cancel is accepted
@@ -305,7 +352,7 @@ export const ACCEPTS: Record<State, ReadonlyArray<Tag>> = {
   "Moving:waiting": ["BranchUpdated", "BranchUpdateFailed", "Alarm"],
   "Moving:reading": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
   "Moving:confirming": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
-  Stopping: ["ContainerStatus", "Alarm"],
+  Stopping: ["ContainerStarted", "NotStarted", "RunsDestroyed", "ContainerStatus", "Alarm"],
   Notifying: ["Ack", "DeliveryFailed", "Alarm"],
   Delivered: ["Alarm"],
   Undeliverable: ["Alarm"],
@@ -328,12 +375,15 @@ const about = (job: Job, e: Event): boolean => {
 
 /**
  * What the shell tells the machine before it sends `c`, in the transaction that finds it current:
- * every send of an update, a second as much as the first. None for the other commands.
+ * every send of an update, and of a container's start, a second as much as the first. None for
+ * the other commands.
  */
 export const sent = (c: Command): Event | undefined =>
   c._tag === "UpdateBranch"
     ? { _tag: "UpdateSent", attempt: c.attempt, update: c.update }
-    : undefined;
+    : c._tag === "StartContainer"
+      ? { _tag: "StartSent", attempt: c.attempt, run: c.run }
+      : undefined;
 
 /** What makes a command still the job's to send, as `current` reads it. */
 export interface Wanted<C> {
@@ -353,7 +403,7 @@ const moving_ = (job: Job) => job.phase as Extract<Phase, { _tag: "Moving" }>;
 const ceiling = (job: Job) => job.acceptedAt + JOB_CEILING_MS;
 /** The phase's container run, and the check after which a stop of it is issued. */
 const sameRun = (job: Job, c: { readonly run: number }) => c.run === runOf(job.phase);
-/** The states that stop a container: where a stop, or a check that it stopped, is sent. */
+/** The states that stop a container: where a stop, a check that it stopped, or a destroy is sent. */
 const stops = (s: State) => s === "Stopping" || s.endsWith(":ending") || s === "Preparing:conflict";
 /** The box's container works: booting or working, before its deadlines and the job's ceiling. */
 const works = (s: State) => s.endsWith(":booting") || s.endsWith(":working");
@@ -396,6 +446,14 @@ export const WANTED: { readonly [T in Commanded]: Wanted<Of_<T>> } = {
     in: (s, c) => (c.inactivityTimeoutMs === undefined ? stops(s) : works(s)),
     latest: (job, c) => sameRun(job, c) && c.check === job.checks,
     until: (job, c) => (c.inactivityTimeoutMs === undefined ? Infinity : worksUntil(job)),
+  },
+  DestroyRuns: {
+    in: stops,
+    latest: (job, c) => {
+      const p = job.phase as { readonly destroyedAt?: number };
+      return sameRun(job, c) && c.check === job.checks && p.destroyedAt === undefined;
+    },
+    until: NEVER,
   },
   UpdateBranch: {
     in: (s) => s === "Moving:updating",
@@ -493,6 +551,7 @@ const startBox = (job: Job, tag: BoxTag, now: number): Out => {
     bootDeadline: now + BOOT_MS,
     deadline: limit === null ? null : now + limit,
     fetched: false,
+    starts: 0,
   };
   return out(
     { ...job, runs: run, phase },
@@ -526,11 +585,46 @@ const notify = (job: Job, result: Result, now: number): Out =>
 const finish = (job: Job, result: Result, now: number, b?: Box): Out =>
   b === undefined
     ? notify(job, result, now)
-    : check(
-        { ...job, phase: { _tag: "Stopping", result, run: b.run, aliveAt: since(job, b) } },
-        b.run,
-        true,
-      );
+    : stopping({
+        ...job,
+        phase: {
+          _tag: "Stopping",
+          result,
+          run: b.run,
+          aliveAt: since(job, b),
+          starts: b.starts,
+        },
+      });
+
+/** Stops and checks `run`; with a start unanswered, destroys the run and its starts in flight too. */
+const stopRun = (job: Job, run: number, s: { starts: number; destroyedAt?: number }): Out => {
+  const stopped = check(job, run, true);
+  return s.starts > 0 && s.destroyedAt === undefined
+    ? out(stopped.job, ...stopped.effects, {
+        _tag: "DestroyRuns",
+        attempt: job.attempt,
+        run,
+        check: (stopped.job as Job).checks,
+      })
+    : stopped;
+};
+const stopping = (job: Job): Out => {
+  const p = job.phase as Extract<Phase, { _tag: "Stopping" }>;
+  return stopRun(job, p.run, p);
+};
+
+/**
+ * Whether a "stopped" answer is believed: from a check after `from`, and, while a start is
+ * unanswered, after the run was destroyed.
+ */
+const stoppedBy = (
+  e: { readonly running: boolean; readonly check: number },
+  from: number,
+  s: { readonly starts: number; readonly destroyedAt?: number },
+): boolean =>
+  !e.running &&
+  e.check > from &&
+  (s.starts === 0 || (s.destroyedAt !== undefined && e.check > s.destroyedAt));
 
 /** What a deadline passed by `now` makes of the job, before the event is taken; else nothing. */
 const overdue = (job: Job, now: number): Out | undefined => {
@@ -542,6 +636,7 @@ const overdue = (job: Job, now: number): Out | undefined => {
   // ends the trying, in its own state.
   const b = boxOf(p);
   if (b === undefined || b.ending !== undefined) return undefined;
+  if (pastCeiling(job, now)) return finish(job, fail("DeadlineExceeded", CEILING), now, b);
   if (!b.fetched && now >= b.bootDeadline) return finish(job, fail("BootFailed"), now, b);
   if (b.deadline !== null && now >= b.deadline)
     return finish(job, fail("DeadlineExceeded"), now, b);
@@ -578,23 +673,36 @@ const moving = (job: Job, created: string, now: number): Out => {
   );
 };
 
+/** The job's own: past it, no phase is begun, and none that runs goes on. */
+const pastCeiling = (job: Job, now: number) => now >= job.acceptedAt + JOB_CEILING_MS;
+const CEILING = "past the job's ceiling";
+
+/**
+ * Whether a container of the job's attempt may run, or still be started: from its acceptance until
+ * the machine confirms the last stopped, and moves on to a phase that starts none.
+ */
+export const containersMay = (job: Job): boolean =>
+  job.phase._tag === "Accepting" || job.phase._tag === "Stopping" || boxOf(job.phase) !== undefined;
+
 /** Where a container phase goes once its container is confirmed stopped. */
 const leave = (job: Job, tag: BoxTag, b: Box, now: number): Out => {
   const end = b.ending;
+  const next = (to: BoxTag) =>
+    pastCeiling(job, now)
+      ? finish(job, fail("DeadlineExceeded", CEILING), now)
+      : startBox(job, to, now);
   if (end === undefined) return finish(job, b.fetched ? fail("Lost") : fail("BootFailed"), now);
   switch (end._tag) {
     case "Clean":
     case "Created":
       return moving(job, end.created, now);
     case "Conflict":
-      return job.derived?.agent === true
-        ? startBox(job, "Running", now)
-        : finish(job, fail("Conflict"), now);
+      return job.derived?.agent === true ? next("Running") : finish(job, fail("Conflict"), now);
     case "Rejected":
       return finish(job, fail("Rejected", end.reason), now);
     case "Output":
       return tag === "Running" && (job.request.task === "rebase" || job.request.task === "fix")
-        ? startBox(job, "Publishing", now)
+        ? next("Publishing")
         : finish(job, end, now);
     case "Failure":
       return finish(job, end, now);
@@ -639,6 +747,12 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
   if (e._tag === "Start") return startEvent(job, e, now);
   if (job === undefined || !ACCEPTS[stateOf(job)].includes(e._tag) || !about(job, e))
     return out(job);
+  // A send the shell records is counted whatever the time: the send is made. Then the deadline.
+  if (e._tag === "StartSent") {
+    const b = boxOf(job.phase) as Box & { readonly _tag: BoxTag };
+    const counted = { ...job, phase: { ...b, starts: b.starts + 1 } };
+    return overdue(counted, now) ?? out(counted);
+  }
   const late = overdue(job, now);
   if (late !== undefined) return late;
   const p = job.phase;
@@ -686,25 +800,33 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
     case "Running":
     case "Publishing": {
       const at = (b: Partial<Box>) => out({ ...job, phase: { ...p, ...b } });
+      const answered = { ...p, starts: Math.max(0, p.starts - 1) };
+      // Up when it answered: a check asked before then proves nothing of it. While it boots, none
+      // is believed at all.
+      if (e._tag === "ContainerStarted")
+        return out({
+          ...job,
+          phase:
+            p.fetched || p.ending !== undefined ? { ...answered, aliveAt: job.checks } : answered,
+        });
       if (e._tag === "Cancel") return finish(job, fail("Cancelled"), now, p);
-      if (e._tag === "NotStarted") return finish(job, fail("NotStarted"), now, p);
-      if (e._tag === "SpecFetched")
+      if (e._tag === "NotStarted")
+        return p.fetched || p.ending !== undefined
+          ? out({ ...job, phase: answered })
+          : finish(job, fail("NotStarted"), now, answered);
+      if (e._tag === "SpecFetched" || e._tag === "PublisherFetched")
         return at({ fetched: true, deadline: p.deadline ?? now + RUN_MS, aliveAt: job.checks });
       if (e._tag === "Done")
-        return check(
-          {
-            ...job,
-            phase: { ...p, ending: { _tag: "Output", output: e.output } },
-          },
-          p.run,
-          true,
-        );
+        return stopRun({ ...job, phase: { ...p, ending: e.result } }, p.run, p);
       if (e._tag === "Prepared" || e._tag === "Published")
-        return check({ ...job, phase: { ...p, ending: e.report } }, p.run, true);
+        return stopRun({ ...job, phase: { ...p, ending: e.report } }, p.run, p);
+      if (e._tag === "RunsDestroyed")
+        return p.destroyedAt === undefined ? at({ destroyedAt: job.checks }) : same;
+      // While a start is unanswered, it may still bring the container up: not stopped.
       if (e._tag === "ContainerStatus")
-        return !e.running && e.check > since(job, p) ? leave(job, p._tag, p, now) : same;
+        return stoppedBy(e, since(job, p), p) ? leave(job, p._tag, p, now) : same;
       // The alarm.
-      return check(job, p.run, p.ending !== undefined);
+      return p.ending !== undefined ? stopRun(job, p.run, p) : check(job, p.run, false);
     }
     case "Moving": {
       const done = finish(job, { _tag: "Output", output: p.intent.newSha }, now);
@@ -763,10 +885,21 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       }
       return finish(job, fail("HeadMoved"), now);
     }
-    case "Stopping":
+    case "Stopping": {
+      if (e._tag === "ContainerStarted" || e._tag === "NotStarted") {
+        const starts = Math.max(0, p.starts - 1);
+        // Up when it answered: a check asked before then proves nothing of it.
+        const aliveAt = e._tag === "ContainerStarted" ? job.checks : p.aliveAt;
+        return out({ ...job, phase: { ...p, starts, aliveAt } });
+      }
+      if (e._tag === "RunsDestroyed")
+        return p.destroyedAt === undefined
+          ? out({ ...job, phase: { ...p, destroyedAt: job.checks } })
+          : same;
       if (e._tag === "ContainerStatus")
-        return !e.running && e.check > p.aliveAt ? notify(job, p.result, now) : same;
-      return check(job, p.run, true);
+        return stoppedBy(e, p.aliveAt, p) ? notify(job, p.result, now) : same;
+      return stopping(job);
+    }
     case "Notifying": {
       const giveUp = now >= p.firstNotifyAt + NOTIFY_FOR_MS;
       if (e._tag === "Ack")
@@ -817,6 +950,7 @@ export const nextAlarm = (job: Job, now: number): number => {
         return Math.min(
           p.fetched ? Infinity : p.bootDeadline,
           p.deadline ?? Infinity,
+          job.acceptedAt + JOB_CEILING_MS,
           now + TICK_MS,
         );
       case "Moving":

@@ -7,19 +7,21 @@ import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
 
-const request = (task: J.Task): J.Request => ({
-  requesterTag: "queue",
-  installationId: 7,
-  repoId: 42,
-  requesterId: "w1",
-  prNumber: 5,
-  expectedHead: "head0",
-  task,
-  // Changed: a review's params added, as it now requires (R3-F5).
-  ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
-  agent: true,
-  publishMode: "move",
-});
+// Changed: the result cast, as the shape now depends on the task (R3-F5).
+const request = (task: J.Task): J.Request =>
+  ({
+    requesterTag: "queue",
+    installationId: 7,
+    repoId: 42,
+    requesterId: "w1",
+    prNumber: 5,
+    expectedHead: "head0",
+    task,
+    // Changed: a review's params added, as it now requires (R3-F5).
+    ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
+    agent: true,
+    publishMode: "move",
+  }) as J.Request;
 
 const pr: J.Pr = {
   number: 5,
@@ -101,9 +103,7 @@ describe("R3-F4: a liveness check past its deadlines", () => {
             if (c._tag === "ReadPr")
               return Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr });
             if (c._tag === "StartContainer")
-              return Effect.succeed(
-                undefined,
-              ) /* Changed, at this layer: no ContainerStarted event before #528 */;
+              return Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
             if (c._tag === "CheckContainer") {
               if (failChecks) return Effect.fail("unanswered");
               sentPastDeadline.push(c);

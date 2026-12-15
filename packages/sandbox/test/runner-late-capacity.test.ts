@@ -12,6 +12,8 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
     prNumber: 5,
     expectedHead: "head0",
     task: "review",
+    // Changed: params added, as a review now requires (R3-F5).
+    params: { base: "main", since: null, settings: {} },
     agent: true,
     publishMode: "move",
   };

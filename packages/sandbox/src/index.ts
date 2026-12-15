@@ -1,3 +1,5 @@
+export * as JobRunner from "./JobRunner.ts";
+export * as JobRunnerRows from "./JobRunnerRows.ts";
 export * as JobSlots from "./JobSlots.ts";
 export * as Job from "./job.ts";
 export * as Mailbox from "./mailbox.ts";

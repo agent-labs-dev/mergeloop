@@ -1,0 +1,439 @@
+// The runner's object as the outside reaches it: every call from outside becomes one of the
+// machine's events (`runner.ts`) or is dropped, and every command the machine owes is run on one
+// port, its answer becoming the next event (`RunnerObject.ts`). The mailbox runs here, so a part's
+// store runs in this object's instance, which made its reservation.
+//
+// Every call is judged against the attempt and run it names, in the transaction that takes it,
+// with the machine's event when it makes one: a call for an attempt or run that moved on changes
+// nothing and runs no port. One exception, by the slots' design (§8): `reconcile` and `destroy`
+// stop the attempt's containers without the record, before reading it, so a runner whose storage
+// is broken still stops what it runs. `confirm` only reads.
+import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as J from "./job.ts";
+import * as Mailbox from "./mailbox.ts";
+import * as O from "./RunnerObject.ts";
+import * as R from "./runner.ts";
+
+/**
+ * What a port says of what it was asked: it did it, it did not, or nothing is known of it, as when
+ * its call failed or timed out and the act may still land. Every port that acts answers so; the
+ * world reads each answer in one place (`heard`), and never reads `Unknown` as either.
+ */
+export type Answer<D = undefined, N = never> =
+  | { readonly _tag: "Did"; readonly value: D }
+  | { readonly _tag: "DidNot"; readonly value: N }
+  | { readonly _tag: "Unknown" };
+export const Did = <D = undefined>(value?: D): Answer<D, never> =>
+  ({ _tag: "Did", value }) as Answer<D, never>;
+export const DidNot = <N = undefined>(value?: N): Answer<never, N> =>
+  ({ _tag: "DidNot", value }) as Answer<never, N>;
+export const Unknown: Answer<never, never> = { _tag: "Unknown" };
+
+/** The containers of the job's attempts, each run told apart by its attempt and run. */
+export interface Containers {
+  /**
+   * Starts the run, with its inactivity timer set at once. Did not: the platform refused it
+   * before it ran (no instance, rate limited), the machine's "not started".
+   */
+  readonly start: (
+    c: Extract<R.Command, { _tag: "StartContainer" }>,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
+  readonly stop: (attempt: number, run: number) => Effect.Effect<Answer>;
+  /**
+   * Whether the run runs. Given a timeout, a run found running gets its inactivity timer again;
+   * without one, nothing is touched.
+   */
+  readonly status: (
+    attempt: number,
+    run: number,
+    inactivityTimeoutMs?: number,
+  ) => Effect.Effect<Answer<boolean>>;
+  /**
+   * Destroys the run, and any start of it still in flight: once it did, that run never comes up.
+   * Touches no other run, of this attempt or any other.
+   */
+  readonly destroy: (attempt: number, run: number) => Effect.Effect<Answer<undefined, undefined>>;
+  /**
+   * Destroys every run of the attempt, and any start of it in flight: the slots' word, once the
+   * attempt's lease is past its ceiling, that nothing of it may run again. Never asked by the
+   * machine, whose destroys each name a run.
+   */
+  readonly destroyAttempt: (attempt: number) => Effect.Effect<Answer<undefined, undefined>>;
+}
+
+/** The job slots, as the runner's lease is kept there. Did not acquire: they are full. */
+export interface Slots {
+  readonly acquire: (
+    attempt: number,
+    acceptedAt: number,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
+  readonly release: (attempt: number) => Effect.Effect<Answer>;
+}
+
+export interface GitHub {
+  /** GitHub's record of the PR. */
+  readonly readPr: (request: J.Request) => Effect.Effect<Answer<J.Pr>>;
+  /** Moves the branch under the intent; did not: GitHub refused. Unknown: it may still land. */
+  readonly updateBranch: (intent: R.Intent) => Effect.Effect<Answer<undefined, undefined>>;
+  /** The ref's commit. */
+  readonly branchSha: (ref: string) => Effect.Effect<Answer<string>>;
+}
+
+export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
+  readonly containers: Containers;
+  readonly slots: Slots;
+  readonly github: GitHub;
+  /** Revokes the attempt's tokens: the fetch's, the proxy's. */
+  readonly revoke: (attempt: number) => Effect.Effect<Answer>;
+  /** Hands the requester the result; did not: the requester did not take it. */
+  readonly deliver: (
+    attempt: number,
+    result: R.Result,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
+  /** The spec the JobBox run of `job` fetches. */
+  readonly specOf: (job: R.Job) => string;
+  /** The job's files at done, checked: its output, or why they are refused. */
+  readonly check: (job: R.Job, parts: ReadonlyArray<Mailbox.Part>) => Effect.Effect<R.Result>;
+  readonly parts: Mailbox.Parts<B>;
+}
+
+/**
+ * The object's storage: the runner's, the mailbox's, and the spec it keeps for the JobBox. Its
+ * purge deletes, with the record, the box and the parts of that attempt and every earlier one.
+ */
+export interface Storage extends O.Storage, Omit<Mailbox.Storage, "job" | "transaction"> {
+  readonly putSpec: (spec: string) => Effect.Effect<void>;
+}
+
+/** What the slots ask a runner about: one lease of one attempt. */
+export interface Lease {
+  readonly key: string;
+  readonly attempt: number;
+  readonly ceiling: number;
+}
+
+/**
+ * A JSON value as text with every object's keys in order, at every depth: one text per value. It
+ * recurses on depth: given a request, read back from text nesting no deeper than
+ * `J.REQUEST_MAX_DEPTH`.
+ */
+export const canonical = (value: J.Json): string => {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  const entries = Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+};
+
+/**
+ * The request's digest: the whole request, a review's or an answer's parameters with it, hashed
+ * as canonical JSON. A request is the JSON text it was decoded from, read back, so its digest is
+ * the same once stored and read back; two requests have one digest only if every field of them is
+ * the same.
+ */
+export const digestOf = (r: J.Request) =>
+  Effect.promise(async () => {
+    const bytes = new TextEncoder().encode(canonical(r));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  });
+
+/** A start given anything but a request: refused before the record sees it. */
+export class InvalidRequest extends Data.TaggedError("InvalidRequest")<{
+  readonly reason: string;
+}> {}
+
+/**
+ * How long a port's call is waited for: past it, its answer is `Unknown`, and what it did may
+ * still land. So no port, however slow, holds the drain, nor the machine's deadlines behind it,
+ * longer than this; well inside `R.CONFIRM_MS`, so an update unanswered is one the confirmation's
+ * reads already allow for.
+ */
+export const PORT_MS = 60_000;
+
+/** A port's answer, or `Unknown` once it has taken `PORT_MS`. */
+const asked = <D, N>(call: Effect.Effect<Answer<D, N>>): Effect.Effect<Answer<D, N>> =>
+  Effect.map(Effect.timeoutOption(call, PORT_MS), (a) => (a._tag === "Some" ? a.value : Unknown));
+
+/** A port's call whose answer is not known: the command stays owed, to be tried again. */
+export class Unanswered extends Data.TaggedError("Unanswered")<{ readonly command: string }> {}
+
+/**
+ * Each answer, read: what it did, or did not, as the machine's event; and `Unknown`, never read as
+ * either, unless the machine has an event of its own for it, fails the command, which stays owed
+ * and is tried again on its schedule while still the job's. A "did not" with no event is not done:
+ * tried again too.
+ */
+const heard = <D, N>(
+  c: O.Action,
+  answer: Answer<D, N>,
+  on: {
+    readonly did: (d: D) => R.Event | undefined;
+    readonly didNot?: (n: N) => R.Event | undefined;
+    readonly unknown?: () => R.Event;
+  },
+): Effect.Effect<R.Event | undefined, Unanswered> => {
+  if (answer._tag === "Did") return Effect.succeed(on.did(answer.value));
+  if (answer._tag === "DidNot" && on.didNot !== undefined)
+    return Effect.succeed(on.didNot(answer.value));
+  if (answer._tag === "Unknown" && on.unknown !== undefined) return Effect.succeed(on.unknown());
+  return Effect.fail(new Unanswered({ command: c._tag }));
+};
+
+/** What done is answered when the machine no longer waits on the run: its time is past. */
+const PAST = Mailbox.PAST;
+
+/** Runs each command on its port; what it learned, as the machine's event. */
+export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
+  run: (c, record) =>
+    Effect.gen(function* (): Effect.fn.Return<R.Event | undefined, Unanswered> {
+      const { attempt } = c;
+      // A read of the PR, or a start, is current only while the job has a record.
+      const job = Effect.suspend(() =>
+        record === undefined ? Effect.die(`${c._tag} with no record`) : Effect.succeed(record),
+      );
+      const none = () => undefined;
+      switch (c._tag) {
+        case "AcquireLease":
+          return yield* heard(c, yield* asked(ports.slots.acquire(attempt, c.acceptedAt)), {
+            did: () => ({ _tag: "LeaseAcquired", attempt }),
+            didNot: () => ({ _tag: "AtCapacity", attempt }),
+          });
+        case "ReleaseLease":
+          return yield* heard(c, yield* asked(ports.slots.release(attempt)), { did: none });
+        case "ReadPr":
+          // GitHub not answering is the machine's own event: the start is refused for now.
+          return yield* heard(c, yield* asked(ports.github.readPr((yield* job).request)), {
+            did: (pr) => ({ _tag: "PrRead", attempt, pr }),
+            unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
+          });
+        case "StartContainer":
+          return yield* heard(c, yield* asked(ports.containers.start(c)), {
+            did: () => ({ _tag: "ContainerStarted", attempt, run: c.run }),
+            didNot: () => ({ _tag: "NotStarted", attempt, run: c.run }),
+          });
+        case "DestroyRuns":
+          return yield* heard(c, yield* asked(ports.containers.destroy(attempt, c.run)), {
+            did: () => ({ _tag: "RunsDestroyed", attempt, run: c.run }),
+          });
+        case "StopContainer":
+          return yield* heard(c, yield* asked(ports.containers.stop(attempt, c.run)), {
+            did: none,
+          });
+        case "CheckContainer":
+          return yield* heard(
+            c,
+            yield* asked(ports.containers.status(attempt, c.run, c.inactivityTimeoutMs)),
+            {
+              did: (running) => ({
+                _tag: "ContainerStatus",
+                attempt,
+                run: c.run,
+                check: c.check,
+                running,
+              }),
+            },
+          );
+        case "UpdateBranch":
+          return yield* heard(c, yield* asked(ports.github.updateBranch(c.intent)), {
+            did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
+            didNot: () => ({ _tag: "BranchUpdateFailed", attempt, update: c.update }),
+          });
+        case "ReadBranch":
+          return yield* heard(c, yield* asked(ports.github.branchSha(c.ref)), {
+            did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
+          });
+        case "Revoke":
+          return yield* heard(c, yield* asked(ports.revoke(attempt)), { did: none });
+        case "Deliver":
+          return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {
+            did: none,
+            didNot: () => ({ _tag: "DeliveryFailed", attempt }),
+          });
+        case "Purge":
+          return yield* Effect.die("the object purges itself");
+      }
+    }),
+  // A JobBox's spec is stored as its start is recorded, while that run has not been served it.
+  record: (c, job) =>
+    Effect.gen(function* () {
+      if (c._tag !== "StartContainer" || c.container !== "jobbox") return;
+      const box = yield* storage.box;
+      const served = box?.attempt === c.attempt && box.run === c.run && box.specServed;
+      if (!served) yield* storage.putSpec(ports.specOf(job));
+    }),
+});
+
+export const make = <B extends Mailbox.Body = Mailbox.Body>(
+  storage: Storage,
+  alarm: O.Alarm,
+  ports: Ports<B>,
+  machine = O.MACHINE,
+) =>
+  Effect.gen(function* () {
+    const object = yield* O.serve(storage, alarm, world(ports, storage), machine);
+    /** The checks of a run's files this instance began, by attempt and run, with their answer. */
+    const checking = new Map<string, Deferred.Deferred<Mailbox.Answer>>();
+    // The mailbox reads the record inside its own transactions.
+    const mailbox = yield* Mailbox.make(storage, ports.parts);
+
+    /**
+     * Whether the attempt's containers are stopped, from the record alone, in one transaction:
+     * stopped only when no record of that attempt is left, or its phase is one no container of it
+     * can be in, past the stop the machine confirmed before it left the last. Touches nothing.
+     */
+    const confirm = (lease: Lease) =>
+      Effect.map(object.job, (job) =>
+        job === undefined || job.attempt !== lease.attempt || !R.containersMay(job)
+          ? ("stopped" as const)
+          : ("running" as const),
+      );
+
+    const now = Effect.clockWith((c) => c.currentTimeMillis);
+
+    return {
+      /**
+       * A requester's start, decoded first: anything but a request, exactly, is refused before the
+       * record sees it.
+       */
+      start: (input: unknown) =>
+        Effect.gen(function* () {
+          const decoded = J.decodeRequest(input);
+          if (decoded._tag === "Invalid")
+            return yield* Effect.fail(new InvalidRequest({ reason: decoded.reason }));
+          return yield* object.start(decoded.request, yield* digestOf(decoded.request));
+        }),
+      cancel: (digest: string) => object.event({ _tag: "Cancel", digest }),
+      ack: (attempt: number) => object.event({ _tag: "Ack", attempt }),
+      /** The record as it is stored. */
+      job: object.job,
+      /** The job's state, for whoever asked for it. */
+      status: Effect.map(object.job, (job) =>
+        job === undefined ? undefined : { attempt: job.attempt, state: R.stateOf(job) },
+      ),
+      /**
+       * The Publisher has its spec: taken only while a Publisher's phase runs, so it can never
+       * stand for the JobBox's, which only the mailbox serves.
+       */
+      publisherFetched: (attempt: number, run: number) =>
+        object.event({ _tag: "PublisherFetched", attempt, run }),
+      /** The Publisher's reports, each about the attempt and run it was started as. */
+      prepared: (attempt: number, run: number, report: R.PrepareReport) =>
+        object.event({ _tag: "Prepared", attempt, run, report }),
+      published: (attempt: number, run: number, report: R.PublishReport) =>
+        object.event({ _tag: "Published", attempt, run, report }),
+      /**
+       * The JobBox's mailbox, called as the run the platform bound to its intercept. The spec:
+       * served, marked served, and the machine's event, in one commit.
+       */
+      spec: (caller: Mailbox.Caller) =>
+        object.within((step, now) =>
+          Effect.tap(mailbox.specIn(caller, now), (a) =>
+            a._tag === "Spec" ? step(a.event) : Effect.void,
+          ),
+        ),
+      upload: mailbox.upload,
+      /**
+       * Done: what it answers is what the machine recorded. Fixed and judged in one transaction,
+       * at one time: only while the machine waits on this run's result are its files checked.
+       * Their result is then the machine's event, and done is answered as the machine took it at
+       * the time that transaction reads: refused, the run past its time, if it no longer waited.
+       * A run's first answer, whatever it is, is stored, and is the answer for ever: every
+       * transaction that would store one reads it first, and keeps it if one is there; the
+       * mailbox's `doneIn` says which runs have one. Asked again, it is what done says.
+       * One check of a run's files runs in an instance, and a done meanwhile is told its answer;
+       * one evicted while its files were checked is checked again, while the machine still waits.
+       */
+      done: (caller: Mailbox.Caller) =>
+        Effect.gen(function* () {
+          const waits = (job: R.Job | undefined, now: number) =>
+            job !== undefined &&
+            job.attempt === caller.attempt &&
+            Mailbox.jobboxRun(job, now)?.run === caller.run;
+          /**
+           * Stores `answer` as this run's, in a transaction that has read none stored: each that
+           * would store one reads the box first, and an answer stored there stands, for ever. A
+           * box purged meanwhile is left purged.
+           */
+          const keep = (answer: Mailbox.Answer) =>
+            Effect.gen(function* () {
+              const box = yield* storage.box;
+              if (box !== undefined) yield* storage.putBox(Mailbox.withAnswer(box, caller, answer));
+              return answer;
+            });
+          const fixed = yield* storage.transaction(
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              const held = yield* storage.box;
+              // Asked again once answered: the answer, which `doneIn` gives.
+              const answer = yield* mailbox.doneIn(caller, now);
+              if (Mailbox.storedAnswer(held, caller) !== undefined || answer._tag !== "Done")
+                return { answer, job: undefined };
+              const job = yield* storage.job;
+              if (waits(job, now)) return { answer, job };
+              return { answer: yield* keep(PAST), job: undefined };
+            }),
+          );
+          yield* mailbox.sweep;
+          const { answer, job } = fixed;
+          if (answer._tag !== "Done" || job === undefined) return answer;
+          // The files of a run are checked once in an instance: a done meanwhile, or after, is
+          // told that check's answer once it is stored. Only to save a second check: what is
+          // stored decides the answer.
+          const key = `${caller.attempt}/${caller.run}`;
+          const running = checking.get(key);
+          if (running !== undefined) return yield* Deferred.await(running);
+          const told = Deferred.makeUnsafe<Mailbox.Answer>();
+          checking.set(key, told);
+          const said = yield* Effect.gen(function* () {
+            const result = yield* ports.check(job, answer.parts);
+            return yield* object.transact((step, now) =>
+              Effect.gen(function* () {
+                // An answer stored since this done read the box stands: nothing is stepped.
+                const stored = Mailbox.storedAnswer(yield* storage.box, caller);
+                if (stored !== undefined) return stored;
+                // The machine takes it only while it waits on the run; past its time, the step
+                // records the deadline instead. The answer is that, judged at the same time.
+                const taken = waits(yield* storage.job, now);
+                yield* step({ _tag: "Done", ...caller, result });
+                return yield* keep(taken ? answer : PAST);
+              }),
+            );
+          }).pipe(
+            // Stored: a done that read the box before it was is told the same. Not stored: let
+            // go, for a done asked again to check again.
+            Effect.onExit((exit) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  if (exit._tag === "Failure") checking.delete(key);
+                }),
+                Deferred.done(told, exit),
+              ),
+            ),
+          );
+          // What the answer owes runs after it is stored; a failure there is the caller's, and
+          // leaves the stored answer as it is.
+          yield* object.drain;
+          return said;
+        }),
+      confirm,
+      /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
+      reconcile: (lease: Lease) =>
+        Effect.gen(function* () {
+          if ((yield* now) > lease.ceiling)
+            yield* asked(ports.containers.destroyAttempt(lease.attempt));
+          return yield* confirm(lease);
+        }),
+      /** Every run of the attempt destroyed; a failure when that is not known to be done. */
+      destroy: (lease: Lease) =>
+        Effect.flatMap(ports.containers.destroyAttempt(lease.attempt), (a) =>
+          a._tag === "Did"
+            ? Effect.void
+            : Effect.fail(new Unanswered({ command: "destroyAttempt" })),
+        ),
+      draining: object.draining,
+      alarm: object.alarm,
+    };
+  });

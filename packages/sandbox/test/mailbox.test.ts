@@ -52,7 +52,7 @@ const doneEvent = (j: R.Job): R.Event => ({
   _tag: "Done",
   attempt: j.attempt,
   run: runOf(j),
-  output: "o",
+  result: { _tag: "Output", output: "o" },
 });
 
 /** A body the test controls: how many bytes it really carries, when it has sent them, and when
@@ -390,12 +390,13 @@ describe("another attempt", () => {
       yield* settleDown;
       yield* box.done(who);
       const first = machine(lease, read);
-      const again = { ...first, attempt: 2, phase: { ...first.phase, run: 2 } } as R.Job;
+      const again = { ...first, attempt: 2, runs: 2, phase: { ...first.phase, run: 2 } } as R.Job;
       storage.next(again, "spec 2");
       const later = M.jobboxRun(again, 0) as M.Caller;
+      // Done before the spec: the run's first answer, and so its answer for ever.
       expect(tag(yield* box.done(later))).toBe("409 the spec was not fetched");
       expect(tag(yield* box.spec(later))).toBe("Spec");
-      expect(yield* box.done(later)).toEqual({ _tag: "Done", parts: [] });
+      expect(tag(yield* box.done(later))).toBe("409 the spec was not fetched");
       expect(tag(yield* box.spec(who))).toBe("404 not this job's running container");
       // The last attempt's part still being stored is recorded as abandoned, and kept until its
       // store returns; then it is gone.
@@ -412,7 +413,7 @@ describe("another attempt", () => {
 describe("what an earlier run left", () => {
   const nextAttempt = (storage: ReturnType<typeof M.memoryStorage>) => {
     const first = machine(lease, read);
-    const again = { ...first, attempt: 2, phase: { ...first.phase, run: 2 } } as R.Job;
+    const again = { ...first, attempt: 2, runs: 2, phase: { ...first.phase, run: 2 } } as R.Job;
     storage.next(again, "spec 2");
     return M.jobboxRun(again, 0) as M.Caller;
   };
@@ -699,7 +700,7 @@ describe("an upload", () => {
         const fa = yield* Effect.forkChild(box.upload(who, "result.json", 1, a));
         yield* settleDown;
         const first = machine(lease, read);
-        const next = { ...first, attempt: 2, phase: { ...first.phase, run: 2 } } as R.Job;
+        const next = { ...first, attempt: 2, runs: 2, phase: { ...first.phase, run: 2 } } as R.Job;
         storage.next(next, "spec");
         yield* box.spec(M.jobboxRun(next, 0) as M.Caller);
         yield* Deferred.succeed(a.sent, undefined);
@@ -926,6 +927,19 @@ describe("the mailbox over interleavings", () => {
           ];
           let flying: Array<{ fiber: Fiber.Fiber<M.Answer>; body: TestBody }> = [];
           let fixed: ReadonlyArray<M.Part> | undefined;
+          /**
+           * Each run's first refusal of done: what every later done of it is told. `Done` is the
+           * mailbox's handing over of the parts, not an answer: the runner checks them and stores
+           * the answer.
+           */
+          const told = new Map<string, M.Answer>();
+          const once = (c: M.Caller, a: M.Answer, step: number) => {
+            if (a._tag === "Done") return;
+            const k = `${c.attempt}/${c.run}`;
+            const was = told.get(k);
+            if (was === undefined) told.set(k, a);
+            else expect(a, at(step, `done of ${k} again`)).toEqual(was);
+          };
           /** Interrupts an upload after `k` turns of the scheduler, at whatever step it is. */
           const cut = (f: { fiber: Fiber.Fiber<M.Answer> }, k: number) =>
             Effect.forkChild(
@@ -977,6 +991,7 @@ describe("the mailbox over interleavings", () => {
               }
             } else if (op === "done") {
               const d = yield* box.done(who);
+              once(who, d, step);
               if (d._tag === "Done") {
                 if (fixed !== undefined) expect(d.parts, at(step, "done again")).toEqual(fixed);
                 fixed = d.parts;
@@ -989,8 +1004,16 @@ describe("the mailbox over interleavings", () => {
                 yield* box.upload(caller, "result.json", 1, b),
                 yield* box.done(caller),
               ];
-              for (const a of answers)
+              for (const a of answers.slice(0, 2))
                 expect(tag(a), at(step, "another run")).toBe(
+                  "404 not this job's running container",
+                );
+              // Done of a run answered before is told that again; of any other run the record does
+              // not hold, refused, unrecorded.
+              const d = answers[2] as M.Answer;
+              if (told.has(`${caller.attempt}/${caller.run}`)) once(caller, d, step);
+              else
+                expect(tag(d), at(step, "another run's done")).toBe(
                   "404 not this job's running container",
                 );
               expect(b.cancelled, at(step, "another run's body")).toBe(true);
@@ -1003,6 +1026,7 @@ describe("the mailbox over interleavings", () => {
               const job = {
                 ...first,
                 attempt: who.attempt + 1,
+                runs: who.run + 1,
                 phase: { ...first.phase, run: who.run + 1 },
               } as R.Job;
               storage.next(job, "spec");

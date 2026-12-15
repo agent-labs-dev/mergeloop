@@ -15,6 +15,7 @@ import * as R from "../../src/runner.ts";
  *     box's deadline, or the job's ceiling;
  *   - a stop, and a check that it stopped, of the run being stopped, the latest check, while a
  *     container is stopped: in `Stopping`, a box's ending, or a conflict; no deadline;
+ *   - a destroy as a stop, and only until the run is recorded destroyed;
  *   - an update while updating, the latest, until the move's deadline;
  *   - a read while reading or confirming, the latest, a confirming one until the move's deadline;
  *   - a delivery while notifying, the latest try, until 24 hours after the first.
@@ -28,6 +29,7 @@ export const wanted = (job: R.Job | undefined, c: R.Command, now: number): boole
     bootDeadline: number;
     deadline: number | null;
     fetched: boolean;
+    destroyedAt: number;
     updates: number;
     reads: number;
     awaiting: string;
@@ -66,6 +68,8 @@ export const wanted = (job: R.Job | undefined, c: R.Command, now: number): boole
       );
     case "StopContainer":
       return stopping && ofRun && lastCheck;
+    case "DestroyRuns":
+      return stopping && ofRun && lastCheck && p.destroyedAt === undefined;
     case "UpdateBranch":
       return (
         state === "Moving:updating" && c.update === p.updates && now < (p.deadline ?? -Infinity)

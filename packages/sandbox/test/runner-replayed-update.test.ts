@@ -32,7 +32,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
   };
   feed({ _tag: "LeaseAcquired", attempt: 1 });
   feed({ _tag: "PrRead", pr, attempt: 1 });
-  feed({ _tag: "SpecFetched", attempt: 1, run: 1 });
+  feed({ _tag: "PublisherFetched", attempt: 1, run: 1 });
   const stopping = feed({
     _tag: "Prepared",
     attempt: 1,

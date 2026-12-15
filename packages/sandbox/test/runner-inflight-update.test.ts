@@ -32,7 +32,7 @@ it("does not report not moved while an update started before the deadline can st
   };
   feed({ _tag: "LeaseAcquired", attempt: 1 });
   feed({ _tag: "PrRead", pr, attempt: 1 });
-  feed({ _tag: "SpecFetched", attempt: 1, run: 1 });
+  feed({ _tag: "PublisherFetched", attempt: 1, run: 1 });
   const stopping = feed({
     _tag: "Prepared",
     attempt: 1,

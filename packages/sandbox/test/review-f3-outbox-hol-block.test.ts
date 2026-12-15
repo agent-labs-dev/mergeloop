@@ -13,6 +13,8 @@ const request: J.Request = {
   prNumber: 5,
   expectedHead: "head0",
   task: "review",
+  // Changed: params added, as a review now requires (R3-F5).
+  params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
 };
@@ -92,7 +94,8 @@ describe("a failing head-of-line outbox row blocks subsequent commands and alarm
               return Effect.succeed({ _tag: "LeaseAcquired", attempt: c.attempt });
             if (c._tag === "ReadPr")
               return Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr });
-            if (c._tag === "StartContainer") return Effect.succeed(undefined);
+            if (c._tag === "StartContainer")
+              return Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
             if (c._tag === "CheckContainer")
               return Effect.succeed({
                 _tag: "ContainerStatus",
@@ -113,7 +116,7 @@ describe("a failing head-of-line outbox row blocks subsequent commands and alarm
             _tag: "Done",
             attempt: 1,
             run: 1,
-            output: "{}",
+            result: { _tag: "Output", output: "{}" },
           }),
         );
 

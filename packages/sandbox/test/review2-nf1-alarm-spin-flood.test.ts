@@ -16,6 +16,8 @@ const request: J.Request = {
   prNumber: 5,
   expectedHead: "head0",
   task: "review",
+  // Changed: params added, as a review now requires (R3-F5).
+  params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
 };
@@ -101,8 +103,11 @@ describe("RunnerObject alarm must not spin at now while a command is in flight",
             if (c._tag === "StartContainer")
               return Effect.andThen(
                 Deferred.succeed(inStart, undefined),
-                // Changed, at this layer: no ContainerStarted event before #528.
-                Effect.as(Deferred.await(finishStart), undefined),
+                Effect.as(Deferred.await(finishStart), {
+                  _tag: "ContainerStarted",
+                  attempt: c.attempt,
+                  run: c.run,
+                } as const),
               );
             return Effect.succeed(undefined);
           },
@@ -149,9 +154,7 @@ describe("RunnerObject alarm must not spin at now while a command is in flight",
             if (c._tag === "ReadPr")
               return Effect.succeed({ _tag: "PrRead", attempt: c.attempt, pr });
             if (c._tag === "StartContainer")
-              return Effect.succeed(
-                undefined,
-              ) /* Changed, at this layer: no ContainerStarted event before #528 */;
+              return Effect.succeed({ _tag: "ContainerStarted", attempt: c.attempt, run: c.run });
             if (c._tag === "StopContainer") {
               if (failFirst) {
                 failFirst = false;

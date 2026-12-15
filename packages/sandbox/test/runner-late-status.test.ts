@@ -12,6 +12,8 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       prNumber: 5,
       expectedHead: "head0",
       task: "review",
+      // Changed: params added, as a review now requires (R3-F5).
+      params: { base: "main", since: null, settings: {} },
       agent: true,
       publishMode: "move",
     };
@@ -55,7 +57,11 @@ for (const phase of ["working", "ending", "stopping"] as const) {
     job = R.step(job, { _tag: "SpecFetched", attempt: 1, run: 1 }, R.TICK_MS + 1).job;
 
     if (phase === "ending") {
-      job = R.step(job, { _tag: "Done", attempt: 1, run: 1, output: "out" }, R.TICK_MS + 2).job;
+      job = R.step(
+        job,
+        { _tag: "Done", attempt: 1, run: 1, result: { _tag: "Output", output: "out" } },
+        R.TICK_MS + 2,
+      ).job;
     } else if (phase === "stopping") {
       job = R.step(job, { _tag: "Cancel", digest: "d" }, R.TICK_MS + 2).job;
     }

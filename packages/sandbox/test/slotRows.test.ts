@@ -48,6 +48,23 @@ describe("SlotRows", () => {
     }).pipe(Effect.provide(Db)),
   );
 
+  it.effect("keeps each key's fence, one of no known end among them, raises it, and lifts it", () =>
+    Effect.gen(function* () {
+      const rows = yield* migrated;
+      yield* rows.fence("a", { attempt: 1, until: 70 });
+      yield* rows.fence("b", { attempt: 3, until: null });
+      yield* rows.fence("a", { attempt: 2, until: 90 });
+      expect(yield* rows.fences).toEqual(
+        new Map([
+          ["a", { attempt: 2, until: 90 }],
+          ["b", { attempt: 3, until: null }],
+        ]),
+      );
+      yield* rows.lift("a");
+      expect([...(yield* rows.fences).keys()]).toEqual(["b"]);
+    }).pipe(Effect.provide(Layer.fresh(Db))),
+  );
+
   it.effect("replaces every column of a lease put again", () =>
     Effect.gen(function* () {
       const rows = yield* migrated;
@@ -152,6 +169,7 @@ describe("SlotRows", () => {
       const tables = yield* sql<{ name: string }>`SELECT name FROM sqlite_master
         WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`;
       expect(tables.map((t) => t.name)).toEqual([
+        "slot_fences",
         "slot_leases",
         "slot_meta",
         "slot_migrations",

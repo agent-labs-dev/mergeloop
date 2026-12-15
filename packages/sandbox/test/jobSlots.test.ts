@@ -135,6 +135,46 @@ describe("JobSlots", () => {
     }),
   );
 
+  it.effect("a release said again writes nothing", () =>
+    Effect.gen(function* () {
+      const { storage, slots } = yield* setup;
+      yield* slots.acquire(request("k", 1, 0, 1));
+      yield* slots.release("k", 1);
+      const once = (yield* storage.seen).get("k");
+      yield* TestClock.adjust(MIN);
+      yield* slots.release("k", 1);
+      expect((yield* storage.seen).get("k")).toEqual(once);
+    }),
+  );
+
+  it.effect("a key's fence only rises: a later release of an earlier attempt lowers nothing", () =>
+    Effect.gen(function* () {
+      const { storage, slots } = yield* setup;
+      // Attempt 2, stamped later, released; then attempt 1's release, stamped earlier, arrives.
+      yield* slots.release("k", 2, 2 * MIN);
+      yield* slots.release("k", 1, MIN);
+      expect((yield* storage.fences).get("k")).toEqual({
+        attempt: 2,
+        until: Slots.closesAt(2 * MIN),
+      });
+      // Attempt 1 stamped later than attempt 2: the fence stands until the later of the two.
+      yield* slots.release("k", 1, 5 * MIN);
+      expect((yield* storage.fences).get("k")).toEqual({
+        attempt: 2,
+        until: Slots.closesAt(5 * MIN),
+      });
+      // Either attempt's acquire, arriving in its window, takes nothing.
+      for (const [attempt, at] of [
+        [2, 2 * MIN],
+        [1, 5 * MIN],
+      ] as const) {
+        yield* TestClock.setTime(at);
+        expect((yield* slots.acquire(request("k", 1, at, attempt)))._tag).toBe("Superseded");
+      }
+      expect(storage.snapshot().has("k")).toBe(false);
+    }),
+  );
+
   it.effect("a late release from an earlier attempt leaves a later attempt's lease", () =>
     Effect.gen(function* () {
       const { storage, slots } = yield* setup;
@@ -150,6 +190,8 @@ describe("JobSlots", () => {
     Effect.gen(function* () {
       const { storage, fake, slots } = yield* setup;
       yield* slots.acquire(request("old", 1, 0));
+      // Accepted half an hour on, by the slots' clock as by its runner's.
+      yield* TestClock.setTime(30 * MIN);
       yield* slots.acquire(request("new", 1, 30 * MIN));
       yield* TestClock.setTime(DUE);
       const fiber = yield* Effect.forkChild(slots.reconcile);
@@ -183,7 +225,7 @@ describe("JobSlots", () => {
   }
 
   for (const how of ["fails", "hangs"] as const) {
-    it.effect(`a broken runner's lease is freed even when destroying its container ${how}`, () =>
+    it.effect(`a broken runner's lease is kept while destroying its container ${how}`, () =>
       Effect.gen(function* () {
         const s = yield* setup;
         yield* s.slots.acquire(request("k"));
@@ -195,11 +237,33 @@ describe("JobSlots", () => {
         yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
         yield* settleDown;
         yield* TestClock.adjust(JobSlots.ANSWER_WITHIN_MS);
+        // Its container may still run: the lease stays, asked about again next round.
         expect((yield* Fiber.join(fiber)).abandoned).toEqual([{ key: "k", destroyed: false }]);
-        expect(s.storage.snapshot().size).toBe(0);
+        expect(s.storage.snapshot().size).toBe(1);
       }),
     );
   }
+
+  it.effect(
+    "a broken runner's lease, its destroy failed, is asked about again only a retry on",
+    () =>
+      Effect.gen(function* () {
+        const s = yield* setup;
+        yield* s.slots.acquire(request("k"));
+        s.fake.destroyFails.add("k");
+        yield* TestClock.setTime(DUE);
+        yield* rounds(s, Slots.FAILURES_MAX - 1, "throws");
+        const fiber = yield* Effect.forkChild(s.slots.reconcile);
+        yield* settleDown;
+        yield* s.fake.settle(s.fake.calls.at(-1) as Call, "throws");
+        expect((yield* Fiber.join(fiber)).abandoned).toEqual([{ key: "k", destroyed: false }]);
+        const asked = s.fake.calls.length;
+        // A round a second on asks nothing: the lease is next due a retry after the round began.
+        yield* TestClock.adjust(1_000);
+        expect(yield* s.slots.reconcile).toEqual({ released: [], kept: [], abandoned: [] });
+        expect(s.fake.calls.length).toBe(asked);
+      }),
+  );
 
   it.effect("a stale third failure destroys nothing of a lease taken since", () =>
     Effect.gen(function* () {
@@ -385,6 +449,27 @@ describe("JobSlots, attempt after attempt", () => {
       // Nor does the released attempt come back.
       expect((yield* s.slots.acquire(request("k", 1, 70_000, 2)))._tag).toBe("Superseded");
       expect(s.storage.snapshot().size).toBe(0);
+    }),
+  );
+
+  it.effect("an attempt released before its acquire lands takes nothing when it does", () =>
+    Effect.gen(function* () {
+      const s = yield* setup;
+      // Released with no lease yet: its acquire is still on its way.
+      expect(yield* s.slots.release("k", 1)).toBe(false);
+      expect((yield* s.slots.acquire(request("k", 1, 0, 1)))._tag).toBe("Superseded");
+      // So too while an earlier attempt holds the key: no confirmation is asked to take it over.
+      yield* s.slots.acquire(request("j", 1, 0, 1));
+      expect(yield* s.slots.release("j", 2)).toBe(false);
+      const fiber = yield* Effect.forkChild(s.slots.acquire(request("j", 1, 0, 2)));
+      yield* settleDown;
+      expect(s.fake.confirms).toEqual([]);
+      expect((yield* Fiber.join(fiber))._tag).toBe("Superseded");
+      // A late release of an earlier attempt does not undo it.
+      expect(yield* s.slots.release("k", 0)).toBe(false);
+      expect((yield* s.slots.acquire(request("k", 1, 0, 1)))._tag).toBe("Superseded");
+      expect(s.storage.snapshot().get("j")?.attempt).toBe(1);
+      expect(s.storage.snapshot().has("k")).toBe(false);
     }),
   );
 

@@ -16,6 +16,7 @@ import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
+import { reached } from "./time.ts";
 
 /**
  * What a port says of what it was asked: it did it, it did not, or nothing is known of it, as when
@@ -70,7 +71,8 @@ export interface Slots {
     attempt: number,
     acceptedAt: number,
   ) => Effect.Effect<Answer<undefined, undefined>>;
-  readonly release: (attempt: number) => Effect.Effect<Answer>;
+  /** Its lease freed, with the stamp its acquire carried. */
+  readonly release: (attempt: number, acceptedAt: number) => Effect.Effect<Answer>;
 }
 
 export interface GitHub {
@@ -202,7 +204,9 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             didNot: () => ({ _tag: "AtCapacity", attempt }),
           });
         case "ReleaseLease":
-          return yield* heard(c, yield* asked(ports.slots.release(attempt)), { did: none });
+          return yield* heard(c, yield* asked(ports.slots.release(attempt, c.acceptedAt)), {
+            did: none,
+          });
         case "ReadPr":
           // GitHub not answering is the machine's own event: the start is refused for now.
           return yield* heard(c, yield* asked(ports.github.readPr((yield* job).request)), {
@@ -419,10 +423,13 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           return said;
         }),
       confirm,
-      /** Past the lease's ceiling, destroys the attempt's containers first; then confirms. */
+      /**
+       * From the lease's ceiling, the instant the machine's own ceiling is reached, destroys the
+       * attempt's containers first; then confirms.
+       */
       reconcile: (lease: Lease) =>
         Effect.gen(function* () {
-          if ((yield* now) > lease.ceiling)
+          if (reached(lease.ceiling, yield* now))
             yield* asked(ports.containers.destroyAttempt(lease.attempt));
           return yield* confirm(lease);
         }),

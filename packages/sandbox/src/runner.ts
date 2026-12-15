@@ -31,7 +31,9 @@
 // command is still the job's to run, and the object asks it of every command before running it:
 // a start may land between a step's commit and the commands it queued. Each state accepts only the
 // events `ACCEPTS` lists; any other changes nothing.
+
 import { type Derived, derive, type Pr, type Request } from "./job.ts";
+import { reached } from "./time.ts";
 
 /** The whole job; also each container's inactivity timeout, which keeps it alive while idle. */
 export const JOB_CEILING_MS = 90 * 60_000;
@@ -202,7 +204,9 @@ export type Command =
   /** Answers the start being served. */
   | { readonly _tag: "Reply"; readonly reply: Reply }
   | ({ readonly _tag: "AcquireLease"; readonly acceptedAt: number } & Of)
-  | ({ readonly _tag: "ReleaseLease" | "ReadPr" | "Revoke" | "Purge" } & Of)
+  /** Its stamp is the acquire's: the slots remember the release until no acquire of it can land. */
+  | ({ readonly _tag: "ReleaseLease"; readonly acceptedAt: number } & Of)
+  | ({ readonly _tag: "ReadPr" | "Revoke" | "Purge" } & Of)
   | ({
       readonly _tag: "StartContainer";
       readonly container: Container;
@@ -400,19 +404,28 @@ const ALWAYS = () => true;
 const NEVER = () => Infinity;
 const box_ = (job: Job) => boxOf(job.phase);
 const moving_ = (job: Job) => job.phase as Extract<Phase, { _tag: "Moving" }>;
+/**
+ * Each deadline is one function, which the table, the machine's steps and its alarm all read, each
+ * through `reached`: wanted before it, past from it, woken at it.
+ */
 const ceiling = (job: Job) => job.acceptedAt + JOB_CEILING_MS;
+/** An acceptance not leased and read by now is stale. */
+const staleAt = (job: Job) => job.acceptedAt + STALE_MS;
+/** Delivery is given up from here. */
+const notifyEndsAt = (p: Extract<Phase, { _tag: "Notifying" }>) => p.firstNotifyAt + NOTIFY_FOR_MS;
 /** The phase's container run, and the check after which a stop of it is issued. */
 const sameRun = (job: Job, c: { readonly run: number }) => c.run === runOf(job.phase);
 /** The states that stop a container: where a stop, a check that it stopped, or a destroy is sent. */
 const stops = (s: State) => s === "Stopping" || s.endsWith(":ending") || s === "Preparing:conflict";
 /** The box's container works: booting or working, before its deadlines and the job's ceiling. */
 const works = (s: State) => s.endsWith(":booting") || s.endsWith(":working");
-const worksUntil = (job: Job) => {
+const boxEndsAt = (job: Job) => {
   const b = box_(job);
-  return b === undefined
-    ? -Infinity
-    : Math.min(b.fetched ? Infinity : b.bootDeadline, b.deadline ?? Infinity, ceiling(job));
+  return b === undefined ? -Infinity : boxDeadline(b, ceiling(job));
 };
+/** The first of a box's boot deadline, until its spec is fetched, its own deadline and `max`. */
+const boxDeadline = (b: Box, max: number) =>
+  Math.min(b.fetched ? Infinity : b.bootDeadline, b.deadline ?? Infinity, max);
 
 /**
  * Every command's rule: the states it is wanted in, the run and counter that must be the record's
@@ -422,18 +435,13 @@ export const WANTED: { readonly [T in Commanded]: Wanted<Of_<T>> } = {
   AcquireLease: {
     in: (s) => s === "Accepting",
     latest: ALWAYS,
-    until: (job) => job.acceptedAt + STALE_MS,
+    until: staleAt,
   },
-  ReadPr: { in: (s) => s === "Leased", latest: ALWAYS, until: (job) => job.acceptedAt + STALE_MS },
+  ReadPr: { in: (s) => s === "Leased", latest: ALWAYS, until: staleAt },
   StartContainer: {
     in: (s) => s.endsWith(":booting"),
     latest: sameRun,
-    until: (job) => {
-      const b = box_(job);
-      return b === undefined
-        ? -Infinity
-        : Math.min(b.bootDeadline, b.deadline ?? Infinity, ceiling(job));
-    },
+    until: boxEndsAt,
   },
   StopContainer: {
     in: stops,
@@ -445,7 +453,7 @@ export const WANTED: { readonly [T in Commanded]: Wanted<Of_<T>> } = {
   CheckContainer: {
     in: (s, c) => (c.inactivityTimeoutMs === undefined ? stops(s) : works(s)),
     latest: (job, c) => sameRun(job, c) && c.check === job.checks,
-    until: (job, c) => (c.inactivityTimeoutMs === undefined ? Infinity : worksUntil(job)),
+    until: (job, c) => (c.inactivityTimeoutMs === undefined ? Infinity : boxEndsAt(job)),
   },
   DestroyRuns: {
     in: stops,
@@ -472,10 +480,7 @@ export const WANTED: { readonly [T in Commanded]: Wanted<Of_<T>> } = {
       const p = job.phase as Extract<Phase, { _tag: "Notifying" }>;
       return c.delivery === p.attempts;
     },
-    until: (job) => {
-      const p = job.phase as Extract<Phase, { _tag: "Notifying" }>;
-      return p.firstNotifyAt + NOTIFY_FOR_MS;
-    },
+    until: (job) => notifyEndsAt(job.phase as Extract<Phase, { _tag: "Notifying" }>),
   },
 };
 
@@ -491,7 +496,7 @@ export const current = (job: Job | undefined, c: Command, now: number): boolean 
   if (c._tag === "Purge") return false;
   if (job === undefined || c.attempt !== job.attempt) return false;
   const rule = WANTED[c._tag] as Wanted<typeof c>;
-  return rule.in(stateOf(job), c) && rule.latest(job, c) && now < rule.until(job, c);
+  return rule.in(stateOf(job), c) && rule.latest(job, c) && !reached(rule.until(job, c), now);
 };
 
 const fail = (failure: Failure, reason: string = failure): Result => ({
@@ -526,9 +531,9 @@ const check = (job: Job, run: number, stop: boolean): Out => {
 };
 /** Checks after the returned count are the only ones whose "stopped" is believed. */
 const since = (job: Job, b: Box): number => b.aliveAt ?? job.checks;
-const ending = (job: Job, attempt = job.attempt): Array<Command> => [
-  { _tag: "Revoke", attempt },
-  { _tag: "ReleaseLease", attempt },
+const ending = (job: Job): Array<Command> => [
+  { _tag: "Revoke", attempt: job.attempt },
+  { _tag: "ReleaseLease", attempt: job.attempt, acceptedAt: job.acceptedAt },
 ];
 
 const LIMIT: Record<BoxTag, number | null> = {
@@ -631,14 +636,14 @@ const overdue = (job: Job, now: number): Out | undefined => {
   const p = job.phase;
   if (p._tag === "Accepting")
     // Its lease may have been granted and the answer lost: released by attempt, it is safe.
-    return now >= job.acceptedAt + STALE_MS ? out(undefined, ...ending(job)) : undefined;
+    return reached(staleAt(job), now) ? out(undefined, ...ending(job)) : undefined;
   // The move's outcome is a fact about the branch, whenever GitHub tells it: its deadline only
   // ends the trying, in its own state.
   const b = boxOf(p);
   if (b === undefined || b.ending !== undefined) return undefined;
   if (pastCeiling(job, now)) return finish(job, fail("DeadlineExceeded", CEILING), now, b);
-  if (!b.fetched && now >= b.bootDeadline) return finish(job, fail("BootFailed"), now, b);
-  if (b.deadline !== null && now >= b.deadline)
+  if (!b.fetched && reached(b.bootDeadline, now)) return finish(job, fail("BootFailed"), now, b);
+  if (b.deadline !== null && reached(b.deadline, now))
     return finish(job, fail("DeadlineExceeded"), now, b);
   return undefined;
 };
@@ -674,7 +679,7 @@ const moving = (job: Job, created: string, now: number): Out => {
 };
 
 /** The job's own: past it, no phase is begun, and none that runs goes on. */
-const pastCeiling = (job: Job, now: number) => now >= job.acceptedAt + JOB_CEILING_MS;
+const pastCeiling = (job: Job, now: number) => reached(ceiling(job), now);
 const CEILING = "past the job's ceiling";
 
 /**
@@ -767,7 +772,11 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         // A refusal can outrun the answer of the same acquire sent again, which a freed slot
         // let through: the attempt's lease, if it has one, goes with the record.
         if (e._tag === "AtCapacity") {
-          const release: Command = { _tag: "ReleaseLease", attempt: job.attempt };
+          const release: Command = {
+            _tag: "ReleaseLease",
+            attempt: job.attempt,
+            acceptedAt: job.acceptedAt,
+          };
           return out(undefined, release, refused("AtCapacity"));
         }
         if (e._tag === "LeaseAcquired") {
@@ -832,7 +841,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       const done = finish(job, { _tag: "Output", output: p.intent.newSha }, now);
       const confirming = p.awaiting === "confirming";
       /** Past the move's deadline no update is tried: the branch is read, one last time. */
-      const past = !confirming && now >= p.deadline;
+      const past = !confirming && reached(p.deadline, now);
       /** Every execution sent has answered with a refusal: from now, a read is the last. */
       const last = (q: typeof p) =>
         q.confirmFrom === undefined && q.unanswered.length === 0
@@ -862,7 +871,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       }
       if (e._tag === "Alarm") {
         if (!confirming) return past ? confirm(p) : read({ ...p, awaiting: "reading" });
-        return now >= p.deadline
+        return reached(p.deadline, now)
           ? finish(job, fail("MoveUnknown", "could not tell whether the branch moved"), now)
           : read(p);
       }
@@ -901,7 +910,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       return stopping(job);
     }
     case "Notifying": {
-      const giveUp = now >= p.firstNotifyAt + NOTIFY_FOR_MS;
+      const giveUp = reached(notifyEndsAt(p), now);
       if (e._tag === "Ack")
         return out({
           ...job,
@@ -918,7 +927,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
       }
       // A failure waits for the retry its delivery scheduled, on the alarm.
       if (e._tag === "DeliveryFailed") return same;
-      if (now < p.nextNotifyAt) return same;
+      if (!reached(p.nextNotifyAt, now)) return same;
       return out(
         {
           ...job,
@@ -930,7 +939,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
     }
     case "Delivered":
     case "Undeliverable":
-      return now >= p.purgeAt
+      return reached(p.purgeAt, now)
         ? out(undefined, ...ending(job), { _tag: "Purge", attempt: job.attempt })
         : same;
   }
@@ -942,23 +951,18 @@ export const nextAlarm = (job: Job, now: number): number => {
   const at = (() => {
     switch (p._tag) {
       case "Accepting":
-        return job.acceptedAt + STALE_MS;
+        return staleAt(job);
       case "Preparing":
       case "Running":
       case "Publishing":
         if (p.ending !== undefined) return now + STOP_TICK_MS;
-        return Math.min(
-          p.fetched ? Infinity : p.bootDeadline,
-          p.deadline ?? Infinity,
-          job.acceptedAt + JOB_CEILING_MS,
-          now + TICK_MS,
-        );
+        return boxDeadline(p, Math.min(ceiling(job), now + TICK_MS));
       case "Moving":
         return Math.min(p.deadline, now + TICK_MS);
       case "Stopping":
         return now + STOP_TICK_MS;
       case "Notifying":
-        return Math.min(p.nextNotifyAt, p.firstNotifyAt + NOTIFY_FOR_MS);
+        return Math.min(p.nextNotifyAt, notifyEndsAt(p));
       case "Delivered":
       case "Undeliverable":
         return p.purgeAt;

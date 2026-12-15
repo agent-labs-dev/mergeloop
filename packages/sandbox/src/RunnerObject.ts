@@ -21,6 +21,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as R from "./runner.ts";
+import { reached } from "./time.ts";
 
 /** A command owed: stored with the record that owes it, struck once it has run. */
 export interface Owed {
@@ -167,7 +168,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         const set = yield* alarm.get;
         if (want === null) {
           if (set !== null) yield* alarm.delete;
-        } else if (!(set !== null && set <= now && want <= now) && want !== set)
+        } else if (!(set !== null && reached(set, now) && reached(want, now)) && want !== set)
           yield* alarm.set(want);
       });
 
@@ -234,7 +235,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
             const first = (yield* storage.owed).find(
               (o) =>
                 (o.command._tag !== "Purge" && !machine.current(job, o.command, now)) ||
-                (!tried.has(o.id) && (o.tries === 0 || o.at <= now)),
+                (!tried.has(o.id) && (o.tries === 0 || reached(o.at, now))),
             );
             if (first === undefined) return undefined;
             const c = first.command;
@@ -349,7 +350,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
             const replies = yield* commit((now) =>
               Effect.gen(function* () {
                 const job = yield* storage.job;
-                return job !== undefined && tickOf(job, now) <= now
+                return job !== undefined && reached(tickOf(job, now), now)
                   ? yield* stepIn({ _tag: "Alarm" }, now)
                   : [];
               }),

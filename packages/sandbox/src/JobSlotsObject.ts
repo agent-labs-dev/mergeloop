@@ -18,7 +18,8 @@ export const NAME = "global";
 
 export interface JobSlotsShape {
   readonly acquire: (req: Slots.AcquireRequest) => Effect.Effect<JobSlots.Acquire>;
-  readonly release: (key: string, attempt: number) => Effect.Effect<boolean>;
+  /** With the stamp the attempt's acquire carries: without it, the release is remembered for ever. */
+  readonly release: (key: string, attempt: number, acceptedAt?: number) => Effect.Effect<boolean>;
   /** A reconcile round, for the Worker's cron. */
   readonly reconcile: () => Effect.Effect<JobSlots.Report>;
   readonly alarm: () => Effect.Effect<void>;

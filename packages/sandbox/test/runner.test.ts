@@ -315,7 +315,7 @@ describe("step, rule by rule", () => {
       expect(told.job?.phase._tag).toBe("Notifying");
       expect(told.last).toEqual([
         { _tag: "Revoke", attempt: 1 },
-        { _tag: "ReleaseLease", attempt: 1 },
+        { _tag: "ReleaseLease", attempt: 1, acceptedAt: 0 },
         {
           _tag: "Deliver",
           attempt: 1,
@@ -375,7 +375,7 @@ describe("step, rule by rule", () => {
         2,
         [
           { _tag: "Revoke", attempt: 1 },
-          { _tag: "ReleaseLease", attempt: 1 },
+          { _tag: "ReleaseLease", attempt: 1, acceptedAt: 0 },
           { _tag: "AcquireLease", attempt: 2, acceptedAt: 5 },
         ],
       ]);
@@ -780,7 +780,7 @@ describe("step, rule by rule", () => {
         const { job } = drive({}, ...steps);
         expect(R.step(job, refuse(job as R.Job), R.STALE_MS).effects).toEqual([
           { _tag: "Revoke", attempt: 1 },
-          { _tag: "ReleaseLease", attempt: 1 },
+          { _tag: "ReleaseLease", attempt: 1, acceptedAt: 0 },
         ]);
       }
     });
@@ -974,7 +974,7 @@ describe("step, rule by rule", () => {
     const result: R.Result = { _tag: "Output", output: "o" };
     expect(R.current(fetched, { _tag: "Deliver", attempt: 1, result, delivery: 1 }, 2)).toBe(false);
     expect(R.current(undefined, { _tag: "ReadPr", attempt: 1 }, 2)).toBe(false);
-    expect(R.current(undefined, { _tag: "ReleaseLease", attempt: 1 }, 2)).toBe(true);
+    expect(R.current(undefined, { _tag: "ReleaseLease", attempt: 1, acceptedAt: 0 }, 2)).toBe(true);
     // Acquiring is for an acceptance not yet leased only.
     expect(
       R.current(drive({}, ev.lease).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2),

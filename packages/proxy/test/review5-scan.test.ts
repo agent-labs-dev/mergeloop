@@ -1,5 +1,6 @@
 import * as Redacted from "effect/Redacted";
 import { describe, expect, it } from "vitest";
+import { readEvent } from "../src/answerShape.ts";
 import type { Grant } from "../src/grant.ts";
 import { mintToken } from "../src/job.ts";
 import { type Call, type Ledger, relay } from "../src/relay.ts";
@@ -128,8 +129,10 @@ describe("review 5 G3: what the scan keeps of property names is bounded", () => 
     const big = "k".repeat(200_000);
     let stopped = false;
     for (let i = 0; i < 64; i++) {
-      const data = `{"${big}${i}":"a"}`;
-      if (scan.holds(`event: ping\ndata: ${data}\n\n`, data)) {
+      const data = `{"type":"ping","${big}${i}":"a"}`;
+      // Review 7: the scan reads what the table read; a name the table does not list is cut there.
+      const read = readEvent("messages", "ping", JSON.parse(data));
+      if (read === undefined || scan.holds(`event: ping\ndata: ${data}\n\n`, read)) {
         stopped = true;
         break;
       }

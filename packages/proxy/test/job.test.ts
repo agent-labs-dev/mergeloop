@@ -197,6 +197,10 @@ describe("nothing in flight outlives its call (review 6, the lost reply)", () =>
   const T = 1_000_000;
   const at = (over: Partial<Access> = {}) => access({ deadline: T + 4 * CAPS.callMs, ...over });
 
+  it("leases a call for thirty minutes unless the caps say otherwise (J1)", () => {
+    expect(CAPS.callMs).toBe(30 * 60_000);
+  });
+
   it("admits a call until `callMs` from now", async () => {
     const { record } = memoryRecord(at(), caps);
     expect(await record.admit("generation", "usd", 1, T)).toEqual({

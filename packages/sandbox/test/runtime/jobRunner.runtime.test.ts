@@ -369,3 +369,16 @@ test(
   }),
   { timeout: 300_000 },
 );
+
+test(
+  "a purge of an attempt in the rows deletes its parts, and nothing of a later attempt",
+  Effect.gen(function* () {
+    const r = yield* runner("purge-earlier");
+    expect(yield* r.call("purgeEarlier")).toEqual({
+      record: 2,
+      box: 2,
+      spec: true,
+      parts: { 1: false, 2: true, 10: true },
+    });
+  }),
+);

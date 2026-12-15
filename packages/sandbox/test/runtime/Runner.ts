@@ -99,6 +99,16 @@ export interface RunnerShape {
   ) => Effect.Effect<{ failed: string | null; left: boolean; cancelled: boolean }>;
   /** A transaction that writes the spec, then dies: what the spec is after. */
   readonly failedTransaction: () => Effect.Effect<string | null>;
+  /**
+   * Stores a record of attempt 2, with its box, its spec and its part, and parts of attempts 1
+   * and 10; then purges attempt 1: what is left of each.
+   */
+  readonly purgeEarlier: () => Effect.Effect<{
+    record: number | null;
+    box: number | null;
+    spec: boolean;
+    parts: Record<string, boolean>;
+  }>;
   readonly alarm: (info?: {
     readonly retryCount: number;
   }) => Effect.Effect<void, never, RuntimeContext>;
@@ -301,6 +311,51 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               ),
             );
             return (yield* rows.storage.spec) ?? null;
+          }),
+        purgeEarlier: () =>
+          Effect.gen(function* () {
+            const key = (attempt: number) => ({
+              attempt,
+              run: 1,
+              name: "result.json" as const,
+              seq: 0,
+            });
+            const bytes = (n: number) =>
+              Rows.streamBody(
+                new ReadableStream<Uint8Array>({
+                  start: (c) => {
+                    c.enqueue(new Uint8Array(n));
+                    c.close();
+                  },
+                }),
+              );
+            for (const a of [1, 2, 10]) yield* Effect.orDie(rows.parts.put(key(a), bytes(3), 3));
+            const job = { attempt: 2, phase: { _tag: "Running" } } as unknown as R.Job;
+            yield* rows.storage.transaction(
+              Effect.gen(function* () {
+                yield* rows.storage.putJob(job);
+                yield* rows.storage.putSpec("spec of 2");
+                yield* rows.storage.putBox({
+                  attempt: 2,
+                  run: 1,
+                  specServed: false,
+                  nextSeq: 0,
+                  open: [],
+                  parts: [],
+                  abandoned: [],
+                  done: false,
+                });
+              }),
+            );
+            yield* rows.storage.transaction(rows.storage.purge(1));
+            const parts: Record<string, boolean> = {};
+            for (const a of [1, 2, 10]) parts[a] = (yield* rows.read(key(a))) !== undefined;
+            return {
+              record: (yield* rows.storage.job)?.attempt ?? null,
+              box: (yield* rows.storage.box)?.attempt ?? null,
+              spec: (yield* rows.storage.spec) !== undefined,
+              parts,
+            };
           }),
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),

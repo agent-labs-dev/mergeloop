@@ -5,6 +5,9 @@
 // in flight. Any object is evicted at any storage operation, as a call answers, or between steps; a
 // storage operation fails with the object still alive; the slots' clock runs apart from the
 // runners'; their slots are few, so a job finds them full; one kind of command may fail for good.
+// Time passes by the step, now and then by the seed's next crossing of a time the package counts by
+// (`./times.ts`), so a call in flight across it takes that long; the seeds between them take every
+// one (`crossed`).
 //
 // Checked after every step, against what is committed, and at the boundaries as calls are made:
 // 1. Owed work is always woken: anything owed has an alarm no later than when it is next tried, or,
@@ -45,6 +48,7 @@ import * as R from "../../src/runner.ts";
 import * as SlotsObject from "../../src/SlotsObject.ts";
 import type * as Slots from "../../src/slots.ts";
 import { requestOf } from "./request.ts";
+import { crossing } from "./times.ts";
 import { wanted } from "./wanted.ts";
 
 export const STEPS = 160;
@@ -79,6 +83,9 @@ type Settle = "answer" | "lost" | "unanswered" | "fail";
 /** What the runs reached, across seeds: the machine's states, and what happened to them. */
 export const reached = new Set<string>();
 
+/** Every crossing a step of time took, across seeds. */
+export const crossed = new Set<number>();
+
 /** One run of the model: the properties it found broken, each named. */
 export const run = (seed: number) =>
   Effect.gen(function* () {
@@ -86,6 +93,8 @@ export const run = (seed: number) =>
     const pick = <A>(xs: ReadonlyArray<A>): A => xs[Math.floor(rand() * xs.length)] as A;
     const bad: Array<string> = [];
     let where = "start";
+    /** How many crossings this seed's steps of time took. */
+    let crossings = 0;
     const flag = (property: string, what: string) => {
       bad.push(`seed ${seed} (${profile}${calm ? ", calm" : ""}), ${where}: [${property}] ${what}`);
       if (process.env.SHELL_MODEL_SEED !== undefined && bad.length === 1)
@@ -1105,41 +1114,51 @@ export const run = (seed: number) =>
         yield* fireSlots;
       } else if (action === "time") {
         where = `step ${i}, time`;
+        const across = !calm && rand() < 0.25 ? crossing(seed * 3 + crossings++) : undefined;
+        if (across !== undefined) crossed.add(across);
         yield* advance(
-          pick(
-            calm
-              ? [1_000, R.STOP_TICK_MS, R.TICK_MS, R.STALE_MS, R.MOVE_MS]
-              : profile === "leases"
-                ? [1_000, 1_000, R.STOP_TICK_MS, R.STALE_MS, SlotsObject.RETRY_MS, R.JOB_CEILING_MS]
-                : profile === "stopping"
+          across ??
+            pick(
+              calm
+                ? [1_000, R.STOP_TICK_MS, R.TICK_MS, R.STALE_MS, R.MOVE_MS]
+                : profile === "leases"
                   ? [
+                      1_000,
+                      1_000,
                       R.STOP_TICK_MS,
-                      R.TICK_MS,
                       R.STALE_MS,
                       SlotsObject.RETRY_MS,
-                      SlotsObject.RETRY_MS,
-                      R.JOB_CEILING_MS,
                       R.JOB_CEILING_MS,
                     ]
-                  : profile === "moving"
-                    ? [R.STOP_TICK_MS, R.TICK_MS, R.MOVE_MS, R.CONFIRM_MS, R.CONFIRM_MS]
-                    : [
-                        1_000,
-                        1_000,
+                  : profile === "stopping"
+                    ? [
                         R.STOP_TICK_MS,
-                        R.STOP_TICK_MS,
-                        R.STOP_TICK_MS,
-                        R.TICK_MS,
                         R.TICK_MS,
                         R.STALE_MS,
-                        R.BOOT_MS,
-                        R.MOVE_MS,
-                        R.CONFIRM_MS,
-                        R.RUN_MS,
+                        SlotsObject.RETRY_MS,
+                        SlotsObject.RETRY_MS,
                         R.JOB_CEILING_MS,
-                        10 * 60_000,
-                      ],
-          ),
+                        R.JOB_CEILING_MS,
+                      ]
+                    : profile === "moving"
+                      ? [R.STOP_TICK_MS, R.TICK_MS, R.MOVE_MS, R.CONFIRM_MS, R.CONFIRM_MS]
+                      : [
+                          1_000,
+                          1_000,
+                          R.STOP_TICK_MS,
+                          R.STOP_TICK_MS,
+                          R.STOP_TICK_MS,
+                          R.TICK_MS,
+                          R.TICK_MS,
+                          R.STALE_MS,
+                          R.BOOT_MS,
+                          R.MOVE_MS,
+                          R.CONFIRM_MS,
+                          R.RUN_MS,
+                          R.JOB_CEILING_MS,
+                          10 * 60_000,
+                        ],
+            ),
         );
         if (calm) reached.add("a calm seed");
       } else if (action === "land") {

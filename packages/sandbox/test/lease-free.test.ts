@@ -2,7 +2,9 @@
 // slots free one only on evidence its attempt has nothing up: the runner's own release, once its
 // machine confirmed it stopped; its word "stopped"; or a destroy known done. Here the runner's
 // answers are true, or "running" when it cannot tell, or fail, or never come; a destroy is done,
-// fails having done nothing or having done it, or never answers; containers die at any time.
+// fails having done nothing or having done it, or never answers; containers die at any time. An
+// answer or a destroy may come late, and time passes, by the seed's next crossing of a time the
+// package counts by (`test/support/times.ts`): the seeds between them take every one.
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -10,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as JobSlots from "../src/JobSlots.ts";
 import * as Slots from "../src/slots.ts";
+import { CROSSINGS, crossing } from "./support/times.ts";
 
 const SEEDS = 300;
 const STEPS = 60;
@@ -26,8 +29,11 @@ const prng = (seed: number) => {
   };
 };
 
-type Says = "true" | "running" | "fails" | "hangs";
-type Destroys = "done" | "fails" | "fails, done" | "hangs";
+type Says = "true" | "late" | "running" | "fails" | "hangs";
+type Destroys = "done" | "late" | "fails" | "fails, done" | "hangs";
+
+/** Every delay and gap a seed took. */
+const taken = new Set<number>();
 
 const run = (seed: number) =>
   Effect.gen(function* () {
@@ -39,6 +45,13 @@ const run = (seed: number) =>
     let says: Says = "true";
     let destroys: Destroys = "done";
     const reached = new Set<string>();
+    let crossed = 0;
+    /** The seed's next crossing. */
+    const next = () => {
+      const ms = crossing(seed * 5 + crossed++);
+      taken.add(ms);
+      return ms;
+    };
 
     const word = (attempt: number) =>
       Effect.suspend((): Effect.Effect<"stopped" | "running", string> => {
@@ -46,7 +59,8 @@ const run = (seed: number) =>
         if (says === "fails") return Effect.fail("the runner failed");
         if (says === "hangs") return Effect.never;
         if (says === "running") return Effect.succeed("running");
-        return Effect.succeed(up.has(attempt) ? "running" : "stopped");
+        const now = Effect.sync(() => (up.has(attempt) ? "running" : "stopped"));
+        return says === "late" ? Effect.andThen(Effect.sleep(next()), now) : now;
       });
     const runner: JobSlots.Runner = {
       confirm: (lease) => word(lease.attempt),
@@ -56,6 +70,13 @@ const run = (seed: number) =>
           reached.add(`destroys ${destroys}`);
           if (destroys === "hangs") return Effect.never;
           if (destroys === "fails") return Effect.fail("destroy failed");
+          if (destroys === "late")
+            return Effect.andThen(
+              Effect.sleep(next()),
+              Effect.sync(() => {
+                up.delete(lease.attempt);
+              }),
+            );
           up.delete(lease.attempt);
           return destroys === "done" ? Effect.void : Effect.fail("destroyed, then failed");
         }),
@@ -84,8 +105,8 @@ const run = (seed: number) =>
     };
 
     for (let i = 0; i < STEPS && bad.length === 0; i++) {
-      says = pick(["true", "true", "running", "fails", "hangs"] as const);
-      destroys = pick(["done", "done", "fails", "fails, done", "hangs"] as const);
+      says = pick(["true", "true", "late", "running", "fails", "hangs"] as const);
+      destroys = pick(["done", "done", "late", "fails", "fails, done", "hangs"] as const);
       const r = rand();
       let step = "";
       if (r < 0.2) {
@@ -134,7 +155,7 @@ const run = (seed: number) =>
         up.delete(a);
       } else {
         step = "time";
-        yield* TestClock.adjust(pick([1_000, 60_000, JobSlots.RETRY_MS]));
+        yield* TestClock.adjust(rand() < 0.5 ? pick([1_000, 60_000, JobSlots.RETRY_MS]) : next());
       }
       check(step);
     }
@@ -165,8 +186,11 @@ describe("a lease, freed", () => {
           "destroys fails",
           "destroys fails, done",
           "destroys hangs",
+          "says late",
+          "destroys late",
         ])
           expect([...reached], want).toContain(want);
+        expect(CROSSINGS.filter((ms) => !taken.has(ms))).toEqual([]);
       }),
     300_000,
   );

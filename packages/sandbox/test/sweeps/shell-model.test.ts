@@ -9,7 +9,8 @@
 // `SHELL_MODEL_SEED=n` runs seed n alone; `SHELL_MODEL_REACH=skip` leaves out the reach check.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { REACH, reached, run, STEPS } from "../support/shellModel.ts";
+import { crossed, REACH, reached, run, STEPS } from "../support/shellModel.ts";
+import { CROSSINGS } from "../support/times.ts";
 
 const SEEDS = Number(process.env.SHELL_MODEL_SEEDS ?? 2_000);
 const WINDOWS = Number(process.env.SHELL_MODEL_WINDOWS ?? 0);
@@ -43,6 +44,9 @@ describe("the shell, generated", () => {
         console.log(`reached: ${[...reached].sort().join(" | ")}`);
         if (process.env.SHELL_MODEL_REACH !== "skip" && only === undefined)
           for (const want of REACH) expect([...reached], want).toContain(want);
+        // The seeds' steps of time crossed every time the package counts by.
+        if (only === undefined && SEEDS >= 2_000)
+          expect(CROSSINGS.filter((ms) => !crossed.has(ms))).toEqual([]);
       }),
   );
 });

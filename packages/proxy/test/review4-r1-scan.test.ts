@@ -119,6 +119,8 @@ describe("review 4 F1: SecretScan bypasses", () => {
         status: 200,
         headers: {},
         bytes: responsesStream([
+          'event: response.output_item.added\ndata: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_1","type":"message"}}',
+          'event: response.content_part.added\ndata: {"type":"response.content_part.added","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}',
           `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"${KEY.slice(0, half)}","obfuscation":"a"}`,
           `event: response.output_text.delta\ndata: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"${KEY.slice(half)}","obfuscation":"b"}`,
         ]),
@@ -138,6 +140,7 @@ describe("review 4 F1: SecretScan bypasses", () => {
         status: 200,
         headers: {},
         bytes: messagesStream([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
           `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${KEY.slice(0, half)}"}}`,
           `event: ping\ndata: ${JSON.stringify({ type: "ping", ...manyStrings })}`,
           `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"${KEY.slice(half)}"}}`,
@@ -160,6 +163,7 @@ describe("review 4 F1: SecretScan bypasses", () => {
         status: 200,
         headers: {},
         bytes: messagesStream([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
           `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${JSON.stringify(unpadded)}}}`,
         ]),
       }).response,
@@ -181,6 +185,7 @@ describe("review 4 F1: SecretScan bypasses", () => {
         status: 200,
         headers: {},
         bytes: messagesStream([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}',
           `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":${JSON.stringify(`{"k":"${uEsc.slice(0, 300)}`)}}}`,
           `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":${JSON.stringify(`${uEsc.slice(300)}"}`)}}}`,
         ]),

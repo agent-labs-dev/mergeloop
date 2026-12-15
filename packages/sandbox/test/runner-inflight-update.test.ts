@@ -59,7 +59,7 @@ it("does not report not moved while an update started before the deadline can st
     R.MOVE_MS - 1,
   ).find((c) => c._tag === "UpdateBranch");
   if (retry === undefined) throw new Error("no update retry");
-  expect(R.current(job, retry)).toBe(true);
+  expect(R.current(job, retry, R.MOVE_MS - 1)).toBe(true);
 
   // Submit the update now, as the shell does, recording the send first; but let GitHub process it
   // after the deadline's read.

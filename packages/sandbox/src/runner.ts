@@ -159,6 +159,11 @@ export interface Job {
   /** Container checks this attempt has issued: the last is check `checks`. Only grows. */
   readonly checks: number;
   readonly phase: Phase;
+  /**
+   * When the machine's alarm is next due: `nextAlarm` as of the step that stored this record or
+   * took its tick. The shell's, written as it stores the record; no other event moves it.
+   */
+  readonly tickAt?: number;
 }
 
 export type Reply =
@@ -179,21 +184,24 @@ export type Command =
       readonly container: Container;
       readonly inactivityTimeoutMs: number;
     } & OfRun)
-  | ({ readonly _tag: "StopContainer" } & OfRun)
+  /** Stops the run; issued with check `check`, and wanted only until a later check is. */
+  | ({ readonly _tag: "StopContainer"; readonly check: number } & OfRun)
   /**
-   * Asks whether the run still runs; one found running gets its inactivity timeout again. Its
-   * answer names `check`.
+   * Asks whether the run still runs. Its answer names `check`. With `inactivityTimeoutMs`, a
+   * liveness check while the run works: one found running gets that inactivity timeout again.
+   * Without, a check that it stopped: it touches nothing.
    */
   | ({
       readonly _tag: "CheckContainer";
       readonly check: number;
-      readonly inactivityTimeoutMs: number;
+      readonly inactivityTimeoutMs?: number;
     } & OfRun)
   /** Updates the branch under the intent; its answer names `update`. */
   | ({ readonly _tag: "UpdateBranch"; readonly intent: Intent; readonly update: number } & Of)
   /** Reads the branch; its answer names `read`. */
   | ({ readonly _tag: "ReadBranch"; readonly ref: string; readonly read: number } & Of)
-  | ({ readonly _tag: "Deliver"; readonly result: Result } & Of);
+  /** Hands over the result; the `delivery`th time, wanted only until another is tried. */
+  | ({ readonly _tag: "Deliver"; readonly result: Result; readonly delivery: number } & Of);
 
 export type Event =
   | ({ readonly _tag: "Start"; readonly request: Request; readonly digest: string } & Of)
@@ -318,7 +326,6 @@ const about = (job: Job, e: Event): boolean => {
   return !("run" in e) || e.run === runOf(job.phase);
 };
 
-/** Whether a command is still the job's to run: the object checks before running a late one. */
 /**
  * What the shell tells the machine before it sends `c`, in the transaction that finds it current:
  * every send of an update, a second as much as the first. None for the other commands.
@@ -328,31 +335,105 @@ export const sent = (c: Command): Event | undefined =>
     ? { _tag: "UpdateSent", attempt: c.attempt, update: c.update }
     : undefined;
 
-export const current = (job: Job | undefined, c: Command): boolean => {
-  if (c._tag === "Reply") return true;
-  // Each is checked by who receives it, against the attempt it names.
-  if (c._tag === "ReleaseLease" || c._tag === "Revoke") return true;
-  // A purge deletes the record: never while any attempt lives.
-  if (c._tag === "Purge") return job === undefined;
+/** What makes a command still the job's to send, as `current` reads it. */
+export interface Wanted<C> {
+  /** The states it is sent in. */
+  readonly in: (state: State, c: C) => boolean;
+  /** The run and counter it names are the record's latest: an earlier one is superseded. */
+  readonly latest: (job: Job, c: C) => boolean;
+  /** Sent only before this time: past it, struck. None: no deadline of its own. */
+  readonly until: (job: Job, c: C) => number;
+}
+type Commanded = Exclude<Command["_tag"], "Reply" | "ReleaseLease" | "Revoke" | "Purge">;
+type Of_<T extends Commanded> = Extract<Command, { _tag: T }>;
+const ALWAYS = () => true;
+const NEVER = () => Infinity;
+const box_ = (job: Job) => boxOf(job.phase);
+const moving_ = (job: Job) => job.phase as Extract<Phase, { _tag: "Moving" }>;
+const ceiling = (job: Job) => job.acceptedAt + JOB_CEILING_MS;
+/** The phase's container run, and the check after which a stop of it is issued. */
+const sameRun = (job: Job, c: { readonly run: number }) => c.run === runOf(job.phase);
+/** The states that stop a container: where a stop, or a check that it stopped, is sent. */
+const stops = (s: State) => s === "Stopping" || s.endsWith(":ending") || s === "Preparing:conflict";
+/** The box's container works: booting or working, before its deadlines and the job's ceiling. */
+const works = (s: State) => s.endsWith(":booting") || s.endsWith(":working");
+const worksUntil = (job: Job) => {
+  const b = box_(job);
+  return b === undefined
+    ? -Infinity
+    : Math.min(b.fetched ? Infinity : b.bootDeadline, b.deadline ?? Infinity, ceiling(job));
+};
+
+/**
+ * Every command's rule: the states it is wanted in, the run and counter that must be the record's
+ * latest, and its deadline. `current` is this table and nothing else.
+ */
+export const WANTED: { readonly [T in Commanded]: Wanted<Of_<T>> } = {
+  AcquireLease: {
+    in: (s) => s === "Accepting",
+    latest: ALWAYS,
+    until: (job) => job.acceptedAt + STALE_MS,
+  },
+  ReadPr: { in: (s) => s === "Leased", latest: ALWAYS, until: (job) => job.acceptedAt + STALE_MS },
+  StartContainer: {
+    in: (s) => s.endsWith(":booting"),
+    latest: sameRun,
+    until: (job) => {
+      const b = box_(job);
+      return b === undefined
+        ? -Infinity
+        : Math.min(b.bootDeadline, b.deadline ?? Infinity, ceiling(job));
+    },
+  },
+  StopContainer: {
+    in: stops,
+    latest: (job, c) => sameRun(job, c) && c.check === job.checks,
+    until: NEVER,
+  },
+  // A liveness check renews the container's inactivity timeout: only while it works, and never
+  // past its deadlines. A check that it stopped touches nothing, and is wanted until answered.
+  CheckContainer: {
+    in: (s, c) => (c.inactivityTimeoutMs === undefined ? stops(s) : works(s)),
+    latest: (job, c) => sameRun(job, c) && c.check === job.checks,
+    until: (job, c) => (c.inactivityTimeoutMs === undefined ? Infinity : worksUntil(job)),
+  },
+  UpdateBranch: {
+    in: (s) => s === "Moving:updating",
+    latest: (job, c) => c.update === moving_(job).updates,
+    until: (job) => moving_(job).deadline,
+  },
+  ReadBranch: {
+    in: (s) => s === "Moving:reading" || s === "Moving:confirming",
+    latest: (job, c) => c.read === moving_(job).reads,
+    // A last read is asked only before the confirmation's own deadline.
+    until: (job) => (moving_(job).awaiting === "confirming" ? moving_(job).deadline : Infinity),
+  },
+  Deliver: {
+    in: (s) => s === "Notifying",
+    latest: (job, c) => {
+      const p = job.phase as Extract<Phase, { _tag: "Notifying" }>;
+      return c.delivery === p.attempts;
+    },
+    until: (job) => {
+      const p = job.phase as Extract<Phase, { _tag: "Notifying" }>;
+      return p.firstNotifyAt + NOTIFY_FOR_MS;
+    },
+  },
+};
+
+/**
+ * Whether `c` is still the job's to send at `now`: of the record's attempt, in a state `WANTED`
+ * gives it, naming the record's latest run and counter, and before its deadline. One that is not
+ * is struck, never sent. No clock decides whether one already sent can still land: only its
+ * answer, or a read, says that. `ReleaseLease` and `Revoke` are judged by who receives them,
+ * against the attempt they name; a purge is the object's own, judged by its attempt as it runs.
+ */
+export const current = (job: Job | undefined, c: Command, now: number): boolean => {
+  if (c._tag === "Reply" || c._tag === "ReleaseLease" || c._tag === "Revoke") return true;
+  if (c._tag === "Purge") return false;
   if (job === undefined || c.attempt !== job.attempt) return false;
-  const state = stateOf(job);
-  switch (c._tag) {
-    case "AcquireLease":
-      return state === "Accepting";
-    case "ReadPr":
-      return state === "Leased";
-    case "StartContainer":
-      return state.endsWith(":booting") && c.run === runOf(job.phase);
-    case "StopContainer":
-    case "CheckContainer":
-      return c.run === runOf(job.phase);
-    case "UpdateBranch":
-      return state === "Moving:updating";
-    case "ReadBranch":
-      return state === "Moving:reading" || state === "Moving:confirming";
-    case "Deliver":
-      return state === "Notifying";
-  }
+  const rule = WANTED[c._tag] as Wanted<typeof c>;
+  return rule.in(stateOf(job), c) && rule.latest(job, c) && now < rule.until(job, c);
 };
 
 const fail = (failure: Failure, reason: string = failure): Result => ({
@@ -368,15 +449,21 @@ const out = (job: Job | undefined, ...effects: Array<Command>): Out => ({ job, e
 /** Checks `run`, stopping it first if `stop`: the check is numbered on the record. */
 const check = (job: Job, run: number, stop: boolean): Out => {
   const checks = job.checks + 1;
-  const asked: Command = {
-    _tag: "CheckContainer",
-    attempt: job.attempt,
-    run,
-    check: checks,
-    inactivityTimeoutMs: JOB_CEILING_MS,
-  };
+  const asked: Command = stop
+    ? { _tag: "CheckContainer", attempt: job.attempt, run, check: checks }
+    : {
+        _tag: "CheckContainer",
+        attempt: job.attempt,
+        run,
+        check: checks,
+        inactivityTimeoutMs: JOB_CEILING_MS,
+      };
   return stop
-    ? out({ ...job, checks }, { _tag: "StopContainer", attempt: job.attempt, run }, asked)
+    ? out(
+        { ...job, checks },
+        { _tag: "StopContainer", attempt: job.attempt, run, check: checks },
+        asked,
+      )
     : out({ ...job, checks }, asked);
 };
 /** Checks after the returned count are the only ones whose "stopped" is believed. */
@@ -432,7 +519,7 @@ const notify = (job: Job, result: Result, now: number): Out =>
       },
     },
     ...ending(job),
-    { _tag: "Deliver", attempt: job.attempt, result },
+    { _tag: "Deliver", attempt: job.attempt, result, delivery: 1 },
   );
 
 /** Ends with `result`: once the box's container is confirmed stopped, or at once with none. */
@@ -705,7 +792,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
           phase: { ...p, attempts: p.attempts + 1, nextNotifyAt: now + backoff(p.attempts) },
         },
         ...ending(job),
-        { _tag: "Deliver", attempt: job.attempt, result: p.result },
+        { _tag: "Deliver", attempt: job.attempt, result: p.result, delivery: p.attempts + 1 },
       );
     }
     case "Delivered":

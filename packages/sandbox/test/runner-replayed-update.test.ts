@@ -59,7 +59,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
     R.MOVE_MS - 1,
   ).find((c) => c._tag === "UpdateBranch");
   if (retry === undefined) throw new Error("no update retry");
-  expect(R.current(job, retry)).toBe(true);
+  expect(R.current(job, retry, R.MOVE_MS - 1)).toBe(true);
 
   // An eviction replays a command that was sent but not struck from the outbox.
   // Both executions pass the same current() guard and carry the same update number.
@@ -67,7 +67,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
   const pending: Array<typeof retry> = [];
   // As the shell sends it: in the transaction that finds it current, it records the send.
   const send = () => {
-    expect(R.current(job, retry)).toBe(true);
+    expect(R.current(job, retry, R.MOVE_MS - 1)).toBe(true);
     const recorded = R.sent(retry);
     if (recorded === undefined) throw new Error("an update's send is not recorded");
     feed(recorded, R.MOVE_MS - 1);

@@ -134,14 +134,21 @@ describe("step, rule by rule", () => {
     expect(R.stateOf(job as R.Job)).toBe("Running:booting");
   });
 
-  it("every container command carries the inactivity timeout and names its attempt and run", () => {
+  it("a start and a liveness check carry the inactivity timeout; a check that it stopped, none", () => {
     const { effects } = drive({}, ...accepted, ev.fetched, [MIN, ev.alarm], ev.done());
-    for (const c of effects.filter(
-      (c) => c._tag === "CheckContainer" || c._tag === "StartContainer",
-    )) {
+    const checks = effects.filter((c) => c._tag === "CheckContainer");
+    for (const c of effects.filter((c) => c._tag === "StartContainer"))
       expect(c).toMatchObject({ attempt: 1, run: 1, inactivityTimeoutMs: R.JOB_CEILING_MS });
-    }
-    expect(tags(effects).filter((t) => t === "CheckContainer").length).toBe(2);
+    expect(checks).toEqual([
+      {
+        _tag: "CheckContainer",
+        attempt: 1,
+        run: 1,
+        check: 1,
+        inactivityTimeoutMs: R.JOB_CEILING_MS,
+      },
+      { _tag: "CheckContainer", attempt: 1, run: 1, check: 2 },
+    ]);
   });
 
   it("a report before the spec is fetched changes nothing", () => {
@@ -275,6 +282,7 @@ describe("step, rule by rule", () => {
           _tag: "Deliver",
           attempt: 1,
           result: { _tag: "Failure", failure: "NotStarted", reason: "NotStarted" },
+          delivery: 1,
         },
       ]);
     });
@@ -408,8 +416,10 @@ describe("step, rule by rule", () => {
     it("a branch command is the job's only while it is moving", () => {
       const told = drive({}, ...accepted, ev.cancel, ev.status(false)).job as R.Job;
       const intent = { ref: "refs/heads/feat", expectedOld: "head0", newSha: "new" };
-      expect(R.current(told, { _tag: "UpdateBranch", attempt: 1, intent, update: 1 })).toBe(false);
-      expect(R.current(told, { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 1 })).toBe(
+      expect(R.current(told, { _tag: "UpdateBranch", attempt: 1, intent, update: 1 }, 2)).toBe(
+        false,
+      );
+      expect(R.current(told, { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 1 }, 2)).toBe(
         false,
       );
     });
@@ -800,41 +810,44 @@ describe("step, rule by rule", () => {
       container: "jobbox",
       inactivityTimeoutMs: R.JOB_CEILING_MS,
     };
-    expect(R.current(running, startCmd)).toBe(true);
-    expect(R.current(running, { ...startCmd, run: 2 })).toBe(false);
-    expect(R.current(running, { ...startCmd, attempt: 0 })).toBe(false);
+    expect(R.current(running, startCmd, 2)).toBe(true);
+    expect(R.current(running, { ...startCmd, run: 2 }, 2)).toBe(false);
+    expect(R.current(running, { ...startCmd, attempt: 0 }, 2)).toBe(false);
     const fetched = R.step(running, ev.fetched(running), 1).job as R.Job;
-    expect(R.current(fetched, startCmd)).toBe(false);
+    expect(R.current(fetched, startCmd, 2)).toBe(false);
     expect(
-      R.current(fetched, {
-        _tag: "CheckContainer",
-        attempt: 1,
-        run: 1,
-        check: 1,
-        inactivityTimeoutMs: 1,
-      }),
+      R.current(
+        fetched,
+        {
+          _tag: "CheckContainer",
+          attempt: 1,
+          run: 1,
+          check: fetched.checks,
+          inactivityTimeoutMs: 1,
+        },
+        2,
+      ),
     ).toBe(true);
-    expect(R.current(fetched, { _tag: "ReadPr", attempt: 1 })).toBe(false);
-    expect(R.current(drive({}, ev.lease).job, { _tag: "ReadPr", attempt: 1 })).toBe(true);
-    expect(R.current(fetched, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 })).toBe(false);
-    expect(R.current(drive({}).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 })).toBe(
+    expect(R.current(fetched, { _tag: "ReadPr", attempt: 1 }, 2)).toBe(false);
+    expect(R.current(drive({}, ev.lease).job, { _tag: "ReadPr", attempt: 1 }, 2)).toBe(true);
+    expect(R.current(fetched, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2)).toBe(false);
+    expect(R.current(drive({}).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2)).toBe(
       true,
     );
     const result: R.Result = { _tag: "Output", output: "o" };
-    expect(R.current(fetched, { _tag: "Deliver", attempt: 1, result })).toBe(false);
-    expect(R.current(undefined, { _tag: "ReadPr", attempt: 1 })).toBe(false);
-    expect(R.current(undefined, { _tag: "ReleaseLease", attempt: 1 })).toBe(true);
+    expect(R.current(fetched, { _tag: "Deliver", attempt: 1, result, delivery: 1 }, 2)).toBe(false);
+    expect(R.current(undefined, { _tag: "ReadPr", attempt: 1 }, 2)).toBe(false);
+    expect(R.current(undefined, { _tag: "ReleaseLease", attempt: 1 }, 2)).toBe(true);
     // Acquiring is for an acceptance not yet leased only.
     expect(
-      R.current(drive({}, ev.lease).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }),
+      R.current(drive({}, ev.lease).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2),
     ).toBe(false);
   });
 
-  it("a purge is the job's to run only once no attempt lives, whatever attempt it names", () => {
+  it("a purge is never sent: the object runs it itself, judged by the attempt it names", () => {
     const live = drive({}, ...accepted).job as R.Job;
-    expect(R.current(live, { _tag: "Purge", attempt: 1 })).toBe(false);
-    expect(R.current(live, { _tag: "Purge", attempt: 0 })).toBe(false);
-    expect(R.current(undefined, { _tag: "Purge", attempt: 0 })).toBe(true);
+    expect(R.current(live, { _tag: "Purge", attempt: 1 }, 2)).toBe(false);
+    expect(R.current(undefined, { _tag: "Purge", attempt: 0 }, 2)).toBe(false);
   });
 
   it("a fresh attempt is numbered after the last: an older start begins nothing, and runs keep growing", () => {
@@ -1285,8 +1298,9 @@ describe("the runner over interleavings", () => {
       };
       const perform = (c: R.Command, honest: boolean, late = false) => {
         world.inFlight = c;
-        // The object checks every command before running it: one queued may be stale already.
-        if (!R.current(world.job, c))
+        // The object checks every command before running it: one queued may be stale already. A
+        // purge it runs itself, judged by the attempt it names.
+        if (c._tag !== "Purge" && !R.current(world.job, c, world.now))
           return saw(late ? "late command not run" : "queued command not run");
         switch (c._tag) {
           case "AcquireLease":
@@ -1342,8 +1356,9 @@ describe("the runner over interleavings", () => {
             return;
           }
           case "CheckContainer": {
-            if (c.inactivityTimeoutMs !== R.JOB_CEILING_MS)
-              fail("a check without the inactivity timeout");
+            // A liveness check renews the timeout; a check that it stopped carries none.
+            if (c.inactivityTimeoutMs !== undefined && c.inactivityTimeoutMs !== R.JOB_CEILING_MS)
+              fail("a liveness check with another inactivity timeout");
             const b = boxOf(c.attempt, c.run);
             const status: R.Event = {
               _tag: "ContainerStatus",
@@ -1379,8 +1394,8 @@ describe("the runner over interleavings", () => {
                 : { _tag: "DeliveryFailed", attempt: c.attempt },
             );
           case "Purge":
-            // It deletes the record: a live one would be lost.
-            if (world.job !== undefined)
+            // It deletes the record of its attempt only: a later one's would be lost.
+            if (world.job !== undefined && world.job.attempt <= c.attempt)
               fail(`purged attempt ${c.attempt} while attempt ${world.job.attempt} lives`);
             saw("purged");
             return;
@@ -1642,7 +1657,7 @@ describe("the runner over interleavings", () => {
         now = to;
       };
       const run = (c: R.Command) => {
-        if (job === undefined || !R.current(job, c) || down) return;
+        if (job === undefined || !R.current(job, c, 2) || down) return;
         if (c._tag === "UpdateBranch") {
           if (!issued.includes(c)) issued.push(c);
           else saw("replayed");

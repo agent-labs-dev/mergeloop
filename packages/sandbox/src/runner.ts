@@ -373,10 +373,10 @@ const about = (job: Job, e: Event): boolean => {
   return !("run" in e) || e.run === runOf(job.phase);
 };
 
-/** Whether a command is still the job's to run: the object checks before running a late one. */
 /**
  * What the shell tells the machine before it sends `c`, in the transaction that finds it current:
- * every send of an update, a second as much as the first. None for the other commands.
+ * every send of an update, and of a container's start, a second as much as the first. None for
+ * the other commands.
  */
 export const sent = (c: Command): Event | undefined =>
   c._tag === "UpdateBranch"

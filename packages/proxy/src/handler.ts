@@ -21,6 +21,9 @@
 //
 // Every write to the record is awaited and handed to `waitUntil`, the platform's own keeping past
 // the response (the Worker's `ctx.waitUntil`): none rests on a timer or on the isolate living on.
+//
+// Every time it reads, waits on or gives up at is the `Clock`'s: the platform's (`REAL_CLOCK`), or
+// a test's, which moves only when told, so no test waits on, or races, the machine's own time.
 
 import type { Bodies } from "./bodies.ts";
 import type { Api, Credential, Provider, Upstreams } from "./grant.ts";
@@ -52,6 +55,34 @@ export const POLL_MS = 10_000;
 /** How often a call waiting for room asks again: from the first, doubling to the last. */
 export const WAIT_STEPS_MS = [100, 2_000] as const;
 
+/** The time the proxy reads, and what it waits for. */
+export interface Clock {
+  readonly now: () => number;
+  /** Resolves `ms` from now, or at once when `signal` aborts. */
+  readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+  /** A signal that aborts `ms` from now. */
+  readonly after: (ms: number) => AbortSignal;
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() {
+      clearTimeout(t);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+
+/** The platform's own time. */
+export const REAL_CLOCK: Clock = {
+  now: () => Date.now(),
+  sleep,
+  after: (ms) => AbortSignal.timeout(Math.max(0, ms)),
+};
+
 export interface ModelProxy {
   /** The job's key: what its bodies are counted under in the isolate. */
   readonly job: string;
@@ -69,6 +100,7 @@ export interface ModelProxy {
   /** How long a call waits for room in flight: the job's `Caps.waitMs`. */
   readonly waitMs?: number;
   readonly bodyMs?: number;
+  readonly clock?: Clock;
 }
 
 /** Equal strings, compared in time that depends only on their lengths. */
@@ -127,17 +159,6 @@ const readExactly = async (
   }
 };
 
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal.removeEventListener("abort", done);
-      resolve();
-    }
-    signal.addEventListener("abort", done, { once: true });
-  });
-
 /** A job's call to the model proxy, answered. */
 export const handle = async (proxy: ModelProxy, request: Request): Promise<Response> => {
   const url = new URL(request.url);
@@ -169,8 +190,9 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   const over = () =>
     refuse(answer(api, OVER.status, OVER.type, "the job has ended, or this is not its token"));
 
+  const clock = proxy.clock ?? REAL_CLOCK;
   const access = await proxy.record.access();
-  if (!live(access, Date.now())) return over();
+  if (!live(access, clock.now())) return over();
   const blank: Incoming = { method: request.method, path, headers, body: undefined };
   const front = decideWithoutGrant(blank, proxy.shapes);
   if (front?._tag === "Local") return new Response(null, { status: front.status });
@@ -203,7 +225,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
 
   // The body: its turn waited for until the deadline, then read in time; held as counted, for the
   // job and the isolate; decided in one step, then only its encoding kept.
-  const untilDeadline = () => AbortSignal.timeout(Math.max(0, access.deadline - Date.now()));
+  const untilDeadline = () => clock.after(access.deadline - clock.now());
   const gone = () =>
     refuse(
       answer(api, 400, "invalid_request_error", "the request was given up before it was sent"),
@@ -214,9 +236,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   if (hold === undefined) return request.signal.aborted ? gone() : over();
   const reading = AbortSignal.any([
     request.signal,
-    AbortSignal.timeout(
-      Math.max(0, Math.min(proxy.bodyMs ?? BODY_MS, access.deadline - Date.now())),
-    ),
+    clock.after(Math.min(proxy.bodyMs ?? BODY_MS, access.deadline - clock.now())),
   ]);
   let prepared: Prepared | Exclude<Decided, { readonly _tag: "Forward" }> | undefined;
   try {
@@ -270,7 +290,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   let ticket: number | undefined;
   for (let step = first, waited = 0; ; step = Math.min(2 * step, last)) {
     admitted = await durable(
-      proxy.record.admit(route, reservation.unit, reservation.amount, Date.now(), ticket),
+      proxy.record.admit(route, reservation.unit, reservation.amount, clock.now(), ticket),
     );
     if (admitted._tag !== "Wait") break;
     ticket = admitted.ticket;
@@ -280,15 +300,15 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
       await durable(proxy.record.withdraw(ticket));
       return gone();
     }
-    const left = access.deadline - Date.now();
+    const left = access.deadline - clock.now();
     if (waited >= (proxy.waitMs ?? CAPS.waitMs) || left <= 0) break;
-    await sleep(Math.min(step, left), request.signal);
+    await clock.sleep(Math.min(step, left), request.signal);
     waited += step;
   }
   if (admitted._tag !== "Admitted") {
     hold.release();
     if (admitted._tag === "Wait") await durable(proxy.record.withdraw(admitted.ticket));
-    if (admitted._tag === "Ended" || Date.now() >= access.deadline) return over();
+    if (admitted._tag === "Ended" || clock.now() >= access.deadline) return over();
     await durable(proxy.record.event({ kind: "proxy-cap", cap: admitted.cap }));
     return answer(
       api,
@@ -300,7 +320,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   const id = admitted.id;
 
   // The job asked again at the last moment: nothing is sent for a job that has ended.
-  if (!live(await proxy.record.access(), Date.now())) {
+  if (!live(await proxy.record.access(), clock.now())) {
     hold.release();
     await durable(proxy.record.settle(id, 0));
     return over();
@@ -309,18 +329,21 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
   const controller = new AbortController();
   const abort = () => controller.abort();
   let jobEnded = false;
-  const deadline = setTimeout(() => end(), Math.max(0, access.deadline - Date.now()));
+  const deadline = clock.after(access.deadline - clock.now());
+  deadline.addEventListener("abort", () => end(), { once: true });
   const poll = setInterval(() => {
     proxy.record.ended().then(
       (ended) => ended && end(),
       () => {},
     );
   }, proxy.pollMs ?? POLL_MS);
+  let stopped = false;
   const stop = () => {
-    clearTimeout(deadline);
+    stopped = true;
     clearInterval(poll);
   };
   function end() {
+    if (stopped) return;
     jobEnded = true;
     stop();
     abort();

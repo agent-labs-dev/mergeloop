@@ -1,0 +1,63 @@
+// A clock for the handler's tests that moves only when told, so no test waits on the machine's own
+// time or races it. `sleep` and `after` are timers on it; `advance` moves it and fires those due.
+// With `auto`, a sleep moves the clock to its own end once the step that started it has run, so a
+// call waiting for room goes through its waits at once; without it, only the test moves it.
+import type { Clock } from "../src/handler.ts";
+
+/** Any instant: the tests' deadlines are counted from it. */
+export const T0 = 1_800_000_000_000;
+
+interface Timer {
+  readonly at: number;
+  readonly fire: () => void;
+}
+
+export class TestClock implements Clock {
+  t = T0;
+  /** Sleeps begun, and `after` signals made: for a test to wait until the handler is at one. */
+  sleeps = 0;
+  afters = 0;
+  private timers: Array<Timer> = [];
+  private readonly auto: boolean;
+  constructor(auto = true) {
+    this.auto = auto;
+  }
+
+  readonly now = () => this.t;
+
+  readonly after = (ms: number): AbortSignal => {
+    this.afters++;
+    const c = new AbortController();
+    if (ms <= 0) c.abort();
+    else this.timers.push({ at: this.t + ms, fire: () => c.abort() });
+    return c.signal;
+  };
+
+  readonly sleep = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve) => {
+      this.sleeps++;
+      if (signal.aborted) return resolve();
+      const at = this.t + ms;
+      const done = () => {
+        signal.removeEventListener("abort", done);
+        this.timers = this.timers.filter((x) => x !== timer);
+        resolve();
+      };
+      const timer: Timer = { at, fire: done };
+      this.timers.push(timer);
+      signal.addEventListener("abort", done, { once: true });
+      // The step that slept has run: its wait is over at once, as far as this clock goes.
+      if (this.auto) queueMicrotask(() => this.advance(Math.max(0, at - this.t)));
+    });
+
+  /** Moves the clock `ms` on, firing every timer due by then, in order. */
+  advance(ms: number) {
+    this.t += ms;
+    for (;;) {
+      const due = this.timers.filter((x) => x.at <= this.t).sort((a, b) => a.at - b.at)[0];
+      if (due === undefined) return;
+      this.timers = this.timers.filter((x) => x !== due);
+      due.fire();
+    }
+  }
+}

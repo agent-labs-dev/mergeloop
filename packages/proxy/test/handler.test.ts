@@ -5,16 +5,17 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Redacted from "effect/Redacted";
 import { beforeAll, describe, expect, it } from "vitest";
-import { Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
+import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
 import type { Credential, Provider } from "../src/grant.ts";
-import { handle, MAX_BODY, type ModelProxy } from "../src/handler.ts";
+import { handle, MAX_BODY, type ModelProxy, REAL_CLOCK } from "../src/handler.ts";
 import { type Access, CAPS, type Caps, memoryRecord, unavailable } from "../src/job.ts";
 import type { Json } from "../src/json.ts";
 import { messagesUsage, responsesUsage, settle } from "../src/meter.ts";
 import { leaks as leaksIn } from "../src/reduce.ts";
 import type { Recorded, Shapes } from "../src/shape.ts";
 import shapesJson from "../src/shapes.json" with { type: "json" };
-import { type Captured, capture, drain, str, text, unkind } from "./upstream.ts";
+import { T0, TestClock } from "./clock.ts";
+import { type Captured, capture, drain, str, text, unkind, until } from "./upstream.ts";
 
 const shapes = shapesJson as unknown as Shapes;
 const dir = join(new URL(".", import.meta.url).pathname, "..", "recordings");
@@ -59,7 +60,7 @@ const UPSTREAMS = {
 const access = (provider: Provider, model: string, over: Partial<Access> = {}): Access => ({
   token: TOKEN,
   running: true,
-  deadline: Date.now() + 60_000,
+  deadline: T0 + 60_000,
   provider,
   model,
   ...over,
@@ -157,6 +158,7 @@ const proxyOf = (
     bodies = new Bodies(),
     job = "job-a",
     bodyMs = 30_000,
+    clock = new TestClock(),
   } = {},
 ) => {
   const { record, memory } = memoryRecord(a, caps);
@@ -176,8 +178,9 @@ const proxyOf = (
     waitMs: caps.waitMs,
     waitStepsMs: [5, 20],
     bodyMs,
+    clock,
   };
-  return { proxy, memory, record, kept };
+  return { proxy, memory, record, kept, clock };
 };
 
 const leaks = async (res: Response) => {
@@ -227,7 +230,7 @@ describe("the Rust's proxy, ported by name", () => {
   });
 
   it("a_token_ends_with_its_job", async () => {
-    for (const over of [{ running: false }, { deadline: Date.now() - 1 }]) {
+    for (const over of [{ running: false }, { deadline: T0 - 1 }]) {
       const up = upstream(messagesText);
       const { proxy } = proxyOf(access("anthropic", "claude-opus-5-5", over), up.fetch);
       const res = await handle(proxy, request(claude));
@@ -388,20 +391,31 @@ describe("the refund, from the job's side", () => {
       new Promise<Response>((_, reject) =>
         signal?.addEventListener("abort", () => reject(new Error("aborted"))),
       );
-    const c = proxyOf(
-      access("anthropic", "claude-opus-5-5", { deadline: Date.now() + 40 }),
-      upstream(reaching).fetch,
-    );
-    expect((await handle(c.proxy, request(claude))).status).toBe(502);
+    const reached = upstream(reaching);
+    const c = proxyOf(access("anthropic", "claude-opus-5-5", { deadline: T0 + 40 }), reached.fetch);
+    const calling = handle(c.proxy, request(claude));
+    await until(() => reached.sent.length === 1);
+    c.clock.advance(40);
+    expect((await calling).status).toBe(502);
     expect([c.memory.refusals, unavailable(c.memory)]).toEqual([0, false]);
     const b = proxyOf(
-      access("anthropic", "claude-opus-5-5", { deadline: Date.now() + 40 }),
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 40 }),
       upstream("hang").fetch,
     );
-    await drain(await handle(b.proxy, request(claude)));
+    const hung = await handle(b.proxy, request(claude));
+    b.clock.advance(40);
+    await drain(hung);
     expect([b.memory.refusals, b.memory.responses]).toEqual([0, 0]);
   });
 });
+
+/**
+ * The bodies of the tests that hold many: `MAX_BODY` and the bounds, all divided by `SCALE`. What
+ * is held is counted the same at any scale; nine bodies of 8 MiB would cost only time to parse.
+ * One body of the largest size is read whole below.
+ */
+const SCALE = 8;
+const SCALED = MAX_BODY / SCALE;
 
 describe("the body", () => {
   const sized = (change: (h: Record<string, string>) => void) => request(claude, TOKEN, change);
@@ -449,9 +463,8 @@ describe("the body", () => {
         cancelled = true;
       },
     });
-    const { proxy } = proxyOf(opus(), upstream(messagesText).fetch, { bodyMs: 40 });
-    const started = Date.now();
-    const res = await handle(
+    const { proxy, clock } = proxyOf(opus(), upstream(messagesText).fetch, { bodyMs: 40 });
+    const reading = handle(
       proxy,
       new Request("http://models.mergeloop.internal/anthropic/v1/messages?beta=true", {
         method: "POST",
@@ -460,8 +473,11 @@ describe("the body", () => {
         duplex: "half",
       } as RequestInit),
     );
+    // Its turn has come and its read begun: the deadline's timer and the read's are set.
+    await until(() => clock.afters >= 2);
+    clock.advance(40);
+    const res = await reading;
     expect(res.status).toBe(408);
-    expect(Date.now() - started).toBeLessThan(1_000);
     expect(cancelled).toBe(true);
     expect(proxy.bodies.used).toBe(0);
   });
@@ -504,13 +520,11 @@ describe("the body", () => {
     expect(heldWhileSent).toBe(text(big.body).length);
     expect(bodies.used).toBe(0);
     await drain(res);
-    // An 8 MiB body: its own time.
-  }, 60_000);
+  });
 
-  it("nine seats at MAX_BODY: the isolate holds at most ISOLATE_BODIES", async () => {
-    const big = grown(claude, MAX_BODY - 64);
-    expect(text(big.body).length).toBeLessThanOrEqual(MAX_BODY);
-    const bodies = new Bodies();
+  it("nine seats, each over half its job's bound: the isolate holds at most its bound, one at a time", async () => {
+    const big = grown(claude, SCALED - 64);
+    const bodies = new Bodies(ISOLATE_BODIES / SCALE, JOB_BODIES / SCALE);
     const { proxy } = proxyOf(opus(), upstream(messagesText).fetch, {
       bodies,
       caps: { ...CAPS, usd: 10_000 },
@@ -518,13 +532,12 @@ describe("the body", () => {
     const all = await Promise.all(Array.from({ length: 9 }, () => handle(proxy, request(big))));
     for (const r of all) expect(r.status).toBe(200);
     await Promise.all(all.map((r) => drain(r)));
-    expect(bodies.most).toBeLessThanOrEqual(ISOLATE_BODIES);
+    expect(bodies.most).toBeLessThanOrEqual(ISOLATE_BODIES / SCALE);
     // One copy each, within the job's own bound: they take turns.
     expect(bodies.most).toBeGreaterThanOrEqual(text(big.body).length);
-    expect(bodies.most).toBeLessThanOrEqual(JOB_BODIES);
+    expect(bodies.most).toBeLessThanOrEqual(JOB_BODIES / SCALE);
     expect(bodies.used).toBe(0);
-    // Nine 8 MiB bodies read, decided and sent: its own time, not a hang.
-  }, 60_000);
+  });
 });
 
 describe("the caps: spent + reserved in flight + this reservation ≤ cap", () => {
@@ -543,15 +556,19 @@ describe("the caps: spent + reserved in flight + this reservation ≤ cap", () =
 
   it("in flight: the eleventh call waits for one of ten to end, then goes", async () => {
     const up = upstream("hang");
-    const { proxy, memory } = proxyOf(opus(), up.fetch, { caps: { ...caps, usd: 10_000 } });
+    const { proxy, memory, clock } = proxyOf(opus(), up.fetch, {
+      caps: { ...caps, usd: 10_000 },
+      clock: new TestClock(false),
+    });
     const open = await Promise.all(
       Array.from({ length: 10 }, () => handle(proxy, request(claude))),
     );
     expect(memory.inFlight.size).toBe(10);
     const eleventh = handle(proxy, request(claude));
-    await new Promise((r) => setTimeout(r, 30));
+    await until(() => clock.sleeps === 1);
     expect(up.sent).toHaveLength(10);
     await open[0]?.body?.cancel();
+    clock.advance(5);
     const res = await eleventh;
     expect(res.status).toBe(200);
     expect(up.sent).toHaveLength(11);
@@ -582,14 +599,16 @@ describe("the caps: spent + reserved in flight + this reservation ≤ cap", () =
 describe("the job's end", () => {
   it("a call waiting for room when the job ends is never admitted nor sent", async () => {
     const up = upstream("hang");
-    const { proxy, memory } = proxyOf(opus(), up.fetch, {
+    const { proxy, memory, clock } = proxyOf(opus(), up.fetch, {
       caps: { ...CAPS, inFlight: 1, waitMs: 2_000 },
+      clock: new TestClock(false),
     });
     const first = await handle(proxy, request(claude));
     const waiting = handle(proxy, request(claude));
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => clock.sleeps === 1);
     if (memory.access !== undefined) memory.access = { ...memory.access, running: false };
     await first.body?.cancel();
+    clock.advance(5);
     const res = await waiting;
     expect(res.status).toBe(400);
     expect(up.sent).toHaveLength(1);
@@ -618,11 +637,13 @@ describe("the job's end", () => {
 
   it("at the deadline, the call in flight is aborted and its reservation spent", async () => {
     const up = upstream("hang");
-    const { proxy, memory } = proxyOf(
-      access("anthropic", "claude-opus-5-5", { deadline: Date.now() + 50 }),
+    const { proxy, memory, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 50 }),
       up.fetch,
     );
-    const { ended } = await drain(await handle(proxy, request(claude)));
+    const res = await handle(proxy, request(claude));
+    clock.advance(50);
+    const { ended } = await drain(res);
     expect(ended).toBe("error");
     expect(up.sent[0]?.aborted).toBe(true);
     expect(memory.inFlight.size).toBe(0);
@@ -685,8 +706,11 @@ describe("review 2: what is sent, and what is held while waiting", () => {
   });
 
   it("one job's calls waiting on a slow provider do not hold another job back, nor time out in the queue", async () => {
-    const bodies = new Bodies();
-    const big = grown(claude, MAX_BODY - 64);
+    const clock = new TestClock(false);
+    const bodies = new Bodies(ISOLATE_BODIES / SCALE, JOB_BODIES / SCALE, clock.now);
+    // Two of job A's bodies are more than its own bound: the second waits for the first.
+    const big = grown(claude, SCALED - 64);
+    expect(2 * text(big.body).length).toBeGreaterThan(JOB_BODIES / SCALE);
     // The provider answers job A's calls only when told.
     const answers: Array<() => void> = [];
     const slow = () =>
@@ -698,32 +722,37 @@ describe("review 2: what is sent, and what is held while waiting", () => {
       job: "job-a",
       bodyMs: 40,
       caps: { ...CAPS, usd: 10_000 },
+      clock,
     });
-    const b = proxyOf(opus(), upstream(messagesText).fetch, { bodies, job: "job-b" });
+    const b = proxyOf(opus(), upstream(messagesText).fetch, { bodies, job: "job-b", clock });
     const first = handle(a.proxy, request(big));
     const second = handle(a.proxy, request(big));
-    await new Promise((r) => setTimeout(r, 30));
-    // Job B's call goes while job A's wait.
-    const other = await handle(b.proxy, request(claude));
-    expect(other.status).toBe(200);
-    await drain(other);
-    // Job A's second waits its turn past the read time, and is not refused for it.
-    await new Promise((r) => setTimeout(r, 80));
-    while (answers.length < 1) await new Promise((r) => setTimeout(r, 5));
+    await until(() => answers.length === 1);
+    // Job A's second has waited past `AGED_MS`, and past its read time, on its own job alone.
+    clock.advance(2 * AGED_MS);
+    // Job B's call goes all the same.
+    let done = false;
+    const other = handle(b.proxy, request(claude)).then((r) => {
+      done = true;
+      return r;
+    });
+    await until(() => done);
+    expect((await other).status).toBe(200);
+    await drain(await other);
+    // Job A's second goes once its first is answered, and is not refused for its wait.
     answers.shift()?.();
-    while (answers.length < 1) await new Promise((r) => setTimeout(r, 5));
+    await until(() => answers.length === 1);
     answers.shift()?.();
     const [r1, r2] = await Promise.all([first, second]);
     expect([r1.status, r2.status]).toEqual([200, 200]);
     await Promise.all([drain(r1), drain(r2)]);
     expect(bodies.used).toBe(0);
-    // Two 8 MiB bodies, and a provider that answers when told: its own time.
-  }, 60_000);
+  });
 
   it("a call waiting for room never waits past the job's deadline", async () => {
     const up = upstream("hang");
-    const { proxy } = proxyOf(
-      access("anthropic", "claude-opus-5-5", { deadline: Date.now() + 60 }),
+    const { proxy, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 60 }),
       up.fetch,
       {
         caps: { ...CAPS, inFlight: 1, waitMs: 10_000 },
@@ -731,28 +760,29 @@ describe("review 2: what is sent, and what is held while waiting", () => {
     );
     const slowSteps: ModelProxy = { ...proxy, waitStepsMs: [500, 500] };
     const first = await handle(slowSteps, request(claude));
-    const started = Date.now();
     const second = await handle(slowSteps, request(claude));
     expect(second.status).toBe(400);
-    expect(Date.now() - started).toBeLessThan(400);
+    // Its one wait ended at the deadline, not a step of 500 later.
+    expect(clock.now()).toBe(T0 + 60);
     await first.body?.cancel();
   });
 
   it("a CLI that hangs up while waiting leaves no cap and no refusal, and gives its place up", async () => {
     const up = upstream("hang");
-    const { proxy, memory, record } = proxyOf(opus(), up.fetch, {
+    const { proxy, memory, record, clock } = proxyOf(opus(), up.fetch, {
       caps: { ...CAPS, inFlight: 1, waitMs: 10_000 },
+      clock: new TestClock(false),
     });
     const first = await handle(proxy, request(claude));
     const leaving = new AbortController();
     const waiting = handle(proxy, request(claude, TOKEN, undefined, leaving.signal));
-    await new Promise((r) => setTimeout(r, 30));
+    await until(() => clock.sleeps === 1);
     leaving.abort();
     await waiting;
     expect([memory.events, memory.refusals]).toEqual([[], 0]);
     await first.body?.cancel();
     // Its place is let go: a new call is admitted at once.
-    expect((await record.admit("generation", "usd", 1, Date.now()))._tag).toBe("Admitted");
+    expect((await record.admit("generation", "usd", 1, clock.now()))._tag).toBe("Admitted");
   });
 
   it("a CLI that hangs up while the provider is reached is no refusal", async () => {
@@ -762,9 +792,10 @@ describe("review 2: what is sent, and what is held while waiting", () => {
         leaving.signal.addEventListener("abort", () => reject(new Error("aborted")));
         signal?.addEventListener("abort", () => reject(new Error("aborted")));
       });
-    const { proxy, memory } = proxyOf(opus(), upstream(reaching).fetch);
+    const reached = upstream(reaching);
+    const { proxy, memory } = proxyOf(opus(), reached.fetch);
     const call = handle(proxy, request(claude, TOKEN, undefined, leaving.signal));
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => reached.sent.length === 1);
     leaving.abort();
     await call;
     expect([memory.refusals, unavailable(memory)]).toEqual([0, false]);
@@ -776,7 +807,7 @@ describe("a hang-up during admission (review 3, R6)", () => {
   const hangingUpIn = (waitMs: number) => {
     const up = upstream("hang");
     const bodies = new Bodies();
-    const { proxy, memory, record } = proxyOf(opus(), up.fetch, {
+    const { proxy, memory, record, clock } = proxyOf(opus(), up.fetch, {
       bodies,
       caps: { ...CAPS, inFlight: 1, waitMs },
     });
@@ -794,16 +825,16 @@ describe("a hang-up during admission (review 3, R6)", () => {
         },
       },
     };
-    return { slow, memory, bodies, leaving };
+    return { slow, memory, bodies, leaving, clock };
   };
 
   it("is heard at once, not after a step: its body and its place let go", async () => {
-    const { slow, memory, bodies, leaving } = hangingUpIn(10_000);
+    const { slow, memory, bodies, leaving, clock } = hangingUpIn(10_000);
     const first = await handle(slow, request(claude));
-    const started = Date.now();
     const res = await handle(slow, request(claude, TOKEN, undefined, leaving.signal));
     expect(res.status).toBe(400);
-    expect(Date.now() - started).toBeLessThan(500);
+    // Heard before any step was slept.
+    expect([clock.sleeps, clock.now()]).toEqual([0, T0]);
     expect(bodies.used).toBeLessThanOrEqual(text(claude.body).length);
     expect(memory.events).toEqual([]);
     await first.body?.cancel();
@@ -816,5 +847,26 @@ describe("a hang-up during admission (review 3, R6)", () => {
     expect((await said(res)).error.message).toBe("the request was given up before it was sent");
     expect(memory.events).toEqual([]);
     await first.body?.cancel();
+  });
+});
+
+describe("the platform's clock", () => {
+  it("sleeps not at all for a call already hung up, and as long as asked otherwise", async () => {
+    let woke = false;
+    void REAL_CLOCK.sleep(60_000, AbortSignal.abort()).then(() => {
+      woke = true;
+    });
+    await until(() => woke);
+    const going = new AbortController();
+    let slept = false;
+    void REAL_CLOCK.sleep(60_000, going.signal).then(() => {
+      slept = true;
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(slept).toBe(false);
+    going.abort();
+    await until(() => slept);
+    const zero = REAL_CLOCK.after(0);
+    await until(() => zero.aborted);
   });
 });

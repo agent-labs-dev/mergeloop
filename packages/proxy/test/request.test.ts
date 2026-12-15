@@ -312,6 +312,29 @@ describe("differs from the Rust on purpose", () => {
     ).toEqual([400, "body.store"]);
   });
 
+  // Review 10, L2: every recorded generation request streams, and the relay meters only a stream.
+  for (const [api, r, g] of [
+    ["messages", claude, grantFor("anthropic", "claude-opus-5-5")],
+    ["responses", codex, grantFor("openai", "gpt-6.1-sol")],
+  ] as const)
+    for (const [name, stream] of [
+      ["true", true],
+      ["false", false],
+      ["absent", undefined],
+      ['"true"', "true"],
+      ["1", 1],
+      ["null", null],
+    ] as const)
+      it(`${api}: stream ${name} is ${stream === true ? "forwarded" : "refused at body.stream"}`, () => {
+        const body = withBody(r, (b) => {
+          if (stream === undefined) delete b.stream;
+          else b.stream = stream;
+        });
+        expect(refused(decide(incoming(body), g, shapes, UPSTREAMS))).toEqual(
+          stream === true ? ["Forward"] : [400, "body.stream"],
+        );
+      });
+
   it("refuses an image the provider would fetch, wherever it is", () => {
     const viewed = recorded("codex-openrouter-other-viewed");
     const fetched = {

@@ -264,7 +264,7 @@ export const settle = (grant: Grant, usage: Price.Usage): number =>
 export const messagesUsage = (
   writes: Reservation["writes"],
   start: Json,
-  ...deltas: ReadonlyArray<Json>
+  deltas: ReadonlyArray<Json>,
 ): Price.Usage => {
   const n = (o: Json, k: string): number | undefined => {
     if (!isObj(o)) return undefined;

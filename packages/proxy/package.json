@@ -9,7 +9,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:sweeps": "SWEEPS=1 vitest run"
   },
   "dependencies": {
     "@mergeloop/core": "workspace:*",
@@ -19,6 +20,7 @@
     "@effect/vitest": "4.2.1",
     "@mergeloop/job": "workspace:*",
     "@types/node": "^24.19.4",
+    "eventsource-parser": "3.0.6",
     "vitest": "^5.1.2"
   }
 }

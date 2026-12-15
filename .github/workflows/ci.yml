@@ -57,9 +57,28 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   # The TypeScript workspace (`packages/`, `apps/`): the rewrite that grows beside the Rust. Not a
-  # required check. Its last step deploys the Alchemy stack to local emulators: no cloud account and
-  # no secrets, so it runs on a fork PR too.
+  # required check. The packages' tests run one package at a time: each vitest already uses every
+  # core, so several at once starve each other and a test that is fine alone runs out its time.
   ts:
+    if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm check
+          pnpm -r --workspace-concurrency=1 test
+
+  # The tests that start a local runtime: the Alchemy stack deployed to local emulators, and the job
+  # runner's object in local workerd. No cloud account and no secrets, so it runs on a fork PR too.
+  # A job of its own beside `ts`, so a slow or failed unit test never keeps these from running.
+  ts-runtime:
     if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -71,9 +90,6 @@ jobs:
       - run: |
           corepack enable
           pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm check
-          pnpm test
           pnpm --filter @mergeloop/server test:dev
           pnpm --filter @mergeloop/sandbox test:runtime
 

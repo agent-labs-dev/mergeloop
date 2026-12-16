@@ -21,6 +21,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./FakeGitHub.ts";
 import { ENQUEUED, type Env, type Fault, onHold, Run, seed } from "./Run.ts";
+import { generated } from "./shapes.ts";
 
 interface Scenario {
   readonly name: string;
@@ -832,6 +833,8 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.gh.state.branches.get("release")).toBe("merge-2");
       }),
   },
+  // The generated shapes, played whole and cut as every scenario is.
+  ...generated().map(({ name, make }): Scenario => ({ name, make })),
 ];
 
 /**

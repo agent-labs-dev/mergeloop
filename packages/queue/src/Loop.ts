@@ -557,8 +557,15 @@ export interface RepoRead {
   readonly snap: PullRequest.RepoSnapshot;
   /** The labeled PRs, as units. */
   readonly units: ReadonlyArray<Unit>;
-  /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
+  /**
+   * The entries each lane keeps as they are: stacks whose labels this read left to a tick, stacks
+   * still reading a merged layer, and entries holding a PR this read decides nothing of.
+   */
   readonly left: ReadonlyArray<PrNumber>;
+  /** The PRs of the endings this read finished: dropped by the sync, as the step's own are. */
+  readonly finished: ReadonlySet<PrNumber>;
+  /** The endings this read finished whose records commit with their trunk's sync. */
+  readonly recording: ReadonlyArray<Recording>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** What each PR the read saw looks like: Rust's `ctx.prs`, which exits keep. */
@@ -622,6 +629,25 @@ const retryKey = (labels: RepoConfig.Labels): string =>
  */
 const ENDING = `${RepoConfig.RETRY_MARK_PREFIX}ending`;
 
+/**
+ * The lane change a sync's ending makes, as main's `Lane.sync` makes it in the step that decides
+ * it: the entry numbered as the ending's unit, on that sync's trunk, gone with its failures, and
+ * each PR of the unit as read (`prsOf`, in its order) exited (`exitLeft`). None when no entry
+ * holds the unit.
+ */
+const Stored = Schema.Struct({
+  trunk: Schema.String,
+  number: Schema.Number,
+  prs: Schema.Array(Schema.Number),
+});
+type Stored = typeof Stored.Type;
+
+/** The lane change of ending `unit` on `trunk`, whose lane the sync read as `lane`. */
+const storedOf = (trunk: string, lane: Lane.Lane, unit: Unit): Stored | null =>
+  lane.entries.some((x) => x.number === unit.number)
+    ? { trunk, number: unit.number, prs: unitPrs(unit) }
+    : null;
+
 const Ending = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("eject"),
@@ -631,8 +657,14 @@ const Ending = Schema.Union([
     forked: Schema.Boolean,
     /** Every PR the ejection takes out, the head it judged, and whether it carried the trigger. */
     prs: Schema.Array(Schema.Tuple([Schema.Number, Schema.NullOr(Schema.String), Schema.Boolean])),
+    entry: Schema.NullOr(Stored),
   }),
-  Schema.Struct({ kind: Schema.Literal("drop"), why: Schema.String, drop: Schema.String }),
+  Schema.Struct({
+    kind: Schema.Literal("drop"),
+    why: Schema.String,
+    drop: Schema.String,
+    entry: Schema.NullOr(Stored),
+  }),
 ]);
 type Ending = typeof Ending.Type;
 const EndingJson = Schema.fromJsonString(Ending);
@@ -644,14 +676,24 @@ const entryPrs = (lanes: ReadonlyArray<readonly [string, Lane.Lane]>) =>
   lanes.flatMap(([, lane]) => lane.entries.map(Lane.prs));
 
 /**
- * The PRs a read decides nothing of: each PR of a marked ending (`ENDING`), finished this read or
- * not, and each PR of a unit or an entry (`groups`) holding one.
+ * The PRs a read decides nothing of: each of `marked`, and each PR of a unit or an entry
+ * (`groups`) holding one of them, to a fixed point.
  */
 const undecidedOf = (
   marked: ReadonlySet<PrNumber>,
   groups: ReadonlyArray<ReadonlyArray<PrNumber>>,
-): ReadonlySet<PrNumber> =>
-  new Set([...marked, ...groups.filter((g) => g.some((n) => marked.has(n))).flat()]);
+): ReadonlySet<PrNumber> => {
+  const undecided = new Set(marked);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const g of groups) {
+      if (!g.some((n) => undecided.has(n)) || g.every((n) => undecided.has(n))) continue;
+      for (const n of g) undecided.add(n);
+      grew = true;
+    }
+  }
+  return undecided;
+};
 
 /**
  * Rust's `read_repo`. `None` while the config file does not parse: the queue is paused. GitHub's
@@ -734,11 +776,16 @@ export const readRepo = (
     // keeps its entry as it was.
     const all = yield* units(repo, labeled);
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
-    // This read decides nothing of a marked PR, nor of one sharing a unit or an entry with it: a
-    // unit holding any of them is not read, and an entry holding any stays as it was.
-    const undecided = undecidedOf(ended.marked, [...all.map(unitPrs), ...entryPrs(lanes)]);
+    // An ending still to finish: this read decides nothing of its PRs, nor of any PR linked to them
+    // through units and entries (`undecidedOf`). A unit holding one is not read, and an entry
+    // holding one stays as it was. An ending this read finished leaves as the step's own does: its
+    // PRs are no unit's, and the sync drops them (`finished`), so their entries go as main's do.
+    const unfinished = new Set([...ended.marked].filter((n) => !ended.finished.has(n)));
+    const undecided = undecidedOf(unfinished, [...all.map(unitPrs), ...entryPrs(lanes)]);
     const holds = (prs: ReadonlyArray<PrNumber>) => prs.some((n) => undecided.has(n));
-    const pending = all.filter((u) => holds(unitPrs(u)));
+    const pending = all.filter(
+      (u) => holds(unitPrs(u)) || unitPrs(u).some((n) => ended.finished.has(n)),
+    );
     const read = all.filter((u) => !lagging.includes(u) && !pending.includes(u));
     const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
     const us = labelled.kept;
@@ -758,7 +805,19 @@ export const readRepo = (
       }
     }
     const gate = yield* (yield* Billing).gate(snap.private);
-    return Option.some({ settings, snap, units: us, left, lanes, gate, summaries, moreToRequeue });
+    const { finished, recording } = ended;
+    return Option.some({
+      settings,
+      snap,
+      units: us,
+      left,
+      finished,
+      recording,
+      lanes,
+      gate,
+      summaries,
+      moreToRequeue,
+    });
   });
 
 /**
@@ -1014,8 +1073,8 @@ const eject = (
   why: string,
   reason: string,
   forked = false,
-  /** A sync's: its ending is marked with the retry marks, and finished as decided. */
-  inSync = false,
+  /** A sync's: its ending is marked with the retry marks, with the entry holding its unit. */
+  inSync?: { readonly entry: Stored | null },
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const labels = RepoConfig.labels(settings);
@@ -1023,6 +1082,7 @@ const eject = (
     const marks = new Pending(`${p.key}/marks`, p.now);
     const ending: Ending | undefined = inSync
       ? {
+          entry: inSync.entry,
           kind: "eject",
           trunk,
           why,
@@ -1326,14 +1386,14 @@ const dropFork = (
   n: PrNumber,
   kind: string,
   why: string,
-  /** A sync's: its ending is marked before its labels, and finished as decided. */
-  inSync?: { readonly summaries: Summaries },
+  /** A sync's: its ending is marked before its labels, with the entry holding its unit. */
+  inSync?: { readonly summaries: Summaries; readonly entry: Stored | null },
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     const labels = RepoConfig.labels(settings);
     if (inSync !== undefined) {
-      const ending: Ending = { kind: "drop", why, drop: kind };
+      const ending: Ending = { kind: "drop", why, drop: kind, entry: inSync.entry };
       const mark = new Pending(`${p.key}/marks`, p.now);
       mark.setLabelHead(n, ENDING, encodeEnding(ending));
       yield* mark.commit(Option.none());
@@ -1366,11 +1426,10 @@ const sayDropped = (
 
 /**
  * Finishes an ending a sync decided and marked (`ENDING`), as the step that decided it does right
- * after its mark commits, and as a tick does for a mark a cut step left: the ending's labels
- * (each as it was if made again), then, in one commit, its records, its entry out of its lane and
- * the mark cleared. A refused label write fails it (`LabelsRefused`), and the mark stays. Labels
- * as read decide nothing: only a PR its own read shows merged or closed, or that GitHub no longer
- * has (`left`), leaves as any PR that left does (`exitLeft`), with no label written.
+ * after its mark commits: its labels, each as it was if made again, then its records and the mark
+ * cleared (`endingRecords`). It changes no lane: that step's own `Lane.sync` takes the ending's
+ * entry out, with its PRs dropped. A refused label write fails it (`LabelsRefused`), and the mark
+ * stays for a tick to finish (`finishEndings`).
  */
 const finishEnding = (
   repo: RepoName,
@@ -1379,63 +1438,72 @@ const finishEnding = (
   labels: RepoConfig.Labels,
   ending: Ending,
   dropped: PrNumber = 0 as PrNumber,
-  /** PRs a read showed merged or closed (`left`), or that GitHub no longer has (`gone`). */
-  left: ReadonlyMap<PrNumber, "left" | "gone"> = new Map(),
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    yield* endingLabels(repo, labels, ending, dropped, new Set());
+    endingRecords(p, summaries, labels, ending, dropped, new Set());
+  });
+
+/** An ending's labels, each as it was if made again: none on a PR that left (`left`). */
+const endingLabels = (
+  repo: RepoName,
+  labels: RepoConfig.Labels,
+  ending: Ending,
+  dropped: PrNumber,
+  left: ReadonlySet<PrNumber>,
+): Effect.Effect<void, LoopError, GitHub> =>
+  Effect.gen(function* () {
     const gh = yield* GitHub;
-    const prs = ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [dropped];
-    const open = (n: number) => !left.has(n as PrNumber);
     if (ending.kind === "eject") {
       yield* ejectionLabels(
         repo,
         labels,
-        ending.prs.filter(([n]) => open(n)),
+        ending.prs.filter(([n]) => !left.has(n as PrNumber)),
       );
-    } else if (open(dropped)) {
+    } else if (!left.has(dropped)) {
       // The priority label first: a stop between the two leaves the PR queued, for the next tick to
       // drop again, never out of the queue still carrying it.
       yield* labelWrites(gh.removeLabel(repo, dropped, labels.priority));
       yield* labelWrites(gh.removeLabel(repo, dropped, labels.trigger));
     }
-    // Its entries out of their lanes, as the sync's own commit takes them out; each PR's trunk.
-    const queuedOn = new Map<PrNumber, string>();
-    for (const [trunk] of yield* p.allLanes) {
-      let lane = yield* p.loadLane(trunk);
-      for (const e of lane.entries.filter((x) => Lane.prs(x).some((n) => prs.includes(n)))) {
-        lane = ending.kind === "eject" ? Lane.eject(lane, e.number) : Lane.remove(lane, e.number);
-        p.clearFailing(trunk, e.number);
-        p.saveLane(trunk, lane);
-        for (const n of Lane.prs(e)) queuedOn.set(n, trunk);
-      }
-    }
-    for (const n of prs) {
-      p.clearLabelHead(n, ENDING);
-      const queued = queuedOn.get(n);
-      const gone = left.get(n);
-      if (gone !== undefined) {
-        if (queued === undefined) continue;
-        if (gone === "gone") {
-          exit(p, summaries, queued, n, "dequeued", "left the queue", Option.none(), Option.none());
-          continue;
-        }
-        yield* exitLeft(repo, p, summaries, queued, [n]);
-        yield* commentLeft(repo, p, labels.trigger, [n]);
-        continue;
-      }
-      if (ending.kind === "drop") {
-        sayDropped(p, labels, n, ending.drop, ending.why);
-        if (queued !== undefined) {
-          exit(p, summaries, queued, n, "dequeued", "left the queue", Option.none(), Option.none());
-        }
-        continue;
-      }
-      const head = ending.prs.find(([m]) => m === n)?.[1] ?? null;
-      p.clearLabelHead(n, labels.trigger);
-      const { trunk, why, reason, forked } = ending;
-      sayEjected(p, summaries, trunk, labels, n, Option.fromNullishOr(head), why, reason, forked);
-    }
   });
+
+/**
+ * What an ending's mark records, as the step that decided it commits it: each PR's exit or event,
+ * comment and pin, and the mark cleared; nothing of a PR that left (`left`), which leaves as any
+ * PR that left does.
+ */
+const endingRecords = (
+  p: Pending,
+  summaries: Summaries,
+  labels: RepoConfig.Labels,
+  ending: Ending,
+  dropped: PrNumber,
+  left: ReadonlySet<PrNumber>,
+) => {
+  const prs = ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [dropped];
+  for (const n of prs) {
+    p.clearLabelHead(n, ENDING);
+    if (left.has(n)) continue;
+    if (ending.kind === "drop") {
+      sayDropped(p, labels, n, ending.drop, ending.why);
+      continue;
+    }
+    const head = ending.prs.find(([m]) => m === n)?.[1] ?? null;
+    p.clearLabelHead(n, labels.trigger);
+    const { trunk, why, reason, forked } = ending;
+    sayEjected(p, summaries, trunk, labels, n, Option.fromNullishOr(head), why, reason, forked);
+  }
+};
+
+/** An ending a tick wrote the labels of, whose records commit with its trunk's sync. */
+export interface Recording {
+  readonly ending: Ending;
+  readonly pr: PrNumber;
+  readonly left: ReadonlySet<PrNumber>;
+  readonly gone: ReadonlySet<PrNumber>;
+  readonly summaries: Summaries;
+}
 
 /**
  * The endings a cut step left marked (`ENDING`). A mark is the queue's decision: a tick
@@ -1452,7 +1520,11 @@ const finishEndings = (
   snap: PullRequest.RepoSnapshot,
   write: boolean,
 ): Effect.Effect<
-  { readonly marked: ReadonlySet<PrNumber>; readonly finished: ReadonlySet<PrNumber> },
+  {
+    readonly marked: ReadonlySet<PrNumber>;
+    readonly finished: ReadonlySet<PrNumber>;
+    readonly recording: ReadonlyArray<Recording>;
+  },
   LoopError,
   LoopEnv
 > =>
@@ -1460,6 +1532,7 @@ const finishEndings = (
     const gh = yield* GitHub;
     const marked = new Set<PrNumber>();
     const finished = new Set<PrNumber>();
+    const recording: Array<Recording> = [];
     const shown = new Map([...snap.labeled, ...snap.failed].map((pr) => [pr.number, pr] as const));
     // Its records' summaries, from what the read already has: they add detail, and decide nothing.
     const summaries = new Map<PrNumber, Lane.PrSummary>();
@@ -1479,7 +1552,8 @@ const finishEndings = (
       if (!write) continue;
       yield* summarise;
       // A PR the snapshot does not list may have left: only its own read says so.
-      const left = new Map<PrNumber, "left" | "gone">();
+      const left = new Set<PrNumber>();
+      const gone = new Set<PrNumber>();
       for (const n of prs) {
         if (shown.has(n)) continue;
         const read = yield* Effect.result(gh.pullRequest(repo, n));
@@ -1489,21 +1563,24 @@ const finishEndings = (
             pr.number,
             yield* (yield* Builders).summary(pr.number, PullRequest.summary(pr)),
           );
-          if (pr.state !== "OPEN") left.set(n, "left");
+          if (pr.state !== "OPEN") left.add(n);
         } else if (read.failure._tag === "GitHubNotFound" && read.failure.pr === n) {
-          left.set(n, "gone");
+          left.add(n);
+          gone.add(n);
         } else return yield* read.failure;
       }
-      const done = yield* Effect.result(
-        finishEnding(repo, p, summaries, labels, ending, row.pr, left),
-      );
+      const done = yield* Effect.result(endingLabels(repo, labels, ending, row.pr, left));
       if (Result.isFailure(done)) {
         if (done.failure._tag !== "LabelsRefused") return yield* done.failure;
         continue;
       }
       for (const n of prs) finished.add(n);
+      // Its records commit with the sync of the trunk whose entry it takes out, as the step's own
+      // did; with no entry, with this read.
+      if (ending.entry === null) endingRecords(p, summaries, labels, ending, row.pr, left);
+      else recording.push({ ending, pr: row.pr, left, gone, summaries });
     }
-    return { marked, finished };
+    return { marked, finished, recording };
   });
 
 /**
@@ -2033,7 +2110,34 @@ const syncLane = (
       aside.push(n);
     };
     // The PRs this sync took out of the queue with a comment that says why.
-    const dropped = new Set<PrNumber>();
+    const dropped = new Set<PrNumber>(read.finished);
+    // A cut step's endings a tick finishes on this trunk: their records commit with this sync, as
+    // the step's own did, and its `Lane.sync` takes their entries out, of the PRs they recorded.
+    const recorded = write ? read.recording.filter((r) => r.ending.entry?.trunk === trunk) : [];
+    for (const r of recorded) {
+      endingRecords(p, r.summaries, labels, r.ending, r.pr, r.left);
+      // Its PRs as the ending's read saw them, for the exits its entry's leaving records.
+      for (const n of r.ending.entry?.prs ?? []) {
+        const seen = r.summaries.get(n as PrNumber);
+        if (seen !== undefined && !read.summaries.has(n as PrNumber))
+          read.summaries.set(n as PrNumber, seen);
+      }
+      for (const n of r.gone) {
+        // GitHub has no such PR to read: it leaves as main's sync records a PR that left.
+        if (!(yield* p.hasLeft(n))) {
+          exit(
+            p,
+            r.summaries,
+            trunk,
+            n,
+            "dequeued",
+            "left the queue",
+            Option.none(),
+            Option.none(),
+          );
+        }
+      }
+    }
     for (const unit of us) {
       if (unit.stacked && unit.layers.some((pr) => pr.isCrossRepository)) {
         if (!write) {
@@ -2054,7 +2158,9 @@ const syncLane = (
         // syncs on. The ejection's own writes were buffered after its labels, so none is kept: its
         // mark stays, for the next tick to finish (`finishEndings`).
         const ejected = yield* Effect.result(
-          eject(repo, p, summaries, trunk, settings, judged, why, "fork", true, true),
+          eject(repo, p, summaries, trunk, settings, judged, why, "fork", true, {
+            entry: storedOf(trunk, lane0, unit),
+          }),
         );
         if (Result.isFailure(ejected)) {
           if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
@@ -2081,6 +2187,7 @@ const syncLane = (
           const gone = yield* Effect.result(
             dropFork(repo, p, settings, unit.number, pinned.drop, pinned.why, {
               summaries: read.summaries,
+              entry: storedOf(trunk, lane0, unit),
             }),
           );
           if (Result.isFailure(gone)) {
@@ -2124,7 +2231,9 @@ const syncLane = (
             const why = `Ejected: ${block.value.why}.`;
             const judged = [[t.number, Option.some(t.headRefOid), true] as const];
             const ejected = yield* Effect.result(
-              eject(repo, p, read.summaries, trunk, settings, judged, why, "fork", true, true),
+              eject(repo, p, read.summaries, trunk, settings, judged, why, "fork", true, {
+                entry: storedOf(trunk, lane0, unit),
+              }),
             );
             if (Result.isFailure(ejected)) {
               if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
@@ -2182,6 +2291,10 @@ const syncLane = (
       lane0.entries.map((e) => [e.number, Lane.prs(e)]),
     );
     for (const u of us) prsOf0.set(u.number, unitPrs(u));
+    for (const { ending } of recorded) {
+      if (ending.entry !== null)
+        prsOf0.set(ending.entry.number as PrNumber, [...ending.entry.prs] as Array<PrNumber>);
+    }
     const prsOf = (n: PrNumber): Array<PrNumber> => prsOf0.get(n) ?? [n];
     const queued = new Set(candidates.flatMap((c) => prsOf(c.number)));
     const gettingReady = new Set(

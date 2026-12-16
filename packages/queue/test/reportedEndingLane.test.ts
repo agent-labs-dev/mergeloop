@@ -44,6 +44,10 @@ it.effect("finishEndingsRemovesEndedPrFromItsLaneSoRelabeledPrRecordsMergedExit"
       failPullHead2 = true;
       yield* TestClock.adjust(Duration.minutes(1));
       yield* Effect.result(run.tryTick());
+      // Changed: a tick whose trunk's sync succeeds, which commits the ejection with its entry's
+      // leaving; a labelling before it is the stated limit.
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* run.tryTick();
       yield* TestClock.adjust(Duration.minutes(1));
       const now = yield* Clock.currentTimeMillis;
       run.gh.state.behind = [];

@@ -12,9 +12,12 @@
 // all of them. The next actor is the replayed step, a tick, or another PR's job step, whose sync
 // reads the queue without writing a label. Then the repo runs until it is quiet, and its records
 // are checked:
-// - per enqueue of a PR, at most one ending, and one comment saying it, of its own reason; no
-//   comment that the label was removed unless the person removed it;
-// - a PR whose last record is the ending, and that no person relabelled, shows the ending's labels;
+// - an ending whose mark was written is recorded exactly once, as that ending, with no exit of
+//   another kind and no word of leaving, and the ending's labels on each PR the person acted on
+//   before its records (a trigger put back then is the stated limit, taken off with the ending),
+//   but a PR closed, which leaves as any PR that left does;
+// - an ending cut before its mark: at most one per enqueue, and no comment that the label was
+//   removed unless the person removed it;
 // - no ending mark is left.
 import { expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";

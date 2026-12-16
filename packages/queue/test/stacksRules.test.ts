@@ -383,12 +383,12 @@ describe("a stack's rules", () => {
         expect(yield* exits(run)).toEqual([]);
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // The refused ejection was marked: this tick finishes it as decided, and #3 leaves once.
-        // (Was: decided again, #3 leaving twice, as the Rust's does.)
+        // #3 leaves twice, as the Rust's does.
         expect(yield* exits(run)).toEqual([
           [1, "ejected"],
           [2, "ejected"],
           [3, "ejected"],
+          [3, "dequeued"],
         ]);
       }),
     );

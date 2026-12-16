@@ -31,6 +31,12 @@ const billing = (run: Run) => {
   const told: Array<string> = [];
   const keys: Array<QueuedKey> = [];
   const privacy: Array<boolean> = [];
+  // The privacy each count was given, by call: a private repo's are never counted as public.
+  const asked: Record<Exclude<Call, "gate">, Array<boolean>> = {
+    queued: [],
+    jobStarted: [],
+    jobEnded: [],
+  };
   let held = false;
   const answer = (call: Call, what: string) =>
     Effect.suspend(() => {
@@ -46,15 +52,25 @@ const billing = (run: Run) => {
           ? Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe." })
           : Effect.succeedNone;
       }),
-    queued: (_, __, key) =>
-      Effect.tap(answer("queued", key.pr.toString()), () => Effect.sync(() => void keys.push(key))),
-    jobStarted: (_, id) => answer("jobStarted", id),
-    jobEnded: (_, id) => answer("jobEnded", id),
+    queued: (isPrivate, __, key) =>
+      Effect.tap(answer("queued", key.pr.toString()), () =>
+        Effect.sync(() => {
+          keys.push(key);
+          asked.queued.push(isPrivate);
+        }),
+      ),
+    jobStarted: (isPrivate, id) =>
+      Effect.tap(answer("jobStarted", id), () =>
+        Effect.sync(() => asked.jobStarted.push(isPrivate)),
+      ),
+    jobEnded: (isPrivate, id) =>
+      Effect.tap(answer("jobEnded", id), () => Effect.sync(() => asked.jobEnded.push(isPrivate))),
   };
   return {
     down,
     keys,
     privacy,
+    asked,
     hold: (on: boolean) => {
       held = on;
     },
@@ -82,35 +98,6 @@ describe("a plan that cannot be read", () => {
       5_000,
     );
   const wake = Effect.flatMap(Queue, (q) => q.wake);
-
-  for (const at of ["jobStarted", "jobEnded"] as const) {
-    it.effect(`at${at}NeitherRestartsNorRepeatsTheJobAndToldItOnceItCan`, () => {
-      const run = Run.new(new Fake(behind));
-      const b = billing(run);
-      b.down.add(at);
-      // Fifty minutes down: past a job's deadline and `JOB_ERRORS_FOR`, which a failure reaches.
-      let during: ReadonlyArray<string> = [];
-      run.at(50 * MIN, () => {
-        during = [...run.labels(1)];
-        b.down.delete(at);
-      });
-      return against(
-        run,
-        Effect.gen(function* () {
-          yield* wake;
-          yield* until(run, 70);
-          expect(during).toEqual([TRIGGER]);
-          expect(run.merged()).toEqual([1]);
-          // One job: started once on the sandbox, its start and end told for it.
-          expect(starts(run)).toBe(1);
-          const started = [...new Set(b.told("jobStarted"))];
-          expect(started).toHaveLength(1);
-          expect([...new Set(b.told("jobEnded"))]).toEqual(started);
-          expect(yield* run.kinds(1)).not.toContain("ejected");
-        }),
-      );
-    });
-  }
 
   it.effect("atTheMergesScreeningMakesTheMergeWait", () => {
     // The job rebases, then the plan cannot be read: at the tick, and at the merge's screening.
@@ -224,37 +211,13 @@ describe("an enqueue's key", () => {
         yield* ticks(run, 2);
         const all = [...new Set(b.keys.map((k) => k.enqueue))];
         expect(all).toHaveLength(2);
-        expect(new Set(b.keys.map((k) => k.head))).toEqual(new Set(["pr-1-v0"]));
-      }),
-    );
-  });
-
-  it.effect("namesAForksHeadFromItsPullRefNotTheLaggingListing", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addForkPr(1);
-        // The listing lags the pull ref, which holds the head it was labelled at.
-        const pr = s.pr(1);
-        s.branches.set(pr.headRefName, pr.headRefOid);
-        pr.headRefOid = "pr-1-old";
-      }),
-    );
-    run.config = { ...run.config, webhooks: true };
-    run.withForksLabeled();
-    const b = billing(run);
-    return against(
-      run,
-      Effect.gen(function* () {
-        yield* ticks(run, 4);
-        expect(b.keys.length).toBeGreaterThan(0);
-        expect(b.keys.map((k) => k.head)).not.toContain("pr-1-old");
       }),
     );
   });
 });
 
 describe("what billing is asked whether it refuses, at a merge", () => {
-  it.effect("isAskedWithTheReposPrivacy", () => {
+  it.effect("isAskedAndCountsWithTheReposPrivacy", () => {
     const run = Run.new(
       new Fake((s) => {
         behind(s);
@@ -268,21 +231,29 @@ describe("what billing is asked whether it refuses, at a merge", () => {
         yield* ticks(run, 8);
         expect(run.merged()).toEqual([1]);
         expect(new Set(b.privacy)).toEqual(new Set([true]));
+        for (const call of ["queued", "jobStarted"] as const) {
+          expect(new Set(b.asked[call]), call).toEqual(new Set([true]));
+        }
       }),
     );
   });
 
-  it.effect("aJobPastItsDeadlineIsToldEnded", () => {
-    const run = Run.new(new Fake(behind));
-    run.rebase.delay = Duration.hours(2);
+  // A job whose agent the provider would not run is taken back with the repo's privacy too.
+  it.effect("takesBackAJobNotRunWithTheReposPrivacy", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        behind(s);
+        s.private = true;
+      }),
+    );
+    run.rebase.unavailable = "the provider is out of credit";
     const b = billing(run);
     return against(
       run,
       Effect.gen(function* () {
-        yield* ticks(run, 50);
-        const started = [...new Set(b.told("jobStarted"))];
-        expect(started.length).toBeGreaterThanOrEqual(1);
-        expect(new Set(b.told("jobEnded"))).toContain(started[0]);
+        yield* ticks(run, 2);
+        expect(b.asked.jobEnded.length).toBeGreaterThan(0);
+        expect(new Set(b.asked.jobEnded)).toEqual(new Set([true]));
       }),
     );
   });

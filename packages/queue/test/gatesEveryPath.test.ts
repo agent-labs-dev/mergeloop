@@ -224,7 +224,7 @@ describe("a billing gate that cannot read the plan", () => {
 });
 
 describe("what billing is told", () => {
-  it.effect("eachEnqueueByTheRepoThePrAndItsHead", () => {
+  it.effect("eachEnqueueByTheRepoAndThePr", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -236,7 +236,7 @@ describe("what billing is told", () => {
       gate: () => Effect.succeedNone,
       queued: (_, __, key) =>
         Effect.sync(() => {
-          keys.push(`${key.repo} #${key.pr} ${key.head}`);
+          keys.push(`${key.repo} #${key.pr}`);
         }),
       jobStarted: () => Effect.void,
       jobEnded: () => Effect.void,
@@ -245,12 +245,14 @@ describe("what billing is told", () => {
       run,
       Effect.gen(function* () {
         yield* ticks(run, 6);
-        expect([...new Set(keys)].sort()).toEqual(["o/r #1 pr-1-v0", "o/r #2 pr-2-v0"]);
+        expect([...new Set(keys)].sort()).toEqual(["o/r #1", "o/r #2"]);
       }),
     );
   });
 
-  it.effect("eachJobsStartAndEndByItsId", () => {
+  // As the Rust's `counted`: a job is counted by its id as the sandbox is asked to run it, and
+  // taken back only if its agent was not run.
+  it.effect("eachJobsStartByItsIdAndNoEndOfAJobThatRan", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(1);
@@ -273,8 +275,7 @@ describe("what billing is told", () => {
         expect(run.merged()).toEqual([1]);
         const started = told.filter((t) => t.startsWith("started"));
         expect(started).toHaveLength(1);
-        const id = started[0]?.slice("started ".length);
-        expect(told.filter((t) => t === `ended ${id}`).length).toBeGreaterThanOrEqual(1);
+        expect(told.filter((t) => t.startsWith("ended"))).toEqual([]);
       }),
     );
   });
@@ -349,6 +350,8 @@ describe("a refusal, further", () => {
         const lane = yield* (yield* RepoStore).loadLane("main");
         expect(Option.isNone(lane.merging)).toBe(true);
         expect(run.merged()).toEqual([]);
+        // Changed: the refusal ends the lane's tick; the next tick reads it and ejects the unit.
+        yield* run.tryTick();
         expect(run.commentsOn(1).filter((c) => c.startsWith(REVIEW))).toHaveLength(1);
       }),
     );

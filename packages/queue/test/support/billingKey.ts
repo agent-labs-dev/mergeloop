@@ -2,7 +2,9 @@
 // has its label taken off and put back, at one head or a new head each time; the clock stands
 // still, moves on a millisecond a tick, or goes back a millisecond a tick (an eviction onto a host
 // whose clock is behind). Each tick may be cut at a commit and replayed, or its count fail once and
-// be tried again. Every enqueue has a key of its own, and every telling of one enqueue has its key.
+// be tried again, the PR's head moving between the count and its retry (a push, or a listing that
+// lagged behind one catching up). Every enqueue has a key of its own, and every telling of one
+// enqueue has its key.
 import { expect } from "@effect/vitest";
 import { BillingUnavailable, type QueuedKey } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
@@ -13,6 +15,8 @@ import { Run } from "./Run.ts";
 export type Shape = "alone" | "stack";
 export type Heads = "one" | "each";
 export type Clock = "still" | "forward" | "back";
+/** What moves between a count that failed and its retry. */
+export type Between = "nothing" | "push" | "laggingHead";
 export type Fault =
   | { readonly kind: "none" }
   | { readonly kind: "commit"; readonly at: number }
@@ -23,10 +27,16 @@ export type Fault =
 const ROUNDS = 3;
 const START = 1_000_000;
 
-const keyOf = (k: QueuedKey) => JSON.stringify([k.repo, k.pr, k.head, k.enqueue]);
+const keyOf = (k: QueuedKey) => JSON.stringify([k.repo, k.pr, k.enqueue]);
 
 /** One case: the enqueues it makes, each told by one key no other enqueue has. */
-export const keyCase = (shape: Shape, heads: Heads, clock: Clock, fault: Fault) => {
+export const keyCase = (
+  shape: Shape,
+  heads: Heads,
+  clock: Clock,
+  fault: Fault,
+  between: Between = "nothing",
+) => {
   const layers = shape === "alone" ? [1] : [1, 2];
   const run = Run.new(
     new Fake((s) => {
@@ -48,6 +58,11 @@ export const keyCase = (shape: Shape, heads: Heads, clock: Clock, fault: Fault) 
         // A count fails the first time its key is told, and is told again with the step.
         if (fault.kind === "count" && !failed.has(k)) {
           failed.add(k);
+          const s = run.gh.state;
+          const at = layers.at(-1) ?? 1;
+          if (between === "laggingHead") s.lagReads = 2;
+          if (between !== "nothing") s.push(at as never, `pr-${at}-moved${failed.size}`);
+          if (between === "laggingHead") s.lagReads = 0;
           return Effect.fail(new BillingUnavailable({ reason: "count is down" }));
         }
         return Effect.void;
@@ -80,8 +95,8 @@ export const keyCase = (shape: Shape, heads: Heads, clock: Clock, fault: Fault) 
       }
       const enqueues = (yield* run.kinds(1)).filter((k) => k === "enqueued").length;
       expect(enqueues, "each round queued it").toBe(ROUNDS);
-      // The first enqueue's key names none before it.
-      expect(told[0], "the first key").toContain('"after none"');
+      // The first enqueue's key is the first reserved.
+      expect(told[0], "the first key").toContain('"enqueue 1"');
       // One key per enqueue: told as often as its step was, never another enqueue's.
       expect(new Set(told).size, `the keys told: ${told.join(" ")}`).toBe(enqueues);
     }),
@@ -96,14 +111,19 @@ export const CASES: ReadonlyArray<readonly [string, () => ReturnType<typeof keyC
   (["one", "each"] as const).flatMap((heads) =>
     (["still", "forward", "back"] as const).flatMap((clock) =>
       [
-        { kind: "none" } as Fault,
-        { kind: "count" } as Fault,
-        ...Array.from({ length: 12 }, (_, i) => ({ kind: "commit", at: i + 1 }) as Fault),
+        [{ kind: "none" } as Fault, "nothing"] as const,
+        ...(["nothing", "push", "laggingHead"] as const).map(
+          (between) => [{ kind: "count" } as Fault, between] as const,
+        ),
+        ...Array.from(
+          { length: 12 },
+          (_, i) => [{ kind: "commit", at: i + 1 } as Fault, "nothing"] as const,
+        ),
       ].map(
-        (fault) =>
+        ([fault, between]) =>
           [
-            `${shape}, ${heads === "one" ? "one head" : "a new head each time"}, the clock ${clock}, ${fault.kind === "commit" ? `cut at commit ${fault.at}` : fault.kind === "count" ? "its count failing once" : "nothing cut"}`,
-            () => keyCase(shape, heads, clock, fault),
+            `${shape}, ${heads === "one" ? "one head" : "a new head each time"}, the clock ${clock}, ${fault.kind === "commit" ? `cut at commit ${fault.at}` : fault.kind === "count" ? `its count failing once${between === "nothing" ? "" : between === "push" ? ", a push before its retry" : ", a lagging head catching up before its retry"}` : "nothing cut"}`,
+            () => keyCase(shape, heads, clock, fault, between),
           ] as const,
       ),
     ),

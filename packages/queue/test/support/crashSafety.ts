@@ -675,6 +675,42 @@ export const scenarios: ReadonlyArray<Scenario> = [
       }),
   },
   {
+    // A queued fork ejected for its block by a tick's sync while another PR's job runs, whose own
+    // sync reads the lane between ticks.
+    name: "aQueuedForkBlockedWhileAJobRunsIsEjected",
+    make: () => {
+      const pending = () => new Map([["ci", "Pending" as const]]);
+      const run = forkRun((s) => {
+        s.addPr(1);
+        s.checksOn.set("pr-1-v0", pending());
+        s.checksOn.set("pr-1-r1", pending());
+        s.addForkPr(2);
+        s.pr(2).headRepository = Option.some({
+          nameWithOwner: "org/r",
+          owner: { kind: "Organization" },
+        });
+        s.checksOn.set("pr-2-v0", pending());
+      });
+      run.withForksLabeled();
+      // Behind its trunk, as a push to the trunk's webhook tells.
+      run.at(35_000, (s) => {
+        s.behind.push("pr-2-v0");
+        return run.webhook();
+      });
+      run.at(5 * MIN, (s) => {
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(2)).toEqual([FAILED]);
+        expect((yield* run.exits()).filter(([n]) => n === 2).map(([, o]) => o)).toEqual([
+          "ejected",
+        ]);
+      }),
+  },
+  {
     name: "aWaitingForkPushedToIsDroppedInTheSync",
     make: () => {
       const run = forkRun((s) => {

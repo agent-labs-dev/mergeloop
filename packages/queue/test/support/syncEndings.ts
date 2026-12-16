@@ -6,8 +6,12 @@
 // Each case is a crash-safety scenario (`crashSafety.ts`) cut once: an eviction before or after a
 // GitHub call, an eviction at a commit, or a GitHub call that fails. At the first call after the
 // cut a person acts on the ending's PRs, or does not: takes the trigger off, puts it back with the
-// failed label still on or taken off, pushes a new head, or closes the PR. Then the repo runs
-// until it is quiet, and its records are checked:
+// failed label still on or taken off, pushes a new head, or closes the PR. From the ending's first
+// label write on, the reads after the cut may lag, each way on its own: the next two snapshots,
+// and the next four reads of each PR, current, one of the ending's label writes behind, or behind
+// all of them. The next actor is the replayed step, a tick, or another PR's job step, whose sync
+// reads the queue without writing a label. Then the repo runs until it is quiet, and its records
+// are checked:
 // - per enqueue of a PR, at most one ending, and one comment saying it, of its own reason; no
 //   comment that the label was removed unless the person removed it;
 // - a PR whose last record is the ending, and that no person relabelled, shows the ending's labels;
@@ -16,7 +20,7 @@ import { expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import { type Played, play, scenarios } from "./crashSafety.ts";
-import { FAILED, TRIGGER } from "./FakeGitHub.ts";
+import { FAILED, type Pr, TRIGGER } from "./FakeGitHub.ts";
 import type { Run } from "./Run.ts";
 
 /** An ending a scenario makes: its PRs, and how its comment begins. */
@@ -75,6 +79,12 @@ export const MAKINGS: ReadonlyArray<Making> = [
     job: true,
   },
   {
+    scenario: "aQueuedForkBlockedWhileAJobRunsIsEjected",
+    prs: [2],
+    said: "Ejected:",
+    ejects: true,
+  },
+  {
     scenario: "aFailedRequiredCheckEjects",
     prs: [1],
     said: "Ejected:",
@@ -96,10 +106,35 @@ export const MAKINGS: ReadonlyArray<Making> = [
  * came off, the replay reads the drop as a person's removal and says so (`pushedReadAsCancelled`
  * in `crashSafety.ts`).
  */
-export const mainsOwn = (m: Making, what: string, a: Act): boolean =>
-  m.scenario === "aForkPrPushedToWhileQueuedIsDropped" &&
-  (what === "an eviction after a call" || what === "an eviction at a commit") &&
-  (a === "none" || a === "push");
+export const mainsOwn = (
+  m: Making,
+  what: string,
+  a: Act,
+  lag: { readonly snapshot: Lag; readonly pull: Lag },
+): boolean =>
+  (m.scenario === "aForkPrPushedToWhileQueuedIsDropped" &&
+    (what === "an eviction after a call" || what === "an eviction at a commit") &&
+    (a === "none" || a === "push")) ||
+  jobsLaggingReplay(m, a, lag);
+
+/**
+ * Main's own on the job path, kept failing as the control: a job's replay of a stack's `ejecting`
+ * judges from its own read of each PR, and the tick's sync from the snapshot. A read behind the
+ * ejection's trigger removal queues the stack again, and the next read takes the queue's own
+ * removal for a person's (`the label was removed`). A person who took the trigger off, or closed
+ * the PRs with the PR read current, leaves nothing for it to misread; a job's ejection of one PR
+ * passes every lag.
+ */
+const jobsLaggingReplay = (
+  m: Making,
+  a: Act,
+  lag: { readonly snapshot: Lag; readonly pull: Lag },
+): boolean =>
+  m.job === true &&
+  m.scenario === "aStackWhoseChecksFailIsEjectedWhole" &&
+  (lag.snapshot !== "current" || lag.pull !== "current") &&
+  a !== "untrigger" &&
+  !(a === "close" && lag.pull === "current");
 
 export type Act = "none" | "untrigger" | "retrigger" | "retriggerClean" | "push" | "close";
 export const ACTS: ReadonlyArray<Act> = [
@@ -142,22 +177,55 @@ const act = (run: Run, m: Making, a: Act) => {
   }
 };
 
-/** The scenario's whole run: how many calls and commits a cut can fall at. */
+/**
+ * Where in the scenario's whole run a cut can fall about its ending: the calls from ten before its
+ * first label write to ten after its last, and the commits made meanwhile.
+ */
 export const sizes = (m: Making) =>
   Effect.gen(function* () {
     const scenario = scenarios.find((s) => s.name === m.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${m.scenario}`);
-    const whole = yield* play(scenario);
-    return { calls: whole.run.calls, commits: whole.run.commits };
+    const writes: Array<readonly [number, number]> = [];
+    const whole = yield* play(scenario, (run) => {
+      const before = run.onCall;
+      run.onCall = (n, name, args) =>
+        Effect.gen(function* () {
+          if (before !== undefined) yield* before(n, name, args);
+          const label = name === "addLabel" || name === "removeLabel";
+          if (label && m.prs.includes(args[1] as number)) writes.push([n, run.commits]);
+        });
+    });
+    const first = writes[0] ?? [1, 0];
+    const last = writes.at(-1) ?? [whole.run.calls, whole.run.commits];
+    return {
+      calls: [Math.max(1, first[0] - 10), Math.min(whole.run.calls, last[0] + 10)] as const,
+      commits: [Math.max(1, first[1] - 2), Math.min(whole.run.commits, last[1] + 6)] as const,
+      // Before its first label write, no read can be behind one.
+      firstWrite: first,
+      // The commit of its records: from it on, no replay is left to judge.
+      recorded: last[1] + 1,
+    };
   });
 
+/** How far behind the ending's own label writes a read of GitHub is, after the cut. */
+export type Lag = "current" | "oneWriteBehind" | "allWritesBehind";
+export const LAGS: ReadonlyArray<Lag> = ["current", "oneWriteBehind", "allWritesBehind"];
+
 /** One case: the scenario cut at `cut`, a person doing `a` before the next step, then checked. */
-export const endingCase = (m: Making, cut: Cut, a: Act) =>
+export const endingCase = (
+  m: Making,
+  cut: Cut,
+  a: Act,
+  lag: { readonly snapshot: Lag; readonly pull: Lag } = { snapshot: "current", pull: "current" },
+  recorded = Number.POSITIVE_INFINITY,
+) =>
   Effect.gen(function* () {
     const scenario = scenarios.find((s) => s.name === m.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${m.scenario}`);
     let acted = false;
     let failedAt = -1;
+    // The ending's PRs as they were before each of its label writes, by the write's call.
+    const history: Array<readonly [number, ReadonlyArray<Pr>]> = [];
     const played = yield* play(scenario, (run) => {
       if (cut.kind === "evict") run.fault = { at: cut.at, when: cut.when };
       if (cut.kind === "commit") run.commitFault = cut.at;
@@ -165,14 +233,36 @@ export const endingCase = (m: Making, cut: Cut, a: Act) =>
       run.onCall = (n, name, args) =>
         Effect.gen(function* () {
           if (before !== undefined) yield* before(n, name, args);
+          const s = run.gh.state;
+          const label = name === "addLabel" || name === "removeLabel";
+          if (label && m.prs.includes(args[1] as number) && !acted) {
+            history.push([n, m.prs.map((p) => ({ ...s.pr(p), labels: [...s.pr(p).labels] }))]);
+          }
           if (cut.kind === "fail" && n === cut.at) {
-            run.gh.state.failNext.push(name);
+            s.failNext.push(name);
             failedAt = n;
             return;
           }
           const after = cut.kind === "fail" ? failedAt >= 0 && n > failedAt : run.evictions > 0;
           if (after && !acted) {
             acted = true;
+            // The writes GitHub took: each before this call, but one the cut kept from it.
+            const kept = cut.kind === "evict" && cut.when === "before" ? cut.at : -1;
+            const landed = history.filter(([k]) => k < n && k !== kept && k !== failedAt);
+            const at = (l: Lag) =>
+              l === "current" ? undefined : l === "oneWriteBehind" ? landed.at(-1) : landed[0];
+            const snap = at(lag.snapshot);
+            const pull = at(lag.pull);
+            // Behind for the replay's tick and the next: two snapshots, and their reads. An
+            // ending recorded before the cut has no replay: a read behind the queue's finished
+            // writes then is what follows any ejection, cut or not, and not this sweep's.
+            if (run.committed < recorded)
+              m.prs.forEach((p, i) => {
+                const was = snap?.[1][i];
+                if (was !== undefined) s.frozen.set(p, [was, 2, "both"]);
+                const read = pull?.[1][i];
+                if (read !== undefined) s.frozenPulls.set(p, [read, 4]);
+              });
             act(run, m, a);
           }
         });
@@ -240,3 +330,69 @@ const check = (o: Played["outcome"], m: Making, cut: Cut, a: Act) => {
     `${at}: no ending mark left`,
   ).toEqual([]);
 };
+
+/**
+ * The sweep of `part` of `parts` of the endings: each cut in its window, each person's act, each
+ * lag of the snapshot and of a PR's own read (a lag only from the ending's first label write on).
+ */
+export const sweepEndings = async (
+  part: number,
+  parts: number,
+  describe: (name: string, body: () => void) => void,
+  it: { effect: EffectTest; fails: EffectTest },
+) => {
+  const mine = MAKINGS.filter((_, i) => i % parts === part);
+  const sized = await Promise.all(
+    mine.map(
+      async (m) =>
+        [m, await Effect.runPromise(Effect.provide(sizes(m), TestClock.layer()))] as const,
+    ),
+  );
+  describe(`an ending a step began, cut, share ${part + 1} of ${parts}`, () => {
+    for (const [m, { calls, commits, firstWrite, recorded }] of sized) {
+      const range = ([from, to]: readonly [number, number], least: number) =>
+        Array.from(
+          { length: Math.max(0, to - Math.max(from, least) + 1) },
+          (_, i) => Math.max(from, least) + i,
+        );
+      for (const snapshot of LAGS) {
+        for (const pull of LAGS) {
+          const lagged = snapshot !== "current" || pull !== "current";
+          const fromCall = lagged ? firstWrite[0] : 0;
+          const fromCommit = lagged ? firstWrite[1] : 0;
+          const cuts: Record<string, Array<Cut>> = {
+            "an eviction before a call": range(calls, fromCall).map((at) => ({
+              kind: "evict" as const,
+              at,
+              when: "before" as const,
+            })),
+            "an eviction after a call": range(calls, fromCall).map((at) => ({
+              kind: "evict" as const,
+              at,
+              when: "after" as const,
+            })),
+            "an eviction at a commit": range(commits, fromCommit).map((at) => ({
+              kind: "commit" as const,
+              at,
+            })),
+            "a call that fails": range(calls, fromCall).map((at) => ({
+              kind: "fail" as const,
+              at,
+            })),
+          };
+          for (const a of ACTS) {
+            for (const [what, all] of Object.entries(cuts)) {
+              const test = mainsOwn(m, what, a, { snapshot, pull }) ? it.fails : it.effect;
+              test(`${m.job === true ? "a job's: " : ""}${m.scenario}, ${what}, the person: ${a}, the snapshot ${snapshot}, a PR's read ${pull}`, () =>
+                Effect.forEach(all, (cut) => endingCase(m, cut, a, { snapshot, pull }, recorded), {
+                  discard: true,
+                }));
+            }
+          }
+        }
+      }
+    }
+  });
+};
+
+type EffectTest = (name: string, body: () => Effect.Effect<void, unknown>) => void;

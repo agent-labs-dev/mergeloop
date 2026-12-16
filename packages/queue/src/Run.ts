@@ -14,8 +14,11 @@ export type Waiting =
    * its deadline; before, the next step starts it.
    */
   | { readonly kind: "sandbox"; readonly id: string; readonly started: boolean }
-  /** The merge saved in `lane.merging`, to ask GitHub for. */
-  | { readonly kind: "mergeAsk" }
+  /**
+   * The merge saved in `lane.merging`, to ask GitHub for; `waited`, the heads it waits at for the
+   * review's rows to commit, if it does. Any other wait forgets them.
+   */
+  | { readonly kind: "mergeAsk"; readonly waited?: string }
   /** GitHub's asynchronous merge `uuid`, asked for with `method`. */
   | {
       readonly kind: "mergeStatus";

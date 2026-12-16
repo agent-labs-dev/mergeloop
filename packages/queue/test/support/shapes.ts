@@ -257,6 +257,9 @@ const resumed = (): Array<Shape> => {
   return [
     {
       name: "resumed: a fork's drop, its labelling not its pin's",
+      // Its drop comes a tick after the screened resume: a cut at one of that tick's commits
+      // leaves the outbox's wakeup armed with nothing left to deliver (`OUTBOX_WAKEUP`).
+      gap: "outboxWakeup",
       make: () => {
         const run = Run.new(
           new Fake((s) => {

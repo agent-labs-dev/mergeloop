@@ -1,6 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { BillingUnavailable, NotPorted } from "@mergeloop/queue";
-import { StoreError } from "@mergeloop/store";
+import { BillingUnavailable, NotPorted, ReviewUnavailable } from "@mergeloop/queue";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
@@ -21,7 +20,7 @@ for (const later of ["reviewRead", "billingCount"] as const) {
         heads.some(([n]) => n === 1)
           ? Effect.fail(new NotPorted({ feature: "review", where: "this deployment" }))
           : down && later === "reviewRead"
-            ? Effect.fail(new StoreError({ message: "read review is down" }))
+            ? Effect.fail(new ReviewUnavailable({ reason: "read review is down" }))
             : Effect.succeedNone,
     };
     run.billing = {

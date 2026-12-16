@@ -70,6 +70,18 @@ interface Ended {
   readonly log: ReadonlyArray<ReadonlyArray<unknown>>;
 }
 
+/**
+ * Main's own: a cut at one commit of a sync letting more than `DEQUEUE_CHUNK` PRs go leaves the
+ * outbox's wakeup armed with nothing left to deliver (shown on main with the same shape).
+ */
+const OUTBOX_WAKEUP: Gap = {
+  window: () => true,
+  forgive: (cut) => ({
+    ...cut,
+    outcome: { ...cut.outcome, wakeups: cut.outcome.wakeups.filter((w) => w !== "outbox") },
+  }),
+};
+
 const PRIORITY = "mergeloop:priority";
 const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
 
@@ -834,7 +846,14 @@ export const scenarios: ReadonlyArray<Scenario> = [
       }),
   },
   // The generated shapes, played whole and cut as every scenario is.
-  ...generated().map(({ name, make }): Scenario => ({ name, make })),
+  ...generated().map(
+    ({ name, make, gap }): Scenario =>
+      gap === "outboxWakeup"
+        ? { name, make, gap: OUTBOX_WAKEUP }
+        : // A tick that finishes a cut ending decides nothing else: the sync's other changes come
+          // in the next, so the PRs' records interleave otherwise, each PR's own the same.
+          { name, make, lanes: true },
+  ),
 ];
 
 /**
@@ -914,6 +933,8 @@ const byPr = (o: Outcome) => {
   return {
     ...o,
     events: prs.map((n) => o.events.filter(([m]) => m === n)),
+    exits: prs.map((n) => o.exits.filter(([m]) => m === n)),
+    exitHeads: prs.map((n) => o.exitHeads.filter(([m]) => m === n)),
     comments: prs.map((n) => o.comments.filter(([m]) => m === n)),
     // Ids follow the order comments were posted in across PRs.
     statusComments: [...o.statusComments]

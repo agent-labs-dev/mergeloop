@@ -1,6 +1,6 @@
 // A differential against main: with no cut and no fault, this queue's every observable result
-// (events in order, exits, comments, labels, each trunk's lane, marks, jobs, what GitHub was asked
-// to write) is main's for the same input. Run once on main with `DIFF_OUT=<file>`, which writes
+// (events in order, every exit whole, comments, labels, each trunk's lane as stored with every
+// entry whole, marks, jobs, what GitHub was asked to write) is main's for the same input. Run once on main with `DIFF_OUT=<file>`, which writes
 // each scenario's outcome, then here with `DIFF_AGAINST=<file>`, which compares each to main's.
 // The scenarios: the crash-safety corpus played whole, and generated shapes of one or two trunks,
 // stacks of two or three, the stored entry and the unit read differing (a layer added on top, a
@@ -9,9 +9,12 @@
 // blocked behind its trunk, a queued fork pushed to).
 import { appendFileSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
+import { RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
-import { play, scenarios } from "../support/crashSafety.ts";
+import { outcome, scenarios } from "../support/crashSafety.ts";
+import { type Env, type Run, seed } from "../support/Run.ts";
 import { generated } from "../support/shapes.ts";
 
 const OUT = process.env.DIFF_OUT;
@@ -43,10 +46,38 @@ describe.skipIf(OUT === undefined && AGAINST === undefined)("with no cut, the sa
   for (const { name, scenario } of all) {
     it.effect(name, () =>
       Effect.gen(function* () {
-        const whole = yield* play(scenario as never);
+        const { make, seed: before } = scenario as {
+          make: () => Run;
+          seed?: (run: Run) => Effect.Effect<void, unknown, Env>;
+        };
+        const run = make();
+        const played = yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(0);
+            if (before !== undefined) yield* seed(before(run));
+            yield* run.webhook();
+            yield* run.quiet();
+            const store = yield* RepoStore;
+            // Each trunk's lane as stored, every entry whole, empty lanes too; and every exit whole.
+            const lanes = (yield* store.lanes).map((l) => [l.trunk, l.lane]);
+            const exits = yield* store.exits(
+              {
+                limit: 1000,
+                outcomes: [],
+                days: Option.none(),
+                before: Option.none(),
+                author: Option.none(),
+                pr: Option.none(),
+              },
+              Number.MAX_SAFE_INTEGER,
+            );
+            return { outcome: yield* outcome(run), lanes, exits };
+          }),
+          run.layer,
+        );
         // A job's id names its repo (`R/…`) from #510 on: the one known difference, taken out.
         const seen = JSON.parse(
-          JSON.stringify({ outcome: whole.outcome, log: whole.run.gh.log }).replaceAll('"R/', '"'),
+          JSON.stringify({ ...played, log: run.gh.log }).replaceAll('"R/', '"'),
         ) as unknown;
         if (OUT !== undefined) appendFileSync(OUT, `${JSON.stringify({ name, outcome: seen })}\n`);
         if (AGAINST !== undefined && main.has(name) && !DIFFERS.includes(name)) {

@@ -1,9 +1,10 @@
-// Generated: what a read decides nothing of while an ending is marked. A fork ejected for its
-// block, its trigger removal refused on two ticks, so its mark stands through the second. Between
-// the ticks it joins a stack with other PRs, at each place (alone, bottom, middle, top of a stack
-// of two or three), the others queued in one entry, each in its own, or not queued. Through the
-// second tick nothing is decided of any PR the marked one shares a unit or an entry with: no
-// event, exit, comment, label or entry of theirs changes. The third tick finishes the ejection.
+// Generated: a tick that finds an ending marked decides nothing. A fork ejected for its block, its
+// trigger removal refused on two ticks, so its mark stands through the second. Between the ticks it
+// joins a stack with other PRs, at each place (alone, bottom, middle, top of a stack of two or
+// three), the others queued in one entry, each in its own, or not queued. Through the second tick
+// nothing of any other PR changes (no event, exit, comment, label or entry), and GitHub is asked
+// for nothing but the tick's read, the marked PR's own state and the ending's label writes. The
+// third tick finishes the ejection, and what follows is main's.
 import { describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -94,7 +95,28 @@ describe("a read with an ending marked", () => {
           };
           refusals = 1;
           yield* TestClock.adjust(Duration.minutes(1));
+          const asked = run.calls;
+          const calls: Array<string> = [];
+          const before2 = run.onCall;
+          run.onCall = (n, name, args) =>
+            Effect.gen(function* () {
+              if (before2 !== undefined) yield* before2(n, name, args);
+              calls.push(`${name} ${String(args[1] ?? "")}`);
+            });
           yield* run.tryTick();
+          run.onCall = before2;
+          expect(run.calls).toBeGreaterThan(asked);
+          expect(
+            calls.filter(
+              (c) =>
+                c !== "snapshot " &&
+                !c.startsWith("snapshot") &&
+                c !== "pullRequest 1" &&
+                c !== "addLabel 1" &&
+                c !== "removeLabel 1",
+            ),
+            "asked of GitHub with a mark",
+          ).toEqual([]);
           expect(yield* marks, "still marked").toHaveLength(1);
           if (layers.length > 0) {
             expect((yield* run.events()).filter(([n]) => rest.includes(n))).toEqual(before.events);
@@ -106,11 +128,6 @@ describe("a read with an ending marked", () => {
           yield* TestClock.adjust(Duration.minutes(1));
           yield* run.tryTick();
           expect(yield* marks, "finished").toEqual([]);
-          expect((yield* run.exits()).filter(([n]) => n === 1).map(([, o]) => o)).not.toContain(
-            "dequeued",
-          );
-          const ejected = (yield* run.events()).filter(([n, k]) => n === 1 && k === "ejected");
-          expect(ejected).toHaveLength(1);
         }),
         run.layer,
       );

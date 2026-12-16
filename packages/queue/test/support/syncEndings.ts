@@ -302,15 +302,14 @@ const EXITS = [
 /**
  * A sync's ending whose mark was written: the queue's decision, recorded exactly once, as that
  * ending, for that reason, with no exit of another kind and no word of leaving, whatever any read
- * showed; and no mark left. Two acts a read can show change it, and only when the read shows them:
- * a PR closed leaves as any PR that left does (nothing of the ending, or the ending as decided if
- * the read was too far behind to show it), and a person's labelling again keeps their labels. With
- * no such act, a PR the person acted on before the ending's records shows the ending's labels.
+ * showed, and whatever the person did; and no mark left. One act a read can show changes it: a PR
+ * closed leaves as any PR that left does (or the ending is finished as decided if the read was too
+ * far behind to show it). A PR the person acted on otherwise before the ending's records shows the
+ * ending's labels: a trigger put back is the stated limit, taken off again with the ejection.
  */
 const decided = (o: Played["outcome"], m: Making, cut: Cut, a: Act, early: boolean) => {
   const at = JSON.stringify(cut);
   const isEnding = (k: string) => (m.ejects ? k === "ejected" : k === "pushed" || k === "unpinned");
-  const relabelled = a === "retrigger" || a === "retriggerClean";
   for (const n of m.prs) {
     const events = o.events.filter(([p]) => p === n).map(([, k]) => k);
     const comments = o.comments.filter(([p]) => p === n).map(([, b]) => b);
@@ -331,12 +330,12 @@ const decided = (o: Played["outcome"], m: Making, cut: Cut, a: Act, early: boole
     const from = events.slice(0, first).lastIndexOf("enqueued") + 1;
     const next = events.indexOf("enqueued", first);
     const its = events.slice(from, next < 0 ? events.length : next);
-    if (relabelled) {
-      // The person's labelling is theirs to decide afresh: what follows the decided ending is.
-      expect(
-        its.filter(isEnding).length,
-        `${at} #${n}: decided, then the person's`,
-      ).toBeLessThanOrEqual(2);
+    if (!early && (a === "retrigger" || a === "retriggerClean")) {
+      // Labelled again after the ending was recorded: a new labelling, which the queue decides
+      // afresh, as any. Only the decided ending must be there, first.
+      expect(its.filter(isEnding).length, `${at} #${n}: decided, then theirs`).toBeLessThanOrEqual(
+        2,
+      );
       continue;
     }
     expect(its.filter(isEnding), `${at} #${n}: recorded exactly once`).toEqual([events[first]]);

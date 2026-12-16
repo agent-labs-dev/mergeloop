@@ -1,14 +1,13 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Fake, TRIGGER } from "./support/FakeGitHub.ts";
+import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 // A sync's ejection of a fork cut after its trigger came off, before its records: a person puts
-// the trigger back before the replay. The replay records the ejection that was decided, once, and
-// the read shows the person's labelling after the decision, so it writes none of the ending's
-// labels: the person's trigger stays, for the next read to take as a new queueing.
-it.effect("aTriggerPutBackAfterACutEjectionIsKeptAndTheEjectionRecordedOnce", () => {
+// the trigger back before the replay. The stated limit: the replay finishes the ejection it had
+// decided, the trigger off again, recorded once, and its comment tells them to add it again.
+it.effect("aTriggerPutBackBetweenACutAndTheNextTickStillEndsAsDecided", () => {
   const run = Run.new(
     new Fake((s) => {
       s.required = ["ci"];
@@ -41,9 +40,11 @@ it.effect("aTriggerPutBackAfterACutEjectionIsKeptAndTheEjectionRecordedOnce", ()
       yield* run.tryTick();
       expect(acted).toBe(true);
       yield* run.tryTick();
-      expect(run.labels(1)).toContain(TRIGGER);
+      expect(run.labels(1)).toEqual([FAILED]); // was: the trigger kept
       expect((yield* run.events()).filter(([, k]) => k === "ejected")).toHaveLength(1); // was: none
-      expect(run.commentsOn(1).filter((c) => c.startsWith("Ejected:"))).toHaveLength(1); // was: none
+      const said = run.commentsOn(1).filter((c) => c.startsWith("Ejected:")); // was: none
+      expect(said).toHaveLength(1); // was: none
+      expect(said[0]).toContain(`add \`${TRIGGER}\` again to retry`); // new: the limit's word
       expect(run.commentsOn(1).filter((c) => c.startsWith("Left the queue"))).toEqual([]); // new
     }),
     run.layer,

@@ -11,7 +11,7 @@ describe("merge review threads regression", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
     let reads = 0;
     run.review = {
-      hold: (_, heads) =>
+      hold: (_, __, heads) =>
         Effect.succeed(
           heads.some(([, , threads]) => threads > 0)
             ? Option.some({ kind: "unresolved_threads" as const, count: 1 })

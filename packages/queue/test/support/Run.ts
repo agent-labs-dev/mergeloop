@@ -106,6 +106,8 @@ export class Run {
   > = [];
   /** The billing gate, off unless a test turns it on. */
   billing: Billing["Service"] | undefined;
+  /** The build lane's developers, off unless a test turns them on. */
+  builders: Builders["Service"] | undefined;
   /** Getting ready off the lane, off unless a test turns it on. */
   prep: Prep["Service"] | undefined;
   /** The review gate, if a test sets one: off otherwise. */
@@ -291,7 +293,7 @@ export class Run {
       this.review === undefined ? ReviewGate.off : Layer.succeed(ReviewGate, this.review),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       Flakes.off,
-      Builders.off,
+      this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),
     );
     // Fresh: a run built inside another's test shares none of its database.
     return Layer.fresh(

@@ -8,6 +8,7 @@ import { Lane, type PrNumber } from "@mergeloop/core";
 import {
   type Baseline,
   type JobRecord,
+  type LabelEffect,
   QueueStore,
   RepoStore,
   type StoreError,
@@ -48,7 +49,41 @@ type JobWrite =
   | { readonly kind: "started"; readonly id: string }
   | { readonly kind: "finish"; readonly id: string; readonly result: unknown };
 
+type LabelWrite = Extract<Op, { op: "label" }>;
+
+/** Whether `o`, a write of the step's or a stored one, is a label write of `label` on `pr`. */
+const isWrite = (o: { readonly op: string }, pr: number, label: string): boolean =>
+  o.op === "label" && (o as LabelWrite).pr === pr && (o as LabelWrite).label === label;
+
+/** The queue's stored writes of `label` on `pr`, in order. */
+const writesOf = (effects: ReadonlyArray<LabelEffect>, pr: number, label: string) =>
+  effects
+    .filter((e) => isWrite(e.op as { readonly op: string }, pr, label))
+    .sort((a, b) => a.seq - b.seq);
+
 const encodeLane = Schema.encodeSync(Lane.Lane);
+const encodeEntry = Schema.encodeSync(Lane.Entry);
+const encodeMerge = Schema.encodeSync(Lane.PendingMerge);
+
+/** The PRs of a run as stored (`Run.ts`'s `LaneRun`, encoded): its unit's layers, or its merge's. */
+export const runPrs = (run: unknown): ReadonlyArray<number> => {
+  const r = run as
+    | {
+        readonly unit?: {
+          readonly number?: number;
+          readonly layers?: ReadonlyArray<{ readonly number: number }>;
+        };
+        readonly merge?: { readonly number?: number; readonly prs?: ReadonlyArray<number> };
+      }
+    | null
+    | undefined;
+  return [
+    ...(r?.unit?.number === undefined ? [] : [r.unit.number]),
+    ...(r?.unit?.layers?.map((l) => l.number) ?? []),
+    ...(r?.merge?.number === undefined ? [] : [r.merge.number]),
+    ...(r?.merge?.prs ?? []),
+  ];
+};
 
 /** Whether two lanes are the same, as the Rust's derived `PartialEq`. */
 export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
@@ -127,6 +162,91 @@ export class Pending {
     for (const n of refused.prs) {
       this.record(n as PrNumber, "set-aside", `left as it was this time: ${refused.check}`);
     }
+  }
+
+  /** The PRs this step's read held out (`Loop.withheld`): nothing of them may commit. */
+  private readonly heldOut = new Set<number>();
+  /** This step's read held `prs` out. */
+  hold(prs: Iterable<number>): void {
+    for (const n of prs) this.heldOut.add(n);
+  }
+  /** Whether nothing of PR `n` may be decided in this step: held out by its read, or set aside. */
+  off(n: number): boolean {
+    return this.heldOut.has(n) || this.aside.has(n);
+  }
+
+  /**
+   * Nothing of a PR held out or set aside commits: no event (but a set-aside's own), exit, label
+   * write, comment, count, head, failure, spend, wait, merge, job, entry or run of it changes.
+   * Any otherwise sets those PRs aside, as a check of the commit does (`SetAside`): the step that
+   * decided them too early is refused.
+   */
+  private untouched(): Effect.Effect<void, StoreError | SetAside, RepoStore | QueueStore> {
+    const self = this;
+    return Effect.gen(function* () {
+      const off = (n: number | undefined) => n !== undefined && self.off(n);
+      const touched = new Set<number>();
+      const mark = (n: number | undefined) => {
+        if (n !== undefined && off(n)) touched.add(n);
+      };
+      for (const l of self.log) {
+        if (l.kind === "event" && l.event === "set-aside" && self.aside.has(l.pr)) continue;
+        mark(l.pr);
+      }
+      for (const op of self.ops) {
+        mark(op.pr);
+        mark((op as { readonly layer?: number }).layer);
+      }
+      for (const [pr] of self.labelHeads) mark(pr);
+      // An entry's error time runs while it is held out (`Loop.failingFor`): a note is no
+      // decision about it; clearing it is one.
+      for (const [, pr, on] of self.failing) if (!on) mark(pr);
+      for (const [pr] of self.spends) mark(pr);
+      for (const [pr] of self.merges) mark(pr);
+      for (const w of self.waits) if (w.kind !== "keep") mark(w.pr);
+      for (const j of self.jobs) if (j.kind === "add") mark(j.job.pr);
+      if (self.heldOut.size + self.aside.size > 0) {
+        const store = yield* RepoStore;
+        const q = yield* QueueStore;
+        const entryOf = (lane: Lane.Lane | null, n: number) =>
+          JSON.stringify(
+            Option.map(
+              Option.fromUndefinedOr(
+                lane?.entries.find((e) => e.number === n || Lane.prs(e).includes(n)),
+              ),
+              (e) => encodeEntry(e),
+            ),
+          );
+        for (const [trunk, lane] of self.lanes) {
+          const before = yield* store.loadLane(trunk);
+          for (const n of [...self.heldOut, ...self.aside]) {
+            if (off(n) && entryOf(before, n) !== entryOf(lane, n)) touched.add(n);
+          }
+          const merging = (l: Lane.Lane | null) =>
+            JSON.stringify(
+              Option.getOrUndefined(Option.map(l?.merging ?? Option.none(), encodeMerge)),
+            );
+          if (merging(before) !== merging(lane)) {
+            for (const l of [before, lane]) {
+              for (const m of Option.toArray(l?.merging ?? Option.none())) {
+                for (const n of [m.number, ...m.prs]) mark(n);
+              }
+            }
+          }
+        }
+        for (const [trunk, run] of self.runs) {
+          const stored = Option.getOrUndefined(yield* q.run(trunk));
+          if (JSON.stringify(stored) === JSON.stringify(run)) continue;
+          for (const n of [...runPrs(stored), ...runPrs(run)]) mark(n);
+        }
+      }
+      if (touched.size > 0) {
+        return yield* new SetAside({
+          prs: [...touched],
+          check: "a decision about a PR this step held out",
+        });
+      }
+    });
   }
 
   // Reads, through what the step wrote.
@@ -358,6 +478,7 @@ export class Pending {
     for (const x of other.ops) this.ops.push(x);
     for (const [op, after] of other.baselines) this.baselines.set(op, after);
     for (const n of other.unsettled) this.unsettled.add(n);
+    for (const n of other.heldOut) this.heldOut.add(n);
     for (const x of other.merges) this.merges.push(x);
     for (const x of other.waits) this.waits.push(x);
     this.limit = Math.max(this.limit, other.limit);
@@ -449,6 +570,36 @@ export class Pending {
   }
 
   /**
+   * Where the step takes label `op.label` off PR `op.pr`, the queue's own writes putting it on that
+   * are not made yet go too, the step's earlier ones and the stored ones: one on its way never lands
+   * after the step took it off, as on main, where it was on already and came off.
+   */
+  private retireBehind(
+    op: LabelWrite,
+    effects: ReadonlyArray<LabelEffect>,
+  ): Effect.Effect<void, StoreError, QueueStore> {
+    const self = this;
+    return Effect.gen(function* () {
+      const at = self.ops.indexOf(op);
+      for (let i = at - 1; i >= 0; i--) {
+        const o = self.ops[i] as { readonly op: string };
+        if (isWrite(o, op.pr, op.label) && (o as LabelWrite).change === "add")
+          self.ops.splice(i, 1);
+      }
+      const unmade = writesOf(effects, op.pr, op.label).filter(
+        (e) =>
+          (e.op as LabelWrite).change === "add" &&
+          Option.isNone(e.delivered) &&
+          Option.isNone(e.settled),
+      );
+      yield* (yield* QueueStore).settle(
+        unmade.map((e) => e.seq),
+        self.now,
+      );
+    });
+  }
+
+  /**
    * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
    * `consumed`, then tells analytics.
    */
@@ -462,6 +613,7 @@ export class Pending {
       const analytics = yield* Analytics;
       yield* store.transaction(
         Effect.gen(function* () {
+          yield* self.untouched();
           const unchanged = yield* Option.match(self.consumeAt, {
             onNone: () => Effect.succeed(true),
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
@@ -471,6 +623,19 @@ export class Pending {
           // exit of the step names the enqueue it ends.
           let i = 0;
           for (const l of self.log) {
+            // A standing condition is said once: a `set-aside` that says what the PR's last one
+            // said is not said again, tick after tick.
+            if (l.kind === "event") {
+              const key = `set-aside:${l.pr}`;
+              const said = yield* store.meta(key);
+              if (l.event === "set-aside") {
+                if (Option.contains(said, l.message)) continue;
+                yield* store.setMeta(key, l.message);
+              } else if (Option.exists(said, (m) => m !== "")) {
+                // Anything else said of it ends the condition: said again if it comes back.
+                yield* store.setMeta(key, "");
+              }
+            }
             if (l.kind === "event") {
               yield* store.record(l.pr, l.event, l.message, self.now, `${self.key}:${i++}`);
             } else {
@@ -526,6 +691,11 @@ export class Pending {
               onNone: () => store.clearLabelHead(pr, label),
               onSome: ([sha, at]) => store.setLabelHead(pr, label, sha, Option.getOrUndefined(at)),
             });
+          }
+          // A label the step takes off retires the queue's own on its way (`retireBehind`).
+          const effects = yield* q.labelEffects;
+          for (const op of self.labelWrites) {
+            if (op.change === "remove") yield* self.retireBehind(op, effects);
           }
           // The billing counts after the GitHub writes: nothing waits on them.
           const ordered = [

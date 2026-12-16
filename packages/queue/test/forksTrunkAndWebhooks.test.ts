@@ -453,8 +453,9 @@ describe("a healthy fork is not ejected by what nobody did", () => {
     );
   });
 
-  // A timeline that keeps lagging is waited for `PIN_WAIT`, then the fork leaves, told why.
-  it.effect("aTimelineLaggingPastItsWaitDropsTheFork", () => {
+  // A timeline that lags behind what the queue read of it is no read: past `PIN_WAIT`, nothing is
+  // decided of the fork on it, its pin neither standing nor gone, and nothing merges.
+  it.effect("aTimelineLaggingBehindWhatTheQueueReadDecidesNothingOfTheFork", () => {
     const run = webhooks(
       Run.new(
         new Fake((s) => {
@@ -469,14 +470,9 @@ describe("a healthy fork is not ejected by what nobody did", () => {
         yield* TestClock.adjust(10 * SEC);
         yield* run.labeled(1, "pr-1-v0", TRIGGER, 0);
         yield* run.alarms(() => run.rebase.rebases === 1, 200);
-        run.gh.state.laggingTimelines.set(1, [[], 10_000]);
+        run.gh.state.laggingTimelines.set(1, [[], 1_000_000]);
         yield* until(run, 10 * SEC + PIN_WAIT + 2 * MIN);
-        expect(yield* run.kinds(1)).toContain("unpinned");
-        // Its label write, and the comment behind it, wait for a read that does not lag behind
-        // one the queue made: they go once the timeline catches up.
-        run.gh.state.laggingTimelines.delete(1);
-        yield* until(run, 10 * SEC + PIN_WAIT + 30 * MIN);
-        expect(run.lastComment()).toContain("GitHub has not yet shown the labelling");
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published"]);
         expect(run.merged()).toEqual([]);
       }),
     );

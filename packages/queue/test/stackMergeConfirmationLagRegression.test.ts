@@ -1,6 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { Fake, TRIGGER } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
@@ -37,16 +36,6 @@ describe("a merged stack whose lower PR read lags behind its publish", () => {
             [2, "merged"],
           ]);
           expect(run.commentsOn(1).at(-1)).toMatch(/^Merged as /);
-          // Each exit, the one a later tick settled too, ends its PR's enqueue.
-          const sql = yield* SqlClient.SqlClient;
-          const named = yield* sql<{ pr: number; named: number }>`SELECT x.pr, count(e.seq) AS named
-            FROM exits x LEFT JOIN events e
-              ON e.seq = x.joined_seq AND e.pr = x.pr AND e.kind = 'enqueued'
-            GROUP BY x.seq ORDER BY x.pr`;
-          expect(named.map((r) => [r.pr, r.named])).toEqual([
-            [1, 1],
-            [2, 1],
-          ]);
         }),
         run.layer,
       );

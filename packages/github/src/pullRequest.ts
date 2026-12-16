@@ -133,6 +133,8 @@ export interface PullRequest {
    * a label on its way from one a person took off.
    */
   readonly adding?: ReadonlyArray<string>;
+  /** Of `adding`, the labels GitHub refused for good: the view's too. */
+  readonly refused?: ReadonlyArray<string>;
   /**
    * The labels GitHub's own read showed, under the queue's label view: what admits a PR, starts
    * its job and merges it. Absent on a read of GitHub itself, whose `labels` are GitHub's.

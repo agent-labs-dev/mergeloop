@@ -223,9 +223,12 @@ export const shown = (
   const own = effects.filter((e) => e.pr === pr.number);
   const settled = read === undefined ? nothing : settles(own, read, pr.labels);
   const last = new Map<string, LabelOp["change"]>();
+  const refused = new Set<string>();
   for (const e of own) {
     if (Option.isSome(e.settled) || settled.seqs.includes(e.seq)) continue;
     last.set(opOf(e).label, opOf(e).change);
+    if (e.refused) refused.add(opOf(e).label);
+    else refused.delete(opOf(e).label);
   }
   const off = [...last].filter(([, change]) => change === "remove").map(([l]) => l);
   const adding = [...last]
@@ -233,7 +236,14 @@ export const shown = (
     .map(([l]) => l);
   if (off.every((l) => !pr.labels.includes(l)) && adding.length === 0) return [pr, settled];
   const view = { ...pr, labels: pr.labels.filter((l) => !off.includes(l)) };
-  return [adding.length === 0 ? view : { ...view, adding }, settled];
+  // Of the labels on their way, those GitHub refused for good: they will not come by themselves.
+  const stuck = adding.filter((l) => refused.has(l));
+  return [
+    adding.length === 0
+      ? view
+      : { ...view, adding, ...(stuck.length === 0 ? {} : { refused: stuck }) },
+    settled,
+  ];
 };
 
 /** How the view shows a PR over GitHub's read of it, and what the read settles: `shown`. */
@@ -296,9 +306,9 @@ const shownSnapshot = (
  * where the PR's label history stands (`reads`, kept by the store too).
  *
  * Every read of a PR's label history goes through `fresh`, against the count the queue stored for
- * the PR. One that is not fresh counts nothing and settles nothing: a label write of its PR stands
- * on the count the queue kept, or is not decided (`Pending.commit`). In a snapshot, such a PR is
- * named in `unread`, and nothing is decided of it this time.
+ * the PR. One that is not fresh counts nothing and settles nothing, and is no read: in a snapshot,
+ * its PR is named in `unread`; read on its own, it fails, naming the PR. Either way nothing is
+ * decided of the PR this time (`Loop.withheld`).
  *
  * What a read settles, and the counts it saw, commit in a transaction of their own: what GitHub
  * shows is true whatever the step then does. A store that fails the view fails the read, as
@@ -386,10 +396,15 @@ export const asDecided = (
             const kept = (yield* stored([number])).get(number);
             if (kept !== undefined) reads.saw(number, kept);
             const read = fresh(pr, kept ?? 0);
+            // A read the queue cannot use is no read: it fails, naming the PR (`ofPr`), so a
+            // step decides nothing of the PR on it.
+            if (read === undefined) {
+              return yield* new GitHubFailed({
+                reason: `#${number}'s label history is behind what the queue read of it, or does not add up`,
+              });
+            }
             const [view, settled] = show(pr, all, read);
-            yield* record(read === undefined ? new Map() : new Map([[number, read.count]]), [
-              settled,
-            ]);
+            yield* record(new Map([[number, read.count]]), [settled]);
             return view;
           }),
         ),

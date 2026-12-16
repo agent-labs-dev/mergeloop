@@ -260,6 +260,8 @@ describe("a stack's edge cases", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.webhook();
         yield* run.quiet();
         expect(yield* exits(run)).toEqual([
@@ -277,7 +279,10 @@ describe("a stack's edge cases", () => {
         run.gh.state.checksOn.set("pr-1-v2", new Map([["ci", "Passed"]]));
         yield* TestClock.adjust(MIN);
         yield* run.tick();
-        // It joins once GitHub shows the trigger the re-queue put on: the next tick.
+        // It joins once GitHub shows the trigger the re-queue put on: the next tick; and its
+        // stack starts once GitHub shows the trigger on its other layer too: the one after.
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2]);
@@ -325,6 +330,8 @@ describe("a stack's edge cases", () => {
       Effect.gen(function* () {
         // Cut short while merging (neither merged yet by fake)
         run.gh.state.mergeHangs = Option.some("pending");
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         expect(yield* run.tick()).toBe("cut");
         // Drop the in-flight run to simulate restart reaching `resumeMerge`, with #1 merged and #2 open!
         const q = yield* QueueStore;
@@ -359,6 +366,8 @@ describe("a stack's edge cases", () => {
       run,
       Effect.gen(function* () {
         run.gh.state.mergeHangs = Option.some("pending");
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         expect(yield* run.tick()).toBe("cut");
         const q = yield* QueueStore;
         yield* seed(q.deleteRun("main"));
@@ -408,6 +417,8 @@ describe("a stack's edge cases", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.drain();
         // TS's finish re-read saw #1 MERGED -> `case "left"` instead of ejecting merged #1!
         expect(yield* exits(run)).toEqual([
@@ -429,6 +440,8 @@ describe("a stack's edge cases", () => {
       run,
       Effect.gen(function* () {
         run.gh.state.mergeHangs = Option.some("pending");
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         expect(yield* run.tick()).toBe("cut");
         const q = yield* QueueStore;
         yield* seed(q.deleteRun("main"));
@@ -455,6 +468,8 @@ describe("a stack's edge cases", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2, 3]);
         for (const n of [1, 2, 3]) expect(run.labels(n)).toEqual([]);

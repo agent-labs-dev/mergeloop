@@ -61,8 +61,8 @@ describe("a stack as one unit", () => {
     );
   });
 
-  // Rule 2: a stack whose layer's label GitHub refuses once is queued as decided, the label made
-  // again, and holds nothing else.
+  // Rule 2: a stack whose layer's label GitHub refuses once waits for it, the label made again,
+  // and holds nothing else.
   it.effect("aStackWhoseLabelGitHubRefusesOnceIsQueuedAsDecidedAndHoldsNoOther", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -74,12 +74,11 @@ describe("a stack as one unit", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The stack waits for GitHub to show the label on its layer, made again; #3, behind it,
+        // is not held meanwhile.
         yield* run.tick();
-        // Queued as decided, the stack is first in its place.
-        expect(run.merged()).toEqual([1, 2]);
-        yield* TestClock.adjust(MIN);
         yield* run.tick();
-        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(run.merged()).toEqual([3, 1, 2]);
       }),
     );
   });
@@ -431,6 +430,8 @@ describe("a stack as one unit", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         expect(yield* run.exits()).toEqual([
           [1, "merged", "PR 1"],
@@ -446,6 +447,8 @@ describe("a stack as one unit", () => {
     return against(
       run,
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2]);
         // A layer stacked on the merged ones, labeled; the stack's list lags behind the merge.

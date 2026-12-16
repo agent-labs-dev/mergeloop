@@ -160,10 +160,11 @@ describe("a read through the view", () => {
         expect(fresh).toBe(2);
         // Lagging by one event, then by all.
         const [first] = run.gh.state.pr(pr(1)).labelEvents;
+        // A read behind the queue's is no read: it fails, and the baseline stays.
         run.gh.state.laggingTimelines.set(pr(1), [first === undefined ? [] : [first], 1]);
-        yield* gh.pullRequest(REPO, pr(1));
+        expect(yield* Effect.flip(gh.pullRequest(REPO, pr(1)))).toMatchObject({ of: 1 });
         run.gh.state.laggingTimelines.set(pr(1), [[], 1]);
-        yield* gh.pullRequest(REPO, pr(1));
+        expect(yield* Effect.flip(gh.pullRequest(REPO, pr(1)))).toMatchObject({ of: 1 });
         expect(reads.baseline(pr(1))).toBe(fresh);
       }),
       run.layer,
@@ -185,7 +186,8 @@ describe("a read through the view", () => {
             const fresh = new Reads();
             const gh = yield* asDecided(run.gh.service(), fresh);
             run.gh.state.laggingTimelines.set(pr(1), [[], 1]);
-            yield* gh.pullRequest(REPO, pr(1));
+            // Behind the stored count, the read fails; the count stored is still what it learns.
+            yield* Effect.ignore(gh.pullRequest(REPO, pr(1)));
             expect(fresh.baseline(pr(1))).toBe(Math.max(...counts.slice(0, counts.indexOf(c) + 1)));
           }
         }),

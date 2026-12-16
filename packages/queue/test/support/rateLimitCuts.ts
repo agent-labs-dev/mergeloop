@@ -1,6 +1,6 @@
 // GitHub's rate limit met by a tick: the tick committed, then wrote the limit apart, and an
 // eviction between them lost it. Each test cuts `RATE_CHUNK` of the scenario's commits, one at a
-// time, those `pick` takes: the normal run every fifth, the sweeps every one.
+// time, those `pick` takes: the normal run every tenth, the sweeps every one.
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

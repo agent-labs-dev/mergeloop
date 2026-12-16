@@ -5,7 +5,7 @@
 // commit is said in its events each time; once the fault is gone, the PR goes on.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber } from "@mergeloop/core";
-import { RepoStore } from "@mergeloop/store";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { Fake, type State, TRIGGER } from "./support/FakeGitHub.ts";
@@ -198,9 +198,10 @@ describe("a fault about one PR", () => {
           expect((yield* run.kinds(BAD)).filter((k) => k !== "set-aside" && k !== "held")).toEqual(
             fault.when !== "joining" ? ["enqueued"] : [],
           );
+          // Said once while it stands, not each time (a standing condition), and said it is.
           if (fault.said) {
             const after = (yield* run.kinds(BAD)).filter((k) => k === "set-aside").length;
-            expect(after).toBeGreaterThan(before);
+            expect(after).toBeGreaterThanOrEqual(Math.max(before, 1));
           }
           // The fault gone, it goes on: it merges, or leaves as its trigger is off.
           fault.off(run);
@@ -241,10 +242,10 @@ describe("a read that two units hold a PR in", () => {
 });
 
 describe("a running PR whose ending a check refuses", () => {
-  // Its job fails its checks; the exit of its ejection is lost (a defect). The lane step is done
-  // again without it: the run stays as it was, said in its events, and no step fails; once the
-  // defect is gone, it is ejected.
-  it.effect("staysRunningAndTheStepComesAgain", () => {
+  // Its job fails its checks; the exit of its ejection is lost (a defect). The lane step fails,
+  // loudly, and counts on main's clock: its run stays, and no step goes on without its PR; once
+  // the defect is gone, it is ejected.
+  it.effect("failsTheLaneStepOnMainsClock", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));
@@ -257,9 +258,14 @@ describe("a running PR whose ending a check refuses", () => {
       Effect.gen(function* () {
         run.defect.exits = (n) => (n === 1 ? 0 : 1);
         yield* run.webhook();
-        let n = 0;
-        yield* run.alarms(() => n++ >= 40, 50);
-        expect(yield* run.kinds(pr(1))).toContain("set-aside");
+        yield* run.alarms(
+          Effect.map(
+            Effect.flatMap(QueueStore, (q) => q.failingSince("main", pr(1))),
+            Option.isSome,
+          ),
+          50,
+        );
+        expect(yield* run.kinds(pr(1))).not.toContain("set-aside");
         expect(yield* run.kinds(pr(1))).not.toContain("ejected");
         expect(yield* inLanes(1)).toBe(true);
         run.defect.exits = undefined;

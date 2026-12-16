@@ -1644,6 +1644,8 @@ describe("loop_tests", () => {
     () => Run.new(new Fake((s) => s.addStack(10, [1, 2], [2]))),
     (run) =>
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* cutShortWhileMerging(run, "merged");
         yield* run.tick();
         for (const n of [1, 2]) {
@@ -1659,6 +1661,8 @@ describe("loop_tests", () => {
     () => Run.new(new Fake((s) => s.addStack(10, [1, 2, 3], [2]))),
     (run) =>
       Effect.gen(function* () {
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         expect(yield* run.tick()).toBe("job");
         expect(run.merged()).toEqual([1, 2, 3]);
         expect(run.gh.state.merges).toBe(1);
@@ -1707,6 +1711,8 @@ describe("loop_tests", () => {
         // Layer 1's checks, then layer 2's, when its author pushes to layer 1.
         run.gh.andThen(() => {});
         run.gh.andThen((s) => s.push(1, "pr-1-v1"));
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         expect(run.rebase.rebases).toBe(2);
         expect(run.merged()).toEqual([1, 2]);
@@ -1737,10 +1743,15 @@ describe("loop_tests", () => {
           s.stacks.get(10)?.push(3);
           s.checksOn.delete("pr-2-r1");
         });
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         expect(run.merged()).toEqual([]);
         expect((yield* run.kinds(1)).at(-1)).toBe("restarted");
         expect(yield* run.lane()).toEqual([[10, "Waiting"]]);
+        yield* TestClock.adjust(MIN);
+        yield* run.tick();
+        // It starts again once GitHub shows the label the queue put on the new layer.
         yield* TestClock.adjust(MIN);
         yield* run.tick();
         expect(run.merged()).toEqual([1, 2, 3]);
@@ -1798,6 +1809,8 @@ describe("loop_tests", () => {
             }),
           );
         }
+        // The queue labels the stack's other layers; it starts once GitHub shows them.
+        yield* run.tick();
         yield* run.tick();
         const elapsed = (yield* now) - start;
         expect(elapsed).toBeGreaterThanOrEqual(handover + CHECKS_MISSING_FOR);

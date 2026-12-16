@@ -117,13 +117,16 @@ describe("a PR whose read does not add up", () => {
     );
   });
 
-  it.effect("countsNothingOfItsOwnRead", () => {
+  it.effect("failsItsOwnReadNamingThePrAndCountsNothing", () => {
     const run = Run.new(new Fake((s) => s.addPr(pr(1))));
     return Effect.provide(
       Effect.gen(function* () {
         const reads = new Reads();
         const gh = yield* asDecided(miscounting(run.gh.service()), reads);
-        yield* gh.pullRequest(REPO, pr(1));
+        expect(yield* Effect.flip(gh.pullRequest(REPO, pr(1)))).toMatchObject({
+          _tag: "GitHubFailed",
+          of: 1,
+        });
         expect(reads.baseline(pr(1))).toBeUndefined();
         const counted = yield* QueueStore.use((q) => q.labelReads([1]));
         expect([...counted.keys()]).toEqual([]);

@@ -1,42 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
-import { Queue } from "@mergeloop/queue";
+import { Queue, WAKE } from "@mergeloop/queue";
 import { QueueStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
-import {
-  MIN,
-  play,
-  rebaseOnly,
-  same,
-  scenarios,
-  webhookWhileWaiting,
-} from "./support/crashSafety.ts";
+import { MIN, outcome, play, rebaseOnly, same, scenarios } from "./support/crashSafety.ts";
 import { Fake } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 describe("crash safety beyond the sweep", () => {
-  // From the sweep: a stack merge GitHub landed in part, the step cut right after the merge. The
-  // replay ends it as a failed merge, the landed layer merged, not as its unit leaving.
-  it.effect("aStackMergeLandedInPartAndCutEndsAsAFailedMerge", () =>
-    Effect.gen(function* () {
-      const scenario = scenarios.find(
-        (s) => s.name === "aStackMergeThatLandedOnlyItsFirstLayerIsSeenThrough",
-      );
-      if (scenario === undefined) throw new Error("no scenario");
-      const whole = yield* play(scenario);
-      for (let at = 145; at <= 150; at++) {
-        const cut = yield* play(scenario, (run) => {
-          run.fault = { at, when: "after" };
-        });
-        expect(cut.run.evictions, `after call ${at}`).toBe(1);
-        same(scenario, cut, whole, `after call ${at}`);
-      }
-    }),
-  );
-
   it.effect("twoEvictionsInOneRunChangeNothing", () =>
     Effect.gen(function* () {
       const [scenario] = scenarios;
@@ -55,8 +29,46 @@ describe("crash safety beyond the sweep", () => {
     }),
   );
 
-  // Every fifth call here; every call in the sweeps (`sweeps/webhookWhileWaiting.test.ts`).
-  it.effect("aWebhookWhileAStepWaitsOnGitHubIsNotLost", () => webhookWhileWaiting(5));
+  it.effect("aWebhookWhileAStepWaitsOnGitHubIsNotLost", () =>
+    Effect.gen(function* () {
+      const [scenario] = scenarios;
+      if (scenario === undefined) throw new Error("no scenario");
+      const whole = yield* play(scenario);
+      let exercised = 0;
+      for (let at = 1; at <= whole.run.calls; at++) {
+        const run = scenario.make();
+        let woke = false;
+        const played = yield* Effect.provide(
+          Effect.gen(function* () {
+            const queue = yield* Queue;
+            const q = yield* QueueStore;
+            let pending = false;
+            run.onCall = (n) =>
+              n === at
+                ? Effect.gen(function* () {
+                    yield* queue.wake;
+                    pending = (yield* q.wakeups).some((w) => w.key === WAKE);
+                    woke = true;
+                  })
+                : Effect.void;
+            yield* run.drain();
+            // The wakeup it set while the step waited outlived the step's commit, and ran.
+            if (woke) expect(pending, `call ${at}`).toBe(true);
+            expect(
+              (yield* q.wakeups).some((w) => w.key === WAKE),
+              `call ${at}`,
+            ).toBe(false);
+            return yield* outcome(run);
+          }),
+          run.layer,
+        );
+        // A webhook can end a wait sooner, so the run makes fewer calls: a late one never comes.
+        if (woke) exercised += 1;
+        expect(played, `call ${at}`).toEqual(whole.outcome);
+      }
+      expect(exercised).toBeGreaterThan(whole.run.calls / 2);
+    }),
+  );
 
   it.effect("aRateLimitBetweenTheMergeIntentAndTheAskMergesNothingUnlabeled", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));

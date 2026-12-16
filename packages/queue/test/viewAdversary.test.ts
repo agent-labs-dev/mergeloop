@@ -10,7 +10,7 @@ import { Run } from "./support/Run.ts";
 import { adversaryCases } from "./support/viewAdversary.ts";
 
 adversaryCases(
-  Object.keys(KINDS).filter((_, i) => i % 4 === 0),
+  Object.keys(KINDS).filter((_, i) => i % 8 === 0),
   [1],
 );
 

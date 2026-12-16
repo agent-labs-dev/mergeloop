@@ -154,7 +154,17 @@ describe("the view's reads behind what the queue saw", () => {
                 ? Effect.map(gh.snapshot(REPO, LABELS), (s) => s.unread ?? [])
                 : Effect.as(gh.pullRequest(REPO, pr), []);
             const reads = new Reads();
-            const stale_ = yield* read(yield* asDecided(lagging, reads));
+            const staleView = yield* asDecided(lagging, reads);
+            // On its own, a read that is not fresh fails, naming the PR; in a snapshot, it is unread.
+            const stale_ =
+              site === "snapshot"
+                ? yield* read(staleView)
+                : yield* Effect.as(
+                    Effect.tap(Effect.flip(staleView.pullRequest(REPO, pr)), (e) =>
+                      Effect.sync(() => expect(e).toMatchObject({ of: pr })),
+                    ),
+                    [],
+                  );
             if (site === "snapshot") expect(stale_).toEqual([pr]);
             // The count the queue stored is what a write decided now stands on.
             expect(reads.baseline(pr)).toBe(how === "stored" ? known : undefined);

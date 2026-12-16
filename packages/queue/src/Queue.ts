@@ -46,7 +46,7 @@ import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
-import { Pending, SetAside } from "./Step.ts";
+import { Pending, runPrs, SetAside } from "./Step.ts";
 
 /** The wakeup that has the outbox delivered when a write's next try comes. */
 export const OUTBOX = "outbox";
@@ -299,6 +299,15 @@ export class Queue extends Context.Service<
               let refused: SetAside | undefined;
               while (Result.isFailure(committed) && committed.failure._tag === "SetAside") {
                 const more = committed.failure;
+                // A lane step refused for its run's own PRs fails, on main's clock (`laneFailed`):
+                // no step of the run goes on without them.
+                if (Option.isSome(lane)) {
+                  const run = yield* q.run(lane.value).pipe(Effect.mapError(failure(due.key)));
+                  if (runPrs(Option.getOrUndefined(run)).some((n) => more.prs.includes(n))) {
+                    outcome = Result.fail(more);
+                    break;
+                  }
+                }
                 if (more.prs.every((n) => refused?.prs.includes(n) === true)) break;
                 refused = SetAside.joined(refused, more);
                 [p, outcome] = yield* attempt(refused);

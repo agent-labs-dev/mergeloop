@@ -22,10 +22,10 @@
 // and the tick takes the label off the rest. The step that writes a stack's labels syncs its
 // lane from the same read, as the Rust's `read_repo` and `sync_lane` do: the tick syncs every
 // trunk, a running one's entries but the job's too. A read while a job runs writes nothing: a
-// stack that needs a write is left to the tick. So is a stack whose write GitHub refuses, and a
-// queued stack a lagging read lists with a layer seen merged. A unit left out of a read keeps its
-// entry as it was, or does not join, and every pick of a lane's entries passes it over for that
-// tick (`setAside`); nothing is stored, and the next tick decides again from what GitHub shows.
+// stack that needs a write is left to the tick. So is a queued stack a lagging read lists with a
+// layer seen merged. A unit left out of a read keeps its entry as it was, or does not join, and
+// every pick of a lane's entries passes it over for that tick (`setAside`); nothing is stored, and
+// the next tick decides again from what GitHub shows.
 //
 // A fork PR merges only at a head a maintainer labeled, or one the queue published from it, and
 // only while that labelling still stands on GitHub. How:
@@ -86,10 +86,10 @@
 // a label to `Queue.labelChanged` (`edited`: `changes.name.from` and `label.name`; `deleted`:
 // `label.name`); the table never written otherwise.
 //
-// A unit whose label write GitHub refuses in a sync is set aside for the tick, as one the read
-// left. A stack with a PR from a fork reaching a job, a job's step or a merge's screening is a
-// defect that fails the step: the sync ejects such a stack or sets it aside, and no guard acts on
-// one quietly. A running PR that becomes a stack's layer restarts.
+// A unit whose labels a sync would write is set aside for the tick, as one the read left. A stack
+// with a PR from a fork reaching a job, a job's step or a merge's screening is a defect that fails
+// the step: the sync ejects such a stack or sets it aside, and no guard acts on one quietly. A
+// running PR that becomes a stack's layer restarts.
 //
 // Not ported yet, with what the Rust does. A job that comes to one ejects its PR at once, with a
 // comment saying what MergeLoop cannot yet do, and is never run again as if GitHub had failed
@@ -158,7 +158,13 @@ import {
   type GitHubRateLimited,
   PullRequest,
 } from "@mergeloop/github";
-import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import {
+  FORK_FAILURES,
+  type LabelEffect,
+  QueueStore,
+  RepoStore,
+  type StoreError,
+} from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -247,6 +253,7 @@ export const MERGED_FOR = Duration.days(1);
 export const PIN_WAIT = Duration.minutes(5);
 /** How long a fork's pull ref may take to show the queue's push to the fork: Rust's `PULL_REF_WAIT`. */
 export const PULL_REF_WAIT = Duration.seconds(30);
+
 /** How many PRs a sync lets leave the queue, at most: each costs reads of GitHub. */
 export const DEQUEUE_CHUNK = 10;
 
@@ -373,10 +380,19 @@ const onGitHub = (pr: PullRequest.PullRequest): ReadonlyArray<string> => pr.onGi
 
 /**
  * Whether GitHub itself shows `label` on `u`, as a stack is labeled: on one layer at least. Only
- * a unit that stands so is taken in, or has its job started.
+ * a unit that stands so is taken in.
  */
 const standsOnGitHub = (u: Unit, label: string): boolean =>
   u.layers.some((pr) => onGitHub(pr).includes(label));
+
+/**
+ * The one gate of the trigger on GitHub for a job to start and for its merge: every layer carries
+ * it as GitHub itself shows it. The first layer that does not, if any.
+ */
+const unlabeledLayer = (
+  layers: ReadonlyArray<PullRequest.PullRequest>,
+  label: string,
+): PullRequest.PullRequest | undefined => layers.find((pr) => !onGitHub(pr).includes(label));
 
 /**
  * Whether `pr` carries `label` on GitHub, or a write of the queue's is putting it on (`adding`).
@@ -410,23 +426,100 @@ const unitRef = (u: Unit): UnitRef => ({
 });
 
 /**
+ * The one reader of a tick's view of a repo: every read of one PR or one stack made while the view
+ * is built goes through it, and it owns the held set. A read that fails, or that disagrees with
+ * another about a PR's stack, holds each PR it was for or names before it returns, so what its
+ * caller does with the answer cannot turn it into no news, and keeps each failure. A lane's active
+ * entry is read as main reads it (`units`). GitHub's rate limit fails the read, as it holds every
+ * call. What it holds, `readRepo` holds in the step (`Pending.hold`).
+ */
+class ViewReader {
+  readonly held: Set<number>;
+  /** Why each PR is held, the first reason found. */
+  readonly why = new Map<number, string>();
+  /** Each PR a read of which failed, with the failure. */
+  readonly failures = new Map<number, LoopError>();
+  constructor(
+    private readonly repo: RepoName,
+    private readonly snap: PullRequest.RepoSnapshot,
+    p: Pending,
+    /** The PRs of the lanes' active entries, which are read as main reads them (`readRepo`). */
+    readonly active: ReadonlySet<number>,
+  ) {
+    this.held = new Set([...(snap.unread ?? []), ...p.aside]);
+    for (const n of snap.unread ?? []) this.why.set(n, "its label history does not add up");
+  }
+  /** The failed PRs the snapshot shows: a stack's layer may be one. */
+  get failed(): ReadonlyArray<PullRequest.PullRequest> {
+    return this.snap.failed;
+  }
+  /** Holds `prs`. */
+  hold(prs: Iterable<number>, why?: string): void {
+    for (const n of prs) {
+      this.held.add(n);
+      if (why !== undefined && !this.why.has(n)) this.why.set(n, why);
+    }
+  }
+  /** Holds stack `stack` and every PR the snapshot puts in it. */
+  holdStack(stack: number): void {
+    const named = [...this.snap.labeled, ...this.snap.failed].filter(
+      (pr) => Option.isSome(pr.stack) && pr.stack.value.number === stack,
+    );
+    this.hold([stack, ...named.map((pr) => pr.number)]);
+  }
+  /** `None` when the read failed: `of` is held, with each PR the failure names. */
+  read<A, E extends { readonly _tag: string }, R>(
+    of: ReadonlyArray<number>,
+    read: Effect.Effect<A, E, R>,
+  ): Effect.Effect<Option.Option<A>, GitHubRateLimited, R> {
+    return Effect.catch(Effect.map(read, Option.some), (e) => {
+      if (e._tag === "GitHubRateLimited") return Effect.fail(e as unknown as GitHubRateLimited);
+      const named = (e as { readonly of?: number }).of;
+      const reason = (e as { readonly reason?: string }).reason ?? e._tag;
+      const prs = named === undefined ? of : [...of, named];
+      this.hold(prs, reason);
+      for (const n of prs)
+        if (!this.failures.has(n)) this.failures.set(n, e as unknown as LoopError);
+      return Effect.as(Effect.logWarning("a read of the repo's view failed", of, e), Option.none());
+    });
+  }
+  pullRequest(
+    n: PrNumber,
+  ): Effect.Effect<Option.Option<PullRequest.PullRequest>, GitHubRateLimited, GitHub> {
+    return this.read(
+      [n],
+      Effect.flatMap(GitHub, (gh) => gh.pullRequest(this.repo, n)),
+    );
+  }
+  stackLayers(
+    stack: number,
+  ): Effect.Effect<Option.Option<ReadonlyArray<PrNumber>>, GitHubRateLimited, GitHub> {
+    return this.read(
+      [stack],
+      Effect.flatMap(GitHub, (gh) => gh.stackLayers(this.repo, stack)),
+    );
+  }
+}
+
+/** The stack the read of `pr` puts it in, if any. */
+const stackOf = (pr: PullRequest.PullRequest): number | undefined =>
+  Option.getOrUndefined(Option.map(pr.stack, (s) => s.number));
+
+/**
  * Rust's `units`: each labeled PR, and each stack with a labeled layer, with all its open layers,
- * bottom to top. In the order of `labeled`, a stack where its first labeled layer is. A stack whose
- * layers cannot be read this time is no unit: its labeled PRs are `unread`, and nothing is decided
- * of them. GitHub's rate limit fails the read, as it holds every call.
+ * bottom to top. In the order of `labeled`, a stack where its first labeled layer is. Every read
+ * goes through `reader`, which holds what it cannot use: a stack whose layers cannot be read, or
+ * read as none, is no unit, and the reader holds it and every PR the snapshot puts in it; a layer
+ * whose own read fails is held with its stack; and a PR the two reads of membership disagree about
+ * (the stack lists it, its own read puts it in no stack or another; or it says it is in the stack,
+ * which does not list it) is held with the stack, so with every unit and entry holding either.
  */
 const units = (
-  repo: RepoName,
+  reader: ViewReader,
   labeled: ReadonlyArray<PullRequest.PullRequest>,
-): Effect.Effect<
-  { readonly units: Array<Unit>; readonly unread: Array<PrNumber> },
-  GitHubRateLimited,
-  GitHub
-> =>
+): Effect.Effect<Array<Unit>, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
-    const gh = yield* GitHub;
     const out: Array<Unit> = [];
-    const unread: Array<PrNumber> = [];
     const tried = new Set<number>();
     for (const pr of labeled) {
       if (Option.isNone(pr.stack)) {
@@ -436,35 +529,55 @@ const units = (
       const stack = pr.stack.value;
       if (tried.has(stack.number)) continue;
       tried.add(stack.number);
-      const layers = yield* Effect.result(
-        Effect.gen(function* () {
-          const layers: Array<PullRequest.PullRequest> = [];
-          for (const n of yield* gh.stackLayers(repo, stack.number)) {
-            layers.push(labeled.find((l) => l.number === n) ?? (yield* gh.pullRequest(repo, n)));
-          }
-          return layers;
-        }),
-      );
-      if (layers._tag === "Failure" && layers.failure._tag === "GitHubRateLimited") {
-        return yield* layers.failure;
-      }
-      // A stack whose layers cannot be read, or read as none while GitHub lists a layer open
-      // and labeled, is read again next time.
-      if (layers._tag === "Failure" || layers.success.length === 0) {
-        for (const l of labeled) {
-          if (Option.isSome(l.stack) && l.stack.value.number === stack.number)
-            unread.push(l.number);
+      const listed = yield* reader.stackLayers(stack.number);
+      if (reader.active.has(stack.number)) {
+        // An active entry's stack, as main reads it: its layers as listed, a failure the lane's.
+        if (Option.isNone(listed)) continue;
+        const layers: Array<PullRequest.PullRequest> = [];
+        for (const n of listed.value) {
+          const own = labeled.find((l) => l.number === n);
+          const layer = own === undefined ? yield* reader.pullRequest(n) : Option.some(own);
+          if (Option.isSome(layer)) layers.push(layer.value);
+        }
+        if (layers.length === listed.value.length && layers.length > 0) {
+          out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
         }
         continue;
       }
-      out.push({
-        number: stack.number,
-        base: stack.baseRefName,
-        layers: layers.success,
-        stacked: true,
-      });
+      if (Option.isNone(listed) || listed.value.length === 0) {
+        reader.holdStack(stack.number);
+        continue;
+      }
+      const layers: Array<PullRequest.PullRequest> = [];
+      let whole = true;
+      for (const n of listed.value) {
+        const own = labeled.find((l) => l.number === n);
+        const layer = own === undefined ? yield* reader.pullRequest(n) : Option.some(own);
+        if (Option.isNone(layer)) {
+          whole = false;
+          continue;
+        }
+        if (stackOf(layer.value) !== stack.number) {
+          reader.hold([n]);
+          whole = false;
+          continue;
+        }
+        layers.push(layer.value);
+      }
+      // A PR that says it is in the stack, which does not list it.
+      for (const l of [...labeled, ...reader.failed]) {
+        if (stackOf(l) === stack.number && !listed.value.includes(l.number)) {
+          reader.hold([l.number]);
+          whole = false;
+        }
+      }
+      if (!whole) {
+        reader.holdStack(stack.number);
+        continue;
+      }
+      out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
-    return { units: out, unread };
+    return out;
   });
 
 /**
@@ -472,8 +585,23 @@ const units = (
  * was. The one place a PR is held out of a step, whatever the reason: its read does not add up,
  * two units hold it, its stack could not be read, or a check of a commit set it aside.
  */
-export const withheld = (read: RepoRead, prs: ReadonlySet<number>): RepoRead => {
+/** Adds to `held` every member of each group (a unit, an entry) one of whose members it holds. */
+const holdTogether = (held: Set<number>, groups: ReadonlyArray<ReadonlyArray<number>>): void => {
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const g of groups) {
+      if (g.some((n) => held.has(n)) && !g.every((n) => held.has(n))) {
+        for (const n of g) held.add(n);
+        grew = true;
+      }
+    }
+  }
+};
+
+export const withheld = (read: RepoRead, prs: ReadonlySet<number>, why?: string): RepoRead => {
   if (prs.size === 0) return read;
+  const heldWhy = new Map(read.heldWhy ?? []);
+  if (why !== undefined) for (const n of prs) if (!heldWhy.has(n)) heldWhy.set(n, why);
   // A stack is held by its number too: a read of its layers that failed names the stack.
   const holds = (n: number, ns: ReadonlyArray<number>) => prs.has(n) || ns.some((m) => prs.has(m));
   const entries = read.lanes.flatMap(([, lane]) =>
@@ -481,6 +609,8 @@ export const withheld = (read: RepoRead, prs: ReadonlySet<number>): RepoRead => 
   );
   return {
     ...read,
+    held: new Set([...read.held, ...prs]),
+    heldWhy,
     units: read.units.filter((u) => !holds(u.number, unitPrs(u))),
     left: [...new Set([...read.left, ...entries])],
   };
@@ -571,6 +701,14 @@ export interface RepoRead {
   readonly summaries: Map<PrNumber, Lane.PrSummary>;
   /** Failed PRs with new heads are left to read: the tick runs again soon. */
   readonly moreToRequeue: boolean;
+  /** The PRs held out of this read (`withheld`): a step that acts on it holds them too. */
+  readonly held: ReadonlySet<number>;
+  /** Why the reader held each PR it held. */
+  readonly heldWhy?: ReadonlyMap<number, string>;
+  /** Each lane whose active entry's read failed, with the failure: its part of the tick fails. */
+  readonly unreadLanes?: ReadonlyMap<string, LoopError>;
+  /** The entries held out tick after tick, now past `JOB_ERRORS_FOR`: their sync ejects them. */
+  readonly expired?: ReadonlyArray<PrNumber>;
 }
 
 const laneOf = (read: RepoRead, base: string): string =>
@@ -657,12 +795,91 @@ export const readRepo = (
     const settings = parsed.success;
     const labels = RepoConfig.labels(settings);
     const snap = yield* gh.snapshot(repo, labels);
-    // The PRs held out of this read: whose read does not add up, and those a check set aside.
-    const held = new Set<number>([...(snap.unread ?? []), ...p.aside]);
     const merged = [
       ...(yield* (yield* QueueStore).mergedRecently(p.now)),
       ...(yield* settlingLayers),
     ];
+    const labeled: Array<PullRequest.PullRequest> = snap.labeled.filter(
+      (pr) => !merged.includes(pr.number),
+    );
+    const lanes = yield* p.allLanes;
+    // The PRs of each lane's active entry, by lane: running, its merge asked, or resuming.
+    const active = new Map<number, string>();
+    for (const [trunk, lane] of lanes) {
+      for (const e of lane.entries.filter((e) => e.state.kind === "active")) {
+        for (const n of [e.number, ...Lane.prs(e)]) active.set(n, trunk);
+      }
+    }
+    // What is held out of this read is known before anything is decided, and the reader of the
+    // view owns it (`ViewReader`): a PR whose read is not usable, in the snapshot or on its own, a
+    // stack whose layers cannot be read, a PR the reads disagree on the stack of, those a check
+    // set aside; then every PR of a unit or an entry that holds one of those, and a PR two units
+    // hold. The commit refuses anything of them (`Pending.hold`).
+    const reader = new ViewReader(repo, snap, p, new Set(active.keys()));
+    // A queued PR the queue is putting the trigger on, or put it on while the snapshot lags, is read
+    // as one carrying it, as main, which wrote it before its step committed, reads it: what main's
+    // endings do with that label, the tick does. Its last write of the trigger puts it on, not
+    // refused, nor settled by another actor's change.
+    const writes = new Map<number, LabelEffect>();
+    for (const e of yield* (yield* QueueStore).labelEffects) {
+      const op = e.op as { readonly label?: string };
+      if (op.label === labels.trigger && (writes.get(e.pr)?.seq ?? -1) < e.seq) writes.set(e.pr, e);
+    }
+    const onItsWay = [...writes.values()]
+      .filter(
+        (e) =>
+          (e.op as { readonly change?: string }).change === "add" &&
+          !e.refused &&
+          (Option.isNone(e.settled) || Option.isSome(e.claimed)),
+      )
+      .map((e) => e.pr as PrNumber)
+      .filter((n) => lanes.some(([, lane]) => lane.entries.some((e) => Lane.prs(e).includes(n))));
+    for (const n of onItsWay) {
+      if (merged.includes(n) || labeled.some((pr) => pr.number === n)) continue;
+      const pr = yield* reader.pullRequest(n);
+      if (Option.isSome(pr) && PullRequest.isOpen(pr.value) && carries(pr.value, labels.trigger)) {
+        labeled.push(pr.value);
+      }
+    }
+    const units0 = yield* units(reader, labeled);
+    const twice = new Set<number>();
+    const seen = new Set<number>();
+    for (const n of units0.flatMap(unitPrs)) {
+      if (seen.has(n)) twice.add(n);
+      seen.add(n);
+    }
+    reader.hold(twice);
+    const held = new Set(reader.held);
+    holdTogether(held, [
+      ...units0.map((u) => [u.number, ...unitPrs(u)]),
+      ...lanes.flatMap(([, lane]) => lane.entries.map((e) => [e.number, ...Lane.prs(e)])),
+    ]);
+    // Only a PR not in a lane's active entry is held. A lane whose active entry's read failed fails
+    // its part of the tick, as main's tick fails on it; one the reads disagree on is read as main
+    // reads it, and another unit they disagree on is held without it.
+    const unreadLanes = new Map<string, LoopError>();
+    for (const [n, trunk] of active) {
+      const failed = reader.failures.get(n);
+      if (failed !== undefined && !unreadLanes.has(trunk)) unreadLanes.set(trunk, failed);
+      held.delete(n);
+    }
+    // An entry held out tick after tick is ejected at `JOB_ERRORS_FOR`, on main's clock: decided
+    // of, so no longer held.
+    const expired: Array<PrNumber> = [];
+    const ejected = new Set<number>();
+    for (const [trunk, lane] of tick ? lanes : []) {
+      for (const e of lane.entries) {
+        const prs = [e.number, ...Lane.prs(e)];
+        if (!prs.some((n) => held.has(n) && !p.aside.has(n))) continue;
+        if (!(yield* pastBound(trunk, e.number, p))) continue;
+        expired.push(e.number);
+        for (const n of prs) {
+          held.delete(n);
+          ejected.add(n);
+        }
+      }
+    }
+    p.hold(held);
     let moreToRequeue = false;
     if (tick) {
       const failed = snap.failed.filter(
@@ -677,8 +894,6 @@ export const readRepo = (
       }
       p.forgetMerged(p.now);
     }
-    const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
-    const lanes = yield* p.allLanes;
     // A fork PR labeled again waits afresh for its pin.
     p.keepForkWaits(labeled.map((pr) => pr.number));
     // Housekeeping only: whether a pin stands is asked of the PR's timeline. The table holds the
@@ -689,8 +904,8 @@ export const readRepo = (
     }
     const shown = snap.labeled.map((pr) => pr.number);
     for (const pin of yield* store.labelRows) {
-      // Retry marks share the table under their own names: never swept as pins.
-      if (RepoConfig.isRetryMark(pin.label)) continue;
+      // Retry marks share the table under their own names: never swept as pins. A held PR's wait.
+      if (RepoConfig.isRetryMark(pin.label) || held.has(pin.pr)) continue;
       // A head saved without its labelling's time is no pin: it goes once its PR is unlabeled.
       const old =
         !shown.includes(pin.pr) &&
@@ -700,21 +915,14 @@ export const readRepo = (
     // So is a fork's count of failures: kept while it is labeled, its count for good.
     for (const failing of yield* (yield* QueueStore).failingUnder(FORK_FAILURES)) {
       const old = !shown.includes(failing.pr) && p.now - failing.since >= ms(KEEP_FOR);
-      if (old) p.clearFailing(FORK_FAILURES, failing.pr);
+      if (old && !held.has(failing.pr)) p.clearFailing(FORK_FAILURES, failing.pr);
     }
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
-    const assembled = yield* units(repo, labeled);
-    for (const n of assembled.unread) held.add(n);
-    // A PR in two units: GitHub's listing and its stack's layers disagree for a moment.
-    const units0 = assembled.units;
-    const seen = new Set<number>();
-    for (const n of units0.flatMap(unitPrs)) {
-      if (seen.has(n)) held.add(n);
-      seen.add(n);
-    }
     const lagging = units0.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
-    const read = units0.filter((u) => !lagging.includes(u) && !unitPrs(u).some((n) => held.has(n)));
+    const read = units0.filter(
+      (u) => !lagging.includes(u) && !unitPrs(u).some((n) => held.has(n) || ejected.has(n)),
+    );
     const labelled = labelLayers(labels, read, lanes, tick, p);
     const us = labelled.kept;
     const left = [...labelled.left, ...lagging.map((u) => u.number)];
@@ -730,7 +938,23 @@ export const readRepo = (
     // Every PR held out keeps its entry as it was: nothing is decided of it this time.
     if (held.size > 0) yield* Effect.logWarning("PRs held out of this read", [...held]);
     return Option.some(
-      withheld({ settings, snap, units: us, left, lanes, gate, summaries, moreToRequeue }, held),
+      withheld(
+        {
+          settings,
+          snap,
+          units: us,
+          left,
+          lanes,
+          gate,
+          summaries,
+          moreToRequeue,
+          held: new Set(),
+          heldWhy: reader.why,
+          unreadLanes,
+          expired,
+        },
+        held,
+      ),
     );
   });
 
@@ -759,7 +983,7 @@ const requeue = (
     let requeued = false;
     for (const pr of [...failed].sort((a, b) => a.number - b.number)) {
       if (pr.number <= after) continue;
-      const trigger = PullRequest.hasLabel(pr, labels.trigger);
+      const trigger = carries(pr, labels.trigger);
       if (trigger || pr.isCrossRepository || Option.isSome(PullRequest.holdReason(pr))) continue;
       const ejected = Option.getOrElse(yield* p.labelHead(pr.number, retryKey(labels)), () => "");
       if (ejected === "" || ejected === pr.headRefOid) continue;
@@ -839,6 +1063,32 @@ const bestEffort = <A, E extends { readonly _tag: string }, R>(
       ? Effect.fail(e as unknown as GitHubRateLimited)
       : Effect.as(Effect.logWarning(what, e), fallback),
   );
+
+/**
+ * Since when the entry `number` of `trunk` has failed, this time included, which it notes: Rust's
+ * `JobErrors::failed`. An ending clears it.
+ */
+const failingFor = (
+  trunk: string,
+  number: PrNumber,
+  p: Pending,
+): Effect.Effect<number, StoreError, QueueStore> =>
+  Effect.gen(function* () {
+    const since = yield* (yield* QueueStore).failingSince(trunk, number);
+    p.noteFailing(trunk, number);
+    return Option.getOrElse(since, () => p.now);
+  });
+
+/** Whether `number`'s entry is past `JOB_ERRORS_FOR`, this failure noted (`failingFor`). */
+const pastBound = (trunk: string, number: PrNumber, p: Pending) =>
+  Effect.map(failingFor(trunk, number, p), (since) => p.now - since >= ms(JOB_ERRORS_FOR));
+
+/** Why the read held out `prs`, for an ejection at `JOB_ERRORS_FOR`. */
+const heldWhy = (read: RepoRead, prs: ReadonlyArray<PrNumber>): string => {
+  const n = prs.find((n) => read.heldWhy?.has(n)) ?? prs.find((n) => read.held.has(n)) ?? prs[0];
+  const why = n === undefined ? undefined : read.heldWhy?.get(n);
+  return `#${n} could not be read for ${Duration.toMinutes(JOB_ERRORS_FOR)} minutes: ${why ?? "its read did not add up"}`;
+};
 
 // Records and exits: Rust's `record`, `exit`, `exit_left`, `comment_left`.
 
@@ -987,13 +1237,15 @@ const eject = (
   why: string,
   reason: string,
   forked = false,
+  /** Its merge may have landed: no failed label, which a merged PR must not carry. */
+  mayHaveMerged = false,
 ): void => {
   const labels = RepoConfig.labels(settings);
   for (const [n, head, carrying] of prs) {
     // An ejection for its checks is queued again once a newer head passes them.
     const judged = reason === "checks-failed" ? Option.getOrElse(head, () => "") : "";
     p.setLabelHead(n, retryKey(labels), judged);
-    p.label(n, "add", labels.failed);
+    if (!mayHaveMerged) p.label(n, "add", labels.failed);
     // Only off a layer that carries it.
     if (carrying) p.label(n, "remove", labels.trigger);
     p.clearLabelHead(n, labels.trigger);
@@ -1508,7 +1760,7 @@ const settle = (
       const notMerged: Array<PrNumber> = [];
       for (const n of m.prs) {
         // A layer a check set aside waits, as one unconfirmed.
-        if (p.aside.has(n)) {
+        if (p.off(n)) {
           unconfirmed.push(n);
           continue;
         }
@@ -1645,21 +1897,31 @@ export const tickStep = (
       const trunk = trunks(read).find((t) => !visited.has(t));
       if (trunk === undefined) break;
       visited.add(trunk);
+      // A lane whose active entry could not be read fails its part, as main's tick does.
+      const unread = read.unreadLanes?.get(trunk);
+      if (unread !== undefined) {
+        failures.push([trunk, unread]);
+        continue;
+      }
       // A trunk that runs a job syncs its other entries, from the read that wrote their labels,
       // as the Rust's `sync_lane` does: the run's own entries are its run's.
       const running = Option.isSome(yield* q.run(trunk));
       const trunkStep = (refused?: SetAside) => {
         const p = new Pending(`${key}/${trunk}`, now, reads, new Set(refused?.prs ?? []));
         if (refused !== undefined) p.setAsideFor(refused);
-        const asRead = withheld(read, p.aside);
+        const asRead = withheld(read, p.aside, refused?.check);
+        p.hold(asRead.held);
         return Effect.tap(
           running ? syncRunning(repo, asRead, trunk, p) : tickLane(repo, asRead, trunk, p),
           () => p.commit(Option.none()),
         );
       };
       // A commit its checks refuse is the trunk's failure, as any other of its step, once the
-      // trunk done again without the PRs they name is refused too.
-      const ran = yield* Effect.result(redoing(trunkStep));
+      // trunk done again without the PRs they name is refused too; and at once for its active
+      // entry, which is never set aside.
+      const active = laneFor(read, trunk).entries.filter((e) => e.state.kind === "active");
+      const kept = new Set(active.flatMap((e) => [e.number, ...Lane.prs(e)]));
+      const ran = yield* Effect.result(redoing(trunkStep, undefined, kept));
       if (Result.isSuccess(ran)) {
         // PRs left to let go: the tick goes on with them at once. Armed by the tick's end, after
         // it takes the wakeup it ran for, which one armed now would be taken with.
@@ -1697,18 +1959,20 @@ const settingAside = (e: unknown): SetAside | undefined => {
 
 /**
  * Runs `step`; while it sets PRs aside (`settingAside`), runs it again without them and those set
- * aside before, each time with more PRs aside. A step that fails otherwise, or sets aside only PRs
- * aside already, fails with what failed it.
+ * aside before, each time with more PRs aside. A step that fails otherwise, sets aside only PRs
+ * aside already, or sets aside one of `kept` (its lane's active entry), fails with what failed it.
  */
 export const redoing = <A, E, R>(
   step: (refused?: SetAside) => Effect.Effect<A, E | SetAside, R>,
   refused?: SetAside,
+  kept: ReadonlySet<number> = new Set(),
 ): Effect.Effect<A, E | SetAside, R> =>
   Effect.catch(step(refused), (e) => {
     const more = settingAside(e);
     const before = new Set(refused?.prs ?? []);
     if (more === undefined || more.prs.every((n) => before.has(n))) return Effect.fail(e);
-    return redoing(step, SetAside.joined(refused, more));
+    if (more.prs.some((n) => kept.has(n))) return Effect.fail(e);
+    return redoing(step, SetAside.joined(refused, more), kept);
   });
 
 /** Rust's `lane_snapshot`: the snapshot with the lane's trunk head. */
@@ -1759,8 +2023,6 @@ const tickLane = (
     let lane = laneFor(read, trunk);
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
-      // A merge of a PR held out of this read, or set aside, waits as it is.
-      if (read.left.includes(merge.number) || merge.prs.some((n) => p.aside.has(n))) return false;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
       if (resumed === "pending") return false;
       lane = yield* p.loadLane(trunk);
@@ -1771,11 +2033,13 @@ const tickLane = (
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
-    // A job starts only on the trigger GitHub itself shows.
-    const unready = us
-      .filter((u) => !standsOnGitHub(u, RepoConfig.labels(read.settings).trigger))
-      .map((u) => u.number);
-    const pickable = setAside(read, lane, [...aside, ...unready]);
+    // A job starts only on the trigger GitHub itself shows, on every layer.
+    const trigger = RepoConfig.labels(read.settings).trigger;
+    const cannot = [
+      ...aside,
+      ...us.filter((u) => unlabeledLayer(u.layers, trigger) !== undefined).map((u) => u.number),
+    ];
+    const pickable = setAside(read, lane, cannot);
     let next = Lane.active(pickable);
     if (next.length === 0) next = Lane.next(pickable, read.settings.batch_size);
     const number = next[0];
@@ -1896,9 +2160,25 @@ const syncLane = (
       const e = lane0.entries.find((e) => e.number === n);
       if (e !== undefined && !candidates.some((c) => c.number === n)) candidates.push(stay(e));
     };
-    for (const n of read.left) kept(n);
-    // A unit whose label write GitHub refused, or that waits for a tick to write it, keeps its
-    // entry and is set aside for this tick, as a stack the read left is: no pick takes it.
+    // An entry this read held out keeps its place, its error time running: past `JOB_ERRORS_FOR`
+    // it is ejected, saying what could not be read (`readRepo`). An entry's error time is cleared
+    // by its ending, or by a tick that reads it usable while it waits: one active keeps its run's.
+    const expired = lane0.entries.filter((e) => read.expired?.includes(e.number) === true);
+    const failing = write ? yield* (yield* QueueStore).failingUnder(trunk) : [];
+    for (const e of lane0.entries) {
+      const held = [e.number, ...Lane.prs(e)].some((n) => read.held.has(n));
+      if (held || e.state.kind === "active" || expired.includes(e)) continue;
+      if (failing.some((f) => f.pr === e.number)) p.clearFailing(trunk, e.number);
+    }
+    for (const n of read.left) if (!expired.some((e) => e.number === n)) kept(n);
+    for (const e of expired) {
+      const prs = Lane.prs(e);
+      const why = `Ejected: ${Job.display({ kind: "RebaseFailed", reason: heldWhy(read, [e.number, ...prs]) })}.`;
+      const judged = prs.map((n) => [n, Option.none<string>(), true] as const);
+      eject(p, read.summaries, trunk, settings, lane0, judged, why, "rebase-failed");
+    }
+    // A unit that waits for a tick to write its labels keeps its entry and is set aside for this
+    // sync, as a stack the read left is: no pick takes it.
     const aside: Array<PrNumber> = [];
     const leave = (n: PrNumber) => {
       kept(n);
@@ -1908,6 +2188,22 @@ const syncLane = (
       // Taken in only on the trigger GitHub itself shows.
       const queued = lane0.entries.some((e) => e.number === unit.number);
       if (!queued && !standsOnGitHub(unit, labels.trigger)) continue;
+      // A stack a layer of which GitHub refused the trigger for good can never start: it leaves
+      // the queue once, saying which layer and why, its layers' trigger off, one on its way too.
+      const refused = unit.layers.filter((pr) => (pr.refused ?? []).includes(labels.trigger));
+      if (unit.stacked && refused.length > 0) {
+        if (!write) {
+          leave(unit.number);
+          continue;
+        }
+        const layers = refused.map((pr) => `#${pr.number}`).join(", ");
+        const why = `Ejected: GitHub refused the \`${labels.trigger}\` label on ${layers}, so the stack cannot start.`;
+        const judged = unit.layers.map(
+          (pr) => [pr.number, Option.some(pr.headRefOid), carries(pr, labels.trigger)] as const,
+        );
+        eject(p, read.summaries, trunk, settings, lane0, judged, why, "label-refused");
+        continue;
+      }
       if (unit.stacked && unit.layers.some((pr) => pr.isCrossRepository)) {
         if (!write) {
           leave(unit.number);
@@ -1930,7 +2226,7 @@ const syncLane = (
         if (pinned.kind === "wait") continue;
         if (pinned.kind === "join") pin = Option.some(pinned.head);
         if (pinned.kind === "drop") {
-          // A tick's to write; a refusal leaves it for the next.
+          // A tick's to write.
           if (!write) {
             leave(unit.number);
             continue;
@@ -2293,10 +2589,11 @@ const mayMerge = (
     }
     for (const pr of layers) {
       if (!PullRequest.isOpen(pr)) return Option.some(`#${pr.number} is not open`);
-      // On the trigger GitHub itself shows, on every layer.
-      if (!onGitHub(pr).includes(settings.label)) return Option.some(`#${pr.number} is unlabeled`);
       if (Option.isSome(PullRequest.holdReason(pr))) return Option.some(`#${pr.number} is on hold`);
     }
+    // On the trigger GitHub itself shows, on every layer: the gate its job started by.
+    const bare = unlabeledLayer(layers, settings.label);
+    if (bare !== undefined) return Option.some(`#${bare.number} is unlabeled`);
     if (!stacked) {
       const [only] = layers;
       if (layers.length !== 1 || only === undefined) return Option.some("it is not one PR now");
@@ -2341,9 +2638,9 @@ const askMerge = (
   });
 
 /**
- * A stack with a PR from a fork where none can be: the sync ejects such a stack, or sets it aside
- * when GitHub refuses the ejection. Reaching here is a defect, which fails the step loudly rather
- * than act on it quietly.
+ * A stack with a PR from a fork where none can be: a tick's sync ejects such a stack, and a sync
+ * while a job runs sets it aside for the tick. Reaching here is a defect, which fails the step
+ * loudly rather than act on it quietly.
  */
 const forkStackReached = (where: string): Effect.Effect<never, QueueFailed> =>
   Effect.fail(
@@ -2551,9 +2848,6 @@ export const laneStep = (
     const found = yield* p.run(trunk);
     if (Option.isNone(found)) return "idle" as const;
     const run = found.value as LaneRun;
-    // A run whose PRs a check set aside stays as it is: its step comes again (`Queue.ts`).
-    const prs = run.kind === "resume" ? run.merge.prs : run.unit.layers.map((l) => l.number);
-    if (prs.some((n) => p.aside.has(n))) return "continue" as const;
     if (run.kind === "resume") return yield* resumeStep(repo, trunk, run, p);
     const c: Ctx = {
       repo,
@@ -2708,9 +3002,8 @@ const judge = (
       return yield* ended({ kind: "cancelled" });
     }
     // The merge whose intent is recorded landed its lower layers and not the rest, its answer
-    // lost: the run ends as a merge GitHub failed does, leaving the unit to the tick, which
-    // reshapes it (`resumeMerge`, then the sync): the landed layers merged outside, the others in
-    // their place.
+    // lost: the run ends, and its intent with it, leaving the unit to the tick's sync: the landed
+    // layers leave merged outside, the others stay in their place.
     if (
       merge !== undefined &&
       now.layers.some((pr) => pr.state === "MERGED") &&
@@ -3231,6 +3524,9 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
           return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
         }
         const read = found.value;
+        // A lane whose run's PRs could not be read syncs no more than main's failed read does.
+        const unread = read.unreadLanes?.get(c.trunk);
+        if (unread !== undefined) return yield* Effect.fail(unread);
         const lane = laneFor(read, c.trunk);
         const us = unitsInto(read, c.trunk);
         return Option.some(

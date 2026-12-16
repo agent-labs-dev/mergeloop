@@ -1,0 +1,54 @@
+// Main's own, kept failing until main's failure paths are fixed (a follow-up, not this change):
+// a merge whose reply GitHub lost, past `JOB_ERRORS_FOR`, is ejected though it merged.
+import { describe, expect, it } from "@effect/vitest";
+import type { PrNumber } from "@mergeloop/core";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { Fake } from "../../support/FakeGitHub.ts";
+import { Run } from "../../support/Run.ts";
+
+const pr = (n: number) => n as PrNumber;
+const MIN = 60_000;
+
+describe("mergeReplyLost when failingSince is already past JOB_ERRORS_FOR", () => {
+  it.effect.fails("doesNotEjectAMergedPrThroughWaitingEject", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(pr(1));
+        s.checks = new Map([["ci", "Pending"]]);
+      }),
+    );
+    let failedCheckOnce = false;
+    let mergedOnce = false;
+    let failedPrOnce = false;
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        if (name === "checks" && !failedCheckOnce) {
+          failedCheckOnce = true;
+          run.gh.state.failNext.push("checks");
+        }
+        if (name === "merge" && args[1] === 1) mergedOnce = true;
+        if (mergedOnce && !failedPrOnce && name === "pullRequest" && args[1] === 1) {
+          failedPrOnce = true;
+          run.gh.state.failNext.push("pullRequest");
+        }
+      });
+    run.at(35 * MIN, (s) => {
+      s.checks = new Map([["ci", "Passed"]]);
+      s.mergeFails = Option.some("after");
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(
+          Effect.map(run.exits(), (es) => es.some(([n]) => n === 1)),
+          500,
+        );
+        yield* run.quiet(50);
+        const exits1 = (yield* run.exits()).filter(([n]) => n === 1);
+        expect(exits1.map(([, o]) => o)).toEqual(["merged"]);
+      }),
+      run.layer,
+    );
+  });
+});

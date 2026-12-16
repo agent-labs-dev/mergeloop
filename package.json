@@ -8,7 +8,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm -r --no-bail typecheck",
-    "test": "pnpm -r test",
+    "test": "pnpm -r --workspace-concurrency=1 test",
     "test:sweeps": "pnpm -r --workspace-concurrency=1 run test:sweeps",
     "check": "biome check ."
   },

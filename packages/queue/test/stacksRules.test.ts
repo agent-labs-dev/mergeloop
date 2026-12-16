@@ -296,6 +296,8 @@ describe("a stack's rules", () => {
       gate: () =>
         Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe to queue." }),
       queued: () => Effect.void,
+      jobStarted: () => Effect.void,
+      jobEnded: () => Effect.void,
     };
     return against(
       run,

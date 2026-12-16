@@ -153,6 +153,14 @@ export class RepoStore extends Context.Service<
     /** When the PR last joined the queue: its newest `enqueued` event. */
     readonly lastEnqueued: (pr: PrNumber) => Effect.Effect<Option.Option<string>, StoreError>;
     /**
+     * The newest `enqueued` event of any of `prs`, by its `seq`: which enqueue it was. A `seq` is
+     * handed out once (`AUTOINCREMENT`) and the repo's events are never deleted, so it names that
+     * enqueue for good, whatever the clock said.
+     */
+    readonly lastEnqueue: (
+      prs: ReadonlyArray<PrNumber>,
+    ) => Effect.Effect<Option.Option<number>, StoreError>;
+    /**
      * A PR left the queue. Its time in the queue runs from its last `enqueued` event. Returns
      * where that time went: none for a PR that left before it joined. `head` is the PR head an
      * ejection judged.
@@ -318,6 +326,12 @@ export class RepoStore extends Context.Service<
             WHERE pr = ${pr} AND kind = 'enqueued'`.pipe(
             Effect.map((rows) => Option.map(option(rows[0]?.at), iso)),
             wrap("read last enqueued"),
+          ),
+        lastEnqueue: (prs) =>
+          sql<{ seq: number | null }>`SELECT max(seq) AS seq FROM events WHERE kind = 'enqueued'
+            AND pr IN (SELECT value FROM json_each(${JSON.stringify(prs)}))`.pipe(
+            Effect.map((rows) => option(rows[0]?.seq)),
+            wrap("read last enqueue"),
           ),
         recordExit: (trunk, pr, outcome, detail, head, summary, now) =>
           Effect.gen(function* () {

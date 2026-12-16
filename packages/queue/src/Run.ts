@@ -49,8 +49,11 @@ export interface SnapRef {
   readonly defaultBranch: string;
   readonly mergeMethod: string;
   readonly mergeMethods: ReadonlyArray<string>;
-  /** Whether the repo is private, for the billing gate's refusal before each merge. */
-  readonly private?: boolean;
+  /**
+   * Whether the repo was private as the run started: whether its jobs count toward a public
+   * workspace's fair use. The merge's gate reads it afresh (`mayMerge`).
+   */
+  readonly private: boolean;
 }
 
 export interface JobRun {
@@ -107,8 +110,6 @@ export interface ResumeRun {
   readonly retried: boolean;
   readonly since: number;
   readonly settings: unknown;
-  /** Whether the repo is private, for the billing gate's refusal before the merge. */
-  readonly private?: boolean;
 }
 
 export type LaneRun = JobRun | ResumeRun;

@@ -40,13 +40,13 @@ export class BillingUnavailable extends Schema.TaggedError<BillingUnavailable>()
 export interface QueuedKey {
   /** `owner/name`. */
   readonly repo: string;
+  /** The unit's own number: a PR's, or its stack's. */
   readonly pr: PrNumber;
-  /** The head of the PR (a stack's top) as queued: a fork's from its pull ref. */
-  readonly head: string;
   /**
-   * Which enqueue of the PR it is: `after <time>` of its last enqueue as stored, `after none` for
-   * its first. The same for a tick replayed after a crash or tried again; another for each enqueue
-   * after (a PR ejected and labelled again at the same head is queued anew, and counted anew).
+   * Which enqueue of the unit it is: `enqueue <n>`, one more than the unit's enqueues committed,
+   * which the commit recording this one raises. Nothing that can move between a count and its
+   * replay is in the key: the same for a tick replayed after a crash or tried again, whatever was
+   * pushed or restacked between; another for each enqueue after, however close in time.
    */
   readonly enqueue: string;
 }
@@ -137,8 +137,8 @@ export class Billing extends Context.Service<
       NotPorted | BillingUnavailable
     >;
     /**
-     * A PR by `authors` joined the queue: Rust's `Billing::queued`. A tick replayed, or a PR
-     * queued again at the same head, tells it again with the same `key`: counted once.
+     * A PR by `authors` joined the queue: Rust's `Billing::queued`. A tick replayed tells it again
+     * with the same `key`: counted once.
      */
     readonly queued: (
       isPrivate: boolean,
@@ -147,18 +147,21 @@ export class Billing extends Context.Service<
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
      * A sandbox job is starting, by its id (`<repo node id>/<trunk>/<pr>/<run>/<n>`, fixed as its
-     * run starts: one job in the whole deployment). Told as the job is recorded, before the sandbox
-     * takes it; told again with the same id when a replay or a failure repeats the step, never for
-     * another job.
+     * run starts: one job in the whole deployment). Told as the sandbox is asked to take it, after
+     * the step checked its PR again, as the Rust's `counted` counts a job just before it runs: a job
+     * the queue ends before then is never told. Told again with the same id when a replay or a
+     * failure repeats the step, never for another job. `BillingUnavailable` fails the job, as the
+     * Rust's `counted` does.
      */
     readonly jobStarted: (
       isPrivate: boolean,
       jobId: string,
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
-     * A sandbox job ended, by its id: its result taken, or its deadline passed, started or not;
-     * told again with the same id when the step repeats. A job a failed step ends otherwise is not told: its count
-     * stands, as a job's that ran.
+     * A sandbox job did no work, by its id: its result says the model provider would not run its
+     * agent, and its count is taken back, as the Rust's `counted` takes it back (`job_not_run`).
+     * No other end is told: a job that failed, timed out or was dropped still counts. Told again
+     * with the same id when the step repeats. `BillingUnavailable` fails the job, as the Rust's.
      */
     readonly jobEnded: (
       isPrivate: boolean,

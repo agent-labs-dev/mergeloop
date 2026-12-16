@@ -112,91 +112,6 @@ export const ejectedReadAsCancelled = (prs: ReadonlyArray<number>): Gap => ({
 });
 
 /**
- * A fork stack's labels written, the tick's commit cut: its layers carry `failed`, neither the
- * trigger, and no exit, event or comment says why; nothing reads them again. The Rust's crash
- * between its labels and its exits leaves the same. All else is the whole run's.
- */
-const forkStackUnsaid: Gap = {
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) =>
-      typeof b === "string" && b.startsWith("Stacks with a PR from a fork");
-    const of = (n: unknown) => n === 1 || n === 2;
-    return [
-      {
-        outcome: {
-          ...o,
-          comments: o.comments.filter(([n, b]) => !(of(n) && said(b))),
-          statusComments: o.statusComments.filter((c) => !(of(c.pr) && said(c.body))),
-          events: o.events.filter(([n, k]) => !(of(n) && k === "ejected")),
-          exits: o.exits.filter(([n]) => !of(n)),
-          exitHeads: o.exitHeads.filter(([n]) => !of(n)),
-        },
-        log: log.filter((e) => !(e[0] === "stickyComment" && of(e[1]) && said(e[2]))),
-      },
-    ];
-  },
-};
-
-/**
- * A fork PR's drop in a sync, its trigger label off, the tick's commit cut: the replay reads it
- * no longer labeled, so it is out with no event or comment of why; its priority label came off
- * first. The Rust's crash there leaves the drop recorded, and
- * nothing said either. All else is the whole run's.
- */
-const forkDropUnsaid = (kind: string, pin?: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
-      statusComments: o.statusComments.filter((c) => !(c.pr === 1 && said(c.body))),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      // The drop's clearing of its pin is lost with its commit: the row stays, and counts for
-      // nothing, the timeline showing the label off.
-      marks:
-        pin === undefined
-          ? o.marks
-          : [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-              a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-            ),
-    };
-    const unsaid = log.filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])));
-    return [{ outcome, log: unsaid }];
-  },
-});
-
-/**
- * A queued fork's drop in a sync, its trigger label off, the tick's commit cut: the replay reads
- * the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`): it leaves the
- * queue with the comment that says so, the drop's own record lost, and its pin's row kept, which
- * counts for nothing, the timeline showing the label off. The Rust's crash there leaves the drop
- * recorded, and the same comment.
- */
-const syncDropReadAsLeft = (kind: string, pin: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
-      statusComments: o.statusComments.map((c) =>
-        c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
-      ),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      marks: [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-        a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-      ),
-    };
-    const left = log.map((e) =>
-      e[0] === "stickyComment" && e[1] === 1 && said(e[2]) ? [e[0], e[1], LEFT, ...e.slice(3)] : e,
-    );
-    return [{ outcome, log: left }];
-  },
-});
-
-/**
  * A fork PR's drop for a push while its job ran, its trigger label off, the step's commit cut:
  * the replay reads the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`).
  * It leaves cancelled, with the comment that says so. The Rust's crash there leaves the same, and
@@ -662,7 +577,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
           [2, "ejected"],
         ]);
       }),
-    gap: forkStackUnsaid,
   },
   {
     name: "aForkPrPinnedByALateWebhookMerges",
@@ -693,7 +607,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["pushed"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("pushed", "pr-1-v0"),
   },
   {
     name: "aForkPrWhoseWebhookNeverComesLeavesWhenItsWaitRunsOut",
@@ -707,7 +620,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aForkPrPushedToWhileQueuedIsDropped",
@@ -742,6 +654,27 @@ export const scenarios: ReadonlyArray<Scenario> = [
     gap: ejectedReadAsCancelled([1]),
   },
   {
+    // Ejected by the sync: behind its trunk, its fork an organization's, which MergeLoop cannot
+    // push a rebase to.
+    name: "aForkBehindItsTrunkThatCannotBePushedToIsEjected",
+    make: () =>
+      forkRun((s) => {
+        s.addForkPr(1);
+        s.behind.push("pr-1-v0");
+        s.checksOn.set("pr-1-v0", new Map([["ci", "Pending"]]));
+        s.pr(1).headRepository = Option.some({
+          nameWithOwner: "org/r",
+          owner: { kind: "Organization" },
+        });
+      }),
+    seed: pinnedAt("pr-1-v0"),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
+      }),
+  },
+  {
     name: "aWaitingForkPushedToIsDroppedInTheSync",
     make: () => {
       const run = forkRun((s) => {
@@ -757,7 +690,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["enqueued", "held", "pushed", "dequeued"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: syncDropReadAsLeft("pushed", "pr-1-v0"),
   },
   {
     name: "aForkCarryingThePriorityLabelIsDropped",
@@ -774,7 +706,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aLayerJoinsAndLeavesAStandingStack",

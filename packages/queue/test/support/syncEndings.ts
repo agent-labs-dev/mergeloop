@@ -6,7 +6,8 @@
 // Each case is a crash-safety scenario (`crashSafety.ts`) cut once: an eviction before or after a
 // GitHub call, an eviction at a commit, or a GitHub call that fails. At the first call after the
 // cut a person acts on the ending's PRs, or does not: takes the trigger off, puts it back with the
-// failed label still on or taken off, pushes a new head, or closes the PR. From the ending's first
+// failed label still on or taken off, pushes a new head, or closes the PR; for an entry whose merge
+// the tick resumed, merges it outside. From the ending's first
 // label write on, the reads after the cut may lag, each way on its own: the next two snapshots,
 // and the next four reads of each PR, current, one of the ending's label writes behind, or behind
 // all of them. The next actor is the replayed step, a tick, or another PR's job step, whose sync
@@ -18,9 +19,10 @@
 //   but a PR closed, which leaves as any PR that left does;
 // - an ending cut before its mark: at most one per enqueue, and no comment that the label was
 //   removed unless the person removed it;
-// - no ending mark is left.
+// - no ending mark is left, and no lane keeps a merge intent for an entry it no longer has.
 import { expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { type Played, play, scenarios } from "./crashSafety.ts";
 import { FAILED, type Pr, TRIGGER } from "./FakeGitHub.ts";
@@ -35,6 +37,8 @@ interface Making {
   readonly ejects: boolean;
   /** A job's ending, through its run's `ejecting`: the control. */
   readonly job?: true;
+  /** What a person may do besides `ACTS`: merge the PRs outside, for an entry with a merge intent. */
+  readonly more?: ReadonlyArray<Act>;
 }
 
 export const MAKINGS: ReadonlyArray<Making> = [
@@ -101,6 +105,29 @@ export const MAKINGS: ReadonlyArray<Making> = [
     ejects: true,
     job: true,
   },
+  // Each sync ending decided for the entry whose merge the tick resumes (`shapes.ts`).
+  {
+    scenario: "resumed: a fork's drop, its labelling not its pin's",
+    prs: [1],
+    more: ["mergeOutside"],
+    said: "Dequeued:",
+    ejects: false,
+  },
+  {
+    // Its fork layer, never queued, leaves twice, as main's does (`stacksRules`): not checked here.
+    scenario: "resumed: a stack's ejection, a fork layer joining it",
+    prs: [1, 2],
+    more: ["mergeOutside"],
+    said: "Stacks with a PR from a fork",
+    ejects: true,
+  },
+  {
+    scenario: "resumed: a fork's ejection, blocked behind its trunk",
+    prs: [1],
+    more: ["mergeOutside"],
+    said: "Ejected:",
+    ejects: true,
+  },
 ];
 
 /**
@@ -139,7 +166,14 @@ const jobsLaggingReplay = (
   a !== "untrigger" &&
   !(a === "close" && lag.pull === "current");
 
-export type Act = "none" | "untrigger" | "retrigger" | "retriggerClean" | "push" | "close";
+export type Act =
+  | "none"
+  | "untrigger"
+  | "retrigger"
+  | "retriggerClean"
+  | "push"
+  | "close"
+  | "mergeOutside";
 export const ACTS: ReadonlyArray<Act> = [
   "none",
   "untrigger",
@@ -175,6 +209,10 @@ const act = (run: Run, m: Making, a: Act) => {
         break;
       case "close":
         pr.state = "CLOSED";
+        break;
+      case "mergeOutside":
+        pr.state = "MERGED";
+        s.mergeCommits.set(n as never, `outside-${n}`);
         break;
     }
   }
@@ -282,6 +320,13 @@ export const endingCase = (
     try {
       if (m.job !== true && marked) decided(o, m, cut, a, early);
       else check(o, m, cut, a);
+      for (const [trunk, lane] of played.lanes) {
+        const merging = Option.getOrNull(lane.merging);
+        expect(
+          merging === null || lane.entries.some((e) => e.number === merging.number),
+          `${JSON.stringify(cut)}: ${trunk}'s merge intent is for an entry it has`,
+        ).toBe(true);
+      }
     } catch (e) {
       if (process.env.DUMP !== undefined) {
         const { appendFileSync } = yield* Effect.promise(() => import("node:fs"));
@@ -320,11 +365,16 @@ const decided = (o: Played["outcome"], m: Making, cut: Cut, a: Act, early: boole
       comments.filter((b) => b.startsWith("Left the queue: the `mergeloop` label was removed")),
       `${at} #${n}: no word of a removal`,
     ).toEqual([]);
-    if (a === "close") {
+    if (a === "close" || a === "mergeOutside") {
       expect(
         events.filter(isEnding).length,
         `${at} #${n}: at most the decided ending`,
       ).toBeLessThanOrEqual(1);
+      // Merged outside once the queue had decided: never taken for a merge of the queue's own.
+      expect(
+        comments.filter((b) => b.startsWith("Merged as ")),
+        `${at} #${n}: no word of a merge of its own`,
+      ).toEqual([]);
       continue;
     }
     const first = events.findIndex(isEnding);
@@ -470,7 +520,7 @@ export const sweepEndings = async (
               at,
             })),
           };
-          for (const a of ACTS) {
+          for (const a of [...ACTS, ...(m.more ?? [])]) {
             for (const [what, all] of Object.entries(cuts)) {
               const test = mainsOwn(m, what, a, { snapshot, pull }) ? it.fails : it.effect;
               test(`${m.job === true ? "a job's: " : ""}${m.scenario}, ${what}, the person: ${a}, the snapshot ${snapshot}, a PR's read ${pull}`, () =>

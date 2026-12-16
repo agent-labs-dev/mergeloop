@@ -57,6 +57,8 @@ for (const then of ["kept", "deleted", "repoGone"] as const) {
         }
         expect(exits).toEqual(["dequeued"]);
         expect(yield* marks).toEqual([]);
+        // Its drop's comment says why; no word of leaving follows it.
+        expect(run.commentsOn(1).filter((c) => c.startsWith("Left the queue"))).toEqual([]);
       }),
       run.layer,
     );

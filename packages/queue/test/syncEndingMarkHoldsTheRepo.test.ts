@@ -1,6 +1,7 @@
-// While a cut step's ending is marked, the repo decides nothing: a tick that finds the mark only
-// tries to finish it, and a running job's lane step syncs nothing. A PR labelled meanwhile waits,
-// unqueued, until the ending's labels can be written; then the next tick queues it, as main's would.
+// While an ending is marked, its step cut or its labels refused, the repo decides nothing: a tick
+// that finds the mark only tries to finish it, and a running job's lane step syncs nothing. A PR
+// labelled meanwhile waits, unqueued, until the ending's labels can be written; then the next tick
+// queues it. Main's sync sets only the refused unit aside (`sameAsMain`, its one named difference).
 import { expect, it } from "@effect/vitest";
 import { Queue } from "@mergeloop/queue";
 import * as Clock from "effect/Clock";

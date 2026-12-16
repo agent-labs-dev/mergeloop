@@ -20,15 +20,23 @@ import { generated } from "../support/shapes.ts";
 const OUT = process.env.DIFF_OUT;
 const AGAINST = process.env.DIFF_AGAINST;
 
-/** The deliberate differences, by scenario name: none for an uncut run but those listed. */
-const DIFFERS: ReadonlyArray<string> = [];
+/**
+ * The deliberate differences, by scenario name: none for an uncut run but those listed. A sync
+ * ending's label write GitHub refuses: main's sync sets the unit aside and syncs on, and decides it
+ * again next tick; here its mark stays, as some of its labels may be written, and holds the repo
+ * until its labels are written, so a PR labelled meanwhile is queued after, and each tick writes the
+ * ending's labels again.
+ */
+const DIFFERS: ReadonlyArray<string> = [
+  "refused: a fork layer's ejection, its trigger removal refused for three minutes",
+];
 
 const named = new Set(scenarios.map((s) => s.name));
 const all = [
   ...scenarios.map((s) => ({ name: s.name, scenario: s })),
   ...generated()
     .filter((g) => !named.has(g.name))
-    .map((g) => ({ name: g.name, scenario: { name: g.name, make: g.make } })),
+    .map((g) => ({ name: g.name, scenario: { name: g.name, make: g.make, seed: g.seed } })),
 ];
 
 const main =

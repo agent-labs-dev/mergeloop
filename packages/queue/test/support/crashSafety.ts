@@ -846,14 +846,16 @@ export const scenarios: ReadonlyArray<Scenario> = [
       }),
   },
   // The generated shapes, played whole and cut as every scenario is.
-  ...generated().map(
-    ({ name, make, gap }): Scenario =>
-      gap === "outboxWakeup"
-        ? { name, make, gap: OUTBOX_WAKEUP }
-        : // A tick that finishes a cut ending decides nothing else: the sync's other changes come
-          // in the next, so the PRs' records interleave otherwise, each PR's own the same.
-          { name, make, lanes: true },
-  ),
+  ...generated()
+    .filter((g) => g.differential !== true)
+    .map(
+      ({ name, make, seed, gap }): Scenario =>
+        gap === "outboxWakeup"
+          ? { name, make, seed, gap: OUTBOX_WAKEUP }
+          : // A tick that finishes a cut ending decides nothing else: the sync's other changes come
+            // in the next, so the PRs' records interleave otherwise, each PR's own the same.
+            { name, make, seed, lanes: true },
+    ),
 ];
 
 /**
@@ -968,7 +970,9 @@ export const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, c
       yield* run.webhook();
       yield* run.quiet();
       if (checked && scenario.check !== undefined) yield* scenario.check(run);
-      return { run, outcome: yield* outcome(run) };
+      // Each trunk's lane as stored, whole: a merge intent or a bisect left behind shows here.
+      const lanes = (yield* (yield* RepoStore).lanes).map((l) => [l.trunk, l.lane] as const);
+      return { run, outcome: yield* outcome(run), lanes };
     }),
     run.layer,
   );
@@ -999,6 +1003,7 @@ export const same = (scenario: Scenario, cut: Played, whole: Played, what: strin
       : l;
   const log = split(repeated);
   const wholeLog = split(whole.run.gh.log);
+  expect(cut.lanes, `${what}: each trunk's lane`).toEqual(whole.lanes);
   if (scenario.lanes === true) {
     expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
     expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));

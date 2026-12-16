@@ -4,17 +4,35 @@
 // top, a layer unstacked keeping its label, the stack retargeted to the other trunk, a layer moved
 // alone to it) and one of the sync's endings set going (a fork layer joining the stack, a fork
 // blocked behind its trunk, a queued fork pushed to).
+import { Lane, type PrNumber } from "@mergeloop/core";
+import { RepoStore } from "@mergeloop/store";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { Fake, TRIGGER } from "./FakeGitHub.ts";
-import { Run } from "./Run.ts";
+import { type Env, Run } from "./Run.ts";
 
 const MIN = 60_000;
 
 type Reshape = "none" | "addTop" | "unstackKeep" | "retarget" | "aloneElsewhere";
 type EndingKind = "none" | "forkLayer" | "blockedFork" | "pushedFork";
 
-export const generated = () => {
-  const out: Array<{ name: string; make: () => Run; gap?: "outboxWakeup" }> = [];
+/** A generated shape: its run, what the store holds before it, and the crash sweep's one gap. */
+export interface Shape {
+  readonly name: string;
+  readonly make: () => Run;
+  readonly seed?: (run: Run) => Effect.Effect<void, unknown, Env>;
+  readonly gap?: "outboxWakeup";
+  /**
+   * For the differential alone. Cut, its replay is the finishing tick, so the mark holds the repo
+   * a tick before the uncut step's would: the PR labelled with it is queued after the refusal, not
+   * in the same sync, and each tick of the refusal writes the ending's labels again, as many times
+   * as ticks fall in it.
+   */
+  readonly differential?: true;
+}
+
+export const generated = (): Array<Shape> => {
+  const out: Array<Shape> = [];
   for (const trunks of [1, 2] as const) {
     for (const size of [2, 3] as const) {
       for (const reshape of [
@@ -39,7 +57,7 @@ export const generated = () => {
       }
     }
   }
-  return [...out, ...extended()];
+  return [...out, ...extended(), ...resumed(), ...refused()];
 };
 
 /** A fork from an organization's repo, behind its trunk: MergeLoop cannot push its rebase. */
@@ -76,7 +94,7 @@ const forkJoins = (s: Fake["state"], base = "main") => {
  * sync; an ending beside an ordinary enqueue; more than ten PRs leaving with a fork's drop; a PR
  * closed, merged or deleted among an ending's PRs, enqueued or never enqueued.
  */
-const extended = (): Array<{ name: string; make: () => Run; gap?: "outboxWakeup" }> => {
+const extended = (): Array<Shape> => {
   const make =
     (
       branches: ReadonlyArray<string>,
@@ -197,6 +215,151 @@ const extended = (): Array<{ name: string; make: () => Run; gap?: "outboxWakeup"
     ]),
   ];
 };
+
+/**
+ * Each sync ending decided for the entry whose merge the tick resumes: a merge intent stored for
+ * it, as a merge step cut or failed leaves one, which the resume finds not landed and drops before
+ * the sync ends the entry. The stack's top is then merged outside, which a merge intent left
+ * behind would take for its own; the endings sweep labels each again in the cut's window.
+ */
+const resumed = (): Array<Shape> => {
+  const intent = (
+    unit: PrNumber,
+    prs: ReadonlyArray<PrNumber>,
+    extra: Effect.Effect<void, unknown, RepoStore> = Effect.void,
+  ) =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const top = prs.at(-1) ?? unit;
+      const [synced] = Lane.sync(Lane.emptyLane, [
+        {
+          number: unit,
+          priority: false,
+          hold: Option.none(),
+          summary: Lane.emptyPrSummary,
+          layers: prs.length > 1 ? prs : [],
+          labeled: prs.length > 1 ? prs : [],
+          pin: prs.length > 1 ? Option.none() : Option.some(`pr-${unit}-v0`),
+        },
+      ]);
+      yield* store.transaction(
+        Effect.gen(function* () {
+          for (const n of prs) yield* store.record(n, "enqueued", "added to the queue", 0);
+          yield* extra;
+          yield* store.saveLane("main", {
+            ...Lane.activate(synced, unit),
+            merging: Option.some({ number: unit, prs: [...prs], top, head: `pr-${top}-v0` }),
+          });
+        }),
+      );
+    });
+  const n = (x: number) => x as PrNumber;
+  return [
+    {
+      name: "resumed: a fork's drop, its labelling not its pin's",
+      make: () => {
+        const run = Run.new(
+          new Fake((s) => {
+            s.addForkPr(1);
+            s.pr(1).labelEvents = [
+              { kind: "unlabeled", label: TRIGGER, at: 10_000 },
+              { kind: "labeled", label: TRIGGER, at: 20_000 },
+            ];
+          }),
+        );
+        run.config = { ...run.config, webhooks: true };
+        return run;
+      },
+      seed: () =>
+        intent(
+          n(1),
+          [n(1)],
+          Effect.flatMap(RepoStore, (store) =>
+            store.setLabelHead(n(1), TRIGGER, "pr-1-v0", 20_000),
+          ),
+        ),
+    },
+    {
+      name: "resumed: a stack's ejection, a fork layer joining it",
+      make: () => {
+        const run = Run.new(
+          new Fake((s) => {
+            s.addStack(10, [1, 2], [1, 2]);
+            s.pr(1).isDraft = true;
+            s.pr(2).isDraft = true;
+            forkJoins(s);
+          }),
+        );
+        run.config = { ...run.config, webhooks: true };
+        run.withForksLabeled();
+        run.at(2 * MIN, (s) => {
+          s.pr(2).state = "MERGED";
+          s.mergeCommits.set(2 as PrNumber, "outside-2");
+        });
+        return run;
+      },
+      seed: () => intent(n(10), [n(1), n(2)]),
+    },
+    {
+      name: "resumed: a fork's ejection, blocked behind its trunk",
+      make: () => {
+        const run = Run.new(new Fake((s) => blocked(s, 1)));
+        run.config = { ...run.config, webhooks: true };
+        run.withForksLabeled();
+        return run;
+      },
+      seed: () =>
+        intent(
+          n(1),
+          [n(1)],
+          Effect.flatMap(RepoStore, (store) => store.setLabelHead(n(1), TRIGGER, "pr-1-v0", 0)),
+        ),
+    },
+  ];
+};
+
+/**
+ * A sync ending whose trigger removal GitHub refuses for three minutes, with no cut; a ready PR
+ * labelled with it, and one labelled a minute later. Main's sync sets the refused unit aside and
+ * queues the later PR meanwhile; here the mark holds the repo until the ending's labels are
+ * written, and the later PR is queued after it (`sameAsMain`, `DIFFERS`).
+ */
+const refused = (): Array<Shape> => [
+  {
+    name: "refused: a fork layer's ejection, its trigger removal refused for three minutes",
+    differential: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).isDraft = true;
+          s.pr(2).isDraft = true;
+        }),
+      );
+      run.config = { ...run.config, webhooks: true };
+      run.withForksLabeled();
+      let refusing = false;
+      run.at(2 * MIN, (s) => {
+        forkJoins(s);
+        s.addPr(80);
+        refusing = true;
+      });
+      run.at(3 * MIN, (s) => {
+        s.addPr(81);
+      });
+      run.at(5 * MIN, () => {
+        refusing = false;
+      });
+      run.onCall = (_, name, args) =>
+        Effect.sync(() => {
+          if (refusing && name === "removeLabel" && args[1] === 70 && args[2] === TRIGGER) {
+            run.gh.state.failNext.push("removeLabel");
+          }
+        });
+      return run;
+    },
+  },
+];
 
 /** Stack 10 of `size` non-fork drafts, held so it stays queued; then what changes at 2 minutes. */
 const shape = (trunks: 1 | 2, size: 2 | 3, reshape: Reshape, ending: EndingKind) => {

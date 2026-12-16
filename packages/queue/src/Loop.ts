@@ -921,6 +921,24 @@ const exit = (
 const comment = (p: Pending, pr: PrNumber, body: string) => p.write({ op: "comment", pr, body });
 
 /**
+ * An entry leaves its trunk's lane, and with it all the lane keeps of it: the entry, as a suspect
+ * of the bisect too (`Lane.remove`; `Lane.eject` ends the bisect it was the suspect of), a merge
+ * intent naming it, and the trunk's count of its failures. A run is not the lane's: a lane step
+ * ends its own.
+ */
+const leaveLane = (
+  p: Pending,
+  trunk: string,
+  lane: Lane.Lane,
+  number: PrNumber,
+  how: "removed" | "ejected" = "removed",
+): Lane.Lane => {
+  p.clearFailing(trunk, number);
+  const rest = { ...lane, merging: Option.filter(lane.merging, (m) => m.number !== number) };
+  return how === "ejected" ? Lane.eject(rest, number) : Lane.remove(rest, number);
+};
+
+/**
  * Rust's `exit_left`: the PRs that left the queue without MergeLoop merging them. The `has_left`
  * guard is for a lane whose PR left while its entry stayed: the Rust's lanes can hold one, as a
  * tick cut short after an exit and before its lane was saved left it, and a lane carried over from
@@ -1374,8 +1392,9 @@ const sayDropped = (
  * Finishes an ending a sync decided and marked (`ENDING`), as the step that decided it does right
  * after its mark commits: its labels, each as it was if made again, then its records and the mark
  * cleared (`endingRecords`). It changes no lane: that step's own `Lane.sync` takes the ending's
- * entry out, with its PRs dropped. A refused label write fails it (`LabelsRefused`), and the mark
- * stays for a tick to finish (`finishMarks`).
+ * entry out, with its PRs dropped. A refused label write fails it (`LabelsRefused`): the sync sets
+ * the unit aside, as main's does, and the mark stays, as some of its labels may be written, for
+ * the next tick to finish (`finishMarks`).
  */
 const finishEnding = (
   repo: RepoName,
@@ -1389,6 +1408,10 @@ const finishEnding = (
     yield* endingLabels(repo, labels, ending, dropped, new Set());
     endingRecords(p, summaries, labels, ending, dropped, new Set());
   });
+
+/** An ending's own PRs: an ejection's, or the dropped PR. */
+const endingPrs = (ending: Ending, dropped: PrNumber): ReadonlyArray<PrNumber> =>
+  ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [dropped];
 
 /** An ending's labels, each as it was if made again: none on a PR that left (`left`). */
 const endingLabels = (
@@ -1427,8 +1450,7 @@ const endingRecords = (
   dropped: PrNumber,
   left: ReadonlySet<PrNumber>,
 ) => {
-  const prs = ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [dropped];
-  for (const n of prs) {
+  for (const n of endingPrs(ending, dropped)) {
     p.clearLabelHead(n, ENDING);
     if (left.has(n)) continue;
     if (ending.kind === "drop") {
@@ -1452,12 +1474,13 @@ const endingsMarked: Effect.Effect<boolean, StoreError, RepoStore> = Effect.map(
  * Finishes every ending a cut step left marked (`ENDING`), and nothing else: a tick that finds one
  * does this alone, and the next tick reads the repo afresh, with no mark, on main's path. Each
  * ending as its record says: its labels and records (`finishEnding`), and its lane change as the
- * deciding sync's `Lane.sync` made it, the recorded entry taken out of the stored lane of its trunk,
- * with its failures, and each of the unit's PRs exited (`exitLeft`), every other entry left as it
- * is. GitHub is read for each PR's own state alone: one merged or closed gets no label and leaves
- * as any PR that left does, with its own comment; one GitHub no longer has is never read again,
- * and gets an exit only if it has an enqueue open. A refused label write fails the tick, as main's
- * does, and the marks stay: after a cut, the repo's queue waits until they can be written.
+ * deciding sync's `Lane.sync` made it: the recorded entry leaves the stored lane of its trunk
+ * (`leaveLane`) and each of the unit's PRs is exited (`exitLeft`), every other entry left as it
+ * is. GitHub is read for each PR's own state alone: one merged, closed or gone gets no label, and
+ * an exit and its word of leaving only with an enqueue open; one gone is never read again. A
+ * refused label write fails the tick and the marks stay, cut or not: the repo's queue waits until
+ * the ending's labels can be written. Main's sync sets only the refused unit aside and syncs on,
+ * and its next tick decides the unit again from what GitHub shows (`sameAsMain`, named there).
  */
 const finishMarks = (repo: RepoName, p: Pending): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
@@ -1476,7 +1499,7 @@ const finishMarks = (repo: RepoName, p: Pending): Effect.Effect<void, LoopError,
       if (seen.has(row.pr)) continue;
       const ending = decodeEnding(row.head);
       const { labels } = ending;
-      const prs = ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [row.pr];
+      const prs = endingPrs(ending, row.pr);
       for (const n of prs) seen.add(n);
       const summaries = new Map<PrNumber, Lane.PrSummary>();
       const left = new Set<PrNumber>();
@@ -1498,27 +1521,25 @@ const finishMarks = (repo: RepoName, p: Pending): Effect.Effect<void, LoopError,
       const { trunk, number } = ending.entry;
       const lane = yield* p.loadLane(trunk);
       if (!lane.entries.some((e) => e.number === number)) continue;
-      p.saveLane(trunk, Lane.remove(lane, number as PrNumber));
-      p.clearFailing(trunk, number as PrNumber);
-      const held = ending.entry.prs.map((n) => n as PrNumber);
-      for (const n of held.filter((m) => gone.has(m))) {
-        const open = Option.isSome(yield* store.lastEnqueued(n)) && !(yield* p.hasLeft(n));
-        if (open)
+      p.saveLane(trunk, leaveLane(p, trunk, lane, number as PrNumber));
+      // Each of the unit's PRs exits as main's `Lane.sync` exits it (`exitLeft`). One that left,
+      // which main's sync never reads, exits and says how it left only with an enqueue open: one
+      // GitHub no longer has is not read again.
+      const exiting: Array<PrNumber> = [];
+      for (const n of ending.entry.prs.map((m) => m as PrNumber)) {
+        if (!left.has(n)) exiting.push(n);
+        else if (Option.isNone(yield* store.lastEnqueued(n)) || (yield* p.hasLeft(n))) continue;
+        else if (gone.has(n))
           exit(p, summaries, trunk, n, "dequeued", "left the queue", Option.none(), Option.none());
+        else exiting.push(n);
       }
-      const fresh = yield* exitLeft(
-        repo,
-        p,
-        summaries,
-        trunk,
-        held.filter((m) => !gone.has(m)),
-      );
+      const fresh = yield* exitLeft(repo, p, summaries, trunk, exiting);
       // The ending's own PRs say why in their comment; one that left since says how it left.
       yield* commentLeft(
         repo,
         p,
         labels.trigger,
-        fresh.filter((m) => !prs.includes(m) || left.has(m)),
+        fresh.filter((m) => left.has(m)),
       );
     }
   });
@@ -2571,7 +2592,7 @@ const resumeMerge = (
       const current = yield* gh.pullRequest(repo, merge.top);
       const topSha = yield* gh.mergedAs(repo, merge.top, current.headRefOid);
       if (Option.isSome(topSha)) {
-        lane = Lane.remove({ ...lane, merging: Option.none() }, merge.number);
+        lane = leaveLane(p, trunk, lane, merge.number);
         yield* merged(
           repo,
           p,
@@ -2583,15 +2604,13 @@ const resumeMerge = (
           topSha.value,
         );
         p.saveLane(trunk, lane);
-        p.clearFailing(trunk, merge.number);
         return true;
       }
     }
     lane = { ...lane, merging: Option.none() };
     if (Option.isSome(sha)) {
-      lane = Lane.remove(lane, merge.number);
+      lane = leaveLane(p, trunk, lane, merge.number);
       yield* merged(repo, p, read.summaries, trunk, read.settings, merge.prs, merge.top, sha.value);
-      p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
     return Option.isSome(sha);
@@ -3734,12 +3753,12 @@ const finish = (
     let lane: Lane.Lane = { ...c.lane, merging: Option.none() };
     switch (outcome.kind) {
       case "merged":
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         yield* merged(repo, p, summaries, trunk, settings, prs, prs.at(-1) ?? number, outcome.sha);
         break;
       case "ejected": {
         if (Job.judgedChecks(outcome.reason)) yield* keepCheckListings(c, prs, outcome.heads);
-        lane = Lane.eject(lane, number);
+        lane = leaveLane(p, trunk, lane, number, "ejected");
         // The trigger comes off the layers the read shows carrying it; without a read, off each.
         const carrying = (n: PrNumber) =>
           Option.match(now, {
@@ -3798,7 +3817,7 @@ const finish = (
           }),
         );
         for (const n of prs) p.clearLabelHead(n, settings.label);
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         for (const n of prs) {
           exit(
             p,
@@ -3815,7 +3834,7 @@ const finish = (
         break;
       }
       case "left": {
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         const left = yield* exitLeft(repo, p, summaries, trunk, prs);
         yield* commentLeft(repo, p, settings.label, left);
         break;
@@ -3826,7 +3845,7 @@ const finish = (
         break;
       }
       case "pushed":
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         yield* dropFork(repo, p, settings, number, outcome.drop, outcome.why);
         exit(p, summaries, trunk, number, "dequeued", outcome.why, Option.none(), Option.none());
         break;
@@ -3922,9 +3941,8 @@ const resumeStep = (
     if (answered.kind === "merged") {
       const summaries = new Map<PrNumber, Lane.PrSummary>();
       yield* entrySummaries(lane.entries, summaries);
-      lane = Lane.remove(lane, merge.number);
+      lane = leaveLane(p, trunk, lane, merge.number);
       yield* merged(repo, p, summaries, trunk, settings, merge.prs, merge.top, answered.sha);
-      p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
     p.deleteRun(trunk);

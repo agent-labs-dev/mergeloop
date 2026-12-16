@@ -218,11 +218,16 @@ export const endingCase = (
   a: Act,
   lag: { readonly snapshot: Lag; readonly pull: Lag } = { snapshot: "current", pull: "current" },
   recorded = Number.POSITIVE_INFINITY,
+  /** The call of the ending's first label write, and the commit of its mark, just before it. */
+  firstWrite: readonly [number, number] = [Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY],
 ) =>
   Effect.gen(function* () {
     const scenario = scenarios.find((s) => s.name === m.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${m.scenario}`);
     let acted = false;
+    // Whether the person acted before the ending's records committed: its labels are then the
+    // ending's, whatever they did.
+    let early = false;
     let failedAt = -1;
     // The ending's PRs as they were before each of its label writes, by the write's call.
     const history: Array<readonly [number, ReadonlyArray<Pr>]> = [];
@@ -263,13 +268,17 @@ export const endingCase = (
                 const read = pull?.[1][i];
                 if (read !== undefined) s.frozenPulls.set(p, [read, 4]);
               });
+            early = run.committed < recorded;
             act(run, m, a);
           }
         });
     });
     const o = played.outcome;
+    // The cut came after the mark's commit: the queue had decided the ending.
+    const marked = cut.kind === "commit" ? cut.at > firstWrite[1] : cut.at >= firstWrite[0];
     try {
-      check(o, m, cut, a);
+      if (m.job !== true && marked) decided(o, m, cut, a, early);
+      else check(o, m, cut, a);
     } catch (e) {
       if (process.env.DUMP !== undefined) {
         const { appendFileSync } = yield* Effect.promise(() => import("node:fs"));
@@ -279,6 +288,85 @@ export const endingCase = (
     }
   }).pipe(Effect.provide(TestClock.layer()));
 
+/** What a PR's records say it left by. */
+const EXITS = [
+  "ejected",
+  "dequeued",
+  "merged",
+  "merged-outside",
+  "cancelled",
+  "pushed",
+  "unpinned",
+];
+
+/**
+ * A sync's ending whose mark was written: the queue's decision, recorded exactly once, as that
+ * ending, for that reason, with no exit of another kind and no word of leaving, whatever any read
+ * showed; and no mark left. Two acts a read can show change it, and only when the read shows them:
+ * a PR closed leaves as any PR that left does (nothing of the ending, or the ending as decided if
+ * the read was too far behind to show it), and a person's labelling again keeps their labels. With
+ * no such act, a PR the person acted on before the ending's records shows the ending's labels.
+ */
+const decided = (o: Played["outcome"], m: Making, cut: Cut, a: Act, early: boolean) => {
+  const at = JSON.stringify(cut);
+  const isEnding = (k: string) => (m.ejects ? k === "ejected" : k === "pushed" || k === "unpinned");
+  const relabelled = a === "retrigger" || a === "retriggerClean";
+  for (const n of m.prs) {
+    const events = o.events.filter(([p]) => p === n).map(([, k]) => k);
+    const comments = o.comments.filter(([p]) => p === n).map(([, b]) => b);
+    expect(
+      comments.filter((b) => b.startsWith("Left the queue: the `mergeloop` label was removed")),
+      `${at} #${n}: no word of a removal`,
+    ).toEqual([]);
+    if (a === "close") {
+      expect(
+        events.filter(isEnding).length,
+        `${at} #${n}: at most the decided ending`,
+      ).toBeLessThanOrEqual(1);
+      continue;
+    }
+    const first = events.findIndex(isEnding);
+    expect(first, `${at} #${n}: the decided ending recorded`).toBeGreaterThanOrEqual(0);
+    // Its enqueue: from the enqueue before it to the next.
+    const from = events.slice(0, first).lastIndexOf("enqueued") + 1;
+    const next = events.indexOf("enqueued", first);
+    const its = events.slice(from, next < 0 ? events.length : next);
+    if (relabelled) {
+      // The person's labelling is theirs to decide afresh: what follows the decided ending is.
+      expect(
+        its.filter(isEnding).length,
+        `${at} #${n}: decided, then the person's`,
+      ).toBeLessThanOrEqual(2);
+      continue;
+    }
+    expect(its.filter(isEnding), `${at} #${n}: recorded exactly once`).toEqual([events[first]]);
+    // A queued fork's drop leaves the lane as the sync records it: dequeued, with no comment.
+    const other = its.filter(
+      (k) => EXITS.includes(k) && !isEnding(k) && (m.ejects || k !== "dequeued"),
+    );
+    expect(other, `${at} #${n}: no exit of another kind`).toEqual([]);
+    expect(
+      comments.filter((b) => b.startsWith("Left the queue")),
+      `${at} #${n}: no word of leaving`,
+    ).toEqual([]);
+    const said = comments.filter((b) => b.startsWith(m.said));
+    expect(said.length, `${at} #${n}: said in its own words`).toBeGreaterThanOrEqual(1);
+    if (early) {
+      expect(said.length, `${at} #${n}: said once`).toBe(1);
+      const labels = (o.prs.find(([p]) => p === n)?.[2] ?? []) as ReadonlyArray<string>;
+      expect(labels.includes(TRIGGER), `${at} #${n}: the trigger off, as decided`).toBe(false);
+      if (m.ejects) {
+        expect(labels.includes(FAILED), `${at} #${n}: the failed label on, as decided`).toBe(true);
+      }
+    }
+  }
+  expect(
+    o.marks.filter((r) => r.label.endsWith(":ending")),
+    `${at}: no ending mark left`,
+  ).toEqual([]);
+};
+
+/** A case whose cut came before any mark: nothing was decided, and the step decides again. */
 const check = (o: Played["outcome"], m: Making, cut: Cut, a: Act) => {
   const at = JSON.stringify(cut);
   // A person who put the trigger back decided again: a second ending is theirs.
@@ -384,9 +472,11 @@ export const sweepEndings = async (
             for (const [what, all] of Object.entries(cuts)) {
               const test = mainsOwn(m, what, a, { snapshot, pull }) ? it.fails : it.effect;
               test(`${m.job === true ? "a job's: " : ""}${m.scenario}, ${what}, the person: ${a}, the snapshot ${snapshot}, a PR's read ${pull}`, () =>
-                Effect.forEach(all, (cut) => endingCase(m, cut, a, { snapshot, pull }, recorded), {
-                  discard: true,
-                }));
+                Effect.forEach(
+                  all,
+                  (cut) => endingCase(m, cut, a, { snapshot, pull }, recorded, firstWrite),
+                  { discard: true },
+                ));
             }
           }
         }

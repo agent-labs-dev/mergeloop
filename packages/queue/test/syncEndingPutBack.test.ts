@@ -5,10 +5,10 @@ import { Fake, TRIGGER } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 // A sync's ejection of a fork cut after its trigger came off, before its records: a person puts
-// the trigger back before the replay. The timeline shows it put back, so the replay leaves the PR
-// to the sync, which reads the new labelling as it would any: the person's label stays. Finishing
-// the ejection instead would take it off and say the PR was ejected.
-it.effect("aTriggerPutBackAfterACutEjectionIsAPersonsQueueingAgain", () => {
+// the trigger back before the replay. The replay records the ejection that was decided, once, and
+// the read shows the person's labelling after the decision, so it writes none of the ending's
+// labels: the person's trigger stays, for the next read to take as a new queueing.
+it.effect("aTriggerPutBackAfterACutEjectionIsKeptAndTheEjectionRecordedOnce", () => {
   const run = Run.new(
     new Fake((s) => {
       s.required = ["ci"];
@@ -42,8 +42,9 @@ it.effect("aTriggerPutBackAfterACutEjectionIsAPersonsQueueingAgain", () => {
       expect(acted).toBe(true);
       yield* run.tryTick();
       expect(run.labels(1)).toContain(TRIGGER);
-      expect((yield* run.events()).filter(([, k]) => k === "ejected")).toEqual([]);
-      expect(run.commentsOn(1).filter((c) => c.startsWith("Ejected:"))).toEqual([]);
+      expect((yield* run.events()).filter(([, k]) => k === "ejected")).toHaveLength(1); // was: none
+      expect(run.commentsOn(1).filter((c) => c.startsWith("Ejected:"))).toHaveLength(1); // was: none
+      expect(run.commentsOn(1).filter((c) => c.startsWith("Left the queue"))).toEqual([]); // new
     }),
     run.layer,
   );

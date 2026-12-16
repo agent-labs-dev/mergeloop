@@ -558,6 +558,9 @@ export class State {
    */
   readonly miscounted = new Map<number, number>();
 
+  /** PRs whose reads give no count of their label events, as an answer may not. */
+  readonly uncounted = new Set<number>();
+
   /** PR `pr` as a read shows it: its timeline lagging, if it is, each event with its node id. */
   timelineAsRead(pr: Pr): Pr {
     const lag = this.laggingTimelines.get(pr.number);
@@ -571,11 +574,14 @@ export class State {
       if (off === 1) this.miscounted.delete(pr.number);
       else this.miscounted.set(pr.number, off - 1);
     }
-    return {
+    const read = {
       ...pr,
       labelEvents: window.map((e) => this.placed(e)),
       labelEventCount: this.countOf(window) + (off > 0 ? 1 : 0),
     };
+    if (!this.uncounted.has(pr.number)) return read;
+    const { labelEventCount: _, ...uncounted } = read;
+    return uncounted;
   }
 
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */

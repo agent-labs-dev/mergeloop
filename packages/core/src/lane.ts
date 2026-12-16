@@ -334,6 +334,11 @@ export const PendingMerge = Schema.Struct({
   prs: Schema.Array(PrNumber),
   top: PrNumber,
   head: Schema.String,
+  /**
+   * The heads the merge waits at for the review's rows to commit: kept by the intent, so a merge
+   * that leaves it forgets them. None outside such a wait.
+   */
+  waited: Schema.optionalKey(Schema.String),
 });
 export type PendingMerge = typeof PendingMerge.Type;
 

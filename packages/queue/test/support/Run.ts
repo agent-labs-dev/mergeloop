@@ -110,8 +110,8 @@ export class Run {
   builders: Builders["Service"] | undefined;
   /** Getting ready off the lane, off unless a test turns it on. */
   prep: Prep["Service"] | undefined;
-  /** The review gate, if a test sets one: off otherwise. */
-  review: ReviewGate["Service"] | undefined;
+  /** The review gate, what a test sets of it: off otherwise. */
+  review: Partial<ReviewGate["Service"]> | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -290,7 +290,9 @@ export class Run {
       QueueConfig.layer(this.config),
       this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
-      this.review === undefined ? ReviewGate.off : Layer.succeed(ReviewGate, this.review),
+      this.review === undefined
+        ? ReviewGate.off
+        : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review }),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       Flakes.off,
       this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),
@@ -542,11 +544,14 @@ export class Run {
         const q = yield* QueueStore;
         const store = yield* RepoStore;
         const ticks = Number(Option.getOrElse(yield* store.meta(Loop.META.ticksDone), () => "0"));
+        // An ending marked is work left: the next tick finishes it, whenever it comes.
+        const marked = (yield* store.labelRows).some((r) => r.label.endsWith(":ending"));
         const busy =
           (yield* q.runs).length > 0 ||
           (yield* q.outbox(1)).length > 0 ||
           self.rebase.completions.length > 0 ||
-          self.scheduled.length > 0;
+          self.scheduled.length > 0 ||
+          marked;
         if (busy) quietSince = -1;
         else if (quietSince < 0) quietSince = ticks;
         return quietSince >= 0 && ticks >= quietSince + 2;
@@ -671,7 +676,7 @@ export class Run {
   }
 
   /** The job results due by now, handed to the queue as a job's callback does; and timed changes. */
-  private results(queue: Queue["Service"]) {
+  results(queue: Queue["Service"]) {
     const self = this;
     return Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;

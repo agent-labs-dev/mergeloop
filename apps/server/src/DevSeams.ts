@@ -68,6 +68,12 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
           Effect.asVoid,
           Effect.provide(context),
         ) as Effect.Effect<void, SandboxError | NotPorted>,
+      // Best effort, as every sandbox's: a cancel the test's fakes do not take changes nothing.
+      cancel: (id) =>
+        forward(url, { seam: "sandbox", method: "cancel", args: [id], repoId }).pipe(
+          Effect.ignore,
+          Effect.provide(context),
+        ),
     }),
   );
 

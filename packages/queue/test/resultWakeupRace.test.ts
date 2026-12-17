@@ -42,7 +42,7 @@ it.effect("aResultArrivingWhileResultsAreReadKeepsItsWakeup", () => {
     FeaturesOff,
     QueueConfig.layer(),
     Workspace.layer(defaultSettings()),
-    Layer.succeed(Sandbox, Sandbox.of({ start: () => Effect.void })),
+    Layer.succeed(Sandbox, Sandbox.of({ start: () => Effect.void, cancel: () => Effect.void })),
   );
   const layer = Queue.layer(Option.getOrThrow(RepoName.parse("o/r"))).pipe(
     Layer.provideMerge(env),
@@ -167,7 +167,7 @@ const interleaved = (at: number) =>
       FeaturesOff,
       QueueConfig.layer(),
       Workspace.layer(defaultSettings()),
-      Layer.succeed(Sandbox, Sandbox.of({ start: () => Effect.void })),
+      Layer.succeed(Sandbox, Sandbox.of({ start: () => Effect.void, cancel: () => Effect.void })),
     );
     const layer = Queue.layer(Option.getOrThrow(RepoName.parse("o/r"))).pipe(
       Layer.provideMerge(env),

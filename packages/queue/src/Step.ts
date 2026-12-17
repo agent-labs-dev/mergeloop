@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
 import type { Enqueues } from "./Run.ts";
+import { Sandbox } from "./Sandbox.ts";
 import { Analytics, type GateStep } from "./Seams.ts";
 
 type Logged =
@@ -397,11 +398,15 @@ export class Pending {
 
   /**
    * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
-   * `consumed`, then tells analytics.
+   * `consumed`, then tells analytics, and asks the sandbox to stop each job a run ended without.
    */
   commit(
     consumed: Option.Option<readonly [string, number]>,
-  ): Effect.Effect<Option.Option<number>, StoreError, RepoStore | QueueStore | Analytics | GitHub> {
+  ): Effect.Effect<
+    Option.Option<number>,
+    StoreError,
+    RepoStore | QueueStore | Analytics | GitHub | Sandbox
+  > {
     const self = this;
     return Effect.gen(function* () {
       const store = yield* RepoStore;
@@ -503,6 +508,12 @@ export class Pending {
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
+      }
+      // The jobs a run ended without, now the ending stands.
+      const unwaited = self.jobs.flatMap((j) => (j.kind === "finish" ? [j.id] : []));
+      if (unwaited.length > 0) {
+        const sandbox = yield* Sandbox;
+        for (const id of unwaited) yield* sandbox.cancel(id);
       }
       // The review gate's writes on GitHub: only now, after what they show has committed, and
       // none of a PR the step refused, or ended: ejected, let go or merged.

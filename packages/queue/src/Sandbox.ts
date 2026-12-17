@@ -90,5 +90,13 @@ export class Sandbox extends Context.Service<
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
      */
     readonly start: (job: SandboxJob) => Effect.Effect<void, SandboxError | NotPorted>;
+    /**
+     * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
+     * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a
+     * job is cancelled only for an ending that stands. Best effort, never failing: a job asked in
+     * vain runs to its end, and its result, which the run's ending already replaced, changes
+     * nothing. A job already done, or never started, is no matter.
+     */
+    readonly cancel: (id: string) => Effect.Effect<void>;
   }
 >()("@mergeloop/queue/Sandbox") {}

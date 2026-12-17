@@ -89,7 +89,9 @@ export class Fakes {
               ) => Effect.Effect<unknown, unknown>
             )(...args),
           ).pipe(Effect.provide(fakes.gh.layer()))
-        : fakes.sandbox.start(args[0] as SandboxJob);
+        : call.method === "cancel"
+          ? fakes.sandbox.cancel(args[0] as string)
+          : fakes.sandbox.start(args[0] as SandboxJob);
     return Effect.runPromiseExit(Effect.provideService(effect, Clock.Clock, fakes.clock)).then(
       (exit): WireAnswer =>
         Exit.isSuccess(exit)

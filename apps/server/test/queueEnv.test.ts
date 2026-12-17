@@ -188,7 +188,10 @@ const reviewOf = (w: World, repo: RepoConfig.RepoSettings) =>
   }).pipe(Effect.provide(env(w)));
 
 /** A sandbox no test here starts a job on. */
-const aSandbox = Sandbox.of({ start: () => Effect.die("no job is started here") });
+const aSandbox = Sandbox.of({
+  start: () => Effect.die("no job is started here"),
+  cancel: () => Effect.void,
+});
 
 /** A step that keeps nothing the gate writes. */
 const NO_STEP = {
@@ -225,6 +228,7 @@ describe("the queue's world in a repository's object", () => {
     const started: Array<string> = [];
     const sandbox = Sandbox.of({
       start: (job) => Effect.sync(() => void started.push(job.id)),
+      cancel: () => Effect.void,
     });
     return Effect.gen(function* () {
       yield* (yield* Sandbox).start({ id: "j1" } as never);

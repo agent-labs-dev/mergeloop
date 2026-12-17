@@ -268,6 +268,8 @@ export class Run {
       Sandbox.of({
         start: (job) =>
           this.intercept("sandbox.start", ["sandbox", job.number, job.id], this.rebase.start(job)),
+        // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
+        cancel: (id) => this.rebase.cancel(id),
       }),
     );
     const status = Layer.succeed(

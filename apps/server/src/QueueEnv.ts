@@ -158,6 +158,8 @@ export const noSandbox = Layer.succeed(
   Sandbox.of({
     start: () =>
       Effect.fail(new NotPorted({ feature: "sandbox", where: "this deployment has no sandbox" })),
+    // No job ever starts: none to stop.
+    cancel: () => Effect.void,
   }),
 );
 

@@ -2,7 +2,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
 import { GitHub, PullRequest } from "@mergeloop/github";
-import { Analytics, defaultSettings, Pending } from "@mergeloop/queue";
+import { Analytics, defaultSettings, Pending, Sandbox } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -10,10 +10,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { reviewGate } from "../src/index.ts";
 
+/** No job starts in these steps; a run that ends asks none to stop. */
+const noJobs = Layer.succeed(
+  Sandbox,
+  Sandbox.of({ start: () => Effect.die("no job starts here"), cancel: () => Effect.void }),
+);
+
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 const NOW = 1_800_000_000_000;
 const pr = (n: number) => n as PrNumber;
-const baseStores = Layer.mergeAll(Store.layer, Store.QueueStore.layer, Analytics.off).pipe(
+const baseStores = Layer.mergeAll(Store.layer, Store.QueueStore.layer, Analytics.off, noJobs).pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 

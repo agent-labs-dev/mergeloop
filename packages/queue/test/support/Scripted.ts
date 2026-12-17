@@ -53,6 +53,9 @@ export class Scripted {
   /** How many rebases a run makes before it is taken for a loop. */
   maxRebases = 5;
 
+  /** The ids asked to stop, in order, each time asked: the job's result still comes. */
+  readonly cancelled: Array<string> = [];
+
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
   completions: Array<Completion> = [];
@@ -84,6 +87,10 @@ export class Scripted {
       const after = Duration.toMillis(scripted.after ?? self.delay);
       self.completions.push({ id: job.id, at: now + after, result: scripted.result });
     });
+  }
+
+  cancel(id: string): Effect.Effect<void> {
+    return Effect.sync(() => void this.cancelled.push(id));
   }
 
   private run(job: SandboxJob): JobResult {

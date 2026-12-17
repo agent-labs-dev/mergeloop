@@ -76,7 +76,7 @@ jobs:
           pnpm -r --workspace-concurrency=1 test
 
   # The tests that start a local runtime: the Alchemy stack deployed to local emulators, and the job
-  # runner's object in local workerd. No cloud account and no secrets, so it runs on a fork PR too.
+  # runner's object and the gate's sender in local workerd. No cloud account and no secrets, so it runs on a fork PR too.
   # A job of its own beside `ts`, so a slow or failed unit test never keeps these from running.
   ts-runtime:
     if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
@@ -92,6 +92,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter @mergeloop/server test:dev
           pnpm --filter @mergeloop/sandbox test:runtime
+          pnpm --filter @mergeloop/gate test:runtime
 
   # The packages with sweeps (a `test:sweeps` script), each split into its `sweepShards`: the
   # matrix of `ts-sweeps`.

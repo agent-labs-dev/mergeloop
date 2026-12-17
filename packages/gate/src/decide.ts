@@ -18,7 +18,7 @@
 // The headers sent are the row's, each once, each value printable ASCII or a tab. Framing is never
 // copied: the platform frames what it sends. The request's own framing must be unambiguous (one
 // `Content-Length` of digits, or `Transfer-Encoding: chunked` alone), and its length is handed on
-// for the body to be sent with.
+// for the body to be sent with. A GET or HEAD that says it has a body is refused.
 import { type Credential, type Phase, type Props, type Route, type Row, rowsFor } from "./rows.ts";
 
 export type { Props } from "./rows.ts";
@@ -43,7 +43,11 @@ export type Reason =
   | "host"
   | "path"
   | "encoding"
-  | "route";
+  | "route"
+  /** Its row has a token, and no window of it is open. */
+  | "window"
+  /** The job's budget of requests is spent. */
+  | "budget";
 
 /** What a denial says for the job's events: bounded, printable. */
 export interface Denial {
@@ -214,6 +218,12 @@ export const decide = (props: unknown, req: Request): Decision => {
   if (declared !== undefined && (chunked !== undefined || !/^\d{1,15}$/.test(declared)))
     return deny("header");
   if (chunked !== undefined && chunked.toLowerCase() !== "chunked") return deny("header");
+  // A GET or HEAD carries no body: one that says it does is refused, whatever its length.
+  if (
+    (req.method === "GET" || req.method === "HEAD") &&
+    ((declared !== undefined && Number(declared) > 0) || chunked !== undefined)
+  )
+    return deny("header");
 
   if (req.url.length > URL_MAX || !/^[\x21-\x7e]*$/.test(req.url)) return deny("url");
   const m = URL_FORM.exec(req.url);

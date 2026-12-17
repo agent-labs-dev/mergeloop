@@ -127,6 +127,16 @@ describe("the budgets", () => {
         const gone = G.grant(l, spent, caller, false, decision, true, 0);
         expect(gone).toEqual({ ledger: l, spent, grant: { _tag: "Refused" } });
       }
+      // A request the gate denies is refused, internal or not.
+      const denied = Gate.decide(propsOn(job, "job.mergeloop.internal"), {
+        method: "GET",
+        url: "http://job.mergeloop.internal/jobs/other",
+        headers: [],
+      });
+      expect(denied._tag).toBe("Deny");
+      expect(G.grant(ledger(job), G.none(1), caller, false, denied, false, 0).grant).toEqual({
+        _tag: "Refused",
+      });
       // What it asks of an internal host with no token goes on, and changes nothing.
       const l = ledger(job);
       const spent = { ...G.none(1), requests: Budgets.EXTERNAL_REQUESTS };
@@ -160,9 +170,9 @@ describe("the budgets", () => {
         expect(spec).toEqual({ ledger: C.EMPTY, spent: G.none(1), grant: { _tag: "Pass" } });
         const npm = G.grant(C.EMPTY, G.none(1), caller, true, npmOf(job), true, 0);
         expect([npm.grant, npm.spent.requests]).toEqual([{ _tag: "Pass" }, 1]);
-        expect(G.grant(C.EMPTY, G.none(1), caller, true, fetchOf(job), true, 0).grant).toEqual({
-          _tag: "Refused",
-        });
+        // Refused by custody: it does not go out, and is not counted as one that did.
+        const refused = G.grant(C.EMPTY, G.none(1), caller, true, fetchOf(job), true, 0);
+        expect([refused.grant, refused.spent.requests]).toEqual([{ _tag: "Refused" }, 0]);
         // Its external requests still counted against the attempt's budget, and refused past it.
         const spent = { ...G.none(1), requests: Budgets.EXTERNAL_REQUESTS };
         const over = G.grant(C.EMPTY, spent, caller, true, npmOf(job), true, 0);
@@ -306,6 +316,8 @@ describe("the gate's own sender", () => {
         const { h, runner, job } = yield* started;
         yield* runner.spec(caller);
         yield* runner.done(caller);
+        // Its result taken, and the job on to publishing: what done owed has run.
+        expect(R.stateOf(h.s.job as R.Job)).toBe("Publishing:booting");
         const after = h.s.job as R.Job;
         expect(C.isLive(after, caller, 0)).toBe(false);
         const box = yield* senderFor(runner, caller);

@@ -1,9 +1,9 @@
 //! What the Rust job leaves for each scenario of `packages/job/test/fixtures/job/scenarios.json`:
 //! the real `mergepatrol job` binary, given the scenario's spec on stdin and run on its fixture
 //! repository with the commit time fixed, so that its commits have the same ids each time. It
-//! writes the result file whole, a review's file whole where there is one, and what the bundle
-//! holds to `job.rust.jsonl` beside them, for the
-//! job program's port to be held to. Regenerate with `packages/job/test/fixtures/regenerate.sh`.
+//! writes the result file whole, a review's or an answer's file whole where there is one, and what
+//! the bundle holds to `job.rust.jsonl` beside them, for the job program's port to be held to.
+//! Regenerate with `packages/job/test/fixtures/regenerate.sh`.
 
 #![cfg(test)]
 
@@ -189,9 +189,12 @@ fn the_job_fixtures_are_what_the_rust_job_leaves() {
         let bundled = out.join("result.bundle");
         let bundle = bundled.exists().then(|| bundle(&tmp, &fixture, &bundled));
         let mut entry = json!({ "name": sc["name"], "result": result, "bundle": bundle });
-        // A review's file, whole: only where the job wrote one.
+        // A review's file, whole: only where the job wrote one. An answer's the same.
         if let Ok(review) = std::fs::read_to_string(out.join("review.json")) {
             entry["review"] = json!(review);
+        }
+        if let Ok(answer) = std::fs::read_to_string(out.join("answer.md")) {
+            entry["answer"] = json!(answer);
         }
         written.push_str(&format!("{entry}\n"));
     }

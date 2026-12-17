@@ -19,6 +19,7 @@ import {
 } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
 import { agentOf } from "./agent/resolver.ts";
+import { answer } from "./answerTask.ts";
 import * as Budget from "./budget.ts";
 import * as Child from "./child.ts";
 import * as Command from "./command.ts";
@@ -489,8 +490,6 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
   // The gate adds the fetch's credential; a job given one of its own holds what it never should.
   if (spec.token !== "")
     throw new Error("the job was given a token: the gate adds the fetch's credential");
-  if (spec.task.type === "question")
-    throw new Error(`a ${spec.task.type} job is not part of this job program yet`);
   const refspecs = [
     Git.refspec(`refs/heads/${spec.trunk}`, `refs/remotes/origin/${spec.trunk}`),
     Git.refspec(spec.head_ref, "refs/mergepatrol/head"),
@@ -520,6 +519,10 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
     return review({ spec, maxTurns, dir, out, checks, event: (k, m) => event(events, k, m) }, task);
   }
   const job: Job = { spec, dir, out, checks: await checksFor(spec, dir, events), events };
+  // An answer returns what the agent said, not code: it writes `answer.md`, and no bundle. Its
+  // checks are read first, as the Rust reads them for every task, though it runs none.
+  if (task.type === "question")
+    return answer({ spec, dir, out, event: (k, m) => event(events, k, m) }, task);
   if (task.type === "fix_checks") {
     const verifying = (what: string) => verify(spec, dir, what, events);
     const said = (kind: string, message: string) => event(events, kind, message);

@@ -1226,5 +1226,616 @@
       }
     },
     "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\nprintf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"Fixed.\\\\nMERGELOOP_COMMIT: fix prompt $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question is answered in plain text",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question's answer is written trimmed, its lines kept",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"\\n  Line 5 counts from one.\\n\\nThe caller adds one back.  \\n\\n\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that shows the finding wrong withdraws it",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is right: the caller adds one back.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The caller adds one back, so it is right.\\nVERDICT: withdrawn\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that shows the code does what is meant says intended",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Counting from one is on purpose.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"It is meant to count from one.\\nVERDICT: intended\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply the finding survives says it stands",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Nothing adds one back.\\nVERDICT: stands\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that names no verdict is written as it is",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I could not tell.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that names two verdicts is written as it is",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"VERDICT: withdrawn\\nOr not.\\nVERDICT: stands\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question's prompt and read-only tools are the Rust's: their checksum in the answer",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"question argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a reply's prompt is the Rust's: its checksum in the answer",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is right: the caller adds one back.",
+        "sent_back": true
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"reply argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question about a finding whose code has since changed is asked all the same",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "gone.txt",
+          "line": 99,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Is it still there?",
+        "sent_back": false
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"moved argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question about the whole PR names no place",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The whole PR is fine.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an answer that edits the checkout returns no code",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "printf 'edited by the agent\\n' > a.txt\nprintf 'new\\n' > new.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Edited, though it should not.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that answers nothing fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"  \\n\\t \", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that gives up on a question fails as given up",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_GIVE_UP: the code cannot tell\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that fails a question fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"the model broke off\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "an agent past its turns on a question fails as failed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "max_turns": 2
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent out of its time on a question fails as failed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "timeout_secs": 1
+    },
+    "agent": "sleep 5\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"late\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a question without a key fails with the reason",
+    "repo": "review",
+    "spec": {
+      "api": null,
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question to a Codex model is answered",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "cli": "codex",
+    "agent": "cat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Because it is.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 1000, \"cached_input_tokens\": 0, \"cache_write_input_tokens\": 0, \"output_tokens\": 100, \"reasoning_output_tokens\": 0}}\nLINE\n"
+  },
+  {
+    "name": "a question on a head the trunk moved on from reads the PR's own changes, from their merge base",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "author",
+      "trunk_sha": "trunk-moved"
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"moved trunk argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
   }
 ]

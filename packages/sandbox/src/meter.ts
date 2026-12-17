@@ -8,7 +8,14 @@
 // still in flight cut (each spends what it reserved), as the proxy's `summaryOf` gives it; none
 // for a job never granted the proxy, which no call could reach.
 import type { Metered } from "@mergeloop/core";
-import { decodeKept, encodeKept, type Kept, type KeptRow, summaryOf } from "@mergeloop/proxy";
+import {
+  decodeKept,
+  encodeKept,
+  type Kept,
+  type KeptRow,
+  KeptUnreadable,
+  summaryOf,
+} from "@mergeloop/proxy";
 import * as P from "./proxyToken.ts";
 import type * as R from "./runner.ts";
 
@@ -18,18 +25,33 @@ export interface Row {
   readonly kept: KeptRow;
 }
 
-/** The record of `attempt`: the row's if it is that attempt's, else a fresh one. */
-export const keptFor = (row: Row | undefined, attempt: number): Kept =>
-  decodeKept(row?.attempt === attempt ? row.kept : undefined);
+/**
+ * The record of `attempt`: the row's, read whole, if it is that attempt's; a fresh one for none,
+ * or for another attempt's. A row with no attempt, or of no row's shape, is refused
+ * (`KeptUnreadable`), never read as a record that spent nothing.
+ */
+export const keptFor = (row: Row | undefined, attempt: number): Kept => {
+  if (row === undefined) return decodeKept(undefined);
+  const o = row as unknown;
+  if (
+    o === null ||
+    typeof o !== "object" ||
+    Object.keys(o).length !== 2 ||
+    typeof (o as Row).attempt !== "number" ||
+    !("kept" in o)
+  )
+    throw new KeptUnreadable("the proxy's record's row cannot be read");
+  return decodeKept(row.attempt === attempt ? row.kept : undefined);
+};
 
 export const rowOf = (attempt: number, kept: Kept): Row => ({ attempt, kept: encodeKept(kept) });
 
 /**
- * Whether the attempt the record holds has ended, so what it spent can be read: it has its result,
- * being told it (`Notifying`) or told (`Delivered`). Every other state may still admit a call.
+ * Whether the attempt the record holds has ended, so what it spent can be read: its phase holds
+ * the attempt's result, the one its delivery is made of, in whatever state. Read from the record
+ * itself, so no state that holds a result is left out.
  */
-export const ended = (job: R.Job): boolean =>
-  job.phase._tag === "Notifying" || job.phase._tag === "Delivered";
+export const ended = (job: R.Job): boolean => "result" in job.phase;
 
 /** What the job's result carries of `kept`: its spend, with the grant's model; none if none. */
 export const meteredOf = (job: R.Job, kept: Kept): Metered.Summary | undefined =>

@@ -1,7 +1,9 @@
 // A request against the closed shape (`shape.ts`, `shapes.json`): its route and query, its
 // headers by name and, where kept, by value, and its body field by field. The first thing the
 // recordings never showed is named; a request with none passes.
+
 import type { Json } from "./json.ts";
+import { cutText } from "./json.ts";
 import {
   items,
   LIST_HEADERS,
@@ -24,7 +26,7 @@ export interface Unseen {
 const shown = (v: string) => JSON.stringify(v.length > 64 ? `${v.slice(0, 64)}…` : v);
 
 /** A key a CLI sent, as a refusal's path may name it: as short as `shown` keeps a value. */
-export const keyShown = (k: string) => (k.length > 64 ? `${k.slice(0, 64)}…` : k);
+export const keyShown = (k: string) => cutText(k, 65);
 
 const kindOf = (v: Json) =>
   v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : typeof v;

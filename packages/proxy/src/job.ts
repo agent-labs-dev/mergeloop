@@ -27,6 +27,7 @@
 // calls refused, answered and cut.
 import { Metered, Price } from "@mergeloop/core";
 import type { Provider } from "./grant.ts";
+import { cutText } from "./json.ts";
 import type { Unit } from "./meter.ts";
 import type { Outcome } from "./relay.ts";
 import type { Refusal } from "./request.ts";
@@ -203,6 +204,12 @@ export const EVENT_TEXT_MAX = 128;
 /** How far the count of events past `EVENTS_KEPT` goes; past it, an event changes nothing. */
 export const DROPPED_MAX = 1_000;
 /**
+ * How far the count of the provider's refusals goes; past it, another changes nothing. The refund
+ * rule asks only whether any refusal was counted (and no model answered), so a count stopped here
+ * reads to it as one that went on.
+ */
+export const REFUSALS_MAX = 1_000;
+/**
  * How many calls may wait for room at once. One past it is refused at once as a call that waited
  * its time out is (`in-flight`): a cap the job program already takes, and no provider's refusal.
  */
@@ -247,10 +254,6 @@ export const emptyKept = (): Kept => ({
   closed: false,
 });
 
-/** `text` as the record keeps it: within `EVENT_TEXT_MAX`, cut with a mark. */
-const kept = (text: string) =>
-  text.length > EVENT_TEXT_MAX ? `${text.slice(0, EVENT_TEXT_MAX - 1)}…` : text;
-
 /**
  * The record's rules over `k`, which each one changes in place: the port's methods, each given who
  * may call as the record reads it now. The record in memory and the runner's durable one both run
@@ -267,7 +270,7 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
     else k.tokens = add(k.tokens, usage);
   };
   const reserved = () => [...k.inFlight.values()].reduce((a, b) => a + b, 0);
-  return {
+  const open = {
     admit: (
       access: Access | undefined,
       route: "generation" | "count",
@@ -276,7 +279,6 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       now: number,
       ticket?: number,
     ): Admission => {
-      if (k.closed) return { _tag: "Ended" };
       for (const [t, asked] of k.waiting) if (now - asked > STALE_MS) k.waiting.delete(t);
       for (const [id, until] of k.leases) if (now >= until) release(id, k.inFlight.get(id) ?? 0);
       const leave = () => {
@@ -323,7 +325,7 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       return { _tag: "Admitted", id, until };
     },
     withdraw: (ticket: number) => {
-      if (!k.closed) k.waiting.delete(ticket);
+      k.waiting.delete(ticket);
     },
     settle: (id: number, amount: number, usage: Price.Usage = Price.EMPTY_USAGE) =>
       release(id, amount, usage),
@@ -338,21 +340,37 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       k.closed = true;
     },
     answered: (outcome: Outcome) => {
-      if (k.closed) return;
-      if (outcome === "refusal") k.refusals++;
+      if (outcome === "refusal" && k.refusals < REFUSALS_MAX) k.refusals++;
       if (outcome === "model-response") k.responses++;
     },
     /** An event kept with each of its texts cut to `EVENT_TEXT_MAX`, whoever wrote it. */
     event: (e: ProxyEvent) => {
-      if (k.closed) return;
       if (k.events.length < EVENTS_KEPT)
         k.events.push(
           Object.fromEntries(
-            Object.entries(e).map(([key, v]) => [key, typeof v === "string" ? kept(v) : v]),
+            Object.entries(e).map(([key, v]) => [
+              key,
+              typeof v === "string" ? cutText(v, EVENT_TEXT_MAX) : v,
+            ]),
           ) as unknown as ProxyEvent,
         );
       else if (k.dropped < DROPPED_MAX) k.dropped++;
     },
+  };
+  // Closed, checked once for every rule: `admit` answers `Ended`, and the rest change nothing.
+  const ENDED: Admission = { _tag: "Ended" };
+  const unlessClosed =
+    <A extends ReadonlyArray<unknown>, R>(f: (...a: A) => R, closed: R) =>
+    (...a: A): R =>
+      k.closed ? closed : f(...a);
+  return {
+    admit: unlessClosed(open.admit, ENDED),
+    withdraw: unlessClosed(open.withdraw, undefined),
+    settle: unlessClosed(open.settle, undefined),
+    cut: unlessClosed(open.cut, undefined),
+    close: unlessClosed(open.close, undefined),
+    answered: unlessClosed(open.answered, undefined),
+    event: unlessClosed(open.event, undefined),
   };
 };
 
@@ -375,46 +393,60 @@ export const encodeKept = (k: Kept): KeptRow => ({
 /** A row the record cannot read: no record is made of it, never one that spent nothing. */
 export class KeptUnreadable extends Error {}
 
+const isNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const isPairs = (v: unknown): v is ReadonlyArray<readonly [number, number]> =>
-  Array.isArray(v) &&
-  v.every((p) => Array.isArray(p) && p.length === 2 && p.every((x) => typeof x === "number"));
+  Array.isArray(v) && v.every((p) => Array.isArray(p) && p.length === 2 && p.every(isNumber));
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+const TOKEN_KINDS = Object.keys(Price.EMPTY_USAGE);
+
+/** Every field of a row, and what it must be: nothing more, nothing less, nothing defaulted. */
+const ROW_FIELDS: Readonly<Record<keyof KeptRow, (v: unknown) => boolean>> = {
+  requests: isNumber,
+  counts: isNumber,
+  inFlight: isPairs,
+  leases: isPairs,
+  unit: (v) => v === null || v === "usd" || v === "tokens",
+  spent: isNumber,
+  tokens: (v) =>
+    isObject(v) &&
+    Object.keys(v).length === TOKEN_KINDS.length &&
+    TOKEN_KINDS.every((kind) => isNumber(v[kind])),
+  refusals: isNumber,
+  responses: isNumber,
+  cut: isNumber,
+  events: (v) => Array.isArray(v) && v.every((e) => isObject(e) && typeof e.kind === "string"),
+  waiting: isPairs,
+  next: isNumber,
+  nextTicket: isNumber,
+  dropped: isNumber,
+  closed: (v) => typeof v === "boolean",
+};
 
 /**
- * A `Kept` back from its row; a fresh one for none. A field the row has not (one a later version
- * added) reads as the empty record's. A row that is not a record's, or a field of the wrong kind,
- * is refused: `KeptUnreadable`.
+ * A `Kept` back from its row; a fresh one for none. The row is read whole or not at all: every
+ * field named, each of its kind, and none else, or it is refused (`KeptUnreadable`), never read
+ * as a record that spent nothing. A field a later version adds is added here with its own default,
+ * by name.
  */
 export const decodeKept = (row: unknown): Kept => {
   if (row === undefined) return emptyKept();
-  if (row === null || typeof row !== "object" || Array.isArray(row))
-    throw new KeptUnreadable("the proxy's record is not a record");
-  const fresh = emptyKept();
-  const o = row as Record<string, unknown>;
-  for (const [key, v] of Object.entries(fresh)) {
-    const got = o[key];
-    if (got === undefined) continue;
-    const ok =
-      key === "inFlight" || key === "leases" || key === "waiting"
-        ? isPairs(got)
-        : key === "unit"
-          ? got === null || got === "usd" || got === "tokens"
-          : key === "tokens"
-            ? typeof got === "object" && got !== null
-            : key === "events"
-              ? Array.isArray(got)
-              : typeof got === typeof v;
-    if (!ok) throw new KeptUnreadable(`the proxy's record's ${key} cannot be read`);
-  }
-  const pairs = (key: "inFlight" | "leases" | "waiting") =>
-    new Map((o[key] as ReadonlyArray<readonly [number, number]> | undefined) ?? []);
+  if (!isObject(row)) throw new KeptUnreadable("the proxy's record is not a record");
+  const fields = Object.keys(ROW_FIELDS) as Array<keyof KeptRow>;
+  for (const key of Object.keys(row))
+    if (!(key in ROW_FIELDS)) throw new KeptUnreadable(`the proxy's record has no ${key}`);
+  for (const key of fields)
+    if (!ROW_FIELDS[key](row[key]))
+      throw new KeptUnreadable(`the proxy's record's ${key} cannot be read`);
+  const o = row as unknown as KeptRow;
   return {
-    ...fresh,
-    ...(o as Partial<Kept>),
-    tokens: { ...fresh.tokens, ...((o.tokens as Partial<Price.Usage> | undefined) ?? {}) },
-    unit: (o.unit as Unit | null | undefined) ?? undefined,
-    inFlight: pairs("inFlight"),
-    leases: pairs("leases"),
-    waiting: pairs("waiting"),
+    ...o,
+    tokens: { ...o.tokens },
+    events: [...o.events],
+    unit: o.unit ?? undefined,
+    inFlight: new Map(o.inFlight),
+    leases: new Map(o.leases),
+    waiting: new Map(o.waiting),
   };
 };
 

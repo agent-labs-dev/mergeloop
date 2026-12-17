@@ -520,7 +520,6 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       );
 
     const now = Effect.clockWith((c) => c.currentTimeMillis);
-    /** One call on the attempt's proxy record, in a transaction: none for another attempt. */
     /**
      * `f` on the attempt's proxy record, in the transaction it reads: none for another attempt or a
      * job never granted the proxy, and a write only when `f` changed the record.
@@ -784,12 +783,20 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           }),
         ),
       /**
-       * How many of the attempt's calls are in flight now, read and changing nothing: what a wait
-       * for them to settle reads before the record is read for the result.
+       * How many of the attempt's calls are in flight now as the rules count them (a call past its
+       * lease is not), read and changing nothing: what a wait for them to settle reads before the
+       * record is read for the result. None for another attempt than the record's.
        */
       metering: (attempt: number) =>
         storage.transaction(
-          Effect.map(storage.meter, (row) => Meter.keptFor(row, attempt).inFlight.size),
+          Effect.gen(function* () {
+            const job = yield* storage.job;
+            if (job?.attempt !== attempt) return undefined;
+            const at = yield* now;
+            const kept = Meter.keptFor(yield* storage.meter, attempt);
+            // As the rules count it now: a call past its lease is cut at the next admit.
+            return [...kept.leases.values()].filter((until) => at < until).length;
+          }),
         ),
       /**
        * Done: what it answers is what the machine recorded. Fixed and judged in one transaction,

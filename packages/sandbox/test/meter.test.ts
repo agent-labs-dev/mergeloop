@@ -7,11 +7,14 @@ import { Price } from "@mergeloop/core";
 import {
   CAPS,
   DROPPED_MAX,
+  decodeKept,
   EVENT_TEXT_MAX,
   EVENTS_KEPT,
   emptyKept,
   KEPT_BYTES_MAX,
   KeptUnreadable,
+  keyShown,
+  REFUSALS_MAX,
   rules,
   WAITING_MAX,
 } from "@mergeloop/proxy";
@@ -249,21 +252,103 @@ describe("the proxy's record, kept by the runner", () => {
     expect(JSON.stringify(Meter.rowOf(1, k))).toBe(closed);
   });
 
-  it("reads a row's missing field as the empty record's, and refuses a row it cannot read", () => {
-    const partial = Meter.keptFor({ attempt: 1, kept: { requests: 2 } as never }, 1);
-    expect([partial.requests, partial.next, partial.spent, partial.closed]).toEqual([
-      2,
-      0,
-      0,
-      false,
-    ]);
-    expect(Meter.keptFor({ attempt: 1, kept: { requests: 5 } as never }, 2).requests).toBe(0);
-    for (const bad of [[1], "x", { requests: "2" }, { inFlight: [[1]] }, { unit: "eur" }])
-      expect(
-        () => Meter.keptFor({ attempt: 1, kept: bad as never }, 1),
-        JSON.stringify(bad),
-      ).toThrow(KeptUnreadable);
+  it("reads a row whole or not at all: no field missing, of another kind, or more", () => {
+    const whole = Meter.rowOf(1, emptyKept());
+    expect(Meter.keptFor(whole, 1).requests).toBe(0);
+    // Another attempt's row: no record of this attempt, not a broken one.
+    expect(Meter.keptFor({ ...whole, kept: { ...whole.kept, requests: 5 } }, 2).requests).toBe(0);
+    const unreadable: Array<[string, unknown]> = [
+      ["an empty record", { attempt: 1, kept: {} }],
+      ["a foreign object", { attempt: 1, kept: { hello: "world" } }],
+      ["a field missing", { attempt: 1, kept: { ...whole.kept, spent: undefined } }],
+      ["a field more", { attempt: 1, kept: { ...whole.kept, extra: 1 } }],
+      ["tokens as an array", { attempt: 1, kept: { ...whole.kept, tokens: [1, 2, 3, 4, 5] } }],
+      ["tokens as text", { attempt: 1, kept: { ...whole.kept, tokens: "12345" } }],
+      ["a kind of token missing", { attempt: 1, kept: { ...whole.kept, tokens: { input: 1 } } }],
+      [
+        "a token's count not a number",
+        { attempt: 1, kept: { ...whole.kept, tokens: { ...whole.kept.tokens, output: "4" } } },
+      ],
+      ["events not a list", { attempt: 1, kept: { ...whole.kept, events: {} } }],
+      [
+        "a pair's element not a number",
+        { attempt: 1, kept: { ...whole.kept, inFlight: [[1, "2"]] } },
+      ],
+      ["a unit not one", { attempt: 1, kept: { ...whole.kept, unit: "eur" } }],
+      ["closed not a truth", { attempt: 1, kept: { ...whole.kept, closed: 0 } }],
+      ["an event that is none", { attempt: 1, kept: { ...whole.kept, events: [1] } }],
+      ["a row with no attempt", { kept: whole.kept }],
+      ["a row whose attempt is not a number", { attempt: "1", kept: whole.kept }],
+      ["a row of no shape", "a row"],
+      ["a row with more", { ...whole, more: true }],
+    ];
+    for (const [what, row] of unreadable)
+      expect(() => Meter.keptFor(row as never, 1), what).toThrow(KeptUnreadable);
   });
+
+  it("is closed for every rule, a record read back closed with a call still in it too", () => {
+    // Not a record `close` makes: one closed with a call and a waiter, as a row could hold it.
+    const k = decodeKept({
+      ...Meter.rowOf(1, emptyKept()).kept,
+      inFlight: [[1, 2]],
+      leases: [[1, 1e15]],
+      waiting: [[1, 0]],
+      closed: true,
+    });
+    const r = rules(k);
+    const before = JSON.stringify(Meter.rowOf(1, k));
+    r.settle(1, 2, usage);
+    r.cut(1);
+    r.withdraw(1);
+    r.answered("refusal");
+    r.event({ kind: "proxy-cap", cap: "spend" });
+    r.close();
+    expect(JSON.stringify(Meter.rowOf(1, k))).toBe(before);
+  });
+
+  it("cuts a text at a whole character, never half of a pair", () => {
+    const text = `${"a".repeat(EVENT_TEXT_MAX - 2)}😀${"b".repeat(10)}`;
+    const k = emptyKept();
+    rules(k).event({ kind: "proxy-refused", route: "r", at: text, why: "w", cli: "c" });
+    const at = (k.events[0] as { at: string }).at;
+    expect(at.length).toBeLessThanOrEqual(EVENT_TEXT_MAX);
+    expect(at.isWellFormed()).toBe(true);
+    expect(keyShown(`${"k".repeat(63)}😀tail`).isWellFormed()).toBe(true);
+  });
+
+  it.effect("stops counting the provider's refusals, and writes nothing past the count", () =>
+    Effect.gen(function* () {
+      const { h, runner, writes } = yield* started;
+      const kept = emptyKept();
+      kept.refusals = REFUSALS_MAX;
+      yield* h.storage.putMeter(Meter.rowOf(1, kept));
+      const n = writes.n;
+      yield* runner.meter.answered(caller, "refusal");
+      expect([Meter.keptFor(yield* h.storage.meter, 1).refusals, writes.n]).toEqual([
+        REFUSALS_MAX,
+        n,
+      ]);
+    }),
+  );
+
+  it.effect("lets a call already waiting go on asking when the waiting places are full", () =>
+    Effect.gen(function* () {
+      const { runner } = yield* started;
+      for (let i = 0; i < CAPS.inFlight; i++)
+        admitted(yield* runner.meter.admit(caller, "generation", "usd", 1));
+      const first = yield* runner.meter.admit(caller, "generation", "usd", 1);
+      if (first._tag !== "Wait") throw new Error(first._tag);
+      for (let i = 1; i < WAITING_MAX; i++)
+        yield* runner.meter.admit(caller, "generation", "usd", 1);
+      expect((yield* runner.meter.admit(caller, "generation", "usd", 1))._tag).toBe("Capped");
+      expect(yield* runner.meter.admit(caller, "generation", "usd", 1, first.ticket)).toMatchObject(
+        {
+          _tag: "Wait",
+          ticket: first.ticket,
+        },
+      );
+    }),
+  );
 
   it.effect(
     "fails a call over a row it cannot read: what the job spent is never read as nothing",
@@ -290,6 +375,12 @@ describe("what the job's result carries of the record", () => {
       admitted(yield* runner.meter.admit(caller, "generation", "usd", 1));
       expect(Meter.keptFor(yield* h.storage.meter, 1).cut).toBe(0);
       expect(yield* runner.metering(1)).toBe(1);
+      expect(yield* runner.metering(2)).toBeUndefined();
+      // Past its lease, the call is no longer counted in flight, and nothing is written for it.
+      const m = writes.n;
+      yield* TestClock.adjust(CAPS.callMs);
+      expect(yield* runner.metering(1)).toBe(0);
+      expect(writes.n).toBe(m);
     }),
   );
 
@@ -327,6 +418,66 @@ describe("what the job's result carries of the record", () => {
       expect(yield* runner.metered(1)).toEqual(read);
       expect([yield* h.storage.meter, writes.n]).toEqual([row, n]);
     }),
+  );
+
+  it.effect(
+    "is read in every state that holds the attempt's result, the same each time, and in no other",
+    () =>
+      Effect.gen(function* () {
+        /** A review that spent, run to done, and the summaries and states seen on the way. */
+        const run = (
+          h: ReturnType<typeof harness>,
+          runner: Effect.Success<ReturnType<typeof JR.make>>,
+        ) =>
+          Effect.gen(function* () {
+            const seen: Array<readonly [string, boolean, unknown]> = [];
+            const look = Effect.gen(function* () {
+              const job = h.s.job as R.Job;
+              seen.push([R.stateOf(job), "result" in job.phase, yield* runner.metered(1)]);
+            });
+            yield* look;
+            const call = admitted(yield* runner.meter.admit(caller, "generation", "usd", 1));
+            yield* runner.meter.settle(caller, call.id, 0.5, usage);
+            yield* runner.meter.answered(caller, "model-response");
+            yield* look;
+            yield* runner.done(caller);
+            yield* runner.settled;
+            yield* look;
+            return seen;
+          });
+        // One delivered: done, told, acked.
+        const a = yield* startedWith("review");
+        const seen = [...(yield* run(a.h, a.runner))];
+        yield* a.runner.ack(1);
+        seen.push([R.stateOf(a.h.s.job as R.Job), true, yield* a.runner.metered(1)]);
+        // One never acked: past its telling, undeliverable.
+        const b = yield* startedWith("review");
+        const other = [...(yield* run(b.h, b.runner))];
+        yield* TestClock.adjust(R.NOTIFY_FOR_MS);
+        yield* b.runner.alarm;
+        other.push([R.stateOf(b.h.s.job as R.Job), true, yield* b.runner.metered(1)]);
+        // Stopping holds the result too: the same record, its phase as the machine leaves it there.
+        const job = a.h.s.job as R.Job;
+        if (!("result" in job.phase)) throw new Error(job.phase._tag);
+        a.h.s.job = {
+          ...job,
+          phase: { _tag: "Stopping", result: job.phase.result, run: 1, aliveAt: 0, starts: 0 },
+        };
+        seen.push([R.stateOf(a.h.s.job as R.Job), true, yield* a.runner.metered(1)]);
+        const states = [...seen, ...other].map(([state]) => state);
+        for (const state of [
+          "Running:working",
+          "Notifying",
+          "Delivered",
+          "Undeliverable",
+          "Stopping",
+        ])
+          expect(states).toContain(state);
+        const summary = seen.find(([, holds]) => holds)?.[2];
+        expect(summary).toMatchObject({ amount: 0.5, responses: 1 });
+        for (const [state, holds, read] of [...seen, ...other])
+          expect(read, state).toEqual(holds ? summary : undefined);
+      }),
   );
 
   it.effect("gives the delivery one outcome however often it is read, a late refusal between", () =>

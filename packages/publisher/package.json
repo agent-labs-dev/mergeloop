@@ -13,7 +13,8 @@
   },
   "dependencies": {
     "@mergeloop/job": "workspace:*",
-    "@mergeloop/protocol": "workspace:*"
+    "@mergeloop/protocol": "workspace:*",
+    "effect": "4.2.1"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

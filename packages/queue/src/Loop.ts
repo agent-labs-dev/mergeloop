@@ -1014,7 +1014,18 @@ const exitLeft = (
     const fresh: Array<PrNumber> = [];
     for (const n of prs) {
       if (yield* p.hasLeft(n)) continue;
-      const pr = yield* gh.pullRequest(repo, n);
+      const read = yield* Effect.result(gh.pullRequest(repo, n));
+      // A PR GitHub no longer has (its repo still there) left: differing from the Rust on
+      // purpose, whose tick fails on it at every poll.
+      if (Result.isFailure(read)) {
+        if (read.failure._tag !== "GitHubNotFound" || read.failure.pr !== n) {
+          return yield* read.failure;
+        }
+        exit(p, summaries, trunk, n, "dequeued", "no such PR", Option.none(), Option.none());
+        fresh.push(n);
+        continue;
+      }
+      const pr = read.success;
       if (pr.state === "MERGED") {
         p.rememberMerged(n, p.now + ms(MERGED_FOR));
         const sha = yield* gh.mergedAs(repo, n, pr.headRefOid);

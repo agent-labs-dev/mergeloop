@@ -1,12 +1,11 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a PR GitHub no longer has is
-// ejected at `JOB_ERRORS_FOR`, or holds its tick, rather than leaving.
-// A fix would have to read a PR GitHub answers gone as left, waiting or running, and let the PR
-// behind it go on.
+// A PR GitHub no longer has (deleted, its repo still there) leaves the queue as dequeued, saying
+// "no such PR", waiting or running, and the PR behind it merges. Differs from the Rust on purpose,
+// whose tick fails on its read at every poll (`queue.rs`, `exit_left`), holding the trunk for good.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { Fake } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Fake } from "./support/FakeGitHub.ts";
+import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
@@ -14,7 +13,7 @@ const left = (run: Run, n: number) =>
   Effect.map(run.exits(), (es) => es.filter(([m]) => m === n).map(([, o]) => o));
 
 describe("a PR GitHub no longer has", () => {
-  it.effect.fails("leavesAsLeftWhileItRuns", () => {
+  it.effect("leavesAsLeftWhileItRuns", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));
@@ -39,7 +38,7 @@ describe("a PR GitHub no longer has", () => {
     );
   });
 
-  it.effect.fails("leavesAsLeftWhileItWaits", () => {
+  it.effect("leavesAsLeftWhileItWaits", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));

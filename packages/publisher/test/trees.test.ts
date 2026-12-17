@@ -200,6 +200,6 @@ describe("the object reader", () => {
     );
     await expect(
       Trees.diff(objects, tree(), tree(`100644 blob ${x}\ta`), budget(), () => {}),
-    ).rejects.toThrow(/stopped after a failed read/);
+    ).rejects.toThrow(/stopped after a failure/);
   });
 });

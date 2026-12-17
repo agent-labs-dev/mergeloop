@@ -9,7 +9,16 @@
 // walk stops, its git is killed, and it fails.
 //
 // What it reads has been through fsck (the job's bundle as it was fetched, the trunk and the PR as
-// they were), so every tree is sorted, with no entry twice.
+// they were), so every tree is sorted, with no entry twice, and no entry's name is empty, `.`, `..`
+// or holds a `/`: a path found is one only one tree entry's name can make.
+//
+// A path is the bytes git stores, decoded one to one: UTF-8, fatal (a name that is not UTF-8 is
+// refused, `NotUtf8`), and keeping a leading U+FEFF, which a default decoder drops. Nothing
+// normalises, folds case or rewrites a separator, so two paths are one string only when they are
+// one in bytes, and a check can compare them as strings.
+//
+// A walk that fails, at any bound or for any error, stops its reader (`Objects.stop`), which no
+// read takes after; the reader's owner closes it whatever the walk did.
 import type { ChildProcess } from "node:child_process";
 import { Budget, Group } from "@mergeloop/job";
 import * as Option from "effect/Option";
@@ -131,7 +140,7 @@ export class Objects {
 
   /**
    * The object `rev`: its id as git answered it, its type and its bytes, each spent from `budget`
-   * before it is read. A read that fails, past a bound or not, stops git: every later read fails.
+   * before it is read. A read that fails, past a bound or not, stops it (`stop`).
    */
   async read(
     rev: string,
@@ -149,14 +158,15 @@ export class Objects {
       const data = await this.#take(Number(size) + 1, budget);
       return { oid, type, data: data.subarray(0, Number(size)) };
     } catch (e) {
-      this.#stop(e instanceof Error ? e : new Error(String(e)));
+      this.stop(e);
       throw e;
     }
   }
 
-  /** Stops git after a failed read: nothing more is read or held, and every later read fails. */
-  #stop(why: Error) {
-    this.#failed ??= new Error(`git cat-file was stopped after a failed read: ${why.message}`);
+  /** Stops git after a failure: nothing more is read or held, and every later read fails. */
+  stop(why: unknown) {
+    const message = why instanceof Error ? why.message : String(why);
+    this.#failed ??= new Error(`git cat-file was stopped after a failure: ${message}`);
     this.#held = [];
     this.#size = 0;
     this.#child.stdout?.destroy();
@@ -201,7 +211,8 @@ const entriesOf = (tree: Buffer, oidBytes: number): Array<Entry> => {
   return out;
 };
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+/** One to one: refusing what is not UTF-8, and keeping a leading U+FEFF. */
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** The tree of `rev`, a commit or a tree: its id as git answered it. */
 const treeOf = async (objects: Objects, rev: string, budget: Budget.Budget) => {
@@ -216,7 +227,7 @@ const treeOf = async (objects: Objects, rev: string, budget: Budget.Budget) => {
  * Hands each path `to` changes of `from` (each a commit or a tree) to `each`, in git's order: a
  * submodule as one path; a path that turns from a file into a directory, or back, as the one
  * deleted and each of the other's added. Throws `Past` at the first bound passed, and whatever
- * `each` throws.
+ * `each` throws, having stopped `objects`.
  */
 export const diff = async (
   objects: Objects,
@@ -298,6 +309,7 @@ export const diff = async (
     oidBytes = a.length / 2;
     await walk(a, b);
   } catch (e) {
+    objects.stop(e);
     if (e instanceof Budget.Spent) throw new Past(e);
     throw e;
   }

@@ -5,7 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
-import type { Access } from "@mergeloop/proxy";
+import { type Access, emptyKept } from "@mergeloop/proxy";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -20,6 +20,7 @@ import * as JO from "../../src/JobRunnerObject.ts";
 import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
+import * as Meter from "../../src/meter.ts";
 import type * as R from "../../src/runner.ts";
 
 export interface World {
@@ -456,10 +457,10 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             yield* rows.storage.transaction(rows.storage.purge(1));
             const second = (yield* rows.storage.proxy) !== undefined;
             // The model proxy's record of attempt 1's calls goes with it; attempt 2's stays.
-            yield* rows.storage.putMeter({ attempt: 1, kept: "{}" });
+            yield* rows.storage.putMeter(Meter.rowOf(1, emptyKept()));
             yield* rows.storage.transaction(rows.storage.purge(1));
             const meterFirst = (yield* rows.storage.meter) !== undefined;
-            yield* rows.storage.putMeter({ attempt: 2, kept: "{}" });
+            yield* rows.storage.putMeter(Meter.rowOf(2, emptyKept()));
             yield* rows.storage.transaction(rows.storage.purge(1));
             const meterSecond = (yield* rows.storage.meter) !== undefined;
             const parts: Record<string, boolean> = {};

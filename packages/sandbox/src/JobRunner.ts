@@ -11,7 +11,14 @@
 
 import type { Price } from "@mergeloop/core";
 import type { Custody, Gate, Rows } from "@mergeloop/gate";
-import { type Admission, type Outcome, type ProxyEvent, rules, type Unit } from "@mergeloop/proxy";
+import {
+  type Admission,
+  type Kept,
+  type Outcome,
+  type ProxyEvent,
+  rules,
+  type Unit,
+} from "@mergeloop/proxy";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
@@ -514,15 +521,28 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
 
     const now = Effect.clockWith((c) => c.currentTimeMillis);
     /** One call on the attempt's proxy record, in a transaction: none for another attempt. */
+    /**
+     * `f` on the attempt's proxy record, in the transaction it reads: none for another attempt or a
+     * job never granted the proxy, and a write only when `f` changed the record.
+     */
+    const withMeter = <A>(
+      job: R.Job | undefined,
+      attempt: number,
+      f: (r: ReturnType<typeof rules>, kept: Kept) => A,
+    ) =>
+      Effect.gen(function* () {
+        if (job?.attempt !== attempt || !P.granted(job)) return undefined;
+        const kept = Meter.keptFor(yield* storage.meter, attempt);
+        // As text before `f` runs: the record's own arrays and maps change in place.
+        const before = JSON.stringify(Meter.rowOf(attempt, kept));
+        const out = f(rules(kept), kept);
+        const after = Meter.rowOf(attempt, kept);
+        if (JSON.stringify(after) !== before) yield* storage.putMeter(after);
+        return { out, kept };
+      });
     const onMeter = (caller: Mailbox.Caller, f: (r: ReturnType<typeof rules>) => void) =>
       storage.transaction(
-        Effect.gen(function* () {
-          const job = yield* storage.job;
-          if (job?.attempt !== caller.attempt) return;
-          const kept = Meter.keptFor(yield* storage.meter, caller.attempt);
-          f(rules(kept));
-          yield* storage.putMeter(Meter.rowOf(caller.attempt, kept));
-        }),
+        Effect.flatMap(storage.job, (job) => Effect.asVoid(withMeter(job, caller.attempt, f))),
       );
 
     return {
@@ -711,23 +731,23 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
        * call is `access`, read in the same transaction.
        */
       meter: {
+        /** Judged by the object's own clock, as `access` is: never by a time its caller hands it. */
         admit: (
           caller: Mailbox.Caller,
           route: "generation" | "count",
           unit: Unit,
           amount: number,
-          at: number,
           ticket?: number,
         ) =>
           storage.transaction(
             Effect.gen(function* (): Effect.fn.Return<Admission> {
               const job = yield* storage.job;
-              if (job?.attempt !== caller.attempt) return { _tag: "Ended" };
+              const at = yield* now;
               const access = P.accessOf(job, yield* storage.proxy, caller, at);
-              const kept = Meter.keptFor(yield* storage.meter, caller.attempt);
-              const admitted = rules(kept).admit(access, route, unit, amount, at, ticket);
-              yield* storage.putMeter(Meter.rowOf(caller.attempt, kept));
-              return admitted;
+              const done = yield* withMeter(job, caller.attempt, (r) =>
+                r.admit(access, route, unit, amount, at, ticket),
+              );
+              return done?.out ?? { _tag: "Ended" };
             }),
           ),
         withdraw: (caller: Mailbox.Caller, ticket: number) =>
@@ -749,20 +769,27 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           ),
       },
       /**
-       * What the attempt's result carries of the proxy's record, once the job has ended: every call
-       * still in flight cut first, which spends what it reserved. None for another attempt than the
-       * record's, or a job never granted the proxy.
+       * What the attempt's result carries of the proxy's record, once the attempt has ended
+       * (`Meter.ended`): every call still in flight cut, which spends what it reserved, and the
+       * record closed, so what it says then stands, read again or not. None, changing nothing,
+       * before then, for another attempt than the record's, or for a job never granted the proxy.
        */
       metered: (attempt: number) =>
         storage.transaction(
           Effect.gen(function* () {
             const job = yield* storage.job;
-            if (job?.attempt !== attempt) return undefined;
-            const kept = Meter.keptFor(yield* storage.meter, attempt);
-            rules(kept).cutAll();
-            yield* storage.putMeter(Meter.rowOf(attempt, kept));
-            return Meter.meteredOf(job, kept);
+            if (job === undefined || !Meter.ended(job)) return undefined;
+            const done = yield* withMeter(job, attempt, (r) => r.close());
+            return done === undefined ? undefined : Meter.meteredOf(job, done.kept);
           }),
+        ),
+      /**
+       * How many of the attempt's calls are in flight now, read and changing nothing: what a wait
+       * for them to settle reads before the record is read for the result.
+       */
+      metering: (attempt: number) =>
+        storage.transaction(
+          Effect.map(storage.meter, (row) => Meter.keptFor(row, attempt).inFlight.size),
         ),
       /**
        * Done: what it answers is what the machine recorded. Fixed and judged in one transaction,

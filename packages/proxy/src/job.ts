@@ -93,7 +93,8 @@ export type Room = "in-flight" | "exposure";
 export type Admission =
   /** Admitted until `until`, epoch milliseconds: the call is aborted then, and the record cuts it. */
   | { readonly _tag: "Admitted"; readonly id: number; readonly until: number }
-  | { readonly _tag: "Capped"; readonly cap: Cap }
+  /** Refused at once: by `cap`, or `in-flight` for a call past the calls let wait. */
+  | { readonly _tag: "Capped"; readonly cap: Cap | "in-flight" }
   /** Ask again with `ticket`: its place among the calls waiting. */
   | { readonly _tag: "Wait"; readonly cap: Room; readonly ticket: number }
   /** The job has left `running`, or passed its deadline. */
@@ -197,6 +198,21 @@ const add = (a: Price.Usage, b: Price.Usage): Price.Usage => ({
 
 /** How many of a job's events its record keeps; past them it counts the rest, unkept. */
 export const EVENTS_KEPT = 64;
+/** The longest text of an event's the record keeps, in UTF-16 code units; past it, cut. */
+export const EVENT_TEXT_MAX = 128;
+/** How far the count of events past `EVENTS_KEPT` goes; past it, an event changes nothing. */
+export const DROPPED_MAX = 1_000;
+/**
+ * How many calls may wait for room at once. One past it is refused at once as a call that waited
+ * its time out is (`in-flight`): a cap the job program already takes, and no provider's refusal.
+ */
+export const WAITING_MAX = 64;
+/**
+ * The most the record's row can come to, in bytes of its JSON: its events at their bound, each
+ * text cut and every character at its longest escape, with the calls waiting and in flight at
+ * theirs. A test fills each to its bound and holds the row to this.
+ */
+export const KEPT_BYTES_MAX = 256 * 1024;
 
 /**
  * What a job's record keeps between calls, besides who may call: what `Memory` holds, the calls
@@ -208,6 +224,8 @@ export interface Kept extends Omit<Memory, "access"> {
   next: number;
   nextTicket: number;
   dropped: number;
+  /** Read for the job's result: from then on, nothing changes the record. */
+  closed: boolean;
 }
 
 export const emptyKept = (): Kept => ({
@@ -226,12 +244,18 @@ export const emptyKept = (): Kept => ({
   next: 0,
   nextTicket: 0,
   dropped: 0,
+  closed: false,
 });
+
+/** `text` as the record keeps it: within `EVENT_TEXT_MAX`, cut with a mark. */
+const kept = (text: string) =>
+  text.length > EVENT_TEXT_MAX ? `${text.slice(0, EVENT_TEXT_MAX - 1)}…` : text;
 
 /**
  * The record's rules over `k`, which each one changes in place: the port's methods, each given who
  * may call as the record reads it now. The record in memory and the runner's durable one both run
- * these, so a property tested of one holds of the other.
+ * these, so a property tested of one holds of the other. Once the record is closed (`close`, for
+ * the job's result), none changes it: `admit` answers `Ended`, and the rest do nothing.
  */
 export const rules = (k: Kept, caps: Caps = CAPS) => {
   /** Ends call `id` at `spent`: settled with the provider's `usage`, else cut. */
@@ -252,6 +276,7 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       now: number,
       ticket?: number,
     ): Admission => {
+      if (k.closed) return { _tag: "Ended" };
       for (const [t, asked] of k.waiting) if (now - asked > STALE_MS) k.waiting.delete(t);
       for (const [id, until] of k.leases) if (now >= until) release(id, k.inFlight.get(id) ?? 0);
       const leave = () => {
@@ -262,7 +287,7 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
         return { _tag: "Ended" };
       }
       const cap = unit === "usd" ? caps.usd : caps.tokens;
-      const capped = (c: Cap): Admission => {
+      const capped = (c: Cap | "in-flight"): Admission => {
         leave();
         return { _tag: "Capped", cap: c };
       };
@@ -274,7 +299,10 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
         return capped("requests");
       if (k.spent + amount > cap) return capped("spend");
       const wait = (room: Room): Admission => {
-        const t = ticket !== undefined && k.waiting.has(ticket) ? ticket : ++k.nextTicket;
+        const known = ticket !== undefined && k.waiting.has(ticket);
+        // A newcomer past the calls let wait is refused at once, as one that waited its time out.
+        if (!known && k.waiting.size >= WAITING_MAX) return capped("in-flight");
+        const t = known ? ticket : ++k.nextTicket;
         k.waiting.set(t, now);
         return { _tag: "Wait", cap: room, ticket: t };
       };
@@ -295,52 +323,98 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       return { _tag: "Admitted", id, until };
     },
     withdraw: (ticket: number) => {
-      k.waiting.delete(ticket);
+      if (!k.closed) k.waiting.delete(ticket);
     },
     settle: (id: number, amount: number, usage: Price.Usage = Price.EMPTY_USAGE) =>
       release(id, amount, usage),
     cut: (id: number) => release(id, k.inFlight.get(id) ?? 0),
     /**
-     * Every call still in flight cut, as at the job's end: what its result then reads. A call
-     * waiting is told `Ended` when it asks again.
+     * The record read for the job's result: every call still in flight cut first, then closed, so
+     * what it says then stands. With none left in flight, a settle or cut after has nothing to
+     * end; a call waiting is told `Ended` when it asks again.
      */
-    cutAll: () => {
+    close: () => {
       for (const id of [...k.inFlight.keys()]) release(id, k.inFlight.get(id) ?? 0);
+      k.closed = true;
     },
     answered: (outcome: Outcome) => {
+      if (k.closed) return;
       if (outcome === "refusal") k.refusals++;
       if (outcome === "model-response") k.responses++;
     },
+    /** An event kept with each of its texts cut to `EVENT_TEXT_MAX`, whoever wrote it. */
     event: (e: ProxyEvent) => {
-      if (k.events.length < EVENTS_KEPT) k.events.push(e);
-      else k.dropped++;
+      if (k.closed) return;
+      if (k.events.length < EVENTS_KEPT)
+        k.events.push(
+          Object.fromEntries(
+            Object.entries(e).map(([key, v]) => [key, typeof v === "string" ? kept(v) : v]),
+          ) as unknown as ProxyEvent,
+        );
+      else if (k.dropped < DROPPED_MAX) k.dropped++;
     },
   };
 };
 
-/** `k` as text, for a row. */
-export const encodeKept = (k: Kept): string =>
-  JSON.stringify({
-    ...k,
-    inFlight: [...k.inFlight],
-    leases: [...k.leases],
-    waiting: [...k.waiting],
-  });
+/** `k` as its row holds it: plain JSON values, encoded once by whoever stores it. */
+export type KeptRow = Omit<Kept, "inFlight" | "leases" | "waiting" | "unit"> & {
+  readonly unit: Unit | null;
+  readonly inFlight: ReadonlyArray<readonly [number, number]>;
+  readonly leases: ReadonlyArray<readonly [number, number]>;
+  readonly waiting: ReadonlyArray<readonly [number, number]>;
+};
 
-/** A `Kept` back from its text; a fresh one for none. */
-export const decodeKept = (text: string | undefined): Kept => {
-  if (text === undefined) return emptyKept();
-  const o = JSON.parse(text) as Omit<Kept, "inFlight" | "leases" | "waiting"> & {
-    inFlight: Array<[number, number]>;
-    leases: Array<[number, number]>;
-    waiting: Array<[number, number]>;
-  };
+export const encodeKept = (k: Kept): KeptRow => ({
+  ...k,
+  unit: k.unit ?? null,
+  inFlight: [...k.inFlight],
+  leases: [...k.leases],
+  waiting: [...k.waiting],
+});
+
+/** A row the record cannot read: no record is made of it, never one that spent nothing. */
+export class KeptUnreadable extends Error {}
+
+const isPairs = (v: unknown): v is ReadonlyArray<readonly [number, number]> =>
+  Array.isArray(v) &&
+  v.every((p) => Array.isArray(p) && p.length === 2 && p.every((x) => typeof x === "number"));
+
+/**
+ * A `Kept` back from its row; a fresh one for none. A field the row has not (one a later version
+ * added) reads as the empty record's. A row that is not a record's, or a field of the wrong kind,
+ * is refused: `KeptUnreadable`.
+ */
+export const decodeKept = (row: unknown): Kept => {
+  if (row === undefined) return emptyKept();
+  if (row === null || typeof row !== "object" || Array.isArray(row))
+    throw new KeptUnreadable("the proxy's record is not a record");
+  const fresh = emptyKept();
+  const o = row as Record<string, unknown>;
+  for (const [key, v] of Object.entries(fresh)) {
+    const got = o[key];
+    if (got === undefined) continue;
+    const ok =
+      key === "inFlight" || key === "leases" || key === "waiting"
+        ? isPairs(got)
+        : key === "unit"
+          ? got === null || got === "usd" || got === "tokens"
+          : key === "tokens"
+            ? typeof got === "object" && got !== null
+            : key === "events"
+              ? Array.isArray(got)
+              : typeof got === typeof v;
+    if (!ok) throw new KeptUnreadable(`the proxy's record's ${key} cannot be read`);
+  }
+  const pairs = (key: "inFlight" | "leases" | "waiting") =>
+    new Map((o[key] as ReadonlyArray<readonly [number, number]> | undefined) ?? []);
   return {
-    ...o,
-    unit: o.unit ?? undefined,
-    inFlight: new Map(o.inFlight),
-    leases: new Map(o.leases),
-    waiting: new Map(o.waiting),
+    ...fresh,
+    ...(o as Partial<Kept>),
+    tokens: { ...fresh.tokens, ...((o.tokens as Partial<Price.Usage> | undefined) ?? {}) },
+    unit: (o.unit as Unit | null | undefined) ?? undefined,
+    inFlight: pairs("inFlight"),
+    leases: pairs("leases"),
+    waiting: pairs("waiting"),
   };
 };
 

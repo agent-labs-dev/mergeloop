@@ -274,3 +274,17 @@ describe("the closed shape, checked", () => {
     expect(unseen({ ...hello, body: "{}" })).toBe("body");
   });
 });
+
+describe("a refusal's path", () => {
+  it("names a key a CLI sent no longer than a value is shown, however long the key", async () => {
+    const { checkValue, keyShown } = await import("../src/check.ts");
+    const { denied } = await import("../src/deny.ts");
+    const key = "k".repeat(10_000);
+    const unseen = checkValue({ [key]: 1 }, { object: {} }, "body");
+    expect(unseen?.at).toBe(`body.${keyShown(key)}`);
+    expect(unseen?.at.length).toBeLessThan(80);
+    // A block the proxy refuses, under two keys of the CLI's: each named as short.
+    const deep = denied({ [key]: { [key]: { type: "image", source: { type: "url" } } } } as Json);
+    expect(deep?.at).toBe(`body.${keyShown(key)}.${keyShown(key)}.source`);
+  });
+});

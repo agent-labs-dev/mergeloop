@@ -58,7 +58,7 @@ const pr = (n: number): J.Pr => ({
   number: n,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -416,7 +416,7 @@ export const run = (seed: number) =>
           requesterId: `w${n}`,
           prNumber: 5 + n,
         }),
-        branch: "head0",
+        branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
         pendingUpdates: [],
       });
     }

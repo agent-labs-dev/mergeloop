@@ -21,10 +21,15 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "fix",
   agent: true,
   publishMode: "move",
+  trunk: "main",
+  trunkSha: "7".repeat(40),
+  base: null,
+  upstream: null,
+  update: "rebase",
 };
 
 const pr = (headSha: string): J.Pr => ({

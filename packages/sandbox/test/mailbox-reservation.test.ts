@@ -12,10 +12,15 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "fix",
   agent: true,
   publishMode: "move",
+  trunk: "main",
+  trunkSha: "7".repeat(40),
+  base: null,
+  upstream: null,
+  update: "rebase",
 };
 const running = (attempt: number): R.Job => {
   let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt }, 0).job as R.Job;
@@ -29,7 +34,7 @@ const running = (attempt: number): R.Job => {
         number: 5,
         baseRepoId: 42,
         baseFullName: "o/r",
-        headSha: "head0",
+        headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
         headRepoId: 42,
         headFullName: "o/r",
         headRef: "feat",

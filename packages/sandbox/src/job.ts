@@ -12,7 +12,15 @@ export type Json =
   | ReadonlyArray<Json>
   | { readonly [key: string]: Json };
 
-/** What every request names: who asks, about which PR and head, and how it publishes. */
+/** How a rebase brings the PR up to date with its trunk: the job spec's `update`. */
+export type Update = "rebase" | "merge" | "either";
+
+/**
+ * What every request names: who asks, about which PR and head, what it goes onto, and how it
+ * publishes. The trunk and the layer below are the queue's job request's (`trunk`, `trunkSha`,
+ * and for a stack layer the layer below's branch and its head as it was), one source for the
+ * JobBox's spec and the Publisher's.
+ */
 type Asked = {
   readonly requesterTag: string;
   readonly installationId: number;
@@ -23,7 +31,47 @@ type Asked = {
   readonly agent: boolean;
   /** `createOnly`: a stack layer, whose refs the adapter moves together. */
   readonly publishMode: "move" | "createOnly";
+  /** The branch the PR merges into, and the commit of it the job goes onto. */
+  readonly trunk: string;
+  readonly trunkSha: string;
+  /** A stack layer's: the layer below's branch, where its changes start. `null` for a PR or a stack's bottom. */
+  readonly base: string | null;
+  /** A stack layer's: the layer below's head as it was, from which the layer's own commits start. */
+  readonly upstream: string | null;
+  readonly update: Update;
 };
+
+/**
+ * A branch name as git's `check-ref-format --branch` takes it, and as the Publisher's spec checks
+ * one (#615, `isBranch`): printable ASCII, at most 255, none of git's special characters or
+ * sequences, no leading `-`, no component that starts with `.` or ends with `.lock`.
+ */
+export const isBranch = (u: unknown): u is string => {
+  if (typeof u !== "string" || u.length === 0 || u.length > 255) return false;
+  if (!/^[\x21-\x7e]+$/.test(u) || /[:?*[\\^~]/.test(u)) return false;
+  if (
+    u === "@" ||
+    u === "HEAD" ||
+    u.startsWith("-") ||
+    u.includes("..") ||
+    u.includes("@{") ||
+    u.includes("//")
+  )
+    return false;
+  if (u.endsWith("/") || u.endsWith(".")) return false;
+  return u.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
+};
+
+/** A commit id: 40 or 64 lowercase hex digits, not all zeros. */
+export const isCommit = (u: unknown): u is string =>
+  typeof u === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(u) && !/^0+$/.test(u);
+
+/**
+ * Whether a request held by a record names what it goes onto: one stored before the request had
+ * these fields does not, and its job cannot be specified.
+ */
+export const namesItsBase = (req: Request): boolean =>
+  ["trunk", "trunkSha", "base", "upstream", "update"].every((k) => Object.hasOwn(req, k));
 
 /** A review's own: what its spec is made with, past the PR. */
 export type ReviewParams = {
@@ -95,6 +143,11 @@ const ASKED = [
   "expectedHead",
   "agent",
   "publishMode",
+  "trunk",
+  "trunkSha",
+  "base",
+  "upstream",
+  "update",
   "task",
 ] as const;
 
@@ -137,12 +190,24 @@ const shaped = (
     return invalid("task");
   const withParams = task === "review" || task === "answer";
   if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
-  if (!isString(u.requesterTag) || !isString(u.requesterId) || !isString(u.expectedHead))
-    return invalid("a text field");
+  if (!isString(u.requesterTag) || !isString(u.requesterId)) return invalid("a text field");
+  if (!isCommit(u.expectedHead)) return invalid("expectedHead");
   if (!isInt(u.installationId) || !isInt(u.repoId) || !isInt(u.prNumber))
     return invalid("a number field");
   if (typeof u.agent !== "boolean") return invalid("agent");
   if (u.publishMode !== "move" && u.publishMode !== "createOnly") return invalid("publishMode");
+  if (!isBranch(u.trunk)) return invalid("trunk");
+  if (!isCommit(u.trunkSha)) return invalid("trunkSha");
+  if (u.base !== null && !isBranch(u.base)) return invalid("base");
+  // What a stack layer's job names of the layer below, per task, as the Rust's requesters set it:
+  // a rebase or a fix replays the layer's own commits, so names the layer below's branch and its
+  // head as it was, or neither (`queue.rs:4381-4384`, `4772-4779`); a review or an answer names
+  // only the branch, its changes read against it, and no head (`review.rs:540-543`, `1325-1328`).
+  if (task === "rebase" || task === "fix") {
+    if (u.base === null ? u.upstream !== null : !isCommit(u.upstream)) return invalid("upstream");
+  } else if (u.upstream !== null) return invalid("upstream");
+  if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
+    return invalid("update");
   const p = u.params;
   if (task === "review") {
     if (!isObject(p) || !exactly(p, ["base", "since", "settings"])) return invalid("params");
@@ -221,6 +286,9 @@ export const derive = (
 ):
   | { readonly _tag: "Job"; readonly job: Derived }
   | { readonly _tag: "Refused"; readonly reason: string } => {
+  // A record stored before a request named what it goes onto: no spec could be written for it.
+  if (!namesItsBase(req))
+    return { _tag: "Refused", reason: "no base: asked before requests named one" };
   if (pr.number !== req.prNumber) return { _tag: "Refused", reason: "number" };
   if (pr.baseRepoId !== req.repoId) return { _tag: "Refused", reason: "repo" };
   // An answer is about the head that was reviewed: the PR may have moved on since, and that head

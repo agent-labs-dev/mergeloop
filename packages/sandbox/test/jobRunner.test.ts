@@ -22,7 +22,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -291,7 +291,7 @@ describe("the runner's object, from outside", () => {
         `start publisher 1/1 ${R.JOB_CEILING_MS}`,
         "stop 1/1",
         "status 1/1",
-        "update refs/heads/feat head0->new0",
+        "update refs/heads/feat a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0->new0",
         "revoke 1",
         "release 1",
         "deliver 1 new0",
@@ -496,7 +496,7 @@ describe("the runner's object, from outside", () => {
         github: {
           ...f.ports.github,
           updateBranch: () => Effect.succeed(JR.DidNot()),
-          branchSha: () => Effect.succeed(JR.Did("head0")),
+          branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
         },
       });
       yield* runner.start(request({ task: "rebase" }));

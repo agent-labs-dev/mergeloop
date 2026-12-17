@@ -20,7 +20,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -603,7 +603,7 @@ describe("the runner's object", () => {
               _tag: "BranchRead",
               attempt: c.attempt,
               read: c.read,
-              sha: "head0",
+              sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
             });
           return world([])(c, s);
         };
@@ -883,7 +883,11 @@ describe("the runner's object", () => {
       const ran: Parameters<typeof world>[0] = [];
       const { storage, alarm, world: w } = m.build(world(ran));
       // Rebuilt with an update owed and the move's deadline past: the machine stops trying.
-      const intent = { ref: "feat", expectedOld: "head0", newSha: "new" };
+      const intent = {
+        ref: "feat",
+        expectedOld: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        newSha: "new",
+      };
       m.s.job = {
         request: request(),
         digest: "d1",

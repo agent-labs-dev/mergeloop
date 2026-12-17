@@ -15,7 +15,7 @@ const pr = (more: Partial<J.Pr> = {}): J.Pr => ({
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -425,11 +425,21 @@ describe("step, rule by rule", () => {
         ev.updateFailed,
         [R.TICK_MS, ev.alarm],
       ).job as R.Job;
-      const once = R.step(reading, ev.read("head0")(reading), R.TICK_MS);
+      const once = R.step(
+        reading,
+        ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(reading),
+        R.TICK_MS,
+      );
       expect(tags(once.effects)).toEqual(["UpdateBranch"]);
       const updating = once.job as R.Job;
       for (let i = 0; i < 5; i++)
-        expect(R.step(updating, ev.read("head0")(updating), R.TICK_MS)).toEqual({
+        expect(
+          R.step(
+            updating,
+            ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(updating),
+            R.TICK_MS,
+          ),
+        ).toEqual({
           job: updating,
           effects: [],
         });
@@ -453,7 +463,11 @@ describe("step, rule by rule", () => {
 
     it("a branch command is the job's only while it is moving", () => {
       const told = drive({}, ...accepted, ev.cancel, ev.status(false)).job as R.Job;
-      const intent = { ref: "refs/heads/feat", expectedOld: "head0", newSha: "new" };
+      const intent = {
+        ref: "refs/heads/feat",
+        expectedOld: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        newSha: "new",
+      };
       expect(R.current(told, { _tag: "UpdateBranch", attempt: 1, intent, update: 1 }, 2)).toBe(
         false,
       );
@@ -476,7 +490,11 @@ describe("step, rule by rule", () => {
         ev.status(false),
         ...then,
       );
-    const intent = { ref: "refs/heads/feat", expectedOld: "head0", newSha: "new" };
+    const intent = {
+      ref: "refs/heads/feat",
+      expectedOld: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+      newSha: "new",
+    };
 
     it("a stack layer's commits go back to the adapter; a PR's branch is moved under an intent", () => {
       expect(published({ publishMode: "createOnly" }).job?.phase).toMatchObject({
@@ -508,7 +526,9 @@ describe("step, rule by rule", () => {
         _tag: "Notifying",
         result: { _tag: "Output", output: "new" },
       });
-      expect(read("head0").last).toEqual([{ _tag: "UpdateBranch", attempt: 1, intent, update: 2 }]);
+      expect(read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0").last).toEqual([
+        { _tag: "UpdateBranch", attempt: 1, intent, update: 2 },
+      ]);
       expect(read("else").job?.phase).toMatchObject({ result: { failure: "HeadMoved" } });
     });
 
@@ -553,7 +573,11 @@ describe("step, rule by rule", () => {
         const failed = R.step(published({}, ev.updateFailed).job, ev.alarm(), R.TICK_MS)
           .job as R.Job;
         expect(R.stateOf(failed)).toBe("Moving:reading");
-        const late = R.step(failed, ev.read("head0")(failed), R.MOVE_MS);
+        const late = R.step(
+          failed,
+          ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(failed),
+          R.MOVE_MS,
+        );
         expect(late.effects).toEqual([
           { _tag: "ReadBranch", attempt: 1, ref: intent.ref, read: 2 },
         ]);
@@ -564,14 +588,21 @@ describe("step, rule by rule", () => {
         // GitHub refused the update: nothing this job sent can move the branch.
         const refused = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
         const c = confirming(refused);
-        expect(told(R.step(c, ev.read("head0")(c), R.MOVE_MS + 1))).toMatchObject({
+        expect(
+          told(R.step(c, ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(c), R.MOVE_MS + 1)),
+        ).toMatchObject({
           failure: "MoveFailed",
         });
         expect(told(R.step(c, ev.read("else")(c), R.MOVE_MS + 1))).toMatchObject({
           failure: "HeadMoved",
         });
         // A read asked before the deadline, while an update could still land, is not the last.
-        const early: R.Event = { _tag: "BranchRead", attempt: 1, read: 0, sha: "head0" };
+        const early: R.Event = {
+          _tag: "BranchRead",
+          attempt: 1,
+          read: 0,
+          sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        };
         expect(R.step(c, early, R.MOVE_MS + 1).job).toBe(c);
       });
 
@@ -580,10 +611,18 @@ describe("step, rule by rule", () => {
         const once = R.step(moving(), ev.sent(moving()), 1).job as R.Job;
         const twice = R.step(once, ev.sent(once), 2).job as R.Job;
         const c = confirming(twice);
-        expect(R.step(c, ev.read("head0")(c), R.MOVE_MS + 1).job).toBe(c);
+        expect(
+          R.step(c, ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(c), R.MOVE_MS + 1).job,
+        ).toBe(c);
         const one = R.step(c, ev.updateFailed(c), R.MOVE_MS + 2).job as R.Job;
         const later = R.step(one, ev.alarm(), R.MOVE_MS + R.TICK_MS).job as R.Job;
-        expect(R.step(later, ev.read("head0")(later), R.MOVE_MS + R.TICK_MS).job).toBe(later);
+        expect(
+          R.step(
+            later,
+            ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(later),
+            R.MOVE_MS + R.TICK_MS,
+          ).job,
+        ).toBe(later);
         // However long it waits, with an execution unanswered it ends unsure, never failed.
         const bound = R.MOVE_MS + R.CONFIRM_MS;
         expect(told(R.step(later, ev.alarm(), bound))).toMatchObject({ failure: "MoveUnknown" });
@@ -592,30 +631,48 @@ describe("step, rule by rule", () => {
         // Both refused: a read asked after the last refusal is the last, and says not moved.
         const both = R.step(one, ev.updateFailed(one), R.MOVE_MS + 3).job as R.Job;
         const last = R.step(both, ev.alarm(), R.MOVE_MS + R.TICK_MS).job as R.Job;
-        expect(told(R.step(last, ev.read("head0")(last), R.MOVE_MS + R.TICK_MS))).toMatchObject({
+        expect(
+          told(
+            R.step(
+              last,
+              ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(last),
+              R.MOVE_MS + R.TICK_MS,
+            ),
+          ),
+        ).toMatchObject({
           failure: "MoveFailed",
         });
         // A read asked before the last refusal answered proves nothing.
-        expect(R.step(both, ev.read("head0")(c), R.MOVE_MS + 4).job).toBe(both);
+        expect(
+          R.step(both, ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(c), R.MOVE_MS + 4).job,
+        ).toBe(both);
       });
 
       it("a refusal answers only an execution of its own update", () => {
         // The first update refused; the second sent, and a late refusal of the first comes again.
         const waiting = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
         const reading = R.step(waiting, ev.alarm(), R.TICK_MS).job as R.Job;
-        const second = R.step(reading, ev.read("head0")(reading), R.TICK_MS).job as R.Job;
+        const second = R.step(
+          reading,
+          ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(reading),
+          R.TICK_MS,
+        ).job as R.Job;
         const sent = R.step(second, ev.sent(second), R.TICK_MS).job as R.Job;
         const stale: R.Event = { _tag: "BranchUpdateFailed", attempt: 1, update: 1 };
         const after = R.step(sent, stale, R.TICK_MS + 1).job as R.Job;
         expect(after.phase).toMatchObject({ unanswered: [2] });
         const c = R.step(after, ev.alarm(), R.MOVE_MS).job as R.Job;
         expect(R.stateOf(c)).toBe("Moving:confirming");
-        expect(R.step(c, ev.read("head0")(c), R.MOVE_MS).job).toBe(c);
+        expect(
+          R.step(c, ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(c), R.MOVE_MS).job,
+        ).toBe(c);
       });
 
       it("an update the shell never recorded sending was never sent: the old head is not moved", () => {
         const c = confirming();
-        expect(told(R.step(c, ev.read("head0")(c), R.MOVE_MS))).toMatchObject({
+        expect(
+          told(R.step(c, ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(c), R.MOVE_MS)),
+        ).toMatchObject({
           failure: "MoveFailed",
         });
       });
@@ -623,7 +680,11 @@ describe("step, rule by rule", () => {
       it("a refusal of an earlier update says nothing of the one awaited", () => {
         const waiting = R.step(moving(), ev.updateFailed(moving()), 1).job as R.Job;
         const reading = R.step(waiting, ev.alarm(), R.TICK_MS).job as R.Job;
-        const second = R.step(reading, ev.read("head0")(reading), R.TICK_MS).job as R.Job;
+        const second = R.step(
+          reading,
+          ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")(reading),
+          R.TICK_MS,
+        ).job as R.Job;
         expect([R.stateOf(second), second.phase]).toMatchObject([
           "Moving:updating",
           { updates: 2, unanswered: [] },
@@ -1122,7 +1183,7 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   RunsDestroyed: (j) => ({ _tag: "RunsDestroyed", ...id(j) }),
   BranchUpdated: ev.updated,
   BranchUpdateFailed: ev.updateFailed,
-  BranchRead: ev.read("head0"),
+  BranchRead: ev.read("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"),
   Ack: ev.ack,
   DeliveryFailed: ev.deliveryFailed,
 };
@@ -1321,7 +1382,7 @@ describe("the runner over interleavings", () => {
         history: [] as Array<R.Event>,
         commands: [] as Array<R.Command>,
         boxes: [] as Array<Box>,
-        branch: "head0",
+        branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
         lease: undefined as number | undefined,
         revoked: new Set<number>(),
         told: new Set<number>(),
@@ -1394,7 +1455,11 @@ describe("the runner over interleavings", () => {
             return;
           }
           case "HeadMoved":
-            if (!world.prMoved.has(a) && (world.branch === "head0" || world.branch === "new1"))
+            if (
+              !world.prMoved.has(a) &&
+              (world.branch === "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0" ||
+                world.branch === "new1")
+            )
               fail("head moved, but it did not");
             return;
           case "MoveFailed":
@@ -1794,7 +1859,7 @@ describe("the runner over interleavings", () => {
       let now = moving.now;
       const pending = [...moving.last];
       const held: Array<R.Event> = [];
-      let branch = "head0";
+      let branch = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
       let ours = false;
       let pushed = false;
       let down = false;
@@ -1881,7 +1946,11 @@ describe("the runner over interleavings", () => {
           feed({ _tag: "Alarm" });
         } else if (op === "time") advance(now + pick([1_000, R.TICK_MS, 3 * MIN]));
         else if (op === "outage") down = !down;
-        else if (op === "push" && next() < 0.2 && branch === "head0") {
+        else if (
+          op === "push" &&
+          next() < 0.2 &&
+          branch === "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0"
+        ) {
           branch = "someone";
           pushed = true;
         }

@@ -9,16 +9,21 @@ it("does not report not moved while an update started before the deadline can st
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task: "rebase",
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   };
   const pr: Pr = {
     number: 5,
     baseRepoId: 42,
     baseFullName: "o/r",
-    headSha: "head0",
+    headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     headRepoId: 42,
     headFullName: "o/r",
     headRef: "feat",
@@ -55,7 +60,12 @@ it("does not report not moved while an update started before the deadline can st
   const read = reads.find((c) => c._tag === "ReadBranch");
   if (read === undefined) throw new Error("no branch read");
   const retry = feed(
-    { _tag: "BranchRead", attempt: 1, read: read.read, sha: "head0" },
+    {
+      _tag: "BranchRead",
+      attempt: 1,
+      read: read.read,
+      sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+    },
     R.MOVE_MS - 1,
   ).find((c) => c._tag === "UpdateBranch");
   if (retry === undefined) throw new Error("no update retry");
@@ -66,7 +76,7 @@ it("does not report not moved while an update started before the deadline can st
   const recorded = R.sent(retry);
   if (recorded === undefined) throw new Error("an update's send is not recorded");
   feed(recorded, R.MOVE_MS - 1);
-  let branch = "head0";
+  let branch = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
   const pendingUpdate = Promise.withResolvers<R.Event>();
   const completeUpdate = () => {
     if (branch === retry.intent.expectedOld) branch = retry.intent.newSha;

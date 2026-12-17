@@ -14,19 +14,24 @@ const request = (task: J.Task): J.Request =>
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task,
     // Changed: a review's params added, as it now requires (R3-F5).
     ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   }) as J.Request;
 
 const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -123,7 +128,7 @@ describe("Property 7: commands past deadline or superseded by a later update are
               _tag: "BranchRead",
               attempt: c.attempt,
               read: c.read,
-              sha: "head0",
+              sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
             });
           }
           return Effect.succeed(undefined);
@@ -244,7 +249,7 @@ describe("Property 7: commands past deadline or superseded by a later update are
                 _tag: "BranchRead",
                 attempt: c.attempt,
                 read: c.read,
-                sha: "head0",
+                sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
               });
             return Effect.succeed(undefined);
           },
@@ -268,7 +273,7 @@ describe("Property 7: commands past deadline or superseded by a later update are
         yield* obj.event({ _tag: "Cancel", digest: "d1" });
         expect(sentUpdates).toEqual([1, 1, 1]);
 
-        // At t = 30s, alarm moves Moving:updating -> Moving:reading -> ReadBranch(head0) ->
+        // At t = 30s, alarm moves Moving:updating -> Moving:reading -> ReadBranch(a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0) ->
         // Moving:updating (updates = 2). UpdateBranch(1) was skipped because its at = 35s > 30s.
         // UpdateBranch(2) runs and fails (or is still owed); if UpdateBranch(2) is unanswered,
         // at t = 35s stale UpdateBranch(1) becomes due in Moving:updating (updates = 2) and is sent!

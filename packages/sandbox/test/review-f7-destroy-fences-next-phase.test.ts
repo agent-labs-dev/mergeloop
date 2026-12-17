@@ -14,17 +14,22 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "fix",
   agent: true,
   publishMode: "move",
+  trunk: "main",
+  trunkSha: "7".repeat(40),
+  base: null,
+  upstream: null,
+  update: "rebase",
 };
 
 const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -150,7 +155,7 @@ describe("DestroyRuns in an earlier phase does not fence later runs of the same 
           github: {
             readPr: () => Effect.succeed(JR.Did(pr)),
             updateBranch: () => Effect.succeed(JR.Did()),
-            branchSha: () => Effect.succeed(JR.Did("head0")),
+            branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
           revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),

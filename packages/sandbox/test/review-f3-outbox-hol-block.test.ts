@@ -11,19 +11,24 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "review",
   // Changed: params added, as a review now requires (R3-F5).
   params: { base: "main", since: null, settings: {} },
   agent: true,
   publishMode: "move",
+  trunk: "main",
+  trunkSha: "7".repeat(40),
+  base: null,
+  upstream: null,
+  update: "rebase",
 };
 
 const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",

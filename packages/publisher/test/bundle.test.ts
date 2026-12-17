@@ -1,6 +1,6 @@
 // A job's bundle, imported: a hostile one is refused at the first bound it passes, before any blob
 // of it is read; where the Rust's import would take it, the test says so.
-import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_BUNDLE_BYTES } from "@mergeloop/protocol";
@@ -51,8 +51,43 @@ describe("a bundle the Publisher takes", () => {
   });
 });
 
+describe("a bundle the Publisher takes, whose result it already has", () => {
+  it("is imported as that commit, as the Rust's import takes it", async () => {
+    // The trunk moved on, and the result is the trunk itself: every commit of the PR already in it.
+    const base = plain(work, ["rev-parse", "main"]);
+    writeFileSync(join(work, "c"), "c\n");
+    plain(work, ["add", "c"]);
+    plain(work, ["commit", "-q", "-m", "trunk"]);
+    const trunk = plain(work, ["rev-parse", "HEAD"]);
+    plain(work, ["push", "-q", repo.gitDir, "main:refs/heads/main"]);
+    plain(work, ["update-ref", "refs/heads/result", trunk]);
+    plain(work, ["bundle", "create", "-q", bundle, "refs/heads/result", `^${base}`]);
+    expect(await Bundle.importBundle(repo, bundle, 1)).toBe(trunk);
+  });
+
+  it("is imported though its pack holds no object at all", async () => {
+    const head = plain(work, ["rev-parse", "main"]);
+    // Git writes no empty bundle: this one is written by hand, its pack empty.
+    const pack = Buffer.alloc(12);
+    pack.write("PACK", 0);
+    pack.writeUInt32BE(2, 4);
+    pack.writeUInt32BE(0, 8);
+    const body = Buffer.concat([pack, createHash("sha1").update(pack).digest()]);
+    writeFileSync(
+      bundle,
+      Buffer.concat([Buffer.from(`# v2 git bundle\n${head} refs/heads/result\n\n`), body]),
+    );
+    expect(await Bundle.importBundle(repo, bundle, 2)).toBe(head);
+  });
+});
+
 describe("a bundle the Publisher refuses", HEAVY, () => {
   it("is over the bundle limit, refused before git reads it", async () => {
+    const head = plain(work, ["rev-parse", "main"]);
+    writeFileSync(bundle, `# v2 git bundle\n${head} refs/heads/result\n\nPACK`);
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused("the job's result holds no pack"),
+    );
     writeFileSync(bundle, "not a bundle");
     truncateSync(bundle, MAX_BUNDLE_BYTES + 1);
     await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
@@ -71,7 +106,9 @@ describe("a bundle the Publisher refuses", HEAVY, () => {
     const on = plain(work, ["commit-tree", `${later}^{tree}`, "-p", later, "-m", "on"]);
     plain(work, ["update-ref", "refs/heads/result", on]);
     plain(work, ["bundle", "create", "-q", bundle, "refs/heads/result", `^${later}`]);
-    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toBeInstanceOf(Git.GitFailed);
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toMatchObject({
+      command: expect.stringContaining("git bundle verify"),
+    });
   });
 
   it("holds a tree fsck refuses, which the Rust's import, with no fsck, takes", async () => {
@@ -113,35 +150,82 @@ describe("a bundle the Publisher refuses", HEAVY, () => {
     );
   });
 
-  it(`brings more than ${Bundle.OBJECTS_MAX} new objects`, async () => {
-    // As many blobs as leave the tree and the commit one past the bound.
-    const n = Bundle.OBJECTS_MAX - 1;
-    const lines = [
-      "commit refs/heads/many",
-      "committer T <t@example.com> 1767225600 +0000",
-      "data 1",
-      "m",
-      "from refs/heads/main",
-    ];
-    for (let i = 0; i < n; i++) {
-      const body = String(i);
-      lines.push(`M 100644 inline f${i}`, `data ${body.length}`, body);
-    }
-    lines.push("");
-    const r = spawnSync("git", ["fast-import", "--quiet"], {
-      cwd: work,
-      input: lines.join("\n"),
-      env: {
-        PATH: process.env.PATH ?? "",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-    });
-    expect(r.status, r.stderr.toString()).toBe(0);
-    bundleOf(plain(work, ["rev-parse", "refs/heads/many"]));
+  it(`declares more than ${Bundle.OBJECTS_MAX} objects in its pack, refused before git reads it`, async () => {
+    bundleOf(commitOf([`100644 blob ${blob("b\n")}\tb`]));
+    const bytes = readFileSync(bundle);
+    const at = bytes.indexOf("PACK");
+    bytes.writeUInt32BE(Bundle.OBJECTS_MAX + 1, at + 8);
+    writeFileSync(bundle, bytes);
     await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
-      new Bundle.Refused(`the job's result brings more than ${Bundle.OBJECTS_MAX} new objects`),
+      new Bundle.Refused(
+        `the job's result's pack holds ${Bundle.OBJECTS_MAX + 1} objects, over the ${Bundle.OBJECTS_MAX} limit`,
+      ),
     );
+  });
+
+  it("names a second ref, whatever it holds", async () => {
+    const ok = commitOf([`100644 blob ${blob("b\n")}\tb`]);
+    plain(work, ["update-ref", "refs/heads/result", ok]);
+    plain(work, ["update-ref", "refs/heads/other", commitOf([`100644 blob ${blob("c\n")}\tc`])]);
+    plain(work, [
+      "bundle",
+      "create",
+      "-q",
+      bundle,
+      "refs/heads/result",
+      "refs/heads/other",
+      "^main",
+    ]);
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused("the job's result names a ref other than refs/heads/result, or none"),
+    );
+  });
+
+  it(`holds, where no ref reaches it, a blob over ${Bundle.BLOB_MAX} bytes`, async () => {
+    const ok = commitOf([`100644 blob ${blob("b\n")}\tb`]);
+    const big = blob(Buffer.alloc(Bundle.BLOB_MAX + 1));
+    const hidden = commitOf([`100644 blob ${big}\tbig`]);
+    plain(work, ["update-ref", "refs/heads/result", ok]);
+    plain(work, ["update-ref", "refs/heads/hidden", hidden]);
+    plain(work, [
+      "bundle",
+      "create",
+      "-q",
+      bundle,
+      "refs/heads/result",
+      "refs/heads/hidden",
+      "^main",
+    ]);
+    // The second ref struck from the header: its objects stay in the pack, named by no ref.
+    const bytes = readFileSync(bundle);
+    const line = Buffer.from(`${hidden} refs/heads/hidden\n`);
+    const at = bytes.indexOf(line);
+    writeFileSync(bundle, Buffer.concat([bytes.subarray(0, at), bytes.subarray(at + line.length)]));
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused(
+        `the job's result holds a blob of ${Bundle.BLOB_MAX + 1} bytes, over the ${Bundle.BLOB_MAX} limit`,
+      ),
+    );
+  });
+
+  it("has no header end within its bound, refused before git reads a byte of it", async () => {
+    writeFileSync(bundle, "# v2 git bundle\n");
+    truncateSync(bundle, 2 * 1024 * 1024);
+    const start = performance.now();
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused(`the job's result has no bundle header within ${Bundle.HEADER_MAX} bytes`),
+    );
+    const head = plain(work, ["rev-parse", "main"]);
+    writeFileSync(bundle, `# v2 git bundle\n${head} refs/heads/result\n\nPACK`);
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused("the job's result holds no pack"),
+    );
+    writeFileSync(bundle, "not a bundle");
+    truncateSync(bundle, 2 * 1024 * 1024);
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused("the job's result is not a v2 git bundle"),
+    );
+    expect(performance.now() - start).toBeLessThan(200);
   });
 
   it(`holds a blob over ${Bundle.BLOB_MAX} bytes`, async () => {

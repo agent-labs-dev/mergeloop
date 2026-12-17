@@ -257,6 +257,30 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               (sha) => JR.Did(sha),
             ),
         },
+        // Each token named for the port call that minted it, so the log says which were minted
+        // and which revoked.
+        credentials: {
+          mint: (need) =>
+            Effect.map(
+              port("mint", `mint ${need.join("+")}`, (w) => w.calls),
+              (call) =>
+                JR.Did(
+                  Object.fromEntries(
+                    need.map((c) => [
+                      c,
+                      { token: `fake-${c}-${call}`, expiresAt: Date.now() + 3_600_000 },
+                    ]),
+                  ),
+                ),
+            ),
+          revoke: (token) =>
+            Effect.map(
+              port("revoke-token", `revoke-token ${token}`, (w) =>
+                w.unknown.includes("revoke-token"),
+              ),
+              (u) => (u ? JR.Unknown : JR.Did()),
+            ),
+        },
         revoke: (a) =>
           Effect.map(
             port("revoke", `revoke ${a}`, (w) => w.unknown.includes("revoke")),

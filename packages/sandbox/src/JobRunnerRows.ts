@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as C from "./custody.ts";
 import type * as JR from "./JobRunner.ts";
 import * as Mailbox from "./mailbox.ts";
 import type * as O from "./RunnerObject.ts";
@@ -41,7 +42,7 @@ export const make = Effect.gen(function* () {
     Effect.provideService(e, SqlClient.SqlClient, sql).pipe(Effect.orDie);
   for (const t of TABLES) yield* run(sql.unsafe(t));
 
-  /** One value of the single-row kind: the record, the last attempt, the box, the spec. */
+  /** One value of the single-row kind: the record, the last attempt, the box, the spec, custody. */
   const one = <A>(key: string) => ({
     get: run(
       Effect.map(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`, (rows) =>
@@ -78,6 +79,8 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid),
   });
   const spec = text("spec");
+  // Kept through a purge: the tokens it owes outlive the record that minted them.
+  const custody = one<C.Ledger>("custody");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -132,6 +135,8 @@ export const make = Effect.gen(function* () {
         );
       }),
     spec: spec.get,
+    custody: custody.get,
+    putCustody: custody.put,
     putSpec: spec.put,
     forgetSpec: spec.put(undefined),
     box: box.get,

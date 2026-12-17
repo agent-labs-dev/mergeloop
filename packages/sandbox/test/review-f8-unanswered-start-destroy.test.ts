@@ -7,6 +7,7 @@ import type * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { CREDENTIALS, custodyStore } from "./support/custody.ts";
 
 const request: J.Request = {
   requesterTag: "queue",
@@ -101,6 +102,7 @@ describe("unanswered start/destroy cannot be represented on Containers port with
               s.spec = undefined;
             }),
           spec: Effect.sync(() => s.spec),
+          ...custodyStore(),
           putSpec: (spec) =>
             Effect.sync(() => {
               s.spec = spec;
@@ -152,6 +154,7 @@ describe("unanswered start/destroy cannot be represented on Containers port with
             updateBranch: () => Effect.succeed(JR.Did()),
             branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
+          credentials: CREDENTIALS,
           revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,

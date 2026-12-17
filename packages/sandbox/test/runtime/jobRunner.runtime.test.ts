@@ -144,9 +144,13 @@ test(
       sha256: sha,
     });
     expect(yield* r.call("done", first)).toMatchObject({ _tag: "Done" });
-    expect((yield* r.world).log.slice(-5)).toEqual([
+    const log = (yield* r.world).log;
+    // The run's read token, minted as its container started, is revoked as the job ends.
+    expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint read"]);
+    expect(log.slice(-6)).toEqual([
       "stop 1/1",
       "status 1/1",
+      `revoke-token fake-read-${log.indexOf("mint read") + 1}`,
       "revoke 1",
       "release 1",
       `deliver 1 ${(stored as { part: M.Part }).part.sha256},${sha}`,
@@ -179,6 +183,25 @@ test(
       expect(w.up, `evicted at call ${at}: a container left up`).toEqual([]);
       expect(w.log, `evicted at call ${at}: one run`).not.toContain("start jobbox 1/2");
       expect(w.log.filter((l) => l === "release 1").length).toBeGreaterThan(0);
+      // Custody: every token minted is revoked, whatever await the eviction fell on. A token
+      // minted and not yet written is the design's one gap; an eviction falls on a port call,
+      // never between a mint's answer and its write, so none is left here.
+      // The call the eviction fell on was logged, then evicted before it answered: it minted none.
+      const minted = w.log.flatMap((l, i) =>
+        l.startsWith("mint ") && i + 1 !== at
+          ? l
+              .slice(5)
+              .split("+")
+              .map((c) => `fake-${c}-${i + 1}`)
+          : [],
+      );
+      const revoked = new Set(
+        w.log.filter((l) => l.startsWith("revoke-token ")).map((l) => l.slice(13)),
+      );
+      expect(
+        minted.filter((t) => !revoked.has(t)),
+        `evicted at call ${at}: left unrevoked`,
+      ).toEqual([]);
     }
   }),
   { timeout: 600_000 },

@@ -12,6 +12,8 @@ import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as C from "./custody.ts";
 import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
 import * as O from "./RunnerObject.ts";
@@ -84,11 +86,26 @@ export interface GitHub {
   readonly branchSha: (ref: string) => Effect.Effect<Answer<string>>;
 }
 
+/**
+ * The tokens a run's windows need, minted as its container starts, and revoked as custody owes:
+ * GitHub's installation tokens, each scoped to the job's repository, a read's or a write's.
+ */
+export interface Credentials {
+  /** Mints a token for each credential; did not: GitHub refused, and nothing was minted. */
+  readonly mint: (need: ReadonlyArray<C.Credential>) => Effect.Effect<Answer<C.Tokens, undefined>>;
+  /** Revokes a token; did: GitHub no longer takes it, revoked now or before. */
+  readonly revoke: (token: string) => Effect.Effect<Answer>;
+}
+
 export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly containers: Containers;
   readonly slots: Slots;
   readonly github: GitHub;
-  /** Revokes the attempt's tokens: the fetch's, the proxy's. */
+  readonly credentials: Credentials;
+  /**
+   * Revokes what the attempt holds besides its runs' tokens, which custody owes and the world
+   * revokes first: the proxy's.
+   */
   readonly revoke: (attempt: number) => Effect.Effect<Answer>;
   /** Hands the requester the result; did not: the requester did not take it. */
   readonly deliver: (
@@ -108,6 +125,9 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
  */
 export interface Storage extends O.Storage, Omit<Mailbox.Storage, "job" | "transaction"> {
   readonly putSpec: (spec: string) => Effect.Effect<void>;
+  /** The custody of the runs' tokens, beside the record: written only by the world. */
+  readonly custody: Effect.Effect<C.Ledger | undefined>;
+  readonly putCustody: (ledger: C.Ledger) => Effect.Effect<void>;
 }
 
 /** What the slots ask a runner about: one lease of one attempt. */
@@ -187,6 +207,92 @@ const heard = <D, N>(
 /** What done is answered when the machine no longer waits on the run: its time is past. */
 const PAST = Mailbox.PAST;
 
+/** The ledger as stored, or none yet. */
+const ledgerOf = (storage: Storage) => Effect.map(storage.custody, (l) => l ?? C.EMPTY);
+
+/**
+ * The tokens of the run `c` starts, in custody before it starts: minted, then written in one
+ * transaction only while the record still owes this start, else owed a revoke. True once the run's
+ * tokens are in custody, this time or an earlier one; false when the start must not go ahead. A
+ * mint not answered in `PORT_MS` is let go of: when it answers, what it minted is owed a revoke.
+ */
+const inCustody = <B extends Mailbox.Body>(
+  ports: Ports<B>,
+  storage: Storage,
+  c: Extract<R.Command, { _tag: "StartContainer" }>,
+  found: R.Job,
+) =>
+  Effect.gen(function* () {
+    if (C.has(yield* ledgerOf(storage), c.attempt, c.run)) return true;
+    const orphan = (tokens: C.Tokens) =>
+      storage.transaction(
+        Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.orphaned(l, tokens))),
+      );
+    const minting = yield* Effect.forkDetach(ports.credentials.mint(C.needs(found, c)));
+    const answer = yield* Effect.timeoutOption(Fiber.join(minting), PORT_MS);
+    if (answer._tag === "None") {
+      yield* Effect.forkDetach(
+        Effect.flatMap(Fiber.join(minting), (a) =>
+          a._tag === "Did" ? orphan(a.value) : Effect.void,
+        ),
+      );
+      return false;
+    }
+    if (answer.value._tag !== "Did") return false;
+    const tokens = answer.value.value;
+    const now = yield* Clock.currentTimeMillis;
+    return yield* storage.transaction(
+      Effect.gen(function* () {
+        const job = yield* storage.job;
+        const l = yield* ledgerOf(storage);
+        // The record may have moved on while the mint ran: then its tokens are only owed.
+        if (job === undefined || !R.current(job, c, now)) {
+          yield* storage.putCustody(C.orphaned(l, tokens));
+          return false;
+        }
+        let next: C.Ledger;
+        try {
+          next = C.started(l, job, c, tokens, now);
+        } catch {
+          // A token custody cannot take, as one that expires before its window closes.
+          yield* storage.putCustody(C.orphaned(l, tokens));
+          return false;
+        }
+        yield* storage.putCustody(next);
+        return true;
+      }),
+    );
+  });
+
+/**
+ * Revokes every token custody owes, the attempt's every window closed first: done once none is
+ * owed that GitHub still takes. One not revoked leaves the command owed, tried again on its
+ * schedule.
+ */
+const revokeOwed = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage, attempt: number) =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const owed = yield* storage.transaction(
+      Effect.gen(function* () {
+        const l = C.expired(C.ended(yield* ledgerOf(storage), attempt, now), now);
+        yield* storage.putCustody(l);
+        return C.owed(l, now);
+      }),
+    );
+    let all = true;
+    for (const token of owed) {
+      const answer = yield* asked(ports.credentials.revoke(token));
+      if (answer._tag !== "Did") {
+        all = false;
+        continue;
+      }
+      yield* storage.transaction(
+        Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.revoked(l, token))),
+      );
+    }
+    return all;
+  });
+
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   run: (c, record) =>
@@ -214,6 +320,10 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
           });
         case "StartContainer":
+          // No container starts before its run's tokens are in custody: a failed mint is a start
+          // that did not happen.
+          if (!(yield* inCustody(ports, storage, c, yield* job)))
+            return { _tag: "NotStarted", attempt, run: c.run };
           return yield* heard(c, yield* asked(ports.containers.start(c)), {
             did: () => ({ _tag: "ContainerStarted", attempt, run: c.run }),
             didNot: () => ({ _tag: "NotStarted", attempt, run: c.run }),
@@ -250,6 +360,8 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
           });
         case "Revoke":
+          if (!(yield* revokeOwed(ports, storage, attempt)))
+            return yield* Effect.fail(new Unanswered({ command: c._tag }));
           return yield* heard(c, yield* asked(ports.revoke(attempt)), { did: none });
         case "Deliver":
           return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {

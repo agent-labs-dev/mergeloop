@@ -26,6 +26,7 @@ import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
 import type * as O from "../../src/RunnerObject.ts";
 import type * as R from "../../src/runner.ts";
+import { CREDENTIALS, custodyStore } from "./custody.ts";
 import { requestOf } from "./request.ts";
 import { crossing } from "./times.ts";
 
@@ -122,6 +123,7 @@ const world = (fault: Fault, at: number) => {
           if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
         }),
       spec: op(() => s.spec),
+      ...custodyStore(),
       putSpec: (spec) =>
         op(() => {
           s.spec = spec;
@@ -204,6 +206,7 @@ const world = (fault: Fault, at: number) => {
       updateBranch: () => Effect.succeed(JR.Did()),
       branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
     },
+    credentials: CREDENTIALS,
     revoke: () => Effect.succeed(JR.Did()),
     deliver: () => Effect.succeed(JR.Did()),
     specOf: () => "spec",

@@ -11,6 +11,7 @@ import * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
+import { CREDENTIALS, custodyStore } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
 
 const prng = (seed: number) => {
@@ -181,6 +182,7 @@ describe("what a job is asked", () => {
               setLastAttempt: (n) => Effect.sync(() => void Object.assign(s, { last: n })),
               purge: () => Effect.void,
               spec: Effect.sync(() => s.spec),
+              ...custodyStore(),
               putSpec: (spec) => Effect.sync(() => void Object.assign(s, { spec })),
               forgetSpec: Effect.sync(() => void Object.assign(s, { spec: undefined })),
               box: Effect.sync(() => s.box),
@@ -212,6 +214,7 @@ describe("what a job is asked", () => {
                 updateBranch: () => Effect.succeed(JR.Did()),
                 branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
               },
+              credentials: CREDENTIALS,
               revoke: () => Effect.succeed(JR.Did()),
               deliver: () => Effect.succeed(JR.Did()),
               specOf: (job) => {

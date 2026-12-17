@@ -1,19 +1,27 @@
-// A review by one reviewer: `job.rs`'s `review`, `reviewed_by`, `merged`, `check_findings` and what
-// they call, for the depths that seat one reviewer in the job's own checkout. The agent reads the PR
+// A review: `job.rs`'s `review`, `reviewed_by`, `merged`, `check_findings` and what they call. A
+// quick or standard review seats one reviewer, in the job's own checkout. The agent reads the PR
 // and answers with its findings; the job backs them with what it saw itself (each finding's code,
 // each change's evidence run on the head, a panel's votes on a change only the reviewer's word
 // shows: `panel.ts`) and writes `review.json`. It returns no code.
 //
-// Not yet here: the depth that seats three reviewers. A review of it fails with a reason that says
-// so, rather than writing a review without what the Rust's would hold.
+// A deep review seats three reviewers, each fresh in a worktree of the head of its own (`bench.ts`),
+// and merges what they found: one finding per issue, the first reviewer's summary.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Review, ReviewSettings, Spend, Trailers } from "@mergeloop/core";
-import { type JobSpec, REVIEW_FILE, ReviewOutput, type Task } from "@mergeloop/protocol";
+import {
+  type JobSpec,
+  REVIEW_FILE,
+  type ResolverSpec,
+  ReviewOutput,
+  type Task,
+} from "@mergeloop/protocol";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { agentOf } from "./agent/resolver.ts";
+import type { Resolution } from "./agent/claude.ts";
+import { type Agent, agentOf } from "./agent/resolver.ts";
+import * as Bench from "./bench.ts";
 import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import * as Evidence from "./evidence.ts";
 import * as Excerpts from "./excerpts.ts";
@@ -124,6 +132,79 @@ const failure = (e: Reply.ReviewError): Error => {
   }
 };
 
+/** One reviewer's run, and what it found or why not: no run for one that never ended in an answer. */
+interface Reviewed {
+  readonly run: Option.Option<Resolution>;
+  readonly found: Result.Result<ReviewOutput, Error>;
+}
+
+/**
+ * One reviewer's run in `workdir`, and what it found, with what it wrote for each change's evidence
+ * taken from that checkout.
+ */
+const reviewedBy = async (
+  agent: Agent,
+  prompt: string,
+  workdir: string,
+  transcript: string,
+  head: string,
+): Promise<Reviewed> => {
+  let run: Resolution;
+  try {
+    run = await agent.resolve(workdir, prompt, transcript);
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    return { run: Option.none(), found: Result.fail(new Error(`the agent failed: ${why}`)) };
+  }
+  const parsed = Reply.parseReview(run.outcome, run.text);
+  if (Result.isFailure(parsed))
+    return { run: Option.some(run), found: Result.fail(failure(parsed.failure)) };
+  // A patch it cannot take fails the review as no review does: its run is spent all the same.
+  try {
+    const findings = await Evidence.takePatches(head, workdir, parsed.success.findings);
+    return { run: Option.some(run), found: Result.succeed({ ...parsed.success, findings }) };
+  } catch (e) {
+    const why = e instanceof Error ? e : new Error(String(e));
+    return { run: Option.some(run), found: Result.fail(why) };
+  }
+};
+
+/**
+ * The reviewers' findings, merged, most worth acting on first and numbered, with what each run
+ * spent: the first reviewer's summary, and an error only when none found any.
+ */
+const merged = (
+  resolver: ResolverSpec,
+  ran: ReadonlyArray<Reviewed>,
+  event: (kind: string, message: string) => void,
+): ReviewOutput => {
+  const reviews: Array<ReviewOutput> = [];
+  let failed: Error | undefined;
+  for (const { run, found } of ran) {
+    if (Option.isSome(run)) {
+      const spend: Spend.Spend = {
+        task: "review",
+        done: Result.isSuccess(found),
+        files: "",
+        turns: run.value.turns,
+        costUsd: run.value.costUsd,
+        model: Option.some(resolver.model),
+        effort: Option.some(resolver.effort),
+      };
+      event(Spend.kind(spend), Spend.message(spend));
+    }
+    if (Result.isSuccess(found)) reviews.push(found.success);
+    else failed ??= found.failure;
+  }
+  const first = reviews[0];
+  if (first === undefined) throw failed ?? new Error("no reviewer ran");
+  const findings = Review.mostFirst(
+    Review.mergeReviews(reviews.map((r) => r.findings)),
+    Reply.FINDINGS_MAX,
+  ).map((f, i) => ({ ...f, id: `f${i + 1}` }));
+  return { summary: first.summary, findings };
+};
+
 /** Has the agent review the PR, and writes what it found, each finding with its code. */
 export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> => {
   const { spec, dir, out, event } = job;
@@ -134,12 +215,7 @@ export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> =>
   const queue = await queueCommits(dir, head, base, task.since);
   const reviewed = await onBase(dir, trunk, head, base, task.reviewed);
   event("reviewing", reviewing(base, head, task.depth));
-  if (ReviewSettings.reviewers(task.depth) !== 1)
-    throw new Error(
-      `a review of ${ReviewSettings.reviewers(task.depth)} reviewers is not part of this job program yet`,
-    );
-  const transcript = join(out, "transcripts", `review-${head.slice(0, 12)}.jsonl`);
-  await mkdir(join(transcript, ".."), { recursive: true });
+  await mkdir(join(out, "transcripts"), { recursive: true });
   const prompt = reviewPrompt({
     base,
     prTitle: spec.pr_title,
@@ -153,42 +229,23 @@ export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> =>
     verify: job.checks,
   });
   const agent = agentOf(resolver);
-  const run = await agent.resolve(dir, prompt, transcript).catch((e: unknown) => {
-    throw new Error(`the agent failed: ${e instanceof Error ? e.message : String(e)}`);
-  });
-  const parsed = Reply.parseReview(run.outcome, run.text);
-  let found: ReviewOutput | undefined;
-  let failed: Error | undefined;
-  if (Result.isSuccess(parsed)) {
-    // A patch it cannot take fails the review as no review does: its run is spent all the same.
-    try {
-      const findings = await Evidence.takePatches(head, dir, parsed.success.findings);
-      found = { ...parsed.success, findings };
-    } catch (e) {
-      failed = e instanceof Error ? e : new Error(String(e));
-    }
-  } else failed = failure(parsed.failure);
-  // `merged`: what the run spent, however it ended.
-  const spend: Spend.Spend = {
-    task: "review",
-    done: found !== undefined,
-    files: "",
-    turns: run.turns,
-    costUsd: run.costUsd,
-    model: Option.some(spec.resolver.model),
-    effort: Option.some(spec.resolver.effort),
-  };
-  event(Spend.kind(spend), Spend.message(spend));
-  if (found === undefined) throw failed ?? new Error("no reviewer ran");
-  const merged = Review.mostFirst(Review.mergeReviews([found.findings]), Reply.FINDINGS_MAX).map(
-    (f, i) => ({ ...f, id: `f${i + 1}` }),
+  const bench = { dir, head };
+  const ran = await Bench.reviewers(bench, ReviewSettings.reviewers(task.depth), (workdir, name) =>
+    reviewedBy(
+      agent,
+      prompt,
+      workdir,
+      join(out, "transcripts", `${name}-${head.slice(0, 12)}.jsonl`),
+      head,
+    ),
   );
+  const found = merged(spec.resolver, ran, event);
   // `check_findings`: the code at each place, then each change's evidence run on the head.
-  let findings = await Excerpts.withCode(dir, base, head, merged);
+  let findings = await Excerpts.withCode(dir, base, head, found.findings);
   findings = await Evidence.checkEvidence(head, dir, findings, event);
   findings = await verifyFindings(
     {
-      bench: { dir, head },
+      bench,
       base,
       prTitle: spec.pr_title,
       depth: task.depth,

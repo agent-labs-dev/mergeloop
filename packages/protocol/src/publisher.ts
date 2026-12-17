@@ -1,6 +1,9 @@
 // What the Publisher is handed and what it hands back, through its mailbox: its spec in
 // (`GET /spec`), its report out (`result.json`).
 //
+// - Preparing: try a rebase's replay onto its base in the object store, with no agent; report the
+//   new head when it is clean, or `Conflict` to hand it to the JobBox. Until the pre-attempt is
+//   built, every preparing phase reports `Conflict`: only slower, never wrong.
 // - Publishing: import the job's bundle, check it, and create its result as blobs, trees and
 //   commits in the job's repository; report the new head, or why it was rejected.
 // - Push: push a head created in the job's repository to a fork's branch, leased on the branch's
@@ -41,6 +44,24 @@ export interface Refs {
 /** The ref a fork's push fetches its head from, which the runner makes: the Rust's own name. */
 export const publishRef = (pr: number) => `refs/mergepatrol/publish/${pr}`;
 
+/** A rebase's preparing phase's spec: what it replays, onto what, fetched by which refs. */
+export interface PreparingSpec {
+  readonly phase: "preparing";
+  /** The job's repository, `owner/name`. */
+  readonly repo: string;
+  readonly pr: number;
+  /** The PR's head the job started from. */
+  readonly head: string;
+  /** The commit it goes onto. */
+  readonly onto: string;
+  /** A stack layer's: the layer below as it was, where the PR's own changes start. */
+  readonly upstream: string | null;
+  /** Whether it may merge instead. */
+  readonly update: Update;
+  /** The refs it fetches, each for a commit the spec names. */
+  readonly refs: Refs;
+}
+
 /** A publishing phase's spec. */
 export interface PublishingSpec {
   readonly phase: "publishing";
@@ -80,7 +101,12 @@ export interface PushSpec {
   readonly ref: string;
 }
 
-export type PublisherSpec = PublishingSpec | PushSpec;
+export type PublisherSpec = PreparingSpec | PublishingSpec | PushSpec;
+
+/** A preparing phase's report: the clean replay's head, or a conflict for the JobBox to resolve. */
+export type PrepareReport =
+  | { readonly _tag: "Clean"; readonly created: string }
+  | { readonly _tag: "Conflict" };
 
 /** A publishing phase's report: the head it created, or why the result was rejected. */
 export type PublishReport =
@@ -167,6 +193,7 @@ const PUBLISHING = [
   "parts",
 ];
 const PUSH = ["phase", "repo", "pr", "fork", "branch", "before", "after", "ref"];
+const PREPARING = ["phase", "repo", "pr", "head", "onto", "upstream", "update", "refs"];
 
 /** The spec in `text`, exactly one of a phase's; else why not. */
 export const decodeSpec = (text: string): Decoded<PublisherSpec> => {
@@ -174,9 +201,49 @@ export const decodeSpec = (text: string): Decoded<PublisherSpec> => {
   if (p._tag === "Invalid") return p;
   const u = p.value;
   if (!isObject(u)) return invalid("the spec is not an object");
+  if (u.phase === "preparing") return preparing(u);
   if (u.phase === "publishing") return publishing(u);
   if (u.phase === "push") return push(u);
   return invalid("the spec's phase");
+};
+
+/** Why the spec's refs are not one for each commit it names, and none other, if they are not. */
+const refsInvalid = (u: Record<string, unknown>): string | undefined => {
+  const refs = u.refs;
+  if (!isObject(refs) || !exactly(refs, ["head", "onto", "upstream"]) || !isRef(refs.head))
+    return "the spec's refs";
+  // A ref for each commit named, and none for one that is not.
+  if (
+    (refs.onto === null) !== (u.onto === null) ||
+    (refs.upstream === null) !== (u.upstream === null)
+  )
+    return "the spec's refs";
+  if (
+    !(refs.onto === null || isRef(refs.onto)) ||
+    !(refs.upstream === null || isRef(refs.upstream))
+  )
+    return "the spec's refs";
+  const named = [refs.head, refs.onto, refs.upstream].filter((r) => r !== null);
+  if (new Set(named).size !== named.length) return "the spec fetches a ref twice";
+  return undefined;
+};
+
+/** Why a rebase's base is not one, if it is not: what it goes onto, the layer below, its update. */
+const baseInvalid = (u: Record<string, unknown>): string | undefined => {
+  if (!isOid(u.onto)) return "the spec's onto";
+  if (!(u.upstream === null || isOid(u.upstream))) return "the spec's upstream";
+  if (!UPDATES.includes(u.update)) return "the spec's update";
+  return undefined;
+};
+
+const preparing = (u: Record<string, unknown>): Decoded<PreparingSpec> => {
+  if (!exactly(u, PREPARING)) return invalid("the spec's fields");
+  if (!isRepo(u.repo)) return invalid("the spec's repository");
+  if (!isPr(u.pr)) return invalid("the spec's PR");
+  if (!isOid(u.head)) return invalid("the spec's head");
+  const base = baseInvalid(u) ?? refsInvalid(u);
+  if (base !== undefined) return invalid(base);
+  return decoded(u as unknown as PreparingSpec);
 };
 
 const publishing = (u: Record<string, unknown>): Decoded<PublishingSpec> => {
@@ -188,26 +255,11 @@ const publishing = (u: Record<string, unknown>): Decoded<PublishingSpec> => {
     if (u.onto !== null || u.upstream !== null || u.update !== null)
       return invalid("a fix's spec names a base");
   } else if (u.task === "rebase") {
-    if (!isOid(u.onto)) return invalid("the spec's onto");
-    if (!(u.upstream === null || isOid(u.upstream))) return invalid("the spec's upstream");
-    if (!UPDATES.includes(u.update)) return invalid("the spec's update");
+    const base = baseInvalid(u);
+    if (base !== undefined) return invalid(base);
   } else return invalid("the spec's task");
-  const refs = u.refs;
-  if (!isObject(refs) || !exactly(refs, ["head", "onto", "upstream"]) || !isRef(refs.head))
-    return invalid("the spec's refs");
-  // A ref for each commit named, and none for one that is not.
-  if (
-    (refs.onto === null) !== (u.onto === null) ||
-    (refs.upstream === null) !== (u.upstream === null)
-  )
-    return invalid("the spec's refs");
-  if (
-    !(refs.onto === null || isRef(refs.onto)) ||
-    !(refs.upstream === null || isRef(refs.upstream))
-  )
-    return invalid("the spec's refs");
-  const named = [refs.head, refs.onto, refs.upstream].filter((r) => r !== null);
-  if (new Set(named).size !== named.length) return invalid("the spec fetches a ref twice");
+  const refsBad = refsInvalid(u);
+  if (refsBad !== undefined) return invalid(refsBad);
   const parts = u.parts;
   if (!Array.isArray(parts) || parts.length === 0 || parts.length > PARTS_MAX)
     return invalid("the spec's parts");
@@ -249,10 +301,25 @@ export const reasonWithin = (text: string): string => {
 };
 
 /** A report as its text: whatever it holds, a reason made by `reasonWithin` decodes again. */
-export const encodeReport = (report: PublishReport | PushReport): string =>
+export const encodeReport = (report: PrepareReport | PublishReport | PushReport): string =>
   JSON.stringify(
     report._tag === "Rejected" ? { ...report, reason: reasonWithin(report.reason) } : report,
   );
+
+/** A preparing phase's report in `text`, exactly one; else why not. */
+export const decodePrepareReport = (text: string): Decoded<PrepareReport> => {
+  const p = parsed(text, REPORT_MAX, "the report");
+  if (p._tag === "Invalid") return p;
+  const u = p.value;
+  if (!isObject(u)) return invalid("the report is not an object");
+  if (u._tag === "Clean")
+    return exactly(u, ["_tag", "created"]) && isOid(u.created)
+      ? decoded(u as unknown as PrepareReport)
+      : invalid("the report's head");
+  if (u._tag === "Conflict")
+    return exactly(u, ["_tag"]) ? decoded({ _tag: "Conflict" }) : invalid("the report's fields");
+  return invalid("the report's outcome");
+};
 
 /** A publishing phase's report in `text`, exactly one; else why not. */
 export const decodePublishReport = (text: string): Decoded<PublishReport> => {

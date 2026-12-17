@@ -178,6 +178,29 @@ describe("a listing it reads", () => {
     expect(seen).toBe(3);
   });
 
+  it("kills git as soon as a listing passes its entries or its reader refuses one, though git then says nothing", async () => {
+    // A git that lists three entries at once, then waits, deaf to SIGTERM.
+    const slow = [
+      "-c",
+      `alias.slow=!/usr/bin/perl -e '$|=1; $SIG{TERM}="IGNORE"; print "a\\nb\\nc\\n"; sleep 5'`,
+      "slow",
+    ];
+    for (const [call, each, expected] of [
+      [{ entries: 1, sep: "\n" }, () => {}, { bound: "entries" }],
+      [
+        { entries: 10, sep: "\n" },
+        () => {
+          throw new Error("refused");
+        },
+        { message: "refused" },
+      ],
+    ] as const) {
+      const start = performance.now();
+      await expect(Git.stream(repo, slow, call, each)).rejects.toMatchObject(expected);
+      expect(performance.now() - start).toBeLessThan(2_000);
+    }
+  });
+
   it("cuts a git's whole output past its bytes", async () => {
     const blob = await Git.text(repo, ["hash-object", "-w", "--stdin"], {
       input: "x".repeat(5000),

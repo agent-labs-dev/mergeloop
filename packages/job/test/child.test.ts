@@ -200,6 +200,24 @@ describe("run", () => {
     expect(ended).toMatchObject({ _tag: "Cut", why: "timeout" });
   });
 
+  it("is cut as soon as its taker spends the budget, though its writer then says nothing more", async () => {
+    const budget = Budget.of("sh", { bytes: 1024, entries: 1, ms: 60_000 });
+    const start = performance.now();
+    const ended = await Child.run({
+      file: "sh",
+      args: ["-c", "echo a; echo b; exec sleep 5"],
+      cwd: tmpdir(),
+      env: { PATH: process.env.PATH ?? "" },
+      budget,
+      stdout: (chunk) => {
+        budget.entries += chunk.toString().split("\n").length - 1;
+      },
+      stderr: () => undefined,
+    });
+    expect(ended).toMatchObject({ _tag: "Cut", why: "output" });
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
+
   // What a writer had written before its group was killed is no sign of anything outside it,
   // however much: up to a full pipe, and what Node had read but not yet handed on.
   it("leaves nothing of a writer cut for its output and killed with its group", async () => {

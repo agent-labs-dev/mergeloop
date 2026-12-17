@@ -200,6 +200,8 @@ export const stream = async (
       for (let at = chunk.indexOf(sep); at !== -1; at = chunk.indexOf(sep, from)) {
         ended(chunk.subarray(from, at));
         from = at + 1;
+        // Past a bound, or refused: the rest of the chunk is not read, and `Child` cuts git now.
+        if (thrown !== undefined || Budget.past(budget) !== undefined) return;
       }
       if (from < chunk.length) held.push(Buffer.from(chunk.subarray(from)));
     });

@@ -116,8 +116,11 @@ const body = (req: IncomingMessage) =>
 export const serve = async (replies: ReadonlyArray<Reply>) => {
   let n = 0;
   const seen: Array<string> = [];
+  /** Each request's body, to see the prompt reached the model. */
+  const bodies: Array<string> = [];
   const server = createServer(async (req, res) => {
     const b = await body(req);
+    bodies.push(b);
     seen.push(`${req.method} ${req.url}`);
     if (
       req.method === "POST" &&
@@ -151,6 +154,7 @@ export const serve = async (replies: ReadonlyArray<Reply>) => {
     port,
     url: `http://127.0.0.1:${port}`,
     seen,
+    bodies,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 };

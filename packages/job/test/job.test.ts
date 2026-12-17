@@ -46,6 +46,16 @@ type Scenario = {
 };
 
 /** The spec of a scenario, as the Rust check builds it. */
+/**
+ * The Rust passes the prompt as an argument: Claude's after `-p`, Codex's last. Ours goes on stdin
+ * (differs on purpose: one argument is bounded by the kernel). Each recorded fake reads the prompt
+ * where the Rust put it, so this puts it back there first, byte for byte.
+ */
+const ARGV: Record<string, string> = {
+  claude: 'p=$(cat; printf x); p=${p%x}\nshift\nset -- -p "$p" "$@"\n',
+  codex:
+    'p=$(cat; printf x); p=${p%x}\nn=$#; i=0\nfor a; do i=$((i+1)); [ "$i" -eq "$n" ] && a=$p; set -- "$@" "$a"; done\nshift "$n"\n',
+};
 const specOf = (repos: Record<string, Record<string, string>>, sc: Scenario, bundle: string) => {
   const commits = repos[sc.repo] as Record<string, string>;
   const at = (v: unknown) => (typeof v === "string" && commits[v] !== undefined ? commits[v] : v);
@@ -138,8 +148,9 @@ describe("the job, against the Rust binary", () => {
         mkdirSync(bin);
         symlinkSync(GIT, join(bin, "git"));
         if (sc.agent !== undefined) {
-          const cli = join(bin, sc.cli ?? "claude");
-          writeFileSync(cli, `#!/bin/sh\n${sc.agent.replaceAll("$BIN", bin)}`);
+          const name = sc.cli ?? "claude";
+          const cli = join(bin, name);
+          writeFileSync(cli, `#!/bin/sh\n${ARGV[name]}${sc.agent.replaceAll("$BIN", bin)}`);
           chmodSync(cli, 0o755);
         }
         process.env.PATH = `${bin}:/usr/bin:/bin`;

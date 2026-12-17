@@ -1,4 +1,4 @@
-{"type":"thread.started","thread_id":"01a26307-b8c2-7490-bf3a-17dbbebde682"}
+{"type":"thread.started","thread_id":"01a284ea-4629-7332-a304-2d530ee3ebeb"}
 {"type":"turn.started"}
 {"type":"error","message":"Reconnecting... 1/5 (unexpected status 402 Payment Required: Payment required., url: http://127.0.0.1:PORT/v1/responses)"}
 {"type":"error","message":"Reconnecting... 2/5 (unexpected status 402 Payment Required: Payment required., url: http://127.0.0.1:PORT/v1/responses)"}

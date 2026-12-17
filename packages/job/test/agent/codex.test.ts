@@ -43,7 +43,10 @@ describe("Codex", () => {
     ]) {
       expect(s.args, arg).toContain(arg);
     }
-    expect(s.args.at(-1)).toBe("p");
+    // Differs from the Rust on purpose: the prompt goes on stdin (`-`), not as the last argument,
+    // so no prompt is past one argument's limit.
+    expect(s.args.at(-1)).toBe("-");
+    expect(s.input).toBe("p");
   });
 
   // `codex_reads_no_agents_md_of_its_own`

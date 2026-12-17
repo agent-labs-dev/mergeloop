@@ -220,9 +220,11 @@ describe("Claude", () => {
     );
     if (cmd._tag !== "Spawn") throw new Error(cmd.why);
     expect(cmd.spawn.cwd).toBe("/w");
+    // Differs from the Rust on purpose: the prompt goes on stdin, not after `-p`, so no prompt is
+    // past one argument's limit.
+    expect(cmd.spawn.input).toBe("the prompt");
     expect(cmd.spawn.args).toEqual([
       "-p",
-      "the prompt",
       "--bare",
       "--output-format",
       "stream-json",

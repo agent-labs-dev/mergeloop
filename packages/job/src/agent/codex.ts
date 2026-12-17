@@ -47,6 +47,7 @@ export const command = (
     spawn: {
       command: "codex",
       cwd: workdir,
+      input: prompt,
       env: { ...inherited(env), [KEY_VAR]: config.apiKey, ...bypassProxy(env, config.baseUrl) },
       args: [
         "exec",
@@ -72,7 +73,8 @@ export const command = (
         `model_providers.mergeloop.env_key="${KEY_VAR}"`,
         "-c",
         'model_providers.mergeloop.wire_api="responses"',
-        prompt,
+        // `-` reads the prompt from stdin.
+        "-",
       ],
     },
   };

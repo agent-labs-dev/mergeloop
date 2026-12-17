@@ -1,4 +1,4 @@
-{"type":"thread.started","thread_id":"01a26306-d030-7050-9cee-f4c65d04ca86"}
+{"type":"thread.started","thread_id":"01a284ea-773a-7dd2-8661-002012bc0eb2"}
 {"type":"turn.started"}
 {"type":"error","message":"Reconnecting... 1/5 (unexpected status 502 Bad Gateway: Bad gateway., url: http://127.0.0.1:PORT/v1/responses)"}
 {"type":"error","message":"Reconnecting... 2/5 (unexpected status 502 Bad Gateway: Bad gateway., url: http://127.0.0.1:PORT/v1/responses)"}

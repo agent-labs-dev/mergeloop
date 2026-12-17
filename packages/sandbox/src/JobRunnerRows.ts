@@ -37,6 +37,26 @@ const TABLES = [
 ];
 
 /** The rows, over the object's SQLite. Creates its tables first. */
+/**
+ * The chunks `seqs` as one stream, each read by `chunk` only when the reader asks for it. A chunk
+ * gone meanwhile errors the stream: the reader is never handed a part short of what it holds.
+ */
+export const chunkStream = (
+  seqs: ReadonlyArray<number>,
+  chunk: (seq: number) => Promise<Uint8Array | ArrayBuffer | undefined>,
+): ReadableStream<Uint8Array> => {
+  let next = 0;
+  return new ReadableStream<Uint8Array>({
+    pull: async (out) => {
+      const seq = seqs[next++];
+      if (seq === undefined) return out.close();
+      const b = await chunk(seq);
+      if (b === undefined) return out.error(new Error("a chunk of the part is gone"));
+      out.enqueue(b instanceof Uint8Array ? b : new Uint8Array(b));
+    },
+  });
+};
+
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const lock = yield* Semaphore.make(1);
@@ -251,5 +271,39 @@ export const make = Effect.gen(function* () {
       },
     );
 
-  return { storage, parts, read };
+  /**
+   * A part's bytes as a stream, one chunk read from its rows at a time as the reader asks for it,
+   * with their whole length: so one part is never held whole in memory while it is served. None
+   * when no chunk is stored.
+   */
+  const locked = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) => lock.withPermit(run(e));
+  const readStream = (key: Mailbox.PartKey) =>
+    Effect.map(
+      // Each query takes the lock alone, as every other does, never across the reader's waits.
+      locked(
+        sql<{
+          seq: number;
+          n: number;
+        }>`SELECT seq, length(bytes) AS n FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
+      ),
+      (rows) => {
+        if (rows.length === 0) return undefined;
+        const stream = chunkStream(
+          rows.map((r) => Number(r.seq)),
+          async (seq) =>
+            (
+              await Effect.runPromise(
+                locked(
+                  sql<{
+                    bytes: Uint8Array | ArrayBuffer;
+                  }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+                ),
+              )
+            )[0]?.bytes,
+        );
+        return { length: rows.reduce((n, r) => n + Number(r.n), 0), stream };
+      },
+    );
+
+  return { storage, parts, read, readStream };
 });

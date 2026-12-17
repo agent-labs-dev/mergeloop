@@ -347,8 +347,13 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         confirm: (lease) => timed(runner.confirm(lease)),
         part: (key) =>
           Effect.gen(function* () {
-            const bytes = yield* runner.read(key);
-            if (bytes === undefined) return null;
+            // Read as the mailbox serves it: streamed from the rows a chunk at a time.
+            const stored = yield* runner.readStream(key);
+            if (stored === undefined) return null;
+            const bytes = new Uint8Array(
+              yield* Effect.promise(() => new Response(stored.stream).arrayBuffer()),
+            );
+            if (bytes.length !== stored.length) throw new Error("streamed short of its length");
             const sha = yield* Effect.promise(() => crypto.subtle.digest("SHA-256", bytes));
             return { length: bytes.length, sha256: hex(sha) };
           }),

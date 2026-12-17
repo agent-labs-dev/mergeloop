@@ -130,6 +130,40 @@ describe("the Publisher's publishing spec", () => {
   });
 });
 
+describe("the Publisher's preparing spec", () => {
+  it("is a rebase's replay onto the request's trunkSha, fetched from its trunk, with its update", () => {
+    const rebase = requestOf("rebase", { trunk: "release/1", update: "merge" });
+    const w = P.preparingSpecOf(jobOf(rebase));
+    if (w._tag !== "Spec") throw new Error(w.reason);
+    expect(Publisher.decodeSpec(w.text)).toEqual({
+      _tag: "Decoded",
+      value: {
+        phase: "preparing",
+        repo: "o/r",
+        pr: 5,
+        head: HEAD,
+        onto: TRUNK_SHA,
+        upstream: null,
+        update: "merge",
+        refs: { head: "refs/heads/feat", onto: "refs/heads/release/1", upstream: null },
+      },
+    });
+  });
+
+  it("is refused for a task that is not a rebase, and for a stack layer's rebase", () => {
+    for (const task of ["fix", "review", "answer"] as const)
+      expect(P.preparingSpecOf(jobOf(requestOf(task))), task).toEqual({
+        _tag: "Refused",
+        reason: `a ${task} is not prepared`,
+      });
+    const layer = requestOf("rebase", { base: "layer-1", upstream: "b".repeat(40) });
+    expect(P.preparingSpecOf(jobOf(layer))).toEqual({
+      _tag: "Refused",
+      reason: "a stack layer's rebase: no ref is known at its onto",
+    });
+  });
+});
+
 describe("the Publisher's push spec", () => {
   it("moves the fork's branch to the created head, leased on the head the job started for", () => {
     expect(decoded(P.pushSpecOf(jobOf(requestOf("rebase"), forkPr), AFTER))).toEqual({

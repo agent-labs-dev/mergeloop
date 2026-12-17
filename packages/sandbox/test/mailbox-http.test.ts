@@ -33,21 +33,22 @@ const tracked = (text = "x") => {
 const at = (path: string, init: RequestInit = {}) =>
   new Request(`http://job.mergeloop.internal${path}`, { duplex: "half", ...init } as RequestInit);
 
-/** The runner's object with a running JobBox, and its mailbox over HTTP. */
-const running = Effect.gen(function* () {
-  const w = memoryWorld();
-  const runner = yield* JR.make(w.storage, w.alarm, w.ports);
-  yield* runner.start(requestOf("review"));
-  const box: H.Box = {
-    spec: runner.spec,
-    done: runner.done,
-    uploadStream: (caller, name, length, stream) =>
-      runner.upload(caller, name, length, {
-        cancel: Effect.promise(() => stream.cancel().catch(() => {})),
-      }),
-  };
-  return { serve: H.serve(box), w };
-});
+/** The runner's object with a running JobBox over `w`, and its mailbox over HTTP. */
+const runningOver = (w: ReturnType<typeof memoryWorld>) =>
+  Effect.gen(function* () {
+    const runner = yield* JR.make(w.storage, w.alarm, w.ports);
+    yield* runner.start(requestOf("review"));
+    const box: H.Box = {
+      spec: runner.spec,
+      done: runner.done,
+      uploadStream: (caller, name, length, stream) =>
+        runner.upload(caller, name, length, {
+          cancel: Effect.promise(() => stream.cancel().catch(() => {})),
+        }),
+    };
+    return { serve: H.serve(box), w, runner };
+  });
+const running = Effect.suspend(() => runningOver(memoryWorld()));
 
 const read = (r: Response) => Effect.promise(async () => [r.status, await r.text()] as const);
 
@@ -87,6 +88,32 @@ describe("the mailbox over HTTP", () => {
         yield* serve(props(), at("/jobs/self/done", { method: "POST" })),
       );
       expect([doneStatus, JSON.parse(doneBody)]).toEqual([200, { parts: 1 }]);
+    }),
+  );
+
+  it.effect("answers its done before the stop it owes, which may never answer", () =>
+    Effect.gen(function* () {
+      const w = memoryWorld();
+      const hung = {
+        ...w,
+        ports: { ...w.ports, containers: { ...w.ports.containers, stop: () => Effect.never } },
+      };
+      const { serve, runner } = yield* runningOver(hung);
+      yield* serve(props(), at("/jobs/self/spec"));
+      yield* serve(
+        props(),
+        at("/jobs/self/files/result.json", {
+          method: "POST",
+          body: "{}",
+          headers: { "content-length": "2" },
+        }),
+      );
+      // Nothing is owed now: done's own drain is what would wait on the stop.
+      yield* runner.settled;
+      const [status, body] = yield* read(
+        yield* serve(props(), at("/jobs/self/done", { method: "POST" })),
+      );
+      expect([status, JSON.parse(body)]).toEqual([200, { parts: 1 }]);
     }),
   );
 

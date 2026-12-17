@@ -19,6 +19,7 @@ describe("custody cleanup and the attempt proxy", () => {
       });
       yield* runner.start(requestOf("fix"));
       yield* runner.spec({ attempt: 1, run: 1 });
+      yield* runner.settled;
       const held = yield* h.storage.proxy;
       expect(held).toMatchObject({ attempt: 1 });
       yield* TestClock.adjust(Windows.FETCH_WINDOW_MS);

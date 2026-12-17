@@ -613,9 +613,9 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
               ),
             ),
           );
-          // What the answer owes runs after it is stored; a failure there is the caller's, and
-          // leaves the stored answer as it is.
-          yield* object.drain;
+          // What the answer owes runs after it is stored, not waited on: it stops the container
+          // that asked, which must have its answer first.
+          yield* object.drainLater;
           return said;
         }),
       confirm,
@@ -637,6 +637,13 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
             : Effect.fail(new Unanswered({ command: "destroyAttempt" })),
         ),
       draining: object.draining,
+      /**
+       * Waits until what the calls owed has run and no drain runs: a call is answered before what
+       * it owes runs, so whoever reads the record after it waits here first.
+       */
+      settled: Effect.gen(function* () {
+        while (yield* object.draining) yield* object.settled;
+      }),
       alarm: object.alarm,
     };
   });

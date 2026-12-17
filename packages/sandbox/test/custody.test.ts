@@ -26,7 +26,9 @@ const toPublishing = (h: ReturnType<typeof harness>) =>
     const runner = yield* JR.make(h.storage, h.alarm, h.ports);
     yield* runner.start(requestOf("fix"));
     yield* runner.spec(caller);
+    yield* runner.settled;
     yield* runner.done(caller);
+    yield* runner.settled;
     return runner;
   });
 
@@ -106,6 +108,7 @@ describe("a container's start", () => {
       const runner = yield* JR.make(h.storage, h.alarm, h.ports);
       yield* runner.start(requestOf("fix"));
       yield* runner.spec(caller);
+      yield* runner.settled;
       // Detached: its drain waits on the write for ever, and is not cut short.
       yield* Effect.forkDetach(runner.done(caller));
       // Until the Publisher's read is written and its write asked for.
@@ -263,6 +266,7 @@ describe("a start given up", () => {
       const runner = yield* JR.make(h.storage, h.alarm, h.ports);
       yield* runner.start(requestOf("fix"));
       yield* runner.spec(caller);
+      yield* runner.settled;
       yield* Effect.forkDetach(runner.done(caller));
       for (let i = 0; i < 2_000 && h.minted.length < 2; i++) yield* Effect.yieldNow;
       const job = h.s.job as R.Job;

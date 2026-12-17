@@ -235,6 +235,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.upload(caller, "result.json", 2, body);
       yield* runner.upload(caller, "review.json", 3, body);
       yield* runner.done(caller);
+      yield* runner.settled;
       expect(f.log).toEqual([
         "acquire 1",
         "readPr",
@@ -272,7 +273,9 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request({ task: "fix" }));
       const caller = { attempt: 1, run: runOf(m.s.job) };
       yield* runner.spec(caller);
+      yield* runner.settled;
       yield* runner.done(caller);
+      yield* runner.settled;
       expect(f.log.filter((l) => l.startsWith("start") || l.startsWith("deliver"))).toEqual([
         `start jobbox 1/1 ${R.JOB_CEILING_MS}`,
         "deliver 1 Invalid",
@@ -398,7 +401,9 @@ describe("the runner's object, from outside", () => {
       // A fix's result is published by the Publisher, whose word counts in its phase.
       const caller = { attempt: 1, run: 1 };
       yield* runner.spec(caller);
+      yield* runner.settled;
       yield* runner.done(caller);
+      yield* runner.settled;
       expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Publishing:booting" });
       yield* runner.publisherFetched(1, 2);
       expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Publishing:working" });
@@ -429,6 +434,7 @@ describe("the runner's object, from outside", () => {
       });
       yield* runner.start(request());
       yield* runner.spec({ attempt: 1, run: 1 });
+      yield* runner.settled;
       yield* TestClock.adjust(R.TICK_MS);
       yield* runner.alarm;
       expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:working" });
@@ -620,6 +626,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request());
       const caller = { attempt: 1, run: runOf(m.s.job) };
       yield* runner.spec(caller);
+      yield* runner.settled;
       const done = yield* Effect.forkChild(runner.done(caller));
       // The result is taken, and its delivery begun, before the day passes.
       yield* Deferred.await(begun);
@@ -764,8 +771,10 @@ describe("the runner's object, from outside", () => {
         yield* runner.start(request());
         const caller = { attempt: 1, run: runOf(m.s.job) };
         yield* runner.spec(caller);
+        yield* runner.settled;
         yield* runner.upload(caller, "result.json", 2, body);
         expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
+        yield* runner.settled;
         yield* runner.ack(1);
         expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Delivered" });
         expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
@@ -849,6 +858,7 @@ describe("the runner's object, from outside", () => {
         yield* runner.start(request());
         const caller = { attempt: 1, run: runOf(m.s.job) };
         yield* runner.spec(caller);
+        yield* runner.settled;
         const fetched = m.s.job?.phase as { deadline: number };
         const now = yield* Clock.currentTimeMillis;
         yield* TestClock.adjust(fetched.deadline - now + at);
@@ -919,9 +929,11 @@ describe("the runner's object, from outside", () => {
         yield* runner.start(request({ task: "fix" }));
         const caller = { attempt: 1, run: runOf(m.s.job) };
         yield* runner.spec(caller);
+        yield* runner.settled;
         yield* TestClock.adjust(R.RUN_MS - 1_000);
         yield* runner.upload(caller, "result.json", 2, body);
         yield* runner.done(caller);
+        yield* runner.settled;
         // Its result in, its run not yet confirmed stopped: a Publisher may follow.
         expect(yield* runner.status).toMatchObject({ state: "Running:ending" });
         const lease = { key: "k", attempt: 1, ceiling: 0 };
@@ -955,6 +967,7 @@ describe("the runner's object, from outside", () => {
         yield* first.start(request());
         const caller = { attempt: 1, run: runOf(m.s.job) };
         yield* first.spec(caller);
+        yield* first.settled;
         // Done is fixed, and the instance is evicted while its files are checked.
         const checking = yield* Effect.forkChild(first.done(caller));
         for (let i = 0; i < 50 && checks === 0; i++) yield* Effect.yieldNow;
@@ -981,6 +994,7 @@ describe("the runner's object, from outside", () => {
           yield* runner.start(request());
           const caller = { attempt: 1, run: runOf(m.s.job) };
           yield* runner.spec(caller);
+          yield* runner.settled;
           const deadline = ((m.s.job as R.Job).phase as { deadline: number }).deadline;
           yield* TestClock.setTime(deadline + at);
           // A clock a millisecond on at every read: a transaction that read it twice would judge
@@ -1016,6 +1030,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request());
       const caller = { attempt: 1, run: runOf(m.s.job) };
       yield* runner.spec(caller);
+      yield* runner.settled;
       expect((yield* Effect.exit(runner.done(caller)))._tag).toBe("Failure");
       expect((yield* runner.done(caller))._tag).toBe("Done");
       expect(checks).toBe(2);
@@ -1057,6 +1072,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request());
       const caller = { attempt: 1, run: runOf(m.s.job) };
       yield* runner.spec(caller);
+      yield* runner.settled;
       const f1 = yield* Effect.forkChild(runner.done(caller));
       const f2 = yield* Effect.forkChild(runner.done(caller));
       for (let i = 0; i < 20 && checks < 2; i++) yield* Effect.yieldNow;
@@ -1110,6 +1126,7 @@ describe("the runner's object, from outside", () => {
         yield* runner.start(request());
         const caller = { attempt: 1, run: runOf(m.s.job) };
         yield* runner.spec(caller);
+        yield* runner.settled;
         trackingDone = true;
         failDrain = true;
         const f1 = yield* Effect.forkChild(Effect.exit(runner.done(caller)));

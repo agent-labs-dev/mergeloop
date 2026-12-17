@@ -306,16 +306,26 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      * and whoever waits on the drain let go. The drain's failure, else the settling's, is the
      * caller's.
      */
+    const drainRun = Effect.uninterruptible(
+      Effect.gen(function* () {
+        const ran = yield* Effect.exit(owedRun);
+        const settled = yield* Effect.exit(settle);
+        return yield* ran._tag === "Failure" ? ran : settled;
+      }),
+    );
     const drain = Effect.suspend(() => {
       if (draining) return Effect.void;
       draining = true;
-      return Effect.uninterruptible(
-        Effect.gen(function* () {
-          const ran = yield* Effect.exit(owedRun);
-          const settled = yield* Effect.exit(settle);
-          return yield* ran._tag === "Failure" ? ran : settled;
-        }),
-      );
+      return drainRun;
+    });
+    /**
+     * Runs what is owed without waiting on it, running from here on: the commit armed the alarm,
+     * which runs it too.
+     */
+    const drainLater = Effect.suspend(() => {
+      if (draining) return Effect.void;
+      draining = true;
+      return Effect.asVoid(Effect.forkDetach(Effect.ignore(drainRun)));
     });
 
     /** An event from outside: stepped, stored, then what it owes run. */
@@ -410,6 +420,9 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
       within,
       /** Runs what is owed, unless a drain already runs it. */
       drain,
+      drainLater,
+      /** Waits until no drain runs, or the one running has ended a round. */
+      settled,
       alarm: tick,
       /** Whether a drain runs now: what the alarm's floor reads. */
       draining: Effect.sync(() => draining),

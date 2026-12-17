@@ -165,13 +165,16 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
         yield* runner.start(request);
         const caller = { attempt: 1, run: 1 };
         yield* runner.spec(caller);
+        yield* runner.settled;
         yield* runner.done(caller);
+        yield* runner.settled;
         yield* runner.ack(1);
         expect((yield* runner.status)?.state).toBe("Delivered");
         expect(checkCalls).toHaveLength(1);
 
         // Replay of done(1, 1) after attempt 1 is already Delivered:
         yield* runner.done(caller);
+        yield* runner.settled;
         expect(checkCalls).toHaveLength(1);
         void TestClock;
       }),

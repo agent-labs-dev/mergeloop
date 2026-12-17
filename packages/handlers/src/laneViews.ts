@@ -4,7 +4,15 @@
 // by `laneViews.test.ts`.
 import type { V1 } from "@mergeloop/api";
 import type { Views as ApiViews } from "@mergeloop/api/routes";
-import { Hold, Lane, type PrNumber, type ReviewStatus, Steps } from "@mergeloop/core";
+import {
+  Hold,
+  Lane,
+  type PrNumber,
+  type RepoName,
+  type ReviewStatus,
+  Steps,
+} from "@mergeloop/core";
+import { RepoStore, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -183,3 +191,29 @@ export const laneView = <E>(
     (entries) => ({ repo, trunk, entries, batch: Option.getOrNull(lane.batchPr) }),
   );
 };
+
+/** `active_step` reads a PR's newest events, these many. */
+export const STEP_EVENTS = 20;
+
+/**
+ * A repository's lanes as the route shows them, read where they live: the repository's own
+ * lanes, by trunk as the Rust's store orders them, with the newest review of each PR in them.
+ */
+export const repoLanes = (
+  repo: RepoName,
+): Effect.Effect<Array<ApiViews.LaneView>, StoreError, RepoStore | ReviewStore> =>
+  Effect.gen(function* () {
+    const store = yield* RepoStore;
+    const saved = yield* store.lanes;
+    const prs = saved.flatMap((s) => s.lane.entries.flatMap(Lane.prs));
+    const newest = yield* (yield* ReviewStore).latestReviews(prs);
+    const reviews = new Map<PrNumber, Brief>(newest.map((r) => [r.number, r]));
+    const reads: LaneReads<StoreError> = {
+      kinds: (pr) =>
+        Effect.map(store.events(Option.some(pr), STEP_EVENTS), (events) =>
+          events.map((e) => e.kind),
+        ),
+      review: (pr) => Option.fromNullishOr(reviews.get(pr)),
+    };
+    return yield* Effect.forEach(saved, (s) => laneView(repo.toString(), s.trunk, s.lane, reads));
+  });

@@ -331,7 +331,30 @@ const REQUEST_TYPES = new Set([
   "ManifestRequest",
 ]);
 
+/**
+ * Fields a view has that its binding has not, each optional, so the dashboard, which reads the
+ * binding's, reads the view as before: `LaneView.unavailable`, why a repo's queue cannot be shown
+ * or keeps failing, as its object says (`handlers` `lanes`). The Rust read every lane from one
+ * database, and had no object to fail.
+ */
+const BEYOND_BINDINGS: { readonly [view: string]: ReadonlyArray<string> } = {
+  LaneView: ["unavailable"],
+};
+
 describe("bindings", () => {
+  it("theFieldsBeyondTheBindingsAreOptional", () => {
+    for (const [name, fields] of Object.entries(BEYOND_BINDINGS)) {
+      const schema = BOUND_SCHEMAS.find((s) => s.name === name)?.schema;
+      const ast = schema === undefined ? undefined : SchemaAST.toEncoded(schema.ast);
+      for (const f of fields) {
+        const p = (ast as SchemaAST.Objects | undefined)?.propertySignatures.find(
+          (x) => String(x.name) === f,
+        );
+        expect(p?.type.context?.isOptional, `${name}.${f}`).toBe(true);
+      }
+    }
+  });
+
   it("theBoundSchemasAreMostOfTheDashboards", () => {
     // ts-rs binds what the dashboard reads; the rest are the session's, which auth owns.
     const missing = [...BOUND].filter((b) => !BOUND_SCHEMAS.some((s) => s.name === b)).sort();
@@ -364,9 +387,14 @@ describe("bindings", () => {
       }
       expect(SchemaAST.isObjects(ast), name).toBe(true);
       const props = (ast as SchemaAST.Objects).propertySignatures;
-      expect(props.map((p) => String(p.name)).sort(), name).toEqual(
-        b.fields.map((f) => f.name).sort(),
-      );
+      const beyond = BEYOND_BINDINGS[name] ?? [];
+      expect(
+        props
+          .map((p) => String(p.name))
+          .filter((n) => !beyond.includes(n))
+          .sort(),
+        name,
+      ).toEqual(b.fields.map((f) => f.name).sort());
       for (const f of b.fields) {
         const p = props.find((x) => String(x.name) === f.name);
         if (p === undefined) continue;

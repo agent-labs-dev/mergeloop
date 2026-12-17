@@ -64,6 +64,15 @@ export const refspec = (src: string, dst: string): Refspec => {
   return `+${src}:${dst}` as Refspec;
 };
 
+/**
+ * A path after `--`, where git reads nothing as an option: refused only when it holds a NUL. Its
+ * call runs with literal pathspecs, so no character in it is magic.
+ */
+export const path = (value: string): Arg => {
+  NUL(value);
+  return value as Arg;
+};
+
 /** `^rev`: the commits a bundle leaves out. */
 export const exclusion = (rev: Arg): Arg => `^${rev}` as Arg;
 

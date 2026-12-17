@@ -205,5 +205,44 @@ const repos = {
     git("rm", "-q", "shared.txt");
     git("commit", "-q", "-m", "delete shared.txt");
   }),
+  // A PR to review: two hunks in one file and a long one in another, a file added and one deleted,
+  // a binary file, a name with a glob's characters in it, and a commit of the queue's agent among
+  // the author's.
+  review: make("review", (git, write, sh) => {
+    const numbered = (n: number, tag = "") =>
+      Array.from({ length: n }, (_, i) => `line ${i + 1}${tag}`).join("\n") + "\n";
+    write("a.txt", numbered(40));
+    write("long.txt", numbered(60));
+    write("gone.txt", "gone\n");
+    write("[x].txt", "bracket\n");
+    write("x.txt", "plain x\n");
+    sh("printf 'bin\\000ary\\n' > blob.bin");
+    git("add", "-A");
+    git("commit", "-q", "-m", "trunk");
+    git("checkout", "-q", "-b", "pr");
+    write(
+      "a.txt",
+      numbered(40)
+        .replace("line 5\n", "line 5 changed\n")
+        .replace("line 30\n", "line 30 changed\n"),
+    );
+    write(
+      "long.txt",
+      numbered(60).replace(/line (1[0-9]|2[0-9]|3[0-9])\n/g, "line $1 rewritten\n"),
+    );
+    write("new.txt", "a new file\nwith two lines\n");
+    write("[x].txt", "bracket changed\n");
+    git("rm", "-q", "gone.txt");
+    git("add", "-A");
+    git("commit", "-q", "-m", "the author's change");
+    commit(
+      git,
+      write,
+      "a.txt",
+      numbered(40).replace("line 5\n", "line 5 changed\n").replace("line 30\n", "line 30 fixed\n"),
+      "fix the check\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
+    );
+    git("checkout", "-q", "main");
+  }),
 };
 writeFileSync(join(here, "repos.json"), `${JSON.stringify(repos, null, 2)}\n`);

@@ -177,5 +177,41 @@
       ["mergesCleanly", "origin/main", "nothing-here"],
       ["mergesCleanly", "origin/main", "HEAD@{99}"]
     ]
+  },
+  {
+    "name": "what a review reads: diffs, files, patches and the queue's commits",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["mergeBase", "origin/main", "origin/pr"],
+      ["diffFile", "origin/main", "origin/pr", "a.txt"],
+      ["diffFile", "origin/main", "origin/pr", "long.txt"],
+      ["diffFile", "origin/main", "origin/pr", "new.txt"],
+      ["diffFile", "origin/main", "origin/pr", "gone.txt"],
+      ["diffFile", "origin/main", "origin/pr", "[x].txt"],
+      ["diffFile", "origin/main", "origin/pr", "blob.bin"],
+      ["diffFile", "origin/main", "origin/pr", "not-there.txt"],
+      ["showFile", "origin/pr", "a.txt"],
+      ["showFile", "origin/pr", "blob.bin"],
+      ["showFile", "origin/pr", "gone.txt"],
+      ["showFile", "origin/pr", "../outside.txt"],
+      ["commitsWith", "origin/main", "origin/pr", "agent"],
+      ["commitsWith", "origin/main", "origin/pr"],
+      ["write", "new.txt", "rewritten\n"],
+      ["write", "added.txt", "added\n"],
+      ["patchOf", "HEAD", "new.txt", "added.txt", "missing.txt"],
+      ["patchOf", "HEAD", "missing.txt"],
+      ["resetTo", "HEAD"],
+      ["untracked"],
+      ["isDirty"],
+      [
+        "apply",
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-line 1\n+line one\n"
+      ],
+      ["isDirty"],
+      ["apply", "not a patch\n"],
+      ["resetTo", "HEAD"],
+      ["isDirty"]
+    ]
   }
 ]

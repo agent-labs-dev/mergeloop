@@ -14,6 +14,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
+import { Trailers } from "@mergeloop/core";
 import * as Git from "../../src/git/git.ts";
 import { GitFailed } from "../../src/git/run.ts";
 
@@ -125,6 +126,18 @@ const run = async (
         requires: rest.slice(0, end < 0 ? undefined : end).map((l) => l.trim()),
       };
     }
+    case "diffFile":
+      return Git.diffFile(wt, a, b, s[3] ?? "");
+    case "showFile":
+      return (await Git.showFile(wt, a, b)) ?? null;
+    case "commitsWith":
+      return Git.commitsWith(wt, a, b, s[3] === "agent" ? Trailers.AGENT_TRAILERS : []);
+    case "patchOf":
+      return Git.patchOf(wt, a, s.slice(2));
+    case "resetTo":
+      return Git.resetTo(wt, a).then(() => null);
+    case "apply":
+      return Git.apply(wt, a).then(() => null);
     case "state":
       return state(wt, a);
     case "fetchFresh": {

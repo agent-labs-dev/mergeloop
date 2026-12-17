@@ -8,10 +8,15 @@
 // `a/<pr>/<review>/<question>/<attempt>`, at most 66 bytes, so a replayed start asks for the same
 // job and a new attempt for a new one.
 //
-// Unlike the Rust, on purpose: what the review is told of earlier heads (the findings humans
-// answered and that went back, the author's replies, the question) is held to the runner's bounds
-// on a request, each text cut to one length, halved until the request fits. The Rust's spec
-// carried them whole.
+// Of earlier heads, the request carries what the job program reads of each finding, and nothing
+// else: its title and places, and for one sent back the change it asked for, the command seen to
+// fail on it and the author's reply; for a question, what the finding found and what the agent
+// could not tell. Unlike the Rust, on purpose: the Rust's spec carried every finding whole. Each
+// text is held once to the runner's bound for a text, a cut one ending in `CUT`; a title, a path
+// and a human's answer are never cut. The replies in sent-back threads, free text from people,
+// share what room the request leaves (`reviewRequest`). A request the runner would not take is
+// not made: the review or the answer fails, saying why (`Built`); that is so on every try alike,
+// so the worker takes it as a refusal and never tries again.
 import { RepoConfig, Review, type ReviewSettings } from "@mergeloop/core";
 import type { ReviewOutput } from "@mergeloop/protocol";
 import { Job, Spec } from "@mergeloop/sandbox";
@@ -128,34 +133,106 @@ const encodeAnswered = Schema.encodeSync(Review.Answered);
 const encodeSentBack = Schema.encodeSync(Review.SentBack);
 const encodeFinding = Schema.encodeSync(Review.Finding);
 
-/** Each list's bound in a request, by its key, as the runner holds them. */
-const LISTS: Readonly<Record<string, number>> = {
-  answered: Job.EARLIER_MAX,
-  sent_back: Job.EARLIER_MAX,
-  also_at: Job.PLACES_MAX,
-  related: Job.PLACES_MAX,
-  checked: Job.PLACES_MAX,
-  files: Job.PLACES_MAX,
-  votes: Job.VOTES_MAX,
-};
+/** What a text cut to its bound ends in, so the agent reads it as cut. */
+export const CUT = "\n\n(Cut here: it was longer than the job is told.)";
 
-/** `u` within the runner's bounds: each list cut to its own, each text to `text` bytes at most. */
-const bounded = (u: unknown, key: string, text: number): unknown => {
-  if (typeof u === "string") return Job.cut(u, key === "by" ? Math.min(text, Job.BY_MAX) : text);
-  if (Array.isArray(u))
-    return u.slice(0, LISTS[key] ?? Job.LIST_MAX).map((x) => bounded(x, key, text));
-  if (u !== null && typeof u === "object")
-    return Object.fromEntries(Object.entries(u).map(([k, v]) => [k, bounded(v, k, text)]));
-  return u;
-};
+/** `text` within the runner's bound for a text, cut once, and ending in `CUT` if it was. */
+export const held = (text: string): string => heldIn(text, Job.TEXT_MAX, Number.POSITIVE_INFINITY);
 
-/** The request, its texts halved from the runner's bound until it is one the runner takes. */
-const fitted = (build: (text: number) => Job.Request): Job.Request => {
-  for (let text = Job.TEXT_MAX; ; text = Math.floor(text / 2)) {
-    const request = build(text);
-    if (Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag === "Request" || text === 0)
-      return request;
+/**
+ * Of an earlier finding, what the job reads of every one: its title and its places, by which it
+ * names the finding and says where it is, and its kind, confidence and lean, which a finding must
+ * have. Nothing else is copied: its code, related code, checks, panel, evidence and texts stay
+ * home. A title and a path are never cut.
+ */
+const named = (f: Review.Finding): Review.Finding => ({
+  id: f.id,
+  kind: f.kind,
+  title: f.title,
+  file: f.file,
+  line: f.line,
+  confidence: f.confidence,
+  lean: f.lean,
+  finding: "",
+  unsure: "",
+  checked: [],
+  would_clear: "",
+  suggestion: "",
+  evidence: Option.none(),
+  needs_human: false,
+  verified: Option.none(),
+  settled: Option.none(),
+  code: [],
+  related: [],
+  also_at: f.also_at.map((p) => ({ file: p.file, line: p.line, code: [] })),
+});
+
+/**
+ * A finding sent back, as the review's prompt reads it: its title and places, the change it
+ * asked for, the command MergeLoop saw fail on it, and the author's reply and whether they
+ * resolved its thread.
+ */
+const sentBackOf = (s: Review.SentBack, reply: string): Review.SentBack => ({
+  finding: {
+    ...named(s.finding),
+    suggestion: held(s.finding.suggestion),
+    evidence: Option.map(s.finding.evidence, (e) => ({
+      command: held(e.command),
+      files: [],
+      patch: "",
+      output: "",
+      failed: e.failed,
+      truncated: Option.none(),
+    })),
+  },
+  reply,
+  resolved: s.resolved,
+});
+
+/** The bytes `text` takes in a request's JSON: escapes count. */
+const encodedBytes = (text: string): number => Job.bytesOf(JSON.stringify(text)) - 2;
+
+/**
+ * `text` held to `raw` bytes, and to `encoded` bytes as the request's JSON writes it, cut once
+ * where either is reached and ending in `CUT`; none at all when not even `CUT` fits.
+ */
+export const heldIn = (text: string, raw: number, encoded: number): string => {
+  const whole = text.toWellFormed().replaceAll("\0", "\uFFFD");
+  if (Job.bytesOf(whole) <= raw && encodedBytes(whole) <= encoded) return whole;
+  const rawRoom = raw - Job.bytesOf(CUT);
+  const encodedRoom = encoded - encodedBytes(CUT);
+  if (rawRoom < 0 || encodedRoom < 0) return "";
+  let rawUsed = 0;
+  let encodedUsed = 0;
+  let end = 0;
+  for (const ch of whole) {
+    const r = Job.bytesOf(ch);
+    const e = encodedBytes(ch);
+    if (rawUsed + r > rawRoom || encodedUsed + e > encodedRoom) break;
+    rawUsed += r;
+    encodedUsed += e;
+    end += ch.length;
   }
+  return whole.slice(0, end) + CUT;
+};
+
+/** A human's answer, as the review's prompt reads it: whole, and its finding's title and places. */
+const answeredOf = (a: Review.Answered): Review.Answered => ({
+  finding: named(a.finding),
+  answer: a.answer,
+  by: a.by,
+});
+
+/** A request, or why none the runner takes can be made: then the review fails, saying so. */
+export type Built =
+  | { readonly _tag: "Request"; readonly request: Job.Request }
+  | { readonly _tag: "Unbuildable"; readonly why: string };
+
+const built = (request: Job.Request, what: string): Built => {
+  const taken = Job.decodeRequest(JSON.parse(JSON.stringify(request)));
+  return taken._tag === "Request"
+    ? { _tag: "Request", request }
+    : { _tag: "Unbuildable", why: `${what} is more than the job runner takes (${taken.reason})` };
 };
 
 const asked = (a: Asked, requesterId: string) => {
@@ -186,54 +263,70 @@ const asked = (a: Asked, requesterId: string) => {
   };
 };
 
-/** The review of `a.head`, its earlier heads' findings and replies as the runner takes them. */
-export const reviewRequest = (a: ReviewAsk): Job.Request =>
-  fitted(
-    (text) =>
-      ({
-        ...asked(a, reviewIdOf({ kind: "review", pr: a.pr, review: a.review, attempt: a.attempt })),
-        task: "review",
-        params: {
-          answered: bounded(
-            a.answered.map((x) => encodeAnswered(x)),
-            "answered",
-            text,
-          ),
-          sent_back: bounded(
-            a.sentBack.map((x) => encodeSentBack(x)),
-            "sent_back",
-            text,
-          ),
-          since: a.since,
-          reviewed: a.reviewed,
-          depth: a.depth,
-          max_turns: REVIEW_BASE_TURNS + a.files,
-        },
-      }) as Job.Request,
+/**
+ * The review of `a.head`, with what the job reads of earlier heads' findings and answers. The
+ * replies in the threads of findings sent back are free text from people, so they take what room
+ * is left: the request is measured with every reply empty, and each reply is then held to the
+ * smaller of a text's bound and an equal share of the room left, as the request's JSON writes it.
+ * Then the request fits whatever the replies are; without them, if it does not, none is made.
+ */
+export const reviewRequest = (a: ReviewAsk): Built => {
+  const build = (replies: ReadonlyArray<string>) =>
+    ({
+      ...asked(a, reviewIdOf({ kind: "review", pr: a.pr, review: a.review, attempt: a.attempt })),
+      task: "review",
+      params: {
+        answered: a.answered.map((x) => encodeAnswered(answeredOf(x))),
+        sent_back: a.sentBack.map((x, i) => encodeSentBack(sentBackOf(x, replies[i] ?? ""))),
+        since: a.since,
+        reviewed: a.reviewed,
+        depth: a.depth,
+        max_turns: REVIEW_BASE_TURNS + a.files,
+      },
+    }) as Job.Request;
+  const what = "what the review is told of earlier heads";
+  const bare = built(build([]), what);
+  const replying = a.sentBack.filter((x) => x.reply !== "").length;
+  if (bare._tag === "Unbuildable" || replying === 0) return bare;
+  const room = Job.REQUEST_MAX_BYTES - Job.bytesOf(JSON.stringify(bare.request));
+  const share = Math.floor(room / replying);
+  return built(
+    build(a.sentBack.map((x) => (x.reply === "" ? "" : heldIn(x.reply, Job.TEXT_MAX, share)))),
+    what,
   );
+};
 
-/** The agent's answer to question `a.question` about `a.finding`. */
-export const answerRequest = (a: AnswerAsk): Job.Request =>
-  fitted(
-    (text) =>
-      ({
-        ...asked(
-          a,
-          reviewIdOf({
-            kind: "answer",
-            pr: a.pr,
-            review: a.review,
-            question: a.question,
-            attempt: a.attempt,
-          }),
-        ),
-        task: "answer",
-        params: {
-          finding: bounded(encodeFinding(a.finding), "finding", text),
-          question: Job.cut(a.text, text),
-          sent_back: a.sentBack,
-        },
-      }) as Job.Request,
+/**
+ * The agent's answer to question `a.question` about `a.finding`: of the finding, what the
+ * answer's prompt reads (its title and places, what it found, the change it asks for, what the
+ * agent could not tell), and the question, held to its bound.
+ */
+export const answerRequest = (a: AnswerAsk): Built =>
+  built(
+    {
+      ...asked(
+        a,
+        reviewIdOf({
+          kind: "answer",
+          pr: a.pr,
+          review: a.review,
+          question: a.question,
+          attempt: a.attempt,
+        }),
+      ),
+      task: "answer",
+      params: {
+        finding: encodeFinding({
+          ...named(a.finding),
+          finding: held(a.finding.finding),
+          suggestion: held(a.finding.suggestion),
+          unsure: held(a.finding.unsure),
+        }),
+        question: held(a.text),
+        sent_back: a.sentBack,
+      },
+    } as Job.Request,
+    "the question and its finding",
   );
 
 /** What a delivered review attempt comes to, as the review's conclusion takes it. */
@@ -251,6 +344,8 @@ export type ReviewEnded =
 /** What a delivered answer attempt comes to. */
 export type AnswerEnded =
   | { readonly kind: "answered"; readonly text: string }
+  /** The model's provider would not run the agent: its spend is taken back. */
+  | { readonly kind: "unavailable"; readonly why: string }
   | { readonly kind: "failed"; readonly why: string };
 
 /** The runner ended it before or around its program: it never ran as asked. */
@@ -305,8 +400,9 @@ export const reviewEnded = (d: Delivered): ReviewEnded => {
       : { kind: "reviewed", output: review };
   if (e.agentUnavailable !== undefined) return { kind: "unavailable", why: e.reason };
   if (e.failure === "HeadMoved") return { kind: "outdated" };
-  // The runner's own deadline: the review ran out of its time.
-  if (e.failure === "DeadlineExceeded") return ranOut(d, "time", e.reason);
+  // The runner's own ceiling, not the agent's time: tried again, as the Rust's executor's time-out.
+  if (e.failure === "DeadlineExceeded")
+    return { kind: "failed", why: `the job did not finish in the job runner's time: ${e.reason}` };
   if (PLATFORM.has(e.failure)) return { kind: "failed", why: `the job did not run: ${e.reason}` };
   return { kind: "failed", why: e.reason };
 };
@@ -316,8 +412,12 @@ export const answerEnded = (d: Delivered): AnswerEnded => {
   const answer = d.answer ?? null;
   const outcome = d.ran?.outcome;
   if (outcome !== undefined && outcome.type !== "done")
-    return { kind: "failed", why: outcome.reason };
+    return outcome.type === "unavailable"
+      ? { kind: "unavailable", why: outcome.reason }
+      : { kind: "failed", why: outcome.reason };
   const e = d.ending;
+  if (e._tag === "Failure" && e.agentUnavailable !== undefined)
+    return { kind: "unavailable", why: e.reason };
   if (e._tag === "Output")
     return answer === null
       ? { kind: "failed", why: "the job wrote no answer" }
@@ -327,6 +427,8 @@ export const answerEnded = (d: Delivered): AnswerEnded => {
       kind: "failed",
       why: "The PR moved on since the review: its new head gets a review of its own.",
     };
+  if (e.failure === "DeadlineExceeded")
+    return { kind: "failed", why: `the job did not finish in the job runner's time: ${e.reason}` };
   if (PLATFORM.has(e.failure)) return { kind: "failed", why: `the job did not run: ${e.reason}` };
   return { kind: "failed", why: e.reason };
 };

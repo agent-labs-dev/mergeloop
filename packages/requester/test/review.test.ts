@@ -14,7 +14,10 @@ import { fromRequesterId } from "../src/request.ts";
 import {
   answerEnded,
   answerRequest,
+  type Built,
+  CUT,
   fromReviewId,
+  held,
   REVIEW_BASE_TURNS,
   REVIEW_TAG,
   REVIEW_TIME_SECS,
@@ -71,6 +74,41 @@ const ask = (over: Partial<ReviewAsk> = {}): ReviewAsk => ({
 const takes = (r: Job.Request) =>
   expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
 
+/** The request built, which the runner takes; fails the test if none could be. */
+const made = (b: Built): Job.Request => {
+  if (b._tag !== "Request") throw new Error(b.why);
+  takes(b.request);
+  return b.request;
+};
+
+/** A finding as heavy as a review keeps one: every field the job reads, and all it does not. */
+const heavy: Review.Finding = Schema.decodeUnknownSync(Review.Finding)({
+  id: "f3",
+  kind: "security",
+  title: "Token compared loosely",
+  file: "src/auth.ts",
+  line: 7,
+  confidence: 80,
+  lean: "change",
+  finding: "It compares with ==.",
+  unsure: "Whether the caller already checks.",
+  checked: ["the callers"],
+  would_clear: "a test",
+  suggestion: "Use a constant-time compare.",
+  evidence: {
+    command: "pnpm test auth",
+    files: ["test/auth.test.ts"],
+    patch: "+".repeat(5_000),
+    output: "o".repeat(5_000),
+    failed: true,
+  },
+  needs_human: true,
+  verified: { needed: 2, votes: [{ verdict: "holds", why: "it is ==" }] },
+  code: [{ number: 7, kind: "added", text: "if (a == b)", hot: true }],
+  related: [{ file: "src/b.ts", line: 3, why: "caller", code: [] }],
+  also_at: [{ file: "src/c.ts", line: 9, code: [{ number: 9, kind: "context", text: "x" }] }],
+});
+
 describe("a review's and an answer's requester ids", () => {
   it("name the review row, the question and the attempt, and read back", () => {
     const review = { kind: "review", pr: 7, review: 12, attempt: 2 } as const;
@@ -110,8 +148,8 @@ describe("a review's and an answer's requester ids", () => {
 });
 
 describe("a review's request, as the Rust's Reviewing::run fills its spec", () => {
-  it("names its head, the base it reads from, the review's model and its settings page", () => {
-    const r = reviewRequest(ask());
+  it("names its head, the base it reads from, the review's model, the repo's checks and its settings page", () => {
+    const r = made(reviewRequest(ask()));
     expect(r).toMatchObject({
       requesterTag: REVIEW_TAG,
       installationId: PLACE.installationId,
@@ -128,107 +166,262 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
       settings: {
         model: "claude-x",
         effort: "medium",
+        verify: ["pnpm test"],
         settingsUrl: "https://mergeloop.test/o/settings",
       },
     });
-    takes(r);
     // A fork PR's job gets no page to add a key on.
-    expect(reviewRequest(ask({ fork: true })).settings.settingsUrl).toBeNull();
+    expect(made(reviewRequest(ask({ fork: true }))).settings.settingsUrl).toBeNull();
+  });
+
+  it("runs on the review's own model where the repo sets one, for a review and an answer", () => {
+    const own = settings({
+      model: "claude-x",
+      overrides: {
+        rebase: Option.some({ provider: "anthropic" as const, model: "for-rebases" }),
+        fix: Option.none(),
+        review: Option.some({ provider: "openai" as const, model: "for-reviews" }),
+      },
+    });
+    const expected = { provider: "openai", model: "for-reviews" };
+    expect(made(reviewRequest(ask({ settings: own }))).settings).toMatchObject(expected);
+    const q = answerRequest({
+      ...ask({ settings: own }),
+      question: "q1",
+      finding,
+      text: "?",
+      sentBack: false,
+    });
+    expect(made(q).settings).toMatchObject(expected);
   });
 
   it("aStackLayersReviewReadsItsChangesFromTheLayerBelow", () => {
-    const r = reviewRequest(ask({ below: "feature-1", onto: "c".repeat(40) }));
+    const r = made(reviewRequest(ask({ below: "feature-1", onto: "c".repeat(40) })));
     expect(r).toMatchObject({ base: "feature-1", trunkSha: "c".repeat(40) });
-    takes(r);
   });
 
   it("aReviewEnforcesTheTurnLimitFromTheOrchestrator: its base turns and one per file", () => {
-    const r = reviewRequest(ask({ files: 9 }));
+    const r = made(reviewRequest(ask({ files: 9 })));
     expect(r.task === "review" && r.params.max_turns).toBe(REVIEW_BASE_TURNS + 9);
     expect(REVIEW_BASE_TURNS).toBe(100);
     expect(REVIEW_TIME_SECS).toBe(15 * 60);
   });
 
   it("aReviewSinceAnApprovalNamesOnlyTheQueuesCommits, and aReviewAfterFindingsWentBack reads what changed since", () => {
-    const r = reviewRequest(
-      ask({ since: "5".repeat(40), reviewed: "6".repeat(40), depth: "deep" }),
+    const r = made(
+      reviewRequest(ask({ since: "5".repeat(40), reviewed: "6".repeat(40), depth: "deep" })),
     );
     expect(r.task === "review" && r.params).toMatchObject({
       since: "5".repeat(40),
       reviewed: "6".repeat(40),
       depth: "deep",
     });
-    takes(r);
   });
 
-  it("carries what humans answered and what went back, with the author's reply", () => {
-    const r = reviewRequest(
-      ask({
-        answered: [{ finding, answer: { call: "change", note: "cap it at 3" }, by: "mona" }],
-        sentBack: [{ finding, reply: "fixed in abc", resolved: true }],
-      }),
+  it("carries of earlier findings only what the job reads (unlike the Rust, which sent them whole)", () => {
+    const r = made(
+      reviewRequest(
+        ask({
+          answered: [
+            { finding: heavy, answer: { call: "change", note: "cap it at 3" }, by: "mona" },
+          ],
+          sentBack: [{ finding: heavy, reply: "fixed in abc", resolved: true }],
+        }),
+      ),
     );
-    takes(r);
-    expect(r.task === "review" && r.params.answered).toEqual([
-      expect.objectContaining({ answer: { call: "change", note: "cap it at 3" }, by: "mona" }),
-    ]);
-    expect(r.task === "review" && r.params.sent_back).toEqual([
-      expect.objectContaining({ reply: "fixed in abc", resolved: true }),
-    ]);
-  });
-
-  it("holds earlier heads' findings and replies to the runner's bounds (unlike the Rust, which sent them whole)", () => {
-    const heavy: Review.Finding = {
-      ...finding,
-      finding: "f".repeat(100_000),
-      evidence: Option.some({
-        command: "c",
-        files: Array.from({ length: 40 }, (_, i) => `t${i}.ts`),
-        patch: "+".repeat(500_000),
-        output: "o".repeat(70_000),
-        failed: true,
-        truncated: Option.none(),
-      }),
+    if (r.task !== "review") throw new Error("not a review");
+    const places = {
+      title: "Token compared loosely",
+      file: "src/auth.ts",
+      line: 7,
+      also_at: [{ file: "src/c.ts", line: 9, code: [] }],
     };
-    const r = reviewRequest(
+    const nothingElse = {
+      finding: "",
+      unsure: "",
+      checked: [],
+      would_clear: "",
+      code: [],
+      related: [],
+      needs_human: false,
+    };
+    expect(r.params.sent_back).toEqual([
+      {
+        finding: expect.objectContaining({
+          ...places,
+          ...nothingElse,
+          suggestion: "Use a constant-time compare.",
+          evidence: { command: "pnpm test auth", files: [], patch: "", output: "", failed: true },
+        }),
+        reply: "fixed in abc",
+        resolved: true,
+      },
+    ]);
+    const sentFinding = (r.params.sent_back[0] as { finding: Record<string, unknown> }).finding;
+    expect(sentFinding).not.toHaveProperty("verified");
+    expect(r.params.answered).toEqual([
+      {
+        finding: expect.objectContaining({ ...places, ...nothingElse, suggestion: "" }),
+        answer: { call: "change", note: "cap it at 3" },
+        by: "mona",
+      },
+    ]);
+  });
+
+  it("cuts an author's reply once to its bound, ending so; a title, a path and a human's answer never", () => {
+    const long = "é".repeat(20_000);
+    const r = made(
+      reviewRequest(ask({ sentBack: [{ finding: heavy, reply: long, resolved: false }] })),
+    );
+    const reply = r.task === "review" ? (r.params.sent_back[0] as { reply: string }).reply : "";
+    expect(Job.bytesOf(reply)).toBeLessThanOrEqual(Job.TEXT_MAX);
+    expect(reply.endsWith(CUT)).toBe(true);
+    expect(held("short")).toBe("short");
+    // A human's answer the runner cannot carry whole is not cut: no request is made, saying why.
+    const note = "n".repeat(Job.TEXT_MAX + 1);
+    const refused = reviewRequest(
+      ask({ answered: [{ finding: heavy, answer: { call: "change", note }, by: "mona" }] }),
+    );
+    expect(refused).toMatchObject({
+      _tag: "Unbuildable",
+      why: expect.stringContaining("earlier heads"),
+    });
+  });
+
+  it("fits however long the replies in its threads, each to an equal share of the room left", () => {
+    // GitHub's longest comment, of text the request's JSON escapes most: quotes, breaks, controls.
+    const nasty = '"\\\n\u0001é🦀'.repeat(Math.ceil(65_536 / 7)).slice(0, 65_536);
+    const sentBack = Array.from({ length: 25 }, (_, i) => ({
+      finding: { ...heavy, title: `finding ${i}` },
+      reply: nasty,
+      resolved: false,
+    }));
+    const r = made(reviewRequest(ask({ sentBack })));
+    const replies =
+      r.task === "review" ? r.params.sent_back.map((x) => (x as { reply: string }).reply) : [];
+    expect(replies).toHaveLength(25);
+    for (const reply of replies) {
+      expect(reply.endsWith(CUT)).toBe(true);
+      expect(Job.bytesOf(reply)).toBeLessThanOrEqual(Job.TEXT_MAX);
+    }
+    expect(Job.bytesOf(JSON.stringify(r))).toBeLessThanOrEqual(Job.REQUEST_MAX_BYTES);
+  });
+
+  it("leaves a short reply whole when another is long, as its share holds it", () => {
+    const sentBack = [
+      { finding: heavy, reply: "x".repeat(400_000), resolved: false },
+      ...Array.from({ length: 24 }, (_, i) => ({
+        finding: { ...heavy, title: `short ${i}` },
+        reply: `fixed in commit ${i}`,
+        resolved: true,
+      })),
+    ];
+    const r = made(reviewRequest(ask({ sentBack })));
+    const replies =
+      r.task === "review" ? r.params.sent_back.map((x) => (x as { reply: string }).reply) : [];
+    expect(replies[0]?.endsWith(CUT)).toBe(true);
+    expect(replies.slice(1)).toEqual(Array.from({ length: 24 }, (_, i) => `fixed in commit ${i}`));
+  });
+
+  it("carries a review's every finding, sent back and answered, at the sizes reviews come in", () => {
+    const typical = (i: number): Review.Finding => ({
+      ...heavy,
+      id: `f${i}`,
+      title: `${"t".repeat(80)} ${i}`,
+      suggestion: "s".repeat(400),
+      also_at: [
+        { file: "src/x.ts", line: Option.some(1), code: [] },
+        { file: "src/y.ts", line: Option.some(2), code: [] },
+      ],
+    });
+    const r = made(
+      reviewRequest(
+        ask({
+          sentBack: Array.from({ length: 25 }, (_, i) => ({
+            finding: typical(i),
+            reply: "r".repeat(600),
+            resolved: false,
+          })),
+          answered: Array.from({ length: 25 }, (_, i) => ({
+            finding: typical(i),
+            answer: { call: "change" as const, note: "n".repeat(300) },
+            by: "mona",
+          })),
+        }),
+      ),
+    );
+    expect(r.task === "review" && [r.params.sent_back.length, r.params.answered.length]).toEqual([
+      25, 25,
+    ]);
+  });
+
+  it("is not made when what earlier heads carry, at their bounds, is more than the runner takes", () => {
+    const big: Review.Finding = {
+      ...heavy,
+      title: "t".repeat(Job.TEXT_MAX),
+      also_at: Array.from({ length: Job.PLACES_MAX }, () => ({
+        file: "p".repeat(Job.TEXT_MAX),
+        line: Option.some(1),
+        code: [],
+      })),
+    };
+    // One fits; a review's 25 at their bounds do not.
+    expect(
+      reviewRequest(ask({ sentBack: [{ finding: big, reply: "", resolved: false }] }))._tag,
+    ).toBe("Request");
+    const b = reviewRequest(
       ask({
-        sentBack: Array.from({ length: 150 }, () => ({
-          finding: heavy,
-          reply: "r".repeat(50_000),
-          resolved: false,
-        })),
-        answered: Array.from({ length: 150 }, () => ({
-          finding: heavy,
-          answer: { call: "fine" },
-          by: "b".repeat(1_000),
-        })),
+        sentBack: Array.from({ length: 25 }, () => ({ finding: big, reply: "", resolved: false })),
       }),
     );
-    takes(r);
-    expect(r.task === "review" && r.params.sent_back.length).toBe(Job.EARLIER_MAX);
-    expect(Job.bytesOf(JSON.stringify(r))).toBeLessThanOrEqual(Job.REQUEST_MAX_BYTES);
+    expect(b).toMatchObject({
+      _tag: "Unbuildable",
+      why: expect.stringContaining("more than the job runner takes"),
+    });
   });
 });
 
 describe("an answer's request, as the Rust's question fills its spec", () => {
-  it("names the finding asked about, the question, and whether it went back", () => {
-    const r = answerRequest({ ...ask(), question: "q2", finding, text: "why?", sentBack: true });
+  it("names the finding asked about by what its prompt reads, the question, and whether it went back", () => {
+    const r = made(
+      answerRequest({ ...ask(), question: "q2", finding: heavy, text: "why?", sentBack: true }),
+    );
     expect(r).toMatchObject({ requesterId: "a/7/12/q2/1", task: "answer", expectedHead: HEAD });
     expect(r.task === "answer" && r.params).toMatchObject({
       question: "why?",
       sent_back: true,
-      finding: expect.objectContaining({ id: "f1", title: "Retry loop has no cap" }),
+      finding: {
+        title: "Token compared loosely",
+        file: "src/auth.ts",
+        line: 7,
+        finding: "It compares with ==.",
+        suggestion: "Use a constant-time compare.",
+        unsure: "Whether the caller already checks.",
+        checked: [],
+        code: [],
+        related: [],
+        also_at: [{ file: "src/c.ts", line: 9, code: [] }],
+      },
     });
-    takes(r);
-    // A question as long as anything a person writes is held to the runner's bound.
-    const long = answerRequest({
-      ...ask(),
-      question: "q2",
-      finding,
-      text: "?".repeat(100_000),
-      sentBack: false,
-    });
-    takes(long);
+    const f = r.task === "answer" ? (r.params.finding as Record<string, unknown>) : {};
+    expect(f).not.toHaveProperty("evidence");
+    expect(f).not.toHaveProperty("verified");
+  });
+
+  it("cuts a long question and a long finding once to their bound, ending so", () => {
+    const long = { ...heavy, finding: "f".repeat(20_000) };
+    const r = made(
+      answerRequest({
+        ...ask(),
+        question: "q2",
+        finding: long,
+        text: "?".repeat(100_000),
+        sentBack: false,
+      }),
+    );
+    if (r.task !== "answer") throw new Error("not an answer");
+    expect(r.params.question.endsWith(CUT)).toBe(true);
+    expect((r.params.finding as { finding: string }).finding.endsWith(CUT)).toBe(true);
   });
 });
 
@@ -238,7 +431,7 @@ const reviewed = (
   ran: ReturnType<typeof unfinished> | null = null,
   more: Partial<Delivered> = {},
 ) => ({
-  ...delivered(reviewRequest(ask({ depth: "deep", files: 9 })), ending, ran),
+  ...delivered(made(reviewRequest(ask({ depth: "deep", files: 9 }))), ending, ran),
   ...more,
 });
 const answered = (
@@ -247,7 +440,7 @@ const answered = (
   more: Partial<Delivered> = {},
 ) => ({
   ...delivered(
-    answerRequest({ ...ask(), question: "q1", finding, text: "why?", sentBack: false }),
+    made(answerRequest({ ...ask(), question: "q1", finding, text: "why?", sentBack: false })),
     ending,
     ran,
   ),
@@ -293,10 +486,10 @@ describe("a delivered review attempt, as the Rust's run_job read the job's end",
       ranOut: turns,
       why: `${Review.displayRanOut(turns)}: 109 turns`,
     });
-    // The runner's own deadline: out of its time too.
-    expect(reviewEnded(reviewed(failure("DeadlineExceeded", "past 42 min")))).toMatchObject({
-      kind: "ranOut",
-      ranOut: time,
+    // The runner's own ceiling is not the agent's time: tried again, as the Rust's executor's.
+    expect(reviewEnded(reviewed(failure("DeadlineExceeded", "past 42 min")))).toEqual({
+      kind: "failed",
+      why: "the job did not finish in the job runner's time: past 42 min",
     });
   });
 
@@ -336,22 +529,25 @@ describe("a delivered review attempt, as the Rust's run_job read the job's end",
   });
 
   it("takes every ending the runner gives", () => {
-    const failures: ReadonlyArray<Extract<Runner.Result, { _tag: "Failure" }>["failure"]> = [
-      "NotStarted",
-      "BootFailed",
-      "Lost",
-      "DeadlineExceeded",
-      "Cancelled",
-      "HeadMoved",
-      "MoveFailed",
-      "MoveUnknown",
-      "Refused",
-      "Conflict",
-      "Rejected",
-      "Invalid",
-    ];
-    for (const f of failures) {
+    // Every failure of the runner's, checked against its type: one added there fails to build here.
+    const every: Record<Runner.Failure | "Unfinished", true> = {
+      NotStarted: true,
+      BootFailed: true,
+      Lost: true,
+      DeadlineExceeded: true,
+      Cancelled: true,
+      HeadMoved: true,
+      MoveFailed: true,
+      MoveUnknown: true,
+      Refused: true,
+      Conflict: true,
+      Rejected: true,
+      Invalid: true,
+      Unfinished: true,
+    };
+    for (const f of Object.keys(every) as Array<keyof typeof every>) {
       expect(reviewEnded(reviewed(failure(f, "w"))).kind).not.toBe("reviewed");
+      expect(reviewEnded(reviewed(failure(f, "w"))).kind).not.toBe("ranOut");
       expect(answerEnded(answered(failure(f, "w"))).kind).toBe("failed");
     }
   });
@@ -372,6 +568,17 @@ describe("a delivered answer attempt", () => {
     ).toEqual({
       kind: "failed",
       why: "late",
+    });
+    expect(
+      answerEnded(answered(failure("Unfinished", "x"), unfinished("unavailable", "no credit"))),
+    ).toEqual({ kind: "unavailable", why: "no credit" });
+    expect(answerEnded(answered(failure("Unfinished", "no credit", "anthropic")))).toEqual({
+      kind: "unavailable",
+      why: "no credit",
+    });
+    expect(answerEnded(answered(failure("DeadlineExceeded", "late")))).toEqual({
+      kind: "failed",
+      why: "the job did not finish in the job runner's time: late",
     });
     expect(answerEnded(answered(failure("HeadMoved", "head moved")))).toEqual({
       kind: "failed",

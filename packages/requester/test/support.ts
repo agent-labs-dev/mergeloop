@@ -96,7 +96,8 @@ export const rebaseOf = (
   variant: Variant = FIRST,
   mayMerge = false,
   onto = TRUNK_SHA,
-) => rebaseRequest(PLACE, job, variant, mayMerge, onto);
+  onPlan = false,
+) => rebaseRequest(PLACE, job, variant, mayMerge, onto, onPlan);
 
 export const output = (head = NEW): Ending => ({ _tag: "Output", output: head });
 export const failure = (

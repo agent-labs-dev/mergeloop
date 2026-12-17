@@ -46,6 +46,7 @@ import {
   rebaseRequest,
   requesterIdOf,
   rowAttempt,
+  settingsUrlOf,
   type Variant,
 } from "./request.ts";
 import { nextOf, validTitle } from "./result.ts";
@@ -87,6 +88,11 @@ export interface Deps {
   readonly gitData: Pick<GitData["Service"], "createCommit" | "forceUpdateBranch" | "setTitle">;
   /** Whether the workspace has a key, or a plan, for `provider`'s models. */
   readonly hasKey: (provider: Providers.Provider) => Effect.Effect<boolean, unknown>;
+  /**
+   * Whether the workspace's credential for `provider`'s models is a ChatGPT login, not an API
+   * key: the Rust's `on_plan`, asked as a job starts. Only OpenAI's can be.
+   */
+  readonly onPlan: (provider: Providers.Provider) => Effect.Effect<boolean, unknown>;
   /**
    * The queue job `named` names, as the queue recorded it, if it still has it: its id, its spec,
    * and whether it is open (no result yet).
@@ -211,10 +217,18 @@ export const make = (deps: Deps) => {
    * A rebase of the PR onto the trunk's head as the job starts. One already on it the runner's
    * Publisher finds clean, and publishes as it is.
    */
+  /**
+   * Whether the credential for `task`'s provider is a ChatGPT login. A fork's job, which would
+   * have none, is not ported (`start`): it never asks.
+   */
+  const planOf = (job: SandboxJob, task: "rebase" | "fix") =>
+    deps.onPlan(RepoConfig.agentModel(decodeSettings(job.settings).agent, task)[0]);
+
   const rebase = (job: SandboxJob, variant: Variant) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
-      yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job), onto));
+      const plan = yield* planOf(job, "rebase");
+      yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job), onto, plan));
       return undefined;
     });
 
@@ -299,11 +313,14 @@ export const make = (deps: Deps) => {
         );
       const settings = decodeSettings(job.settings);
       const [provider] = RepoConfig.agentModel(settings.agent, "fix");
-      const request = fixRequest(place, job);
       const keyed = yield* deps.hasKey(provider).pipe(Effect.mapError(transient("the key")));
       if (!keyed)
-        return event({ kind: "FixFailed", reason: noKey(provider, request.settings.settingsUrl) });
-      yield* ask(request).pipe(Effect.mapError(kept("the fix's start")));
+        return event({
+          kind: "FixFailed",
+          reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
+        });
+      const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
+      yield* ask(fixRequest(place, job, plan)).pipe(Effect.mapError(kept("the fix's start")));
       return undefined;
     });
 
@@ -392,7 +409,16 @@ export const make = (deps: Deps) => {
           // again from now. One the runner is still taking leaves this unacked, to come again.
           yield* deps.extended(id, JOB_WAIT_MS);
           if (
-            yield* ask(rebaseRequest(place, job, next.variant, true, d.request.trunkSha)).pipe(
+            yield* ask(
+              rebaseRequest(
+                place,
+                job,
+                next.variant,
+                true,
+                d.request.trunkSha,
+                d.request.settings.onPlan,
+              ),
+            ).pipe(
               Effect.as(false),
               Effect.catchTag("SandboxNotYet", () => Effect.succeed(true)),
             )

@@ -96,7 +96,9 @@ const holdsTo = (
   if (request.publishMode !== "move" || request.base !== null || request.upstream !== null)
     wrong("way to publish");
   const task = job.task === "fix" && !beforeFix ? "fix" : "rebase";
-  if (JSON.stringify(request.settings) !== JSON.stringify(settingsOf(PLACE, job, task, false)))
+  if (
+    JSON.stringify(request.settings) !== JSON.stringify(settingsOf(PLACE, job, task, false, false))
+  )
     wrong("settings");
   if (job.task === "rebase" || beforeFix) {
     if (request.task !== "rebase") wrong("task");
@@ -361,6 +363,7 @@ const through = (run: Run) => {
       setTitle: () => Effect.void,
     },
     hasKey: () => Effect.succeed(true),
+    onPlan: () => Effect.succeed(false),
     job: (named) => Effect.sync(() => Option.fromNullishOr(queueJob(named))),
     finished: (id, result) =>
       Effect.sync(() => {

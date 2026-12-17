@@ -31,7 +31,7 @@
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
 
 import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
-import { RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
+import { type Provider, RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
 import { App, Client, GitHub, Tokens, User } from "@mergeloop/github";
 import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import {
@@ -50,7 +50,7 @@ import {
 } from "@mergeloop/queue";
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
-import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import { CHATGPT_LOGIN, GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -198,6 +198,19 @@ const reviewSettings = (installationId: number, repo: RepoConfig.RepoSettings) =
     );
     return { ...review, enabled: keyed };
   });
+
+/**
+ * The queue's adapter's `onPlan` for `installationId` (`@mergeloop/requester`'s `Deps`): whether
+ * the workspace's credential for `provider`'s models is its ChatGPT login, which a job prefers to
+ * an API key (`Vault.hasModelKey`). Only OpenAI's models run on one; for the rest the vault is not
+ * asked. The adapter is wired here with the queue's other reads.
+ */
+export const onPlanOf =
+  (vault: Context.Service.Shape<typeof Vault>, installationId: number) =>
+  (provider: Provider.Provider) =>
+    provider === "openai"
+      ? Effect.map(vault.status(Scope.installation(installationId), CHATGPT_LOGIN), Option.isSome)
+      : Effect.succeed(false);
 
 /** A store's failure as a reason, with what caused it, for the step's log. */
 const withCause = (e: StoreError): string =>

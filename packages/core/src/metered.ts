@@ -20,8 +20,14 @@ import * as Schema from "effect/Schema";
 export const Unit = Schema.Literals(["usd", "tokens"]);
 export type Unit = typeof Unit.Type;
 
-/** The longest model name a summary carries, in UTF-16 code units. */
+/**
+ * The longest model name a summary carries, in bytes of UTF-8: the one bound, which history's row
+ * holds it to too.
+ */
 export const MODEL_MAX = 256;
+
+/** Bytes of UTF-8 of `s`. */
+export const bytesOf = (s: string): number => new TextEncoder().encode(s).length;
 
 const Count = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
 const Amount = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
@@ -55,7 +61,12 @@ export const Summary = Schema.Struct({
   /** Of the settled calls only: a cut call's tokens were never reported. */
   tokens: Tokens,
   /** The job's model, as its grant names it. */
-  model: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(MODEL_MAX)),
+  model: Schema.String.check(
+    Schema.isMinLength(1),
+    Schema.makeFilter((m) =>
+      bytesOf(m) <= MODEL_MAX ? undefined : `a model past ${MODEL_MAX} bytes of UTF-8`,
+    ),
+  ),
   /** Generation calls a provider refused. */
   refusals: Count,
   /** Generation calls the model answered. */
@@ -63,11 +74,19 @@ export const Summary = Schema.Struct({
   /** Calls that ended without the provider's usage: each spent what it reserved. */
   cut: Count,
 }).check(
-  Schema.makeFilter((s) =>
-    s.unit === null && (s.amount !== 0 || !nothing(s.tokens))
-      ? "a spend with no call admitted"
-      : undefined,
-  ),
+  Schema.makeFilter((s) => {
+    // No call admitted: nothing spent, answered or cut. A provider's refusal before any call was
+    // admitted (no credential left) is the only count it may hold.
+    if (
+      s.unit === null &&
+      (s.amount !== 0 || !nothing(s.tokens) || s.responses !== 0 || s.cut !== 0)
+    )
+      return "a spend, an answer or a cut with no call admitted";
+    // Weighted tokens are whole.
+    if (s.unit === "tokens" && !Number.isSafeInteger(s.amount))
+      return "a token amount that is not a whole number";
+    return undefined;
+  }),
 );
 export type Summary = typeof Summary.Type;
 

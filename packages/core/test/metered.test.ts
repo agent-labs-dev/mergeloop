@@ -52,10 +52,13 @@ describe("a summary is read strictly", () => {
     expect(reads(summary({ amount: 0 }))).toBe(true);
   });
 
-  it("the model is named, within its bound", () => {
+  it("the model is named, within its bound in bytes of UTF-8", () => {
     expect(reads(summary({ model: "" }))).toBe(false);
     expect(reads(summary({ model: "m".repeat(Metered.MODEL_MAX) }))).toBe(true);
     expect(reads(summary({ model: "m".repeat(Metered.MODEL_MAX + 1) }))).toBe(false);
+    // 86 characters of three bytes each: within 256 code units, past 256 bytes.
+    expect(reads(summary({ model: "\u2603".repeat(86) }))).toBe(false);
+    expect(reads(summary({ model: "\u2603".repeat(85) }))).toBe(true);
   });
 
   it("only the two units, or none", () => {
@@ -63,11 +66,22 @@ describe("a summary is read strictly", () => {
     expect(reads(summary({ unit: "tokens", amount: 5_000 }))).toBe(true);
   });
 
-  it("no call admitted spent nothing: an amount or tokens with no unit is refused", () => {
+  it("no call admitted spent, answered and cut nothing: any of them with no unit is refused", () => {
     const none = summary({ unit: null, amount: 0, tokens: Metered.NO_TOKENS, responses: 0 });
     expect(reads(none)).toBe(true);
     expect(reads({ ...none, amount: 0.01 })).toBe(false);
     expect(reads({ ...none, tokens: { ...Metered.NO_TOKENS, output: 1 } })).toBe(false);
+    expect(reads({ ...none, responses: 1 })).toBe(false);
+    expect(reads({ ...none, cut: 1 })).toBe(false);
+    // A provider's refusal before any call was admitted: no credential left.
+    expect(reads({ ...none, refusals: 1 })).toBe(true);
+  });
+
+  it("a token amount is whole; a dollar amount need not be", () => {
+    expect(reads(summary({ unit: "tokens", amount: 0.5 }))).toBe(false);
+    expect(reads(summary({ unit: "tokens", amount: 2 ** 53 }))).toBe(false);
+    expect(reads(summary({ unit: "tokens", amount: 21_000 }))).toBe(true);
+    expect(reads(summary({ unit: "usd", amount: 0.5 }))).toBe(true);
   });
 });
 

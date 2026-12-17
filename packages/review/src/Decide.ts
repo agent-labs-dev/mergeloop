@@ -7,7 +7,8 @@
 //
 // Where the owner has yet to choose, this does what the Rust does, behind one name:
 // - the review's time: `REVIEW_TIME_SECS`;
-// - what counts as one of the author's rounds: `countsAsRound`.
+// - what counts as one of the author's rounds: `countsAsRound`;
+// - what counts as the same budget, which a limit carries to: `sameBudget`.
 //
 // Unlike the Rust, on purpose: a review that did not judge the PR (it failed, was refused, or ran
 // out of its budget) clears none of MergeLoop's threads and dismisses no request for changes
@@ -57,7 +58,11 @@ export const budgetOf = (
   max_turns: REVIEW_BASE_TURNS + files,
 });
 
-const sameBudget = (a: Review.Budget, b: Review.Budget): boolean =>
+/**
+ * Whether two runs are on the same budget, which a run's limit carries to: owner's to set, with
+ * `REVIEW_TIME_SECS` and `countsAsRound`.
+ */
+export const sameBudget = (a: Review.Budget, b: Review.Budget): boolean =>
   a.provider === b.provider &&
   a.model === b.model &&
   a.effort === b.effort &&

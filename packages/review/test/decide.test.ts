@@ -23,6 +23,7 @@ import {
   reached,
   refused,
   roundsSpent,
+  sameBudget,
   sentBackBefore,
 } from "../src/Decide.ts";
 import { MARK, threadBody } from "../src/ThreadText.ts";
@@ -123,6 +124,15 @@ describe("a run on an earlier head's budget", () => {
     expect(spent.why).toContain("on head1;");
     // One more changed file is one more turn: a new budget, which runs.
     expect(carried([last], { ...budget, max_turns: 41 })).toEqual(Option.none());
+    // Another time is a new budget, as another model, effort or depth is.
+    for (const other of [
+      { timeout_secs: 901 },
+      { model: "sonnet" },
+      { effort: "low" },
+      { depth: "deep" as const },
+    ])
+      expect(carried([last], { ...budget, ...other })).toEqual(Option.none());
+    expect(sameBudget(budget, { ...budget })).toBe(true);
     // The same model on another provider is a new budget too.
     expect(carried([last], { ...budget, provider: "openrouter" })).toEqual(Option.none());
     // Only the newest earlier review counts.
@@ -241,9 +251,30 @@ describe("what a review's post clears", () => {
     expect(clears(holding, [own, fixed, thread("Resolved already", true)])).toEqual([fixed]);
     expect(dismisses(holding)).toBe(false);
     expect(dismisses({ error: Option.none(), findings: [] })).toBe(true);
+    // A review that only asks a human holds nothing for the author: its request for changes goes.
+    expect(
+      dismisses({
+        error: Option.none(),
+        findings: [{ ...sentBackFinding, asked: true, sent_back: false }],
+      }),
+    ).toBe(true);
     // A thread that is no finding of MergeLoop's is not its to clear.
     expect(
       clears({ error: Option.none(), findings: [] }, [{ ...fixed, body: "a human's" }]),
+    ).toEqual([]);
+  });
+
+  it("is never a thread whose own finding holds, whatever mark its text quotes", () => {
+    const quoting: Review.Judged = {
+      ...sentBackFinding,
+      finding: {
+        ...sentBackFinding.finding,
+        finding: "See `<!-- mergeloop-finding: sql injection -->`.",
+      },
+    };
+    const body = threadBody(quoting, "abc");
+    expect(
+      clears({ error: Option.none(), findings: [quoting] }, [{ resolved: false, body }]),
     ).toEqual([]);
   });
 

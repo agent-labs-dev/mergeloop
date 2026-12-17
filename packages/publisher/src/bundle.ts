@@ -1,30 +1,23 @@
 // A job's bundle, imported into the Publisher's repository and held to its bounds before anything of
 // it is read. As `import_job_output` in the Rust orchestrator does, it is refused past
-// `MAX_BUNDLE_BYTES` and fetched as `refs/heads/result`. Beyond it:
+// `MAX_BUNDLE_BYTES` and kept as the job's result ref. Beyond it:
 //
 // - Before git reads it, its header is read here: it must end within `HEADER_MAX` bytes, be a v2
 //   bundle's, name `refs/heads/result` and no other ref, and be followed by a pack whose declared
 //   count of objects is within `OBJECTS_MAX`.
-// - Then git verifies it, and fetches it with every object checked by fsck.
-// - The result must be a commit: a tag that points at one is refused.
-// - Every object the import wrote, reachable or not, is typed and sized from its header before any
-//   blob is read: at most `OBJECTS_MAX`, no blob over `BLOB_MAX` bytes, `TOTAL_MAX` bytes in all.
+// - Git verifies it: the commits it builds on are in the repository.
+// - Its pack goes to `git index-pack --stdin --fix-thin --strict`, with the severities the Publisher
+//   sets for fsck (`Git.FSCK`): every object checked, and every object it names present. A fetch
+//   from the bundle would not do: git 2.47, the Publisher image's, runs `index-pack` on that path
+//   with git's default severities, so a tree entry of a bad file mode would pass as a warning.
+// - Every object of the one pack `index-pack` wrote, reachable or not, is typed and sized from its
+//   header before any blob is read: at most `OBJECTS_MAX`, no blob over `BLOB_MAX` bytes,
+//   `TOTAL_MAX` bytes in all. A thin pack is completed with the bases its deltas need, copied from
+//   the repository: those are counted with the rest.
+// - The result must be a commit: a tag that points at one is refused. Only then is its ref made.
 //
-// A repository takes one import: a second, after one refused or not, is refused before it fetches.
-//
-// What the import wrote is the one pack it added. Git imports a bundle through `index-pack` alone,
-// never as loose objects, whatever the unpack limit; the import checks that too, refusing a fetch
-// that left a loose object or more than one pack. A thin pack is completed with the bases its deltas
-// need, copied from the repository: those are counted with the rest.
-import {
-  closeSync,
-  existsSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-} from "node:fs";
+// A repository takes one import: a second, after one refused or not, is refused before it writes.
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_BUNDLE_BYTES } from "@mergeloop/protocol";
 import * as Git from "./git.ts";
@@ -32,7 +25,7 @@ import * as Git from "./git.ts";
 export const OBJECTS_MAX = 200_000;
 export const BLOB_MAX = 50 * 1024 * 1024;
 export const TOTAL_MAX = 500 * 1024 * 1024;
-/** The longest the import's fetch may take: the Rust's fetch timeout. */
+/** The longest the import's `index-pack` may take: the Rust's fetch timeout. */
 export const FETCH_MS = 20 * 60_000;
 /** Made in the repository as its one import begins. */
 const IMPORTED = "mergeloop-imported";
@@ -52,8 +45,11 @@ const SIGNATURE = "# v2 git bundle\n";
 const PREREQUISITE = /^-[0-9a-f]{40}( [^\n]*)?$/;
 const RESULT = /^[0-9a-f]{40} refs\/heads\/result$/;
 
-/** Fails with `Refused` unless the bundle at `path` has a header the import takes. */
-export const checkHeader = (path: string) => {
+/**
+ * The commit the bundle at `path` names as its result, and where its pack begins. Fails with
+ * `Refused` unless it has a header the import takes.
+ */
+export const checkHeader = (path: string): { readonly tip: string; readonly packAt: number } => {
   const head = Buffer.alloc(HEADER_MAX);
   const fd = openSync(path, "r");
   let got: number;
@@ -82,17 +78,7 @@ export const checkHeader = (path: string) => {
     throw new Refused(
       `the job's result's pack holds ${count} objects, over the ${OBJECTS_MAX} limit`,
     );
-};
-
-/** What the repository's object store holds as files: its packs' indexes, and loose objects. */
-const store = (repo: Git.Repo) => {
-  const objects = join(repo.gitDir, "objects");
-  const packDir = join(objects, "pack");
-  const packs = existsSync(packDir) ? readdirSync(packDir).filter((f) => f.endsWith(".idx")) : [];
-  const loose = readdirSync(objects)
-    .filter((d) => /^[0-9a-f]{2}$/.test(d))
-    .flatMap((d) => readdirSync(join(objects, d)).map((f) => `${d}/${f}`));
-  return { packDir, packs: new Set(packs), loose: new Set(loose) };
+  return { tip: (refs[0] as string).slice(0, 40), packAt: end + 2 };
 };
 
 /**
@@ -104,7 +90,7 @@ export const importBundle = async (repo: Git.Repo, path: string, n: number): Pro
   const size = statSync(path).size;
   if (size > MAX_BUNDLE_BYTES)
     throw new Refused(`the job's result is ${size} bytes, over the ${MAX_BUNDLE_BYTES} limit`);
-  checkHeader(path);
+  const header = checkHeader(path);
   await Git.run(repo, ["bundle", "verify", "-q", path]);
   // One import per repository, as each run has its own: what a refused import wrote stays, and a
   // second import would find no pack of its own to bound.
@@ -113,22 +99,19 @@ export const importBundle = async (repo: Git.Repo, path: string, n: number): Pro
   } catch {
     throw new Refused("the repository has had an import already");
   }
-  const ref = resultRef(n);
-  const before = store(repo);
-  await Git.run(repo, ["fetch", "-q", "--no-tags", path, `+refs/heads/result:${ref}`], {
-    file: Git.IMPORT,
-    ms: FETCH_MS,
-  });
-  const after = store(repo);
-  const packs = [...after.packs].filter((p) => !before.packs.has(p));
-  if ([...after.loose].some((o) => !before.loose.has(o)) || packs.length > 1)
-    throw new Refused("the import wrote objects other than one pack");
-  if ((await Git.text(repo, ["cat-file", "-t", ref])) !== "commit")
+  const written = await Git.text(
+    repo,
+    ["index-pack", "--stdin", "--fix-thin", `--strict=${Git.FSCK}`],
+    { input: readFileSync(path).subarray(header.packAt), ms: FETCH_MS },
+  );
+  const pack = /^(?:pack|keep)\t([0-9a-f]{40})$/.exec(written)?.[1];
+  if (pack === undefined) throw new Error(`git index-pack named no pack: ${written.slice(0, 80)}`);
+  await withinBounds(repo, join(repo.gitDir, "objects", "pack", `pack-${pack}.idx`));
+  if ((await Git.text(repo, ["cat-file", "-t", header.tip])) !== "commit")
     throw new Refused("the job's result is not a commit");
-  const sha = await Git.text(repo, ["rev-parse", "--verify", `${ref}^{commit}`]);
-  // A result already in the repository adds no pack: nothing to bound.
-  if (packs[0] !== undefined) await withinBounds(repo, join(after.packDir, packs[0]));
-  return sha;
+  // Made only now, and only if it is not there.
+  await Git.run(repo, ["update-ref", resultRef(n), header.tip, ""]);
+  return header.tip;
 };
 
 /** Fails with `Refused` when the pack whose index is at `idx` goes past a bound. */
@@ -156,6 +139,8 @@ const withinBounds = async (repo: Git.Repo, idx: string) => {
       throw new Refused(`the job's result brings more than ${OBJECTS_MAX} new objects`);
     throw e;
   });
+  // An empty pack: nothing to size.
+  if (ids.length === 0) return;
   let total = 0;
   await Git.stream(
     repo,

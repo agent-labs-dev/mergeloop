@@ -44,6 +44,10 @@ describe("a rebase's request", () => {
       expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
   });
 
+  it("goes onto the trunk's head as the job starts, not as the run first read it", () => {
+    expect(rebaseOf(rebaseJob(), FIRST, false, "f".repeat(40)).trunkSha).toBe("f".repeat(40));
+  });
+
   it("asks for no agent when the job leaves a conflict for off the lane", () => {
     expect(rebaseOf(rebaseJob({ conflicts: "leave" })).agent).toBe(false);
   });

@@ -81,8 +81,12 @@ export const delivered = (
   metered: null,
 });
 
-export const rebaseOf = (job: SandboxJob, variant: Variant = FIRST, mayMerge = false) =>
-  rebaseRequest(PLACE, job, variant, mayMerge);
+export const rebaseOf = (
+  job: SandboxJob,
+  variant: Variant = FIRST,
+  mayMerge = false,
+  onto = TRUNK_SHA,
+) => rebaseRequest(PLACE, job, variant, mayMerge, onto);
 
 export const output = (head = NEW): Ending => ({ _tag: "Output", output: head });
 export const failure = (

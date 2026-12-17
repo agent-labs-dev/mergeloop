@@ -93,14 +93,16 @@ const asked = (place: Place, job: SandboxJob, variant: Variant) => ({
 });
 
 /**
- * A rebase of the job's PR onto the trunk's head: the agent resolves a conflict unless the job
- * leaves conflicts, and `mayMerge` lets it merge the trunk in where a replay would be long.
+ * A rebase of the job's PR onto `onto`, the trunk's head as the job starts (the Rust's job fetched
+ * the trunk as it ran): the agent resolves a conflict unless the job leaves conflicts, and
+ * `mayMerge` lets it merge the trunk in where a replay would be long.
  */
 export const rebaseRequest = (
   place: Place,
   job: SandboxJob,
   variant: Variant,
   mayMerge: boolean,
+  onto: string,
 ): Job.Request => {
   const pr = layerOf(job);
   const resolve = variant.beforeFix || (job.task === "rebase" && job.conflicts === "resolve");
@@ -109,7 +111,7 @@ export const rebaseRequest = (
     task: "rebase",
     expectedHead: pr.headRefOid,
     agent: resolve,
-    trunkSha: job.trunkSha,
+    trunkSha: onto,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", pr.isCrossRepository),
   };

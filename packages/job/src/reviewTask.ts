@@ -198,10 +198,12 @@ const merged = (
   }
   const first = reviews[0];
   if (first === undefined) throw failed ?? new Error("no reviewer ran");
+  // One finding per issue gathers each reviewer's other places: held to the bound one reviewer's
+  // reply is, where the Rust keeps them all.
   const findings = Review.mostFirst(
     Review.mergeReviews(reviews.map((r) => r.findings)),
     Reply.FINDINGS_MAX,
-  ).map((f, i) => ({ ...f, id: `f${i + 1}` }));
+  ).map((f, i) => ({ ...f, id: `f${i + 1}`, also_at: f.also_at.slice(0, Reply.PLACES_MAX) }));
   return { summary: first.summary, findings };
 };
 

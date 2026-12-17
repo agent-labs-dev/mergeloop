@@ -115,6 +115,28 @@ const decodeFailing = Schema.decodeUnknownOption(
 );
 
 /**
+ * What a PR's status reads of this object: its lanes as the queue's route shows them, and the
+ * last exits of `prs` (`queueRead`), inside the caller's transaction. Refused for a repository id
+ * that is not the object's own, as a delivery naming another is: only a misaddressed call sends
+ * one. An object that never ran has neither lanes nor exits.
+ */
+export const objectRead = (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
+  Effect.gen(function* () {
+    const store = yield* Store.RepoStore;
+    const held = yield* store.meta(REPO_ID);
+    if (Option.isSome(held) && held.value !== String(repoId)) {
+      return yield* new Store.StoreError({
+        message: `the object holds repository ${held.value}, not ${repoId}`,
+      });
+    }
+    const name = RepoName.parse(repo);
+    if (Option.isNone(name)) return { lanes: [], exits: [] } satisfies QueueRead;
+    const read = yield* queueRead(name.value, prs);
+    const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
+    return { ...read, lanes: lanesSaying(repo, read.lanes, failing) } satisfies QueueRead;
+  });
+
+/**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
  * through `@mergeloop/store`, addressed by GitHub's id of the repository (`RepoQueues`). It applies
  * the webhooks' door messages (`deliver`, `Delivery.ts`), handing their facts to the repo's queue
@@ -477,22 +499,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           }),
         /**
          * Its lanes, as `lanes` answers them, and the last exits of `prs`, from one transaction:
-         * what a PR's status reads (`queueRead`).
+         * what a PR's status reads (`objectRead`).
          */
-        read: (repo: string, prs: ReadonlyArray<number>) =>
-          Option.match(RepoName.parse(repo), {
-            onNone: () => Effect.succeed<QueueRead>({ lanes: [], exits: [] }),
-            onSome: (name) =>
-              provideStore(
-                store.transaction(
-                  Effect.gen(function* () {
-                    const read = yield* queueRead(name, prs);
-                    const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
-                    return { ...read, lanes: lanesSaying(repo, read.lanes, failing) };
-                  }),
-                ),
-              ),
-          }),
+        read: (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
+          provideStore(store.transaction(objectRead(repoId, repo, prs))),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

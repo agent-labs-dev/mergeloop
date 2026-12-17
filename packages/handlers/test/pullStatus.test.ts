@@ -3,16 +3,17 @@
 // the cases of the Rust's `v1_*` tests in `lib.rs`, read here without a route.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, it } from "@effect/vitest";
-import { QueueBilling } from "@mergeloop/billing";
+import { BillingUnavailable, QueueBilling } from "@mergeloop/billing";
 import { Hold, Lane, RepoName } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
-import { apiKeySecret, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import { apiKeySecret, CHATGPT_LOGIN, Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { expect } from "vitest";
+import { HOUR, T0 } from "../../auth/test/support.ts";
 import { laneView } from "../src/laneViews.ts";
 import {
   missingKeyMessage,
@@ -25,7 +26,7 @@ import {
 } from "../src/pullStatus.ts";
 import { QueueLanes } from "../src/queue.ts";
 import { Stripe } from "../src/Stripe.ts";
-import { known, REPOS } from "./seed.ts";
+import { exitRow, known, project, REPOS } from "./seed.ts";
 import { app, PUBLIC_URL } from "./support.ts";
 
 const repo = Option.getOrThrow(RepoName.parse("o/r"));
@@ -71,8 +72,13 @@ type World = ReturnType<typeof app>;
 /** The read, over `a`'s stores, objects and billing. */
 const statusIn =
   (a: World) =>
-  (numbers: ReadonlyArray<number>, installation = Option.some(1), name = repo) =>
-    Effect.flatMap(PullStatus, (s) => s.of(name, installation, numbers)).pipe(
+  (
+    numbers: ReadonlyArray<number>,
+    installation = Option.some(1),
+    name = repo,
+    repoId: number = ID,
+  ) =>
+    Effect.flatMap(PullStatus, (s) => s.of({ repoId, name }, installation, numbers)).pipe(
       Effect.provide(a.pullStatus),
     );
 
@@ -161,22 +167,101 @@ describe("crates/web/src/v1.rs statuses", () => {
     },
   );
 
-  it.effect("finds the repo by its name ignoring ASCII case, and answers by the name asked", () => {
-    const a = app({ queueRead: () => read });
-    const statusOf = statusIn(a);
-    return a.run(
-      Effect.gen(function* () {
-        yield* known(1, ID, "o/r");
-        const upper = Option.getOrThrow(RepoName.parse("O/R"));
-        const [four] = yield* statusOf([4], Option.some(1), upper);
-        expect([four?.repo, four?.url, four?.queue?.state]).toEqual([
-          "O/R",
-          `${PUBLIC_URL}/O/R/pull/4`,
-          "running",
-        ]);
-      }),
-    );
-  });
+  it.effect(
+    "reads the repo by the id GitHub named, under the name asked: a renamed repo by its old name",
+    () => {
+      const a = app({ queueRead: () => read });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          // Our row has the repo's name today; the caller asked by its old one, which GitHub follows.
+          yield* known(1, ID, "o/new");
+          const old = Option.getOrThrow(RepoName.parse("o/old"));
+          const [four] = yield* statusOf([4], Option.some(1), old, ID);
+          expect([four?.repo, four?.url, four?.mergeloop.state, four?.queue?.state]).toEqual([
+            "o/old",
+            `${PUBLIC_URL}/o/old/pull/4`,
+            "on",
+            "running",
+          ]);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "is the status of the repo GitHub names by id, never of another our rows keep under that name (differs from the Rust on purpose)",
+    () => {
+      const a = app({ queueRead: () => read });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          // Our rows hold repo 501 at `o/r`, with a queue, a paused config, its plan and key state.
+          yield* known(1, ID, "o/r");
+          yield* setUp(
+            (w) => w.setRepoRead(1, ID, true, [{ task: "rebase", provider: "anthropic" }]),
+            (w) => w.setConfigError(1, ID, Option.some("bad yaml")),
+          );
+          yield* project([
+            exitRow({ installationId: 1, repoId: ID }, 1, {
+              pr: 8,
+              outcome: "merged",
+              at: T0 - HOUR,
+              summary: Lane.emptyPrSummary,
+            }),
+          ]);
+          // GitHub serves another repo, 1501, at `o/r` now.
+          const pulls = yield* statusOf([6, 8, 9], Option.some(1), repo, 1501);
+          expect(pulls.map((p) => p.mergeloop)).toEqual(
+            Array.from({ length: 3 }, () => ({
+              state: "off",
+              installed: true,
+              has_config: false,
+              override: null,
+              config_error: null,
+              hold: null,
+              missing_key: null,
+            })),
+          );
+          expect(pulls.map((p) => [p.queue, p.merged, p.ejected])).toEqual(
+            Array.from({ length: 3 }, () => [null, null, null]),
+          );
+          // The first repo's object is never asked.
+          expect(a.lanes).toEqual([]);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "asks no object for a repo whose queue does not run: how its PRs left reads from D1",
+    () => {
+      const a = app({ queueRead: () => read });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          yield* setUp((w) => w.setHasConfig(1, { repoId: ID, name: repo }, false, 0));
+          yield* project([
+            exitRow({ installationId: 1, repoId: ID }, 1, {
+              pr: 8,
+              outcome: "merged",
+              detail: "abc",
+              at: T0 - HOUR,
+              summary: Lane.emptyPrSummary,
+            }),
+          ]);
+          const [eight, nine] = yield* statusOf([8, 9]);
+          expect([eight?.mergeloop.state, eight?.queue, eight?.merged?.sha]).toEqual([
+            "off",
+            null,
+            "abc",
+          ]);
+          expect([nine?.queue, nine?.merged, nine?.ejected]).toEqual([null, null, null]);
+          expect(a.lanes).toEqual([]);
+        }),
+      );
+    },
+  );
 
   it.effect("fails, never answers nothing, when the repo's object cannot be read", () => {
     const a = app({ lanesDown: [ID] });
@@ -185,7 +270,9 @@ describe("crates/web/src/v1.rs statuses", () => {
       Effect.gen(function* () {
         yield* known(1, ID, "o/r");
         const failed = yield* Effect.flip(statusOf([4]));
-        expect(failed).toMatchObject({ _tag: "PullStatusFailed", what: "the repo's queue" });
+        expect(failed).toMatchObject({ _tag: "PullStatusFailed", what: "the repo's object" });
+        // Its message names what failed, and why, for the log.
+        expect(failed.message).toBe("the repo's object: QueueLanesFailed");
       }),
     );
   });
@@ -298,6 +385,121 @@ describe("crates/web/src/v1.rs RepoStatusView::read", () => {
   );
 });
 
+/** The read with its own address, billing's gate and vault over the world's: what a test changes. */
+const statusWith = (o: {
+  readonly publicUrl?: string;
+  readonly gate?: QueueBilling["Service"]["gate"];
+  readonly vault?: (v: Vault["Service"]) => Vault["Service"];
+}) =>
+  PullStatus.layer({ publicUrl: o.publicUrl ?? PUBLIC_URL }).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(
+          QueueBilling,
+          QueueBilling.of({
+            gate: o.gate ?? (() => Effect.succeedNone),
+            queued: () => Effect.void,
+            jobStarted: () => Effect.void,
+            jobEnded: () => Effect.void,
+          }),
+        ),
+        Layer.succeed(QueueLanes, {
+          ofRepo: () => Effect.succeed([]),
+          read: () => Effect.succeed({ lanes: [], exits: [] }),
+        }),
+        Layer.effect(
+          Vault,
+          Effect.map(Vault, (v) => (o.vault ?? ((x) => x))(v)),
+        ),
+      ),
+    ),
+  );
+
+const mergeloopWith = (layer: ReturnType<typeof statusWith>) =>
+  Effect.map(
+    Effect.flatMap(PullStatus, (s) => s.of({ repoId: ID, name: repo }, Option.some(1), [1])),
+    ([p]) => p?.mergeloop,
+  ).pipe(Effect.provide(layer));
+
+describe("the repo's status, at its edges", () => {
+  const privateWithAgent = Effect.gen(function* () {
+    yield* known(1, ID, "o/r");
+    yield* setUp((w) => w.setRepoRead(1, ID, true, [{ task: "rebase", provider: "anthropic" }]));
+  });
+
+  it.effect("of a paused repo still says what would hold a PR, and the key it lacks", () => {
+    const a = app();
+    const statusOf = statusIn(a);
+    return a.run(
+      Effect.gen(function* () {
+        yield* privateWithAgent;
+        yield* setUp((w) => w.setConfigError(1, ID, Option.some("bad yaml")));
+        const [p] = yield* statusOf([1]);
+        expect(p?.mergeloop.state).toBe("paused");
+        expect(p?.mergeloop.hold?.reason).toBe("no_subscription");
+        expect(p?.mergeloop.missing_key?.tasks).toEqual([
+          { task: "rebase", provider: "anthropic" },
+        ]);
+      }),
+    );
+  });
+
+  it.effect("links the settings page from the dashboard's address, however it was given", () =>
+    app().run(
+      Effect.gen(function* () {
+        yield* privateWithAgent;
+        const m = yield* mergeloopWith(statusWith({ publicUrl: `${PUBLIC_URL}/` }));
+        expect(m?.missing_key?.settings_url).toBe(`${PUBLIC_URL}/o/settings`);
+      }),
+    ),
+  );
+
+  it.effect("fails when billing's gate fails: never read as nothing holding it", () =>
+    app().run(
+      Effect.gen(function* () {
+        yield* privateWithAgent;
+        const failed = yield* Effect.flip(
+          mergeloopWith(
+            statusWith({
+              gate: () =>
+                Effect.fail(new BillingUnavailable({ reason: "D1 is down", cause: undefined })),
+            }),
+          ),
+        );
+        expect(failed).toMatchObject({ _tag: "PullStatusFailed", what: "the workspace's plan" });
+      }),
+    ),
+  );
+
+  it.effect("fails when the vault fails: never read as a key it has", () =>
+    app().run(
+      Effect.gen(function* () {
+        yield* privateWithAgent;
+        const failed = yield* Effect.flip(
+          mergeloopWith(
+            statusWith({
+              vault: (v) => ({
+                ...v,
+                hasModelKey: () => Effect.fail(new SecretRowsError({ message: "down" })),
+              }),
+            }),
+          ),
+        );
+        expect(failed).toMatchObject({
+          _tag: "PullStatusFailed",
+          what: "the workspace's model keys",
+        });
+      }),
+    ),
+  );
+
+  it("finds a PR in whichever of the repo's lanes holds it", () => {
+    const other = { ...shown, trunk: "release", entries: [] };
+    const second = { ...shown, trunk: "next" };
+    expect(queueOf([other, second], 4)?.trunk).toBe("next");
+  });
+});
+
 describe("the read's parts", () => {
   it.effect("asks billing's gate only of a repo the queue has read, as private or not", () => {
     const gated: Array<boolean> = [];
@@ -325,7 +527,7 @@ describe("the read's parts", () => {
       ),
     );
     const hold = Effect.map(
-      Effect.flatMap(PullStatus, (s) => s.of(repo, Option.some(1), [1])),
+      Effect.flatMap(PullStatus, (s) => s.of({ repoId: ID, name: repo }, Option.some(1), [1])),
       ([p]) => p?.mergeloop.hold?.reason ?? null,
     ).pipe(Effect.provide(status));
     return app().run(

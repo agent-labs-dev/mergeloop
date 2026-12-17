@@ -5,15 +5,24 @@
 // `list_open_pulls`, `queue_pull` and `next_need` as they are ported. It reads nothing of the
 // sandbox nor of the review worker: a review shows as its store last has it.
 //
-// Where it reads:
-// - the repo's row in D1 (`Workspaces`), found by its name ignoring ASCII case, as GitHub's names;
-// - the repo's object, once (`QueueLanes.read`): its lanes as the queue's route shows them, the
-//   newest review of each PR folded in, and the PRs' last exits, in one transaction, so a PR that
-//   just left its lane is seen with its exit, never as neither queued nor gone;
-// - billing's gate, where billing is on (`QueueBilling`), and the vault's model keys.
+// Which repo: the one GitHub names to the caller at the name asked, by its id (`Caller.repoOn`),
+// never one a store finds by a name. Our row for that id may carry another name, a rename it has
+// not caught up with: the view answers under the name asked.
 //
-// Unlike the Rust, on purpose: a repo of a suspended installation is off, as its queue runs it
-// (`isOn`); the Rust's read it as on.
+// Where it reads:
+// - the repo's row in D1 (`Workspaces.repoState`), by its id;
+// - for a repo whose queue runs, its object, once (`QueueLanes.read`): its lanes as the queue's
+//   route shows them, the newest review of each PR folded in, and the PRs' last exits, in one
+//   transaction, so a PR that just left its lane is seen with its exit, never as neither queued nor
+//   gone. Any other repo's object is never asked, nor made: it has no lanes, and how its PRs last
+//   left reads from D1's projection of the exits (`History.lastExits`), as the Rust's store has it;
+// - billing's gate, where billing is on (`QueueBilling`), and the vault's model keys. A failure of
+//   any read fails the status (`PullStatusFailed`): never read as off, nor as a key it has.
+//
+// Unlike the Rust, on purpose:
+// - a repo of a suspended installation is off, as its queue runs it (`isOn`); the Rust's read it
+//   as on;
+// - the repo is GitHub's by id; the Rust's read its rows by the name asked.
 import type { V1 } from "@mergeloop/api";
 import type { Views } from "@mergeloop/api/routes";
 import { ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
@@ -66,7 +75,20 @@ export const queueRead = (
 export class PullStatusFailed extends Data.TaggedError("PullStatusFailed")<{
   readonly what: string;
   readonly cause: unknown;
-}> {}
+}> {
+  /** What failed, and why, as its log line says it. */
+  override get message(): string {
+    const c = this.cause as { readonly _tag?: string; readonly message?: string } | undefined;
+    const why = [c?._tag, c?.message].filter((x) => x !== undefined && x !== "").join(": ");
+    return why === "" ? this.what : `${this.what}: ${why}`;
+  }
+}
+
+/** The repo a status is about: GitHub's id of it, and the name the caller asked by. */
+export interface Asked {
+  readonly repoId: number;
+  readonly name: RepoName;
+}
 
 /** The repo's status before what holds it: `RepoStatusView::new`. */
 export const repoStatus = (
@@ -162,11 +184,12 @@ export const pullStates = (
 
 export interface PullStatusShape {
   /**
-   * What MergeLoop knows of each of `numbers`, PRs of `repo`, which the App's `installation` is
-   * on, if one is: in the order asked.
+   * What MergeLoop knows of each of `numbers`, PRs of the repo GitHub named to the caller (by its
+   * id, never by a name a store keeps), which the App's `installation` is on, if one is: in the
+   * order asked, under the name asked.
    */
   readonly of: (
-    repo: RepoName,
+    repo: Asked,
     installation: Option.Option<number>,
     numbers: ReadonlyArray<PrNumber>,
   ) => Effect.Effect<ReadonlyArray<V1.PullStateView>, PullStatusFailed>;
@@ -225,38 +248,49 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
             } satisfies V1.RepoStatusView;
           });
 
+        /**
+         * The PRs' last exits as D1's projection of the object keeps them: for a repo whose queue
+         * does not run, whose object is not asked, so a read makes none.
+         */
+        const projected = (id: number, repoId: number, numbers: ReadonlyArray<PrNumber>) =>
+          Effect.map(
+            history.lastExits(id, repoId, numbers).pipe(failed("the exits in D1")),
+            (exits): QueueRead => ({
+              lanes: [],
+              exits: exits.map((e) => ({
+                pr: e.pr,
+                outcome: e.outcome,
+                detail: e.detail,
+                at: e.at,
+              })),
+            }),
+          );
+
         return PullStatus.of({
-          of: (repo, installation, numbers) =>
+          of: ({ repoId, name }, installation, numbers) =>
             Effect.gen(function* () {
               if (Option.isNone(installation))
                 return pullStates(
-                  repo,
+                  name,
                   config.publicUrl,
                   repoStatus(false, Option.none()),
                   NONE,
                   numbers,
                 );
               const id = installation.value;
-              const [known] = yield* history
-                .reposCalled(id, [repo.toString()])
-                .pipe(failed("the store"));
-              if (known === undefined)
-                return pullStates(
-                  repo,
-                  config.publicUrl,
-                  repoStatus(true, Option.none()),
-                  NONE,
-                  numbers,
-                );
-              const state = yield* workspaces.repoState(id, known.repoId).pipe(failed("the store"));
+              const state = yield* workspaces
+                .repoState(id, repoId)
+                .pipe(failed("the repo's row in D1"));
               const view = repoStatus(true, state);
               const mergeloop = Option.isSome(state)
-                ? yield* holding(repo, id, state.value, view)
+                ? yield* holding(name, id, state.value, view)
                 : view;
-              const read = yield* queues
-                .read(known.repoId, repo, numbers)
-                .pipe(failed("the repo's queue"));
-              return pullStates(repo, config.publicUrl, mergeloop, read, numbers);
+              // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects
+              // made. How their PRs last left reads from D1.
+              const read = Option.exists(state, isOn)
+                ? yield* queues.read(repoId, name, numbers).pipe(failed("the repo's object"))
+                : yield* projected(id, repoId, numbers);
+              return pullStates(name, config.publicUrl, mergeloop, read, numbers);
             }),
         });
       }),

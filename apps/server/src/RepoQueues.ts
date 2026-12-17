@@ -137,7 +137,7 @@ export class RepoQueues extends Context.Service<
         lanes: (repoId, repo) =>
           onRepo(repoId)((name) => queues.getByName(name).lanes(repo.toString())),
         read: (repoId, repo, prs) =>
-          onRepo(repoId)((name) => queues.getByName(name).read(repo.toString(), prs)),
+          onRepo(repoId)((name) => queues.getByName(name).read(repoId, repo.toString(), prs)),
         dev: (repoId) => {
           const on = onRepo(repoId);
           return {

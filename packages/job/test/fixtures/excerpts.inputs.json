@@ -164,7 +164,16 @@
     "hunks": "@@ -1 +1 @@\r\n-crlf\r\n+lines\r\n kept\r\n"
   },
   {
-    "hunks": "@@ -5 +6 @@\n+no-break spaces\n"
+    "hunks": "@@ -5 +6 @@\n+no-break spaces\n"
+  },
+  {
+    "hunks": "@@ -5+6@@\n+next lines split\n"
+  },
+  {
+    "hunks": "@@ -5﻿+6 @@\n+a byte order mark does not\n"
+  },
+  {
+    "hunks": "@@ -4294967297 +4294967297 @@\n+past a u32\n-is 0\n"
   },
   {
     "hunks": "@@ -1 +1 @@\n+é è\n+"

@@ -78,8 +78,12 @@ describe("a finding's code, against the Rust's on the same repository", () => {
 
 describe("a hunk header at the top of a u32", () => {
   it("wraps its count, as the Rust's release build does (its test build stops on the overflow)", () => {
-    const [hunk] = Excerpts.hunks("@@ -4294967295 +4294967295 @@\n+past the top\n-and below\n");
-    expect(hunk?.map((c) => Option.getOrUndefined(c.number))).toEqual([4294967295, 4294967295]);
+    const [hunk] = Excerpts.hunks(
+      "@@ -4294967295 +4294967295 @@\n+the top\n+past it\n-the top\n-past it\n",
+    );
+    expect(hunk?.map((c) => Option.getOrUndefined(c.number))).toEqual([
+      4294967295, 0, 4294967295, 0,
+    ]);
   });
 });
 
@@ -111,7 +115,8 @@ describe("a review's findings, with their code", () => {
         lean: "change",
         finding: "f",
         also_at: [{ file: "a.txt", line: 30 }],
-        related: [{ file: "long.txt", line: 2, why: "w" }],
+        // Inside a hunk: a related place shows the file all the same, not the diff.
+        related: [{ file: "a.txt", line: 5, why: "w" }],
       });
       const whole = Schema.decodeUnknownSync(Review.Finding)({
         title: "about the PR",
@@ -122,7 +127,8 @@ describe("a review's findings, with their code", () => {
       const [f, w] = await Excerpts.withCode(wt, base, head, [finding, whole]);
       expect(f?.code).toEqual(await Excerpts.diffLines(wt, base, head, "a.txt", 5));
       expect(f?.also_at[0]?.code).toEqual(await Excerpts.diffLines(wt, base, head, "a.txt", 30));
-      expect(f?.related[0]?.code).toEqual(await Excerpts.fileLines(wt, head, "long.txt", 2));
+      expect(f?.related[0]?.code).toEqual(await Excerpts.fileLines(wt, head, "a.txt", 5));
+      expect(f?.related[0]?.code).not.toEqual(f?.code);
       expect(f?.code.length).toBeGreaterThan(0);
       expect(w?.code).toEqual([]);
     });

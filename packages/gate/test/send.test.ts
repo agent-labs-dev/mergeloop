@@ -214,10 +214,10 @@ describe("row 1: the job's fetch, with the read token", () => {
     expect(h.sent.filter((s) => s.auth !== undefined).length).toBe(1);
   });
 
-  it(`is refused past its window's ${Windows.FETCH_WINDOW_MS / 60_000} minutes`, async () => {
+  it(`is refused at the end of its window's ${Windows.FETCH_WINDOW_MS / 60_000} minutes`, async () => {
     const h = harness(GH);
     await h.ask(GH, "GET", REFS);
-    h.set({ now: Windows.FETCH_WINDOW_MS + 1 });
+    h.set({ now: Windows.FETCH_WINDOW_MS });
     expect((await h.ask(GH, "POST", PACK)).status).toBe(403);
     expect(h.log).toContain("revoke fake-read-1");
   });
@@ -267,9 +267,9 @@ describe("P1: a Publisher's fetch, with the read token", () => {
     expect(h.log).toContain("revoke fake-read-1");
   });
 
-  it("is refused past its phase's deadline", async () => {
+  it("is refused at its phase's deadline", async () => {
     const h = harness(P, { deadline: 100 });
-    h.set({ now: 101 });
+    h.set({ now: 100 });
     expect((await h.ask(P, "GET", REFS)).status).toBe(403);
     expect(h.sent).toEqual([]);
   });
@@ -319,9 +319,9 @@ describe("P3: object creation, with the write token", () => {
     expect(h.denials.map((d) => d.reason)).toEqual(["route", "route"]);
   });
 
-  it("is refused past the phase's deadline, and once the job ended", async () => {
+  it("is refused at the phase's deadline, and once the job ended", async () => {
     const h = harness(P, { deadline: 100 });
-    h.set({ now: 101 });
+    h.set({ now: 100 });
     expect((await h.ask(P, "POST", BLOBS)).status).toBe(403);
     const g = harness(P);
     await g.ask(P, "POST", BLOBS);

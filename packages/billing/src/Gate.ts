@@ -10,8 +10,9 @@
 // A plan it cannot read is `BillingUnavailable`, never an answer: as in the Rust, the loop's tick
 // for the repo fails and runs again at the next poll; nothing merges, and nothing is held under a
 // reason that is not so.
-import type { Hold } from "@mergeloop/core";
+import { type Hold, Metered } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
+import { History } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -96,19 +97,39 @@ export class Plans extends Context.Service<
 export type PlansShape = Context.Service.Shape<typeof Plans>;
 
 /**
- * What the proxy's record says of a job: whether the provider would not run it. Read from the
- * proxy's own record of the job's calls, never from what the job says of itself: true only when
- * the provider refused every call and sent no output; false once any output was sent, for a job
- * that made no call, for a call the job itself ended, and for a `jobKey` it has no record of.
+ * What the proxy's record says of a job of the installation's: whether the provider would not
+ * run it. Read from the proxy's own record of the job's calls, as its requester wrote it to
+ * history once the job's result was delivered, never from what the job says of itself: true only
+ * when a provider refused a call and no model answered one, over every attempt written (the
+ * refund rule, `Metered.unavailable`); false once a model answered, for a job that made no call,
+ * and for a job with no record written, which may be one whose result is not yet delivered or
+ * never was.
  */
 export class ProviderVerdict extends Context.Service<
   ProviderVerdict,
-  { readonly notRun: (jobKey: string) => Effect.Effect<boolean, StoreError> }
+  {
+    readonly notRun: (installationId: number, jobKey: string) => Effect.Effect<boolean, StoreError>;
+  }
 >()("@mergeloop/billing/ProviderVerdict") {
-  /** A deployment whose proxy keeps no record the gate reads: every job counts as one that ran. */
+  /** What a job with no record answers: it counts as one that ran. */
   static readonly unrecorded = Layer.succeed(
     ProviderVerdict,
     ProviderVerdict.of({ notRun: () => Effect.succeed(false) }),
+  );
+
+  /** From the history's record of each job's calls (`History.calls`). */
+  static readonly recorded = Layer.effect(
+    ProviderVerdict,
+    Effect.gen(function* () {
+      const history = yield* History;
+      return ProviderVerdict.of({
+        notRun: (installationId, jobKey) =>
+          Effect.map(
+            history.calls(installationId, jobKey),
+            Option.match({ onNone: () => false, onSome: Metered.unavailable }),
+          ),
+      });
+    }),
   );
 }
 
@@ -262,14 +283,14 @@ export class QueueBilling extends Context.Service<QueueBilling, QueueBillingShap
             isPrivate
               ? Effect.void
               : Effect.gen(function* () {
-                  if (yield* verdict.notRun(jobKey)) return;
+                  if (yield* verdict.notRun(installationId, jobKey)) return;
                   const now = yield* Clock.currentTimeMillis;
                   yield* plans.countOnce(installationId, "job", yield* countKey(jobKey), now);
                 }).pipe(unavailable("the job's count could not be recorded")),
           jobEnded: (installationId, isPrivate, jobKey) =>
             isPrivate
               ? Effect.void
-              : verdict.notRun(jobKey).pipe(
+              : verdict.notRun(installationId, jobKey).pipe(
                   Effect.flatMap((notRun) =>
                     notRun
                       ? Effect.flatMap(countKey(jobKey), (k) =>

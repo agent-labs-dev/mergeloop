@@ -24,7 +24,7 @@ import {
 } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -75,6 +75,8 @@ interface World {
   readonly planDown?: boolean;
   /** Its billing store, for a test to read back; else one of its own. */
   readonly plans?: BillingStore["Service"];
+  /** What history holds of each job's calls, by its key: none, unless given. */
+  readonly calls?: Readonly<Record<string, { refusals: number; responses: number }>>;
 }
 
 /** The workspace's billing store, in memory: its subscription as `w.subscribed` says. */
@@ -150,6 +152,10 @@ const around = (w: World = {}) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
+    // A job's record of its calls, as `w.calls` gives it: else none, and it counts as run.
+    Layer.succeed(History, {
+      calls: (_: number, jobKey: string) => Effect.succeed(Option.fromNullishOr(w.calls?.[jobKey])),
+    } as unknown as History["Service"]),
     Layer.succeed(InstanceDefaults, RUST_DEFAULTS),
     FetchHttpClient.layer,
   );
@@ -438,6 +444,32 @@ describe("the billing gate", () => {
         yield* store.fairUseSince(7, "job", 0),
       ]).toEqual([1, 1]);
     }).pipe(Effect.provide(env({ plans: store }, "on")));
+  });
+
+  it.effect("takesBackAJobItsRecordSaysWasNotRunAndKeepsOneItSaysRan", () => {
+    const store = plansOf({});
+    return Effect.gen(function* () {
+      const billing = yield* Billing;
+      for (const job of ["refused", "answered", "unrecorded"]) {
+        yield* billing.jobStarted(false, job);
+        yield* billing.jobEnded(false, job);
+      }
+      // Only the job whose record shows a refusal and no answer is taken back.
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(2);
+    }).pipe(
+      Effect.provide(
+        env(
+          {
+            plans: store,
+            calls: {
+              refused: { refusals: 1, responses: 0 },
+              answered: { refusals: 1, responses: 2 },
+            },
+          },
+          "on",
+        ),
+      ),
+    );
   });
 
   it.effect("passesAPayingWorkspace", () =>

@@ -72,6 +72,12 @@ export interface Alarm {
 }
 
 /** What the commands act on. */
+/**
+ * A transaction of the object's, at the one time it reads: it ends by keeping the world's rule
+ * (`World.keep`) and setting the alarm from what it leaves.
+ */
+export type Commit = <A, E>(f: (now: number) => Effect.Effect<A, E>) => Effect.Effect<A, E>;
+
 export interface World {
   /**
    * Runs `command`, and gives what it learned as the machine's event, or nothing when it learned
@@ -82,7 +88,10 @@ export interface World {
   readonly run: (
     command: Action,
     job: R.Job | undefined,
+    commit: Commit,
   ) => Effect.Effect<R.Event | undefined, unknown>;
+  /** What the world keeps true of its own rows, in every transaction, before its alarm is set. */
+  readonly keep?: (now: number) => Effect.Effect<void>;
   /**
    * What is written of a command about to run, in the transaction that finds it current and
    * records its send: what it needs stored before it is sent, judged against the same record.
@@ -176,9 +185,13 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      * `f`, at the one time it reads, in one transaction that ends by setting the alarm from what it
      * leaves: rows and alarm commit together, or neither does. A failure is the caller's.
      */
-    const commit = <A, E>(f: (now: number) => Effect.Effect<A, E>) =>
+    const commit: Commit = (f) =>
       storage.transaction(
-        Effect.flatMap(Clock.currentTimeMillis, (now) => Effect.tap(f(now), () => schedule(now))),
+        Effect.flatMap(Clock.currentTimeMillis, (now) =>
+          Effect.tap(f(now), () =>
+            Effect.andThen(world.keep === undefined ? Effect.void : world.keep(now), schedule(now)),
+          ),
+        ),
       );
 
     /**
@@ -273,7 +286,7 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         }
         if (next === "done") continue;
         tried.add(next.id);
-        const answered = yield* Effect.exit(world.run(next.command, next.job));
+        const answered = yield* Effect.exit(world.run(next.command, next.job, commit));
         flying = false;
         // Not answered: left owed, to be tried at its retry.
         if (answered._tag === "Failure") continue;

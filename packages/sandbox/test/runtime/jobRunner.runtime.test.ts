@@ -147,10 +147,12 @@ test(
     const log = (yield* r.world).log;
     // The run's read token, minted as its container started, is revoked as the job ends.
     expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint read"]);
-    expect(log.slice(-6)).toEqual([
+    // Its read revoked by the revoke owed at the JobBox's report, then the job's own revoke.
+    expect(log.slice(-7)).toEqual([
       "stop 1/1",
       "status 1/1",
       `revoke-token fake-read-${log.indexOf("mint read") + 1}`,
+      "revoke 1",
       "revoke 1",
       "release 1",
       `deliver 1 ${(stored as { part: M.Part }).part.sha256},${sha}`,
@@ -202,6 +204,9 @@ test(
         minted.filter((t) => !revoked.has(t)),
         `evicted at call ${at}: left unrevoked`,
       ).toEqual([]);
+      // And at every port call, whatever await the eviction fell on, custody's rule held: a token
+      // the live run did not hold in an open window was owed a revoke.
+      expect(w.broken, `evicted at call ${at}: a token owed no revoke`).toEqual([]);
     }
   }),
   { timeout: 600_000 },

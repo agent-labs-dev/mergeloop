@@ -245,6 +245,8 @@ describe("the runner's object, from outside", () => {
         "check result.json,review.json",
         "stop 1/1",
         "status 1/1",
+        // The revoke owed at the JobBox's report, then the one owed at the job's end.
+        "revoke 1",
         "revoke 1",
         "release 1",
         "deliver 1 out",
@@ -296,6 +298,8 @@ describe("the runner's object, from outside", () => {
         `start publisher 1/1 ${R.JOB_CEILING_MS}`,
         "stop 1/1",
         "status 1/1",
+        // The Publisher's report owes its read's revoke: before the branch moves.
+        "revoke 1",
         "update refs/heads/feat a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0->new0",
         "revoke 1",
         "release 1",

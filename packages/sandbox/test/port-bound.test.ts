@@ -7,6 +7,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
+import { commitOf } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
 import { requestOf } from "./support/request.ts";
 
@@ -59,7 +60,7 @@ describe("a port that never answers", () => {
       const wrong: Array<string> = [];
       for (const [c, silence] of COMMANDS) {
         const world = JR.world(silence(w.ports), w.storage);
-        const call = yield* Effect.forkChild(Effect.exit(world.run(c, job)));
+        const call = yield* Effect.forkChild(Effect.exit(world.run(c, job, commitOf(w.storage))));
         yield* TestClock.adjust(JR.PORT_MS - 1);
         if (call.pollUnsafe() !== undefined) wrong.push(`${c._tag}: over before PORT_MS`);
         yield* TestClock.adjust(1);

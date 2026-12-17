@@ -2041,6 +2041,9 @@ const tickLane = (
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
     const pickable = setAside(read, lane, aside);
+    // An active entry set aside for this tick keeps its place: nothing else starts, as the Rust's
+    // picks from the whole lane.
+    if (Lane.active(lane).some((n) => !Lane.isActive(pickable, n))) return more;
     let next = Lane.active(pickable);
     // Batches are not ported: one PR at a time, whatever `batch_size` says.
     if (next.length === 0) next = Lane.next(pickable, 1);

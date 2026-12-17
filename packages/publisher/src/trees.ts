@@ -23,6 +23,12 @@ export interface Change {
 }
 
 export const NONE = "000000";
+/**
+ * The longest path a walk goes down to, in bytes: Linux's `PATH_MAX`, so no checkout of a real
+ * repository writes a longer one. A directory's level costs at least two bytes (a name and `/`),
+ * so no walk goes deeper than half of it.
+ */
+export const PATH_MAX = 4096;
 const TREE = "040000";
 
 /** A walk past one of its bounds. */
@@ -68,6 +74,8 @@ export class Objects {
       wake();
     });
     child.stdin?.on("error", () => {});
+    // What git says on stderr is not read: drained, so it never fills its pipe.
+    child.stderr?.resume();
     child.on("error", (e) => {
       this.#failed = e;
       wake();
@@ -121,17 +129,39 @@ export class Objects {
     }
   }
 
-  /** The object `oid`: its type and its bytes, each spent from `budget` before it is read. */
-  async read(oid: string, budget: Budget.Budget): Promise<{ type: string; data: Buffer }> {
-    Budget.check(budget);
-    this.#child.stdin?.write(`${oid}\n`);
-    const header = await this.#line(200, budget);
-    const [, type = "", size = ""] = header.split(" ");
-    if (type === "missing" || !/^\d+$/.test(size))
-      throw new Error(`git cat-file: no object ${oid}: ${header}`);
-    Budget.read(budget, Number(size));
-    const data = await this.#take(Number(size) + 1, budget);
-    return { type, data: data.subarray(0, Number(size)) };
+  /**
+   * The object `rev`: its id as git answered it, its type and its bytes, each spent from `budget`
+   * before it is read. A read that fails, past a bound or not, stops git: every later read fails.
+   */
+  async read(
+    rev: string,
+    budget: Budget.Budget,
+  ): Promise<{ oid: string; type: string; data: Buffer }> {
+    if (this.#failed !== undefined) throw this.#failed;
+    try {
+      Budget.check(budget);
+      this.#child.stdin?.write(`${rev}\n`);
+      const header = await this.#line(200, budget);
+      const [oid = "", type = "", size = ""] = header.split(" ");
+      if (type === "missing" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(oid) || !/^\d+$/.test(size))
+        throw new Error(`git cat-file: no object ${rev}: ${header}`);
+      Budget.read(budget, Number(size));
+      const data = await this.#take(Number(size) + 1, budget);
+      return { oid, type, data: data.subarray(0, Number(size)) };
+    } catch (e) {
+      this.#stop(e instanceof Error ? e : new Error(String(e)));
+      throw e;
+    }
+  }
+
+  /** Stops git after a failed read: nothing more is read or held, and every later read fails. */
+  #stop(why: Error) {
+    this.#failed ??= new Error(`git cat-file was stopped after a failed read: ${why.message}`);
+    this.#held = [];
+    this.#size = 0;
+    this.#child.stdout?.destroy();
+    this.#child.stdin?.destroy();
+    if (Option.isSome(this.#group)) void Group.stop(this.#group.value);
   }
 
   /** Ends it, its group stopped. */
@@ -173,10 +203,10 @@ const entriesOf = (tree: Buffer, oidBytes: number): Array<Entry> => {
 
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
-/** The tree of `rev`, a commit or a tree. */
+/** The tree of `rev`, a commit or a tree: its id as git answered it. */
 const treeOf = async (objects: Objects, rev: string, budget: Budget.Budget) => {
   const o = await objects.read(rev, budget);
-  if (o.type === "tree") return rev;
+  if (o.type === "tree") return o.oid;
   const tree = /^tree ([0-9a-f]+)\n/.exec(o.data.toString("latin1"))?.[1];
   if (o.type !== "commit" || tree === undefined) throw new Error(`${rev} is no commit or tree`);
   return tree;
@@ -195,7 +225,8 @@ export const diff = async (
   budget: Budget.Budget,
   each: (c: Change) => void,
 ): Promise<void> => {
-  const oidBytes = from.length / 2;
+  // The width of an id in a tree, from the id git answered with.
+  let oidBytes = 0;
   // Each tree read once: a visit again counts as an entry, its bytes only the first time, so what
   // is kept is within the walk's bytes.
   const trees = new Map<string, Array<Entry>>();
@@ -210,8 +241,14 @@ export const diff = async (
     trees.set(oid, entries);
     return entries;
   };
-  const found = (path: Buffer, before: string, after: string) => {
+  // The directories walked into, outermost first: one stack, its names each kept once, and a path
+  // made only when one is found. Each step down is charged for the name it keeps.
+  const dirs: Array<Buffer> = [];
+  let held = 0;
+  const found = (name: Buffer, before: string, after: string) => {
     Budget.entry(budget);
+    if (held + name.length > PATH_MAX) throw new TooLong();
+    const path = Buffer.concat([...dirs, name]);
     Budget.read(budget, path.length);
     let text: string;
     try {
@@ -221,7 +258,7 @@ export const diff = async (
     }
     each({ path: text, from: before, to: after });
   };
-  const walk = async (a: string | undefined, b: string | undefined, prefix: Buffer) => {
+  const walk = async (a: string | undefined, b: string | undefined) => {
     const [as, bs] = [await read(a), await read(b)];
     let i = 0;
     let j = 0;
@@ -235,25 +272,43 @@ export const diff = async (
       if (two !== undefined) j++;
       if (one !== undefined && two !== undefined && one.mode === two.mode && one.oid === two.oid)
         continue;
-      const path = Buffer.concat([prefix, (one ?? two)?.name ?? Buffer.alloc(0)]);
+      const entry = (one ?? two) as Entry;
       // Both are trees, or neither: a tree's key ends in `/`, so it never meets a file's.
       const down = (e: Entry | undefined) => (e?.mode === TREE ? e.oid : undefined);
-      if (down(one) !== undefined || down(two) !== undefined)
-        await walk(down(one), down(two), Buffer.concat([path, SLASH]));
-      else found(path, one?.mode ?? NONE, two?.mode ?? NONE);
+      if (down(one) === undefined && down(two) === undefined) {
+        found(entry.name, one?.mode ?? NONE, two?.mode ?? NONE);
+        continue;
+      }
+      // Its name and `/`, as every path under it starts.
+      const dir = entry.key;
+      if (held + dir.length > PATH_MAX) throw new TooLong();
+      Budget.read(budget, dir.length);
+      dirs.push(dir);
+      held += dir.length;
+      try {
+        await walk(down(one), down(two));
+      } finally {
+        dirs.pop();
+        held -= dir.length;
+      }
     }
   };
   try {
-    await walk(
-      await treeOf(objects, from, budget),
-      await treeOf(objects, to, budget),
-      Buffer.alloc(0),
-    );
+    const [a, b] = [await treeOf(objects, from, budget), await treeOf(objects, to, budget)];
+    oidBytes = a.length / 2;
+    await walk(a, b);
   } catch (e) {
     if (e instanceof Budget.Spent) throw new Past(e);
     throw e;
   }
 };
+
+/** A path longer than `PATH_MAX` bytes, which no checkout could write. */
+export class TooLong extends Error {
+  constructor() {
+    super(`the job's result has a path longer than ${PATH_MAX} bytes`);
+  }
+}
 
 /** A path that is not UTF-8, which no check can name. */
 export class NotUtf8 extends Error {

@@ -1,0 +1,152 @@
+// What the runner is asked for a queue job on one PR: the Rust's `job_spec` for a rebase and for a
+// fix, as a runner's request. The runner reads the PR itself (its fork, its title and body), so
+// the request names only what the queue knows: the head the job is for, what it goes onto, the
+// task, and the repo's agent settings for that task.
+//
+// A queue job may take more than one request: a fix of a PR behind its trunk is a rebase onto the
+// trunk first, and a rebase that may merge and ran out of time is asked again as a merge. Each
+// request has a requester id of its own, the queue job's id with what it is (`requesterIdOf`), so a
+// replayed step asks for the same job and never starts a second.
+import { RepoConfig, type Spend } from "@mergeloop/core";
+import type { SandboxJob } from "@mergeloop/queue";
+import { Job } from "@mergeloop/sandbox";
+import * as Schema from "effect/Schema";
+
+/** Who asks: the queue. */
+export const REQUESTER_TAG = "queue";
+
+/** What a request is of its queue job. */
+export interface Variant {
+  /** A fix's rebase onto the trunk first: its PR was behind it. */
+  readonly beforeFix: boolean;
+  /** A rebase asked again as a merge: the first ran out of time. */
+  readonly merge: boolean;
+}
+
+export const FIRST: Variant = { beforeFix: false, merge: false };
+
+/** The requester id of `variant` of queue job `id`. A queue job's id holds no `~`. */
+export const requesterIdOf = (id: string, variant: Variant): string =>
+  `${id}${variant.beforeFix ? "~before-fix" : ""}${variant.merge ? "~merge" : ""}`;
+
+/** The queue job and variant a requester id names, or none for one this requester never made. */
+export const fromRequesterId = (
+  requesterId: string,
+): { readonly id: string; readonly variant: Variant } | undefined => {
+  const [id = "", ...rest] = requesterId.split("~");
+  const flags = new Set(rest);
+  const variant = { beforeFix: flags.delete("before-fix"), merge: flags.delete("merge") };
+  return id === "" ||
+    flags.size > 0 ||
+    rest.length !== Number(variant.beforeFix) + Number(variant.merge)
+    ? undefined
+    : { id, variant };
+};
+
+/** Where the requests are made: the repo, as the runner keys it, and the dashboard's address. */
+export interface Place {
+  readonly installationId: number;
+  readonly repoId: number;
+  /** The dashboard's public URL, for the settings page a failure links to. */
+  readonly publicUrl: string;
+}
+
+const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
+
+/** The repo's agent settings for `task`, as the Rust's `job_spec` reads them. */
+export const settingsOf = (
+  place: Place,
+  job: SandboxJob,
+  task: Spend.SpendTask,
+  fork: boolean,
+): Job.Settings => {
+  const settings = decodeSettings(job.settings);
+  const [provider, model] = RepoConfig.agentModel(settings.agent, task);
+  const owner = job.repo.split("/")[0] ?? "";
+  return {
+    provider,
+    model,
+    effort: settings.agent.effort,
+    verify: settings.verify,
+    // A fork PR's job gets no agent, and no page to add a key on.
+    settingsUrl: fork ? null : `${place.publicUrl.replace(/\/+$/, "")}/${owner}/settings`,
+  };
+};
+
+/** The single PR a job of adapter I is on. */
+export const layerOf = (job: SandboxJob) => {
+  const [only] = job.layers;
+  if (only === undefined || job.layers.length !== 1) throw new Error("a job on more than one PR");
+  return only;
+};
+
+const asked = (place: Place, job: SandboxJob, variant: Variant) => ({
+  requesterTag: REQUESTER_TAG,
+  installationId: place.installationId,
+  repoId: place.repoId,
+  requesterId: requesterIdOf(job.id, variant),
+  prNumber: layerOf(job).number,
+  publishMode: "move" as const,
+  trunk: job.trunk,
+  base: null,
+  upstream: null,
+});
+
+/**
+ * A rebase of the job's PR onto the trunk's head: the agent resolves a conflict unless the job
+ * leaves conflicts, and `mayMerge` lets it merge the trunk in where a replay would be long.
+ */
+export const rebaseRequest = (
+  place: Place,
+  job: SandboxJob,
+  variant: Variant,
+  mayMerge: boolean,
+): Job.Request => {
+  const pr = layerOf(job);
+  const resolve = variant.beforeFix || (job.task === "rebase" && job.conflicts === "resolve");
+  return {
+    ...asked(place, job, variant),
+    task: "rebase",
+    expectedHead: pr.headRefOid,
+    agent: resolve,
+    trunkSha: job.trunkSha,
+    update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
+    settings: settingsOf(place, job, "rebase", pr.isCrossRepository),
+  };
+};
+
+/** Room a fix's request leaves under the runner's bound on a request's text. */
+const SLACK = 1024;
+
+/**
+ * A fix of the job's failed checks on its head, which sits on its base. Each failure as the
+ * runner takes it: the first `FAILURES_MAX`, names and details cut to their bounds, and the
+ * details cut further, each to one length, halved until the request fits the runner's bound on
+ * its text. The Rust's spec carried them whole.
+ */
+export const fixRequest = (
+  place: Place,
+  job: Extract<SandboxJob, { readonly task: "fix" }>,
+): Job.Request => {
+  const failures = job.failures.slice(0, Job.FAILURES_MAX);
+  const build = (details: number): Job.Request => ({
+    ...asked(place, job, FIRST),
+    task: "fix",
+    expectedHead: job.head,
+    agent: true,
+    trunkSha: job.base,
+    update: "rebase",
+    settings: settingsOf(place, job, "fix", layerOf(job).isCrossRepository),
+    params: {
+      failures: failures.map((f) => ({
+        name: Job.cut(f.name, Job.CHECK_NAME_MAX),
+        details: Job.cut(f.details, details),
+      })),
+    },
+  });
+  for (let details = Job.DETAILS_MAX; ; details = Math.floor(details / 2)) {
+    const request = build(details);
+    if (details === 0 || Job.bytesOf(JSON.stringify(request)) <= Job.REQUEST_MAX_BYTES - SLACK)
+      return request;
+  }
+};

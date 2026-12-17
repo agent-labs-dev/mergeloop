@@ -21,6 +21,7 @@
     "@mergeloop/handlers": "workspace:*",
     "@mergeloop/mcp": "workspace:*",
     "@mergeloop/queue": "workspace:*",
+    "@mergeloop/review": "workspace:*",
     "@mergeloop/store": "workspace:*",
     "@mergeloop/vault": "workspace:*",
     "@mergeloop/webhooks": "workspace:*",

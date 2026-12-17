@@ -1,0 +1,105 @@
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import { type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
+import { GitHub, PullRequest } from "@mergeloop/github";
+import { Analytics, defaultSettings, Pending } from "@mergeloop/queue";
+import * as Store from "@mergeloop/store";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { reviewGate } from "../src/index.ts";
+
+const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+const NOW = 1_800_000_000_000;
+const pr = (n: number) => n as PrNumber;
+const baseStores = Layer.mergeAll(Store.layer, Store.QueueStore.layer, Analytics.off).pipe(
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+);
+
+const finding = Schema.decodeUnknownSync(Review.Judged)({
+  id: "f1",
+  kind: "security",
+  title: "t",
+  file: "a.rs",
+  line: 3,
+  confidence: 90,
+  lean: "fine",
+  finding: "f",
+  unsure: "u",
+  checked: ["c"],
+  would_clear: "w",
+  suggestion: "s",
+  evidence: { command: "cargo test", failed: true },
+  asked: false,
+  sent_back: true,
+  threaded: true,
+  bar: 60,
+});
+
+const layer1 = {
+  number: pr(1),
+  viewerDidAuthor: false,
+  details: { ...PullRequest.emptyPrDetails, latestOpinionatedReviews: [] },
+} as unknown as PullRequest.PullRequest;
+
+describe("F7-519-1 / F7-523-1: turning review off mid-step discards earlier ask's writes and approval", () => {
+  it.effect("discardsFirstAsksWritesAndPassWhenReviewDisablesInSameStep", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(pr(1), "h1", Option.some("d1"), Option.none(), NOW - 10_000);
+      const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
+      yield* store.finishReview(
+        c.id,
+        c.claim,
+        {
+          status: "changes",
+          error: Option.none(),
+          refused: false,
+          ranOut: Option.none(),
+          summary: "fix this",
+          findings: [finding],
+          asked: [],
+        },
+        NOW - 8_000,
+      );
+
+      let enabled = true;
+      const approved: Array<readonly [number, string]> = [];
+      const gh = Layer.succeed(GitHub, {
+        diffId: () => Effect.succeedNone,
+        commits: () => Effect.succeedNone,
+        unresolvedThreads: () => Effect.succeed(0),
+        dismissReviewsMarked: () => Effect.void,
+        approve: (_: RepoName, n: PrNumber, sha: string) =>
+          Effect.sync(() => void approved.push([n, sha])),
+      } as unknown as GitHub["Service"]);
+
+      const gate = yield* reviewGate({
+        repo: REPO,
+        sandbox: true,
+        settingsOf: () => Effect.succeed({ ...ReviewSettings.DEFAULT_SETTINGS, enabled }),
+        now: Effect.succeed(NOW),
+      });
+
+      const p = new Pending("k", NOW);
+      expect(
+        yield* gate
+          .hold(defaultSettings(), false, [[pr(1), "h1", 0]], "main", p.gate, [layer1])
+          .pipe(Effect.provide(gh)),
+      ).toEqual(Option.none());
+
+      enabled = false;
+      expect(
+        yield* gate
+          .hold(defaultSettings(), false, [[pr(1), "h1", 0]], "main", p.gate, [layer1])
+          .pipe(Effect.provide(gh)),
+      ).toEqual(Option.none());
+
+      yield* p.commit(Option.none()).pipe(Effect.provide(gh));
+      const latest = Option.getOrThrow(yield* store.latestReview(pr(1)));
+      expect(latest.status).toBe("changes");
+      expect(approved).toEqual([]);
+    }).pipe(Effect.provide(baseStores)),
+  );
+});

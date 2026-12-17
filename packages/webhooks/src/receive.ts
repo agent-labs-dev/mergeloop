@@ -12,7 +12,8 @@
 //
 // - The vault, or WebCrypto, fails: 500, nothing done.
 // - The door fails: 503. Its marks wait for the redelivery; the queue's full read covers them,
-//   but not `labeled` or `forkLabeled`, which only the redelivery brings.
+//   but not `labeled`, `forkLabeled`, `unlabeled` or `labelChanged`, which only the redelivery
+//   brings.
 // - The rereads fail: 503. The records wait for the redelivery, or the periodic scan.
 // - `BUDGET` ends first, wherever: 503. The work in flight is interrupted, and not waited for.
 // - The repository is unknown: nothing differs. The door takes any repository.

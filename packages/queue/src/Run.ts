@@ -93,8 +93,9 @@ export interface JobRun {
     readonly heads: ReadonlyArray<string>;
   };
   /**
-   * How many times the job asked again after GitHub refused its merge for a required check that
-   * read passed: `CHECK_REFUSALS` bounds them outright, whatever its heads do.
+   * How many times the job asked again after GitHub refused its merge while behind its own state
+   * (a required check that read passed, a base or head modified): `CHECK_REFUSALS` bounds them
+   * outright, whatever its heads do.
    */
   readonly checkRefusals?: number;
   /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */

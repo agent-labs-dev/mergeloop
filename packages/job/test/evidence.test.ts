@@ -1,7 +1,14 @@
 // A change's evidence: the files it may not write, as the Rust's `unsafe_file` finds them
 // (`unsafe.rust.jsonl`); what the review takes from its checkout; what running it on the head shows.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
@@ -77,6 +84,8 @@ describe("what the review takes of a change's evidence", () => {
 
   it("is nothing for a file it may not write, and says so; nothing for a finding not a change", async () => {
     await withReview(async (wt, head) => {
+      // A change in the file each names, which a patch would take.
+      writeFileSync(join(wt, "a.txt"), "changed by the agent\n");
       const [unsafe, fine, empty] = await Evidence.takePatches(head, wt, [
         finding({ evidence: { command: "true", files: [".github/x.yml"] } }),
         finding({ lean: "fine", evidence: { command: "true", files: ["a.txt"], output: "x" } }),
@@ -93,15 +102,24 @@ describe("what the review takes of a change's evidence", () => {
 
   it("is not taken past 16 MiB of patch, nor run, where the Rust takes it whole", async () => {
     await withReview(async (wt, head) => {
-      writeFileSync(join(wt, "big.txt"), `${"x".repeat(1023)}\n`.repeat(17 * 1024));
-      const [f] = await Evidence.takePatches(head, wt, [
-        finding({ evidence: { command: "true", files: ["big.txt"] } }),
+      writeFileSync(join(wt, "big.txt"), `${"x".repeat(1023)}\n`.repeat(16 * 1024 + 1));
+      const taken = await Evidence.takePatches(head, wt, [
+        finding({ evidence: { command: "touch ran.txt; exit 1", files: ["big.txt"] } }),
       ]);
-      expect(evidenceOf(f)).toMatchObject({
+      const refused = {
         patch: "",
-        files: [],
+        files: ["big.txt"],
+        failed: false,
         output: "MergeLoop does not run evidence whose patch is past 16 MiB.",
-      });
+      };
+      expect(evidenceOf(taken[0])).toMatchObject(refused);
+      const events: Array<string> = [];
+      const [ran] = await Evidence.checkEvidence(head, wt, taken, (k, m) =>
+        events.push(`${k} ${m}`),
+      );
+      expect(events).toEqual([]);
+      expect(evidenceOf(ran)).toMatchObject(refused);
+      expect(existsSync(join(wt, "ran.txt"))).toBe(false);
     });
   }, 60_000);
 });
@@ -115,7 +133,7 @@ describe("a change's evidence, run on the head", () => {
         finding({ id: "f2", evidence: { command: "true", files: [] } }),
         finding({
           id: "f3",
-          evidence: { command: "no-such-command-here || touch left.txt", files: [] },
+          evidence: { command: "touch left.txt; no-such-command-here", files: [] },
         }),
         finding({ id: "f4", lean: "fine", evidence: { command: "false", files: [] } }),
       ]);
@@ -126,10 +144,60 @@ describe("a change's evidence, run on the head", () => {
       expect(events).toEqual([
         "evidence f1: sh check.sh",
         "evidence f2: true",
-        "evidence f3: no-such-command-here || touch left.txt",
+        "evidence f3: touch left.txt; no-such-command-here",
       ]);
       expect(execFileSync("git", ["status", "--porcelain"], { cwd: wt }).toString()).toBe("");
       expect(execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt }).toString().trim()).toBe(head);
+    });
+  });
+
+  it("never ran when the shell could not find its command, and is not failed", async () => {
+    await withReview(async (wt, head) => {
+      const [f] = await Evidence.checkEvidence(
+        head,
+        wt,
+        [finding({ evidence: { command: "no-such-command-here", files: [] } })],
+        () => {},
+      );
+      expect(evidenceOf(f)?.failed).toBe(false);
+      expect(evidenceOf(f)?.output).toContain("not found");
+    });
+  });
+
+  it("timed out is not failed: a command that never ends may be stuck on the machine", async () => {
+    await withReview(async (wt, head) => {
+      const [f] = await Evidence.checkEvidence(
+        head,
+        wt,
+        [finding({ evidence: { command: "sleep 30", files: [] } })],
+        () => {},
+        300,
+      );
+      expect(evidenceOf(f)).toMatchObject({
+        failed: false,
+        output: "`sleep 30` timed out after 0.3s",
+      });
+    });
+  });
+
+  it("is not run for a file it may not write, nor with no command", async () => {
+    await withReview(async (wt, head) => {
+      const events: Array<string> = [];
+      const ran = await Evidence.checkEvidence(
+        head,
+        wt,
+        [
+          finding({
+            id: "f1",
+            evidence: { command: "touch ran1.txt; false", files: [".github/x"] },
+          }),
+          finding({ id: "f2", evidence: { command: " ", files: [] } }),
+        ],
+        (k, m) => events.push(`${k} ${m}`),
+      );
+      expect(events).toEqual([]);
+      expect(ran.map((f) => evidenceOf(f)?.failed)).toEqual([false, false]);
+      expect(existsSync(join(wt, "ran1.txt"))).toBe(false);
     });
   });
 

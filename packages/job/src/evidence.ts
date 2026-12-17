@@ -33,11 +33,16 @@ export const unsafeFile = (files: ReadonlyArray<string>): string | undefined =>
 
 const runs = (f: Review.Finding) => f.lean === "change";
 
-/** Whether the job runs a finding's evidence: only a change's, and none that writes a file it may not. */
+/**
+ * Whether the job runs a finding's evidence: only a change's, with a command, none that writes a
+ * file it may not, and none `takePatches` refused. It clears what the agent said the command
+ * printed, so an output it leaves is its refusal.
+ */
 export const runsEvidence = (f: Review.Finding): boolean =>
   Option.match(f.evidence, {
     onNone: () => false,
-    onSome: (e) => runs(f) && Str.trim(e.command) !== "" && unsafeFile(e.files) === undefined,
+    onSome: (e) =>
+      runs(f) && Str.trim(e.command) !== "" && unsafeFile(e.files) === undefined && e.output === "",
   });
 
 const withEvidence = (f: Review.Finding, e: Review.Evidence): Review.Finding => ({
@@ -80,7 +85,6 @@ export const takePatches = async (
       out.push(
         withEvidence(f, {
           ...e,
-          files: [],
           output: "MergeLoop does not run evidence whose patch is past 16 MiB.",
         }),
       );
@@ -98,6 +102,7 @@ export const checkEvidence = async (
   dir: string,
   findings: ReadonlyArray<Review.Finding>,
   event: (kind: string, message: string) => void,
+  timeoutMs = Command.VERIFY_TIMEOUT_MS,
 ): Promise<Array<Review.Finding>> => {
   const out: Array<Review.Finding> = [];
   for (const f of findings) {
@@ -116,7 +121,7 @@ export const checkEvidence = async (
       }
     }
     event("evidence", `${f.id}: ${e.command}`);
-    const ran = await Command.run(dir, e.command);
+    const ran = await Command.run(dir, e.command, timeoutMs);
     // A command that never ends may be stuck on the machine, not on the PR. One the shell could
     // not find or start never ran: the checkout lacks a tool, the PR is not to blame.
     out.push(

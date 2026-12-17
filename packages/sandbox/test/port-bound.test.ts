@@ -7,6 +7,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
+import { commitOf } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
 import { requestOf } from "./support/request.ts";
 
@@ -33,7 +34,8 @@ const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
     { _tag: "ReadBranch", attempt: 1, ref: "feat", read: 1 },
     (p) => ({ ...p, github: { ...p.github, branchSha: never } }),
   ],
-  [{ _tag: "Revoke", attempt: 1 }, (p) => ({ ...p, revoke: never })],
+  // Of an attempt with no live run: only then is the attempt's own revoke asked.
+  [{ _tag: "Revoke", attempt: 0 }, (p) => ({ ...p, revoke: never })],
   [{ _tag: "Deliver", attempt: 1, result, delivery: 1 }, (p) => ({ ...p, deliver: never })],
   [
     { _tag: "StopContainer", attempt: 1, run: 1, check: 1 } as O.Action,
@@ -59,7 +61,7 @@ describe("a port that never answers", () => {
       const wrong: Array<string> = [];
       for (const [c, silence] of COMMANDS) {
         const world = JR.world(silence(w.ports), w.storage);
-        const call = yield* Effect.forkChild(Effect.exit(world.run(c, job)));
+        const call = yield* Effect.forkChild(Effect.exit(world.run(c, job, commitOf(w.storage))));
         yield* TestClock.adjust(JR.PORT_MS - 1);
         if (call.pollUnsafe() !== undefined) wrong.push(`${c._tag}: over before PORT_MS`);
         yield* TestClock.adjust(1);

@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as C from "../../src/custody.ts";
 import * as JR from "../../src/JobRunner.ts";
 import * as JO from "../../src/JobRunnerObject.ts";
 import * as Rows from "../../src/JobRunnerRows.ts";
@@ -34,6 +35,11 @@ export interface World {
   readonly unknown: ReadonlyArray<string>;
   readonly calls: number;
   readonly log: ReadonlyArray<string>;
+  /**
+   * The port calls at whose start custody's rule did not hold: a token the live run does not hold
+   * in an open window, with no `Revoke` owed for it.
+   */
+  readonly broken: ReadonlyArray<string>;
   readonly branch: string;
 }
 
@@ -46,6 +52,7 @@ const WORLD: World = {
   unknown: [],
   calls: 0,
   log: [],
+  broken: [],
   branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
 };
 
@@ -181,9 +188,37 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
        * A port call: logged and counted; the object evicted at the world's `evictAt`; `answer`
        * read from the world when asked, then held while the port is held.
        */
+      /**
+       * Whether custody's rule holds in the rows as committed: every token the live run does not
+       * hold in an open window is owed a revoke.
+       */
+      const holds = db(
+        Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          Effect.gen(function* () {
+            const one = (key: string) =>
+              Effect.map(
+                sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`,
+                (rows) => (rows[0] === undefined ? undefined : JSON.parse(rows[0].value)),
+              );
+            const ledger = (yield* one("custody")) as C.Ledger | undefined;
+            if (ledger === undefined) return true;
+            const job = (yield* one("job")) as R.Job | undefined;
+            const owed = yield* sql<{ command: string }>`SELECT command FROM runner_owed`;
+            const revoking = owed.some((o) => JSON.parse(o.command)._tag === "Revoke");
+            return revoking || !C.owes(ledger, C.live(job), now());
+          }),
+        ),
+      );
+
       const port = <A>(name: string, line: string, answer: (w: World) => A) =>
         Effect.gen(function* () {
-          const w = yield* change((w) => ({ ...w, calls: w.calls + 1, log: [...w.log, line] }));
+          const kept = yield* holds;
+          const w = yield* change((w) => ({
+            ...w,
+            calls: w.calls + 1,
+            log: [...w.log, line],
+            broken: kept ? w.broken : [...w.broken, line],
+          }));
           if (w.evictAt === w.calls) {
             yield* save({ ...w, evictAt: null });
             // Written through before the eviction, which drops what is not.
@@ -255,6 +290,23 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             Effect.map(
               port("read", "read", (w) => w.branch),
               (sha) => JR.Did(sha),
+            ),
+        },
+        // Each token named for the port call that minted it, so the log says which were minted
+        // and which revoked.
+        credentials: {
+          mint: (credential) =>
+            Effect.map(
+              port("mint", `mint ${credential}`, (w) => w.calls),
+              (call) =>
+                JR.Did({ token: `fake-${credential}-${call}`, expiresAt: now() + 3_600_000 }),
+            ),
+          revoke: (token) =>
+            Effect.map(
+              port("revoke-token", `revoke-token ${token}`, (w) =>
+                w.unknown.includes("revoke-token"),
+              ),
+              (u) => (u ? JR.Unknown : JR.Did()),
             ),
         },
         revoke: (a) =>

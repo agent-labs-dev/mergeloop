@@ -9,6 +9,7 @@ import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
 import * as Slots from "../src/slots.ts";
+import { CREDENTIALS, custodyStore } from "./support/custody.ts";
 
 const KEY = "job-1";
 const request: J.Request = {
@@ -96,6 +97,7 @@ describe("confirm and reconcile do not free a lease while the runner can still s
               s.spec = undefined;
             }),
           spec: Effect.sync(() => s.spec),
+          ...custodyStore(),
           putSpec: (spec) =>
             Effect.sync(() => {
               s.spec = spec;
@@ -174,6 +176,7 @@ describe("confirm and reconcile do not free a lease while the runner can still s
             updateBranch: () => Effect.succeed(JR.Did()),
             branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
+          credentials: CREDENTIALS,
           revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,

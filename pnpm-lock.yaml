@@ -702,6 +702,9 @@ importers:
       '@mergeloop/core':
         specifier: workspace:*
         version: link:../core
+      '@mergeloop/gate':
+        specifier: workspace:*
+        version: link:../gate
       '@mergeloop/protocol':
         specifier: workspace:*
         version: link:../protocol

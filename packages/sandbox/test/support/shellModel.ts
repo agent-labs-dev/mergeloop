@@ -47,6 +47,7 @@ import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
 import * as SlotsObject from "../../src/SlotsObject.ts";
 import type * as Slots from "../../src/slots.ts";
+import { CREDENTIALS, custodyStore } from "./custody.ts";
 import { requestOf } from "./request.ts";
 import { crossing } from "./times.ts";
 import { wanted } from "./wanted.ts";
@@ -487,6 +488,7 @@ export const run = (seed: number) =>
             if (s().job === undefined) s().spec = undefined;
           }),
         spec: op(() => s().spec),
+        ...custodyStore(),
         putSpec: (spec) =>
           op(() => {
             s().spec = spec;
@@ -740,6 +742,7 @@ export const run = (seed: number) =>
             }, JR.Unknown),
           branchSha: () => call(() => JR.Did(x.branch), JR.Unknown),
         },
+        credentials: CREDENTIALS,
         revoke: () =>
           breaks("Revoke") ? Effect.succeed(JR.Unknown) : call(() => JR.Did(), JR.Unknown),
         deliver: () =>

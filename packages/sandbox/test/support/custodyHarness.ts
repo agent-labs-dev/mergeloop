@@ -1,0 +1,195 @@
+// The runner's object over storage in memory, with its custody, its owed commands and its alarm to
+// read, and credentials whose mints and revokes a test answers: for custody's tests.
+
+import type { Custody } from "@mergeloop/gate";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
+import type * as C from "../../src/custody.ts";
+import * as JR from "../../src/JobRunner.ts";
+import type * as J from "../../src/job.ts";
+import type * as M from "../../src/mailbox.ts";
+import type * as O from "../../src/RunnerObject.ts";
+import type * as R from "../../src/runner.ts";
+import { custodyStore } from "./custody.ts";
+
+export const PR: J.Pr = {
+  number: 5,
+  baseRepoId: 42,
+  baseFullName: "o/r",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+  headRepoId: 42,
+  headFullName: "o/r",
+  headRef: "feat",
+  maintainerCanModify: true,
+  title: "t",
+  body: "",
+};
+
+export interface Answers {
+  /** What a mint of `credential` answers; else a fake token, good for an hour. */
+  readonly mint?: (
+    credential: C.Credential,
+    n: number,
+  ) => Effect.Effect<JR.Answer<Custody.Token, undefined>> | undefined;
+  readonly revoke?: (token: string) => Effect.Effect<JR.Answer> | undefined;
+  /** Runs around every transaction, inside its lock. */
+  readonly around?: <A, E>(e: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+}
+
+export const harness = (answers: Answers = {}) => {
+  const s = {
+    job: undefined as R.Job | undefined,
+    owed: [] as Array<O.Owed>,
+    nextId: 1,
+    last: 0,
+    alarm: null as number | null,
+    box: undefined as M.Box | undefined,
+    spec: undefined as string | undefined,
+  };
+  const cs = custodyStore();
+  let inTransaction = false;
+  /** Every read of custody made outside a transaction. */
+  const outside: Array<string> = [];
+  const lock = Semaphore.makeUnsafe(1);
+  const op = <A>(f: () => A) => Effect.andThen(Effect.yieldNow, Effect.sync(f));
+  const storage: JR.Storage = {
+    job: op(() => s.job),
+    putJob: (job) =>
+      op(() => {
+        s.job = job;
+      }),
+    owed: op(() => [...s.owed]),
+    owe: (commands, at) =>
+      op(() => {
+        for (const command of commands) s.owed.push({ id: s.nextId++, command, at, tries: 0 });
+      }),
+    retry: (id, at) =>
+      op(() => {
+        s.owed = s.owed.map((o) => (o.id === id ? { ...o, at, tries: o.tries + 1 } : o));
+      }),
+    strike: (id) =>
+      op(() => {
+        s.owed = s.owed.filter((o) => o.id !== id);
+      }),
+    lastAttempt: op(() => s.last),
+    setLastAttempt: (n) =>
+      op(() => {
+        s.last = n;
+      }),
+    purge: (attempt) =>
+      op(() => {
+        if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
+        if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
+        if (s.job === undefined) s.spec = undefined;
+      }),
+    spec: op(() => s.spec),
+    putSpec: (spec) =>
+      op(() => {
+        s.spec = spec;
+      }),
+    forgetSpec: op(() => {
+      s.spec = undefined;
+    }),
+    box: op(() => s.box),
+    putBox: (box) =>
+      op(() => {
+        s.box = box;
+      }),
+    custody: Effect.suspend(() => {
+      if (!inTransaction) outside.push("custody");
+      return cs.custody;
+    }),
+    putCustody: cs.putCustody,
+    transaction: (e) =>
+      Semaphore.withPermit(
+        lock,
+        Effect.suspend(() => {
+          inTransaction = true;
+          const saved = { ...s, owed: [...s.owed] };
+          const body = answers.around === undefined ? e : answers.around(e);
+          return Effect.onExit(body, (exit) =>
+            Effect.sync(() => {
+              inTransaction = false;
+              if (exit._tag === "Failure") Object.assign(s, saved);
+            }),
+          );
+        }),
+      ),
+  };
+  const alarm: O.Alarm = {
+    get: op(() => s.alarm),
+    set: (at) =>
+      op(() => {
+        s.alarm = at;
+      }),
+    delete: op(() => {
+      s.alarm = null;
+    }),
+  };
+  const minted: Array<string> = [];
+  const revoked: Array<string> = [];
+  const started: Array<string> = [];
+  let n = 0;
+  const ports: JR.Ports = {
+    containers: {
+      start: (c) =>
+        Effect.sync(() => {
+          started.push(`${c.container} ${c.attempt}/${c.run}`);
+          return JR.Did();
+        }),
+      stop: () => Effect.succeed(JR.Did()),
+      status: () => Effect.succeed(JR.Did(false)),
+      destroy: () => Effect.succeed(JR.Did()),
+      destroyAttempt: () => Effect.succeed(JR.Did()),
+    },
+    slots: {
+      acquire: () => Effect.succeed(JR.Did()),
+      release: () => Effect.succeed(JR.Did()),
+    },
+    github: {
+      readPr: () => Effect.succeed(JR.Did(PR)),
+      updateBranch: () => Effect.succeed(JR.Did()),
+      branchSha: () => Effect.succeed(JR.Did(PR.headSha)),
+    },
+    credentials: {
+      mint: (credential) =>
+        Effect.suspend(() => {
+          const i = ++n;
+          const given = answers.mint?.(credential, i);
+          const minting =
+            given ??
+            Effect.map(Clock.currentTimeMillis, (now) =>
+              JR.Did({ token: `fake-${credential}-${i}`, expiresAt: now + 3_600_000 }),
+            );
+          return Effect.tap(minting, (a) =>
+            Effect.sync(() => {
+              if (a._tag === "Did") minted.push(a.value.token);
+            }),
+          );
+        }),
+      revoke: (token) =>
+        Effect.suspend(() => {
+          const given = answers.revoke?.(token) ?? Effect.succeed(JR.Did());
+          return Effect.tap(given, (a) =>
+            Effect.sync(() => {
+              if (a._tag === "Did") revoked.push(token);
+            }),
+          );
+        }),
+    },
+    revoke: () => Effect.succeed(JR.Did()),
+    deliver: () => Effect.succeed(JR.Did()),
+    specOf: (job) => `spec of ${job.attempt}`,
+    check: () => Effect.succeed({ _tag: "Output", output: "ok" }),
+    parts: { put: () => Effect.succeed({ sha256: "0".repeat(64) }), delete: () => Effect.void },
+  };
+  /** The Revoke commands owed. */
+  const revokesOwed = () => s.owed.filter((o) => o.command._tag === "Revoke");
+  return { s, storage, alarm, ports, minted, revoked, started, outside, revokesOwed };
+};
+
+/** Lets the fibers a test released run to their next wait. */
+export const settle = Effect.gen(function* () {
+  for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+});

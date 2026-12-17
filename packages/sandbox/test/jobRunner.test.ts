@@ -13,6 +13,7 @@ import type * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { CREDENTIALS, custodyStore } from "./support/custody.ts";
 import { requestOf } from "./support/request.ts";
 
 const request = (more: Partial<J.Request> = {}): J.Request =>
@@ -75,6 +76,7 @@ const memory = () => {
         if (s.job === undefined) s.spec = undefined;
       }),
     spec: op(() => s.spec),
+    ...custodyStore(),
     putSpec: (spec) =>
       op(() => {
         s.spec = spec;
@@ -164,6 +166,7 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
       updateBranch: (i) => note(`update ${i.ref} ${i.expectedOld}->${i.newSha}`, JR.Did()),
       branchSha: () => note("branchSha", JR.Unknown),
     },
+    credentials: CREDENTIALS,
     revoke: (attempt) => note(`revoke ${attempt}`, JR.Did()),
     deliver: (attempt, result) =>
       note(
@@ -242,6 +245,8 @@ describe("the runner's object, from outside", () => {
         "check result.json,review.json",
         "stop 1/1",
         "status 1/1",
+        // The revoke owed at the JobBox's report, then the one owed at the job's end.
+        "revoke 1",
         "revoke 1",
         "release 1",
         "deliver 1 out",
@@ -293,6 +298,8 @@ describe("the runner's object, from outside", () => {
         `start publisher 1/1 ${R.JOB_CEILING_MS}`,
         "stop 1/1",
         "status 1/1",
+        // The Publisher's report owes its read's revoke: before the branch moves.
+        "revoke 1",
         "update refs/heads/feat a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0->new0",
         "revoke 1",
         "release 1",

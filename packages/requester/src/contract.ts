@@ -78,8 +78,9 @@ export interface RunnerPort {
 }
 
 /**
- * What the requester answers a delivery: taken (acked, whatever it did with it), or not its own,
- * which it leaves untouched and unacked, as the runner's `deliver` reads a delivery not taken: it
- * tries again, so the job's own requester gets it.
+ * What the requester answers a delivery: taken (acked, whatever it did with it); not its own,
+ * which it leaves untouched and unacked, so the job's own requester gets it; or not yet, its
+ * meaning waiting on a request the runner is still accepting, left unacked to come again. The
+ * runner's `deliver` reads either of the last two as a delivery not taken, and tries again.
  */
-export type Taken = "taken" | "not ours";
+export type Taken = "taken" | "not ours" | "not yet";

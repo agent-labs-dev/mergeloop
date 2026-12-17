@@ -9,7 +9,14 @@ import { Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
-import { type Deps, JOB_WAIT_MS, make, noKey, type Spent } from "../src/adapter.ts";
+import {
+  DELIVERY_MARGIN_MS,
+  type Deps,
+  JOB_WAIT_MS,
+  make,
+  noKey,
+  type Spent,
+} from "../src/adapter.ts";
 import { FIRST, names, requesterIdOf } from "../src/request.ts";
 import { RETITLED } from "../src/result.ts";
 import { FakeRunner } from "./fakeRunner.ts";
@@ -36,6 +43,11 @@ const RID = requesterIdOf(ID, FIRST);
 const BEFORE_FIX = requesterIdOf(ID, { beforeFix: true, merge: false });
 const MERGE = requesterIdOf(ID, { beforeFix: false, merge: true });
 const RECHECK_COMMIT = "9".repeat(40);
+/** An earlier try's re-check commit. */
+const EARLIER = "8".repeat(40);
+
+/** What a commit on the branch is made of, past a re-check's own: its parents, tree, message. */
+type Made = { parents?: Array<string>; tree?: string; message?: string };
 
 /** The adapter over a fake runner, and what it did. */
 const world = (
@@ -43,7 +55,8 @@ const world = (
     behind?: ReadonlyArray<string>;
     keyed?: boolean;
     moveFails?: boolean;
-    messages?: ReadonlyArray<string>;
+    /** As the move is made, an earlier try's commit, or one like it, is on the branch already. */
+    movedFirst?: Made;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -53,8 +66,19 @@ const world = (
   const recorded: Array<[number, ReadonlyArray<JobEvent>, string]> = [];
   const spent: Array<Spent> = [];
   const titles: Array<string> = [];
-  const parents = new Map<string, string>();
-  const trees = new Map<string, string>();
+  /** The commits made here or put on the branch, by sha; any other is someone else's. */
+  const made = new Map<string, { parents: Array<string>; tree: string; message: string }>();
+  const commitOf = (sha: string) =>
+    made.get(sha) ?? { parents: ["0".repeat(40)], tree: `tree-of-${sha}`, message: "theirs" };
+  /** Puts a commit at `sha` on the branch: by default, a re-check's own on `HEAD`. */
+  const put = (sha: string, m: Made = {}) => {
+    made.set(sha, {
+      parents: m.parents ?? [HEAD],
+      tree: m.tree ?? `tree-of-${HEAD}`,
+      message: m.message ?? Trailers.RECHECK_MESSAGE,
+    });
+    branch = sha;
+  };
   let branch = HEAD;
   const deps: Deps = {
     place: PLACE,
@@ -71,33 +95,30 @@ const world = (
           mergeMethods: ["squash", "merge", "rebase"],
         } as never),
       branchSha: (_, name) => Effect.sync(() => (name === "main" ? TRUNK_SHA : branch)),
-      // A commit made here has its parent's tree; any other is a tree of its own.
-      commitTree: (_, sha) =>
-        Effect.sync(() => trees.get(sha) ?? `tree-of-${parents.get(sha) ?? sha}`),
-      // From `base` to `head`: one commit when `head`'s parent is `base`, else two.
-      commits: (_, base, head) =>
-        Effect.sync(() =>
-          Option.some(parents.get(head) === base ? [head] : ["0".repeat(40), head]),
-        ),
-      commitMessages: () => Effect.sync(() => o.messages ?? ["feat: x", Trailers.RECHECK_MESSAGE]),
+      commitTree: (_, sha) => Effect.sync(() => commitOf(sha).tree),
+      commit: (_, sha) => Effect.sync(() => commitOf(sha)),
     },
     gitData: {
       createCommit: (_, message, tree, ps) =>
         Effect.sync(() => {
           log.push(`commit ${message.split("\n")[0]} ${tree} ${ps.join(",")}`);
-          parents.set(RECHECK_COMMIT, ps[0] ?? "");
+          made.set(RECHECK_COMMIT, { parents: [...ps], tree, message });
           return RECHECK_COMMIT;
         }),
       forceUpdateBranch: (_, name, before, after) =>
-        o.moveFails === true
-          ? Effect.fail(new GitHubFailed({ reason: "refused" }))
-          : Effect.sync(() => {
-              log.push(`move ${name} ${before}->${after}`);
-              branch = after;
-            }),
+        Effect.suspend(() => {
+          if (o.movedFirst !== undefined) put(EARLIER, o.movedFirst);
+          // GitHub moves the branch only from the head the move expects.
+          if (o.moveFails === true || branch !== before)
+            return Effect.fail(new GitHubFailed({ reason: "refused" }));
+          log.push(`move ${name} ${before}->${after}`);
+          branch = after;
+          return Effect.void;
+        }),
       setTitle: (_, __, title) => Effect.sync(() => void titles.push(title)),
     },
     hasKey: () => Effect.succeed(o.keyed ?? true),
+    extended: (id, ms) => Effect.sync(() => void log.push(`extended ${id} ${ms}`)),
     job: (named) =>
       Effect.sync(() =>
         Option.fromNullishOr(
@@ -146,17 +167,26 @@ const world = (
       ),
     /** Another's commit, of a tree of its own, on the branch. */
     setBranch: (b: string) => (branch = b),
-    /** The branch moves to our own re-check commit, as a try before this one did. */
-    ownRecheck: (o: { parent?: string; tree?: string } = {}) => {
-      parents.set(RECHECK_COMMIT, o.parent ?? HEAD);
-      if (o.tree !== undefined) trees.set(RECHECK_COMMIT, o.tree);
-      branch = RECHECK_COMMIT;
-    },
+    /** The branch moves to a re-check's own commit, as a try before this one made, or one like it. */
+    ownRecheck: (m: Made = {}) => put(RECHECK_COMMIT, m),
   };
 };
 
 const run = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromise(e);
 const exitOf = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromiseExit(e);
+
+/** The reason of the `SandboxNotYet` a start failed with; fails the test on anything else. */
+const notYetOf = async (p: Promise<unknown>): Promise<string> => {
+  try {
+    await p;
+  } catch (e) {
+    const err = (e as { cause?: unknown }).cause ?? e;
+    const found = [err, e].find((x) => (x as { _tag?: string })?._tag === "SandboxNotYet");
+    if (found !== undefined) return (found as { reason: string }).reason;
+    throw e;
+  }
+  throw new Error("the start did not fail");
+};
 
 describe("a job's start", () => {
   it("of a rebase behind its trunk asks the runner for it, onto the trunk's head, and a replay attaches to it", async () => {
@@ -178,18 +208,43 @@ describe("a job's start", () => {
     expect(w.runner.request(RID)).toMatchObject({ trunkSha: TRUNK_SHA });
   });
 
-  it("the runner has not yet accepted: the queue starts it again, and attaches once it has", async () => {
+  it("the runner still taking it: not yet, asked again by the same id, attached once it went through", async () => {
     const w = world();
     w.runner.startsIn = "Accepting";
-    await w.open(rebaseJob());
+    expect(await notYetOf(w.open(rebaseJob()))).toBe("the sandbox is still taking the job");
     for (const state of ["Accepting", "Leased"] as const) {
-      w.runner.find(RID).state = state as never;
-      const exit = await exitOf(w.adapter.sandbox.start(rebaseJob()));
-      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
+      w.runner.find(RID).state = state;
+      // Its status says so, as after an eviction lost the start's answer: never a second start.
+      expect(await notYetOf(run(w.adapter.sandbox.start(rebaseJob())))).toBe(
+        "the sandbox is still taking the job",
+      );
     }
-    w.runner.find(RID).state = "Running:agent";
+    w.runner.goesThrough(RID);
     expect(await run(w.adapter.sandbox.start(rebaseJob()))).toBeUndefined();
     expect(w.runner.calls).toEqual([`start ${RID}`]);
+    expect(w.runner.began).toBe(1);
+  });
+
+  it("the runner still taking it rolls back: the start asked again begins the one job", async () => {
+    const w = world();
+    w.runner.startsIn = "Accepting";
+    await notYetOf(w.open(rebaseJob()));
+    w.runner.rollsBack(RID);
+    w.runner.startsIn = "Running:agent";
+    expect(await run(w.adapter.sandbox.start(rebaseJob()))).toBeUndefined();
+    expect(w.runner.calls).toEqual([`start ${RID}`, `start ${RID}`]);
+    // One job at a time: the first never was, the second runs.
+    expect(w.runner.began).toBe(2);
+    expect(w.runner.find(RID).state).toBe("Running:agent");
+  });
+
+  it("of a fix the runner is still taking: not yet, with its reason, whatever asked", async () => {
+    const w = world({ behind: [] });
+    w.runner.startsIn = "Accepting";
+    expect(await notYetOf(w.open(fixJob()))).toBe("the sandbox is still taking the job");
+    const behind = world({ behind: [`${BASE}..${HEAD}`] });
+    behind.runner.startsIn = "Accepting";
+    expect(await notYetOf(behind.open(fixJob()))).toBe("the sandbox is still taking the job");
   });
 
   it("of a fix whose workspace has no key for its agent fails it at once, as the Rust's", async () => {
@@ -252,12 +307,27 @@ describe("a job's start", () => {
     expect(w.log.filter((l) => l.startsWith("commit"))).toHaveLength(1);
   });
 
-  it("of a re-check whose move is refused, as an earlier try moved the branch, is that try's", async () => {
-    const w = world({ moveFails: true });
+  it("of a re-check started with the branch at an earlier try's commit is that try's", async () => {
+    const w = world();
     w.ownRecheck();
     expect(await w.open(recheckJob())).toEqual({
       kind: "event",
       event: { kind: "Fixed", head: RECHECK_COMMIT },
+    });
+    expect(w.log.filter((l) => l.startsWith("commit"))).toEqual([]);
+  });
+
+  it("of a re-check whose move is refused, an earlier try having moved the branch as it ran, is that try's", async () => {
+    const w = world({ movedFirst: {} });
+    expect(await w.open(recheckJob())).toEqual({
+      kind: "event",
+      event: { kind: "Fixed", head: EARLIER },
+    });
+    // The author's commit there instead, as the move is made: head moved.
+    const theirs = world({ movedFirst: { message: "wip" } });
+    expect(await theirs.open(recheckJob())).toEqual({
+      kind: "event",
+      event: { kind: "HeadMoved" },
     });
   });
 
@@ -265,15 +335,20 @@ describe("a job's start", () => {
     const w = world();
     w.setBranch("f".repeat(40));
     expect(await w.open(recheckJob())).toEqual({ kind: "event", event: { kind: "HeadMoved" } });
-    const theirs = [
-      { messages: ["feat: x", "empty"] },
+    const theirs: Array<Made> = [
+      // An empty commit of the author's, on the head.
+      { message: "re-run the checks" },
+      { message: `${Trailers.RECHECK_MESSAGE}\n` },
       { tree: "another tree" },
-      // Of the head's tree, but on a commit after the head: not the one commit a re-check makes.
-      { parent: "1".repeat(40), tree: `tree-of-${HEAD}` },
+      // An amend of the head with its tree: made on the head's parent, not on the head.
+      { parents: ["1".repeat(40)] },
+      // A merge of the head and another.
+      { parents: [HEAD, "1".repeat(40)] },
+      { parents: [] },
     ];
-    for (const o of theirs) {
-      const other = world({ messages: o.messages });
-      other.ownRecheck(o);
+    for (const m of theirs) {
+      const other = world();
+      other.ownRecheck(m);
       expect(await other.open(recheckJob())).toEqual({
         kind: "event",
         event: { kind: "HeadMoved" },
@@ -305,10 +380,11 @@ describe("a job's start", () => {
     expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
   });
 
-  it("is waited for longer than the runner may take over it, twice, as a rebase may be asked again as a merge", () => {
+  it("is waited for as long as the runner may take over one request, and its delivery", () => {
     const w = world();
     expect(w.adapter.sandbox.waitsMs).toBe(JOB_WAIT_MS);
-    expect(JOB_WAIT_MS).toBeGreaterThan(2 * Runner.JOB_CEILING_MS);
+    expect(JOB_WAIT_MS).toBe(Runner.JOB_CEILING_MS + DELIVERY_MARGIN_MS);
+    expect(DELIVERY_MARGIN_MS).toBeGreaterThan(0);
     expect(Runner.JOB_CEILING_MS).toBeGreaterThanOrEqual(
       Runner.BOOT_MS + Runner.RUN_MS + Runner.PUBLISH_MS + Runner.MOVE_MS,
     );
@@ -323,6 +399,7 @@ describe("a job's cancel", () => {
     expect(w.runner.calls.at(-1)).toBe(`cancel ${BEFORE_FIX}`);
     expect(w.runner.find(BEFORE_FIX).state).toBe("Stopping");
     await run(w.adapter.sandbox.cancel("R/main/9/9/9"));
+    await run(w.adapter.sandbox.cancel("not a queue job's id"));
   });
 });
 
@@ -373,6 +450,10 @@ describe("a delivered attempt", () => {
       { kind: "merging-base", message: "past 42 min: merging `main` in instead" },
     ]);
     expect(w.runner.request(MERGE)).toMatchObject({ update: "merge", trunkSha: TRUNK_SHA });
+    // A second runner job: the queue job gets as long again, before the merge is asked.
+    const extended = w.log.indexOf(`extended ${ID} ${JOB_WAIT_MS}`);
+    expect(extended).toBeGreaterThanOrEqual(0);
+    expect(extended).toBeLessThan(w.log.indexOf(`start ${MERGE}`));
     // The merge's own attempt is the job's result; each attempt's spend, under the one key.
     await run(w.adapter.delivered(w.runner.delivery(MERGE, output(), null, metered)));
     expect(w.finished).toEqual([
@@ -513,6 +594,64 @@ describe("a delivered attempt", () => {
     expect(w.runner.request(RID)).toMatchObject({ update: "rebase" });
     await run(w.adapter.delivered(w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([`start ${RID}`]);
+    expect(w.finished).toHaveLength(1);
+  });
+});
+
+describe("a delivery whose meaning waits on a merge the runner is still taking", () => {
+  /** A rebase that ran out of time, its merge asked of a runner still taking it. */
+  const timedOut = async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    w.runner.startsIn = "Accepting";
+    const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"));
+    return { w, d };
+  };
+  const acks = (w: ReturnType<typeof world>) => w.runner.calls.filter((c) => c.startsWith("ack"));
+
+  it("is left unacked while the merge is being taken, and then dropped once it went through", async () => {
+    const { w, d } = await timedOut();
+    expect(await run(w.adapter.delivered(d))).toBe("not yet");
+    for (const state of ["Accepting", "Leased"] as const) {
+      w.runner.find(MERGE).state = state;
+      // Brought again: still not known.
+      expect(await run(w.adapter.delivered(d))).toBe("not yet");
+    }
+    expect(acks(w)).toEqual([]);
+    w.runner.goesThrough(MERGE);
+    // The merge will deliver: this one is done with, and only now acked.
+    expect(await run(w.adapter.delivered(d))).toBe("taken");
+    expect(acks(w)).toEqual([`ack ${RID} 1`]);
+    expect(w.runner.began).toBe(2);
+    await run(w.adapter.delivered(w.runner.delivery(MERGE, output())));
+    expect(w.finished).toHaveLength(1);
+  });
+
+  it("that rolls back asks the merge again when it comes again, one job at a time", async () => {
+    const { w, d } = await timedOut();
+    expect(await run(w.adapter.delivered(d))).toBe("not yet");
+    w.runner.rollsBack(MERGE);
+    w.runner.startsIn = "Running:agent";
+    expect(await run(w.adapter.delivered(d))).toBe("taken");
+    expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([
+      `start ${RID}`,
+      `start ${MERGE}`,
+      `start ${MERGE}`,
+    ]);
+    // The first rebase, the merge that never was, and the merge that runs.
+    expect(w.runner.began).toBe(3);
+    expect(w.runner.find(MERGE).state).toBe("Running:agent");
+    await run(w.adapter.delivered(w.runner.delivery(MERGE, output())));
+    expect(w.finished).toHaveLength(1);
+  });
+
+  it("of an attempt of the same number with another digest is dropped", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, output());
+    expect(await run(w.adapter.delivered({ ...d, digest: "f".repeat(64) }))).toBe("taken");
+    expect(w.finished).toEqual([]);
+    expect(await run(w.adapter.delivered(d))).toBe("taken");
     expect(w.finished).toHaveLength(1);
   });
 });

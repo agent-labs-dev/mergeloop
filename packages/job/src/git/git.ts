@@ -9,7 +9,7 @@
 // with an `argument` failure before any git runs.
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { Str } from "@mergeloop/core";
 import {
   type Arg,
@@ -391,12 +391,16 @@ export const showFile = async (wt: string, rev: string, file: string) => {
 
 /**
  * What the worktree changed in `files` since `rev`, new files included, as a patch `apply` takes,
- * with no context lines. A file that is not there is left out; none there, no patch.
+ * with no context lines. A file that is not there is left out; none there, no patch. Where it is
+ * looked for is the Rust's `Path::join`: an absolute path is itself, which git then refuses as
+ * outside the repository. Differs from the Rust on purpose: a path with a NUL is refused, where the
+ * Rust finds no such file and leaves it out.
  */
 export const patchOf = async (wt: string, rev: string, files: ReadonlyArray<string>) => {
-  const there = files.filter((f) => existsSync(join(wt, f)));
+  const paths = files.map((f) => ({ f, arg: path(f) }));
+  const there = paths.filter(({ f }) => existsSync(isAbsolute(f) ? f : join(wt, f)));
   if (there.length === 0) return "";
-  const named = [...fixed("--"), ...there.map(path)];
+  const named = [...fixed("--"), ...there.map(({ arg }) => arg)];
   await git(wt, [...fixed("add", "-A"), ...named], LITERAL);
   return text(
     wt,

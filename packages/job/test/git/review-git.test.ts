@@ -1,7 +1,15 @@
-// What a review reads with git, where it differs from the Rust on purpose: a path from a reply is a
-// path, never a pattern; what git prints is bounded; a path with a NUL never reaches git.
+// What a review reads with git: where it differs from the Rust on purpose (a path from a reply is a
+// path, never a pattern; what git prints is bounded; a path with a NUL never reaches git), and the
+// rules the shared fixture's repository does not reach.
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
@@ -57,6 +65,70 @@ describe("the paths a review names", () => {
       await expect(Git.diffFile(wt, "origin/main", "HEAD", "a\0b")).rejects.toMatchObject({
         reason: "argument",
       });
+      // A patch's too, though no file has such a name, where the Rust leaves it out.
+      await expect(Git.patchOf(wt, "HEAD", ["a.txt", "a\0b"])).rejects.toMatchObject({
+        reason: "argument",
+      });
+    });
+  });
+
+  it("take a patch of a literal path only: `[x].txt`, not `x.txt` beside it", async () => {
+    await withReview(async (wt, git) => {
+      writeFileSync(join(wt, "[x].txt"), "bracket patched\n");
+      writeFileSync(join(wt, "x.txt"), "plain x patched\n");
+      // What the agent staged itself, which a pattern would take too.
+      writeFileSync(join(wt, "x.txt"), "plain x staged\n");
+      git("add", "x.txt");
+      writeFileSync(join(wt, "x.txt"), "plain x patched\n");
+      const patch = await Git.patchOf(wt, "HEAD", ["[x].txt"]);
+      expect(patch).toContain("+bracket patched");
+      expect(patch).not.toContain("plain x");
+      // Nothing but the file named is staged for it.
+      expect(git("diff", "--cached", "--name-only")).toBe("[x].txt\nx.txt\n");
+      expect(git("diff", "--cached", "x.txt")).toContain("+plain x staged");
+    });
+  });
+
+  it("look for an absolute path where it is, as the Rust's do, and git refuses it", async () => {
+    await withReview(async (wt) => {
+      const outside = join(wt, "..", "outside.txt");
+      writeFileSync(outside, "outside\n");
+      await expect(Git.patchOf(wt, "HEAD", [outside])).rejects.toMatchObject({ reason: "exit" });
+    });
+  });
+});
+
+describe("what a review takes and puts back", () => {
+  it("is a binary patch for a binary file, which applies to the same bytes", async () => {
+    await withReview(async (wt) => {
+      const bytes = Buffer.from([0, 1, 2, 255, 0, 10, 13]);
+      writeFileSync(join(wt, "blob.bin"), bytes);
+      const patch = await Git.patchOf(wt, "HEAD", ["blob.bin"]);
+      expect(patch).toContain("GIT binary patch");
+      await Git.resetTo(wt, "HEAD");
+      await Git.apply(wt, patch);
+      expect(readFileSync(join(wt, "blob.bin")).equals(bytes)).toBe(true);
+    });
+  });
+
+  it("is a tree reset to the head with ignored files gone too", async () => {
+    await withReview(async (wt) => {
+      writeFileSync(join(wt, ".git", "info", "exclude"), "*.out\n");
+      writeFileSync(join(wt, "build.out"), "left by a build\n");
+      writeFileSync(join(wt, "loose.txt"), "untracked\n");
+      await Git.resetTo(wt, "HEAD");
+      expect(existsSync(join(wt, "build.out"))).toBe(false);
+      expect(existsSync(join(wt, "loose.txt"))).toBe(false);
+    });
+  });
+
+  it("is a diff with no NUL: one past where git looks for binary is U+FFFD, as the Rust's", async () => {
+    await withReview(async (wt, git) => {
+      writeFileSync(join(wt, "a.txt"), `${"x".repeat(10_000)}\nend\0\n`);
+      git("commit", "-q", "-am", "late NUL");
+      const diff = await Git.diffFile(wt, "origin/main", "HEAD", "a.txt");
+      expect(diff).toContain("end\uFFFD");
+      expect(diff).not.toContain("\0");
     });
   });
 });

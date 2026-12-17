@@ -1,10 +1,10 @@
 // A review by one reviewer: `job.rs`'s `review`, `reviewed_by`, `merged`, `check_findings` and what
 // they call, for the depths that seat one reviewer in the job's own checkout. The agent reads the PR
 // and answers with its findings; the job backs them with what it saw itself (each finding's code,
-// each change's evidence run on the head) and writes `review.json`. It returns no code.
+// each change's evidence run on the head, a panel's votes on a change only the reviewer's word
+// shows: `panel.ts`) and writes `review.json`. It returns no code.
 //
-// Not yet here: the depth that seats three reviewers, and the panel of fresh agents that votes on a
-// change only the reviewer's word shows. A review that needs either fails with a reason that says
+// Not yet here: the depth that seats three reviewers. A review of it fails with a reason that says
 // so, rather than writing a review without what the Rust's would hold.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,6 +18,7 @@ import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import * as Evidence from "./evidence.ts";
 import * as Excerpts from "./excerpts.ts";
 import * as Git from "./git/git.ts";
+import { verifyFindings } from "./panel.ts";
 import * as Reply from "./reply.ts";
 import { reviewPrompt, scopeOf } from "./review.ts";
 import type { Verify } from "./verify.ts";
@@ -151,11 +152,10 @@ export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> =>
     depth: task.depth,
     verify: job.checks,
   });
-  const run = await agentOf(resolver)
-    .resolve(dir, prompt, transcript)
-    .catch((e: unknown) => {
-      throw new Error(`the agent failed: ${e instanceof Error ? e.message : String(e)}`);
-    });
+  const agent = agentOf(resolver);
+  const run = await agent.resolve(dir, prompt, transcript).catch((e: unknown) => {
+    throw new Error(`the agent failed: ${e instanceof Error ? e.message : String(e)}`);
+  });
   const parsed = Reply.parseReview(run.outcome, run.text);
   let found: ReviewOutput | undefined;
   let failed: Error | undefined;
@@ -186,13 +186,19 @@ export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> =>
   // `check_findings`: the code at each place, then each change's evidence run on the head.
   let findings = await Excerpts.withCode(dir, base, head, merged);
   findings = await Evidence.checkEvidence(head, dir, findings, event);
-  // `verify_findings`: what the reviewer wrote of votes counts for nothing.
-  findings = findings.map((f) => ({ ...f, verified: Option.none() }));
-  const wanted = findings.filter((f) => Review.wantsVotes(f, task.depth));
-  if (wanted.length > 0)
-    throw new Error(
-      `${wanted.map((f) => f.id).join(", ")} want a panel's votes, which are not part of this job program yet`,
-    );
+  findings = await verifyFindings(
+    {
+      bench: { dir, head },
+      base,
+      prTitle: spec.pr_title,
+      depth: task.depth,
+      agent,
+      resolver: spec.resolver,
+      transcripts: join(out, "transcripts"),
+      event,
+    },
+    findings,
+  );
   const output = Schema.encodeSync(ReviewOutput)({ summary: found.summary, findings });
   // As serde_json writes it, pretty.
   await writeFile(join(out, REVIEW_FILE), JSON.stringify(output, null, 2));

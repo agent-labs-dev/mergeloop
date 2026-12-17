@@ -781,5 +781,68 @@
       }
     },
     "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a security change goes to a panel of three fresh agents, whose votes decide",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  a=\"\"\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"A check stops it before the log.\\nVERDICT: does not hold\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"over its turns\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One hole.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"The token is logged\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"verified\\\": {\\\"needed\\\": 1, \\\"votes\\\": [{\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"the reviewer says so\\\"}]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
+  },
+  {
+    "name": "several findings' panels sit together, each verdict its own, the rest verified by none",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  case \"$2\" in\n  *\"It is cached\"*) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"A check stops it before the log.\\nVERDICT: does not hold\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  *) a=\"\"\n  esac\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\n  printf 'exit 1\\n' > check.sh\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Several.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Logged one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Cached one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is cached.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Logged two\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 6, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged again.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Cached two\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 31, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is cached again.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Off by one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 7, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It skips the last.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Fine as it is\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 8, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"It is safe.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Shown by a test\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 9, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It fails.\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"sh check.sh\\\", \\\"files\\\": [\\\"check.sh\\\"]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
+  },
+  {
+    "name": "a verifier that names no verdict abstains, with what it said",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  a=\"\"\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I cannot tell from the code.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One hole.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"The token is logged\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
   }
 ]

@@ -93,25 +93,4 @@ describe("a review the job program does not run yet", () => {
       reason: "a review of 3 reviewers is not part of this job program yet",
     });
   });
-
-  it("with a security change only a panel's votes could show fails, saying so", async () => {
-    const reply = JSON.stringify({
-      summary: "x",
-      findings: [
-        {
-          kind: "security",
-          title: "A hole",
-          file: "a.txt",
-          line: 5,
-          confidence: 90,
-          lean: "change",
-          finding: "f",
-        },
-      ],
-    });
-    expect(await outcomeOf({ depth: "standard" }, reply)).toEqual({
-      type: "failed",
-      reason: "f1 want a panel's votes, which are not part of this job program yet",
-    });
-  });
 });

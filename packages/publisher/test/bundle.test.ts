@@ -36,7 +36,13 @@ const bundleOf = (rev: string) => {
   return bundle;
 };
 /** A blob of `bytes` in the work repository. */
-const blob = (bytes: Buffer | string) => plain(work, ["hash-object", "-w", "--stdin"], bytes);
+const blob = (bytes: Buffer | string) => {
+  // A large blob goes through a file: a pipe of tens of MiB into git can stall.
+  if (bytes.length < 1024 * 1024) return plain(work, ["hash-object", "-w", "--stdin"], bytes);
+  const file = join(s.dir, "blob");
+  writeFileSync(file, bytes);
+  return plain(work, ["hash-object", "-w", file]);
+};
 /** A commit on the trunk whose tree is `entries`, each `mode type sha\tname`. */
 const commitOf = (entries: ReadonlyArray<string>) => {
   const tree = plain(work, ["mktree"], `${entries.join("\n")}\n`);
@@ -205,6 +211,31 @@ describe("a bundle the Publisher refuses", HEAVY, () => {
       new Bundle.Refused(
         `the job's result holds a blob of ${Bundle.BLOB_MAX + 1} bytes, over the ${Bundle.BLOB_MAX} limit`,
       ),
+    );
+  });
+
+  it("is a second import into one repository, after a first that was refused", async () => {
+    const big = blob(Buffer.alloc(Bundle.BLOB_MAX + 1));
+    bundleOf(commitOf([`100644 blob ${big}\tbig`]));
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(/over the .* limit/);
+    // The refused import's pack and ref stay: a second import would bound nothing of its own.
+    bundleOf(commitOf([`100644 blob ${blob("small\n")}\tsmall`]));
+    await expect(Bundle.importBundle(repo, bundle, 2)).rejects.toThrow(
+      new Bundle.Refused("the repository has had an import already"),
+    );
+  });
+
+  it("has a header that ends past its bound, refused though it ends", async () => {
+    const head = plain(work, ["rev-parse", "main"]);
+    // A prerequisite line long enough to end the header just past the bound.
+    // 64 KiB, written out: the bound as stated, whatever the constant says.
+    const filler = "x".repeat(64 * 1024);
+    writeFileSync(
+      bundle,
+      `# v2 git bundle\n-${head} ${filler}\n${head} refs/heads/result\n\nPACK\0\0\0\x02\0\0\0\0`,
+    );
+    await expect(Bundle.importBundle(repo, bundle, 1)).rejects.toThrow(
+      new Bundle.Refused("the job's result has no bundle header within 65536 bytes"),
     );
   });
 

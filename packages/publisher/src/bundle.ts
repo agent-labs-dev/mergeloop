@@ -10,6 +10,8 @@
 // - Every object the import wrote, reachable or not, is typed and sized from its header before any
 //   blob is read: at most `OBJECTS_MAX`, no blob over `BLOB_MAX` bytes, `TOTAL_MAX` bytes in all.
 //
+// A repository takes one import: a second, after one refused or not, is refused before it fetches.
+//
 // What the import wrote is the one pack it added. Git imports a bundle through `index-pack` alone,
 // never as loose objects, whatever the unpack limit; the import checks that too, refusing a fetch
 // that left a loose object or more than one pack. A thin pack is completed with the bases its deltas
@@ -32,6 +34,8 @@ export const BLOB_MAX = 50 * 1024 * 1024;
 export const TOTAL_MAX = 500 * 1024 * 1024;
 /** The longest the import's fetch may take: the Rust's fetch timeout. */
 export const FETCH_MS = 20 * 60_000;
+/** Made in the repository as its one import begins. */
+const IMPORTED = "mergeloop-imported";
 /** The most a bundle's header may take, its pack's header included. */
 export const HEADER_MAX = 64 * 1024;
 
@@ -102,6 +106,13 @@ export const importBundle = async (repo: Git.Repo, path: string, n: number): Pro
     throw new Refused(`the job's result is ${size} bytes, over the ${MAX_BUNDLE_BYTES} limit`);
   checkHeader(path);
   await Git.run(repo, ["bundle", "verify", "-q", path]);
+  // One import per repository, as each run has its own: what a refused import wrote stays, and a
+  // second import would find no pack of its own to bound.
+  try {
+    closeSync(openSync(join(repo.gitDir, IMPORTED), "wx"));
+  } catch {
+    throw new Refused("the repository has had an import already");
+  }
   const ref = resultRef(n);
   const before = store(repo);
   await Git.run(repo, ["fetch", "-q", "--no-tags", path, `+refs/heads/result:${ref}`], {

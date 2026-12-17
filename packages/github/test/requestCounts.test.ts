@@ -61,7 +61,8 @@ const github = (call: Call): Scripted => {
     );
   if (p.includes("/stacks/")) return ok('{"pull_requests":[]}');
   if (p.includes("/files?")) return ok("[]");
-  if (p.includes("/git/commits/")) return ok('{"tree":{"sha":"t"}}');
+  if (p.includes("/git/commits/"))
+    return ok('{"tree":{"sha":"t"},"parents":[{"sha":"p"}],"message":"m"}');
   if (p.includes("/pulls/")) {
     return ok('{"merged":true,"head":{"sha":"abc"},"merge_commit_sha":"m","body":"b"}');
   }
@@ -146,6 +147,7 @@ const TABLE: ReadonlyArray<
   ["mergedAs", (gh) => gh.mergedAs(repo(), 7, "h"), 1],
   ["mergeState", (gh) => gh.mergeState(repo(), 7), 1],
   ["commitTree", (gh) => gh.commitTree(repo(), "c"), 1],
+  ["commit", (gh) => gh.commit(repo(), "c"), 1],
   ["prBody", (gh) => gh.prBody(repo(), 7), 1],
   ["unresolvedThreads", (gh) => gh.unresolvedThreads(repo(), 7), 1],
   // The writes. Worst cases are in `GitHub.ts`.

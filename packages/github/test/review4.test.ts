@@ -290,6 +290,7 @@ describe("review 4", () => {
             (gh) => gh.mergeIntoBranch(repo(), "b", "h", "m"),
             (gh) => gh.openDraftPr(repo(), "h", "main", "t", "b"),
             (gh) => gh.commitTree(repo(), "c"),
+            (gh) => gh.commit(repo(), "c"),
             (gh) => gh.createLabel(repo(), { name: "mp", color: "c", description: "" }),
             (gh) => gh.addLabel(repo(), 7, "mp"),
             (gh) => gh.removeLabel(repo(), 7, "mp"),

@@ -46,6 +46,7 @@ const github = Layer.effect(
       mergedAs: (repo, number, head) => R.mergedAs(api, repo, number, head),
       mergeState: (repo, number) => R.mergeState(api, repo, number),
       commitTree: (repo, sha) => R.commitTree(api, repo, sha),
+      commit: (repo, sha) => R.commit(api, repo, sha),
       commitMessages: (repo, number) => R.commitMessages(api, repo, number),
       prBody: (repo, number) => R.prBody(api, repo, number),
       unresolvedThreads: (repo, number) => R.unresolvedThreads(api, repo, number),

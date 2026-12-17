@@ -600,6 +600,61 @@ describe("repo reads", () => {
     }),
   );
 
+  // Not in the Rust suite: a commit as Git has it, read by its sha.
+  it.effect("aCommitIsItsTreeItsParentsInOrderAndItsMessage", () =>
+    Effect.gen(function* () {
+      // As GitHub's Git Data API answers, trimmed of its links and signature.
+      const merge = JSON.stringify({
+        sha: "c3",
+        node_id: "C_kwDO",
+        author: { name: "a", email: "a@example.test", date: "2026-12-01T00:00:00Z" },
+        committer: { name: "a", email: "a@example.test", date: "2026-12-01T00:00:00Z" },
+        tree: { sha: "t3", url: "u" },
+        message: "Run the checks again\n\nThe agent found nothing to fix in the code.",
+        parents: [
+          { sha: "p1", url: "u", html_url: "h" },
+          { sha: "p2", url: "u", html_url: "h" },
+        ],
+        verification: { verified: false, reason: "unsigned" },
+      });
+      const root = '{"sha":"c0","tree":{"sha":"t0"},"message":"","parents":[]}';
+      const { effect, lines } = withGitHub(
+        [
+          [200, "", merge],
+          [200, "", root],
+          [200, "", '{"sha":"c4","tree":{"sha":"t4"},"parents":[{"sha":"p"}]}'],
+          [200, "", '{"sha":"c5","tree":{"sha":"t5"},"message":"m","parents":[{}]}'],
+          [404, "", '{"message":"Not Found"}'],
+        ],
+        (gh) =>
+          Effect.gen(function* () {
+            expect(yield* gh.commit(repo(), "c3")).toEqual({
+              tree: "t3",
+              parents: ["p1", "p2"],
+              message: "Run the checks again\n\nThe agent found nothing to fix in the code.",
+            });
+            expect(yield* gh.commit(repo(), "c0")).toEqual({
+              tree: "t0",
+              parents: [],
+              message: "",
+            });
+            // A commit GitHub answers without its message or a parent's sha is no answer.
+            expect((yield* Effect.flip(gh.commit(repo(), "c4")))._tag).toBe("GitHubFailed");
+            expect((yield* Effect.flip(gh.commit(repo(), "c5")))._tag).toBe("GitHubFailed");
+            expect((yield* Effect.flip(gh.commit(repo(), "c6")))._tag).toBe("GitHubNotFound");
+          }),
+      );
+      yield* effect;
+      expect(lines()).toEqual([
+        "GET /repos/o/r/git/commits/c3",
+        "GET /repos/o/r/git/commits/c0",
+        "GET /repos/o/r/git/commits/c4",
+        "GET /repos/o/r/git/commits/c5",
+        "GET /repos/o/r/git/commits/c6",
+      ]);
+    }),
+  );
+
   // Not in the Rust suite: the read cache's PR node, and one GitHub does not have.
   it.effect("aPrNodeIsGithubsJsonAndAMissingOneIsNotFound", () =>
     Effect.gen(function* () {

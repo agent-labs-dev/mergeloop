@@ -1,0 +1,270 @@
+// What the agent's review writes on a PR, against the fake: the Rust's tests of `fit_comment`,
+// `with_comments` and `review_lines` by name, and each write's requests and bodies.
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import type { HttpClient } from "effect/http";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
+import { Tokens } from "../src/auth/Tokens.ts";
+import {
+  COMMENT_CHARS,
+  fitComment,
+  Reviewing,
+  type ThreadComment,
+  withComments,
+} from "../src/Reviewing.ts";
+import { INSTALLATION_TOKEN, repo, type Scripted, scripted } from "./support/fake.ts";
+
+const ok: Scripted = [200, "", "{}"];
+const turnedDown: Scripted = [422, "", '{"message":"Unprocessable Entity"}'];
+
+const layerOver = (http: Layer.Layer<HttpClient.HttpClient>) =>
+  Reviewing.layer.pipe(
+    Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
+    Layer.provide(http),
+  );
+
+const withReviewing = <A, E>(
+  responses: ReadonlyArray<Scripted>,
+  f: (r: Reviewing["Service"]) => Effect.Effect<A, E>,
+) => {
+  const { http, calls } = scripted(responses);
+  return {
+    lines: () => calls.map((c) => `${c.method} ${c.path}`),
+    bodies: () => calls.map((c) => JSON.parse(c.body === "" ? "null" : c.body)),
+    effect: Effect.provide(Reviewing.use(f), layerOver(http)),
+  };
+};
+
+/** Runs `effect` to its end, letting the transport's retry waits pass. */
+const passingTime = <A, E>(effect: Effect.Effect<A, E>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(Effect.exit(effect));
+    for (let i = 0; i < 40; i++) {
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+      yield* TestClock.adjust("1 second");
+    }
+    return yield* Fiber.join(fiber);
+  });
+
+const line = (path: string, n: number, body: string): ThreadComment => ({
+  path,
+  line: Option.some(n),
+  body,
+});
+
+describe("a comment GitHub takes", () => {
+  it("aCommentTooLongForGithubLosesItsEnd", () => {
+    expect(fitComment("short")).toBe("short");
+    const fit = fitComment("é".repeat(COMMENT_CHARS + 10));
+    expect([...fit].length).toBe(COMMENT_CHARS);
+    expect(fit.endsWith("too long for GitHub)")).toBe(true);
+    // Counted as Rust's chars: one outside the Basic Multilingual Plane is one.
+    expect(fitComment("🦀".repeat(COMMENT_CHARS))).toBe("🦀".repeat(COMMENT_CHARS));
+    expect([...fitComment("🦀".repeat(COMMENT_CHARS + 1))].length).toBe(COMMENT_CHARS);
+  });
+
+  it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {
+    const patch = (c: string) => `\`\`\`diff\n${c.repeat(35_000)}\n\`\`\``;
+    const all = withComments("**MergeLoop's review**", [
+      line("a.rs", 1, patch("a")),
+      line("b.rs", 1, patch("b")),
+    ]);
+    expect([...all].length).toBeLessThanOrEqual(COMMENT_CHARS);
+    expect(all).toContain(patch("a"));
+    expect(all).not.toContain("b".repeat(100));
+    expect(all).toContain("**`b.rs:1`**\nToo long to show here");
+    // A comment on a whole file names the file alone; the body is trimmed first.
+    expect(withComments("  body \n", [{ path: "c.rs", line: Option.none(), body: "whole" }])).toBe(
+      "body\n\n**`c.rs`**\nwhole",
+    );
+  });
+});
+
+describe("a review of a head", () => {
+  it.effect("aLineGithubTurnsDownGoesInTheBodyOfARequestForChanges", () =>
+    Effect.gen(function* () {
+      const { effect, bodies } = withReviewing([turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", [
+          line("a.rs", 9, "the finding"),
+        ]),
+      );
+      yield* effect;
+      const [first, second] = bodies();
+      expect(first).toEqual({
+        commit_id: "abc",
+        event: "REQUEST_CHANGES",
+        body: "body",
+        comments: [{ path: "a.rs", line: 9, side: "RIGHT", body: "the finding" }],
+      });
+      expect(second).toMatchObject({ event: "REQUEST_CHANGES", comments: [] });
+      expect(second.body).toContain("the finding");
+    }),
+  );
+
+  it.effect("aRequestForChangesGithubTurnsDownGoesAsAComment", () =>
+    Effect.gen(function* () {
+      const { effect, bodies, lines } = withReviewing([turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", []),
+      );
+      yield* effect;
+      expect(bodies().map((b) => b.event)).toEqual(["REQUEST_CHANGES", "COMMENT"]);
+      expect(lines()).toEqual([
+        "POST /repos/o/r/pulls/7/reviews",
+        "POST /repos/o/r/pulls/7/reviews",
+      ]);
+    }),
+  );
+
+  it.effect("tries each way in the Rust's order, and fails once GitHub turns down the last", () =>
+    Effect.gen(function* () {
+      const comments = [
+        line("a.rs", 9, "on a line"),
+        { path: "b.rs", line: Option.none(), body: "on a file" },
+      ];
+      const { effect, bodies } = withReviewing(
+        [turnedDown, turnedDown, turnedDown, turnedDown],
+        (r) => Effect.flip(r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", comments)),
+      );
+      expect((yield* effect)._tag).toBe("GitHubFailed");
+      const tries = bodies();
+      expect(tries.map((b) => [b.event, b.comments.length])).toEqual([
+        ["REQUEST_CHANGES", 2],
+        ["REQUEST_CHANGES", 0],
+        ["COMMENT", 2],
+        ["COMMENT", 0],
+      ]);
+      expect(tries[0].comments[1]).toEqual({
+        path: "b.rs",
+        subject_type: "file",
+        body: "on a file",
+      });
+      expect(tries[3].body).toBe(withComments("body", comments));
+    }),
+  );
+
+  it.effect("as a comment has no other way; any answer but a 422 fails it at once", () =>
+    Effect.gen(function* () {
+      const comment = withReviewing([turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")]),
+      );
+      yield* comment.effect;
+      expect(comment.bodies().map((b) => [b.event, b.comments.length])).toEqual([
+        ["COMMENT", 1],
+        ["COMMENT", 0],
+      ]);
+      const refused = withReviewing([[403, "", '{"message":"Forbidden"}']], (r) =>
+        Effect.flip(r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", [])),
+      );
+      expect((yield* refused.effect)._tag).toBe("GitHubFailed");
+      expect(refused.lines()).toHaveLength(1);
+      // Sent once: a review GitHub may have taken is never posted twice.
+      const down = withReviewing([[502, "", "{}"]], (r) =>
+        Effect.flip(r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [])),
+      );
+      expect(yield* down.effect).toMatchObject({ reason: expect.stringContaining("sent once") });
+      expect(down.lines()).toHaveLength(1);
+    }),
+  );
+});
+
+describe("a reply, a thread's state, reviewers and a comment", () => {
+  it.effect("reply in a thread, fitted, sent once", () =>
+    Effect.gen(function* () {
+      const { effect, lines, bodies } = withReviewing([ok], (r) =>
+        r.replyInThread(repo(), 7, 11, "é".repeat(COMMENT_CHARS + 1)),
+      );
+      yield* effect;
+      expect(lines()).toEqual(["POST /repos/o/r/pulls/7/comments/11/replies"]);
+      expect([...bodies()[0].body].length).toBe(COMMENT_CHARS);
+    }),
+  );
+
+  it.effect("resolve a thread, or open it again, by its id", () =>
+    Effect.gen(function* () {
+      const answer: Scripted = [200, "", '{"data":{"x":{"thread":{"id":"T1"}}}}'];
+      const { effect, bodies } = withReviewing([answer, answer], (r) =>
+        Effect.andThen(r.resolveThread("T1", true), r.resolveThread("T1", false)),
+      );
+      yield* effect;
+      const [resolve, unresolve] = bodies();
+      expect(resolve.query).toContain("resolveReviewThread(input: { threadId: $id })");
+      expect(unresolve.query).toContain("unresolveReviewThread(input: { threadId: $id })");
+      expect([resolve.variables, unresolve.variables]).toEqual([{ id: "T1" }, { id: "T1" }]);
+    }),
+  );
+
+  it.effect("ask for reviewers: users and teams apart, nothing asked for none", () =>
+    Effect.gen(function* () {
+      const { effect, lines, bodies } = withReviewing([[201, "", "{}"]], (r) =>
+        Effect.andThen(
+          r.requestReviewers(repo(), 7, []),
+          r.requestReviewers(repo(), 7, ["alice", "acme/platform", "bob"]),
+        ),
+      );
+      yield* effect;
+      expect(lines()).toEqual(["POST /repos/o/r/pulls/7/requested_reviewers"]);
+      expect(bodies()).toEqual([{ reviewers: ["alice", "bob"], team_reviewers: ["platform"] }]);
+    }),
+  );
+
+  it.effect("comment on the PR as the App", () =>
+    Effect.gen(function* () {
+      const { effect, lines, bodies } = withReviewing([[201, "", "{}"]], (r) =>
+        r.comment(repo(), 7, "hello"),
+      );
+      yield* effect;
+      expect(lines()).toEqual(["POST /repos/o/r/issues/7/comments"]);
+      expect(bodies()).toEqual([{ body: "hello" }]);
+    }),
+  );
+
+  it.effect(
+    "ask for reviewers again after a 502: it sets who is asked, as the Rust retries it",
+    () =>
+      Effect.gen(function* () {
+        const { effect, lines } = withReviewing(
+          [
+            [502, "", "{}"],
+            [201, "", "{}"],
+          ],
+          (r) => r.requestReviewers(repo(), 7, ["alice"]),
+        );
+        expect((yield* passingTime(effect))._tag).toBe("Success");
+        expect(lines()).toEqual([
+          "POST /repos/o/r/pulls/7/requested_reviewers",
+          "POST /repos/o/r/pulls/7/requested_reviewers",
+        ]);
+      }),
+  );
+
+  it.effect("a reply and a comment are sent once: a 502 fails them, never posting twice", () =>
+    Effect.gen(function* () {
+      const reply = withReviewing([[502, "", "{}"]], (r) => r.replyInThread(repo(), 7, 11, "x"));
+      expect((yield* passingTime(reply.effect))._tag).toBe("Failure");
+      expect(reply.lines()).toHaveLength(1);
+      const comment = withReviewing([[502, "", "{}"]], (r) => r.comment(repo(), 7, "x"));
+      expect((yield* passingTime(comment.effect))._tag).toBe("Failure");
+      expect(comment.lines()).toHaveLength(1);
+    }),
+  );
+});
+
+describe("an approval of a head", () => {
+  it.effect("GitHub turns down goes as a comment, as a request for changes does", () =>
+    Effect.gen(function* () {
+      const { effect, bodies } = withReviewing([turnedDown, turnedDown, turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "APPROVE", "body", [line("a.rs", 1, "x")]),
+      );
+      yield* effect;
+      expect(bodies().map((b) => [b.event, b.comments.length])).toEqual([
+        ["APPROVE", 1],
+        ["APPROVE", 0],
+        ["COMMENT", 1],
+        ["COMMENT", 0],
+      ]);
+    }),
+  );
+});

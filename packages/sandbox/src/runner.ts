@@ -75,7 +75,12 @@ export type Failure =
   | "Conflict"
   | "Rejected"
   /** The job's files failed the checks at done. */
-  | "Invalid";
+  | "Invalid"
+  /**
+   * The job's program reported an outcome other than done: its reason. What it reported is
+   * delivered beside the result (`delivered.ts`).
+   */
+  | "Unfinished";
 export type Result =
   | { readonly _tag: "Output"; readonly output: string }
   | {

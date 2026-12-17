@@ -1,0 +1,104 @@
+// What the runner hands its requester once an attempt has ended, until it is acked: who the job is,
+// the attempt and the request it ran, how the runner ended it, and what the job's own program
+// reported, as checked at done.
+//
+// The program's report is its `result.json` as the protocol has it (`JobResult`), never a copy in
+// another shape, so what the requester reads is what the job program wrote. It is bounded by the
+// file's own budget at done (`FILE_MAX`, 1 MiB) and the checks there: at most 500 events, each
+// message within 8 KiB, no NUL.
+//
+// `unavailable` is the program's word that the provider would not run the agent. It stands only as
+// the refund rule allows: a provider refused at least once and no model ever answered, by the
+// proxy's record of the whole job. Otherwise the requester is told `failed`, with the same reason.
+import type { JobOutcome, JobResult } from "@mergeloop/protocol";
+import type * as J from "./job.ts";
+import type * as Mailbox from "./mailbox.ts";
+import type * as R from "./runner.ts";
+
+/** Who a job is: the parts of its request the runner's key is made of. */
+export type Who = Pick<J.Request, "requesterTag" | "installationId" | "repoId" | "requesterId">;
+
+export const whoOf = (r: J.Request): Who => ({
+  requesterTag: r.requesterTag,
+  installationId: r.installationId,
+  repoId: r.repoId,
+  requesterId: r.requesterId,
+});
+
+/** What the proxy's record says of the job's model calls, as the refund rule reads it. */
+export interface Answered {
+  readonly refusals: number;
+  readonly responses: number;
+}
+
+/** What one attempt's delivery carries. */
+export interface Delivered {
+  readonly who: Who;
+  readonly attempt: number;
+  /** The request this attempt ran, as the runner holds it, and its digest. */
+  readonly request: J.Request;
+  readonly digest: string;
+  /** How the runner ended the attempt. */
+  readonly ending: R.Result;
+  /**
+   * What the job's program reported, checked at done, its outcome as the refund rule allows it.
+   * None when no program reported: a clean rebase the Publisher did alone, or one that never ran.
+   */
+  readonly ran: JobResult | null;
+}
+
+/** The done check's answer, as the job program's `Handed.check` gives it. */
+export type Checked =
+  | { readonly _tag: "Accepted"; readonly result: JobResult }
+  | { readonly _tag: "Invalid"; readonly reason: string };
+
+/**
+ * How the machine takes a JobBox's files at done: refused, the checks' reason; an outcome other than
+ * done, `Unfinished` with its reason; done, the parts it handed back as its output (their SHA-256,
+ * in the order uploaded), for the Publisher or the requester to read.
+ */
+export const endingOf = (checked: Checked, parts: ReadonlyArray<Mailbox.Part>): R.Result => {
+  if (checked._tag === "Invalid")
+    return { _tag: "Failure", failure: "Invalid", reason: checked.reason };
+  const o = checked.result.outcome;
+  if (o.type !== "done") return { _tag: "Failure", failure: "Unfinished", reason: o.reason };
+  return {
+    _tag: "Output",
+    output: parts
+      .toSorted((a, b) => a.seq - b.seq)
+      .map((p) => p.sha256)
+      .join(","),
+  };
+};
+
+/**
+ * The outcome as the requester is told it: `unavailable` only when a provider refused and no model
+ * ever answered, by the proxy's record of the whole job; else `failed`, with the same reason. A job
+ * granted no model (`answered` none) is never unavailable.
+ */
+export const allowed = (outcome: JobOutcome, answered: Answered | null): JobOutcome =>
+  outcome.type === "unavailable" &&
+  !(answered !== null && answered.refusals > 0 && answered.responses === 0)
+    ? { type: "failed", reason: outcome.reason }
+    : outcome;
+
+/** The program's report as delivered: its outcome as the refund rule allows. */
+export const ranOf = (result: JobResult, answered: Answered | null): JobResult => ({
+  ...result,
+  outcome: allowed(result.outcome, answered),
+});
+
+/** The delivery of `job`'s attempt, ended as `ending`, with what its program reported. */
+export const deliveredOf = (
+  job: R.Job,
+  ending: R.Result,
+  ran: JobResult | null,
+  answered: Answered | null,
+): Delivered => ({
+  who: whoOf(job.request),
+  attempt: job.attempt,
+  request: job.request,
+  digest: job.digest,
+  ending,
+  ran: ran === null ? null : ranOf(ran, answered),
+});

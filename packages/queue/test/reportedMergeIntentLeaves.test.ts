@@ -67,6 +67,9 @@ it.effect("finishMarksClearsMergeIntentOfRemovedEntry", () => {
       );
       yield* TestClock.setTime(60_000);
       yield* run.tryTick();
+      // Changed: a resume that screened leaves the unit to the next tick's sync, which drops it.
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* run.tryTick();
       expect(acted).toBe(true);
       yield* TestClock.adjust(Duration.minutes(1));
       yield* run.tryTick();

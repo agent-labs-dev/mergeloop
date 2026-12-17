@@ -73,6 +73,15 @@ const isTrigger = (
 /** How soon a failed entry point's wakeup runs again. */
 const WAKE_RETRY = 15_000;
 
+/**
+ * Several failures of one alarm, as one: the first the queue could not record, if any, else the
+ * first. The alarm counts as having run only if every failure in it was recorded, so no fold of
+ * them may hide an unrecorded one behind another (`runDue` over its wakeups, a tick over its
+ * trunks and its delivery).
+ */
+export const oneFailure = (failures: ReadonlyArray<StepFailed>): StepFailed | undefined =>
+  failures.find((f) => !f.recorded) ?? failures[0];
+
 /** What a step ran for, and what it did. */
 export interface StepReport {
   readonly key: string;
@@ -82,11 +91,14 @@ export interface StepReport {
 /**
  * A step failed: its writes were not committed, or a part of a tick failed. `key` is the wakeup
  * it ran for, `${TICK}:<part>` for a part of a tick, or `""` when it failed before a wakeup was
- * picked: reading the store, or delivering.
+ * picked: reading the store, or delivering. `recorded` is whether the queue committed what follows
+ * the failure (the wakeup set again, a lane's failure counted, a rate limit kept): a step whose
+ * read or commit itself failed names its wakeup, and recorded nothing.
  */
 export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
+  recorded: Schema.Boolean,
 }) {
   /** The failure itself, as the step raised it. */
   get failure(): LoopError | GitHubError | SandboxError | StoreError {
@@ -187,7 +199,9 @@ export class Queue extends Context.Service<
           Effect.provideContext(self, context);
 
         const rateLimitedUntil = metaNumber(META.rateLimitUntil);
-        const failure = (key: string) => (error: unknown) => new StepFailed({ key, error });
+        // A read or a commit of the step's that failed: nothing of the failure was recorded.
+        const failure = (key: string) => (error: unknown) =>
+          new StepFailed({ key, error, recorded: false });
 
         /** Makes the writes that are due within `budget`, and arms the outbox for the rest. */
         const delivered = (budget: Budget) =>
@@ -231,11 +245,18 @@ export class Queue extends Context.Service<
               const ran = yield* Effect.result(tickStep(repo, consumed, seq, now));
               if (Result.isSuccess(ran)) {
                 // A trunk's limit committed with the tick: nothing is delivered under it.
-                yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
-                const first = ran.success[0];
-                if (first !== undefined) {
-                  return yield* new StepFailed({ key: `${due.key}:${first[0]}`, error: first[1] });
-                }
+                const delivery = yield* Effect.result(
+                  delivered(budget).pipe(Effect.mapError(failure(due.key))),
+                );
+                // Each trunk's failure committed with the tick; the delivery after it did not.
+                const folded = oneFailure([
+                  ...ran.success.map(
+                    ([trunk, error]) =>
+                      new StepFailed({ key: `${due.key}:${trunk}`, error, recorded: true }),
+                  ),
+                  ...(Result.isFailure(delivery) ? [delivery.failure] : []),
+                ]);
+                if (folded !== undefined) return yield* folded;
                 return Option.some<StepReport>({ key: due.key, result: "idle" });
               }
               const failed = new Pending(`${due.key}@${seq}`, now);
@@ -250,7 +271,7 @@ export class Queue extends Context.Service<
                 failed.arm(TICK, now + Duration.toMillis((yield* QueueConfig).poll));
                 yield* failed.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
               }
-              return yield* new StepFailed({ key: due.key, error: ran.failure });
+              return yield* new StepFailed({ key: due.key, error: ran.failure, recorded: true });
             }
 
             const p = new Pending(`${due.key}@${seq}`, now);
@@ -282,7 +303,7 @@ export class Queue extends Context.Service<
               // The wakeup stays due, for when the limit lifts, which commits with the failure.
               failed.limitUntil(Math.max(now, DateTime.toEpochMillis(error.until)));
               yield* failed.commit(Option.none()).pipe(Effect.mapError(failure(due.key)));
-              return yield* new StepFailed({ key: due.key, error });
+              return yield* new StepFailed({ key: due.key, error, recorded: true });
             }
             let stands = true;
             if (Option.isSome(lane)) {
@@ -294,7 +315,7 @@ export class Queue extends Context.Service<
             }
             yield* failed.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
             if (!stands) return Option.some<StepReport>({ key: due.key, result: "continue" });
-            return yield* new StepFailed({ key: due.key, error });
+            return yield* new StepFailed({ key: due.key, error, recorded: true });
           });
 
         const writeBudget = () => ({ left: Context.get(context, QueueConfig).writeBudget });
@@ -310,16 +331,17 @@ export class Queue extends Context.Service<
             // One budget of writes for the whole alarm, however many steps deliver.
             const budget = writeBudget();
             // A step that failed does not end the alarm: its wakeup is held back for the rest of
-            // it, and the alarm fails at its end with the first failure. A failure before any
-            // wakeup is picked ends it: the next step would meet it again.
+            // it, and the alarm fails at its end. A failure before any wakeup is picked ends it:
+            // the next step would meet it again. Every failure is kept: the alarm's is recorded
+            // only if all were, so one the queue could not record is never hidden by another.
             const failed: Array<string> = [];
-            let first: StepFailed | undefined;
+            const failures: Array<StepFailed> = [];
             let ran = 0;
             while (ran < config.stepBudget && calls - start < config.callBudget) {
               ran += 1;
               const report = yield* Effect.result(serialStep(failed, budget));
               if (Result.isFailure(report)) {
-                first ??= report.failure;
+                failures.push(report.failure);
                 const key = report.failure.key;
                 if (key === "") break;
                 failed.push(key.startsWith(`${TICK}:`) ? TICK : key);
@@ -328,7 +350,8 @@ export class Queue extends Context.Service<
               if (Option.isNone(report.success)) break;
               reports.push(report.success.value);
             }
-            if (first !== undefined) return yield* first;
+            const answer = oneFailure(failures);
+            if (answer !== undefined) return yield* answer;
             return reports;
           }),
           nextAlarm: Effect.gen(function* () {

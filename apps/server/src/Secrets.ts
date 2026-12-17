@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
+import { QUEUE_SWITCH } from "./Hosted.ts";
 import { PUBLIC_URL, publicUrlForStack } from "./PublicUrl.ts";
 
 export { SECRET_KEY_ENV as SECRET_KEY, SETUP_TOKEN_ENV as SETUP_TOKEN };
@@ -112,15 +113,26 @@ export const stripeForStack: Effect.Effect<
 );
 
 /**
+ * At plan time, whether this deployment's queues run (`MERGELOOP_QUEUE`, `Hosted.ts`): only when
+ * the deployer set it to `true`; a dev stack's run. Unset, a deployment takes deliveries and
+ * records them, and writes nothing to GitHub.
+ */
+export const queueSwitchForStack = (dev: boolean) =>
+  Effect.map(Config.option(Config.String(QUEUE_SWITCH)), (set) =>
+    dev || Option.contains(set, "true") ? "true" : "false",
+  );
+
+/**
  * What the plan binds into the Worker: the dev routes' switch, always, so a deploy reads false;
- * the public URL; the master key and a setup token as secrets; the repo defaults as given;
- * Stripe's, when billing is on.
+ * the queues' switch; the public URL; the master key and a setup token as secrets; the repo
+ * defaults as given; Stripe's, when billing is on.
  */
 export const bindingsForStack = (dev: boolean) =>
   Effect.gen(function* () {
     const setupToken = yield* setupTokenForStack;
     return {
       [DEV_ROUTES]: dev ? "true" : "false",
+      [QUEUE_SWITCH]: yield* queueSwitchForStack(dev),
       [PUBLIC_URL]: yield* publicUrlForStack(dev),
       [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),
       ...(Option.isSome(setupToken) ? { [SETUP_TOKEN_ENV]: setupToken.value } : {}),

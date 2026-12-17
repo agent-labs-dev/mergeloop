@@ -73,6 +73,8 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm check
+          # The handlers' test of the queue page renders the dashboard's own component.
+          pnpm --dir ui install --frozen-lockfile
           pnpm -r --workspace-concurrency=1 test
 
   # The tests that start a local runtime: the Alchemy stack deployed to local emulators, and the job

@@ -10,6 +10,8 @@ pub repo: String,
 pub trunk: String,
 pub entries: Vec<EntryView>,
 pub batch: Option<u32>,
+#[serde(skip_serializing_if = "Option::is_none")]
+pub unavailable: Option<String>,
 }
 
 // api.rs

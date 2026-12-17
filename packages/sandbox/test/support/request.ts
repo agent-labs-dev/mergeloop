@@ -14,16 +14,25 @@ export const SETTINGS: J.Settings = {
 export const TRUNK_SHA = "7".repeat(40);
 
 export const PARAMS = {
-  review: { base: "main", since: null },
-  answer: {
-    reviewId: 1,
-    question: { id: "q1", finding: null, body: "why?" },
+  fix: { failures: [{ name: "test", details: "1 test failed" }] },
+  review: {
+    answered: [],
+    sent_back: [],
+    since: null,
+    reviewed: null,
+    depth: "standard",
+    max_turns: 100,
   },
-} as const satisfies { review: J.ReviewParams; answer: J.AnswerParams };
+  answer: {
+    finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
+    question: "why?",
+    sent_back: false,
+  },
+} as const satisfies { fix: J.FixParams; review: J.ReviewParams; answer: J.AnswerParams };
 
 /** A request for `task`, with what `more` gives over the defaults. */
 export const requestOf = (task: J.Task = "review", more: Partial<J.Request> = {}): J.Request => {
-  const params = task === "review" || task === "answer" ? { params: PARAMS[task] } : {};
+  const params = task === "rebase" ? {} : { params: PARAMS[task] };
   return {
     requesterTag: "queue",
     installationId: 7,

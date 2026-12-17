@@ -23,6 +23,7 @@ const request: J.Request = {
   prNumber: 5,
   expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "fix",
+  params: { failures: [{ name: "test", details: "1 test failed" }] },
   agent: true,
   publishMode: "move",
   trunk: "main",

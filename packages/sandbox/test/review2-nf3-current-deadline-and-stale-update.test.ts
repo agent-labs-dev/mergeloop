@@ -17,7 +17,18 @@ const request = (task: J.Task): J.Request =>
     expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task,
     // Changed: a review's params added, as it now requires (R3-F5).
-    ...(task === "review" ? { params: { base: "main", since: null } } : {}),
+    ...(task === "review"
+      ? {
+          params: {
+            answered: [],
+            sent_back: [],
+            since: null,
+            reviewed: null,
+            depth: "standard",
+            max_turns: 100,
+          },
+        }
+      : {}),
     agent: true,
     publishMode: "move",
     trunk: "main",

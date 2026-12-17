@@ -28,6 +28,7 @@ it.effect("cancels an unread body before answering a part-store failure", () =>
         effort: "medium",
         verify: [],
         settingsUrl: null,
+        onPlan: false,
       },
     };
     let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0)

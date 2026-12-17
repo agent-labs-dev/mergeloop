@@ -167,7 +167,6 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
       branchSha: () => note("branchSha", JR.Unknown),
     },
     credentials: CREDENTIALS,
-    revoke: (attempt) => note(`revoke ${attempt}`, JR.Did()),
     deliver: (attempt, result) =>
       note(
         `deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`,
@@ -245,9 +244,6 @@ describe("the runner's object, from outside", () => {
         "check result.json,review.json",
         "stop 1/1",
         "status 1/1",
-        // The revoke owed at the JobBox's report, then the one owed at the job's end.
-        "revoke 1",
-        "revoke 1",
         "release 1",
         "deliver 1 out",
       ]);
@@ -256,7 +252,7 @@ describe("the runner's object, from outside", () => {
       // A week on, the job's stored output is deleted with its record.
       yield* TestClock.adjust(R.PURGE_AFTER_MS);
       yield* runner.alarm;
-      expect(f.log.slice(-2)).toEqual(["revoke 1", "release 1"]);
+      expect(f.log.slice(-1)).toEqual(["release 1"]);
       expect(yield* runner.status).toBeUndefined();
     }),
   );
@@ -284,6 +280,92 @@ describe("the runner's object, from outside", () => {
     }),
   );
 
+  it.effect(
+    "gives an agent's running JobBox run its token for the model proxy, until its revoke",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        const f = fakes({ specOf: (job, token) => `spec of ${job.attempt} with ${token}` });
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* runner.start(request());
+        const caller = { attempt: 1, run: runOf(m.s.job) };
+        const spec = yield* runner.spec(caller);
+        if (spec._tag !== "Spec") throw new Error(spec._tag);
+        const token = spec.body.slice("spec of 1 with ".length);
+        expect(token).toMatch(/^job_[A-Za-z0-9_-]{43}$/);
+        const deadline = R.boxEndsAt(m.s.job as R.Job);
+        expect(yield* runner.access(caller)).toEqual({
+          token,
+          running: true,
+          deadline,
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+        });
+        // Only the running run calls: another run of the attempt does not, another attempt is none.
+        expect((yield* runner.access({ attempt: 1, run: caller.run + 1 }))?.running).toBe(false);
+        expect(yield* runner.access({ attempt: 2, run: caller.run })).toBeUndefined();
+        // The run no longer calls once its time is up, though the alarm has not run.
+        yield* TestClock.adjust(deadline - 1);
+        expect((yield* runner.access(caller))?.running).toBe(true);
+        yield* TestClock.adjust(1);
+        expect((yield* runner.access(caller))?.running).toBe(false);
+        // The job's end revokes it: the token is let go.
+        yield* runner.alarm;
+        expect(yield* runner.status).toMatchObject({ state: "Notifying" });
+        expect(yield* m.storage.proxy).toBeUndefined();
+        expect(yield* runner.access(caller)).toBeUndefined();
+      }),
+  );
+
+  it.effect("keeps the attempt's token when its start is sent again", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const tokens: Array<string | null> = [];
+      let starts = 0;
+      const base = fakes();
+      const f = fakes({
+        specOf: (_, token) => {
+          tokens.push(token);
+          return "spec";
+        },
+        // The first start's answer is lost: the start is sent again.
+        containers: {
+          ...base.ports.containers,
+          start: (c) =>
+            ++starts === 1 ? Effect.succeed(JR.Unknown) : base.ports.containers.start(c),
+        },
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request());
+      yield* TestClock.adjust(R.TICK_MS * 4);
+      yield* runner.alarm;
+      expect(starts).toBeGreaterThan(1);
+      expect(tokens.length).toBe(starts);
+      expect(new Set(tokens).size).toBe(1);
+      expect(tokens[0]).toMatch(/^job_/);
+    }),
+  );
+
+  it.effect("gives a job without an agent no token, and its spec no API", () =>
+    Effect.gen(function* () {
+      const m = memory();
+      const tokens: Array<string | null> = [];
+      const f = fakes({
+        specOf: (_, token) => {
+          tokens.push(token);
+          return "spec";
+        },
+      });
+      const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+      yield* runner.start(request({ agent: false }));
+      const caller = { attempt: 1, run: runOf(m.s.job) };
+      expect((yield* runner.spec(caller))._tag).toBe("Spec");
+      expect(tokens).toEqual([null]);
+      expect(yield* m.storage.proxy).toBeUndefined();
+      expect(yield* runner.access(caller)).toBeUndefined();
+    }),
+  );
+
   it.effect("rebases through the Publisher's reports, then moves the branch itself", () =>
     Effect.gen(function* () {
       const m = memory();
@@ -298,10 +380,7 @@ describe("the runner's object, from outside", () => {
         `start publisher 1/1 ${R.JOB_CEILING_MS}`,
         "stop 1/1",
         "status 1/1",
-        // The Publisher's report owes its read's revoke: before the branch moves.
-        "revoke 1",
         "update refs/heads/feat a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0->new0",
-        "revoke 1",
         "release 1",
         "deliver 1 new0",
       ]);
@@ -416,7 +495,7 @@ describe("the runner's object, from outside", () => {
         _tag: "Refused",
         reason: "GitHubUnavailable",
       });
-      expect(f.log).toEqual(["acquire 1", "revoke 1", "release 1"]);
+      expect(f.log).toEqual(["acquire 1", "release 1"]);
       expect(m.s.job).toBe(undefined);
     }),
   );

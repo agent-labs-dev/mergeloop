@@ -43,6 +43,7 @@ const request = (task: J.Task): J.Request =>
       effort: "medium",
       verify: [],
       settingsUrl: null,
+      onPlan: false,
     },
   }) as J.Request;
 

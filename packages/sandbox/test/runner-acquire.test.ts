@@ -37,6 +37,7 @@ const request: J.Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 

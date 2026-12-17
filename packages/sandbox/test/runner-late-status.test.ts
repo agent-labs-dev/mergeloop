@@ -34,6 +34,7 @@ for (const phase of ["working", "ending", "stopping"] as const) {
         effort: "medium",
         verify: [],
         settingsUrl: null,
+        onPlan: false,
       },
     };
     const pr: Pr = {

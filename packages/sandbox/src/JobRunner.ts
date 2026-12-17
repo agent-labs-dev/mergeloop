@@ -18,6 +18,7 @@ import * as Fiber from "effect/Fiber";
 import * as C from "./custody.ts";
 import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
+import * as P from "./proxyToken.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
 import { reached } from "./time.ts";
@@ -104,18 +105,13 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly slots: Slots;
   readonly github: GitHub;
   readonly credentials: Credentials;
-  /**
-   * Revokes what the attempt holds besides its runs' tokens, which custody owes and the world
-   * revokes first: the proxy's. Asked only once no run of the attempt lives.
-   */
-  readonly revoke: (attempt: number) => Effect.Effect<Answer>;
   /** Hands the requester the result; did not: the requester did not take it. */
   readonly deliver: (
     attempt: number,
     result: R.Result,
   ) => Effect.Effect<Answer<undefined, undefined>>;
-  /** The spec the JobBox run of `job` fetches. */
-  readonly specOf: (job: R.Job) => string;
+  /** The spec the JobBox run of `job` fetches, its agent calling the model proxy with `token`. */
+  readonly specOf: (job: R.Job, token: string | null) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
   readonly check: (job: R.Job, parts: ReadonlyArray<Mailbox.Part>) => Effect.Effect<R.Result>;
   readonly parts: Mailbox.Parts<B>;
@@ -130,6 +126,9 @@ export interface Storage extends O.Storage, Omit<Mailbox.Storage, "job" | "trans
   /** The custody of the runs' tokens, beside the record: written only by the world. */
   readonly custody: Effect.Effect<C.Ledger | undefined>;
   readonly putCustody: (ledger: C.Ledger) => Effect.Effect<void>;
+  /** The attempt's token for the model proxy, beside the record: written only by the world. */
+  readonly proxy: Effect.Effect<P.Held | undefined>;
+  readonly putProxy: (held: P.Held | undefined) => Effect.Effect<void>;
 }
 
 /** What the slots ask a runner about: one lease of one attempt. */
@@ -414,12 +413,17 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
           });
         case "Revoke":
+          // The proxy's token is the object's own, taken nowhere else: let go first, whatever
+          // GitHub answers of the rest.
+          yield* commit(() =>
+            Effect.gen(function* () {
+              const job = yield* storage.job;
+              yield* storage.putProxy(P.revoked(yield* storage.proxy, job));
+            }),
+          );
           if (!(yield* revokeOwed(ports, storage, commit)))
             return yield* Effect.fail(new Unanswered({ command: c._tag }));
-          // The proxy's token is the attempt's while a run of it lives: a closed window's revoke
-          // lets it be, and the attempt's end owes its own.
-          if (C.live(yield* commit(() => storage.job))?.attempt === attempt) return undefined;
-          return yield* heard(c, yield* asked(ports.revoke(attempt)), { did: none });
+          return undefined;
         case "Deliver":
           return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {
             did: none,
@@ -429,13 +433,21 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
           return yield* Effect.die("the object purges itself");
       }
     }),
-  // A JobBox's spec is stored as its start is recorded, while that run has not been served it.
+  // A JobBox's spec is stored as its start is recorded, while that run has not been served it,
+  // with the attempt's token for the model proxy, minted first if the attempt has none.
   record: (c, job) =>
     Effect.gen(function* () {
       if (c._tag !== "StartContainer" || c.container !== "jobbox") return;
       const box = yield* storage.box;
       const served = box?.attempt === c.attempt && box.run === c.run && box.specServed;
-      if (!served) yield* storage.putSpec(ports.specOf(job));
+      if (served) return;
+      let token: string | null = null;
+      if (P.granted(job)) {
+        const held = P.heldFor(yield* storage.proxy, c.attempt);
+        yield* storage.putProxy(held);
+        token = held.token;
+      }
+      yield* storage.putSpec(ports.specOf(job, token));
     }),
 });
 
@@ -510,6 +522,19 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           ),
         ),
       upload: mailbox.upload,
+      /**
+       * What the model proxy reads of the job for a call from the run the platform bound to its
+       * intercept: the attempt's token, and whether that run may call, until when, with which
+       * model. Read in one transaction, at its time.
+       */
+      access: (caller: Mailbox.Caller) =>
+        storage.transaction(
+          Effect.gen(function* () {
+            const job = yield* storage.job;
+            const held = yield* storage.proxy;
+            return P.accessOf(job, held, caller, yield* now);
+          }),
+        ),
       /**
        * Done: what it answers is what the machine recorded. Fixed and judged in one transaction,
        * at one time: only while the machine waits on this run's result are its files checked.

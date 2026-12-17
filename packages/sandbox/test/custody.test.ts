@@ -338,6 +338,19 @@ describe("a run's windows", () => {
 });
 
 describe("the job's revoke", () => {
+  it.effect("lets the proxy's token go first, whatever GitHub answers of the rest", () =>
+    Effect.gen(function* () {
+      const h = harness({ revoke: () => Effect.succeed(JR.Unknown) });
+      const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+      yield* runner.start(requestOf("fix"));
+      expect(yield* h.storage.proxy).toMatchObject({ attempt: 1 });
+      yield* runner.cancel((h.s.job as R.Job).digest);
+      yield* settle;
+      expect(h.revoked).toEqual([]);
+      expect(yield* h.storage.proxy).toBeUndefined();
+    }),
+  );
+
   it.effect("stays owed while a token is not revoked, and drops one GitHub no longer takes", () =>
     Effect.gen(function* () {
       let refuse = true;

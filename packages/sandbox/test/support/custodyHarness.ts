@@ -101,6 +101,8 @@ export const harness = (answers: Answers = {}) => {
       return cs.custody;
     }),
     putCustody: cs.putCustody,
+    proxy: cs.proxy,
+    putProxy: cs.putProxy,
     transaction: (e) =>
       Semaphore.withPermit(
         lock,
@@ -178,7 +180,6 @@ export const harness = (answers: Answers = {}) => {
           );
         }),
     },
-    revoke: () => Effect.succeed(JR.Did()),
     deliver: () => Effect.succeed(JR.Did()),
     specOf: (job) => `spec of ${job.attempt}`,
     check: () => Effect.succeed({ _tag: "Output", output: "ok" }),

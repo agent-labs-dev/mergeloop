@@ -5,6 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
+import type { Access } from "@mergeloop/proxy";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -88,6 +89,8 @@ export interface RunnerShape {
     stream: ReadableStream<Uint8Array>,
   ) => Effect.Effect<M.Answer>;
   readonly done: (caller: M.Caller) => Effect.Effect<M.Answer>;
+  /** What the model proxy reads of the job for a call from `caller`. */
+  readonly access: (caller: M.Caller) => Effect.Effect<Access | null>;
   readonly confirm: (lease: Lease) => Effect.Effect<"stopped" | "running">;
   /** A stored part's length and SHA-256, or nothing. */
   readonly part: (key: M.PartKey) => Effect.Effect<{ length: number; sha256: string } | null>;
@@ -114,7 +117,8 @@ export interface RunnerShape {
   /**
    * Stores a record of attempt 2, with its box, its spec and its part, and parts of attempts 1
    * and 10, and the box keeping done's answers of a run of each attempt; then purges attempt 1:
-   * what is left of each.
+   * what is left of each. With them, the model proxy's token of attempt 1, then of attempt 2,
+   * each purged with attempt 1: whether each is left.
    */
   readonly purgeEarlier: () => Effect.Effect<{
     record: number | null;
@@ -122,6 +126,7 @@ export interface RunnerShape {
     answers: Array<string>;
     spec: boolean;
     parts: Record<string, boolean>;
+    proxy: [boolean, boolean];
   }>;
   readonly alarm: (info?: {
     readonly retryCount: number;
@@ -309,11 +314,6 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               (u) => (u ? JR.Unknown : JR.Did()),
             ),
         },
-        revoke: (a) =>
-          Effect.map(
-            port("revoke", `revoke ${a}`, (w) => w.unknown.includes("revoke")),
-            (u) => (u ? JR.Unknown : JR.Did()),
-          ),
         deliver: (a, result) =>
           Effect.as(
             port(
@@ -323,7 +323,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             ),
             JR.Did(),
           ),
-        specOf: (job) => `spec of ${job.attempt}`,
+        specOf: (job, token) => `spec of ${job.attempt}${token === null ? "" : ` with ${token}`}`,
         check: (_job, parts) =>
           Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),
       };
@@ -343,6 +343,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         spec: (c) => timed(runner.spec(c)),
         upload: (c, name, length, stream) => timed(runner.uploadStream(c, name, length, stream)),
         done: (c) => timed(runner.done(c)),
+        access: (c) => timed(Effect.map(runner.access(c), (a) => a ?? null)),
         confirm: (lease) => timed(runner.confirm(lease)),
         part: (key) =>
           Effect.gen(function* () {
@@ -442,7 +443,12 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
                 });
               }),
             );
+            yield* rows.storage.putProxy({ attempt: 1, token: "fake-proxy-1" });
             yield* rows.storage.transaction(rows.storage.purge(1));
+            const first = (yield* rows.storage.proxy) !== undefined;
+            yield* rows.storage.putProxy({ attempt: 2, token: "fake-proxy-2" });
+            yield* rows.storage.transaction(rows.storage.purge(1));
+            const second = (yield* rows.storage.proxy) !== undefined;
             const parts: Record<string, boolean> = {};
             for (const a of [1, 2, 10]) parts[a] = (yield* rows.read(key(a))) !== undefined;
             return {
@@ -453,6 +459,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               ),
               spec: (yield* rows.storage.spec) !== undefined,
               parts,
+              proxy: [first, second] as [boolean, boolean],
             };
           }),
         evict: () =>

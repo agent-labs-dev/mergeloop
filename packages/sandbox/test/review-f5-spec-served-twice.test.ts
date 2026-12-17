@@ -41,6 +41,7 @@ const request: J.Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 
@@ -158,7 +159,6 @@ describe("one-time spec is never served twice on replayed StartContainer", () =>
             branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
           credentials: CREDENTIALS,
-          revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),

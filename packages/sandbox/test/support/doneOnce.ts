@@ -207,7 +207,6 @@ const world = (fault: Fault, at: number) => {
       branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
     },
     credentials: CREDENTIALS,
-    revoke: () => Effect.succeed(JR.Did()),
     deliver: () => Effect.succeed(JR.Did()),
     specOf: () => "spec",
     check: () =>

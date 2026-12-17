@@ -36,8 +36,10 @@ const jobOf = (request: J.Request): R.Job => {
     phase: { _tag: "Accepting", leased: true },
   } as R.Job;
 };
-const specOf = (request: J.Request) =>
-  Schema.decodeUnknownSync(JobSpec)(JSON.parse(Spec.jobSpecOf(jobOf(request))));
+/** An obviously fake token for the model proxy. */
+const TOKEN = "fake-proxy-token";
+const specOf = (request: J.Request, token: string | null = TOKEN) =>
+  Schema.decodeUnknownSync(JobSpec)(JSON.parse(Spec.jobSpecOf(jobOf(request), token)));
 
 describe("the JobBox's spec", () => {
   it("is one the job program's decoder takes, for every task, with its task", () => {
@@ -76,6 +78,7 @@ describe("the JobBox's spec", () => {
           effort: "high",
           verify: ["make test"],
           settingsUrl: "https://mergeloop.test/acme/settings",
+          onPlan: false,
         },
       }),
     );
@@ -100,11 +103,50 @@ describe("the JobBox's spec", () => {
         effort: "high",
         timeout_secs: Spec.RESOLVER_TIMEOUT_SECS,
         max_turns: Spec.RESOLVER_MAX_TURNS,
-        api: Option.none(),
+        api: Option.some({
+          base_url: "http://models.mergeloop.internal/openai/v1",
+          token: TOKEN,
+          on_plan: false,
+        }),
         settings_url: Option.some("https://mergeloop.test/acme/settings"),
       },
     });
     expect([Spec.RESOLVER_TIMEOUT_SECS, Spec.RESOLVER_MAX_TURNS]).toEqual([900, 100]);
+  });
+
+  it("gives an agent's job the model proxy, with the attempt's token, as the Rust's Api::base_url", () => {
+    const apiOf = (settings: Partial<J.Settings>, token: string | null = TOKEN) =>
+      specOf(requestOf("fix", { settings: { ...requestOf("fix").settings, ...settings } }), token)
+        .resolver.api;
+    const proxy = (base_url: string, on_plan = false) =>
+      Option.some({ base_url, token: TOKEN, on_plan });
+    expect(apiOf({ provider: "anthropic", model: "claude-opus-5-5" })).toEqual(
+      proxy("http://models.mergeloop.internal/anthropic"),
+    );
+    expect(apiOf({ provider: "openai", model: "gpt-5.5" })).toEqual(
+      proxy("http://models.mergeloop.internal/openai/v1"),
+    );
+    expect(apiOf({ provider: "openai", model: "gpt-5.5", onPlan: true })).toEqual(
+      proxy("http://models.mergeloop.internal/openai/v1", true),
+    );
+    // OpenRouter's Anthropic models run in Claude Code, its others in Codex.
+    expect(apiOf({ provider: "openrouter", model: "anthropic/claude-sonnet-5-5" })).toEqual(
+      proxy("http://models.mergeloop.internal/anthropic"),
+    );
+    expect(apiOf({ provider: "openrouter", model: "openai/gpt-5.5" })).toEqual(
+      proxy("http://models.mergeloop.internal/openai/v1"),
+    );
+    // No token, no API: the job then fails saying there is no key.
+    expect(apiOf({}, null)).toEqual(Option.none());
+  });
+
+  it("gives no API to a job without an agent, a token or not", () => {
+    const noAgent = specOf(requestOf("rebase", { agent: false }));
+    expect(noAgent.resolver.api).toEqual(Option.none());
+    const fork = J.derive(requestOf("rebase"), { ...pr, headRepoId: 43, headFullName: "f/r" });
+    if (fork._tag !== "Job") throw new Error(fork.reason);
+    const job = { ...jobOf(requestOf("rebase")), derived: fork.job };
+    expect(JSON.parse(Spec.jobSpecOf(job, TOKEN)).resolver.api).toBeNull();
   });
 
   it("names a fork PR's head by its pull ref, and none of a PR with no layer below", () => {
@@ -114,12 +156,12 @@ describe("the JobBox's spec", () => {
     const fork = J.derive(requestOf("rebase"), { ...pr, headRepoId: 43, headFullName: "f/r" });
     if (fork._tag !== "Job") throw new Error(fork.reason);
     const job = { ...jobOf(requestOf("rebase")), derived: fork.job };
-    expect(JSON.parse(Spec.jobSpecOf(job)).head_ref).toBe("refs/pull/5/head");
+    expect(JSON.parse(Spec.jobSpecOf(job, null)).head_ref).toBe("refs/pull/5/head");
   });
 
   it("is not written for a record whose PR is not read", () => {
     const { derived: _, ...unread } = jobOf(requestOf("fix"));
-    expect(() => Spec.jobSpecOf(unread as R.Job)).toThrow("no spec before the PR is read");
+    expect(() => Spec.jobSpecOf(unread as R.Job, null)).toThrow("no spec before the PR is read");
   });
 
   it("carries a review's and an answer's own as asked, not as the protocol's defaults", () => {
@@ -163,7 +205,7 @@ describe("the JobBox's spec", () => {
     const fork = J.derive(requestOf("rebase"), { ...pr, headRepoId: 43, headFullName: "f/r" });
     if (fork._tag !== "Job") throw new Error(fork.reason);
     const job = { ...jobOf(requestOf("rebase")), derived: fork.job };
-    expect(JSON.parse(Spec.jobSpecOf(job)).resolver.settings_url).toBeNull();
+    expect(JSON.parse(Spec.jobSpecOf(job, null)).resolver.settings_url).toBeNull();
     const none = requestOf("fix", {
       settings: { ...requestOf("fix").settings, settingsUrl: null },
     });
@@ -233,7 +275,7 @@ describe("the JobBox's spec", () => {
     ] as const) {
       const job = fill(request);
       rows.push([`${name} record`, J.bytesOf(JSON.stringify(job))]);
-      rows.push([`${name} spec`, J.bytesOf(Spec.jobSpecOf(job))]);
+      rows.push([`${name} spec`, J.bytesOf(Spec.jobSpecOf(job, TOKEN))]);
     }
     console.log(rows.map(([n, b]) => `${n}: ${b} bytes`).join("; "));
     for (const [name, bytes] of rows) expect(bytes, name).toBeLessThan(Spec.ROW_LIMIT * 0.75);

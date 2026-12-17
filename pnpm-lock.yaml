@@ -708,6 +708,9 @@ importers:
       '@mergeloop/protocol':
         specifier: workspace:*
         version: link:../protocol
+      '@mergeloop/proxy':
+        specifier: workspace:*
+        version: link:../proxy
       alchemy:
         specifier: 2.0.0-beta.88
         version: 2.0.0-beta.88(@effect/platform-bun@4.2.1(effect@4.2.1))(@effect/platform-node@4.2.1(effect@4.2.1)(redis@6.4.0))(effect@4.2.1)(vite@8.4.1(@types/node@24.19.4)(yaml@2.9.1))(ws@8.23.1)

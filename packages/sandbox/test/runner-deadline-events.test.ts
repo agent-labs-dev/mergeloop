@@ -32,6 +32,7 @@ const request: Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 const pr: Pr = {

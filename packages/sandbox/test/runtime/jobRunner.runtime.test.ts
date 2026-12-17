@@ -128,7 +128,12 @@ test(
   Effect.gen(function* () {
     const r = yield* runner("life");
     expect(yield* r.call("start", request())).toMatchObject({ _tag: "Accepted" });
-    expect(yield* r.call("spec", first)).toMatchObject({ _tag: "Spec", body: "spec of 1" });
+    const spec = yield* r.call<M.Answer>("spec", first);
+    if (spec._tag !== "Spec") throw new Error(spec._tag);
+    // Its spec carries the attempt's token for the model proxy, which the proxy reads back.
+    const token = spec.body.slice("spec of 1 with ".length);
+    expect(token).toMatch(/^job_[A-Za-z0-9_-]{43}$/);
+    expect(yield* r.call("access", first)).toMatchObject({ token, running: true });
     expect(yield* r.state).toBe("Running:working");
     const bytes = crypto.getRandomValues(new Uint8Array(65_536));
     const big = new Uint8Array(3 * 1024 * 1024 + 5);
@@ -147,16 +152,15 @@ test(
     const log = (yield* r.world).log;
     // The run's read token, minted as its container started, is revoked as the job ends.
     expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint read"]);
-    // Its read revoked by the revoke owed at the JobBox's report, then the job's own revoke.
-    expect(log.slice(-7)).toEqual([
+    expect(log.slice(-5)).toEqual([
       "stop 1/1",
       "status 1/1",
       `revoke-token fake-read-${log.indexOf("mint read") + 1}`,
-      "revoke 1",
-      "revoke 1",
       "release 1",
       `deliver 1 ${(stored as { part: M.Part }).part.sha256},${sha}`,
     ]);
+    // Revoked as the job ended: the proxy reads no token.
+    expect(yield* r.call("access", first)).toBeNull();
     yield* r.call("ack", 1);
     expect(yield* r.state).toBe("Delivered");
     // A week on, the alarm deletes the record and the parts' bytes.
@@ -303,7 +307,9 @@ test(
     // Told only once the run was stopped, by a check asked after the stop.
     const log = (yield* r.world).log;
     expect(log.indexOf("stop 1/1")).toBeGreaterThan(-1);
-    expect(log.indexOf("revoke 1")).toBeGreaterThan(log.indexOf("stop 1/1"));
+    expect(log.findIndex((l) => l.startsWith("revoke-token "))).toBeGreaterThan(
+      log.indexOf("stop 1/1"),
+    );
     expect((yield* r.world).up).toEqual([]);
   }),
 );
@@ -391,7 +397,7 @@ test(
 );
 
 test(
-  "a purge of an attempt in the rows deletes its parts, and nothing of a later attempt",
+  "a purge of an attempt in the rows deletes its parts and its proxy token, and nothing of a later attempt",
   Effect.gen(function* () {
     const r = yield* runner("purge-earlier");
     expect(yield* r.call("purgeEarlier")).toEqual({
@@ -400,6 +406,7 @@ test(
       answers: ["2/0"],
       spec: true,
       parts: { 1: false, 2: true, 10: true },
+      proxy: [false, true],
     });
   }),
 );
@@ -414,8 +421,8 @@ test(
     yield* r.call("done", first);
     yield* r.call("ack", 1);
     expect(yield* r.reaches(["Delivered"])).toBe("Delivered");
-    // A week on, the purge: its revoke and release answer nothing, and stay owed.
-    yield* r.call("setWorld", { unknown: ["revoke", "release"] });
+    // A week on, the purge: its release answers nothing, and stays owed.
+    yield* r.call("setWorld", { unknown: ["release"] });
     yield* r.call("warp", R.PURGE_AFTER_MS, true);
     expect(yield* r.reaches([undefined])).toBeUndefined();
     const owing = (yield* r.world).log.length;
@@ -426,7 +433,6 @@ test(
     yield* r.call("warp", R.STOP_TICK_MS * 64, true);
     yield* r.logged("release 1");
     const after = (yield* r.world).log.slice(owing);
-    expect(after).toContain("revoke 1");
     expect(after).toContain("release 1");
   }),
   { timeout: 120_000 },

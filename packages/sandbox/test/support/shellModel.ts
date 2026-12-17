@@ -742,9 +742,11 @@ export const run = (seed: number) =>
             }, JR.Unknown),
           branchSha: () => call(() => JR.Did(x.branch), JR.Unknown),
         },
-        credentials: CREDENTIALS,
-        revoke: () =>
-          breaks("Revoke") ? Effect.succeed(JR.Unknown) : call(() => JR.Did(), JR.Unknown),
+        credentials: {
+          ...CREDENTIALS,
+          revoke: () =>
+            breaks("Revoke") ? Effect.succeed(JR.Unknown) : call(() => JR.Did(), JR.Unknown),
+        },
         deliver: () =>
           breaks("Deliver")
             ? Effect.succeed(JR.Unknown)

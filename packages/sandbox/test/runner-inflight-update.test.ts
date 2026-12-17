@@ -24,6 +24,7 @@ it("does not report not moved while an update started before the deadline can st
       effort: "medium",
       verify: [],
       settingsUrl: null,
+      onPlan: false,
     },
   };
   const pr: Pr = {

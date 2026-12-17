@@ -49,6 +49,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 const makePorts = (): JR.Ports => ({

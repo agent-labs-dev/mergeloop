@@ -50,6 +50,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("Purge does not wipe owed commands of a newer attempt", () => {

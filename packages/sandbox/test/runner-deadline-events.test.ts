@@ -43,6 +43,8 @@ const pr: Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 const accepting = () =>
   R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0).job;

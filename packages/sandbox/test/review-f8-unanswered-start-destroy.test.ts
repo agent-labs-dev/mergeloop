@@ -50,6 +50,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("unanswered start/destroy cannot be represented on Containers port without lying or defecting", () => {

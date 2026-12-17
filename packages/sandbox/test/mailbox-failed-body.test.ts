@@ -47,6 +47,8 @@ it.effect("cancels an unread body before answering a part-store failure", () =>
           headFullName: "o/r",
           headRef: "feat",
           maintainerCanModify: true,
+          title: "t",
+          body: "",
         },
       },
       0,

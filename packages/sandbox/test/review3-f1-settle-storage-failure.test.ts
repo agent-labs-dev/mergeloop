@@ -52,6 +52,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("R3-F1: settle storage failure loses alarm or hangs start()", () => {

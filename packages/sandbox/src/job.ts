@@ -428,7 +428,24 @@ export interface Pr {
   readonly headFullName: string | null;
   readonly headRef: string;
   readonly maintainerCanModify: boolean;
+  /** The PR's title and body, as its author wrote them: a job's prompt says them. */
+  readonly title: string;
+  readonly body: string;
 }
+
+/**
+ * The longest PR title and body a job's spec carries, in UTF-16 code units: GitHub's own limits.
+ * GitHub's record is cut to them, so a PR's author cannot grow a record past them.
+ */
+export const TITLE_MAX = 256;
+export const BODY_MAX = 65_536;
+
+/** `s` cut to at most `max` code units, never between the halves of a surrogate pair. */
+export const cut = (s: string, max: number): string => {
+  if (s.length <= max) return s;
+  const end = s.charCodeAt(max - 1);
+  return s.slice(0, end >= 0xd800 && end <= 0xdbff ? max - 1 : max);
+};
 
 export interface Derived {
   readonly repo: string;
@@ -442,6 +459,9 @@ export interface Derived {
     readonly ref: string;
     readonly maintainerCanModify: boolean;
   };
+  /** The PR's title and body, cut to `TITLE_MAX` and `BODY_MAX`. */
+  readonly title: string;
+  readonly body: string;
 }
 
 /**
@@ -505,6 +525,8 @@ export const derive = (
       ref: pr.headRef,
       maintainerCanModify: pr.maintainerCanModify,
     },
+    title: cut(pr.title, TITLE_MAX),
+    body: cut(pr.body, BODY_MAX),
   };
   return { _tag: "Job", job };
 };

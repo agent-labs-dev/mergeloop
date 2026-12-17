@@ -60,6 +60,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 const request = (task: Task): J.Request => requestOf(task, { agent: task !== "rebase" });
 

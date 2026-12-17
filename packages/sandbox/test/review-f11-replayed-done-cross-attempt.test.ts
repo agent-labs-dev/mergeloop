@@ -50,6 +50,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("replayed done() after the job moved on does not invoke check() on a newer state", () => {

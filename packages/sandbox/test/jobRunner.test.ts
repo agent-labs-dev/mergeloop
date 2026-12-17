@@ -27,6 +27,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 /** Storage in memory: the runner's record and outbox, the mailbox's box, and the spec. */

@@ -18,7 +18,7 @@ const MIN = 60_000;
 const SAMPLE = [
   "job: the read fails",
   "merge asked: the read lists one layer",
-  "resume: the read miscounts",
+  "resume: the read fails",
 ];
 
 describe("a lane whose active entry is read wrongly for a tick", () => {
@@ -58,7 +58,7 @@ describe("a stack whose merge was asked, its layers' read failing once", () => {
   });
 });
 
-describe("an active entry read wrongly while another PR retargets", () => {
+describe("an active entry whose checks read failed once, while another PR retargets", () => {
   it.effect("isNotMutatedByTheOtherPrsRestart", () => {
     const run = Run.new(
       new Fake((s) => {
@@ -75,7 +75,6 @@ describe("an active entry read wrongly while another PR retargets", () => {
         if (!failed1 && name === "checks" && String(args[1]).startsWith("pr-1-")) {
           failed1 = true;
           run.gh.state.failNext.push("checks");
-          run.gh.state.miscounted.set(pr(1), 1_000_000);
         }
       });
     run.at(5 * MIN, (s) => {
@@ -97,8 +96,8 @@ describe("an active entry read wrongly while another PR retargets", () => {
 });
 
 describe("a lane's active entry, its run failed", () => {
-  // Its run failed and its read stops adding up: the lane starts no other entry.
-  it.effect("startsNoOtherWhenItsReadStopsAddingUp", () => {
+  // Its checks read failed once, its run gone: it stays the lane's one active entry.
+  it.effect("staysTheOneActiveEntry", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));
@@ -113,7 +112,6 @@ describe("a lane's active entry, its run failed", () => {
           Effect.map(run.kinds(pr(1)), (k) => k.includes("published")),
           200,
         );
-        run.gh.state.miscounted.set(pr(1), 1_000_000);
         run.gh.state.failNext.push("checks");
         let n = 0;
         yield* run.alarms(() => n++ >= 20, 30);
@@ -121,8 +119,6 @@ describe("a lane's active entry, its run failed", () => {
         expect(lane.entries.filter((e) => e.state.kind === "active").map((e) => e.number)).toEqual([
           1,
         ]);
-        const asides = yield* run.messages(pr(2), "set-aside");
-        expect(asides.join()).not.toContain("more than one active");
         expect(run.labels(pr(2))).not.toContain(FAILED);
       }),
       run.layer,

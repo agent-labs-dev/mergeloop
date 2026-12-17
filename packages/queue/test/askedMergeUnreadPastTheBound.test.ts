@@ -1,5 +1,6 @@
-// A merge asked whose reply GitHub lost, its PR's history then not adding up past `JOB_ERRORS_FOR`:
-// it is never ejected for that, and is recorded merged once its PR reads right again.
+// A merge asked whose reply GitHub lost, then every read of its PR failing past `JOB_ERRORS_FOR`:
+// the merge stays unresolved and its PR is never ejected for the failing reads; once the PR reads
+// again, it is recorded merged.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
@@ -16,27 +17,33 @@ describe("a merge asked whose reply GitHub lost, its PR then unreadable past the
   it.effect("isRecordedMergedOnceItReadsAgainAndNeverEjected", () => {
     const run = Run.new(new Fake((s) => s.addPr(pr(1))));
     let asked = false;
-    run.onCall = (_, name) =>
+    let unreadable = false;
+    run.onCall = (_, name, args) =>
       Effect.sync(() => {
+        // Every read of #1 fails while it is unreadable.
+        if (unreadable && name === "pullRequest" && args[1] === 1) {
+          run.gh.state.failNext.push("pullRequest");
+        }
         if (name !== "merge" || asked) return;
         asked = true;
-        // GitHub merges it, and the reply is lost; then its history stops adding up.
+        // GitHub merges it, and the reply is lost; then its PR cannot be read.
         run.gh.state.mergeFails = Option.some("after");
-        run.gh.state.miscounted.set(1, 1_000_000);
+        unreadable = true;
       });
     return Effect.provide(
       Effect.gen(function* () {
         yield* run.webhook();
         yield* run.alarms(() => asked, 200);
-        run.gh.state.mergeFails = Option.none();
         const start = yield* Clock.currentTimeMillis;
         const past = Duration.toMillis(JOB_ERRORS_FOR) + 10 * 60_000;
         yield* run.alarms(
           Effect.map(Clock.currentTimeMillis, (now) => now - start >= past),
           3_000,
         );
+        // Past the bound, the merge is still unresolved: no exit, and nothing ejected.
+        expect(yield* run.exits()).toEqual([]);
         expect(yield* run.kinds(pr(1))).not.toContain("ejected");
-        run.gh.state.miscounted.delete(1);
+        unreadable = false;
         yield* run.alarms(
           Effect.map(run.exits(), (es) => es.some(([n]) => n === 1)),
           500,

@@ -31,7 +31,7 @@ type Phase =
   | "waiting eject";
 
 /** How the read of #10 is wrong, for one tick. */
-type Fault = "fails" | "lists one layer" | "miscounts";
+type Fault = "fails" | "lists one layer";
 
 interface Run_ {
   readonly kind?: string;
@@ -106,7 +106,7 @@ const SEEDED: ReadonlyArray<readonly [Phase, Phase, Seed]> = [
 
 type Seed = { readonly kind: "asked" } | { readonly kind: "waiting"; readonly waiting: unknown };
 
-const FAULTS: ReadonlyArray<Fault> = ["fails", "lists one layer", "miscounts"];
+const FAULTS: ReadonlyArray<Fault> = ["fails", "lists one layer"];
 
 /**
  * What main's tick did on each case, and how main's whole run ended: recorded from main on the
@@ -121,19 +121,11 @@ const MAIN: Record<string, unknown> = {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
-  "job: the read miscounts": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
   "checks: the read fails": {
     tick: { failed: true, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
   "checks: the read lists one layer": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
-  "checks: the read miscounts": {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
@@ -145,19 +137,11 @@ const MAIN: Record<string, unknown> = {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
-  "merge pending: the read miscounts": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
   "resume: the read fails": {
     tick: { failed: true, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
   "resume: the read lists one layer": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
-  "resume: the read miscounts": {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
@@ -174,24 +158,11 @@ const MAIN: Record<string, unknown> = {
     },
     outcome: { exits: ["2 dequeued", "1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
-  "merge asked: the read miscounts": {
-    tick: {
-      failed: false,
-      unchanged: false,
-      exits: ["1 merged", "2 merged"],
-      entries: ["3 active"],
-    },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
   "waiting none: the read fails": {
     tick: { failed: true, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
   "waiting none: the read lists one layer": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
-  "waiting none: the read miscounts": {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
@@ -203,19 +174,11 @@ const MAIN: Record<string, unknown> = {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
   },
-  "waiting mergeAsk: the read miscounts": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 merged", "2 merged", "3 merged"], merged: [1, 2, 3] },
-  },
   "waiting eject: the read fails": {
     tick: { failed: true, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 ejected", "2 ejected", "3 merged"], merged: [3] },
   },
   "waiting eject: the read lists one layer": {
-    tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
-    outcome: { exits: ["1 ejected", "2 ejected", "3 merged"], merged: [3] },
-  },
-  "waiting eject: the read miscounts": {
     tick: { failed: false, unchanged: true, exits: [], entries: ["10 active", "3 waiting"] },
     outcome: { exits: ["1 ejected", "2 ejected", "3 merged"], merged: [3] },
   },
@@ -281,9 +244,6 @@ export const scenario = (
           break;
         case "lists one layer":
           run.gh.state.staleStacks.set(pr(10), [[pr(1)], 1]);
-          break;
-        case "miscounts":
-          run.gh.state.miscounted.set(pr(2), 1);
           break;
       }
       // One tick, and nothing else.

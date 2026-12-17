@@ -9,6 +9,8 @@
 // The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
 // repo and the repos the user can read are found by name among the installation's live repos
 // first (`History.reposNamed`), in one read, and a name that is no live repo's reads nothing.
+// `lanes` finds them without regard to ASCII case (`History.reposCalled`), as GitHub's names
+// are, and each answers under its stored name.
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
@@ -424,7 +426,9 @@ const lanes = (
           Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, r), authError),
         ).pipe(Effect.map((id) => [id, [r.toString()]] as const)),
     });
-    const found = yield* h.reposNamed(id, names).pipe(Effect.mapError(storeFailed));
+    // GitHub's names ignore ASCII case, as authorization does: the caller's or GitHub's spelling
+    // finds the stored repo, which answers under its stored name, and is asked once, by its id.
+    const found = yield* h.reposCalled(id, names).pipe(Effect.mapError(storeFailed));
     // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects made.
     const views = yield* Effect.forEach(
       found.filter((r) => r.on),

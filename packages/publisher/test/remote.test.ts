@@ -62,3 +62,112 @@ describe("a blob's creation", () => {
     expect(() => Remote.remote("a-b/d_e.f")).not.toThrow();
   });
 });
+
+/** A clock that records each wait and passes it at once. */
+const clockAt = (deadline = Number.POSITIVE_INFINITY) => {
+  let now = 1_000_000;
+  const slept: Array<number> = [];
+  return {
+    slept,
+    clock: {
+      now: () => now,
+      sleep: async (ms: number) => {
+        slept.push(ms);
+        now += ms;
+      },
+      deadline,
+    },
+  };
+};
+
+/** A `fetch` answering each request with the next of `answers`: a response, or a thrown error. */
+const answers = (...list: Array<(() => Response) | Error>) => {
+  let sent = 0;
+  const send = (async () => {
+    const next = list[Math.min(sent, list.length - 1)];
+    sent += 1;
+    if (next instanceof Error) throw next;
+    return (next as () => Response)();
+  }) as unknown as typeof fetch;
+  return { send, sent: () => sent };
+};
+const made = () => new Response(JSON.stringify({ sha: SHA }), { status: 201 });
+const status =
+  (code: number, headers: Record<string, string> = {}, body = "{}") =>
+  () =>
+    new Response(body, { status: code, headers });
+
+describe("a transient failure", () => {
+  it("is sent again after a backoff from a second, doubling, as the Rust: network errors and 5xx", async () => {
+    const { clock, slept } = clockAt();
+    const a = answers(status(502), new TypeError("fetch failed"), status(503), made);
+    expect(await Remote.remote("o/r", a.send, clock).createBlob(new Uint8Array([1]))).toBe(SHA);
+    expect(slept).toEqual([1000, 2000, 4000]);
+    expect(a.sent()).toBe(4);
+  });
+
+  it("fails once sent five times in all, as the Rust", async () => {
+    const { clock, slept } = clockAt();
+    const a = answers(status(500));
+    await expect(
+      Remote.remote("o/r", a.send, clock).createBlob(new Uint8Array([1])),
+    ).rejects.toThrow("500 {}, 5 times");
+    expect(a.sent()).toBe(Remote.ATTEMPTS);
+    expect(slept).toEqual([1000, 2000, 4000, 8000]);
+  });
+
+  it("waits a rate limit as GitHub says, a minute when it says not, and no more than ten", async () => {
+    for (const [answer, ms] of [
+      [status(429, { "retry-after": "3" }), 3000],
+      [status(429), 60_000],
+      [status(403, {}, '{"message":"You have exceeded a secondary rate limit"}'), 60_000],
+      [status(403, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1007" }), 7000],
+    ] as const) {
+      const { clock, slept } = clockAt();
+      expect(
+        await Remote.remote("o/r", answers(answer, made).send, clock).createBlob(
+          new Uint8Array([1]),
+        ),
+      ).toBe(SHA);
+      expect(slept).toEqual([ms]);
+    }
+    const { clock } = clockAt();
+    await expect(
+      Remote.remote(
+        "o/r",
+        answers(status(429, { "retry-after": "601" }), made).send,
+        clock,
+      ).createBlob(new Uint8Array([1])),
+    ).rejects.toThrow("rate limited for 601s");
+  });
+
+  it("is not a refusal: a 4xx but a rate limit is GitHub's last word", async () => {
+    for (const code of [400, 401, 403, 404, 422]) {
+      const { clock, slept } = clockAt();
+      const a = answers(status(code), made);
+      await expect(
+        Remote.remote("o/r", a.send, clock).createBlob(new Uint8Array([1])),
+      ).rejects.toThrow(`: ${code}`);
+      expect(a.sent()).toBe(1);
+      expect(slept).toEqual([]);
+    }
+  });
+
+  it("is never waited for past the phase's deadline", async () => {
+    const { clock, slept } = clockAt(1_000_000 + 2500);
+    const a = answers(status(502), status(502), made);
+    await expect(
+      Remote.remote("o/r", a.send, clock).createBlob(new Uint8Array([1])),
+    ).rejects.toThrow("no time is left to try again");
+    expect(slept).toEqual([1000]);
+  });
+});
+
+describe("an answer's id", () => {
+  it("is never all zeros", async () => {
+    const { send } = answering(201, JSON.stringify({ sha: "0".repeat(40) }));
+    await expect(Remote.remote("o/r", send).createBlob(new Uint8Array([1]))).rejects.toThrow(
+      "no object id",
+    );
+  });
+});

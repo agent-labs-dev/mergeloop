@@ -15,7 +15,7 @@
 import { Budget } from "@mergeloop/job";
 import * as Bundle from "./bundle.ts";
 import * as Git from "./git.ts";
-import type { Remote } from "./remote.ts";
+import { Mismatch, type Remote } from "./remote.ts";
 import * as Trees from "./trees.ts";
 
 /** Uploads in flight at once: the Rust's `UPLOADS`. */
@@ -30,7 +30,7 @@ const GITLINK = "160000";
 const LINE = 65;
 
 /** A blob GitHub made under another id than the one it has here. */
-export class Mismatch extends Error {}
+export { Mismatch };
 
 /**
  * The blobs `changes` name that GitHub may lack: none of a submodule or a deleted path, and none
@@ -91,22 +91,20 @@ export const upload = async (
   const sent: Array<Promise<void>> = [];
   try {
     for (const oid of oids) {
+      // A place first, so no more blobs are read than may be in flight.
+      while (failed === undefined && inFlight >= bounds.uploads) await settle();
       if (failed !== undefined) break;
       const o = await objects.read(
         oid,
         Budget.of(`the blob ${oid}`, { bytes: Bundle.BLOB_MAX, entries: 1, ms: Git.TIMEOUT_MS }),
       );
       if (o.type !== "blob") throw new Error(`${oid} is no blob`);
-      // Room for it: within both bounds, or nothing else in flight.
-      while (
-        failed === undefined &&
-        inFlight > 0 &&
-        (inFlight >= bounds.uploads || bytes + o.data.length > bounds.bytes)
-      )
-        await settle();
+      const size = o.data.length;
+      // Room for its bytes too, or nothing else in flight.
+      while (failed === undefined && inFlight > 0 && bytes + size > bounds.bytes) await settle();
       if (failed !== undefined) break;
       inFlight += 1;
-      bytes += o.data.length;
+      bytes += size;
       sent.push(
         remote
           .createBlob(o.data)
@@ -118,7 +116,7 @@ export const upload = async (
           })
           .finally(() => {
             inFlight -= 1;
-            bytes -= o.data.length;
+            bytes -= size;
             wake();
           }),
       );

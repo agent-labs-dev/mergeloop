@@ -159,6 +159,8 @@ describe("one repository's object is never addressed by another's delivery", () 
         pushed: null,
         labeled: null,
         forkLabeled: null,
+        unlabeled: null,
+        labelChanged: [],
       };
       const { applyInTransaction } = await import("./mount/harness.ts");
       const applied = await w.run(applyInTransaction(obj, message));

@@ -83,6 +83,7 @@ export type Event =
 export type Grant =
   /** No credential: the request goes on as it is. */
   | { readonly _tag: "Pass" }
+  /** The gate denied it, or a window refused it: it does not go on. */
   | { readonly _tag: "Refused" }
   | { readonly _tag: "OverBudget" }
   | { readonly _tag: "Inject"; readonly credential: Credential; readonly token: string };
@@ -112,13 +113,15 @@ export const step = (s: State, e: Event): { readonly state: State; readonly answ
         return { state: s, answer: { _tag: "OverBudget" } };
       const seen = Windows.see(s.run, e.decision, e.now);
       const cred = seen.inject === null ? undefined : s.creds[seen.inject];
-      const answer: Grant = seen.refused
-        ? REFUSED
-        : seen.inject === null
-          ? PASS
-          : cred?._tag === "Held"
-            ? { _tag: "Inject", credential: seen.inject, token: cred.token }
-            : REFUSED;
+      // A denied request is refused here too; the windows still see it, and close as they would.
+      const answer: Grant =
+        seen.refused || e.decision._tag === "Deny"
+          ? REFUSED
+          : seen.inject === null
+            ? PASS
+            : cred?._tag === "Held"
+              ? { _tag: "Inject", credential: seen.inject, token: cred.token }
+              : REFUSED;
       // The windows this request closed, its own last use among them, close their credentials:
       // the token goes on this request, and is owed a revoke in the same write.
       return { state: closeAll({ ...s, run: seen.run }, seen.closed), answer };

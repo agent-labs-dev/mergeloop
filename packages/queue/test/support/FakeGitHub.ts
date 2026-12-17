@@ -222,6 +222,8 @@ export class State {
   failingAlways: Array<string> = [];
   /** New: the next call of each of these names fails once, with a 502. */
   failNext: Array<string> = [];
+  /** The next call of each name is answered not found, naming no PR: the repo itself gone. */
+  notFoundNext: Array<string> = [];
   /** New: the next merge fails with a 502, after GitHub merged it or before. */
   mergeFails: Option.Option<"before" | "after"> = Option.none();
 
@@ -868,6 +870,11 @@ export class Fake {
             );
           }
           if (s.failingAlways.includes(name)) return fail(`${name}: 500 Internal Server Error`);
+          const gone = s.notFoundNext.indexOf(name);
+          if (gone >= 0) {
+            s.notFoundNext.splice(gone, 1);
+            return notFound(`repo, at ${name}`);
+          }
           const once = s.failNext.indexOf(name);
           if (once >= 0) {
             s.failNext.splice(once, 1);

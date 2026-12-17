@@ -21,6 +21,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./FakeGitHub.ts";
 import { ENQUEUED, type Env, type Fault, onHold, Run, seed } from "./Run.ts";
+import { generated } from "./shapes.ts";
 
 interface Scenario {
   readonly name: string;
@@ -69,6 +70,18 @@ interface Ended {
   readonly log: ReadonlyArray<ReadonlyArray<unknown>>;
 }
 
+/**
+ * Main's own: a cut at one commit of a sync letting more than `DEQUEUE_CHUNK` PRs go leaves the
+ * outbox's wakeup armed with nothing left to deliver (shown on main with the same shape).
+ */
+const OUTBOX_WAKEUP: Gap = {
+  window: () => true,
+  forgive: (cut) => ({
+    ...cut,
+    outcome: { ...cut.outcome, wakeups: cut.outcome.wakeups.filter((w) => w !== "outbox") },
+  }),
+};
+
 const PRIORITY = "mergeloop:priority";
 const LEFT = "Left the queue: the `mergeloop` label was removed. Add it again to queue it.";
 
@@ -108,91 +121,6 @@ export const ejectedReadAsCancelled = (prs: ReadonlyArray<number>): Gap => ({
         ),
       },
     ];
-  },
-});
-
-/**
- * A fork stack's labels written, the tick's commit cut: its layers carry `failed`, neither the
- * trigger, and no exit, event or comment says why; nothing reads them again. The Rust's crash
- * between its labels and its exits leaves the same. All else is the whole run's.
- */
-const forkStackUnsaid: Gap = {
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) =>
-      typeof b === "string" && b.startsWith("Stacks with a PR from a fork");
-    const of = (n: unknown) => n === 1 || n === 2;
-    return [
-      {
-        outcome: {
-          ...o,
-          comments: o.comments.filter(([n, b]) => !(of(n) && said(b))),
-          statusComments: o.statusComments.filter((c) => !(of(c.pr) && said(c.body))),
-          events: o.events.filter(([n, k]) => !(of(n) && k === "ejected")),
-          exits: o.exits.filter(([n]) => !of(n)),
-          exitHeads: o.exitHeads.filter(([n]) => !of(n)),
-        },
-        log: log.filter((e) => !(e[0] === "stickyComment" && of(e[1]) && said(e[2]))),
-      },
-    ];
-  },
-};
-
-/**
- * A fork PR's drop in a sync, its trigger label off, the tick's commit cut: the replay reads it
- * no longer labeled, so it is out with no event or comment of why; its priority label came off
- * first. The Rust's crash there leaves the drop recorded, and
- * nothing said either. All else is the whole run's.
- */
-const forkDropUnsaid = (kind: string, pin?: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.filter(([n, b]) => !(n === 1 && said(b))),
-      statusComments: o.statusComments.filter((c) => !(c.pr === 1 && said(c.body))),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      // The drop's clearing of its pin is lost with its commit: the row stays, and counts for
-      // nothing, the timeline showing the label off.
-      marks:
-        pin === undefined
-          ? o.marks
-          : [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-              a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-            ),
-    };
-    const unsaid = log.filter((e) => !(e[0] === "stickyComment" && e[1] === 1 && said(e[2])));
-    return [{ outcome, log: unsaid }];
-  },
-});
-
-/**
- * A queued fork's drop in a sync, its trigger label off, the tick's commit cut: the replay reads
- * the label off as a person's removal, as an ejection's (`ejectedReadAsCancelled`): it leaves the
- * queue with the comment that says so, the drop's own record lost, and its pin's row kept, which
- * counts for nothing, the timeline showing the label off. The Rust's crash there leaves the drop
- * recorded, and the same comment.
- */
-const syncDropReadAsLeft = (kind: string, pin: string): Gap => ({
-  window: took(["removeLabel", 1, TRIGGER]),
-  ends: ({ outcome: o, log }: Ended): ReadonlyArray<Ended> => {
-    const said = (b: unknown) => typeof b === "string" && b.startsWith("Dequeued:");
-    const outcome: Outcome = {
-      ...o,
-      comments: o.comments.map(([n, b]) => [n, n === 1 && said(b) ? LEFT : b] as const),
-      statusComments: o.statusComments.map((c) =>
-        c.pr === 1 && said(c.body) ? { ...c, body: LEFT } : c,
-      ),
-      events: o.events.filter(([n, k]) => !(n === 1 && k === kind)),
-      marks: [...o.marks, { pr: 1, label: TRIGGER, head_sha: pin }].sort((a, b) =>
-        a.pr !== b.pr ? a.pr - b.pr : a.label < b.label ? -1 : 1,
-      ),
-    };
-    const left = log.map((e) =>
-      e[0] === "stickyComment" && e[1] === 1 && said(e[2]) ? [e[0], e[1], LEFT, ...e.slice(3)] : e,
-    );
-    return [{ outcome, log: left }];
   },
 });
 
@@ -662,7 +590,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
           [2, "ejected"],
         ]);
       }),
-    gap: forkStackUnsaid,
   },
   {
     name: "aForkPrPinnedByALateWebhookMerges",
@@ -693,7 +620,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["pushed"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("pushed", "pr-1-v0"),
   },
   {
     name: "aForkPrWhoseWebhookNeverComesLeavesWhenItsWaitRunsOut",
@@ -707,7 +633,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aForkPrPushedToWhileQueuedIsDropped",
@@ -742,6 +667,63 @@ export const scenarios: ReadonlyArray<Scenario> = [
     gap: ejectedReadAsCancelled([1]),
   },
   {
+    // Ejected by the sync: behind its trunk, its fork an organization's, which MergeLoop cannot
+    // push a rebase to.
+    name: "aForkBehindItsTrunkThatCannotBePushedToIsEjected",
+    make: () =>
+      forkRun((s) => {
+        s.addForkPr(1);
+        s.behind.push("pr-1-v0");
+        s.checksOn.set("pr-1-v0", new Map([["ci", "Pending"]]));
+        s.pr(1).headRepository = Option.some({
+          nameWithOwner: "org/r",
+          owner: { kind: "Organization" },
+        });
+      }),
+    seed: pinnedAt("pr-1-v0"),
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
+      }),
+  },
+  {
+    // A queued fork ejected for its block by a tick's sync while another PR's job runs, whose own
+    // sync reads the lane between ticks.
+    name: "aQueuedForkBlockedWhileAJobRunsIsEjected",
+    make: () => {
+      const pending = () => new Map([["ci", "Pending" as const]]);
+      const run = forkRun((s) => {
+        s.addPr(1);
+        s.checksOn.set("pr-1-v0", pending());
+        s.checksOn.set("pr-1-r1", pending());
+        s.addForkPr(2);
+        s.pr(2).headRepository = Option.some({
+          nameWithOwner: "org/r",
+          owner: { kind: "Organization" },
+        });
+        s.checksOn.set("pr-2-v0", pending());
+      });
+      run.withForksLabeled();
+      // Behind its trunk, as a push to the trunk's webhook tells.
+      run.at(35_000, (s) => {
+        s.behind.push("pr-2-v0");
+        return run.webhook();
+      });
+      run.at(5 * MIN, (s) => {
+        s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(2)).toEqual([FAILED]);
+        expect((yield* run.exits()).filter(([n]) => n === 2).map(([, o]) => o)).toEqual([
+          "ejected",
+        ]);
+      }),
+  },
+  {
     name: "aWaitingForkPushedToIsDroppedInTheSync",
     make: () => {
       const run = forkRun((s) => {
@@ -757,7 +739,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["enqueued", "held", "pushed", "dequeued"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: syncDropReadAsLeft("pushed", "pr-1-v0"),
   },
   {
     name: "aForkCarryingThePriorityLabelIsDropped",
@@ -774,7 +755,6 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(yield* run.kinds(1)).toEqual(["unpinned"]);
         expect(run.labels(1)).toEqual([]);
       }),
-    gap: forkDropUnsaid("unpinned"),
   },
   {
     name: "aLayerJoinsAndLeavesAStandingStack",
@@ -865,6 +845,17 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.gh.state.branches.get("release")).toBe("merge-2");
       }),
   },
+  // The generated shapes, played whole and cut as every scenario is.
+  ...generated()
+    .filter((g) => g.differential !== true)
+    .map(
+      ({ name, make, seed, gap }): Scenario =>
+        gap === "outboxWakeup"
+          ? { name, make, seed, gap: OUTBOX_WAKEUP }
+          : // A tick that finishes a cut ending decides nothing else: the sync's other changes come
+            // in the next, so the PRs' records interleave otherwise, each PR's own the same.
+            { name, make, seed, lanes: true },
+    ),
 ];
 
 /**
@@ -944,6 +935,8 @@ const byPr = (o: Outcome) => {
   return {
     ...o,
     events: prs.map((n) => o.events.filter(([m]) => m === n)),
+    exits: prs.map((n) => o.exits.filter(([m]) => m === n)),
+    exitHeads: prs.map((n) => o.exitHeads.filter(([m]) => m === n)),
     comments: prs.map((n) => o.comments.filter(([m]) => m === n)),
     // Ids follow the order comments were posted in across PRs.
     statusComments: [...o.statusComments]
@@ -977,7 +970,9 @@ export const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, c
       yield* run.webhook();
       yield* run.quiet();
       if (checked && scenario.check !== undefined) yield* scenario.check(run);
-      return { run, outcome: yield* outcome(run) };
+      // Each trunk's lane as stored, whole: a merge intent or a bisect left behind shows here.
+      const lanes = (yield* (yield* RepoStore).lanes).map((l) => [l.trunk, l.lane] as const);
+      return { run, outcome: yield* outcome(run), lanes };
     }),
     run.layer,
   );
@@ -1008,6 +1003,7 @@ export const same = (scenario: Scenario, cut: Played, whole: Played, what: strin
       : l;
   const log = split(repeated);
   const wholeLog = split(whole.run.gh.log);
+  expect(cut.lanes, `${what}: each trunk's lane`).toEqual(whole.lanes);
   if (scenario.lanes === true) {
     expect(byPr({ ...cut.outcome, comments }), what).toEqual(byPr(whole.outcome));
     expect(logByPr(log), what).toEqual(logByPr(whole.run.gh.log));

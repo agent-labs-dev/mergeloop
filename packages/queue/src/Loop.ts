@@ -125,9 +125,6 @@
 //   (`loopEdgeCases.test.ts`).
 // - A merge resumed on a read that still shows its PR open is asked for again, as the Rust's
 //   `resume_merge` asks; GitHub answers it merged or refuses it.
-// - An eviction between a fork stack's labels and the tick's commit leaves its layers carrying
-//   `failed`, neither the trigger, and nothing said; nothing reads them again. The Rust's crash
-//   between its labels and its exits leaves the same (`crashSafety.test.ts`, `forkStackUnsaid`).
 // - A stack merge GitHub lands in part, and a cut right after it: the replay reads the landed
 //   layer as left, and the open ones leave and join again, where the run not cut keeps their
 //   place. Both paths are the Rust's (`crashSafety.test.ts`, `prefixReplayedAsLeft`).
@@ -148,11 +145,11 @@
 //   job again on the new head (`loopEdgeCases.test.ts`, a `fails` test). Its first try may not see one,
 //   as the Rust's `pushDuringInitialRebaseDoesNotBlameTheUnjudgedFix` holds, and a try cannot
 //   tell itself from the first without state.
-// - An eviction between a fork drop's labels and the tick's commit leaves a fork not yet queued
-//   out with nothing said, and a queued one as a person's removal; one between a fork drop's
-//   labels and its job step's commit reads as a person's removal, as an ejection's. The Rust's
-//   crash there leaves the drop recorded. The pin's row stays, and counts for nothing
-//   (`crashSafety.test.ts`, `forkDropUnsaid`, `syncDropReadAsLeft`, `pushedReadAsCancelled`).
+// - An eviction between a fork drop's labels and its job step's commit reads as a person's
+//   removal, as an ejection's. The Rust's crash there leaves the drop recorded
+//   (`crashSafety.test.ts`, `pushedReadAsCancelled`). A sync's drop or ejection cut before its
+//   commit is finished by the next tick as decided, from the mark it committed before its labels
+//   (`ENDING`).
 //
 // Where it differs from the Rust otherwise: comments go out after the commit, a merge's after its
 // labels; the body names the closed issues before the merge as the Rust's, and a merged PR loses
@@ -618,6 +615,65 @@ const retryKey = (labels: RepoConfig.Labels): string =>
   `${RepoConfig.RETRY_MARK_PREFIX}${labels.failed}`;
 
 /**
+ * An ending a sync decided, kept under each PR's name with the retry marks, before its labels go
+ * out: the queue's decision to end the enqueue, for its reason, at its heads. Only the commit that
+ * records it clears it (`finishEnding`); a step cut before then leaves it for the next tick to
+ * finish. The retry marks' prefix is one the read never sweeps as a pin, and no label can have.
+ */
+const ENDING = `${RepoConfig.RETRY_MARK_PREFIX}ending`;
+
+/**
+ * The lane change a sync's ending makes, as main's `Lane.sync` makes it in the step that decides
+ * it: the entry numbered as the ending's unit, on that sync's trunk, gone with its failures, and
+ * each PR of the unit as read (`prsOf`, in its order) exited (`exitLeft`). None when no entry
+ * holds the unit.
+ */
+const Stored = Schema.Struct({
+  trunk: Schema.String,
+  number: Schema.Number,
+  prs: Schema.Array(Schema.Number),
+});
+type Stored = typeof Stored.Type;
+
+/** The lane change of ending `unit` on `trunk`, whose lane the sync read as `lane`. */
+const storedOf = (trunk: string, lane: Lane.Lane, unit: Unit): Stored | null =>
+  lane.entries.some((x) => x.number === unit.number)
+    ? { trunk, number: unit.number, prs: unitPrs(unit) }
+    : null;
+
+/** The labels an ending writes, as the repo's config named them when it was decided. */
+const EndingLabels = Schema.Struct({
+  trigger: Schema.String,
+  priority: Schema.String,
+  failed: Schema.String,
+});
+
+const Ending = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("eject"),
+    labels: EndingLabels,
+    trunk: Schema.String,
+    why: Schema.String,
+    reason: Schema.String,
+    forked: Schema.Boolean,
+    /** Every PR the ejection takes out, the head it judged, and whether it carried the trigger. */
+    prs: Schema.Array(Schema.Tuple([Schema.Number, Schema.NullOr(Schema.String), Schema.Boolean])),
+    entry: Schema.NullOr(Stored),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("drop"),
+    labels: EndingLabels,
+    why: Schema.String,
+    drop: Schema.String,
+    entry: Schema.NullOr(Stored),
+  }),
+]);
+type Ending = typeof Ending.Type;
+const EndingJson = Schema.fromJsonString(Ending);
+const encodeEnding = Schema.encodeSync(EndingJson);
+const decodeEnding = Schema.decodeUnknownSync(EndingJson);
+
+/**
  * Rust's `read_repo`. `None` while the config file does not parse: the queue is paused. GitHub's
  * labels, read fresh, say who is in the queue: every open PR with the trigger label, whatever else
  * it carries, but one seen merged within `MERGED_FOR`, which a lagging read may still show open:
@@ -865,6 +921,24 @@ const exit = (
 const comment = (p: Pending, pr: PrNumber, body: string) => p.write({ op: "comment", pr, body });
 
 /**
+ * An entry leaves its trunk's lane, and with it all the lane keeps of it: the entry, as a suspect
+ * of the bisect too (`Lane.remove`; `Lane.eject` ends the bisect it was the suspect of), a merge
+ * intent naming it, and the trunk's count of its failures. A run is not the lane's: a lane step
+ * ends its own.
+ */
+const leaveLane = (
+  p: Pending,
+  trunk: string,
+  lane: Lane.Lane,
+  number: PrNumber,
+  how: "removed" | "ejected" = "removed",
+): Lane.Lane => {
+  p.clearFailing(trunk, number);
+  const rest = { ...lane, merging: Option.filter(lane.merging, (m) => m.number !== number) };
+  return how === "ejected" ? Lane.eject(rest, number) : Lane.remove(rest, number);
+};
+
+/**
  * Rust's `exit_left`: the PRs that left the queue without MergeLoop merging them. The `has_left`
  * guard is for a lane whose PR left while its entry stayed: the Rust's lanes can hold one, as a
  * tick cut short after an exit and before its lane was saved left it, and a lane carried over from
@@ -946,9 +1020,11 @@ const commentLeft = (
 /**
  * Rust's `eject`: each PR's retry mark, its labels, then its comment and exit. The marks commit
  * first, on their own, as the Rust saves them before it writes the labels: an eviction after the
- * labels keeps them. The failed label goes on every PR before the trigger label comes off any,
- * where the Rust takes it off first: no read between shows a PR with neither, nor a stack with a
- * layer unlabeled, which would read as a person taking it out of the queue.
+ * labels keeps them. A sync's ejection is marked with them (`ENDING`), for the next tick to finish
+ * if its step is cut before its commit; a job's has its run's `ejecting`. The failed label goes on
+ * every PR before the trigger label comes off any, where the Rust takes it off first: no read
+ * between shows a PR with neither, nor a stack with a layer unlabeled, which would read as a
+ * person taking it out of the queue.
  */
 const eject = (
   repo: RepoName,
@@ -960,32 +1036,76 @@ const eject = (
   why: string,
   reason: string,
   forked = false,
+  /** A sync's: its ending is marked with the retry marks, with the entry holding its unit. */
+  inSync?: { readonly entry: Stored | null },
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const gh = yield* GitHub;
     const labels = RepoConfig.labels(settings);
     // An ejection for its checks is queued again once a newer head passes them.
     const marks = new Pending(`${p.key}/marks`, p.now);
+    const ending: Ending | undefined = inSync
+      ? {
+          entry: inSync.entry,
+          kind: "eject",
+          labels,
+          trunk,
+          why,
+          reason,
+          forked,
+          prs: prs.map(([n, h, c]) => [n, Option.getOrNull(h), c] as const),
+        }
+      : undefined;
     for (const [n, head] of prs) {
       const judged = reason === "checks-failed" ? Option.getOrElse(head, () => "") : "";
       marks.setLabelHead(n, retryKey(labels), judged);
+      if (ending !== undefined) marks.setLabelHead(n, ENDING, encodeEnding(ending));
     }
     yield* marks.commit(Option.none());
-    for (const [n] of prs) yield* labelWrites(gh.addLabel(repo, n, labels.failed));
+    if (ending !== undefined) return yield* finishEnding(repo, p, summaries, labels, ending);
+    yield* ejectionLabels(repo, labels, prs);
+    for (const [n, head] of prs) {
+      p.clearLabelHead(n, labels.trigger);
+      sayEjected(p, summaries, trunk, labels, n, head, why, reason, forked);
+    }
+  });
+
+/**
+ * An ejection's labels: the failed label on every PR, then the trigger off each that carries it.
+ * Each write is as it was if made again.
+ */
+const ejectionLabels = (
+  repo: RepoName,
+  labels: RepoConfig.Labels,
+  prs: ReadonlyArray<readonly [number, unknown, boolean, ...Array<unknown>]>,
+): Effect.Effect<void, LoopError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    for (const [n] of prs) yield* labelWrites(gh.addLabel(repo, n as PrNumber, labels.failed));
     // Only off a layer that carries it: one asked of a layer without it could only be refused, and
     // leave the PRs carrying `failed` with nothing said.
     for (const [n, , carrying] of prs) {
-      if (carrying) yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
-      p.clearLabelHead(n, labels.trigger);
-    }
-    for (const [n, head] of prs) {
-      const again = forked
-        ? forkAgain(labels.trigger, "to retry")
-        : `Add \`${labels.trigger}\` again to retry.`;
-      comment(p, n, `${why}\n\n${again}`);
-      exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
+      if (carrying) yield* labelWrites(gh.removeLabel(repo, n as PrNumber, labels.trigger));
     }
   });
+
+/** What an ejection of `n` records once its labels are written: its comment and its exit. */
+const sayEjected = (
+  p: Pending,
+  summaries: Summaries,
+  trunk: string,
+  labels: RepoConfig.Labels,
+  n: PrNumber,
+  head: Option.Option<string>,
+  why: string,
+  reason: string,
+  forked: boolean,
+) => {
+  const again = forked
+    ? forkAgain(labels.trigger, "to retry")
+    : `Add \`${labels.trigger}\` again to retry.`;
+  comment(p, n, `${why}\n\n${again}`);
+  exit(p, summaries, trunk, n, "ejected", why, Option.some(reason), head);
+};
 
 // Fork PRs: Rust's `fork_pin`, `drop_fork` and `fork_block`.
 
@@ -1220,7 +1340,8 @@ const unpinned = (why: Unpinned) =>
  * The labels are written first, before the step commits: a refusal fails it (`LabelsRefused`)
  * with nothing recorded, and the PR's wait for its pin, if it had one, goes on. The Rust recorded
  * the drop before its labels, and had forgotten the wait: a refusal there recorded a drop that
- * did not happen, and the PR waited `PIN_WAIT` afresh.
+ * did not happen, and the PR waited `PIN_WAIT` afresh. A sync's drop is marked before its labels
+ * (`ENDING`), for the next tick to finish if its step is cut before its commit.
  */
 const dropFork = (
   repo: RepoName,
@@ -1229,22 +1350,198 @@ const dropFork = (
   n: PrNumber,
   kind: string,
   why: string,
+  /** A sync's: its ending is marked before its labels, with the entry holding its unit. */
+  inSync?: { readonly summaries: Summaries; readonly entry: Stored | null },
 ): Effect.Effect<void, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     const labels = RepoConfig.labels(settings);
+    if (inSync !== undefined) {
+      const ending: Ending = { kind: "drop", labels, why, drop: kind, entry: inSync.entry };
+      const mark = new Pending(`${p.key}/marks`, p.now);
+      mark.setLabelHead(n, ENDING, encodeEnding(ending));
+      yield* mark.commit(Option.none());
+      return yield* finishEnding(repo, p, inSync.summaries, labels, ending, n);
+    }
     // The priority label first: a stop between the two leaves the PR queued, for the next tick to
     // drop again, never out of the queue still carrying it. The Rust's took the trigger off first.
     yield* labelWrites(gh.removeLabel(repo, n, labels.priority));
     yield* labelWrites(gh.removeLabel(repo, n, labels.trigger));
-    p.record(n, kind, why);
-    p.endForkWait(n);
+    sayDropped(p, labels, n, kind, why);
+  });
+
+/** What a fork's drop records once its labels are written: its event and its comment. */
+const sayDropped = (
+  p: Pending,
+  labels: RepoConfig.Labels,
+  n: PrNumber,
+  kind: string,
+  why: string,
+) => {
+  p.record(n, kind, why);
+  p.endForkWait(n);
+  p.clearLabelHead(n, labels.trigger);
+  comment(
+    p,
+    n,
+    `Dequeued: ${why}. MergeLoop merges a PR from a fork only as it was when its label went on. ${forkAgain(labels.trigger, "to queue it as it is now")}`,
+  );
+};
+
+/**
+ * Finishes an ending a sync decided and marked (`ENDING`), as the step that decided it does right
+ * after its mark commits: its labels, each as it was if made again, then its records and the mark
+ * cleared (`endingRecords`). It changes no lane: that step's own `Lane.sync` takes the ending's
+ * entry out, with its PRs dropped. A refused label write fails it (`LabelsRefused`): the sync sets
+ * the unit aside, as main's does, and the mark stays, as some of its labels may be written, for
+ * the next tick to finish (`finishMarks`).
+ */
+const finishEnding = (
+  repo: RepoName,
+  p: Pending,
+  summaries: Summaries,
+  labels: RepoConfig.Labels,
+  ending: Ending,
+  dropped: PrNumber = 0 as PrNumber,
+): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    yield* endingLabels(repo, labels, ending, dropped, new Set());
+    endingRecords(p, summaries, labels, ending, dropped, new Set());
+  });
+
+/** An ending's own PRs: an ejection's, or the dropped PR. */
+const endingPrs = (ending: Ending, dropped: PrNumber): ReadonlyArray<PrNumber> =>
+  ending.kind === "eject" ? ending.prs.map(([n]) => n as PrNumber) : [dropped];
+
+/** An ending's labels, each as it was if made again: none on a PR that left (`left`). */
+const endingLabels = (
+  repo: RepoName,
+  labels: RepoConfig.Labels,
+  ending: Ending,
+  dropped: PrNumber,
+  left: ReadonlySet<PrNumber>,
+): Effect.Effect<void, LoopError, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    if (ending.kind === "eject") {
+      yield* ejectionLabels(
+        repo,
+        labels,
+        ending.prs.filter(([n]) => !left.has(n as PrNumber)),
+      );
+    } else if (!left.has(dropped)) {
+      // The priority label first: a stop between the two leaves the PR queued, for the next tick to
+      // drop again, never out of the queue still carrying it.
+      yield* labelWrites(gh.removeLabel(repo, dropped, labels.priority));
+      yield* labelWrites(gh.removeLabel(repo, dropped, labels.trigger));
+    }
+  });
+
+/**
+ * What an ending's mark records, as the step that decided it commits it: each PR's exit or event,
+ * comment and pin, and the mark cleared; nothing of a PR that left (`left`), which leaves as any
+ * PR that left does.
+ */
+const endingRecords = (
+  p: Pending,
+  summaries: Summaries,
+  labels: RepoConfig.Labels,
+  ending: Ending,
+  dropped: PrNumber,
+  left: ReadonlySet<PrNumber>,
+) => {
+  for (const n of endingPrs(ending, dropped)) {
+    p.clearLabelHead(n, ENDING);
+    if (left.has(n)) continue;
+    if (ending.kind === "drop") {
+      sayDropped(p, labels, n, ending.drop, ending.why);
+      continue;
+    }
+    const head = ending.prs.find(([m]) => m === n)?.[1] ?? null;
     p.clearLabelHead(n, labels.trigger);
-    comment(
-      p,
-      n,
-      `Dequeued: ${why}. MergeLoop merges a PR from a fork only as it was when its label went on. ${forkAgain(labels.trigger, "to queue it as it is now")}`,
-    );
+    const { trunk, why, reason, forked } = ending;
+    sayEjected(p, summaries, trunk, labels, n, Option.fromNullishOr(head), why, reason, forked);
+  }
+};
+
+/** Whether a cut step left an ending marked: then the repo syncs nothing until it is finished. */
+const endingsMarked: Effect.Effect<boolean, StoreError, RepoStore> = Effect.map(
+  Effect.flatMap(RepoStore, (store) => store.labelRows),
+  (rows) => rows.some((r) => r.label === ENDING),
+);
+
+/**
+ * Finishes every ending a cut step left marked (`ENDING`), and nothing else: a tick that finds one
+ * does this alone, and the next tick reads the repo afresh, with no mark, on main's path. Each
+ * ending as its record says: its labels and records (`finishEnding`), and its lane change as the
+ * deciding sync's `Lane.sync` made it: the recorded entry leaves the stored lane of its trunk
+ * (`leaveLane`) and each of the unit's PRs is exited (`exitLeft`), every other entry left as it
+ * is. GitHub is read for each PR's own state alone: one merged, closed or gone gets no label, and
+ * an exit and its word of leaving only with an enqueue open; one gone is never read again. A
+ * refused label write fails the tick and the marks stay, cut or not: the repo's queue waits until
+ * the ending's labels can be written. Main's sync sets only the refused unit aside and syncs on,
+ * and its next tick decides the unit again from what GitHub shows (`sameAsMain`, named there).
+ */
+const finishMarks = (repo: RepoName, p: Pending): Effect.Effect<void, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const store = yield* RepoStore;
+    const builders = yield* Builders;
+    const rows = (yield* store.labelRows).filter((r) => r.label === ENDING);
+    // The repo read as every tick reads it, and nothing decided of it: after a cut, the queue never
+    // acts on the read nearest the interrupted writes, but on the next tick's. A snapshot that still
+    // lags them one tick later is acted on, as on main, where the same lag makes an uncut ejection
+    // record twice (`syncEndingLagAsMain`).
+    const [first] = rows;
+    if (first !== undefined) yield* gh.snapshot(repo, decodeEnding(first.head).labels);
+    const seen = new Set<PrNumber>();
+    for (const row of rows) {
+      if (seen.has(row.pr)) continue;
+      const ending = decodeEnding(row.head);
+      const { labels } = ending;
+      const prs = endingPrs(ending, row.pr);
+      for (const n of prs) seen.add(n);
+      const summaries = new Map<PrNumber, Lane.PrSummary>();
+      const left = new Set<PrNumber>();
+      const gone = new Set<PrNumber>();
+      for (const n of ending.entry?.prs ?? prs) {
+        const read = yield* Effect.result(gh.pullRequest(repo, n as PrNumber));
+        if (Result.isSuccess(read)) {
+          const pr = read.success;
+          summaries.set(pr.number, yield* builders.summary(pr.number, PullRequest.summary(pr)));
+          if (pr.state !== "OPEN") left.add(pr.number);
+        } else if (read.failure._tag === "GitHubNotFound" && read.failure.pr === n) {
+          left.add(n as PrNumber);
+          gone.add(n as PrNumber);
+        } else return yield* read.failure;
+      }
+      yield* endingLabels(repo, labels, ending, row.pr, left);
+      endingRecords(p, summaries, labels, ending, row.pr, left);
+      if (ending.entry === null) continue;
+      const { trunk, number } = ending.entry;
+      const lane = yield* p.loadLane(trunk);
+      if (!lane.entries.some((e) => e.number === number)) continue;
+      p.saveLane(trunk, leaveLane(p, trunk, lane, number as PrNumber));
+      // Each of the unit's PRs exits as main's `Lane.sync` exits it (`exitLeft`). One that left,
+      // which main's sync never reads, exits and says how it left only with an enqueue open: one
+      // GitHub no longer has is not read again.
+      const exiting: Array<PrNumber> = [];
+      for (const n of ending.entry.prs.map((m) => m as PrNumber)) {
+        if (!left.has(n)) exiting.push(n);
+        else if (Option.isNone(yield* store.lastEnqueued(n)) || (yield* p.hasLeft(n))) continue;
+        else if (gone.has(n))
+          exit(p, summaries, trunk, n, "dequeued", "left the queue", Option.none(), Option.none());
+        else exiting.push(n);
+      }
+      const fresh = yield* exitLeft(repo, p, summaries, trunk, exiting);
+      // The ending's own PRs say why in their comment; one that left since says how it left.
+      yield* commentLeft(
+        repo,
+        p,
+        labels.trigger,
+        fresh.filter((m) => left.has(m)),
+      );
+    }
   });
 
 /**
@@ -1542,6 +1839,14 @@ export const tickStep = (
     const key = `${due[0]}@${seq}`;
     const repoPart = new Pending(key, now);
     repoPart.setMeta(META.steps, String(seq + 1));
+    // A cut step left an ending marked: this tick finishes it and does nothing else (`finishMarks`),
+    // and the next, at once, reads the repo afresh. After a cut, one tick syncs nothing.
+    if (yield* endingsMarked) {
+      yield* finishMarks(repo, repoPart);
+      repoPart.arm(TICK, now);
+      yield* repoPart.commit(Option.some(due));
+      return [];
+    }
     repoPart.setMeta(META.ticks, String((yield* metaNumber(META.ticks)) + 1));
     repoPart.setMeta(META.tickAt, String(now));
     repoPart.prune(now - ms(KEEP_FOR));
@@ -1792,9 +2097,12 @@ const syncLane = (
         );
         const why = "Stacks with a PR from a fork are not supported yet.";
         // A refusal leaves this stack for the next tick, as a stack's label write does: the trunk
-        // syncs on. The ejection's own writes were buffered after its labels, so none is kept.
+        // syncs on. The ejection's own writes were buffered after its labels, so none is kept: its
+        // mark stays, for the next tick to finish (`finishMarks`).
         const ejected = yield* Effect.result(
-          eject(repo, p, summaries, trunk, settings, judged, why, "fork", true),
+          eject(repo, p, summaries, trunk, settings, judged, why, "fork", true, {
+            entry: storedOf(trunk, lane0, unit),
+          }),
         );
         if (Result.isFailure(ejected)) {
           if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
@@ -1819,7 +2127,10 @@ const syncLane = (
             continue;
           }
           const gone = yield* Effect.result(
-            dropFork(repo, p, settings, unit.number, pinned.drop, pinned.why),
+            dropFork(repo, p, settings, unit.number, pinned.drop, pinned.why, {
+              summaries: read.summaries,
+              entry: storedOf(trunk, lane0, unit),
+            }),
           );
           if (Result.isFailure(gone)) {
             if (gone.failure._tag !== "LabelsRefused") return yield* gone.failure;
@@ -1862,7 +2173,9 @@ const syncLane = (
             const why = `Ejected: ${block.value.why}.`;
             const judged = [[t.number, Option.some(t.headRefOid), true] as const];
             const ejected = yield* Effect.result(
-              eject(repo, p, read.summaries, trunk, settings, judged, why, "fork", true),
+              eject(repo, p, read.summaries, trunk, settings, judged, why, "fork", true, {
+                entry: storedOf(trunk, lane0, unit),
+              }),
             );
             if (Result.isFailure(ejected)) {
               if (ejected.failure._tag !== "LabelsRefused") return yield* ejected.failure;
@@ -2279,7 +2592,7 @@ const resumeMerge = (
       const current = yield* gh.pullRequest(repo, merge.top);
       const topSha = yield* gh.mergedAs(repo, merge.top, current.headRefOid);
       if (Option.isSome(topSha)) {
-        lane = Lane.remove({ ...lane, merging: Option.none() }, merge.number);
+        lane = leaveLane(p, trunk, lane, merge.number);
         yield* merged(
           repo,
           p,
@@ -2291,15 +2604,13 @@ const resumeMerge = (
           topSha.value,
         );
         p.saveLane(trunk, lane);
-        p.clearFailing(trunk, merge.number);
         return true;
       }
     }
     lane = { ...lane, merging: Option.none() };
     if (Option.isSome(sha)) {
-      lane = Lane.remove(lane, merge.number);
+      lane = leaveLane(p, trunk, lane, merge.number);
       yield* merged(repo, p, read.summaries, trunk, read.settings, merge.prs, merge.top, sha.value);
-      p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
     return Option.isSome(sha);
@@ -3073,6 +3384,10 @@ const syncWhileRunning = (c: Ctx): Effect.Effect<boolean, GitHubRateLimited, Loo
     const sp = new Pending(`${c.p.key}/sync`, c.p.now);
     const synced = yield* bestEffort(
       Effect.gen(function* () {
+        // An ending a cut step left marked: the lane step syncs nothing until a tick finished it.
+        if (yield* endingsMarked) {
+          return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
+        }
         const found = yield* readRepo(c.repo, sp, false);
         if (Option.isNone(found)) {
           return Option.none<readonly [Lane.Lane, boolean, ReadonlyArray<PrNumber>]>();
@@ -3438,12 +3753,12 @@ const finish = (
     let lane: Lane.Lane = { ...c.lane, merging: Option.none() };
     switch (outcome.kind) {
       case "merged":
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         yield* merged(repo, p, summaries, trunk, settings, prs, prs.at(-1) ?? number, outcome.sha);
         break;
       case "ejected": {
         if (Job.judgedChecks(outcome.reason)) yield* keepCheckListings(c, prs, outcome.heads);
-        lane = Lane.eject(lane, number);
+        lane = leaveLane(p, trunk, lane, number, "ejected");
         // The trigger comes off the layers the read shows carrying it; without a read, off each.
         const carrying = (n: PrNumber) =>
           Option.match(now, {
@@ -3502,7 +3817,7 @@ const finish = (
           }),
         );
         for (const n of prs) p.clearLabelHead(n, settings.label);
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         for (const n of prs) {
           exit(
             p,
@@ -3519,7 +3834,7 @@ const finish = (
         break;
       }
       case "left": {
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         const left = yield* exitLeft(repo, p, summaries, trunk, prs);
         yield* commentLeft(repo, p, settings.label, left);
         break;
@@ -3530,7 +3845,7 @@ const finish = (
         break;
       }
       case "pushed":
-        lane = Lane.remove(lane, number);
+        lane = leaveLane(p, trunk, lane, number);
         yield* dropFork(repo, p, settings, number, outcome.drop, outcome.why);
         exit(p, summaries, trunk, number, "dequeued", outcome.why, Option.none(), Option.none());
         break;
@@ -3626,9 +3941,8 @@ const resumeStep = (
     if (answered.kind === "merged") {
       const summaries = new Map<PrNumber, Lane.PrSummary>();
       yield* entrySummaries(lane.entries, summaries);
-      lane = Lane.remove(lane, merge.number);
+      lane = leaveLane(p, trunk, lane, merge.number);
       yield* merged(repo, p, summaries, trunk, settings, merge.prs, merge.top, answered.sha);
-      p.clearFailing(trunk, merge.number);
     }
     p.saveLane(trunk, lane);
     p.deleteRun(trunk);

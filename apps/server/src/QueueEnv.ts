@@ -15,9 +15,11 @@
 //   own reviews (`@mergeloop/review`). With no sandbox to run a review in, where it is on, the
 //   unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`). Where it is
 //   off, nothing holds a PR, as the Rust's `review_hold` returns at once.
-// - Billing: on where the deployment bills (Stripe's bindings set, `billingOn`): not ported, so
-//   each unit leaves once (`NotPorted`, `billing`). Off, nothing is held or counted, as a
-//   self-hosted Rust runs with `billing: None`.
+// - Billing: as the deployment's Stripe bindings say (`billingSetup`). All set: the plan's gate
+//   (`@mergeloop/billing`) over the workspace's store, its counts kept there, every job counted as
+//   one that ran (no proxy record is read yet). None set: nothing is held or counted, as a
+//   self-hosted Rust runs with `billing: None`. Some set, or unreadable: refused as set wrong, so
+//   each unit leaves once (`NotPorted`, `billing`), told what to set; never a pass.
 // - Prep: off, as the Rust with `MERGEPATROL_PREP=false`: the lane's own job rebases a PR and
 //   waits for its checks before it merges, so nothing passes unchecked. No deployment here turns
 //   it on.
@@ -26,9 +28,11 @@
 // - Sandbox: none yet. Every job's start is refused as not ported (`NotPorted`, `sandbox`): the
 //   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
+
+import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
 import { RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
 import { App, Client, GitHub, Tokens, User } from "@mergeloop/github";
-import { InstanceDefaults, stripeConfig } from "@mergeloop/handlers";
+import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import {
   Analytics,
   Billing,
@@ -46,7 +50,7 @@ import {
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -136,10 +140,15 @@ export const appGitHub = (app: AppNow, installationId: number) =>
     return Context.get(context, GitHub);
   });
 
-/** Whether this deployment bills (Stripe's bindings set). Bindings it cannot read count as on. */
-export const billingOn: Effect.Effect<boolean> = stripeConfig.pipe(
-  Effect.map(Option.isSome),
-  Effect.orElseSucceed(() => true),
+/**
+ * How this deployment bills, as Stripe's bindings say: not at all (none set), with the plan's gate
+ * (all set), or set wrong (some set, or ones it cannot read), which bills nothing and passes
+ * nothing.
+ */
+export type BillingSetup = "off" | "on" | "set wrong";
+export const billingSetup: Effect.Effect<BillingSetup> = stripeConfig.pipe(
+  Effect.map((c): BillingSetup => (Option.isSome(c) ? "on" : "off")),
+  Effect.orElseSucceed((): BillingSetup => "set wrong"),
 );
 
 /** The sandbox of a deployment with none: every job's start refused, as not ported. */
@@ -156,8 +165,10 @@ export interface Given {
   readonly github: GitHub["Service"];
   /** Whether GitHub delivers webhooks here: `webhooksOn`. */
   readonly webhooks: boolean;
-  /** Whether the deployment bills: `billingOn`. */
-  readonly billing: boolean;
+  /** How the deployment bills: `billingSetup`. */
+  readonly billing: BillingSetup;
+  /** Where users reach the dashboard: the plan's hold comments link to it. */
+  readonly publicUrl: string;
   /** A dev stack's test's sandbox; by default none (`noSandbox`). */
   readonly sandbox?: Sandbox["Service"];
 }
@@ -193,7 +204,7 @@ const withCause = (e: StoreError): string =>
 export const queueEnv = (held: Held, given: Given) =>
   Layer.unwrap(
     Effect.gen(function* () {
-      const context = yield* Effect.context<Settings | Vault>();
+      const context = yield* Effect.context<Settings | Vault | BillingStore>();
       const review = yield* reviewGate({
         repo: held.repo,
         sandbox: given.sandbox !== undefined,
@@ -221,20 +232,7 @@ export const queueEnv = (held: Held, given: Given) =>
           }),
         ),
         Layer.succeed(ReviewGate, review),
-        given.billing
-          ? Layer.succeed(
-              Billing,
-              Billing.of({
-                gate: () =>
-                  Effect.fail(
-                    new NotPorted({ feature: "billing", where: "this deployment checks no plan" }),
-                  ),
-                queued: () => Effect.void,
-                jobStarted: () => Effect.void,
-                jobEnded: () => Effect.void,
-              }),
-            )
-          : Billing.off,
+        yield* billing(held, given),
         Analytics.off,
         Prep.off,
         Flakes.off,
@@ -244,6 +242,40 @@ export const queueEnv = (held: Held, given: Given) =>
       );
     }),
   );
+
+/** The repo's `Billing`, as `given.billing` says (`billingSetup`). */
+const billing = (held: Held, given: Given) =>
+  Effect.gen(function* () {
+    if (given.billing === "off") return Billing.off;
+    if (given.billing === "set wrong")
+      return Layer.succeed(
+        Billing,
+        Billing.of({
+          gate: () =>
+            Effect.fail(
+              new NotPorted({
+                feature: "billing",
+                where: `Stripe's bindings are set wrong: set all of ${STRIPE_ENV.join(", ")}, or none`,
+              }),
+            ),
+          queued: () => Effect.void,
+          jobStarted: () => Effect.void,
+          jobEnded: () => Effect.void,
+        }),
+      );
+    const store = yield* BillingStore;
+    const gate = yield* Effect.provide(
+      QueueBilling,
+      QueueBilling.layer({ publicUrl: given.publicUrl }).pipe(
+        Layer.provide(plansFromWorkspace.pipe(Layer.provide(Layer.succeed(BillingStore, store)))),
+        Layer.provide(ProviderVerdict.unrecorded),
+      ),
+    );
+    return Layer.succeed(
+      Billing,
+      Billing.of(forQueue(gate, { installationId: held.installationId, account: held.repo.owner })),
+    );
+  });
 
 /**
  * The world of the queue a delivery hands its facts to (`Hosted.handOver`): those calls write the

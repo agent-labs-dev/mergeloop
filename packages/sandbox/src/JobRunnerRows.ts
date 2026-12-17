@@ -9,6 +9,7 @@ import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as C from "./custody.ts";
+import type * as G from "./grants.ts";
 import type * as JR from "./JobRunner.ts";
 import * as Mailbox from "./mailbox.ts";
 import type * as P from "./proxyToken.ts";
@@ -104,6 +105,7 @@ export const make = Effect.gen(function* () {
   // Kept through a purge: the tokens it owes outlive the record that minted them.
   const custody = one<C.Ledger>("custody");
   const proxy = one<P.Held>("proxy");
+  const budget = one<G.Spent>("budget");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -155,6 +157,8 @@ export const make = Effect.gen(function* () {
         if ((yield* job.get) === undefined) yield* spec.put(undefined);
         const held = yield* proxy.get;
         if (held !== undefined && held.attempt <= attempt) yield* proxy.put(undefined);
+        const spent = yield* budget.get;
+        if (spent !== undefined && spent.attempt <= attempt) yield* budget.put(undefined);
         yield* run(
           sql`DELETE FROM runner_chunk WHERE CAST(substr(part, 1, instr(part, '/') - 1) AS INTEGER) <= ${attempt}`,
         );
@@ -164,6 +168,8 @@ export const make = Effect.gen(function* () {
     putCustody: custody.put,
     proxy: proxy.get,
     putProxy: proxy.put,
+    budget: budget.get,
+    putBudget: budget.put,
     putSpec: spec.put,
     forgetSpec: spec.put(undefined),
     box: box.get,

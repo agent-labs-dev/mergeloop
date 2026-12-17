@@ -55,12 +55,23 @@ export interface Of {
 
 const same = (a: Of, b: Of) => a.attempt === b.attempt && a.run === b.run;
 
-/** The record's live run: its container phase's, before that container reported. */
-export const live = (job: R.Job | undefined): Of | undefined => {
+/**
+ * The record's live run at `now`: its container phase's, before that container reported and within
+ * the phase's deadlines, as the machine judges them at that time.
+ */
+export const live = (job: R.Job | undefined, now: number): Of | undefined => {
   const p = job?.phase;
   if (job === undefined || p === undefined) return undefined;
   if (p._tag !== "Preparing" && p._tag !== "Running" && p._tag !== "Publishing") return undefined;
-  return p.ending === undefined ? { attempt: job.attempt, run: p.run } : undefined;
+  return p.ending === undefined && !R.pastDeadline(job, now)
+    ? { attempt: job.attempt, run: p.run }
+    : undefined;
+};
+
+/** Whether `of` is the record's live run at `now`. */
+export const isLive = (job: R.Job | undefined, of: Of, now: number): boolean => {
+  const alive = live(job, now);
+  return alive !== undefined && same(alive, of);
 };
 
 /** The gate's props of the run `start` begins, from the record it was found current against. */
@@ -69,7 +80,8 @@ export const propsOf = (job: R.Job, start: Start): Rows.Props => {
   if (d === undefined) throw new Error("no custody before the PR is read");
   const base = {
     key: job.digest,
-    nonce: String(start.attempt),
+    // The run's own: `<attempt>/<run>`, as the mailbox reads its caller from it.
+    nonce: `${start.attempt}/${start.run}`,
     host: "",
     repo: d.repo,
     agent: d.agent,

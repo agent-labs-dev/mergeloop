@@ -3,6 +3,7 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as C from "../../src/custody.ts";
+import type * as G from "../../src/grants.ts";
 import * as JR from "../../src/JobRunner.ts";
 import type * as P from "../../src/proxyToken.ts";
 import type * as O from "../../src/RunnerObject.ts";
@@ -11,11 +12,17 @@ import type * as O from "../../src/RunnerObject.ts";
 export const custodyStore = () => {
   let ledger: C.Ledger | undefined;
   let proxy: P.Held | undefined;
+  let budget: G.Spent | undefined;
   return {
     custody: Effect.sync(() => ledger),
     putCustody: (l: C.Ledger) =>
       Effect.sync(() => {
         ledger = l;
+      }),
+    budget: Effect.sync(() => budget),
+    putBudget: (b: G.Spent | undefined) =>
+      Effect.sync(() => {
+        budget = b;
       }),
     proxy: Effect.sync(() => proxy),
     putProxy: (h: P.Held | undefined) =>

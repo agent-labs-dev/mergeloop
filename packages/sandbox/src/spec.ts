@@ -11,6 +11,15 @@ import * as Schema from "effect/Schema";
 import type * as J from "./job.ts";
 import type * as R from "./runner.ts";
 
+/**
+ * The two ceilings what a request carries must stay under, whatever the bounds let it hold: a row
+ * of the object's SQLite (the platform's 2 MB, taken as 2,000,000 bytes), which the record and the
+ * spec are each stored in; and Linux's one argument (`MAX_ARG_STRLEN`, 131,072 bytes), which any
+ * text that becomes a process's argument by itself is. Shown at the worst case in `spec.test.ts`.
+ */
+export const ROW_LIMIT = 2_000_000;
+export const ARG_LIMIT = 131_072;
+
 /** The agent's time and turns, the Rust's `RESOLVER_TIMEOUT` and `RESOLVER_MAX_TURNS`. */
 export const RESOLVER_TIMEOUT_SECS = 15 * 60;
 export const RESOLVER_MAX_TURNS = 100;
@@ -63,7 +72,8 @@ export const jobSpecOf = (job: R.Job): string => {
       timeout_secs: RESOLVER_TIMEOUT_SECS,
       max_turns: RESOLVER_MAX_TURNS,
       api: null,
-      settings_url: s.settingsUrl,
+      // None for a fork's PR, whatever was asked: the Rust's `job_spec` gives it none.
+      settings_url: d.fork ? null : s.settingsUrl,
     },
     task: taskOf(r) as typeof SpecTask.Encoded,
     update: r.update,

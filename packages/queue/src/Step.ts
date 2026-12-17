@@ -265,8 +265,8 @@ export class Pending {
     this.runs.set(trunk, null);
   }
   /**
-   * Commits nothing unless job `id`'s deadline is still `deadline`, the one the step found past:
-   * a job given more time meanwhile (`Queue.jobExtended`) has not timed out.
+   * Commits nothing unless job `id` is still as the step found it, unreported and past `deadline`:
+   * a job given more time meanwhile (`Queue.jobExtended`), or that reported, has not timed out.
    */
   whileDue(id: string, deadline: number): void {
     this.due.push([id, deadline]);
@@ -449,10 +449,11 @@ export class Pending {
       const stood = yield* store.transaction(
         Effect.gen(function* () {
           stopped = [];
-          // A time-out stands only while its job is still due: one given more time since is not.
+          // A time-out stands only while its job is as the step read it: one given more time
+          // since, or that has reported, is read again, and a result is taken before a deadline.
           for (const [id, deadline] of self.due) {
             const job = yield* q.job(id);
-            if (Option.exists(job, (r) => Option.isNone(r.result) && r.deadline > deadline))
+            if (Option.exists(job, (r) => Option.isSome(r.result) || r.deadline !== deadline))
               return false;
           }
           const unchanged = yield* Option.match(self.consumeAt, {

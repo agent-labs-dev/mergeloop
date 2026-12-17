@@ -93,6 +93,25 @@ export const responseOf = (a: Mailbox.Answer): Response => {
   }
 };
 
+/**
+ * `body` as a stream that says its whole length. workerd sends a stream's `content-length` only
+ * when the stream says it (`expectedLength`, its own option, which a variable carries past the DOM
+ * type); without it the header is dropped and the body goes out chunked. Node ignores it.
+ */
+const sized = (body: ReadableStream<Uint8Array>, length: number) => {
+  const reader = body.getReader();
+  const source = {
+    expectedLength: length,
+    async pull(out: ReadableStreamDefaultController<Uint8Array>) {
+      const next = await reader.read();
+      if (next.done) out.close();
+      else out.enqueue(next.value);
+    },
+    cancel: (reason: unknown) => reader.cancel(reason),
+  };
+  return new ReadableStream<Uint8Array>(source);
+};
+
 const FILES = "/jobs/self/files/";
 const BUNDLE = "/jobs/self/bundle/";
 
@@ -207,7 +226,7 @@ const publisher = (
         yield* Effect.promise(() => stored?.stream.cancel().catch(() => {}) ?? Promise.resolve());
         return text(502, "mergeloop mailbox: the part is not stored");
       }
-      return new Response(stored.stream, {
+      return new Response(sized(stored.stream, stored.length), {
         status: 200,
         headers: {
           "content-type": "application/octet-stream",

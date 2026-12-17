@@ -128,18 +128,18 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      * up behind a command in flight.
      */
     let draining = false;
+    /** A drain was asked for while one ran: the running one goes round again before it settles. */
+    let again = false;
     /** A command the drain picked is in flight: from the transaction that picks it to its answer. */
     let flying = false;
     let idle: Deferred.Deferred<void> | undefined;
     /** When the machine's alarm is due for `job`: as stored, or, for a record from before, now. */
     const tickOf = (job: R.Job, now: number) => job.tickAt ?? machine.nextAlarm(job, now);
     /**
-     * The drain is over: the alarm is set for what is left, now no drain will run it. Whatever
-     * that transaction does, a call waiting on the drain is let go.
+     * The drain is over: the alarm is set for what is left, should no drain run it. Whatever that
+     * transaction does, a call waiting on the drain is let go.
      */
     const settle = Effect.suspend(() => {
-      draining = false;
-      flying = false;
       const d = idle;
       idle = undefined;
       return commit(() => Effect.void).pipe(
@@ -301,20 +301,37 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     });
 
     /**
-     * Runs what is owed, unless a drain already runs it. Not cut short when its caller is: what is
-     * owed is run to the end, or the object is gone. Then settled: the alarm set for what is left,
-     * and whoever waits on the drain let go. The drain's failure, else the settling's, is the
-     * caller's.
+     * Runs what is owed, unless a drain already runs it, which then goes round again. Not cut short
+     * when its caller is: what is owed is run to the end, or the object is gone. Then settled: the
+     * alarm set for what is left, and whoever waits on the drain let go. The drain's failure, else
+     * the settling's, is the caller's.
      */
     const drainRun = Effect.uninterruptible(
       Effect.gen(function* () {
-        const ran = yield* Effect.exit(owedRun);
-        const settled = yield* Effect.exit(settle);
-        return yield* ran._tag === "Failure" ? ran : settled;
+        for (;;) {
+          const ran = yield* Effect.exit(owedRun);
+          // Round again, or over, decided and let go in one step: a drain asked for before it is
+          // run again here; one asked for after finds none running and runs its own.
+          const over = yield* Effect.sync(() => {
+            const round = again && ran._tag === "Success";
+            again = false;
+            if (!round) {
+              draining = false;
+              flying = false;
+            }
+            return !round;
+          });
+          if (!over) continue;
+          const settled = yield* Effect.exit(settle);
+          return yield* ran._tag === "Failure" ? ran : settled;
+        }
       }),
     );
     const drain = Effect.suspend(() => {
-      if (draining) return Effect.void;
+      if (draining) {
+        again = true;
+        return Effect.void;
+      }
       draining = true;
       return drainRun;
     });
@@ -323,7 +340,10 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
      * which runs it too.
      */
     const drainLater = Effect.suspend(() => {
-      if (draining) return Effect.void;
+      if (draining) {
+        again = true;
+        return Effect.void;
+      }
       draining = true;
       return Effect.asVoid(Effect.forkDetach(Effect.ignore(drainRun)));
     });

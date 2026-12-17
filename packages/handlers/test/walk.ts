@@ -1094,8 +1094,9 @@ export const signInAs = (route: Route) =>
     }
   });
 
-/** Sends every route as every kind, each on a fresh world, over `ports`. */
-export const walk = (ports: Ports = {}) => Effect.map(walkIn({ ports }), (w) => w.steps);
+/** Sends every route (or each of `routes`) as every kind, each on a fresh world, over `ports`. */
+export const walk = (ports: Ports = {}, routes: ReadonlyArray<Route> = ROUTES) =>
+  Effect.map(walkIn({ ports }, Effect.void, routes), (w) => w.steps);
 
 /**
  * As `walk`, in a world `options` set up, each request after `seed` and then `more`: what every
@@ -1105,11 +1106,12 @@ export const walkIn = (
   options: AppOptions,
   // biome-ignore lint/suspicious/noExplicitAny: whatever the world provides.
   more: Effect.Effect<void, unknown, any> = Effect.void,
+  routes: ReadonlyArray<Route> = ROUTES,
 ) =>
   Effect.gen(function* () {
     const steps: Array<Step> = [];
     const logs: Array<string> = [];
-    for (const route of ROUTES) {
+    for (const route of routes) {
       for (const kind of KINDS) {
         const a = app({
           realProviders: route.providers?.init ?? {},

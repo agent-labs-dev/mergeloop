@@ -110,7 +110,8 @@ jobs:
         run: echo "packages=$(node scripts/sweeps-packages.mjs)" >> "$GITHUB_OUTPUT"
 
   # Each package's sweeps (`test/sweeps`, `pnpm test:sweeps`): the queue's crash-safety scenarios
-  # and its fork search, the proxy's generated matrices and its heap measured in child processes. A
+  # and its fork search, the proxy's generated matrices and its heap measured in child processes,
+  # the handlers' walks over wrong ports, every route's repeats and every checkout order. A
   # job of its own for each package, beside `ts`, so no package's sweeps wait on another's or share
   # its time limit; it runs whenever `ts` does. A package with `sweepShards` in its package.json
   # splits its sweep files over that many jobs. Each check is named `ts-sweeps (<package>)`, or

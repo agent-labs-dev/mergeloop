@@ -848,7 +848,7 @@ export const storesLoginTwice = Layer.effect(
 // answering every status the walk expects: one removes whatever sign-in is there when OpenAI says
 // no; one writes the login and removes the sign-in whatever is there, as the Rust's does; one
 // keeps a client gone from stopping the whole poll, its first ask to OpenAI and its view too.
-// `fixtures.test.ts` runs `signIn.ts`'s tests over each: each fails those it names.
+// `sweeps/fixtures.test.ts` runs `signIn.ts`'s tests over each: each fails those it names.
 
 /** The real settings port over a vault `wrong` makes of the deployment's. */
 const settingsOverVault = (wrong: (v: VaultShape) => VaultShape) =>

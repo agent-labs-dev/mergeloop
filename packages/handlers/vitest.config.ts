@@ -1,8 +1,13 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
+
+// The sweeps (`test/sweeps`) run apart, with `SWEEPS=1` (`pnpm test:sweeps`): CI runs them as a job
+// of their own beside the rest, so neither waits on the other.
+const sweeps = process.env.SWEEPS === "1";
 
 export default defineConfig({
   test: {
-    include: ["test/**/*.test.ts"],
+    include: sweeps ? ["test/sweeps/**/*.test.ts"] : ["test/**/*.test.ts"],
+    exclude: sweeps ? configDefaults.exclude : [...configDefaults.exclude, "test/sweeps/**"],
     // A walk sends every route as every caller, each on a fresh, seeded world: seconds each.
     testTimeout: 120_000,
   },

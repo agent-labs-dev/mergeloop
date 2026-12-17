@@ -4,7 +4,7 @@
 import { describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect } from "vitest";
-import { GROUPS } from "../src/index.ts";
+import { GROUPS } from "../../src/index.ts";
 import {
   adminFromCache,
   anyBotIsOurs,
@@ -39,18 +39,18 @@ import {
   writesBeforeTheProviderCheck,
   writesTheStoredRow,
   writesToTheBodysWorkspace,
-} from "./fixtures/ports.ts";
-import { compare, verdicts } from "./fixtures/stats/compare.ts";
+} from "../fixtures/ports.ts";
+import { compare, verdicts } from "../fixtures/stats/compare.ts";
 import {
   createsWithoutKey,
   createsWithoutKeyOnALaggingList,
   fiveHundredIsNo,
   parsesBeforeVerifying,
   storesThePayload,
-} from "./fixtures/stripePorts.ts";
-import { ROUTES } from "./routes.ts";
-import { signInTests } from "./signIn.ts";
-import { breaches, cuts, providerCuts, walk, walkIn } from "./walk.ts";
+} from "../fixtures/stripePorts.ts";
+import { ROUTES } from "../routes.ts";
+import { signInTests } from "../signIn.ts";
+import { breaches, cuts, providerCuts, walk, walkIn } from "../walk.ts";
 
 const endpointsOf = (g: (typeof GROUPS)[number]) =>
   ROUTES.filter((r) => r.group === g).map((r) => r.endpoint);

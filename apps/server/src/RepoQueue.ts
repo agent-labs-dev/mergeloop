@@ -23,6 +23,7 @@ import * as Semaphore from "effect/Semaphore";
 import { Database } from "./Database.ts";
 import { deliver, REPO_ID, view } from "./Delivery.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
+import { forwardedGitHub, forwardedSandbox, seamsFor } from "./DevSeams.ts";
 import {
   alarmAfter,
   alarmFor,
@@ -129,6 +130,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const on = yield* queueSwitchAtRuntime;
       const publicUrl = yield* publicUrlAtRuntime;
       const dev = yield* devRoutesAtRuntime;
+      // A dev stack's test may run the queue against its fakes; a deployment never reads the URL
+      // (`DevSeams.ts`).
+      const seams = yield* seamsFor(dev);
       // What the queue's world reads besides the object: the workspace's stores on D1, the vault,
       // the deployment's repo defaults, and `fetch` for GitHub.
       const world = Layer.mergeAll(
@@ -222,10 +226,19 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             detail: github.failure.reason,
           } as const;
         }
+        // A dev stack's test answers GitHub's calls and the sandbox's from its fakes, once the
+        // App has read and its key imported as a deployment's would.
+        const fakes = Option.isSome(seams)
+          ? {
+              github: yield* forwardedGitHub(seams.value, held.installationId),
+              sandbox: yield* forwardedSandbox(seams.value),
+            }
+          : undefined;
         const given = {
-          github: github.success,
+          github: fakes?.github ?? github.success,
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
           billing: yield* billingOn,
+          ...(fakes === undefined ? {} : { sandbox: fakes.sandbox }),
         };
         return yield* withQueue(held.repo, queueEnv(held, given).pipe(Layer.provide(world)), (q) =>
           ranAlarm(q).pipe(

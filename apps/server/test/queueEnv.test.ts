@@ -156,6 +156,26 @@ describe("the queue's world in a repository's object", () => {
     }).pipe(Effect.provide(env())),
   );
 
+  it.effect("startsJobsOnTheSandboxItIsGivenOnADevStack", () => {
+    const started: Array<string> = [];
+    const sandbox = Sandbox.of({
+      start: (job) => Effect.sync(() => void started.push(job.id)),
+    });
+    return Effect.gen(function* () {
+      yield* (yield* Sandbox).start({ id: "j1" } as never);
+      expect(started).toEqual(["j1"]);
+    }).pipe(
+      Effect.provide(
+        queueEnv(held, {
+          github: failingGitHub(7, "no call expected"),
+          webhooks: false,
+          billing: false,
+          sandbox,
+        }).pipe(Layer.provide(around())),
+      ),
+    );
+  });
+
   it.effect("readsTheWorkspacesSettingsAndWritesTheReposStatusForTheRepoItHolds", () =>
     Effect.gen(function* () {
       asked.length = 0;

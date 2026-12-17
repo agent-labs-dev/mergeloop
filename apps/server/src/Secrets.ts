@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
+import { DEV_SEAMS, devSeamsForStack } from "./DevSeams.ts";
 import { QUEUE_SWITCH } from "./Hosted.ts";
 import { PUBLIC_URL, publicUrlForStack } from "./PublicUrl.ts";
 
@@ -133,6 +134,7 @@ export const bindingsForStack = (dev: boolean) =>
     return {
       [DEV_ROUTES]: dev ? "true" : "false",
       [QUEUE_SWITCH]: yield* queueSwitchForStack(dev),
+      [DEV_SEAMS]: yield* devSeamsForStack(dev),
       [PUBLIC_URL]: yield* publicUrlForStack(dev),
       [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),
       ...(Option.isSome(setupToken) ? { [SETUP_TOKEN_ENV]: setupToken.value } : {}),

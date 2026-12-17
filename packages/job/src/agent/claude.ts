@@ -55,6 +55,8 @@ export const command = (
     spawn: {
       command: "claude",
       cwd: workdir,
+      // `-p` with no prompt reads it from stdin.
+      input: prompt,
       // `--bare` reads only ANTHROPIC_API_KEY, never a login on the machine.
       env: {
         ...inherited(env),
@@ -63,7 +65,6 @@ export const command = (
       },
       args: [
         "-p",
-        prompt,
         "--bare",
         "--output-format",
         "stream-json",

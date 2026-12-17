@@ -1,4 +1,4 @@
-{"type":"thread.started","thread_id":"01a26306-d030-7752-bac1-c73f06b4b987"}
+{"type":"thread.started","thread_id":"01a284ec-1351-7a42-b6e5-4bf8051260e9"}
 {"type":"turn.started"}
 {"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion: An error occurred.)"}
 {"type":"error","message":"Reconnecting... 2/5 (stream disconnected before completion: An error occurred.)"}

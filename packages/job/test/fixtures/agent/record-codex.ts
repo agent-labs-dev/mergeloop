@@ -16,7 +16,15 @@ import { MODEL, type Reply, SCENARIOS, serve } from "./fake-openai.ts";
 
 const here = new URL(".", import.meta.url).pathname;
 
-const record = async (name: string, replies: ReadonlyArray<Reply>) => {
+/** The prompt a scenario runs with. */
+const PROMPT = "Resolve the conflict.";
+
+const record = async (
+  name: string,
+  replies: ReadonlyArray<Reply>,
+  prompt = PROMPT,
+  out = join(here, `codex-${name}.jsonl`),
+) => {
   const fake = await serve(replies);
   const work = realpathSync(mkdtempSync(join(tmpdir(), "codex-rec-")));
   const home = realpathSync(mkdtempSync(join(tmpdir(), "codex-home-")));
@@ -30,15 +38,17 @@ const record = async (name: string, replies: ReadonlyArray<Reply>) => {
     maxTurns: 10,
     onPlan: false,
   };
-  const out = join(here, `codex-${name}.jsonl`);
   const started = performance.now();
-  const r = await Codex.resolve(config, work, "Resolve the conflict.", out, {
+  const r = await Codex.resolve(config, work, prompt, out, {
     PATH: process.env.PATH,
     HOME: home,
   });
   await fake.close();
   if (!fake.seen.some((s) => s.startsWith("POST")))
     throw new Error(`${name}: the CLI sent no request`);
+  // The prompt goes on stdin: the model is asked it whole.
+  if (!fake.bodies.some((b) => b.includes(prompt)))
+    throw new Error(`${name}: the model was not asked the prompt`);
   const kept = readFileSync(out, "utf8")
     .replaceAll(work, "/work")
     .replaceAll(home, "/home")
@@ -57,3 +67,16 @@ const record = async (name: string, replies: ReadonlyArray<Reply>) => {
 const only = process.argv.slice(2);
 for (const [name, replies] of Object.entries(SCENARIOS))
   if (only.length === 0 || only.includes(name)) await record(name, replies);
+
+// A prompt past one argument's limit (Linux's `MAX_ARG_STRLEN`, 131,072 bytes) reaches the model
+// whole: it goes on stdin. Its transcript is no fixture.
+if (only.length === 0 || only.includes("long-prompt")) {
+  const long = `${PROMPT} ${"x".repeat(200_000)}`;
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "codex-long-")));
+  await record(
+    "long-prompt",
+    SCENARIOS.answer as ReadonlyArray<Reply>,
+    long,
+    join(scratch, "out.jsonl"),
+  );
+}

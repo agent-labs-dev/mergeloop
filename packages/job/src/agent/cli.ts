@@ -5,6 +5,8 @@
 //   behind;
 // - what it prints is read to `OUTPUT_MAX` bytes, and the transcript written to `OUTPUT_MAX` bytes
 //   as they are encoded, whatever the bytes it printed were: past either, the run fails;
+// - the prompt goes on stdin, never on argv, where one argument is bounded by the kernel
+//   (`MAX_ARG_STRLEN`, 128 KiB on Linux) and a longer prompt could not start the CLI at all;
 // - the CLI runs in a process group of its own, which is stopped however the run ends, so
 //   nothing it started outlives it or holds its output open past `DRAIN_MS`.
 import type { ChildProcess } from "node:child_process";
@@ -23,6 +25,8 @@ export interface Spawn {
   readonly args: ReadonlyArray<string>;
   readonly env: Readonly<Record<string, string>>;
   readonly cwd: string;
+  /** What it reads on stdin, the prompt: nothing, unless given. */
+  readonly input?: string;
 }
 
 /** How a CLI run ended, once it started. */
@@ -236,7 +240,7 @@ export const stream = (
       started = Group.spawn(spawned.command, spawned.args, {
         cwd: spawned.cwd,
         env: spawned.env,
-        stdin: "ignore",
+        stdin: spawned.input === undefined ? "ignore" : "pipe",
       });
     } catch (e) {
       // Nothing started: the transcript opened for it is closed before the run fails.
@@ -249,6 +253,12 @@ export const stream = (
         ? createWriteStream(transcript, { fd: fd as number })
         : transcript;
     const child = started.child as ChildProcess & { stdout: Readable; stderr: Readable };
+    if (spawned.input !== undefined && child.stdin !== null) {
+      child.stdin.on("error", () => {
+        // It may exit before it reads it all; how it ended says what happened.
+      });
+      child.stdin.end(spawned.input);
+    }
     const group = started.group;
     if (Option.isSome(group)) Group.track(group.value);
     const err = held(STDERR_MAX);

@@ -15,9 +15,12 @@ import {
   ALARM_WALL_MS,
   alarmAfter,
   alarmFor,
+  FAILING_AFTER,
+  FAILURES,
   type Failing,
   handOver,
   keepEarlier,
+  lanesSaying,
   queueSwitchAtRuntime,
   RETRY_FIRST_MS,
   RETRY_MAX_MS,
@@ -250,4 +253,40 @@ describe("what an alarm ran", () => {
       expect(ran).toMatchObject({ kind: "failed", failure: "slow" });
     }),
   );
+});
+
+describe("a repo whose queue keeps failing", () => {
+  const lane = (trunk: string) => ({ repo: "o/r", trunk, entries: [], batch: null });
+  const failing = (count: number) => Option.some({ since: 0, count, failure: "no-app" as const });
+  const said =
+    "its queue keeps failing, 3 times since 1970-01-01T00:00:00.000Z: this deployment has no GitHub App yet";
+
+  // Only our own sentences: what failed in detail is the log's, never a reader's of the lanes.
+  it("saysOnlyOneOfItsOwnSentences", () => {
+    for (const failure of Object.keys(FAILURES) as Array<keyof typeof FAILURES>) {
+      const [view] = lanesSaying("o/r", [], Option.some({ since: 0, count: 3, failure }));
+      expect(view?.unavailable).toBe(
+        `its queue keeps failing, 3 times since 1970-01-01T00:00:00.000Z: ${FAILURES[failure]}`,
+      );
+    }
+    for (const sentence of Object.values(FAILURES)) {
+      expect(sentence).not.toMatch(/[\n/]|Error|at /);
+    }
+  });
+
+  it("saysSoOnEachOfItsLanes", () => {
+    expect(lanesSaying("o/r", [lane("main"), lane("dev")], failing(3))).toEqual([
+      { ...lane("main"), unavailable: said },
+      { ...lane("dev"), unavailable: said },
+    ]);
+  });
+
+  it("saysSoOnAnEntryOfItsOwnWithNoLanes", () => {
+    expect(lanesSaying("o/r", [], failing(3))).toEqual([{ ...lane(""), unavailable: said }]);
+  });
+
+  it("saysNothingBeforeItsFailuresInARowReachTheBound", () => {
+    expect(lanesSaying("o/r", [lane("main")], failing(FAILING_AFTER - 1))).toEqual([lane("main")]);
+    expect(lanesSaying("o/r", [], Option.none())).toEqual([]);
+  });
 });

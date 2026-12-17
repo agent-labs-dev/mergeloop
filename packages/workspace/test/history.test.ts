@@ -481,6 +481,30 @@ describe("History", () => {
     }).pipe(Effect.provide(Services)),
   );
 
+  it.effect("reposCalledAreTheInstallationsLiveReposWhateverTheirCase", () =>
+    Effect.gen(function* () {
+      const history = yield* History;
+      yield* repo(1, A, "O/a");
+      yield* repo(1, B, "o/b");
+      yield* repo(2, 103, "o/c");
+      const called = (installationId: number, names: ReadonlyArray<string>) =>
+        Effect.map(history.reposCalled(installationId, names), (rs) =>
+          rs.map((r) => [r.repoId, r.name]).sort(),
+        );
+      // Each under its stored name, once, however many spellings asked for it.
+      expect(yield* called(1, ["o/a", "O/A", "o/A", "o/B", "o/c"])).toEqual([
+        [A, "O/a"],
+        [B, "o/b"],
+      ]);
+      expect(yield* called(2, ["O/C"])).toEqual([[103, "o/c"]]);
+      expect(yield* called(1, [])).toEqual([]);
+      // ASCII case only, as GitHub's names: another letter's case is another name.
+      yield* repo(1, 104, "o/é");
+      expect(yield* called(1, ["o/É"])).toEqual([]);
+      expect(yield* called(1, ["O/é"])).toEqual([[104, "o/é"]]);
+    }).pipe(Effect.provide(Services)),
+  );
+
   it.effect("spendStatsSayWhichRunOfEachGroupCameFirst", () =>
     Effect.gen(function* () {
       const history = yield* History;

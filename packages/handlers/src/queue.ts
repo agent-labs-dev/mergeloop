@@ -10,7 +10,7 @@
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
-import type { ApiViews } from "@mergeloop/api/routes";
+import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable } from "@mergeloop/auth";
 import { type Lane, RepoName, Steps } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
@@ -24,7 +24,8 @@ import {
   type SpendStats,
 } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
-import type * as Context from "effect/Context";
+import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -43,6 +44,26 @@ type HistoryQuery = {
 const storeFailed = internal("the store");
 
 const later = notImplementedPort("queue");
+
+/** A repository's object did not answer with its lanes. */
+export class QueueLanesFailed extends Data.TaggedError("QueueLanesFailed")<{
+  readonly repoId: number;
+  readonly cause: unknown;
+}> {}
+
+/** Each repository's lanes, as its object shows them (`laneViews.ts` `repoLanes`). */
+export class QueueLanes extends Context.Service<
+  QueueLanes,
+  {
+    readonly ofRepo: (
+      repoId: number,
+      repo: RepoName,
+    ) => Effect.Effect<ReadonlyArray<Views.LaneView>, QueueLanesFailed>;
+  }
+>()("@mergeloop/handlers/QueueLanes") {}
+
+/** How many repositories' objects one request asks at once. */
+export const LANES_AT_ONCE = 8;
 
 /** `HISTORY_PAGE`: the exits a page of history holds. */
 export const HISTORY_PAGE = 50;

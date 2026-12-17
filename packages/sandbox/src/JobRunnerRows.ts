@@ -251,5 +251,44 @@ export const make = Effect.gen(function* () {
       },
     );
 
-  return { storage, parts, read };
+  /**
+   * A part's bytes as a stream, one chunk read from its rows at a time as the reader asks for it,
+   * with their whole length: so one part is never held whole in memory while it is served. None
+   * when no chunk is stored.
+   */
+  const locked = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) => lock.withPermit(run(e));
+  const readStream = (key: Mailbox.PartKey) =>
+    Effect.map(
+      // Each query takes the lock alone, as every other does, never across the reader's waits.
+      locked(
+        sql<{
+          seq: number;
+          n: number;
+        }>`SELECT seq, length(bytes) AS n FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
+      ),
+      (rows) => {
+        if (rows.length === 0) return undefined;
+        const seqs = rows.map((r) => Number(r.seq));
+        let next = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          pull: async (out) => {
+            const seq = seqs[next++];
+            if (seq === undefined) return out.close();
+            const got = await Effect.runPromise(
+              locked(
+                sql<{
+                  bytes: Uint8Array | ArrayBuffer;
+                }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+              ),
+            );
+            const b = got[0]?.bytes;
+            if (b === undefined) return out.error(new Error("a chunk of the part is gone"));
+            out.enqueue(b instanceof Uint8Array ? b : new Uint8Array(b));
+          },
+        });
+        return { length: rows.reduce((n, r) => n + Number(r.n), 0), stream };
+      },
+    );
+
+  return { storage, parts, read, readStream };
 });

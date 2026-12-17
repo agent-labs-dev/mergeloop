@@ -130,6 +130,20 @@ describe("what a walk holds", () => {
     expect(Math.max(peak, process.memoryUsage().arrayBuffers) - before).toBeLessThan(2 << 20);
   });
 
+  it("refuses a file whose name takes its path past the longest, though its directories are within it", async () => {
+    // 20 directories of 200-byte names: 4,020 bytes. A file of 100 more is past 4,096.
+    let t = tree(`100644 blob ${blob("x")}\t${"f".repeat(100)}`);
+    for (let i = 0; i < 20; i++) t = tree(`040000 tree ${t}\t${"d".repeat(200)}`);
+    const walked = Trees.diff(
+      objects,
+      tree(),
+      t,
+      Budget.of("walk", { bytes: 1 << 20, entries: 1000, ms: 60_000 }),
+      () => {},
+    );
+    await expect(walked).rejects.toBeInstanceOf(Trees.TooLong);
+  });
+
   it("walks a deep chain within the longest path to its end", async () => {
     const found: Array<string> = [];
     let t = tree(`100644 blob ${blob("x")}\tf`);

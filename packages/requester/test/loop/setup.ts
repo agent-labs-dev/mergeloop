@@ -1,0 +1,48 @@
+// Every test of the loop in this project runs its jobs through the requester's adapter, but those
+// whose Rust behaviour the runner changes on purpose, each skipped here with why.
+import { beforeEach } from "vitest";
+import { jobsThrough } from "../../../queue/test/support/Run.ts";
+import { scriptedJobs } from "./scriptedRunner.ts";
+
+jobsThrough.current = scriptedJobs;
+
+/**
+ * An author's push before the job read the PR: the Rust's job fetched the pushed head, failed on
+ * it and ejected the PR at it. The runner reads the PR first and runs nothing on a head other than
+ * the one it was asked for: the job's head moved, and the queue goes on with the new head. Unlike
+ * the Rust, on purpose: a PR is never ejected for a head no job judged.
+ */
+const PUSHED_BEFORE_THE_READ =
+  "the runner runs nothing on a head other than the one it was asked for: head moved, not ejected";
+
+/**
+ * A job's deadline as the queue's own `jobTimeout` sets it, 40 minutes: through the adapter, the
+ * queue waits as long as the runner may take over a request (`JOB_WAIT_MS`), so these tests'
+ * deadlines come later than they script. Their deadline paths run in the queue's own suite.
+ */
+const THE_RUNNERS_DEADLINE =
+  "the queue waits the runner's allowance for a request, not its own 40-minute job timeout";
+
+/**
+ * The script's own sandbox answering "not yet": the adapter answers that from the runner's
+ * states, which `accepting.test.ts` holds through the loop.
+ */
+const THE_SCRIPTS_NOT_YET = "the adapter says not yet from the runner's states, not the script's";
+
+const DIFFER = new Map([
+  ["aRebaseFailureAfterAPushRecordsTheBranchDespiteALaggingPr", PUSHED_BEFORE_THE_READ],
+  ["initialRebaseExitHeadRegression", PUSHED_BEFORE_THE_READ],
+  ["aJobThatCouldNotStartBeforeItsDeadlineNeverStarts", THE_RUNNERS_DEADLINE],
+  ["aJobThatPassesItsDeadlineOnAPrivateRepoCountsAsTheRusts", THE_RUNNERS_DEADLINE],
+  ["aJobThatPassesItsDeadlineOnAPublicRepoCountsAsTheRusts", THE_RUNNERS_DEADLINE],
+  ["aLateResultOfATimedOutJobIsRefused", THE_RUNNERS_DEADLINE],
+  ["theRunRetiringAtItsJobsDeadlineFinishesTheJob", THE_RUNNERS_DEADLINE],
+  ["is never given less: a shorter extension keeps its deadline", THE_RUNNERS_DEADLINE],
+  ["is asked again by the same id at the next poll, and its run goes on", THE_SCRIPTS_NOT_YET],
+  ["never taken by its deadline fails as a job that could not start", THE_SCRIPTS_NOT_YET],
+]);
+
+beforeEach((ctx) => {
+  const why = DIFFER.get(ctx.task.name);
+  if (why !== undefined) ctx.skip(why);
+});

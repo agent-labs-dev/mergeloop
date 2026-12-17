@@ -1,0 +1,878 @@
+// The review gate's decision (`Gate.ts`), against the Rust's `review_hold`, `unreviewed` and
+// `approved_within` (`crates/mergepatrol/src/queue.rs`): over a real `ReviewStore` on SQLite and a
+// GitHub that answers what each case sets.
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import { type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
+import { GitHub, GitHubFailed, GitHubRateLimited } from "@mergeloop/github";
+import * as Store from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { reviewHold } from "../src/Gate.ts";
+
+const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+const NOW = 1_800_000_000_000;
+const pr = (n: number) => n as PrNumber;
+
+/** What GitHub says: each (base, head) pair's diff id and commits, and each PR's open threads. */
+interface Hub {
+  diffIds?: Record<string, string>;
+  commits?: Record<string, ReadonlyArray<string>>;
+  open?: Record<number, number>;
+  /** Calls that fail with a 502, by name. */
+  failing?: ReadonlyArray<string>;
+  /** Calls that meet GitHub's rate limit, by name. */
+  limited?: ReadonlyArray<string>;
+  /** Every call made, by name. */
+  calls?: Array<string>;
+}
+
+const LIMIT = new GitHubRateLimited({ until: DateTime.makeUnsafe(NOW + 60_000) });
+
+/** A call `name` answers as `hub` says. */
+const answer = <A>(hub: Hub, name: string, ok: () => A) =>
+  Effect.suspend((): Effect.Effect<A, GitHubFailed | GitHubRateLimited> => {
+    hub.calls?.push(name);
+    if (hub.limited?.includes(name)) return Effect.fail(LIMIT);
+    if (hub.failing?.includes(name)) return Effect.fail(new GitHubFailed({ reason: "502" }));
+    return Effect.succeed(ok());
+  });
+
+const github = (hub: Hub) =>
+  Layer.succeed(GitHub, {
+    diffId: (_: RepoName, base: string, head: string) =>
+      answer(hub, "diffId", () => Option.fromNullishOr(hub.diffIds?.[`${base}..${head}`])),
+    commits: (_: RepoName, base: string, head: string) =>
+      answer(hub, "commits", () => Option.fromNullishOr(hub.commits?.[`${base}..${head}`])),
+    unresolvedThreads: (_: RepoName, n: PrNumber) =>
+      answer(hub, "unresolvedThreads", () => hub.open?.[n] ?? 0),
+  } as unknown as GitHub["Service"]);
+
+const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
+
+const on = { ...ReviewSettings.DEFAULT_SETTINGS, enabled: true };
+
+/** What one ask of the gate recorded, in order. */
+interface Recorded {
+  readonly pr: number;
+  readonly kind: string;
+  readonly message: string;
+}
+
+/**
+ * The gate asked of `heads`, as a step would ask it: what it wrote is committed after it answers,
+ * unless `commit` is false, as for a step that failed.
+ */
+const hold = (
+  heads: ReadonlyArray<readonly [number, string, number]>,
+  options: {
+    stacked?: boolean;
+    review?: ReviewSettings.ReviewSettings;
+    trunk?: string;
+    commit?: boolean;
+    /** The step's memo, shared by asks of one step. */
+    decided?: Map<string, unknown>;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const events: Array<Recorded> = [];
+    const writes: Array<Effect.Effect<void, Store.StoreError>> = [];
+    const decided = yield* reviewHold({
+      repo: REPO,
+      trunk: options.trunk ?? "main",
+      review: options.review ?? on,
+      stacked: options.stacked ?? false,
+      heads: heads.map(([n, h, u]) => [pr(n), h, u] as const),
+      now: NOW,
+      step: {
+        record: (n, kind, message) => void events.push({ pr: n, kind, message }),
+        writeRows: (w) => void writes.push(w),
+        decided: options.decided ?? new Map(),
+      },
+    });
+    if (options.commit ?? true) for (const w of writes) yield* w;
+    return { ...decided, events: options.commit === false ? [] : events, writes: writes.length };
+  });
+
+const decodeJudged = Schema.decodeUnknownSync(Review.Judged);
+
+/** A finding, as the store's tests make one: sent back or not, with a thread or not. */
+const judged = (sentBack: boolean, threaded: boolean, id = "f1") =>
+  decodeJudged({
+    id,
+    kind: "security",
+    title: "t",
+    file: "a.rs",
+    line: 3,
+    confidence: 60,
+    lean: "fine",
+    finding: "f",
+    unsure: "u",
+    checked: ["c"],
+    would_clear: "w",
+    suggestion: "s",
+    evidence: { command: "cargo test", failed: true },
+    asked: false,
+    sent_back: sentBack,
+    threaded,
+    bar: 90,
+  });
+
+/** A finished review of PR `n` at `head`, its status `status`. */
+const reviewed = (
+  n: number,
+  head: string,
+  status: "approved" | "changes" | "asks",
+  diffId: Option.Option<string> = Option.none(),
+  extra: {
+    sentBack?: boolean;
+    threaded?: boolean;
+    /** More findings, as (sent back, threaded). */
+    more?: ReadonlyArray<readonly [boolean, boolean]>;
+  } = {},
+) =>
+  Effect.gen(function* () {
+    const store = yield* Store.ReviewStore;
+    yield* store.startReview(pr(n), head, diffId, Option.none(), NOW - 10_000);
+    const claimed = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
+    const findings = [
+      ...(extra.sentBack === undefined ? [] : [judged(extra.sentBack, extra.threaded ?? true)]),
+      ...(extra.more ?? []).map(([b, t], i) => judged(b, t, `f${i + 2}`)),
+    ];
+    const ok = yield* store.finishReview(
+      claimed.id,
+      claimed.claim,
+      {
+        status,
+        error: Option.none(),
+        refused: false,
+        ranOut: Option.none(),
+        summary: "s",
+        findings,
+        asked: [],
+      },
+      NOW - 8_000,
+    );
+    expect(ok).toBe(true);
+  });
+
+const run = <A, E>(hub: Hub, body: Effect.Effect<A, E, Store.ReviewStore | GitHub>) =>
+  body.pipe(Effect.provide(Layer.mergeAll(stores, github(hub))));
+
+describe("the review gate", () => {
+  it.effect("holdsNothingWithTheReviewOff", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        const d = yield* hold([[1, "h1", 2]], {
+          review: { ...on, enabled: false, require_resolved: true },
+        });
+        expect(d).toEqual({
+          hold: Option.none(),
+          started: false,
+          events: [],
+          writes: 0,
+        });
+        expect(yield* (yield* Store.ReviewStore).latestReview(pr(1))).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  it.effect("startsAReviewOfAHeadItHasNone_AndHoldsForIt", () =>
+    run(
+      { diffIds: { "main..h1": "d1" } },
+      Effect.gen(function* () {
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.started).toBe(true);
+        expect(d.hold).toEqual(Option.some({ kind: "reviewing" }));
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect([r.headSha, r.diffId, r.sinceHead, r.status]).toEqual([
+          "h1",
+          Option.some("d1"),
+          Option.none(),
+          "pending",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("letsAnApprovedHeadGoAndStartsNothing", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d).toEqual({
+          hold: Option.none(),
+          started: false,
+          events: [],
+          writes: 0,
+        });
+      }),
+    ),
+  );
+
+  it.effect("carriesAnApprovalToAHeadOfTheSameDiff", () =>
+    run(
+      { diffIds: { "main..h2": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.hold).toEqual(Option.none());
+        expect(d.started).toBe(false);
+        expect(d.events).toEqual([
+          {
+            pr: 1,
+            kind: "review-carried",
+            message: "its changes are those of the head it approved",
+          },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("readsOnlyTheCommitsPushedOnTopOfAnApprovedHead", () =>
+    run(
+      {
+        diffIds: { "main..h2": "d2" },
+        commits: {
+          "main..a1b2c3d4e5": ["c1", "a1b2c3d4e5"],
+          "main..h2": ["c1", "a1b2c3d4e5", "c3"],
+        },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1b2c3d4e5", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.started).toBe(true);
+        expect(d.events).toEqual([
+          {
+            pr: 1,
+            kind: "review-since",
+            message:
+              "it approved the changes up to a1b2c3d: only the commits pushed after it are reviewed",
+          },
+        ]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect([r.headSha, r.sinceHead]).toEqual(["h2", Option.some("a1b2c3d4e5")]);
+      }),
+    ),
+  );
+
+  it.effect("readsOnTopOfARebaseOfTheApprovedHeadWhenItsDiffIsTheApprovedOnes", () =>
+    run(
+      {
+        diffIds: { "main..h2": "d2", "main..r1": "d1" },
+        commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1x", "r1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.sinceHead).toEqual(Option.some("r1"));
+        expect(d.started).toBe(true);
+      }),
+    ),
+  );
+
+  // Amended, squashed, or a conflict resolved: the older commits changed, so the whole PR.
+  it.effect("reviewsTheWholePrWhenItsOlderCommitsChanged", () =>
+    run(
+      {
+        diffIds: { "main..h2": "d2", "main..x1": "dx" },
+        commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1", "x1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.events).toEqual([]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.sinceHead).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  it.effect("reviewsTheWholePrWithNoCommitsOnTopOrNoCompareFromGitHub", () =>
+    run(
+      { commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1", "a1"] } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        yield* hold([[1, "h2", 0]]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.sinceHead).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  it.effect("carriesNothingFromAReviewNotApproved", () =>
+    run(
+      { diffIds: { "main..h2": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.started).toBe(true);
+        expect(d.events).toEqual([]);
+      }),
+    ),
+  );
+
+  // The author resolved every thread of what was sent back to them alone: it goes on.
+  it.effect("letsAPrGoWhoseAuthorResolvedWhatWasSentBack", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.none());
+        expect(d.events).toEqual([
+          { pr: 1, kind: "review-resolved", message: "the author resolved every comment" },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("holdsAPrWithAThreadStillOpenOnGitHub", () =>
+    run(
+      { open: { 1: 1 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+        expect(d.events).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("holdsAPrWhoseSentBackFindingHadNoThread", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: false });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+      }),
+    ),
+  );
+
+  it.effect("holdsForUnresolvedThreadsWhereTheRepoRequiresThem", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        const plain = yield* hold([[1, "h1", 2]], { review: { ...on, require_resolved: true } });
+        expect(plain.hold).toEqual(Option.some({ kind: "unresolved_threads", count: 2 }));
+        const loose = yield* hold([[1, "h1", 2]], { review: { ...on, require_resolved: false } });
+        expect(loose.hold).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  // A stack: each layer's changes start at the layer below; the first layer that holds names it.
+  it.effect("readsEachLayerFromTheOneBelowAndNamesTheLayerThatHolds", () =>
+    run(
+      { diffIds: { "main..h1": "d1", "h1..h2": "d2" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const d = yield* hold(
+          [
+            [1, "h1", 0],
+            [2, "h2", 0],
+          ],
+          { stacked: true },
+        );
+        expect(d.hold).toEqual(
+          Option.some({ kind: "layer", number: 2, hold: { kind: "reviewing" } }),
+        );
+        const r2 = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
+        expect(r2.diffId).toEqual(Option.some("d2"));
+      }),
+    ),
+  );
+
+  // A review left stale by a worker that read GitHub before it caught up runs again.
+  it.effect("runsAStaleReviewOfTheHeadAgain", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        yield* store.startReview(pr(1), "h1", Option.none(), Option.none(), NOW - 5_000);
+        const claimed = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 4_500));
+        yield* store.staleReview(claimed.id, claimed.claim, NOW - 4_000);
+        expect(Option.getOrThrow(yield* store.latestReview(pr(1))).status).toBe("stale");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.started).toBe(true);
+        expect(Option.getOrThrow(yield* store.latestReview(pr(1))).status).toBe("pending");
+      }),
+    ),
+  );
+  // GitHub could not say what the head changes: no id is kept, and the whole PR is reviewed.
+  it.effect("keepsNoDiffIdWhenGitHubCannotReadTheDiff", () =>
+    run(
+      { failing: ["diffId"] },
+      Effect.gen(function* () {
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.started).toBe(true);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.diffId).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  // An approved head without an id is found only as itself under new commits: an id-less head
+  // is never "the same diff" as it.
+  it.effect("carriesNothingBetweenHeadsWithoutDiffIds", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.started).toBe(true);
+        expect(d.events).toEqual([]);
+      }),
+    ),
+  );
+
+  // The newest finished review decides, not a newer one still pending on a head the PR left.
+  it.effect("carriesFromTheNewestFinishedReviewPastOneUnfinished", () =>
+    run(
+      { diffIds: { "main..h3": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        yield* (yield* Store.ReviewStore).startReview(
+          pr(1),
+          "h2",
+          Option.some("d2"),
+          Option.none(),
+          NOW - 1_000,
+        );
+        const d = yield* hold([[1, "h3", 0]]);
+        expect(d.hold).toEqual(Option.none());
+        expect(d.events.map((e) => e.kind)).toEqual(["review-carried"]);
+      }),
+    ),
+  );
+
+  // Only an approval reads on from its head: changes asked of a1 say nothing of what is on top.
+  it.effect("readsTheWholePrOnTopOfAReviewThatAskedForChanges", () =>
+    run(
+      {
+        diffIds: { "main..h2": "d2" },
+        commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1", "a1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "changes", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.events).toEqual([]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.sinceHead).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  // Resolution is the author's only for what was sent back to them alone: none of these let it on.
+  it.effect("holdsWhenTheLaneStillSeesAnOpenThread", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const d = yield* hold([[1, "h1", 1]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+      }),
+    ),
+  );
+
+  it.effect("holdsWhenNothingWasSentBackToTheAuthor", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: false, threaded: true });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+      }),
+    ),
+  );
+
+  it.effect("holdsWhenGitHubCannotSayNoThreadIsOpen", () =>
+    run(
+      { failing: ["unresolvedThreads"] },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+        expect(d.events).toEqual([]);
+      }),
+    ),
+  );
+
+  // A human answered the review's asks with changes: theirs to clear, not the author's threads.
+  it.effect("holdsChangesAHumanAskedForThoughTheThreadsAreResolved", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "asks", Option.none(), { sentBack: true, threaded: true });
+        const store = yield* Store.ReviewStore;
+        const r = Option.getOrThrow(yield* store.latestReview(pr(1)));
+        const answered = yield* store.answerReview(
+          r.id,
+          { status: "changes", answers: new Map(), by: "maintainer", note: "fix it" },
+          NOW - 1_000,
+        );
+        expect(answered).toBe(true);
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+      }),
+    ),
+  );
+
+  // Of a stack's layers, the lowest with open threads is the one named.
+  it.effect("namesTheLowestLayerWithOpenThreads", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(2, "h2", "approved");
+        const d = yield* hold(
+          [
+            [1, "h1", 1],
+            [2, "h2", 3],
+          ],
+          { stacked: true, review: { ...on, require_resolved: true } },
+        );
+        expect(d.hold).toEqual(
+          Option.some({
+            kind: "layer",
+            number: 1,
+            hold: { kind: "unresolved_threads", count: 1 },
+          }),
+        );
+      }),
+    ),
+  );
+
+  // Differs on purpose from the Rust, which carried an approval to a head its queue rebased on the
+  // job's word: here the gate's own comparison is the only proof, for any head.
+  it.effect("reviewsAHeadTheQueueRebasedWhoseChangesDifferFromTheApproved", () =>
+    run(
+      { diffIds: { "main..r1": "d-other" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "v0", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "r1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "reviewing" }));
+        expect(d.events).toEqual([]);
+      }),
+    ),
+  );
+
+  // GitHub's rate limit is the loop's to wait out: never read as "no id", "the whole PR" or
+  // "maybe open", and nothing is written.
+  for (const call of ["diffId", "commits", "unresolvedThreads"] as const) {
+    it.effect(`leavesARateLimitOn${call}ToTheLoop`, () =>
+      run(
+        {
+          limited: [call],
+          diffIds: { "main..h2": "d2" },
+          commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1", "a1", "c3"] },
+          open: { 1: 0 },
+        },
+        Effect.gen(function* () {
+          if (call === "unresolvedThreads") {
+            yield* reviewed(1, "h2", "changes", Option.none(), { sentBack: true, threaded: true });
+          } else {
+            yield* reviewed(1, "a1", "approved", Option.some("d1"));
+          }
+          const r = yield* Effect.result(hold([[1, "h2", 0]]));
+          expect(r._tag === "Failure" && r.failure._tag).toBe("GitHubRateLimited");
+          const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+          expect(latest.status).not.toBe("pending");
+        }),
+      ),
+    );
+  }
+
+  // What a step that failed wrote is kept by none: neither the row nor its event. The next step
+  // asks again, and keeps both.
+  it.effect("keepsNothingOfAnAskWhoseStepFailed", () =>
+    run(
+      { diffIds: { "main..h2": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const store = yield* Store.ReviewStore;
+        yield* hold([[1, "h2", 0]], { commit: false });
+        expect(Option.getOrThrow(yield* store.latestReview(pr(1))).headSha).toBe("h1");
+        const again = yield* hold([[1, "h2", 0]]);
+        expect(again.events.map((e) => e.kind)).toEqual(["review-carried"]);
+        const r = Option.getOrThrow(yield* store.latestReview(pr(1)));
+        expect([r.headSha, r.status]).toEqual(["h2", "approved"]);
+      }),
+    ),
+  );
+
+  it.effect("keepsTheAuthorsResolutionInTheReview", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        yield* hold([[1, "h1", 0]]);
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(r.status).toBe("approved");
+      }),
+    ),
+  );
+
+  // A lane of another trunk: the bottom layer's changes start there.
+  it.effect("readsTheBottomLayerFromTheLanesTrunk", () =>
+    run(
+      { diffIds: { "release..h2": "d1", "main..h2": "d-main" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]], { trunk: "release" });
+        expect(d.events.map((e) => e.kind)).toEqual(["review-carried"]);
+      }),
+    ),
+  );
+
+  // A review still running, or left stale, of a head the PR left decides nothing.
+  for (const between of ["running", "stale"] as const) {
+    it.effect(`carriesPastA${between}ReviewOfAHeadThePrLeft`, () =>
+      run(
+        { diffIds: { "main..h3": "d1" } },
+        Effect.gen(function* () {
+          yield* reviewed(1, "h1", "approved", Option.some("d1"));
+          const store = yield* Store.ReviewStore;
+          yield* store.startReview(pr(1), "h2", Option.some("d2"), Option.none(), NOW - 1_000);
+          const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 900));
+          if (between === "stale") yield* store.staleReview(c.id, c.claim, NOW - 800);
+          const d = yield* hold([[1, "h3", 0]]);
+          expect(d.events.map((e) => e.kind)).toEqual(["review-carried"]);
+        }),
+      ),
+    );
+  }
+
+  // A review that asks a human is theirs to answer: no thread of the author's settles it, and
+  // GitHub is not asked.
+  it.effect("asksGitHubNothingOfAReviewThatAsksAHuman", () => {
+    const calls: Array<string> = [];
+    return run(
+      { open: { 1: 0 }, calls },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "asks", Option.none(), { sentBack: true, threaded: true });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_asks" }));
+        expect(calls).toEqual([]);
+      }),
+    );
+  });
+
+  // Every finding sent back had a thread: one without holds, however many others the author
+  // resolved.
+  it.effect("holdsWhereOneOfTheFindingsSentBackHadNoThread", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), {
+          sentBack: true,
+          threaded: true,
+          more: [[true, false]],
+        });
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "review_changes" }));
+      }),
+    ),
+  );
+
+  // GitHub failed to list the commits: the whole PR is reviewed, as the Rust's.
+  it.effect("reviewsTheWholePrWhereGitHubCannotListItsCommits", () =>
+    run(
+      { failing: ["commits"], diffIds: { "main..h2": "d2" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "reviewing" }));
+        const r = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect([r.headSha, r.sinceHead]).toEqual(["h2", Option.none()]);
+      }),
+    ),
+  );
+
+  // A head whose review went stale keeps that row: its changes being the approved head's, it is
+  // reviewed again, never taken for carried, as the store keeps the row it has.
+  it.effect("runsAStaleReviewAgainThoughItsChangesAreTheApproved", () =>
+    run(
+      { diffIds: { "main..h2": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const store = yield* Store.ReviewStore;
+        yield* store.startReview(pr(1), "h2", Option.some("d1"), Option.none(), NOW - 1_000);
+        const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 900));
+        yield* store.staleReview(c.id, c.claim, NOW - 800);
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "reviewing" }));
+        expect(d.events).toEqual([]);
+        expect(Option.getOrThrow(yield* store.latestReview(pr(1))).status).toBe("pending");
+      }),
+    ),
+  );
+
+  // Pushed back to a head it approved: that approval is the head's, and it goes on.
+  it.effect("letsAHeadItApprovedGoWhenThePrComesBackToIt", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(1, "h2", "changes");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.hold).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  // Two asks of one PR in one step: the second sees what the first decided, and neither its
+  // event nor its row is made twice.
+  it.effect("decidesAPrOnceInOneStep", () => {
+    const calls: Array<string> = [];
+    return run(
+      { diffIds: { "main..h2": "d1" }, calls },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        const decided = new Map<string, unknown>();
+        const first = yield* hold([[1, "h2", 0]], { decided, commit: false });
+        const second = yield* hold([[1, "h2", 0]], { decided, commit: false });
+        expect(first.hold).toEqual(Option.none());
+        expect(second.hold).toEqual(Option.none());
+        expect([first.writes, second.writes]).toEqual([1, 0]);
+        expect(calls.filter((c) => c === "diffId")).toHaveLength(1);
+      }),
+    );
+  });
+
+  // What it lets through on rows yet to commit writes them: a carry, a resolution. An approval
+  // already kept writes none.
+  it.effect("writesRowsOnlyForWhatItDecidesAnew", () =>
+    run(
+      { diffIds: { "main..h2": "d1" }, open: { 2: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        yield* reviewed(2, "k1", "changes", Option.none(), { sentBack: true, threaded: true });
+        yield* reviewed(3, "j1", "approved");
+        expect((yield* hold([[1, "h2", 0]])).writes).toBe(1);
+        expect((yield* hold([[2, "k1", 0]])).writes).toBe(1);
+        expect((yield* hold([[3, "j1", 0]])).writes).toBe(0);
+        expect((yield* hold([[1, "h2", 0]])).writes).toBe(0);
+      }),
+    ),
+  );
+
+  // An approved head without an id is found only as itself: GitHub is not asked the id of the
+  // commit at its place.
+  it.effect("asksNoIdOfACommitWhereTheApprovedHeadHasNone", () => {
+    const calls: Array<string> = [];
+    return run(
+      {
+        calls,
+        commits: { "main..a1": ["c1", "a1"], "main..h2": ["c1", "x1", "c3"] },
+        diffIds: { "main..x1": "d1" },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved");
+        const d = yield* hold([[1, "h2", 0]]);
+        expect(d.hold).toEqual(Option.some({ kind: "reviewing" }));
+        expect(calls.filter((c) => c === "diffId")).toHaveLength(1);
+      }),
+    );
+  });
+
+  // Back at a head it approved: no review starts, and no worker is woken.
+  it.effect("startsNothingForAHeadThePrCameBackTo", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(1, "h2", "changes");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.started, d.writes]).toEqual([Option.none(), false, 1]);
+      }),
+    ),
+  );
+
+  // A step that sees the PR at another head decides that head afresh.
+  it.effect("decidesAnotherHeadOfThePrInOneStepAfresh", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        const decided = new Map<string, unknown>();
+        const first = yield* hold([[1, "h1", 0]], { decided });
+        const second = yield* hold([[1, "h2", 0]], { decided });
+        expect(first.hold).toEqual(Option.none());
+        expect(second.hold).toEqual(Option.some({ kind: "reviewing" }));
+      }),
+    ),
+  );
+
+  // A layer whose layer below moved within the step is decided afresh: its changes start elsewhere.
+  it.effect("decidesALayerAfreshWhenTheLayerBelowItMoved", () =>
+    run(
+      { diffIds: { "h1..h2": "d2", "g1..h2": "d-other" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* reviewed(1, "g1", "approved");
+        yield* reviewed(2, "h0", "approved", Option.some("d2"));
+        const decided = new Map<string, unknown>();
+        const first = yield* hold(
+          [
+            [1, "h1", 0],
+            [2, "h2", 0],
+          ],
+          { decided, stacked: true, commit: false },
+        );
+        const second = yield* hold(
+          [
+            [1, "g1", 0],
+            [2, "h2", 0],
+          ],
+          { decided, stacked: true, commit: false },
+        );
+        expect(first.hold).toEqual(Option.none());
+        expect(second.hold).toEqual(
+          Option.some({ kind: "layer", number: 2, hold: { kind: "reviewing" } }),
+        );
+      }),
+    ),
+  );
+
+  // Two PRs at one commit in one step: each is decided from its own reviews.
+  it.effect("decidesEachPrAtOneCommitFromItsOwnReviews", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h", "approved");
+        const decided = new Map<string, unknown>();
+        const first = yield* hold([[1, "h", 0]], { decided });
+        const second = yield* hold([[2, "h", 0]], { decided });
+        expect(first.hold).toEqual(Option.none());
+        expect(second.hold).toEqual(Option.some({ kind: "reviewing" }));
+      }),
+    ),
+  );
+
+  // A stack whose bottom layer starts a review wakes the worker, whatever the layers above.
+  it.effect("startsAReviewForAnyLayerOfAStack", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(2, "h2", "approved");
+        const d = yield* hold(
+          [
+            [1, "h1", 0],
+            [2, "h2", 0],
+          ],
+          { stacked: true },
+        );
+        expect(d.started).toBe(true);
+      }),
+    ),
+  );
+});

@@ -91,7 +91,7 @@ describe("a delivery", () => {
   it("names its job, its attempt and the request it ran, with the program's report as allowed", () => {
     const ending: R.Result = { _tag: "Failure", failure: "Unfinished", reason: "out of credit" };
     const ran = result({ type: "unavailable", reason: "out of credit" });
-    expect(D.deliveredOf(job, ending, ran, { refusals: 0, responses: 2 })).toEqual({
+    expect(D.deliveredOf(job, ending, { result: ran }, { refusals: 0, responses: 2 })).toEqual({
       who: {
         requesterTag: job.request.requesterTag,
         installationId: job.request.installationId,
@@ -103,10 +103,31 @@ describe("a delivery", () => {
       digest: "d".repeat(64),
       ending,
       ran: { ...ran, outcome: { type: "failed", reason: "out of credit" } },
+      review: null,
+      answer: null,
     });
     expect(
       D.deliveredOf(job, { _tag: "Output", output: "a".repeat(40) }, null, null).ran,
     ).toBeNull();
+  });
+
+  it("carries a done review's findings and a done question's answer, as the done check decoded them", () => {
+    const done = result({ type: "done" });
+    const review = { summary: "s", findings: [] } as unknown as D.Handed["review"];
+    const reviewed = D.deliveredOf(
+      job,
+      { _tag: "Output", output: "o" },
+      { result: done, review },
+      null,
+    );
+    expect([reviewed.review, reviewed.answer]).toEqual([review, null]);
+    const answered = D.deliveredOf(
+      job,
+      { _tag: "Output", output: "o" },
+      { result: done, answer: "a" },
+      null,
+    );
+    expect([answered.review, answered.answer]).toEqual([null, "a"]);
   });
 
   it("is within one RPC's limit at its worst, and past what one queue message holds", () => {
@@ -114,9 +135,11 @@ describe("a delivery", () => {
     // its compact encoding never exceeds; an ending's reason at the done checks' longest string,
     // each byte escaped into six; and room for the rest.
     const STRING_MAX = 16_384;
-    const worst = J.REQUEST_MAX_BYTES + M.FILE_MAX["result.json"] + 6 * STRING_MAX + 4096;
+    // A review's findings or an answer, at its file's budget: never both, one task's own file.
+    const file = Math.max(M.FILE_MAX["review.json"], M.FILE_MAX["answer.md"]);
+    const worst = J.REQUEST_MAX_BYTES + M.FILE_MAX["result.json"] + file + 6 * STRING_MAX + 4096;
     console.log(`a delivery at its worst: ${worst} bytes`);
-    expect(worst).toBe(1_544_192);
+    expect(worst).toBe(3_641_344);
     // Workers RPC takes 32 MiB; a Cloudflare Queues message, 128 KB.
     expect(worst).toBeLessThan((32 * 1024 * 1024) / 8);
     expect(worst).toBeGreaterThan(128 * 1000);

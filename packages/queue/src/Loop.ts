@@ -3239,9 +3239,16 @@ const judge = (
     if (!now.layers.every(PullRequest.isOpen)) return yield* ended({ kind: "left" });
     // Rust's `reshaped`: a PR joined or left the stack since the job read it. A PR that was not
     // stacked when its job began and is a layer now restarts too, differing from the Rust on
-    // purpose: the tick reads its stack whole, a fork layer included.
-    if (now.stacked && (yield* gh.stackLayers(c.repo, now.number)).join() !== unitPrs(now).join()) {
-      return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
+    // purpose: the tick reads its stack whole, a fork layer included. An ejection whose read of
+    // the stack fails goes ahead on the stack the run holds, as its own read of the PRs does.
+    if (now.stacked) {
+      const read = gh.stackLayers(c.repo, now.number);
+      const layers = ejecting
+        ? yield* bestEffort(read, unitPrs(now), "could not read an ejected stack's layers")
+        : yield* read;
+      if (layers.join() !== unitPrs(now).join()) {
+        return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
+      }
     }
     if (!now.stacked && Option.isSome(top(now).stack)) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} is now a layer of a stack` });

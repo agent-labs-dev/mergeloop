@@ -57,8 +57,9 @@ describe("auth.rs", () => {
         { id: 42, account: "new-org", accountType: "Organization", avatarUrl: "" },
       ];
       for (const [c, expected] of [
-        ["mp_install=42", "/new-org/repos"],
-        ["mp_install=+42", "/new-org/repos"],
+        // Its settings, unlike the Rust's `/repos`, which the dashboard only redirects there.
+        ["mp_install=42", "/new-org/settings"],
+        ["mp_install=+42", "/new-org/settings"],
         ["mp_install=999", "/"],
         ["mp_install=invalid", "/"],
         ["mp_install=", "/"],
@@ -78,7 +79,7 @@ describe("auth.rs", () => {
         ]);
         expect(to.startsWith("/")).toBe(true);
         expect(to.startsWith("//")).toBe(false);
-        expect(to.slice(1, -"/repos".length)).not.toMatch(/[/\\ ]/);
+        expect(to.slice(1, -"/settings".length)).not.toMatch(/[/\\ ]/);
       }
     }),
   );

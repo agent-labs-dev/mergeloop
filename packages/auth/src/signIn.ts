@@ -140,7 +140,8 @@ export const mcpLogin = (d: Deps, client: McpClient, now: number): Effect.Effect
 
 /**
  * Where the browser goes after a sign-in: the workspace just installed, if GitHub's fresh list
- * has it. The cookie's hint grants no access.
+ * has it, at its settings. The cookie's hint grants no access. Unlike the Rust, on purpose: the
+ * Rust sent it to `/{account}/repos`, a page the dashboard only redirects to its settings.
  */
 export const installDestination = (
   headers: Headers,
@@ -150,10 +151,10 @@ export const installDestination = (
     Option.fromNullishOr(parseU64(v)),
   );
   const found = installations.find((i) => Option.isSome(id) && i.id === id.value);
-  // An account GitHub names empty would make `//repos`, a URL of another site.
+  // An account GitHub names empty would make `//settings`, a URL of another site.
   return found === undefined || found.account === ""
     ? "/"
-    : `/${percentEncode(found.account)}/repos`;
+    : `/${percentEncode(found.account)}/settings`;
 };
 
 /**

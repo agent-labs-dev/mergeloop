@@ -4,6 +4,7 @@
 // and `@mergeloop/handlers`' groups: sessions and sign-in with first-run setup, the OAuth server,
 // the workspace's settings, the queue's history and statistics, the workspace's plan, Stripe's
 // webhook and the changelog.
+// Every path no route takes is the dashboard's page (`Page.ts`).
 // Every other route's port answers 501 until its ticket lands (`notImplementedExcept`). Who calls
 // comes from `Auth` over the Worker's sessions (`callersFromAuth`): the route's caller and MCP's
 // bearer together, the caller's check on the request's one clock.
@@ -21,6 +22,7 @@ import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as Layer from "effect/Layer";
 import pkg from "../package.json" with { type: "json" };
 import { DevLive, ServerDevApi } from "./DevApi.ts";
+import { PageRoute } from "./Page.ts";
 import { WebhooksLive } from "./Webhooks.ts";
 import { Workspaces } from "./Workspaces.ts";
 
@@ -76,10 +78,12 @@ export const routesWith = <E, R>(
   options: ApiOptions,
 ) =>
   options.devRoutes
-    ? Layer.mergeAll(HttpApiBuilder.layer(ServerDevApi), Guards).pipe(
+    ? Layer.mergeAll(HttpApiBuilder.layer(ServerDevApi), Guards, PageRoute).pipe(
         Layer.provide(Layer.mergeAll(handlers, DevLive)),
       )
-    : Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards).pipe(Layer.provide(handlers));
+    : Layer.mergeAll(HttpApiBuilder.layer(RoutesApi), Guards, PageRoute).pipe(
+        Layer.provide(handlers),
+      );
 
 /** The API as a router layer, ready for `HttpRouter.toHttpEffect`. */
 export const ApiLive = (options: ApiOptions) => routesWith(Handlers, options);

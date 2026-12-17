@@ -1,8 +1,17 @@
 import { createHmac } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { QueueStatus } from "@mergeloop/api/dev";
+import { RoutesApi } from "@mergeloop/api/routes";
 import { type Caller, CurrentCaller } from "@mergeloop/auth";
-import { Limiter, ModelProviders, Owners, type Write } from "@mergeloop/handlers";
+import {
+  Limiter,
+  ModelProviders,
+  OWN_CACHE_CONTROL,
+  Owners,
+  prefixes,
+  ROUTER_CONFIG,
+  type Write,
+} from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
@@ -13,6 +22,9 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import type * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
+import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -59,6 +71,8 @@ const serve = (
     readonly queues?: Layer.Layer<RepoQueues>;
     /** The Worker's bindings, as `Config` reads them. */
     readonly env?: Record<string, string>;
+    /** Routes beside the app's, on the same router. */
+    readonly routes?: Layer.Layer<never, never, HttpRouter.HttpRouter>;
   } = {},
 ) => {
   const services = webhookServices.pipe(
@@ -81,10 +95,11 @@ const serve = (
     ),
   );
   const { handler, dispose } = HttpRouter.toWebHandler(
-    ApiLive({ devRoutes: options.devRoutes ?? false }).pipe(
-      Layer.provide(services),
-      Layer.provide(Http.Platform),
-    ),
+    Layer.mergeAll(
+      ApiLive({ devRoutes: options.devRoutes ?? false }),
+      options.routes ?? Layer.empty,
+    ).pipe(Layer.provide(services), Layer.provide(Http.Platform)),
+    { routerConfig: ROUTER_CONFIG },
   );
   disposers.push(dispose);
   return (path: string, method = "GET", init: RequestInit = {}) =>
@@ -476,22 +491,77 @@ describe("the Worker mounts every route", () => {
     expect([res.status, await res.text()]).toEqual([401, "sign in first"]);
   });
 
-  it("lets no cache keep what is private, whichever group's route answered", async () => {
-    for (const path of [
-      "/api/w/1/lanes",
-      "/api/session",
-      "/auth/login",
-      "/setup/installed",
-      // However the router reads them as those.
-      "//api/w/1/lanes",
-      "/API/session",
-      "/%61uth/login",
-    ]) {
-      const res = await serve()(path);
-      expect([path, res.headers.get("cache-control")]).toEqual([path, "no-store"]);
+  it("lets no cache keep what is private, however the router reads the path", async () => {
+    for (const path of ["/api/w/1/lanes", "/api/session", "/auth/login", "/setup/installed"]) {
+      for (const spelt of [path, `/${path}`, path.toUpperCase(), `${path};x=1`]) {
+        const res = await serve()(spelt);
+        expect([spelt, res.headers.get("cache-control")]).toEqual([spelt, "no-store"]);
+      }
     }
-    const health = await serve()("/api/health");
-    expect(health.headers.get("cache-control")).toBeNull();
+  });
+
+  // Every answer under the server's prefixes is `no-store` unless its route is written down to set
+  // its own (`OWN_CACHE_CONTROL`). The Rust sets it on its consent and token answers alone: differs
+  // on purpose. Here each route of `RoutesApi` as no one asks it; the handlers' walk asks each as
+  // every kind of caller.
+  it("lets no cache keep any route's answer, but as its route is written down to set", async () => {
+    const PARAMS: Record<string, string> = {
+      id: "1",
+      owner: "o",
+      name: "r",
+      number: "7",
+      build: "1",
+      login: "ana",
+      provider: "anthropic",
+    };
+    const get = serve();
+    const seen: Array<string> = [];
+    const kept: Array<string> = [];
+    for (const [group, g] of Object.entries(
+      RoutesApi.groups as unknown as Record<string, HttpApiGroup.Top>,
+    )) {
+      for (const e of Object.values(g.endpoints) as Array<HttpApiEndpoint.Top>) {
+        const path = e.path.replace(/:(\w+)/g, (_, p: string) => PARAMS[p] ?? "1");
+        const res = await get(
+          path,
+          e.method,
+          e.method === "GET" ? {} : { headers: { "content-type": "application/json" }, body: "{}" },
+        );
+        const route = `${group}.${e.name}`;
+        const set = res.headers.get("cache-control");
+        seen.push(`${res.status}`);
+        const written = OWN_CACHE_CONTROL.some(
+          (o) => o.route === route && o.statuses.includes(res.status) && o.sets === set,
+        );
+        if (set !== "no-store" && !written) kept.push(`${e.method} ${path} ${res.status}: ${set}`);
+      }
+    }
+    expect(kept).toEqual([]);
+    expect(seen.length).toBeGreaterThan(60);
+    // Answers of many kinds, not one refusal: the health, the changelog, sign-in's redirect.
+    for (const status of ["200", "303", "401", "404", "405"]) expect(seen).toContain(status);
+  });
+
+  it("keeps what a route under the server's prefixes sets itself; leaves the rest alone", async () => {
+    const get = serve({
+      routes: Layer.mergeAll(
+        HttpRouter.add(
+          "GET",
+          "/api/zz-kept",
+          HttpServerResponse.text("kept", { headers: { "cache-control": "public, max-age=60" } }),
+        ),
+        HttpRouter.add("GET", "/api/zz-plain", HttpServerResponse.text("plain")),
+        HttpRouter.add("GET", "/zz-not-ours", HttpServerResponse.text("not ours")),
+      ),
+    });
+    const cacheOf = async (path: string) => (await get(path)).headers.get("cache-control");
+    expect(await cacheOf("/api/zz-kept")).toBe("public, max-age=60");
+    expect(await cacheOf("/api/zz-plain")).toBe("no-store");
+    expect(await cacheOf("/zz-not-ours")).toBeNull();
+  });
+
+  it("writes down no route yet that a cache may keep", () => {
+    expect(OWN_CACHE_CONTROL).toEqual([]);
   });
 
   // Every route but the changelog's that is not ported yet wants a caller first, and a caller
@@ -520,6 +590,55 @@ describe("the Worker mounts every route", () => {
       'Bearer resource_metadata="https://mergeloop.test/.well-known/oauth-protected-resource/mcp"',
     );
     expect((await serve()("/mcp")).status).toBe(405);
+  });
+});
+
+// `prefixes` builds its table with the router's options (`ROUTER_CONFIG`), which the Worker gives
+// its router and this test's router is given too. A route beside the app's, on its router, is found
+// for a spelling exactly when `prefixes` reads that spelling as under the route's prefix: were the
+// two given different options, or read a path differently with the same, this fails.
+describe("the router's reading of a path", () => {
+  it("is the one `prefixes` has, spelling by spelling", async () => {
+    const probe = Layer.mergeAll(
+      HttpRouter.add("GET", "/zz", HttpServerResponse.text("probe")),
+      HttpRouter.add("GET", "/zz/*", HttpServerResponse.text("probe")),
+    );
+    const get = serve({ routes: probe });
+    const under = prefixes(["zz"]);
+    const read: Array<[string, boolean, boolean]> = [];
+    for (const path of [
+      "/zz",
+      "/zz/x",
+      "/ZZ/x",
+      "/Zz",
+      "//zz/x",
+      "/zz//x",
+      "/zz/",
+      "/zz/x/",
+      "/%7Az/x",
+      "/z%7a",
+      "/zz;v=1",
+      "/zz;v=1/x",
+      "/zz?x=1",
+      "/zzx",
+      "/x/zz",
+      "/z",
+    ]) {
+      const res = await get(path);
+      read.push([path, (await res.text()) === "probe", under(path)]);
+    }
+    expect(read.filter(([, found, owned]) => found !== owned)).toEqual([]);
+    // Both found and not found among them.
+    expect(new Set(read.map(([, found]) => found))).toEqual(new Set([true, false]));
+    // The one wider on purpose: an escaped `/`, which the router keeps in its segment so no route
+    // under the prefix takes it, `prefixes` counts as under it, as its decoded path is.
+    for (const path of ["/zz%2Fx", "/zz%2fx"]) {
+      expect([path, (await (await get(path)).text()) === "probe", under(path)]).toEqual([
+        path,
+        false,
+        true,
+      ]);
+    }
   });
 });
 

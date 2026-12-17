@@ -8,7 +8,15 @@ import { CommandExecutor, CommandExecutorLive } from "alchemy/Command";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { afterEach, describe, expect, it } from "vitest";
-import { ASSETS_CONFIG, assetsOf, buildProps, INSTALL, UI_DIR, UI_OUT } from "../src/Dashboard.ts";
+import {
+  ASSETS_CONFIG,
+  assetsOf,
+  buildProps,
+  INSTALL,
+  ROOT,
+  UI_DIR,
+  UI_OUT,
+} from "../src/Dashboard.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const scratch = fileURLToPath(new URL("../node_modules/.cache/", import.meta.url));
@@ -38,6 +46,11 @@ const run = (props: ReturnType<typeof buildProps> & { readonly env?: Record<stri
 const writes = (file: string) => `node -e "require('fs').writeFileSync('${file}', '')"`;
 
 describe("the dashboard's build", () => {
+  it("runs from the repository's root unless told otherwise", () => {
+    expect(existsSync(`${ROOT}pnpm-workspace.yaml`)).toBe(true);
+    expect(ROOT).toBe(root);
+  });
+
   it("installs then builds the dashboard's own workspace, from the repo's root", async () => {
     // A `pnpm` of the test's own on the PATH, which writes down each call, and fails the install
     // when told to: the build's own command, as Alchemy's executor runs it, with no real install.

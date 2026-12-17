@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { RoutesApi } from "@mergeloop/api/routes";
-import { Limiter } from "@mergeloop/handlers";
+import { Limiter, ROUTER_CONFIG, SERVER_PREFIXES } from "@mergeloop/handlers";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as Effect from "effect/Effect";
@@ -26,8 +26,8 @@ import {
   NOT_BUILT,
   PLACEHOLDER,
   page,
+  RETRY_AFTER,
   SECTIONS,
-  SERVER_PREFIXES,
   Site,
 } from "../src/Page.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
@@ -47,6 +47,8 @@ afterEach(async () => {
 /** A built file of the dashboard, as Vite writes one under `assets/`, and one of `ui/public`. */
 const BUNDLE = "/assets/index-abc123.js";
 const PICTURE = "/changelog/you-tab/needs-you.png";
+/** What the asset layer sets on a file. */
+const FILE_CACHE = "public, max-age=0, must-revalidate";
 
 /**
  * The assets as the deploy binds them (`htmlHandling: "none"`): a path's own file, with its ETag
@@ -73,7 +75,7 @@ const assets = (
     if (request.headers.get("if-none-match") === etag)
       return new Response(null, { status: 304, headers: { etag } });
     return new Response(request.method === "HEAD" ? null : file[0], {
-      headers: { "content-type": file[1], etag },
+      headers: { "content-type": file[1], etag, "cache-control": FILE_CACHE },
     });
   },
 });
@@ -104,6 +106,7 @@ const serve = (fetcher: AssetFetcher | undefined) => {
       Layer.provide(Layer.succeed(Site, { publicUrl: `${URL_}/`, assets: () => fetcher })),
       Layer.provide(Http.Platform),
     ),
+    { routerConfig: ROUTER_CONFIG },
   );
   disposers.push(dispose);
   return (path: string, method = "GET", headers: Record<string, string> = {}) =>
@@ -356,6 +359,166 @@ describe("the asset read", () => {
       type: "text/plain",
       text: ASSETS_FAILED,
     });
+  });
+});
+
+describe("the asset layer failing", () => {
+  const failing: AssetFetcher = { fetch: async () => new Response("internal", { status: 500 }) };
+  const rejecting: AssetFetcher = {
+    fetch: () => Promise.reject(new Error("the binding is gone")),
+  };
+
+  it("is try again, kept by no cache, on the page, a client route and a file alike", async () => {
+    for (const [name, fetcher] of [
+      ["500 to everything", failing],
+      ["rejecting every read", rejecting],
+    ] as const) {
+      const at = serve(fetcher);
+      for (const path of ["/", "/acme/queue", BUNDLE]) {
+        const res = await at(path);
+        expect([
+          name,
+          path,
+          res.status,
+          await res.text(),
+          res.headers.get("cache-control"),
+          res.headers.get("retry-after"),
+        ]).toEqual([name, path, 503, ASSETS_FAILED, "no-store", RETRY_AFTER]);
+      }
+    }
+  });
+
+  it("is try again when the page's body cannot be read", async () => {
+    const broken: AssetFetcher = {
+      fetch: async (request) =>
+        new URL(request.url).pathname === "/index.html"
+          ? new Response(
+              new ReadableStream({
+                start: (c) => c.error(new Error("the stream broke")),
+              }),
+            )
+          : new Response("", { status: 404 }),
+    };
+    const res = await serve(broken)("/acme/queue");
+    expect([res.status, await res.text(), res.headers.get("cache-control")]).toEqual([
+      503,
+      ASSETS_FAILED,
+      "no-store",
+    ]);
+  });
+
+  it("passes on any other answer of a file's read as it is: a redirect, say", async () => {
+    const redirecting: AssetFetcher = {
+      fetch: async (request) =>
+        new URL(request.url).pathname === "/acme/"
+          ? new Response(null, { status: 307, headers: { location: "/acme" } })
+          : new Response("", { status: 404 }),
+    };
+    const res = await serve(redirecting)("/acme/");
+    expect([res.status, res.headers.get("location")]).toEqual([307, "/acme"]);
+  });
+});
+
+describe("the path, read once", () => {
+  it("ends at `;` as the router's does: what comes after it is no part of the path", async () => {
+    const at = serve(assets([]));
+    for (const path of ["/acme/queue;foo=%ZZ", "/index.html;v=1", "/acme;v=1.2"]) {
+      const res = await at(path);
+      expect([path, res.status, res.headers.get("content-type")]).toEqual([
+        path,
+        200,
+        "text/html; charset=utf-8",
+      ]);
+    }
+    const server = await at("/api/nothing;x");
+    expect([server.status, await server.text()]).toEqual([404, "not found"]);
+  });
+
+  // As the platform hands them to the Worker, raw: `URL` would resolve both, the router does not.
+  it("is none with a dot segment, escaped or not, or a backslash: a plain 404", async () => {
+    for (const target of [
+      "/x/../docs/queue",
+      "/x/%2e%2e/api/health",
+      "/x/%2E./acme",
+      "/./acme",
+      "/\\index.html",
+      "/acme\\queue",
+    ]) {
+      expect([target, await direct(target)]).toEqual([
+        target,
+        { status: 404, type: "text/plain", text: "not found" },
+      ]);
+    }
+    // A segment that only begins with a dot is a segment.
+    expect((await direct("/acme/.hidden/queue")).status).toBe(200);
+  });
+
+  it("takes a dot in a segment but the last as a client route's", async () => {
+    const res = await serve(assets([]))("/acme/foo.js/pull/7");
+    expect([res.status, res.headers.get("content-type")]).toEqual([
+      200,
+      "text/html; charset=utf-8",
+    ]);
+  });
+
+  it("keeps the query on a file's read", async () => {
+    const urls: Array<string> = [];
+    const at = serve({
+      fetch: async (request) => {
+        urls.push(request.url);
+        return new Response("x", { headers: { "content-type": "text/javascript" } });
+      },
+    });
+    expect((await at(`${BUNDLE}?v=2`)).status).toBe(200);
+    expect(urls.map((u) => new URL(u).search)).toEqual(["?v=2"]);
+  });
+});
+
+describe("what a cache may keep", () => {
+  it("is a file as the asset layer says; the page, as nothing says", async () => {
+    const at = serve(assets([]));
+    expect((await at(BUNDLE)).headers.get("cache-control")).toBe(FILE_CACHE);
+    for (const path of ["/", "/acme/queue"])
+      expect([path, (await at(path)).headers.get("cache-control")]).toEqual([path, null]);
+  });
+});
+
+describe("the page's own read", () => {
+  it("answers HEAD with the page's headers and length, read by GET", async () => {
+    const methods: Array<string> = [];
+    const at = serve(assets([], methods));
+    const got = await at("/acme/queue");
+    const length = new TextEncoder().encode(await got.text()).length;
+    methods.length = 0;
+    const head = await at("/acme/queue", "HEAD");
+    expect([head.status, head.headers.get("content-type"), await head.text()]).toEqual([
+      200,
+      "text/html; charset=utf-8",
+      "",
+    ]);
+    expect(head.headers.get("content-length")).toBe(`${length}`);
+    // The client route as itself by HEAD; the page by GET.
+    expect(methods).toEqual(["HEAD", "GET"]);
+  });
+
+  it("is sent none of the caller's headers: a matching tag is still the page", async () => {
+    const asked: Array<string> = [];
+    const sent: Array<Headers> = [];
+    const at = serve(assets(asked, [], sent));
+    // The tag the assets give `/index.html`.
+    const tag = `"${"/index.html".length}"`;
+    for (const path of ["/", "/acme/queue"]) {
+      asked.length = 0;
+      sent.length = 0;
+      const res = await at(path, "GET", {
+        cookie: "mp_session=PLANTED0session0cookie",
+        authorization: "Bearer PLANTED0bearer0token",
+        "if-none-match": tag,
+      });
+      expect([path, res.status]).toEqual([path, 200]);
+      const read = sent[asked.indexOf("/index.html")];
+      expect([path, [...(read?.entries() ?? [])]]).toEqual([path, []]);
+    }
   });
 });
 

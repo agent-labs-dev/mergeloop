@@ -1,5 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
+import { ROUTER_CONFIG } from "@mergeloop/handlers";
 import * as Alchemy from "alchemy";
 import * as Http from "alchemy/Http";
 import * as Effect from "effect/Effect";
@@ -105,6 +106,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
       Layer.provide(site),
       Layer.provide(Http.Platform),
       HttpRouter.toHttpEffect,
+      // The router reads its options where `toHttpEffect` runs; `prefixes` reads the same.
+      Effect.provideService(HttpRouter.RouterConfig, ROUTER_CONFIG),
     );
     // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
     yield* registerCrons(CRONS, context);

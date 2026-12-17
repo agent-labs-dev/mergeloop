@@ -47,7 +47,7 @@ export const assetsOf = <D, H>(build: {
 });
 
 /** The repo's root, from this file, which only the deploy loads. */
-const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+export const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 
 /** The dashboard built, and the Worker's `assets` of it. Rebuilt only when `ui/` changes. */
 export const dashboardAssets = (root: string = ROOT) =>

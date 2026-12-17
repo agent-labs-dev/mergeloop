@@ -24,7 +24,7 @@ import {
   CHECKOUT_CALLS,
   type GROUPS,
   HOSTS,
-  PRIVATE,
+  OWN_CACHE_CONTROL,
   SEAT_PAGES,
   WEBHOOK_CALLS,
   WEBHOOK_WRITES,
@@ -1273,6 +1273,19 @@ export const PROVIDER_MOST: Readonly<
  * Every way the walk's requests break their routes' rules: an answer's status or text; a
  * refused request that changed a row; any request that changed the other workspace's rows.
  */
+/**
+ * Whether an answer's `cache-control` is the rule's: `no-store`, or what its route is written down
+ * to set (`OWN_CACHE_CONTROL`). Every walked route is under the server's own prefixes.
+ */
+const keptAsWritten = (route: Route, answer: Answer) =>
+  answer.headers["cache-control"] === "no-store" ||
+  OWN_CACHE_CONTROL.some(
+    (o) =>
+      o.route === `${route.group}.${route.endpoint}` &&
+      o.statuses.includes(answer.status) &&
+      answer.headers["cache-control"] === o.sets,
+  );
+
 export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
   steps.flatMap((step) => {
     const { route, kind, answer, before, after } = step;
@@ -1290,10 +1303,7 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
         out.push(`${key} as ${kind}: refused ${answer.status}, yet removed ${ends}`);
       }
     }
-    if (
-      PRIVATE.some((p) => route.path.startsWith(p)) &&
-      answer.headers["cache-control"] !== "no-store"
-    ) {
+    if (!keptAsWritten(route, answer)) {
       out.push(
         `${key} as ${kind}: cacheable (${answer.headers["cache-control"] ?? "no Cache-Control"})`,
       );

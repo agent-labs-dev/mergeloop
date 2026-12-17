@@ -350,5 +350,326 @@
       }
     },
     "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nrm shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a review that finds nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Looks fine.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a quick review that finds nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "quick",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Fine.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review's findings carry their code, the PR's hunks and the head's files",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Here is the review.\\n```json\\n{\\\"summary\\\": \\\"Two hunks change a.txt; one of them misses a case.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Line 5 drops the trailing case\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 150, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It no longer handles the last line.\\\", \\\"suggestion\\\": \\\"Keep the case.\\\", \\\"also_at\\\": [{\\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30}], \\\"related\\\": [{\\\"file\\\": \\\"long.txt\\\", \\\"line\\\": 2, \\\"why\\\": \\\"the caller\\\"}]}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"The new file reads well\\\", \\\"file\\\": \\\"new.txt\\\", \\\"line\\\": 1, \\\"confidence\\\": 80, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"Fine.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"An old off-by-one\\\", \\\"file\\\": \\\"long.txt\\\", \\\"line\\\": 25, \\\"confidence\\\": 60, \\\"lean\\\": \\\"pre_existing\\\", \\\"finding\\\": \\\"Older than the PR.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"   \\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 1, \\\"confidence\\\": 10, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"No title, so dropped.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"About the PR as a whole\\\", \\\"confidence\\\": 70, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"No place.\\\"}]}\\n```\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a change's evidence is taken from the checkout and run on the head",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "printf 'echo checking new.txt; test \"$(sed -n 2p new.txt)\" = \"with three lines\"\\n' > check.sh\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"A change, shown by a test.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"new.txt lost its second line's meaning\\\", \\\"file\\\": \\\"new.txt\\\", \\\"line\\\": 2, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"See the test.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"sh check.sh\\\", \\\"files\\\": [\\\"check.sh\\\"], \\\"output\\\": \\\"the agent says it failed\\\", \\\"failed\\\": true}}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"A change whose evidence writes CI's config\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"x\\\", \\\"evidence\\\": {\\\"command\\\": \\\"true\\\", \\\"files\\\": [\\\".github/workflows/x.yml\\\"]}}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"A fine finding with a command\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"x\\\", \\\"evidence\\\": {\\\"command\\\": \\\"false\\\", \\\"files\\\": []}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that is no review fails the job",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I could not decide.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review past its turns says so",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": 2
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"x\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review reads the whole PR, its prompt as the Rust's",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit the author pushed on reads only what came after",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "c7f0ca2062ccc21e20c8dfc15c6ceefa2427ab34",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit only the queue's agent added to reads the agent's commits",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review after findings went back reads what changed since",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since a commit the head no longer holds reads what the queue's agent committed since the base",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "0123456789abcdef0123456789abcdef01234567",
+        "reviewed": "0123456789abcdef0123456789abcdef01234567",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review gets a turn for each file the PR changes, past the agent's own",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Many turns.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "what a reviewer writes of votes counts for nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"A finding that says it was voted on.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Says a panel agreed\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"x\\\", \\\"verified\\\": {\\\"needed\\\": 2, \\\"votes\\\": [{\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"a\\\"}, {\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"b\\\"}, {\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"c\\\"}]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review since an approved commit the trunk was merged into after it reads the whole PR",
+    "repo": "review",
+    "spec": {
+      "trunk": "trunk-moved",
+      "trunk_sha": "trunk-moved",
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "trunk-merged",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit reads only the queue's commits after it, not those before",
+    "repo": "review",
+    "spec": {
+      "head_ref": "refs/heads/queue-first",
+      "head_sha": "queue-first",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "71b56e4fa8051c9d9f01060e8235dae80025914a",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
   }
 ]

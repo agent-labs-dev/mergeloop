@@ -110,14 +110,16 @@ const bundleOf = (tmp: string, fixture: string, file: string) => {
   };
 };
 
-describe("the rebase job, against the Rust binary", () => {
-  it("leaves the Rust's result file, byte for byte, and a bundle of the same commits", async () => {
+describe("the job, against the Rust binary", () => {
+  it("leaves the Rust's result and review files, byte for byte, and a bundle of the same commits", async () => {
     const repos = read("git/repos.json");
     const scenarios = read("job/scenarios.json") as Array<Scenario>;
     const rust = readFileSync(join(fixtures, "job/job.rust.jsonl"), "utf8")
       .split("\n")
       .filter((l) => l !== "")
-      .map((l) => JSON.parse(l) as { name: string; result: string; bundle: unknown });
+      .map(
+        (l) => JSON.parse(l) as { name: string; result: string; bundle: unknown; review?: string },
+      );
     expect(rust.map((r) => r.name)).toEqual(scenarios.map((s) => s.name));
     const saved = { ...process.env };
     process.env.GIT_AUTHOR_DATE = COMMIT_TIME;
@@ -146,6 +148,9 @@ describe("the rebase job, against the Rust binary", () => {
         const bundle = existsSync(bundled) ? bundleOf(tmp, fixture, bundled) : null;
         expect(result, sc.name).toBe(rust[i]?.result);
         expect(bundle, sc.name).toEqual(rust[i]?.bundle);
+        const reviewed = join(out, "review.json");
+        const review = existsSync(reviewed) ? readFileSync(reviewed, "utf8") : undefined;
+        expect(review, sc.name).toBe(rust[i]?.review);
       }
     } finally {
       process.env = saved;

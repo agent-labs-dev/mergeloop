@@ -50,7 +50,12 @@
     "pr": "9be0f8003cd5b62945a9de3a49ef69b0c08acdf7"
   },
   "review": {
+    "author": "331292aad2dce58f4ecc3afbff19808bca587c06",
     "main": "c7f0ca2062ccc21e20c8dfc15c6ceefa2427ab34",
-    "pr": "4da89ab54271fb1ec30636d359ae38acbf1506ec"
+    "pr": "4da89ab54271fb1ec30636d359ae38acbf1506ec",
+    "queue-first": "13882f2a128395d4cdc812e56f6a9d20fe4b0aff",
+    "queue-first-approved": "71b56e4fa8051c9d9f01060e8235dae80025914a",
+    "trunk-merged": "32467fe864a380cda25c8efac391d4a42ac71005",
+    "trunk-moved": "63316573c2f990c05f83731827b2d080b8d7edf5"
   }
 }

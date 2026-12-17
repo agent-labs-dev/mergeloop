@@ -9,6 +9,7 @@
 // The runner writes the spec and reads the report; both are decoded strictly all the same, from
 // text within a bound: exactly their fields, every id a full hex id, every name checked as the gate
 // checks it, every list bounded. A spec or report that is not exactly one fails closed.
+import { isBranch } from "@mergeloop/core";
 import type { Update } from "./protocol.ts";
 
 /** The most a spec's text may hold, in UTF-8 bytes. */
@@ -121,26 +122,8 @@ export const isRepo = (u: unknown): u is string => {
   );
 };
 
-/**
- * A branch's name, as `git check-ref-format --branch` takes it, held to printable ASCII and 255
- * bytes: no `:` (a lease could not be split), no component led by `.` or ended by `.lock`, no
- * `..`, `@{`, `//`, a lone `@` or `HEAD`, and no leading `-` or trailing `/` or `.`.
- */
-export const isBranch = (u: unknown): u is string => {
-  if (typeof u !== "string" || u.length === 0 || u.length > 255) return false;
-  if (!/^[\x21-\x7e]+$/.test(u) || /[:?*[\\^~]/.test(u)) return false;
-  if (
-    u === "@" ||
-    u === "HEAD" ||
-    u.startsWith("-") ||
-    u.includes("..") ||
-    u.includes("@{") ||
-    u.includes("//")
-  )
-    return false;
-  if (u.endsWith("/") || u.endsWith(".")) return false;
-  return u.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
-};
+/** A branch's name, as `git check-ref-format --branch` takes it (`@mergeloop/core`). */
+export { isBranch };
 
 /** A full ref: `refs/` and a branch's name after it, of at least two components. */
 export const isRef = (u: unknown): u is string =>

@@ -792,7 +792,7 @@ describe("the review gate", () => {
         yield* reviewed(1, "h1", "approved");
         yield* reviewed(1, "h2", "changes");
         const d = yield* hold([[1, "h1", 0]]);
-        expect([d.hold, d.started, d.writes]).toEqual([Option.none(), false, 1]);
+        expect([d.hold, d.started, d.writes, d.events]).toEqual([Option.none(), false, 0, []]);
       }),
     ),
   );
@@ -872,6 +872,24 @@ describe("the review gate", () => {
           { stacked: true },
         );
         expect(d.started).toBe(true);
+      }),
+    ),
+  );
+
+  // Back at a head it approved with commits pushed on it since: nothing is written, and no
+  // "review-since" told, as no review starts. Rows that change nothing would hold a merge.
+  it.effect("writesAndTellsNothingBackAtAnApprovedHeadWithCommitsOnTop", () =>
+    run(
+      {
+        diffIds: { "main..a2": "d2" },
+        commits: { "main..a1": ["c1", "a1"], "main..a2": ["c1", "a1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"));
+        yield* reviewed(1, "a2", "approved", Option.some("d2"));
+        yield* reviewed(1, "a3", "changes");
+        const d = yield* hold([[1, "a2", 0]]);
+        expect([d.hold, d.started, d.writes, d.events]).toEqual([Option.none(), false, 0, []]);
       }),
     ),
   );

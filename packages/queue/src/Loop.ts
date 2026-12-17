@@ -3996,7 +3996,7 @@ const mergeOutcome = (
         // The review's rows and what GitHub is shown of them first: the intent stands, and the
         // next step asks again, at once, from what is committed, in a wait that keeps its heads.
         return save(c, { waiting: { kind: "mergeAsk", waited: answered.heads } }, c.p.now);
-      case "screened":
+      case "screened": {
         // The PR changed between the job's screening and the ask: GitHub was not asked. The
         // intent goes, and the job's next step screens the PR again and acts on what it finds.
         recordAll(
@@ -4007,7 +4007,23 @@ const mergeOutcome = (
         );
         c.lane = { ...c.lane, merging: Option.none() };
         c.p.saveLane(c.trunk, c.lane);
+        // Each withheld merge counts on the job's error clock: withheld past `JOB_ERRORS_FOR`, the
+        // unit is ejected, saying why, where the Rust's asks once and never withholds.
+        const number = c.run.unit.number;
+        const since = Option.getOrElse(
+          yield* (yield* QueueStore).failingSince(c.trunk, number),
+          () => c.p.now,
+        );
+        c.p.noteFailing(c.trunk, number);
+        if (c.p.now - since >= ms(JOB_ERRORS_FOR)) {
+          const reason: Job.EjectReason = {
+            kind: "RebaseFailed",
+            reason: `withheld its merge: ${answered.why}`,
+          };
+          return save(c, { waiting: { kind: "eject", reason: encodeReason(reason) } }, c.p.now);
+        }
         return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL));
+      }
       case "pending":
         return save(
           c,

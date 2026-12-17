@@ -1,17 +1,17 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a merge's last read of its
-// stack's layers that disagrees with its run holds the run without a bound.
-// A fix would have to bound the wait on a disagreeing read: hold the stack out of the run, so it
-// leaves without being ejected.
+// A stack whose listing disagrees with its run at every merge screening ("its stack changed"): the
+// withheld merges count on the job's error clock as any other, and the stack is ejected at
+// `JOB_ERRORS_FOR`, saying so. The Rust's merge reads no listing; its `reshaped` restarts the job
+// at each pass, without a bound.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { Fake } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Fake } from "./support/FakeGitHub.ts";
+import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
 describe("disagreeing stackLayers inside mayMerge", () => {
-  it.effect.fails("holdsInsteadOfEjectingTheStack", () => {
+  it.effect("isEjectedAtTheErrorBoundSayingItsMergeWasWithheld", () => {
     const run = Run.new(new Fake((s) => s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)])));
     let afterCommitMsgs = false;
     let armMayMerge = false;
@@ -34,7 +34,10 @@ describe("disagreeing stackLayers inside mayMerge", () => {
           Effect.map(run.exits(), (es) => es.some(([n]) => n === 1)),
           300,
         );
-        expect(yield* run.kinds(pr(1))).not.toContain("ejected");
+        expect(yield* run.kinds(pr(1))).toContain("ejected");
+        expect((yield* run.messages(pr(1), "ejected")).join()).toContain(
+          "withheld its merge: its stack changed",
+        );
       }),
       run.layer,
     );

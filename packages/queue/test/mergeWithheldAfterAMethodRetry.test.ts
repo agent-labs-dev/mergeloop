@@ -1,21 +1,20 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a merge its screening
-// withholds past `JOB_ERRORS_FOR` is screened for ever, as `withheldMerge` is.
-// A fix would have to count a withheld merge toward the error bound in a resume run too, and eject
-// past it.
+// The same, through a merge GitHub had pending and then rejected for its method: the retry with
+// the repo's method is withheld, and the job ejects at `JOB_ERRORS_FOR` from its own step, never
+// turning into a resumed merge.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import { QueueStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Fake } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Fake } from "./support/FakeGitHub.ts";
+import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 const MIN = 60_000;
 
 describe("withheld merge at JOB_ERRORS_FOR during mergeStatus", () => {
-  it.effect.fails("ejectsInsteadOfConvertingJobFailedIntoAResumeRun", () => {
+  it.effect("ejectsInsteadOfConvertingJobFailedIntoAResumeRun", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));

@@ -1,20 +1,17 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a merge its screening
-// withholds every time is screened for ever.
-// A fix would have to count each withheld merge toward `JOB_ERRORS_FOR` and eject the unit past it.
+// A merge the job's screening withholds every time (each read of the PR shows its review threads
+// other than the one before): each withheld merge counts on the job's error clock, and at
+// `JOB_ERRORS_FOR` the PR is ejected saying its merge was withheld and why; the PR behind it then
+// merges. The Rust's asks once and never withholds (`queue.rs`, its job's Merging step).
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { Fake } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Fake } from "./support/FakeGitHub.ts";
+import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
 describe("a merge withheld every time", () => {
-  // The merge's screening withholds it every time (each read of the PR shows its review threads
-  // other than the one before): each is the run's failure, and at `JOB_ERRORS_FOR` it is ejected
-  // saying so. The PR behind it merges then.
-  // Main's own, a follow-up: a merge its screening withholds every time is screened for ever.
-  it.effect.fails("aMergeWithheldEveryTimeIsEjectedAtTheErrorBound", () => {
+  it.effect("aMergeWithheldEveryTimeIsEjectedAtTheErrorBound", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addPr(pr(1));

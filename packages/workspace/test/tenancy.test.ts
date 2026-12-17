@@ -105,7 +105,10 @@ describe("tenancy", () => {
           at: T0,
         }),
         spent(R, 2, 1, "fix", "2 turns", T0, A),
-        run(R, "job-r", 1, { installationId: A, metered: metered({ amount: 0, refusals: 2, responses: 0 }) }),
+        run(R, "job-r", 1, {
+          installationId: A,
+          metered: metered({ amount: 0, refusals: 2, responses: 0 }),
+        }),
         lane(A, 1),
         review(A, 1),
       ]);
@@ -222,7 +225,10 @@ const sameKeys = (installationId: number, title: string, waited: number) => [
   exit(R, 2, 2, "ejected", { installationId, summary: by("ann", title), at: T0 + 1 }),
   spent(R, 3, 1, "fix", `${waited} turns, $0.50, by m-${title} at high effort`, T0, installationId),
   // The same job key in both: each reads its own calls.
-  run(R, "job-r", 1, { installationId, metered: metered({ amount: 0, refusals: waited, responses: 0 }) }),
+  run(R, "job-r", 1, {
+    installationId,
+    metered: metered({ amount: 0, refusals: waited, responses: 0 }),
+  }),
   {
     ...lane(installationId, 1),
     // Entries at the same positions, of other PRs: A's PR 10, B's PRs 20 and 21.

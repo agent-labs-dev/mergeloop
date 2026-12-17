@@ -46,13 +46,15 @@ describe.runIf(process.env.BENCH === "1")("statistics at scale", () => {
            FROM exits e, json_each('["waiting","held","rebasing","checks","fixing"]') s
            WHERE e.outcome = 'merged'`,
         );
+        // A job's spend is its metered run, never its event's word.
         yield* exec(
-          `INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message, task, done,
-             turns, cost_usd, model, effort)
+          `INSERT INTO runs (installation_id, repo_id, job_key, attempt, pr, at, task, model, effort,
+             unit, amount, input, cache_read, cache_write, cache_write_long, output, refusals,
+             responses, cut, shown_runs, shown_failed, shown_turns)
            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
-           SELECT 1, 1 + i % 50, 1000000 + i, i, ? - (i * 777) % ${30 * DAY}, 'fix',
-             (i % 9) || ' turns, $0.50, by claude-opus-5-5 at high effort', 'fix', 1, i % 9, 0.5,
-             'claude-opus-5-' || (i % 4), 'high' FROM n`,
+           SELECT 1, 1 + i % 50, 'job-' || i, 1, i, ? - (i * 777) % ${30 * DAY}, 'fix',
+             'claude-opus-5-' || (i % 4), 'high', 'usd', 0.5, 1000, 0, 0, 0, 100, 0, 1, 0, 1, 0,
+             i % 9 FROM n`,
           T0,
         );
         yield* exec(

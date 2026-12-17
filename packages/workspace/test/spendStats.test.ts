@@ -3,8 +3,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Metered } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
-import { everything, History } from "../src/History.ts";
-import { Projection } from "../src/Projection.ts";
+import * as Option from "effect/Option";
+import { everything, History, MAX_GROUPS } from "../src/History.ts";
+import { Projection, SHOWN_RUNS_MAX, SHOWN_TURNS_MAX } from "../src/Projection.ts";
 import { event, metered, repo, run } from "./fixtures.ts";
 import { exec, Services, T0 } from "./support.ts";
 
@@ -100,7 +101,7 @@ describe("spend stats, from the meter", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("a job that spent but told of no run still costs what it spent", () =>
+  it.effect("a job that spent but told of no run is the one run the meter proves", () =>
     Effect.gen(function* () {
       yield* repo(1, 1, "o/a");
       yield* (yield* Projection).apply([
@@ -108,10 +109,83 @@ describe("spend stats, from the meter", () => {
           metered: metered({ amount: 1.5 }),
           shown: { runs: 0, failed: 0, turns: 0 },
         }),
+        run(1, "job-2", 2, {
+          metered: metered({ unit: "tokens", amount: 90_000 }),
+          shown: { runs: 0, failed: 0, turns: 0 },
+        }),
       ]);
       expect(yield* stats).toEqual([
-        { task: "fix", runs: 0, failed: 0, turns: 0, costUsd: 1.5, unpriced: 0 },
+        { task: "fix", runs: 2, failed: 0, turns: 0, costUsd: 1.5, unpriced: 1 },
       ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect(
+    "a job the meter shows did no work is none, whatever it says: a refusal at nothing",
+    () =>
+      Effect.gen(function* () {
+        yield* repo(1, 1, "o/a");
+        yield* (yield* Projection).apply([
+          run(1, "job-1", 1, {
+            metered: metered({ amount: 0, tokens: Metered.NO_TOKENS, refusals: 1, responses: 0 }),
+            shown: { runs: 5, failed: 0, turns: 50 },
+          }),
+        ]);
+        expect(yield* stats).toEqual([]);
+      }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("the groups kept are those that spent the most, never those that said the most", () =>
+    Effect.gen(function* () {
+      yield* repo(1, 1, "o/a");
+      yield* (yield* Projection).apply([
+        ...Array.from({ length: MAX_GROUPS }, (_, i) =>
+          run(1, `loud-${i}`, i + 1, {
+            metered: metered({ amount: 0.01, model: `loud-${i}` }),
+            shown: { runs: 1_000, failed: 0, turns: 1_000 },
+          }),
+        ),
+        run(1, "quiet", 999, {
+          metered: metered({ amount: 50, model: "quiet" }),
+          shown: { runs: 0, failed: 0, turns: 0 },
+        }),
+      ]);
+      const s = yield* (yield* History).spendStats(1, everything, 30, T0);
+      expect(s.truncated).toBe(true);
+      expect(s.rows.some((r) => Option.getOrNull(r.model) === "quiet" && r.costUsd === 50)).toBe(
+        true,
+      );
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("two models at one effort, on one task, are two groups", () =>
+    Effect.gen(function* () {
+      yield* repo(1, 1, "o/a");
+      yield* (yield* Projection).apply([
+        run(1, "job-1", 1, { metered: metered({ model: "m1", amount: 1 }) }),
+        run(1, "job-2", 2, { metered: metered({ model: "m2", amount: 2 }) }),
+      ]);
+      const rows = (yield* (yield* History).spendStats(1, everything, 30, T0)).rows;
+      expect(rows.map((r) => [Option.getOrNull(r.model), r.costUsd])).toEqual([
+        ["m1", 1],
+        ["m2", 2],
+      ]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("no sum of what jobs say overflows: turns at their bound, over many jobs", () =>
+    Effect.gen(function* () {
+      yield* repo(1, 1, "o/a");
+      yield* (yield* Projection).apply(
+        Array.from({ length: 3_000 }, (_, i) =>
+          run(1, `big-${i}`, i + 1, {
+            shown: { runs: SHOWN_RUNS_MAX, failed: 0, turns: SHOWN_TURNS_MAX },
+          }),
+        ),
+      );
+      const rows = (yield* (yield* History).spendStats(1, everything, 30, T0)).rows;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.turns).toBe(3_000 * SHOWN_TURNS_MAX);
     }).pipe(Effect.provide(Services)),
   );
 

@@ -6,8 +6,10 @@ import {
   FIRST,
   fixRequest,
   fromRequesterId,
+  names,
   REQUESTER_TAG,
   requesterIdOf,
+  rowAttempt,
 } from "../src/request.ts";
 import { BASE, fixJob, HEAD, PLACE, rebaseJob, rebaseOf, settings, TRUNK_SHA } from "./support.ts";
 
@@ -18,7 +20,7 @@ describe("a rebase's request", () => {
       requesterTag: REQUESTER_TAG,
       installationId: 7,
       repoId: 70,
-      requesterId: "R/main/1/1/0",
+      requesterId: "q/1/1/0",
       prNumber: 1,
       expectedHead: HEAD,
       agent: true,
@@ -31,7 +33,7 @@ describe("a rebase's request", () => {
       settings: {
         provider: "anthropic",
         model: request.settings.model,
-        effort: request.settings.effort,
+        effort: "medium",
         verify: ["pnpm test"],
         settingsUrl: "https://mergeloop.test/o/settings",
       },
@@ -62,8 +64,20 @@ describe("a rebase's request", () => {
     expect([request.task, request.agent, request.requesterId]).toEqual([
       "rebase",
       true,
-      "R/main/1/1/0~before-fix",
+      "q/1/1/0~before-fix",
     ]);
+  });
+
+  it("before a fix is on the head the fix was asked on, which the PR's own read may lag behind", () => {
+    const lagging = fixJob({ prHead: "f".repeat(40) });
+    expect(rebaseOf(lagging, { beforeFix: true, merge: false }).expectedHead).toBe(HEAD);
+    expect(fixRequest(PLACE, lagging).expectedHead).toBe(HEAD);
+    expect(rebaseOf(rebaseJob({ prHead: "f".repeat(40) })).expectedHead).toBe("f".repeat(40));
+  });
+
+  it("names the repo's effort and verify commands", () => {
+    const request = rebaseOf(rebaseJob({ settings: settings({ effort: "high" }) }));
+    expect([request.settings.effort, request.settings.verify]).toEqual(["high", ["pnpm test"]]);
   });
 
   it("of a fork's PR names no settings page", () => {
@@ -110,6 +124,15 @@ describe("a fix's request", () => {
     expect(cut).toBeGreaterThan(1024);
     expect(failures.every((f) => f.details.length === cut)).toBe(true);
     expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
+    // Cut in bytes of UTF-8, on a character's edge, never in UTF-16 units.
+    const wide = fixRequest(
+      PLACE,
+      fixJob({ failures: [{ name: "é", details: "é".repeat(Job.DETAILS_MAX) }] }),
+    );
+    const details = wide.task === "fix" ? (wide.params.failures[0]?.details ?? "") : "";
+    expect(Job.bytesOf(details)).toBe(Job.DETAILS_MAX);
+    expect(details).toBe("é".repeat(Job.DETAILS_MAX / 2));
+    expect(Job.decodeRequest(JSON.parse(JSON.stringify(wide)))._tag).toBe("Request");
     // One failure keeps its details whole, to their own bound.
     const one = fixRequest(PLACE, fixJob({ failures: many.slice(0, 1) }));
     expect(one.task === "fix" && one.params.failures[0]?.details.length).toBe(Job.DETAILS_MAX);
@@ -124,13 +147,60 @@ describe("a requester id", () => {
       { beforeFix: false, merge: true },
       { beforeFix: true, merge: true },
     ]) {
-      const id = requesterIdOf("R/main/1/1/0", variant);
-      expect(fromRequesterId(id)).toEqual({ id: "R/main/1/1/0", variant });
+      const id = requesterIdOf("R/main/12/345/6", variant);
+      const named = fromRequesterId(id);
+      expect(named).toEqual({ pr: 12, run: 345, job: 6, variant });
+      expect(named !== undefined && names(named, "R/main/12/345/6")).toBe(true);
+      expect(named !== undefined && names(named, "R/main/12/345/7")).toBe(false);
+    }
+  });
+
+  it("fits the runner's bound whatever trunk git allows", () => {
+    const trunk = `release/${"r".repeat(255 - "release/".length)}`;
+    expect(Job.isBranch(trunk)).toBe(true);
+    for (const variant of [FIRST, { beforeFix: true, merge: true }]) {
+      const request = rebaseOf(fixJob({ trunk }), variant);
+      expect(Job.bytesOf(request.requesterId)).toBeLessThanOrEqual(66);
+      expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
     }
   });
 
   it("this requester never made reads as none", () => {
-    for (const id of ["", "~merge", "a~other", "a~merge~merge"])
+    for (const id of [
+      "",
+      "R/main/1/1/0",
+      "q/1/1",
+      "q/1/1/0~other",
+      "q/1/1/0~merge~before-fix",
+      "q/a/1/0",
+      "q/01/1/0",
+      "q/1/00/0",
+      "q/1/1/1234567890123456",
+    ])
       expect(fromRequesterId(id), id).toBeUndefined();
+  });
+
+  it("refuses a queue job's id of another shape", () => {
+    expect(() => requesterIdOf("R/main/1/x/0", FIRST)).toThrow(/another shape/);
+  });
+});
+
+describe("a run row's attempt", () => {
+  it("is one queue job's for all its requests: no two requests' attempts share one", () => {
+    const variants = [
+      FIRST,
+      { beforeFix: true, merge: false },
+      { beforeFix: false, merge: true },
+      { beforeFix: true, merge: true },
+    ];
+    const seen = new Set<number>();
+    for (const v of variants)
+      for (let n = 1; n <= 5; n++) {
+        const a = rowAttempt(v, n);
+        expect(a).toBeGreaterThan(0);
+        expect(seen.has(a)).toBe(false);
+        seen.add(a);
+      }
+    expect(rowAttempt(FIRST, 1)).toBe(1);
   });
 });

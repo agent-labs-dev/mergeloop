@@ -5,8 +5,11 @@
 //
 // A queue job may take more than one request: a fix of a PR behind its trunk is a rebase onto the
 // trunk first, and a rebase that may merge and ran out of time is asked again as a merge. Each
-// request has a requester id of its own, the queue job's id with what it is (`requesterIdOf`), so a
-// replayed step asks for the same job and never starts a second.
+// request has a requester id of its own (`requesterIdOf`), so a replayed step asks for the same job
+// and never starts a second. It names the queue job by what makes it unique in its repo, which the
+// runner's key holds besides: its PR, its run's number and its own (the last three parts of the
+// queue's id, `<repo>/<trunk>/<pr>/<run>/<job>`), and what the request is of it. It never holds
+// the trunk's name, so it fits the runner's bound whatever branch git allows.
 import { RepoConfig, type Spend } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { Job } from "@mergeloop/sandbox";
@@ -25,23 +28,68 @@ export interface Variant {
 
 export const FIRST: Variant = { beforeFix: false, merge: false };
 
-/** The requester id of `variant` of queue job `id`. A queue job's id holds no `~`. */
-export const requesterIdOf = (id: string, variant: Variant): string =>
-  `${id}${variant.beforeFix ? "~before-fix" : ""}${variant.merge ? "~merge" : ""}`;
+/** The queue job a requester id names: its PR, its run's number and its own, in its repo. */
+export interface Named {
+  readonly pr: number;
+  readonly run: number;
+  readonly job: number;
+  readonly variant: Variant;
+}
 
-/** The queue job and variant a requester id names, or none for one this requester never made. */
-export const fromRequesterId = (
-  requesterId: string,
-): { readonly id: string; readonly variant: Variant } | undefined => {
-  const [id = "", ...rest] = requesterId.split("~");
-  const flags = new Set(rest);
-  const variant = { beforeFix: flags.delete("before-fix"), merge: flags.delete("merge") };
-  return id === "" ||
-    flags.size > 0 ||
-    rest.length !== Number(variant.beforeFix) + Number(variant.merge)
-    ? undefined
-    : { id, variant };
+const SUFFIXES = ["", "~before-fix", "~merge", "~before-fix~merge"] as const;
+const suffixOf = (v: Variant) => SUFFIXES[Number(v.beforeFix) + 2 * Number(v.merge)] as string;
+
+/** The PR, run and job a queue job's id ends in, or none for one of another shape. */
+export const partsOf = (id: string): Omit<Named, "variant"> | undefined => {
+  const m = /\/(\d{1,15})\/(\d{1,15})\/(\d{1,15})$/.exec(id);
+  return m === null ? undefined : { pr: Number(m[1]), run: Number(m[2]), job: Number(m[3]) };
 };
+
+/**
+ * The requester id of `variant` of queue job `id`: `q/<pr>/<run>/<job>` and what the request is of
+ * it, at most 66 bytes, far within the runner's `TAG_MAX`.
+ */
+export const requesterIdOf = (id: string, variant: Variant): string => {
+  const parts = partsOf(id);
+  if (parts === undefined) throw new Error(`a queue job's id of another shape: ${id}`);
+  return `q/${parts.pr}/${parts.run}/${parts.job}${suffixOf(variant)}`;
+};
+
+/** A number as this requester writes one: no leading zero, at most 15 digits. */
+const N = "(0|[1-9]\\d{0,14})";
+const MADE = new RegExp(`^q/${N}/${N}/${N}((?:~before-fix)?(?:~merge)?)$`);
+
+/** What a requester id names, or none for one this requester never made. */
+export const fromRequesterId = (requesterId: string): Named | undefined => {
+  const m = MADE.exec(requesterId);
+  if (m === null) return undefined;
+  const suffix = m[4] ?? "";
+  return {
+    pr: Number(m[1]),
+    run: Number(m[2]),
+    job: Number(m[3]),
+    variant: { beforeFix: suffix.includes("before-fix"), merge: suffix.includes("merge") },
+  };
+};
+
+/** Whether queue job `id` is the one `named` names. */
+export const names = (named: Named, id: string): boolean => {
+  const parts = partsOf(id);
+  return (
+    parts !== undefined &&
+    parts.pr === named.pr &&
+    parts.run === named.run &&
+    parts.job === named.job
+  );
+};
+
+/**
+ * The attempt a run row is written under, one queue job's for all its requests: each of the
+ * runner's attempts of each request is its own. Variant `v`'s attempt `n` is `4(n - 1) + v + 1`, so
+ * the four requests a queue job may make never share one, and one row's key is never another's.
+ */
+export const rowAttempt = (variant: Variant, attempt: number): number =>
+  4 * (attempt - 1) + Number(variant.beforeFix) + 2 * Number(variant.merge) + 1;
 
 /** Where the requests are made: the repo, as the runner keys it, and the dashboard's address. */
 export interface Place {
@@ -109,7 +157,8 @@ export const rebaseRequest = (
   return {
     ...asked(place, job, variant),
     task: "rebase",
-    expectedHead: pr.headRefOid,
+    // A fix's head is the one it was asked on, which the PR's own read may lag behind.
+    expectedHead: job.task === "fix" ? job.head : pr.headRefOid,
     agent: resolve,
     trunkSha: onto,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",

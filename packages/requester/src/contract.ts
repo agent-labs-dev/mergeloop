@@ -1,11 +1,12 @@
 // The requester's side of the job runner's contract: what it asks (the runner's own `Job.Request`)
 // and what the runner delivers once an attempt of a job has ended, as the queue's adapter needs it.
 //
-// The runner's result today says how the runner ended a job, but not what the job's own program
-// reported, nor what it told on the way, nor what its model calls cost. The delivered shape below
-// adds those three, and names its job. Until it is built in `@mergeloop/sandbox`, it is this port's:
-// the adapter and the tests' fake runner speak it, and once the runner's lands, these types become
-// imports of it.
+// The delivered shape is the runner's (`packages/sandbox/src/delivered.ts`, not yet on `main`):
+// who the job is, the attempt and the request it ran, how the runner ended it (its own `Result`,
+// with `Unfinished` for a program that reported anything but done), and what the job's program
+// reported, its `result.json` as the protocol has it. Until the runner's lands, the types are
+// written here in its shape; then they become imports of it.
+import type { JobResult } from "@mergeloop/protocol";
 import type { Job, Runner } from "@mergeloop/sandbox";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -13,65 +14,51 @@ import * as Schema from "effect/Schema";
 /** Who a job is: the parts of a request the runner's key is made of. */
 export type Who = Pick<Job.Request, "requesterTag" | "installationId" | "repoId" | "requesterId">;
 
-/** The most events a job's result holds, and the longest message, as the runner checks at done. */
-export const EVENTS_MAX = 500;
-export const MESSAGE_MAX = 8 * 1024;
-
-/** An event the job's program told: its kind and its message, as the Rust's `JobEvent`. */
-export type JobEvent = { readonly kind: string; readonly message: string };
-
 /**
- * How the job's program said it ended, as the Rust's `JobOutcome`: done, or why not. `unavailable`
- * only as the runner's refund rule allows it (a provider refused, and no model ever answered);
- * else the runner says `failed`.
- */
-export type Outcome =
-  | { readonly kind: "done" }
-  | {
-      readonly kind: "failed" | "over_turns" | "timed_out" | "unavailable";
-      readonly reason: string;
-    };
-
-/** What a job's program reported, as the runner checked it at done. */
-export type Ran = {
-  readonly outcome: Outcome;
-  /** In the order told, at most `EVENTS_MAX`, each message within `MESSAGE_MAX` bytes, no NUL. */
-  readonly events: ReadonlyArray<JobEvent>;
-};
-
-/**
- * How the runner ended the attempt: the branch's new head, once moved; or why not. A job whose
- * program reported anything but `done` ends `Unfinished`, with its outcome's reason.
+ * How the runner ended an attempt: its own `Result`, and `Unfinished` where the job's program
+ * reported anything but done, with the program's reason (its outcome is beside it, in `ran`).
  */
 export type Ending =
-  | { readonly _tag: "Output"; readonly output: string }
+  | Runner.Result
   | {
       readonly _tag: "Failure";
-      readonly failure: Runner.Failure | "Unfinished";
+      readonly failure: "Unfinished";
       readonly reason: string;
-      /** The agent that could not be had, when that is why. */
-      readonly agentUnavailable: string | null;
+      readonly agentUnavailable?: string;
     };
 
 /** What the runner delivers, once, for each attempt of a job that ended: until it is acked. */
-export type Delivered = {
+export interface Delivered {
   readonly who: Who;
   readonly attempt: number;
   /** The request this attempt ran, as the runner holds it, and its digest. */
   readonly request: Job.Request;
   readonly digest: string;
-  /** `null` when no program of the job reported: a clean rebase, an attempt that never ran. */
-  readonly ran: Ran | null;
   readonly ending: Ending;
   /**
-   * The proxy's meter, a `Metered.Summary` of `@mergeloop/core`, which the requester
-   * writes to history as it is and reads nothing of: `null` when the job was granted no model.
+   * What the job's program reported, checked at done, its `unavailable` only as the refund rule
+   * allows. None when no program reported: a clean rebase, an attempt that never ran.
    */
-  readonly metered: unknown;
-};
+  readonly ran: JobResult | null;
+  /**
+   * The proxy's meter, a `Metered.Summary` of `@mergeloop/core`, which the requester writes to
+   * history as it is and reads nothing of. Absent until the runner carries it.
+   */
+  readonly metered?: unknown;
+}
 
-/** What the runner says of a job it holds: its attempt, the request's digest, its state. */
-export type Status = { readonly attempt: number; readonly digest: string; readonly state: string };
+/**
+ * What the runner says of a job it holds: its attempt, the request's digest and its state, as
+ * `Runner.stateOf` names it (`Accepting`, `Leased`, then each phase).
+ */
+export interface Status {
+  readonly attempt: number;
+  readonly digest: string;
+  readonly state: string;
+}
+
+/** The runner's states in which a job is not yet its: an acceptance it may still roll back. */
+export const ACCEPTING: ReadonlySet<string> = new Set(["Accepting", "Leased"]);
 
 /** The runner could not be asked: transient. */
 export class RunnerUnavailable extends Schema.TaggedError<RunnerUnavailable>()(
@@ -89,3 +76,10 @@ export interface RunnerPort {
   /** The requester took the result of `attempt`: the runner delivers it no more. */
   readonly ack: (who: Who, attempt: number) => Effect.Effect<void, RunnerUnavailable>;
 }
+
+/**
+ * What the requester answers a delivery: taken (acked, whatever it did with it), or not its own,
+ * which it leaves untouched and unacked, as the runner's `deliver` reads a delivery not taken: it
+ * tries again, so the job's own requester gets it.
+ */
+export type Taken = "taken" | "not ours";

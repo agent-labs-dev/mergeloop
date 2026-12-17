@@ -60,8 +60,8 @@ type Ended =
 
 const ended = (d: Delivered): Ended => {
   const outcome = d.ran?.outcome;
-  if (outcome !== undefined && outcome.kind !== "done") {
-    switch (outcome.kind) {
+  if (outcome !== undefined && outcome.type !== "done") {
+    switch (outcome.type) {
       case "unavailable":
         return { kind: "again", reason: outcome.reason, agentUnavailable: outcome.reason };
       case "timed_out":
@@ -73,7 +73,7 @@ const ended = (d: Delivered): Ended => {
   }
   const e = d.ending;
   if (e._tag === "Output") return { kind: "done", head: e.output };
-  if (e.agentUnavailable !== null)
+  if (e.agentUnavailable !== undefined)
     return { kind: "again", reason: e.reason, agentUnavailable: e.agentUnavailable };
   if (e.failure === "HeadMoved" || (e.failure === "Refused" && e.reason === "head moved"))
     return { kind: "moved" };

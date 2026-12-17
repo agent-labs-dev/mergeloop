@@ -129,6 +129,51 @@ describe("a rebase's attempt", () => {
   });
 });
 
+describe("each ending of a rebase, one by one", () => {
+  it("past its turns fails the rebase, as failing does: never run again", () => {
+    const ran = unfinished("over_turns", "went over 5 turns");
+    expect(nextOf(delivered(rebase, failure("Unfinished"), ran), FIRST, "main")).toEqual(
+      event({ kind: "RebaseFailed", reason: "went over 5 turns", heads: [HEAD] }),
+    );
+  });
+
+  it("refused by the runner for a reason not the PR's is run again", () => {
+    expect(nextOf(delivered(rebase, failure("Refused", "fork push")), FIRST, "main")).toEqual(
+      error("the job did not run: fork push"),
+    );
+  });
+
+  it("refused at done fails the rebase, why", () => {
+    expect(
+      nextOf(delivered(rebase, failure("Invalid", "a file not of the task")), FIRST, "main"),
+    ).toEqual(event({ kind: "RebaseFailed", reason: "a file not of the task", heads: [HEAD] }));
+  });
+
+  it("a conflict where the agent was asked for fails the rebase: only one asked for none is left", () => {
+    expect(nextOf(delivered(rebase, failure("Conflict")), FIRST, "main")).toEqual(
+      event({ kind: "RebaseFailed", reason: LEFT_CONFLICT, heads: [HEAD] }),
+    );
+    const left = unfinished("failed", `${LEFT_CONFLICT} in a.rs`);
+    expect(nextOf(delivered(rebase, failure("Unfinished"), left), FIRST, "main")).toEqual(
+      event({ kind: "RebaseFailed", reason: `${LEFT_CONFLICT} in a.rs`, heads: [HEAD] }),
+    );
+  });
+});
+
+describe("each ending of a fix, one by one", () => {
+  it("a conflict fails the fix", () => {
+    expect(nextOf(delivered(fix, failure("Conflict")), FIRST, "main")).toEqual(
+      event({ kind: "FixFailed", reason: LEFT_CONFLICT }),
+    );
+  });
+
+  it("an agent the provider would not run is run again, saying so", () => {
+    expect(nextOf(delivered(fix, failure("Lost", "x", "no credit")), FIRST, "main")).toEqual(
+      error("x", "no credit"),
+    );
+  });
+});
+
 describe("a fix's attempt", () => {
   it("that moved the branch: fixed, with its new head", () => {
     expect(nextOf(delivered(fix, output()), FIRST, "main")).toEqual(
@@ -174,5 +219,8 @@ describe("a title a fix proposes", () => {
     expect(validTitle("  ")).toBe(false);
     expect(validTitle("t".repeat(257))).toBe(false);
     expect(validTitle("a\nb")).toBe(false);
+    // Counted in characters, as the Rust's `chars().count()`: an emoji is one.
+    expect(validTitle("\u{1F600}".repeat(256))).toBe(true);
+    expect(validTitle("\u{1F600}".repeat(257))).toBe(false);
   });
 });

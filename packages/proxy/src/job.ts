@@ -21,6 +21,11 @@
 // (`until`, `Caps.callMs` from admission), which the handler's call does not run past. Whatever
 // never reached the record by then (a settle or cut that failed, a reply to `admit` that never came
 // back) is cut when the next call is admitted.
+//
+// What the record keeps of spend is what the job's result carries once its calls have ended
+// (`summaryOf`): the amount in the job's unit, the tokens by kind of the settled calls, and the
+// calls refused, answered and cut.
+import { Metered, Price } from "@mergeloop/core";
 import type { Provider } from "./grant.ts";
 import type { Unit } from "./meter.ts";
 import type { Outcome } from "./relay.ts";
@@ -77,8 +82,11 @@ export const mintToken = (): string => {
 export const live = (access: Access | undefined, now: number): access is Access =>
   access?.running === true && now < access.deadline;
 
-/** A cap that refuses at once: no settle can make room under it. */
-export type Cap = "requests" | "spend";
+/**
+ * A cap that refuses at once: no settle can make room under it. `unit`: the call is metered in
+ * another unit than the job's, fixed by its first admitted call.
+ */
+export type Cap = "requests" | "spend" | "unit";
 /** A cap that a call waits on: room is made as calls in flight end. */
 export type Room = "in-flight" | "exposure";
 
@@ -115,8 +123,11 @@ export interface JobRecord {
   ) => Promise<Admission>;
   /** A waiting call gave up: its place is let go. */
   readonly withdraw: (ticket: number) => Promise<void>;
-  /** The call cost `amount`: its reservation is released, the amount spent. None once it ended. */
-  readonly settle: (id: number, amount: number) => Promise<void>;
+  /**
+   * The call cost `amount`, for the tokens of `usage` (none for a call settled at nothing): its
+   * reservation is released, the amount spent. None once it ended.
+   */
+  readonly settle: (id: number, amount: number, usage?: Price.Usage) => Promise<void>;
   /** The call ended unsettled: its reservation is spent. None once it ended. */
   readonly cut: (id: number) => Promise<void>;
   readonly answered: (outcome: Outcome) => Promise<void>;
@@ -134,18 +145,55 @@ export interface Memory {
   readonly inFlight: Map<number, number>;
   /** Each call in flight's lease, by id: when the record cuts it. */
   readonly leases: Map<number, number>;
+  /** What the job's spend is counted in: the first admitted call's, as every call's is the grant's. */
+  unit: Unit | undefined;
   spent: number;
+  /** The settled calls' tokens, by kind. */
+  tokens: Price.Usage;
   refusals: number;
   responses: number;
+  /** Calls that ended without the provider's usage, each spending what it reserved. */
+  cut: number;
   readonly events: Array<ProxyEvent>;
 }
 
 /** How long a waiting call may go without asking again before its place is forgotten. */
 export const STALE_MS = 10_000;
 
-/** The refund rule (§5.3): a provider refused at least once and no model ever answered. */
-export const unavailable = (m: Pick<Memory, "refusals" | "responses">): boolean =>
-  m.refusals > 0 && m.responses === 0;
+/** The refund rule: a provider refused at least once and no model ever answered. */
+export const unavailable: (m: Pick<Memory, "refusals" | "responses">) => boolean =
+  Metered.unavailable;
+
+/** What of the record a job's result carries: its spend, and what the refund rule reads. */
+export type Meter = Pick<Memory, "unit" | "spent" | "tokens" | "refusals" | "responses" | "cut"> & {
+  readonly access: Pick<Access, "model"> | undefined;
+};
+
+/**
+ * The job's spend as its result carries it, read once its calls have ended (settled, or cut at the
+ * job's end); none for a record never granted a model, which no call could reach. The model is
+ * the grant's, never one the job named.
+ */
+export const summaryOf = (m: Meter): Metered.Summary | undefined =>
+  m.access === undefined
+    ? undefined
+    : {
+        unit: m.unit ?? null,
+        amount: m.spent,
+        tokens: { ...m.tokens },
+        model: m.access.model,
+        refusals: m.refusals,
+        responses: m.responses,
+        cut: m.cut,
+      };
+
+const add = (a: Price.Usage, b: Price.Usage): Price.Usage => ({
+  input: a.input + b.input,
+  cacheRead: a.cacheRead + b.cacheRead,
+  cacheWrite: a.cacheWrite + b.cacheWrite,
+  cacheWriteLong: a.cacheWriteLong + b.cacheWriteLong,
+  output: a.output + b.output,
+});
 
 /** The record kept in memory, with `caps`. */
 export const memoryRecord = (
@@ -158,9 +206,12 @@ export const memoryRecord = (
     counts: 0,
     inFlight: new Map(),
     leases: new Map(),
+    unit: undefined,
     spent: 0,
+    tokens: Price.EMPTY_USAGE,
     refusals: 0,
     responses: 0,
+    cut: 0,
     events: [],
   };
   let next = 0;
@@ -168,9 +219,13 @@ export const memoryRecord = (
   const waiting = new Map<number, number>();
   let nextTicket = 0;
   const { leases } = memory;
-  const release = (id: number, spent: number) => {
+  /** Ends call `id` at `spent`: settled with the provider's `usage`, else cut. */
+  const release = (id: number, spent: number, usage?: Price.Usage) => {
     leases.delete(id);
-    if (memory.inFlight.delete(id)) memory.spent += spent;
+    if (!memory.inFlight.delete(id)) return;
+    memory.spent += spent;
+    if (usage === undefined) memory.cut++;
+    else memory.tokens = add(memory.tokens, usage);
   };
   const reserved = () => [...memory.inFlight.values()].reduce((a, b) => a + b, 0);
 
@@ -191,6 +246,10 @@ export const memoryRecord = (
         leave();
         return { _tag: "Capped", cap: c };
       };
+      // A job's spend is counted in one unit: a call in another is refused, never converted. The
+      // credential is read again on every call, so a workspace that moves from its key to its
+      // ChatGPT plan, or back, mid-job would otherwise meter dollars and tokens as one amount.
+      if (memory.unit !== undefined && memory.unit !== unit) return capped("unit");
       if (route === "generation" ? memory.requests >= caps.requests : memory.counts >= caps.counts)
         return capped("requests");
       if (memory.spent + amount > cap) return capped("spend");
@@ -208,6 +267,7 @@ export const memoryRecord = (
       leave();
       if (route === "generation") memory.requests++;
       else memory.counts++;
+      memory.unit ??= unit;
       const id = ++next;
       const until = now + caps.callMs;
       memory.inFlight.set(id, amount);
@@ -217,7 +277,7 @@ export const memoryRecord = (
     withdraw: async (ticket) => {
       waiting.delete(ticket);
     },
-    settle: async (id, amount) => release(id, amount),
+    settle: async (id, amount, usage = Price.EMPTY_USAGE) => release(id, amount, usage),
     cut: async (id) => release(id, memory.inFlight.get(id) ?? 0),
     answered: async (outcome) => {
       if (outcome === "refusal") memory.refusals++;

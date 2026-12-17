@@ -319,14 +319,16 @@ describe("crates/web/src/api.rs", () => {
           ["fix", "2 turns, $0.10, by m at high effort"],
           ["unfixed", "6 turns, $0.20, by m at high effort"],
           ["fix", "5 turns, $1.00, by m at max effort"],
-          ["fix", "4 turns"],
+          // Unlike the Rust's test, which has a run with no model: every run now names the
+          // grant's, from the proxy's record. One with no price is unpriced.
+          ["fix", "4 turns, by u at low effort"],
         ];
         yield* project(runs.map(([kind, message], i) => eventRow(OR, i + 1, 1, kind, message, T0)));
         const stats = jsonOf(yield* a.fetch(get("/api/w/1/history/stats?days=30", COOKIE))).llms;
         expect(stats.map((l: Json) => [l.model, l.effort])).toEqual([
           ["m", "max"],
           ["m", "high"],
-          [null, null],
+          ["u", "low"],
         ]);
         expect([stats[1].rebase.runs, stats[1].rebase.turns]).toEqual([1, 3]);
         const fix = stats[1].fix;

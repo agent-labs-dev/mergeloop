@@ -562,7 +562,8 @@ export class Held {
     };
     const record = this.proxy.record;
     const ledger: Ledger = {
-      settle: (amount) => once("settle", () => record.settle(id, amount), amount === 0),
+      settle: (amount, usage) =>
+        once("settle", () => record.settle(id, amount, usage), amount === 0),
       cut: () => once("cut", () => record.cut(id)),
       answered: async (outcome) => {
         if (route !== "generation") return;
@@ -751,7 +752,14 @@ const forward = async (
     }
     const cap = admitted.cap;
     await held.event({ kind: "proxy-cap", cap });
-    return answer(api, CAPPED.status, CAPPED.type, `proxy-cap: ${cap}: the job reached its cap`);
+    return answer(
+      api,
+      CAPPED.status,
+      CAPPED.type,
+      cap === "unit"
+        ? "proxy-cap: unit: the job's calls are metered in another unit than this one's"
+        : `proxy-cap: ${cap}: the job reached its cap`,
+    );
   }
 
   // The job asked again at the last moment: nothing is sent for a job that has ended, or at or

@@ -3,7 +3,13 @@
 // what the Rust program of `fixtures/stats/` answers, which runs the Rust's own code over the
 // store's SQL as Postgres runs it.
 //
-// One difference is on purpose, and only one: a sum of floats. Postgres sums `avg(float8)` one
+// Two differences are on purpose. The first: a run's model. The Rust's history read each run from
+// its job's event, and an event from before jobs named their model has none; ours reads the
+// proxy's record of the job, which always names the grant's. The histories' runs are written as
+// a requester writes them (`runOf`), such a run under the model `unnamed`, where the Rust's is
+// null.
+//
+// The second: a sum of floats. Postgres sums `avg(float8)` one
 // value at a time, in an order it does not promise; SQLite (and D1) sum with compensation. So a
 // step's mean and a run group's cost can differ in their last digits, and where they do, ours is
 // the exact sum rounded once (the program's `exact`) and the Rust's is not. Every other number,
@@ -35,6 +41,10 @@ const at = (json: unknown, path: string): unknown =>
 /** Where a float sum may differ: a step's mean, a run group's cost. */
 const SUMS = /^\/(steps\/\d+\/mean_secs|llms\/\d+\/(rebase|fix|review)\/cost_usd)$/;
 
+/** A run the Rust has no model for, which is the grant's in ours (`runOf` writes `unnamed`). */
+const unnamed = (d: { readonly path: string; readonly ts: unknown; readonly rust: unknown }) =>
+  /^\/llms\/\d+\/model$/.test(d.path) && d.rust === null && d.ts === "unnamed";
+
 describe("the statistics, against the Rust", () => {
   it.effect("answer every query of every history as the Rust's, but for exact sums", () =>
     Effect.gen(function* () {
@@ -52,7 +62,10 @@ describe("the statistics, against the Rust", () => {
           )
           .map((e) => [`${e.history} ${e.query} ${e.route}`, JSON.parse(e.exact) as unknown]),
       );
-      const found = verdicts(compared);
+      const all = verdicts(compared);
+      // The histories reach a run with no model: the difference is shown, not assumed away.
+      expect(all.some(unnamed)).toBe(true);
+      const found = all.filter((d) => !unnamed(d));
       const otherwise = found.filter((d) => !SUMS.test(d.path));
       expect(otherwise).toEqual([]);
       // Where a sum differs, ours is the exact one and the Rust's is not.

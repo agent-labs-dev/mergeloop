@@ -35,7 +35,7 @@ const Hosted = (notRun: ReadonlySet<string>) =>
     Layer.provide(
       Layer.succeed(
         ProviderVerdict,
-        ProviderVerdict.of({ notRun: (k) => Effect.succeed(notRun.has(k)) }),
+        ProviderVerdict.of({ notRun: (_, k) => Effect.succeed(notRun.has(k)) }),
       ),
     ),
     Layer.provideMerge(primaryServices),

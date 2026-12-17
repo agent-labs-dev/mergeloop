@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import { type ExitQuery, everything, History } from "../src/History.ts";
 import { type LaneRow, Projection, type ReviewRow } from "../src/Projection.ts";
 import { Workspaces } from "../src/Workspaces.ts";
-import { by, event, exit, name } from "./fixtures.ts";
+import { by, exit, metered, name, run, spent } from "./fixtures.ts";
 import { HOUR, Services, T0 } from "./support.ts";
 
 const A = 1;
@@ -86,6 +86,7 @@ const everythingOf = (installationId: number) =>
       )).length,
       reviewStats: (yield* h.reviewStats(installationId, everything, 30, NOW)).prs,
       named: (yield* h.reposCalled(installationId, ["a/r", "b/r"])).map((r) => r.name),
+      calls: Option.getOrNull(yield* h.calls(installationId, "job-r")),
     };
   });
 
@@ -103,11 +104,16 @@ describe("tenancy", () => {
           steps: { waiting: 1 },
           at: T0,
         }),
-        event(R, 2, 1, "fix", "2 turns", T0, A),
+        spent(R, 2, 1, "fix", "2 turns", T0, A),
+        run(R, "job-r", 1, {
+          installationId: A,
+          metered: metered({ amount: 0, refusals: 2, responses: 0 }),
+        }),
         lane(A, 1),
         review(A, 1),
       ]);
       const before = yield* everythingOf(A);
+      expect(before.calls).toEqual({ refusals: 2, responses: 0 });
 
       // GitHub moved it to B, as `b/r`: B's rows are B's from now on.
       yield* w.setHasConfig(B, { repoId: R, name: name("b/r") }, true, T0 + 1);
@@ -128,6 +134,7 @@ describe("tenancy", () => {
         reviewsOfPrs: 0,
         reviewStats: 0,
         named: ["b/r"],
+        calls: null,
       });
       expect((yield* Effect.map(w.reposOf(A, 1000, Option.none()), (p) => p.rows)).length).toBe(0);
       expect(
@@ -216,7 +223,12 @@ const sameKeys = (installationId: number, title: string, waited: number) => [
     at: T0,
   }),
   exit(R, 2, 2, "ejected", { installationId, summary: by("ann", title), at: T0 + 1 }),
-  event(R, 3, 1, "fix", `${waited} turns, $0.50, by m-${title} at high effort`, T0, installationId),
+  spent(R, 3, 1, "fix", `${waited} turns, $0.50, by m-${title} at high effort`, T0, installationId),
+  // The same job key in both: each reads its own calls.
+  run(R, "job-r", 1, {
+    installationId,
+    metered: metered({ amount: 0, refusals: waited, responses: 0 }),
+  }),
   {
     ...lane(installationId, 1),
     // Entries at the same positions, of other PRs: A's PR 10, B's PRs 20 and 21.
@@ -289,6 +301,7 @@ const seenBy = (installationId: number) =>
         Option.none(),
       )).rows.map((r) => r.findings.map((f) => f.outcome)),
       reviewStats: yield* h.reviewStats(installationId, everything, 30, NOW),
+      calls: Option.getOrNull(yield* h.calls(installationId, "job-r")),
     };
   });
 
@@ -328,6 +341,10 @@ describe("two installations on the same keys", () => {
       expect([a.devs, b.devs]).toEqual([[["A", 10]], [["B", 20]]]);
       expect([a.steps, b.steps]).toEqual([[10], [20]]);
       expect([a.byDay, b.byDay]).toEqual([[1], [1]]);
+      expect([a.calls, b.calls]).toEqual([
+        { refusals: 10, responses: 0 },
+        { refusals: 20, responses: 0 },
+      ]);
       expect([a.spends, b.spends]).toEqual([[["m-A", 10]], [["m-B", 20]]]);
       // A's lane is of a repo no longer live there; B's is B's.
       expect([a.lanes, b.lanes]).toEqual([[], [[20, [20, 21]]]]);
@@ -384,7 +401,7 @@ describe("two installations on the same keys", () => {
       yield* w.setHasConfig(A, { repoId: R, name: name("a/r") }, true, T0);
       yield* p.apply([
         exit(R, 1, 1, "merged", { installationId: A, summary: by("ann") }),
-        event(R, 2, 1, "fix", "3 turns", T0, A),
+        spent(R, 2, 1, "fix", "3 turns", T0, A),
       ]);
       yield* w.setHasConfig(B, { repoId: R, name: name("b/r") }, true, T0 + 1);
       // B's PR 1, under the same repo id, is bob's.

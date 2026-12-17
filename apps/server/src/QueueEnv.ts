@@ -16,9 +16,10 @@
 //   unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`). Where it is
 //   off, nothing holds a PR, as the Rust's `review_hold` returns at once.
 // - Billing: as the deployment's Stripe bindings say (`billingSetup`). All set: the plan's gate
-//   (`@mergeloop/billing`) over the workspace's store, its counts kept there, every job counted as
-//   one that ran (no proxy record is read yet). None set: nothing is held or counted, as a
-//   self-hosted Rust runs with `billing: None`. Some set, or unreadable: refused as set wrong, so
+//   (`@mergeloop/billing`) over the workspace's store, its counts kept there, a job taken back
+//   when its record of calls in history says the provider would not run it, and counted as one
+//   that ran while it has none (`ProviderVerdict.recorded`). None set: nothing is held or
+//   counted, as a self-hosted Rust runs with `billing: None`. Some set, or unreadable: refused as set wrong, so
 //   each unit leaves once (`NotPorted`, `billing`), told what to set; never a pass.
 // - Prep: off, as the Rust with `MERGEPATROL_PREP=false`: the lane's own job rebases a PR and
 //   waits for its checks before it merges, so nothing passes unchecked. No deployment here turns
@@ -50,7 +51,7 @@ import {
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -264,11 +265,15 @@ const billing = (held: Held, given: Given) =>
         }),
       );
     const store = yield* BillingStore;
+    const history = yield* History;
     const gate = yield* Effect.provide(
       QueueBilling,
       QueueBilling.layer({ publicUrl: given.publicUrl }).pipe(
         Layer.provide(plansFromWorkspace.pipe(Layer.provide(Layer.succeed(BillingStore, store)))),
-        Layer.provide(ProviderVerdict.unrecorded),
+        // A job's refund from its record in history, once its requester has written it.
+        Layer.provide(
+          ProviderVerdict.recorded.pipe(Layer.provide(Layer.succeed(History, history))),
+        ),
       ),
     );
     return Layer.succeed(

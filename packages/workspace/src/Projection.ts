@@ -5,6 +5,8 @@
 // - Every row names the installation the repository was in when the row was written: the row
 //   belongs to that installation for good, whatever happens to the repository later.
 // - Events and exits are keyed by the repository's own `seq`, and a replayed row changes nothing.
+// - A run is keyed by its job's key and attempt, and a replayed row changes nothing: the first
+//   written stands.
 // - Lanes and review facts carry a `version` the writer keeps per repository, that only grows,
 //   across a lane's deletion and re-creation too. A row lands only with a higher version than the
 //   stored one; an equal one changes nothing; a deleted lane is a tombstone with its own version.
@@ -12,11 +14,12 @@
 //   or former, so a write still draining after a transfer lands with the installation that made
 //   it. Any other row is refused with `retry: true`: perhaps not yet, perhaps never (a pruned or
 //   unknown repository), so the writer bounds its retries.
-import { Lane, Review, ReviewStatus, Spend, Steps } from "@mergeloop/core";
+import { Lane, Metered, Review, ReviewStatus, Spend, Steps } from "@mergeloop/core";
 import { type StoreError, wrap } from "@mergeloop/store/errors";
 import { bit, naturals, utf8Bytes } from "@mergeloop/store/internal";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -53,7 +56,7 @@ interface Keyed {
   readonly repoId: number;
 }
 
-/** A repository's event that tells of an agent run, under the object's own `seq`. */
+/** A repository's event, under the object's own `seq`: what it tells of a run is in `RunRow`. */
 export interface EventRow extends Keyed {
   readonly _tag: "Event";
   readonly seq: number;
@@ -101,7 +104,67 @@ export interface ReviewRow extends Keyed {
   readonly version: number;
 }
 
-export type ProjectionRow = EventRow | ExitRow | LaneRow | ReviewRow;
+/**
+ * What the job's own events said of its agent runs (its `Spend` events): what the proxy's meter
+ * cannot see. For the dashboard alone; billing never reads it.
+ */
+export interface RunsShown {
+  /** Agent runs: a review's reviewer and each verifying seat, a rebase's each conflict. */
+  readonly runs: number;
+  /** The runs that did not do their task. */
+  readonly failed: number;
+  readonly turns: number;
+}
+
+/** What `events` say of their job's agent runs: every event that tells of one, counted. */
+export const shownOf = (
+  events: ReadonlyArray<{ readonly kind: string; readonly message: string }>,
+): RunsShown => {
+  let runs = 0;
+  let failed = 0;
+  let turns = 0;
+  for (const e of events) {
+    const spend = Spend.parse(e.kind, e.message);
+    if (Option.isNone(spend)) continue;
+    runs++;
+    if (!spend.value.done) failed++;
+    turns += spend.value.turns;
+  }
+  return { runs, failed, turns };
+};
+
+/** The longest job key a run is stored under, in UTF-8 bytes. */
+export const JOB_KEY_MAX = 512;
+
+/**
+ * The most a run's shown counts may say: the job's own word, held to what one job could tell
+ * (the runner keeps at most 500 of its events, each run's turns a `u32`), so no sum of them
+ * nears what SQLite's integers hold.
+ */
+export const SHOWN_RUNS_MAX = 1_000;
+export const SHOWN_TURNS_MAX = SHOWN_RUNS_MAX * 4_294_967_295;
+
+/**
+ * What one attempt of a job spent, as the model proxy metered it, under the job's key and attempt:
+ * written by the job's requester when its result is delivered.
+ */
+export interface RunRow extends Keyed {
+  readonly _tag: "Run";
+  /** The job's id across the deployment: billing's `jobKey`. */
+  readonly jobKey: string;
+  readonly attempt: number;
+  readonly pr: number;
+  /** When the result was delivered. */
+  readonly at: number;
+  /** The requester's own task for the job, never one the job named. */
+  readonly task: Spend.SpendTask;
+  readonly effort: Option.Option<string>;
+  /** As the proxy's record gave it, in the delivered result. */
+  readonly metered: Metered.Summary;
+  readonly shown: RunsShown;
+}
+
+export type ProjectionRow = EventRow | ExitRow | LaneRow | ReviewRow | RunRow;
 
 /**
  * A row `apply` would not write, by its index in the rows given, and why. `retry`: its
@@ -134,7 +197,7 @@ const answersObject = toObject(AnswerFacts, "answers");
 
 /** A row's encoding: its JSON (an array, read by position), for one statement of its kind. */
 interface Encoded {
-  readonly kind: "events" | "exits" | "reviews";
+  readonly kind: "events" | "exits" | "reviews" | "runs";
   readonly json: string;
 }
 
@@ -165,6 +228,7 @@ const ids = (args: Readonly<Record<string, number>>) =>
   naturals(args).pipe(Effect.mapError((e) => e.message));
 
 const STATUSES: ReadonlyArray<string> = ReviewStatus.ReviewStatus.literals;
+const TASKS: ReadonlyArray<string> = Spend.ALL_TASKS;
 
 /** The row's encoding, or why it is refused. */
 const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string> =>
@@ -175,28 +239,9 @@ const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string
       case "Event": {
         yield* ids({ seq: row.seq, pr: row.pr, at: row.at });
         const message = cutText(row.message, TEXT_CAP);
-        // Parsed from the whole message, before any cut.
-        const spend = Option.getOrNull(Spend.parse(row.kind, row.message));
-        const model = spend === null ? null : Option.getOrNull(spend.model);
-        const effort = spend === null ? null : Option.getOrNull(spend.effort);
-        yield* reason(
-          fits("events", { kind: row.kind, message, task: spend?.task ?? null, model, effort }),
-        );
+        yield* reason(fits("events", { kind: row.kind, message }));
         const json = yield* bindable(
-          JSON.stringify([
-            ...key,
-            row.seq,
-            row.pr,
-            row.at,
-            row.kind,
-            message,
-            spend?.task ?? null,
-            spend === null ? null : bit(spend.done),
-            spend?.turns ?? null,
-            spend === null ? null : Option.getOrNull(spend.costUsd),
-            model,
-            effort,
-          ]),
+          JSON.stringify([...key, row.seq, row.pr, row.at, row.kind, message]),
           "event",
         );
         return { kind: "events", json };
@@ -298,6 +343,57 @@ const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string
           "review",
         );
         return { kind: "reviews", json };
+      }
+      case "Run": {
+        yield* ids({ attempt: row.attempt, pr: row.pr, at: row.at, ...row.shown });
+        if (row.jobKey === "") return yield* Effect.fail("a run with no job key");
+        if (utf8Bytes(row.jobKey) > JOB_KEY_MAX)
+          return yield* Effect.fail(`a job key past ${JOB_KEY_MAX} bytes`);
+        if (!TASKS.includes(row.task)) return yield* Effect.fail(`unknown task ${row.task}`);
+        if (row.shown.failed > row.shown.runs)
+          return yield* Effect.fail("more runs failed than the job ran");
+        if (row.shown.runs > SHOWN_RUNS_MAX || row.shown.turns > SHOWN_TURNS_MAX)
+          return yield* Effect.fail("more runs or turns than a job tells of");
+        const read = Metered.decode(row.metered);
+        if (Exit.isFailure(read)) return yield* Effect.fail("a metered spend that does not read");
+        const m = read.value;
+        const effort = Option.getOrNull(row.effort);
+        yield* reason(
+          fits("runs", {
+            job_key: row.jobKey,
+            task: row.task,
+            model: m.model,
+            effort,
+            unit: m.unit,
+          }),
+        );
+        const json = yield* bindable(
+          JSON.stringify([
+            ...key,
+            row.jobKey,
+            row.attempt,
+            row.pr,
+            row.at,
+            row.task,
+            m.model,
+            effort,
+            m.unit,
+            m.amount,
+            m.tokens.input,
+            m.tokens.cacheRead,
+            m.tokens.cacheWrite,
+            m.tokens.cacheWriteLong,
+            m.tokens.output,
+            m.refusals,
+            m.responses,
+            m.cut,
+            row.shown.runs,
+            row.shown.failed,
+            row.shown.turns,
+          ]),
+          "run",
+        );
+        return { kind: "runs", json };
       }
     }
   });
@@ -483,6 +579,7 @@ export class Projection extends Context.Service<
               events: [],
               exits: [],
               reviews: [],
+              runs: [],
             };
             const lanes: Array<{ index: number; lane: EncodedLane }> = [];
             for (const { index, e } of encoded) {
@@ -509,9 +606,8 @@ export class Projection extends Context.Service<
                 bytes: utf8Bytes(c),
                 rows,
                 statements: [
-                  sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message,
-                      task, done, turns, cost_usd, model, effort)
-                    SELECT ${sql.literal(columns(13))} FROM json_each(${c}) WHERE ${known}
+                  sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message)
+                    SELECT ${sql.literal(columns(7))} FROM json_each(${c}) WHERE ${known}
                     ON CONFLICT DO NOTHING`,
                 ],
               })),
@@ -550,6 +646,18 @@ export class Projection extends Context.Service<
                       findings = excluded.findings, answers = excluded.answers,
                       created_at = excluded.created_at, version = excluded.version
                     WHERE excluded.version > review_facts.version`,
+                ],
+              })),
+              ...runs(byKind.runs).map(({ json: c, rows }) => ({
+                bytes: utf8Bytes(c),
+                rows,
+                statements: [
+                  sql`INSERT INTO runs (installation_id, repo_id, job_key, attempt, pr, at, task,
+                      model, effort, unit, amount, input, cache_read, cache_write,
+                      cache_write_long, output, refusals, responses, cut, shown_runs,
+                      shown_failed, shown_turns)
+                    SELECT ${sql.literal(columns(22))} FROM json_each(${c}) WHERE ${known}
+                    ON CONFLICT DO NOTHING`,
                 ],
               })),
             ];

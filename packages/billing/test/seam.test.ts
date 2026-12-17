@@ -308,7 +308,7 @@ describe("every failure of the store is exactly one answer (generated)", () => {
               Layer.provide(
                 Layer.succeed(
                   ProviderVerdict,
-                  ProviderVerdict.of({ notRun: (job) => fail("notRun", job === "refused") }),
+                  ProviderVerdict.of({ notRun: (_, job) => fail("notRun", job === "refused") }),
                 ),
               ),
             ),
@@ -380,7 +380,7 @@ describe("a job's start and end, in any order, told twice, or never ended (gener
               Layer.succeed(
                 ProviderVerdict,
                 ProviderVerdict.of({
-                  notRun: (job) => Effect.succeed(ended.has(job) && refused.get(job) === true),
+                  notRun: (_, job) => Effect.succeed(ended.has(job) && refused.get(job) === true),
                 }),
               ),
             ),

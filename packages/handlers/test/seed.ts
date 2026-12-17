@@ -2,7 +2,7 @@
 // repos the workspaces know. The walk's two workspaces hold distinguishable histories: every
 // text of workspace 2's carries `WS2`, a value of it `WS2_SECS`, and workspace 1's repo the user
 // cannot read carries `UNREAD`, so a response that holds one has leaked a row.
-import { Lane, RepoName, type Steps } from "@mergeloop/core";
+import { Lane, RepoName, Spend, type Steps } from "@mergeloop/core";
 import {
   Billing,
   type EventRow,
@@ -11,6 +11,7 @@ import {
   Projection,
   type ProjectionRow,
   type ReviewRow,
+  type RunRow,
   Workspaces,
 } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
@@ -144,9 +145,47 @@ export const reviewRow = (
 });
 
 /** Writes `rows`, failing the test on any it refuses. */
+/**
+ * The run an event of a job's tells of, as the job's requester writes it beside the job's events
+ * once its result is delivered: one job of one agent run, metered at the cost its event names, in
+ * tokens when it names none. The Rust read its history from such events alone.
+ */
+export const runOf = (e: EventRow): RunRow | undefined => {
+  const spend = Spend.parse(e.kind, e.message);
+  if (Option.isNone(spend)) return undefined;
+  const s = spend.value;
+  const cost = Option.getOrNull(s.costUsd);
+  return {
+    _tag: "Run",
+    installationId: e.installationId,
+    repoId: e.repoId,
+    jobKey: `job ${e.installationId} ${e.repoId} ${e.seq}`,
+    attempt: 1,
+    pr: e.pr,
+    at: e.at,
+    task: s.task,
+    effort: s.effort,
+    metered: {
+      unit: cost === null ? "tokens" : "usd",
+      amount: cost ?? 1000,
+      tokens: { input: 1, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 1 },
+      model: Option.getOrElse(s.model, () => "unnamed"),
+      refusals: 0,
+      responses: 1,
+      cut: 0,
+    },
+    shown: { runs: 1, failed: s.done ? 0 : 1, turns: s.turns },
+  };
+};
+
+/** `rows` written as the repository objects write them: each event of a run with its run's row. */
 export const project = (rows: ReadonlyArray<ProjectionRow>) =>
   Effect.gen(function* () {
-    const applied = yield* (yield* Projection).apply(rows);
+    const runs = rows.flatMap((r) => {
+      const run = r._tag === "Event" ? runOf(r) : undefined;
+      return run === undefined ? [] : [run];
+    });
+    const applied = yield* (yield* Projection).apply([...rows, ...runs]);
     if (applied.refused.length > 0) {
       return yield* Effect.die(new Error(`refused: ${JSON.stringify(applied.refused)}`));
     }

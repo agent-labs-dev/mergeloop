@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -108,6 +109,37 @@ describe("what a review takes and puts back", () => {
       await Git.resetTo(wt, "HEAD");
       await Git.apply(wt, patch);
       expect(readFileSync(join(wt, "blob.bin")).equals(bytes)).toBe(true);
+    });
+  });
+
+  it("is a tree reset to the head with a repository made in it gone, which the Rust's -fdx leaves", async () => {
+    await withReview(async (wt, git) => {
+      git("init", "-q", "made");
+      writeFileSync(join(wt, "made", "f.txt"), "in a nested repository\n");
+      await Git.resetTo(wt, "HEAD");
+      expect(existsSync(join(wt, "made"))).toBe(false);
+    });
+  });
+
+  it("is a tree reset to the head with every submodule uninitialised and its repository gone", async () => {
+    await withReview(async (wt, git) => {
+      const bundle = join(fixtures, "repos", "review.bundle");
+      git("-c", "protocol.file.allow=always", "submodule", "add", "-q", bundle, "dep");
+      git("commit", "-qm", "a submodule");
+      git("submodule", "deinit", "-q", "-f", "--", "dep");
+      // What a command can do to it: populate it, move it to another commit, change and add files.
+      git("-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q");
+      execFileSync("git", ["checkout", "-q", "--detach", "origin/main"], {
+        cwd: join(wt, "dep"),
+        env: ENV,
+      });
+      writeFileSync(join(wt, "dep", "a.txt"), "changed\n");
+      writeFileSync(join(wt, "dep", "new.txt"), "new\n");
+      await Git.resetTo(wt, "HEAD");
+      expect(git("status", "--porcelain")).toBe("");
+      expect(readdirSync(join(wt, "dep"))).toEqual([]);
+      expect(existsSync(join(wt, ".git", "modules"))).toBe(false);
+      expect(git("config", "--list", "--local")).not.toContain("submodule.");
     });
   });
 

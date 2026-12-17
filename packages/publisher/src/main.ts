@@ -2,7 +2,9 @@
 // `mergeloop-publisher --remote <mailbox>`: the Publisher's program, as its image's entrypoint runs
 // it (`timeout … mergeloop-publisher --remote http://job.mergeloop.internal/jobs/self`), in the
 // place of the image's stub, with the stub's contract:
-// - its spec from `GET <remote>/spec`; its phase, publishing or a fork's push, from the spec;
+// - its spec from `GET <remote>/spec`; its phase, preparing, publishing or a fork's push, from it;
+// - preparing, until its pre-attempt is built: `Conflict`, always, which sends the rebase to the
+//   JobBox. Never wrong, only slower: no replay is tried, so none is ever reported clean;
 // - `fetched`, its report as `result.json`, then `done`, each in its phase's order;
 // - on SIGTERM it stops every git it started, each one's process group, and exits at once,
 //   writing nothing more.
@@ -68,7 +70,11 @@ export const main = async (
       ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
       ...(deps.push === undefined ? {} : { push: deps.push }),
     };
-    if (spec.phase === "publishing") {
+    if (spec.phase === "preparing") {
+      await box.fetched();
+      await box.report({ _tag: "Conflict" });
+      await box.done();
+    } else if (spec.phase === "publishing") {
       const clock = deps.clock ?? realClock(Date.now() + PHASE_MS);
       await publish(
         { mailbox: box, remote: remote(spec.repo, deps.send, clock), work, ...ports },

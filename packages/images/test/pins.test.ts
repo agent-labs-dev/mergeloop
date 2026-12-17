@@ -17,7 +17,13 @@ const DOWNLOADS: Record<string, ReadonlyArray<string>> = {
   publisher: [
     "apt-get -o Acquire::Check-Valid-Until=false update && sha256sum --strict --check /etc/apt/InRelease.sha256 && apt-get install -y --no-install-recommends git=1:2.47.3-0+deb13u1 ca-certificates=20250419+deb13u1 && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache",
   ],
+  jobbox: [
+    "npm ci --ignore-scripts --omit=dev --no-audit --no-fund --no-update-notifier",
+    "apt-get -o Acquire::Check-Valid-Until=false update && sha256sum --strict --check /etc/apt/InRelease.sha256 && apt-get install -y --no-install-recommends git=1:2.39.5-0+deb12u3 ca-certificates=20250419~deb12u2 build-essential=12.9 pkg-config=1.8.1-1 python3=3.11.2-1+b1 python3-pip=23.0.1+dfsg-1 python3-venv=3.11.2-1+b1 && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache",
+  ],
 };
+/** Every block of a manifest that names packages, the optional ones too. */
+const BLOCKS = ["dependencies", "optionalDependencies", "devDependencies", "peerDependencies"];
 /** The only instructions any stage may use. */
 const OPS = ["FROM", "WORKDIR", "COPY", "RUN", "ENTRYPOINT", "CMD"];
 
@@ -168,6 +174,43 @@ const describeSpec = (spec: Spec) => {
       expect(hashes).toBeGreaterThanOrEqual(0);
       expect(sources).toBeLessThan(apt);
       expect(hashes).toBeLessThan(apt);
+    });
+
+    it("installs npm packages only from a lockfile whose every package is the manifest's, by checksum", () => {
+      const locks = copies.flatMap((c) => c.filter((a) => a.endsWith("package-lock.json")));
+      expect(locks.length).toBe(
+        (DOWNLOADS[spec.name] ?? []).filter((d) => d.startsWith("npm ci ")).length,
+      );
+      for (const lock of locks) {
+        const manifest = JSON.parse(
+          read(lock.replace(/package-lock\.json$/, "package.json")),
+        ) as Record<string, unknown>;
+        // No script of its own, and every package it names at an exact version.
+        expect(manifest.scripts).toBeUndefined();
+        const named: Record<string, string> = {};
+        for (const block of BLOCKS)
+          for (const [name, version] of Object.entries(
+            (manifest[block] ?? {}) as Record<string, string>,
+          )) {
+            expect(version, name).toMatch(/^\d+\.\d+\.\d+$/);
+            named[name] = version;
+          }
+        expect(Object.keys(named).length).toBeGreaterThan(0);
+        const l = JSON.parse(read(lock)) as {
+          lockfileVersion: number;
+          packages: Record<string, { version?: string; resolved?: string; integrity?: string }>;
+        };
+        expect(l.lockfileVersion).toBe(3);
+        // The lockfile holds each at the manifest's version.
+        for (const [name, version] of Object.entries(named))
+          expect(l.packages[`node_modules/${name}`]?.version, name).toBe(version);
+        const entries = Object.entries(l.packages).filter(([k]) => k !== "");
+        for (const [path, p] of entries) {
+          expect(p.resolved, path).toMatch(/^https:\/\/registry\.npmjs\.org\//);
+          // A whole SHA-512: 64 bytes, as base64.
+          expect(p.integrity, path).toMatch(/^sha512-[A-Za-z0-9+/]{86}==$/);
+        }
+      }
     });
 
     it("has every file it copies", () => {

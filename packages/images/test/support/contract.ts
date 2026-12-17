@@ -141,9 +141,15 @@ export const describeImage = (c: Contract) => {
       for (const w of c.writable) expect(listed, w).toContain(w);
       for (const dir of [...c.writable, ...RUNTIME]) expect(r.writable[dir], dir).toBe(true);
       for (const dir of c.mayNotWrite) expect(r.writable[dir], dir).toBe(false);
-      // No directory on its PATH but the last is one it may write: nothing it plants there runs
-      // in place of a tool.
-      for (const dir of path.slice(0, -1)) expect(r.writable[dir], dir).toBe(false);
+      // No directory on its PATH but the last is one it may write, or make: nothing it plants there
+      // runs in place of a tool.
+      for (const dir of path.slice(0, -1)) {
+        expect(r.writable[dir], dir).toBe(false);
+        expect(
+          c.writable.some((w) => dir === w || dir.startsWith(`${w}/`)),
+          dir,
+        ).toBe(false);
+      }
       // The platform's CA, mounted root's alone, installed readable and in the system's store.
       expect(out.mounted?.out).toBe("600");
       expect(out.installed?.out).toBe("644");

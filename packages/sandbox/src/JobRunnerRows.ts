@@ -59,7 +59,25 @@ export const make = Effect.gen(function* () {
   const job = one<R.Job>("job");
   const last = one<number>("lastAttempt");
   const box = one<Mailbox.Box>("box");
-  const spec = one<string>("spec");
+  /**
+   * One text of the single-row kind, stored as it is: the spec, already JSON, is not encoded a
+   * second time, which would grow it by an escape for every quote and backslash.
+   */
+  const text = (key: string) => ({
+    get: run(
+      Effect.map(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`, (rows) =>
+        rows[0] === undefined ? undefined : rows[0].value,
+      ),
+    ),
+    put: (value: string | undefined) =>
+      run(
+        value === undefined
+          ? sql`DELETE FROM runner_one WHERE key = ${key}`
+          : sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${value})
+              ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).pipe(Effect.asVoid),
+  });
+  const spec = text("spec");
 
   const storage: JR.Storage = {
     job: job.get,

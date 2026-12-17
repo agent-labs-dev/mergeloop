@@ -316,6 +316,7 @@ describe("the gate's own sender", () => {
         const { h, runner, job } = yield* started;
         yield* runner.spec(caller);
         yield* runner.done(caller);
+        yield* runner.settled;
         // Its result taken, and the job on to publishing: what done owed has run.
         expect(R.stateOf(h.s.job as R.Job)).toBe("Publishing:booting");
         const after = h.s.job as R.Job;

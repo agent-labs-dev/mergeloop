@@ -444,8 +444,11 @@ export class Pending {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
       const analytics = yield* Analytics;
+      /** The jobs this commit ended, which their runs ended without. */
+      let stopped: Array<string> = [];
       const stood = yield* store.transaction(
         Effect.gen(function* () {
+          stopped = [];
           // A time-out stands only while its job is still due: one given more time since is not.
           for (const [id, deadline] of self.due) {
             const job = yield* q.job(id);
@@ -475,7 +478,9 @@ export class Pending {
                 yield* q.jobStarted(j.id);
                 break;
               case "finish":
-                yield* q.finishJob(j.id, j.result, self.now);
+                // Asked to stop only if this commit ended it: one that reported first keeps its result.
+                if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)
+                  stopped.push(j.id);
                 break;
             }
           }
@@ -551,10 +556,9 @@ export class Pending {
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
       }
       // The jobs a run ended without, now the ending stands.
-      const unwaited = self.jobs.flatMap((j) => (j.kind === "finish" && j.unwaited ? [j.id] : []));
-      if (unwaited.length > 0) {
+      if (stopped.length > 0) {
         const sandbox = yield* Sandbox;
-        for (const id of unwaited) yield* sandbox.cancel(id);
+        for (const id of stopped) yield* sandbox.cancel(id);
       }
       // The review gate's writes on GitHub: only now, after what they show has committed, and
       // none of a PR the step refused, or ended: ejected, let go or merged.

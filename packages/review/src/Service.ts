@@ -6,8 +6,9 @@
 //   `review`): the unit leaves once, told why.
 // - On, with one: `reviewHold`. Where it ran and nothing holds, `passReview` shows it on GitHub
 //   for the PRs as the step read them, from the same answer: nothing read in between decides it.
-//   GitHub shows only what the store holds: at once where the rows were already committed, else
-//   once the step has committed them. Once a step.
+//   GitHub is shown it only once the step has committed (by the step itself, before a merge's
+//   last read, where the unit's rows were committed already), and only as the gate's last word
+//   on those PRs in the step: nothing of a PR the step refused or ended.
 // - What it writes goes to the step; it calls GitHub as the step does, each call counted. The
 //   reviews or settings it cannot read wait (`ReviewUnavailable`); GitHub's rate limit is the
 //   loop's. Never a refusal, never a defect.
@@ -30,6 +31,32 @@ export interface GateOptions {
   readonly now: Effect.Effect<number>;
 }
 
+/**
+ * The units each step asked the gate of, by PR. A step asks the gate of a unit's PRs together; one
+ * whose stack lost a layer within the step would leave that layer's decision filed with nothing
+ * later to replace it, so it is refused as a defect, loudly. The loop never asks so: a merge reads
+ * its stack's layers before it asks.
+ */
+const unitsOfStep = new WeakMap<object, Map<number, ReadonlyArray<number>>>();
+
+const sameUnit = (step: object, prs: ReadonlyArray<number>): Effect.Effect<void> =>
+  Effect.suspend(() => {
+    const units = unitsOfStep.get(step) ?? new Map<number, ReadonlyArray<number>>();
+    unitsOfStep.set(step, units);
+    for (const n of prs) {
+      const before = units.get(n);
+      if (before?.some((m) => !prs.includes(m))) {
+        return Effect.die(
+          new Error(
+            `the gate was asked of #${n} in [${prs.join(", ")}] after [${before?.join(", ")}] in one step`,
+          ),
+        );
+      }
+    }
+    for (const n of prs) units.set(n, prs);
+    return Effect.void;
+  });
+
 /** The gate over the repo's reviews, taken now. */
 export const reviewGate = (
   o: GateOptions,
@@ -47,6 +74,10 @@ export const reviewGate = (
               where: "this deployment does not run the agent's review",
             });
           }
+          yield* sameUnit(
+            step,
+            heads.map(([n]) => n),
+          );
           const decided = yield* reviewHold({
             repo: o.repo,
             trunk,
@@ -61,21 +92,16 @@ export const reviewGate = (
               Effect.fail(new ReviewUnavailable({ reason: e.message })),
             ),
           );
-          // A review it started waits for the review worker, which nothing runs yet.
-          if (Option.isNone(decided.hold)) {
-            // Once a step: GitHub shows what the store holds, at once where it holds it already,
-            // else once the step has committed it.
-            const key = `pass:${heads.map(([n, h]) => `${n}@${h}`).join()}`;
-            const pass = passReview(o.repo, layers, heads);
-            const prs = heads.map(([n]) => n);
-            // Rows of the step's yet to commit: GitHub is shown them once they have, by the
-            // decisions that stand then, the pass filed again under its key by each ask.
-            if (step.rowsPending()) step.afterCommit(prs, key, pass);
-            else if (!step.decided.has(key)) {
-              step.decided.set(key, true);
-              yield* pass;
-            }
-          }
+          // What GitHub is shown of the unit is the gate's last word on its PRs, filed with the step
+          // and shown once it has committed (or by the step, before a merge's last read, where its
+          // rows are committed already): a pass where nothing holds it, else nothing, in place of
+          // whatever an earlier ask of the step filed. A review it started waits for the review
+          // worker, which nothing runs yet.
+          const prs = heads.map(([n]) => n);
+          step.afterCommit(
+            prs,
+            Option.isNone(decided.hold) ? passReview(o.repo, layers, heads) : Effect.void,
+          );
           return decided.hold;
         }),
     });

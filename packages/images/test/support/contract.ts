@@ -1,6 +1,8 @@
 // What every image holds to, checked by building it and running it as the platform runs it: against
 // a fake mailbox, on a network with no way out, its CA mounted where the platform puts it. Each
 // property is read from inside the running container, from the stub program's report.
+import { chmodSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   build,
@@ -10,6 +12,7 @@ import {
   reportOf,
   runOnce,
   scanLayers,
+  scratch,
   sh,
   sizes,
   startBox,
@@ -17,7 +20,7 @@ import {
   variant,
   withMailbox,
 } from "./docker.ts";
-import { REMOTE, type Spec } from "./images.ts";
+import { CA_FILE, CA_INSTALLED, REMOTE, type Spec } from "./images.ts";
 
 export interface Contract {
   readonly spec: Spec;
@@ -25,9 +28,14 @@ export interface Contract {
   readonly memory: string;
   /** The most the image may take, unpacked, with what it is made of. */
   readonly maxBytes: number;
-  /** The environment the program is handed: the exports, and what `setpriv` sets for the user. */
-  readonly env: Record<string, string>;
-  readonly mayWrite: ReadonlyArray<string>;
+  /** What `setpriv` sets for the program's user, besides the entrypoint's exports. */
+  readonly fromSetpriv: Record<string, string>;
+  /**
+   * Every place on the image's own filesystem the program may write, whole: each is the program's,
+   * and so is all under it. The runtime's `/dev/shm` is writable too, as it is in every container.
+   */
+  readonly writable: ReadonlyArray<string>;
+  /** Places probed as not writable, beyond what the whole list already rules out. */
   readonly mayNotWrite: ReadonlyArray<string>;
   /** Each command the program runs, and the first line it prints: what the image has, pinned. */
   readonly versions: ReadonlyArray<readonly [ReadonlyArray<string>, string]>;
@@ -35,6 +43,8 @@ export interface Contract {
   readonly says: ReadonlyArray<string>;
   /** The image's own config environment. */
   readonly configEnv: ReadonlyArray<string>;
+  /** Paths under which a toolchain's own published test data sits, and keys in it are no one's. */
+  readonly fixtures?: ReadonlyArray<string>;
   /** Changes to the Dockerfile that a pinned build must refuse: why, and the text replaced. */
   readonly changedPins: ReadonlyArray<readonly [string, string, string]>;
 }
@@ -42,6 +52,8 @@ export interface Contract {
 /** Set by the shell and by Node itself as they start, not handed to the program. */
 const OWN = ["PWD", "UV_USE_IO_URING"];
 const ZERO = "0000000000000000";
+/** What the platform could hand the container, none of which may reach the program. */
+const CALLER = { LEAKED: "a value the program must not see", TERM: "a terminal it must not see" };
 
 export const describeImage = (c: Contract) => {
   const image: Image = {
@@ -53,10 +65,14 @@ export const describeImage = (c: Contract) => {
     pid1: ["timeout", "-k", "10s", c.spec.limit, c.spec.program, "--remote", REMOTE],
     memory: c.memory,
   };
+  const env = { ...Object.fromEntries(c.spec.exports), ...c.fromSetpriv };
+  const path = (env.PATH ?? "").split(":");
   let ca: ReturnType<typeof testCa>;
 
   beforeAll(() => {
     ca = testCa();
+    // Mounted readable by root alone: the program still reads the CA, as installed.
+    chmodSync(ca.path, 0o600);
     const b = build(image.dockerfile, image.tag, { noCache: process.env.IMAGES_COLD === "1" });
     if (b.status !== 0) throw new Error(`the build failed:\n${b.stderr.slice(-4000)}`);
   });
@@ -69,16 +85,21 @@ export const describeImage = (c: Contract) => {
     });
 
     it(`runs the program as ${c.spec.user}: no capabilities, no new privileges, its own environment only`, async () => {
+      const checks = {
+        back: ["setpriv", "--reuid", "0", "true"],
+        writable: ["find", "/", "-xdev", "-writable"],
+        mounted: ["stat", "-c", "%a", CA_FILE],
+        installed: ["stat", "-c", "%a", CA_INSTALLED],
+        readable: ["cat", CA_INSTALLED],
+        sources: ["ls", "-A", "/etc/apt/sources.list.d"],
+        list: ["ls", "/etc/apt/sources.list"],
+      };
       const spec = {
         ca: ca.pem,
-        probe: [...c.mayWrite, ...c.mayNotWrite],
-        run: [...c.versions.map(([argv]) => argv), ["setpriv", "--reuid", "0", "true"]],
+        probe: [...c.writable, "/dev/shm", ...c.mayNotWrite, ...path],
+        run: [...Object.values(checks), ...c.versions.map(([argv]) => argv)],
       };
-      // What the container is started with reaches PID 1 only: the program never sees it.
-      const { ran, taken } = await runOnce(image, spec, {
-        ca: ca.path,
-        env: { LEAKED: "a value the program must not see" },
-      });
+      const { ran, taken } = await runOnce(image, spec, { ca: ca.path, env: CALLER });
       expect(ran.status).toBe(0);
       // Its mailbox, in order: the spec, what it says, the report, done.
       expect(taken.map((t) => `${t.method} ${t.url}`)).toEqual([
@@ -88,9 +109,11 @@ export const describeImage = (c: Contract) => {
         "POST /jobs/self/done",
       ]);
       const r = reportOf(taken);
+      const out = Object.fromEntries(Object.keys(checks).map((k, i) => [k, r.ran[i]]));
       // Who it is: the program's user, in that user's group only.
       expect([r.uid, r.gid, r.groups]).toEqual([1000, 1000, [1000]]);
-      // What it may do: no capability in any set it can use, and no way to gain one.
+      // What it may do: no capability permitted, effective, inheritable or ambient, and no new
+      // privileges, so none can be gained. The bounding set is the runtime's.
       expect(r.status).toMatchObject({
         CapInh: ZERO,
         CapPrm: ZERO,
@@ -98,30 +121,56 @@ export const describeImage = (c: Contract) => {
         CapAmb: ZERO,
         NoNewPrivs: "1",
       });
-      const back = r.ran.at(-1);
-      expect(back?.status).not.toBe(0);
-      expect(back?.err).toContain("Operation not permitted");
-      // What it is handed: the exports and the user's own, nothing of the container's.
+      expect(out.back?.status).not.toBe(0);
+      expect(out.back?.err).toContain("Operation not permitted");
+      // What it is handed: the exports and the user's own; nothing the container was started with.
       const handed = Object.fromEntries(Object.entries(r.env).filter(([k]) => !OWN.includes(k)));
-      expect(handed).toEqual(c.env);
+      expect(handed).toEqual(env);
       // Where it runs: PID 1 is `timeout`, with the image's limit, and the program its child.
       expect(r.above).toEqual([{ pid: 1, cmdline: image.pid1 }]);
-      // Where it may write.
-      for (const dir of c.mayWrite) expect(r.writable[dir], dir).toBe(true);
+      // Everything it may write on the image's filesystem, whole; and the runtime's shared memory.
+      const listed = (out.writable?.out ?? "").split("\n").filter((l) => l !== "");
+      for (const p of listed)
+        expect(
+          c.writable.some((w) => p === w || p.startsWith(`${w}/`)),
+          p,
+        ).toBe(true);
+      for (const w of c.writable) expect(listed, w).toContain(w);
+      for (const dir of [...c.writable, "/dev/shm"]) expect(r.writable[dir], dir).toBe(true);
       for (const dir of c.mayNotWrite) expect(r.writable[dir], dir).toBe(false);
-      // The platform's CA, installed in the system's store before the drop.
+      // No directory on its PATH but the last is one it may write: nothing it plants there runs
+      // in place of a tool.
+      for (const dir of path.slice(0, -1)) expect(r.writable[dir], dir).toBe(false);
+      // The platform's CA, mounted root's alone, installed readable and in the system's store.
+      expect(out.mounted?.out).toBe("600");
+      expect(out.installed?.out).toBe("644");
+      expect(out.readable?.out).toBe(ca.pem.trim());
       expect(r.caInstalled).toBe(true);
+      // Debian's sources are the snapshot's alone: the base image's own are gone.
+      expect(out.sources?.out).toBe("debian.sources");
+      expect(out.list?.status).not.toBe(0);
       // What it has, at the pinned versions.
-      expect(r.ran.slice(0, -1).map((x) => x.out.split("\n")[0])).toEqual(
-        c.versions.map(([, out]) => out),
+      expect(r.ran.slice(Object.keys(checks).length).map((x) => x.out.split("\n")[0])).toEqual(
+        c.versions.map(([, line]) => line),
       );
     });
 
-    it("runs nothing without the platform's CA", async () => {
-      const { ran, taken } = await runOnce(image, {});
-      expect(ran.status).not.toBe(0);
-      expect(ran.stderr).toContain("cloudflare-containers-ca.crt");
-      expect(taken).toEqual([]);
+    it("runs nothing unless the platform's CA is a certificate", async () => {
+      const s = scratch();
+      try {
+        const cases = { missing: undefined, empty: "", "not a certificate": "not a certificate\n" };
+        for (const [what, text] of Object.entries(cases)) {
+          const file = join(s.dir, what.replace(/ /g, "-"));
+          if (text !== undefined) writeFileSync(file, text);
+          const { ran, taken } = await runOnce(image, {}, text === undefined ? {} : { ca: file });
+          expect(ran.status, what).not.toBe(0);
+          // Refused at the platform's own file, before anything is installed.
+          expect(ran.stderr, what).toContain(CA_FILE);
+          expect(taken, what).toEqual([]);
+        }
+      } finally {
+        s.done();
+      }
     });
 
     it("stops at once on SIGTERM, writing nothing more", async () => {
@@ -145,9 +194,10 @@ export const describeImage = (c: Contract) => {
       });
     });
 
-    it("holds no credential: none in any layer, deleted files included, nor in its config", () => {
-      const scan = scanLayers(image.tag);
+    it("holds no credential: none in any layer, deleted files included, nor in its config", async () => {
+      const scan = await scanLayers(image.tag, c.fixtures);
       expect(scan.layers).toBeGreaterThan(0);
+      expect(scan.history).toBeGreaterThan(0);
       expect(scan.files).toEqual([]);
       expect(scan.found).toEqual([]);
       const config = must([
@@ -165,9 +215,8 @@ export const describeImage = (c: Contract) => {
       for (const [why, from, to] of c.changedPins) {
         const v = variant(image.dockerfile, from, to);
         try {
-          expect(build(v.path, `mergeloop-images/${c.spec.name}:changed-pin`).status, why).not.toBe(
-            0,
-          );
+          const b = build(v.path, `mergeloop-images/${c.spec.name}:changed-pin`);
+          expect(b.status, why).not.toBe(0);
         } finally {
           v.done();
         }

@@ -1,12 +1,19 @@
 #!/bin/sh
-# PID 1, as root: installs the platform's CA, which exists only once the container runs, then drops
-# to `git` for good and runs the Publisher under a hard time limit. One exec chain, so the exports
-# survive the drop. With no CA it runs nothing: its requests out, through the platform's HTTPS
+# PID 1, as root. Installs the platform's CA, which exists only once the container runs, then drops
+# to `git` for good and runs the Publisher under a hard time limit; one exec chain, so the exports
+# survive the drop. It runs nothing unless the CA is a certificate, installed readable by `git`,
+# and taken into the system's store: the program's requests out, through the platform's HTTPS
 # intercept, need it.
 set -eu
-cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/
+openssl x509 -in /etc/cloudflare/certs/cloudflare-containers-ca.crt -noout
+install -m 0644 /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt
 update-ca-certificates >/dev/null
-exec setpriv --reuid git --regid git --init-groups --no-new-privs --reset-env -- sh -c '
+openssl verify -partial_chain -CAfile /etc/ssl/certs/ca-certificates.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt >/dev/null
+# The drop: to git and git's groups only; no capability permitted, effective, inheritable or
+# ambient; no new privileges, ever; no variable of the caller's, TERM included. The bounding set
+# is the runtime's.
+unset TERM
+exec setpriv --reuid git --regid git --init-groups --inh-caps=-all --no-new-privs --reset-env -- sh -c '
   export HOME=/home/git \
          NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
          SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \

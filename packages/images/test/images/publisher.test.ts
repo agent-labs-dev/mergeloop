@@ -2,24 +2,18 @@
 import { describeImage } from "../support/contract.ts";
 import { PUBLISHER } from "../support/images.ts";
 
-const CA = "/etc/ssl/certs/ca-certificates.crt";
-
 describeImage({
   spec: PUBLISHER,
   memory: "2g",
   // 316 MB as built: Debian 79 MB, git and the CA store 110 MB, Node 127 MB.
   maxBytes: 400e6,
-  env: {
-    HOME: "/home/git",
+  fromSetpriv: {
     USER: "git",
     LOGNAME: "git",
     SHELL: "/usr/sbin/nologin",
     PATH: "/usr/local/bin:/usr/bin",
-    NODE_EXTRA_CA_CERTS: CA,
-    SSL_CERT_FILE: CA,
-    GIT_SSL_CAINFO: CA,
   },
-  mayWrite: ["/home/git", "/work", "/tmp"],
+  writable: ["/home/git", "/work", "/tmp"],
   mayNotWrite: [
     "/",
     "/etc",
@@ -28,6 +22,8 @@ describeImage({
     "/usr/local/bin",
     "/usr/local/share/ca-certificates",
     "/var",
+    "/var/tmp",
+    "/run/lock",
     "/root",
   ],
   versions: [
@@ -46,6 +42,11 @@ describeImage({
       "a package version the snapshot does not have",
       "git=1:2.47.3-0+deb13u1",
       "git=1:2.47.3-0+deb13u99",
+    ],
+    [
+      "a signed index other than the one pinned",
+      "COPY publisher/InRelease.sha256 /etc/apt/InRelease.sha256\n",
+      "COPY publisher/InRelease.sha256 /etc/apt/InRelease.sha256\nRUN --network=none sed -i '1s/^./0/' /etc/apt/InRelease.sha256\n",
     ],
   ],
 });

@@ -4,19 +4,22 @@
 // are kept, tagged `mergeloop-images/…`, until `pnpm images:clean`.
 import { spawnSync } from "node:child_process";
 import {
-  chmodSync,
-  mkdirSync,
+  closeSync,
+  createReadStream,
   mkdtempSync,
-  readdirSync,
+  openSync,
   readFileSync,
+  readSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createGunzip } from "node:zlib";
 
 /** The package's directory: the build context of every image. */
-export const CONTEXT = new URL("../../", import.meta.url).pathname;
+export const CONTEXT = fileURLToPath(new URL("../../", import.meta.url));
 export const BUILDER = "mergeloop-images";
 /** Cloudflare's containers run on x86-64. */
 export const PLATFORM = "linux/amd64";
@@ -86,7 +89,7 @@ export const builder = () => {
 export const build = (
   dockerfile: string,
   tag: string,
-  opts: { readonly noCache?: boolean } = {},
+  opts: { readonly noCache?: boolean; readonly context?: string } = {},
 ): Ran & { readonly seconds: number } => {
   builder();
   const start = Date.now();
@@ -106,7 +109,7 @@ export const build = (
     tag,
     "-f",
     dockerfile,
-    CONTEXT,
+    opts.context ?? CONTEXT,
   ]);
   return { ...r, seconds: Math.round((Date.now() - start) / 1000) };
 };
@@ -191,8 +194,9 @@ export const withMailbox = async <A>(
       image.tag,
       "/mailbox.mjs",
     ]);
-    // Up once it answers on its port.
-    for (let i = 0; i < 100; i++) {
+    // Up once it answers on its port; a mailbox that never comes up is the test's failure.
+    let up = false;
+    for (let i = 0; i < 100 && !up; i++) {
       const r = sh([
         "docker",
         "exec",
@@ -201,8 +205,10 @@ export const withMailbox = async <A>(
         "-e",
         "fetch('http://localhost/up').then(()=>process.exit(0),()=>process.exit(1))",
       ]);
-      if (r.status === 0) break;
+      up = r.status === 0;
     }
+    if (!up)
+      throw new Error(`the fake mailbox never came up:\n${sh(["docker", "logs", mailbox]).stderr}`);
     const taken = () =>
       must(["docker", "logs", mailbox])
         .split("\n")
@@ -321,9 +327,9 @@ export const contents = (tag: string) =>
     .trim()
     .split("\n");
 
-/** What a credential file is called. */
+/** What a credential file is called. An `.npmrc` is one only if it holds a credential. */
 export const CREDENTIAL_FILES =
-  /(^|\/)(\.npmrc|\.netrc|\.git-credentials|\.pypirc|\.credentials\.json|auth\.json|id_(rsa|ecdsa|ed25519)|\.docker\/config\.json|\.aws\/credentials)$/;
+  /(^|\/)(\.netrc|\.git-credentials|\.pypirc|\.credentials\.json|auth\.json|id_(rsa|ecdsa|ed25519)|\.docker\/config\.json|\.aws\/credentials)$/;
 
 /** A token, by its issuer's prefix, anywhere in a file. */
 const TOKEN =
@@ -335,57 +341,130 @@ const TOKEN =
 const PEM_KEY =
   /-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]{40,}-----END [A-Z ]*PRIVATE KEY-----/;
 
-/** Every regular file under `dir`, by its path from `dir`. */
-const walk = function* (dir: string, under = ""): Generator<string> {
-  for (const entry of readdirSync(join(dir, under), { withFileTypes: true })) {
-    const path = join(under, entry.name);
-    if (entry.isDirectory()) yield* walk(dir, path);
-    else if (entry.isFile()) yield path;
-  }
+/** A tar archive's entry: its path, its type, and, for a regular file, its bytes. */
+interface Entry {
+  readonly name: string;
+  readonly type: string;
+  readonly data?: Buffer;
+}
+
+/** A tar header's number: octal text, or, with its top bit set, base 256. */
+const numberOf = (field: Buffer) => {
+  if (((field[0] ?? 0) & 0x80) !== 0)
+    return field.subarray(1).reduce((n, b) => n * 256 + b, (field[0] ?? 0) & 0x7f);
+  const text = field
+    .toString("latin1")
+    .replace(/[\0 ]+$/, "")
+    .trim();
+  if (!/^[0-7]*$/.test(text)) throw new Error(`a tar header field that is no number: ${text}`);
+  return text === "" ? 0 : Number.parseInt(text, 8);
 };
 
 /**
- * Every file in every layer of `tag`, deleted ones included, one layer at a time: the names that
- * are credential files', and each file holding a token or, as text, a private key. A path under
- * one of `fixtures` is a toolchain's own published test data, and is not looked into.
+ * Every entry of the tar archive at `path`, gzipped or not, read in order and in place: no file is
+ * written. A header whose checksum is wrong, or an archive that stops inside an entry, fails.
  */
-export const scanLayers = (tag: string, fixtures: ReadonlyArray<string> = []) => {
+async function* entriesOf(path: string): AsyncGenerator<Entry> {
+  const fd = openSync(path, "r");
+  const magic = Buffer.alloc(2);
+  readSync(fd, magic, 0, 2, 0);
+  closeSync(fd);
+  const raw = createReadStream(path, { highWaterMark: 1 << 20 });
+  const stream = magic[0] === 0x1f && magic[1] === 0x8b ? raw.pipe(createGunzip()) : raw;
+  const chunks = stream[Symbol.asyncIterator]();
+  let held: Buffer = Buffer.alloc(0);
+  /** The next `n` bytes; none at the archive's end, only between entries. */
+  const take = async (n: number): Promise<Buffer | undefined> => {
+    const parts: Array<Buffer> = [held];
+    let length = held.length;
+    while (length < n) {
+      const next = await chunks.next();
+      if (next.done) {
+        if (length === 0) return undefined;
+        throw new Error(`${path}: ends inside an entry`);
+      }
+      parts.push(next.value as Buffer);
+      length += (next.value as Buffer).length;
+    }
+    const all = Buffer.concat(parts, length);
+    held = all.subarray(n);
+    return all.subarray(0, n);
+  };
+  let longName: string | undefined;
+  for (;;) {
+    const header = await take(512);
+    if (header === undefined || header.every((b) => b === 0)) return;
+    const sum = header.reduce((n, b, i) => n + (i >= 148 && i < 156 ? 32 : b), 0);
+    if (sum !== numberOf(header.subarray(148, 156)))
+      throw new Error(`${path}: a tar header whose checksum is wrong`);
+    const text = (from: number, to: number) =>
+      header.subarray(from, to).toString("utf8").replace(/\0.*$/s, "");
+    const size = numberOf(header.subarray(124, 136));
+    const type = header[156] === 0 ? "0" : String.fromCharCode(header[156] ?? 48);
+    const name = longName ?? (text(345, 500) ? `${text(345, 500)}/${text(0, 100)}` : text(0, 100));
+    longName = undefined;
+    const data = size > 0 ? await take(size) : Buffer.alloc(0);
+    if (data === undefined) throw new Error(`${path}: ends inside an entry`);
+    if (size % 512 !== 0 && (await take(512 - (size % 512))) === undefined)
+      throw new Error(`${path}: ends inside an entry`);
+    if (type === "x") {
+      // A pax header: the next entry's own path, if it gives one.
+      const path = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString("utf8"))?.[1];
+      if (path !== undefined) longName = path;
+    } else if (type === "L") longName = data.toString("utf8").replace(/\0.*$/s, "");
+    else if (type !== "g") yield { name, type, ...(type === "0" ? { data } : {}) };
+  }
+}
+
+/** What in `text`, from `where`, is a credential. */
+const credentialsIn = (where: string, bytes: Buffer) => {
+  const text = bytes.toString("latin1");
+  const found: Array<string> = [];
+  for (const m of text.matchAll(TOKEN)) found.push(`${where}: a token ${m[1]?.slice(0, 8)}…`);
+  if (!bytes.subarray(0, 8192).includes(0) && PEM_KEY.test(text))
+    found.push(`${where}: a private key`);
+  if (basename(where) === ".npmrc" && /_auth|_password/.test(text))
+    found.push(`${where}: a registry credential`);
+  return found;
+};
+
+/**
+ * Every file in every layer of `tag`, deleted ones included, and the image's config (its
+ * environment, labels and the history of every step): the names that are credential files', and
+ * each file or config holding a token or, as text, a private key. A path under one of `fixtures` is
+ * a toolchain's own published test data, and is not looked into.
+ */
+export const scanLayers = async (tag: string, fixtures: ReadonlyArray<string> = []) => {
   const s = scratch();
   try {
     const archive = join(s.dir, "image.tar");
     must(["docker", "save", "-o", archive, tag]);
     must(["tar", "-xf", archive, "-C", s.dir, "manifest.json"]);
     const index = JSON.parse(readFileSync(join(s.dir, "manifest.json"), "utf8")) as Array<{
+      Config: string;
       Layers: Array<string>;
     }>;
-    const layers = index[0]?.Layers ?? [];
+    const { Config: config = "", Layers: layers = [] } = index[0] ?? {};
     const files: Array<string> = [];
-    const found: Array<string> = [];
+    must(["tar", "-xf", archive, "-C", s.dir, config]);
+    const found = credentialsIn("the image's config", readFileSync(join(s.dir, config)));
+    const history = (
+      JSON.parse(readFileSync(join(s.dir, config), "utf8")) as { history?: Array<unknown> }
+    ).history;
     for (const layer of layers) {
       must(["tar", "-xf", archive, "-C", s.dir, layer]);
       const blob = join(s.dir, layer);
-      for (const name of must(["tar", "-tf", blob]).split("\n"))
-        if (CREDENTIAL_FILES.test(name)) files.push(`${layer}: ${name}`);
-      const fs = join(s.dir, "fs");
-      mkdirSync(fs, { recursive: true });
-      // Device files and the like are not extracted, as no root: their content is no file's.
-      sh(["tar", "-xf", blob, "-C", fs]);
-      for (const path of walk(fs)) {
+      for await (const e of entriesOf(blob)) {
+        const path = `/${e.name.replace(/^\.?\//, "")}`;
+        if (CREDENTIAL_FILES.test(path)) files.push(`${layer}: ${path}`);
         // A whiteout is an empty marker: how a layer says a file below it was deleted.
-        if (basename(path).startsWith(".wh.")) continue;
-        if (fixtures.some((f) => `/${path}`.startsWith(f))) continue;
-        // Extracted with its own mode, which may not let this user read it.
-        chmodSync(join(fs, path), 0o600);
-        const bytes = readFileSync(join(fs, path));
-        const text = bytes.toString("latin1");
-        for (const m of text.matchAll(TOKEN)) found.push(`/${path}: a token ${m[1]?.slice(0, 8)}…`);
-        if (!bytes.subarray(0, 8192).includes(0) && PEM_KEY.test(text))
-          found.push(`/${path}: a private key`);
+        if (e.data === undefined || basename(path).startsWith(".wh.")) continue;
+        if (fixtures.some((f) => path.startsWith(f))) continue;
+        found.push(...credentialsIn(path, e.data));
       }
-      rmSync(fs, { recursive: true, force: true });
       rmSync(blob, { force: true });
     }
-    return { layers: layers.length, files, found };
+    return { layers: layers.length, history: history?.length ?? 0, files, found };
   } finally {
     s.done();
   }

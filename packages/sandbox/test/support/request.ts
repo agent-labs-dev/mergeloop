@@ -1,6 +1,9 @@
 // Requests for the tests: every task's shape, a review's and an answer's with their parameters.
 import type * as J from "../../src/job.ts";
 
+/** The commit a test's job goes onto. */
+export const TRUNK_SHA = "7".repeat(40);
+
 export const PARAMS = {
   review: { base: "main", since: null, settings: { model: "m" } },
   answer: {
@@ -22,6 +25,11 @@ export const requestOf = (task: J.Task = "review", more: Partial<J.Request> = {}
     expectedHead: "head0",
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: TRUNK_SHA,
+    base: null,
+    upstream: null,
+    update: "rebase",
     ...params,
     ...more,
     task,

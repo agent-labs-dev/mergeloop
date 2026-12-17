@@ -16,6 +16,11 @@ const request: J.Request = {
   task: "fix",
   agent: true,
   publishMode: "move",
+  trunk: "main",
+  trunkSha: "7".repeat(40),
+  base: null,
+  upstream: null,
+  update: "rebase",
 };
 const running = (attempt: number): R.Job => {
   let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt }, 0).job as R.Job;

@@ -16,6 +16,11 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       params: { base: "main", since: null, settings: {} },
       agent: true,
       publishMode: "move",
+      trunk: "main",
+      trunkSha: "7".repeat(40),
+      base: null,
+      upstream: null,
+      update: "rebase",
     };
     const pr: Pr = {
       number: 5,

@@ -20,6 +20,11 @@ const request = (task: J.Task): J.Request =>
     ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   }) as J.Request;
 
 const pr: J.Pr = {

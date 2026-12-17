@@ -13,6 +13,11 @@ it("does not report not moved while a replayed update still has an unanswered ex
     task: "rebase",
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   };
   const pr: Pr = {
     number: 5,

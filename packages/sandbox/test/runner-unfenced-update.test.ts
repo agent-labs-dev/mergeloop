@@ -13,6 +13,11 @@ it("does not treat elapsed time as proof that a replayed update cannot still lan
     task: "rebase",
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   };
   const pr: Pr = {
     number: 5,

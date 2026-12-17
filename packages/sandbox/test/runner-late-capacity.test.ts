@@ -16,6 +16,11 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
     params: { base: "main", since: null, settings: {} },
     agent: true,
     publishMode: "move",
+    trunk: "main",
+    trunkSha: "7".repeat(40),
+    base: null,
+    upstream: null,
+    update: "rebase",
   };
   const started = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0);
   const command = started.effects.find((c) => c._tag === "AcquireLease");

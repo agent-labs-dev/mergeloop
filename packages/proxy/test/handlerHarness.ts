@@ -92,8 +92,8 @@ export const recorder = (
   let asks = 0;
   const failed = new Set<string>();
   const end =
-    (kind: "settle" | "cut", f: (id: number, ...a: Array<number>) => Promise<void>) =>
-    async (id: number, ...a: Array<number>) => {
+    <A extends Array<unknown>>(kind: "settle" | "cut", f: (id: number, ...a: A) => Promise<void>) =>
+    async (id: number, ...a: A) => {
       await gate(kind);
       log.push(`${kind}:start`);
       inFlight++;
@@ -125,8 +125,8 @@ export const recorder = (
     access: port("record.access", record.access),
     admit: port("record.admit", record.admit),
     withdraw: port("record.withdraw", record.withdraw),
-    settle: end("settle", record.settle as never),
-    cut: end("cut", record.cut as never),
+    settle: end("settle", record.settle),
+    cut: end("cut", record.cut),
     answered: async (o) => {
       log.push(`record.answered:${o}`);
       await gate("record.answered");

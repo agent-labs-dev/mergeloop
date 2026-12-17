@@ -562,7 +562,8 @@ export class Held {
     };
     const record = this.proxy.record;
     const ledger: Ledger = {
-      settle: (amount) => once("settle", () => record.settle(id, amount), amount === 0),
+      settle: (amount, usage) =>
+        once("settle", () => record.settle(id, amount, usage), amount === 0),
       cut: () => once("cut", () => record.cut(id)),
       answered: async (outcome) => {
         if (route !== "generation") return;

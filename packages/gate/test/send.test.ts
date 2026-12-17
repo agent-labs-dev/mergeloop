@@ -544,3 +544,46 @@ describe("the bodies a refusal leaves", () => {
     expect(h.inits).toEqual([{ body: null, length: null }]);
   });
 });
+
+describe("past the budget of denials", () => {
+  const npm = props({ host: "registry.npmjs.org" });
+  const NPM = "https://registry.npmjs.org/left-pad";
+  const BAD = "https://github.com/owner/repo/archive/main.zip";
+
+  it("refuses a request to a credential the runner refused, with no call; a grantable one still asks", async () => {
+    const h = harness(GH, { denials: 1 });
+    await h.ask(GH, "GET", REFS);
+    await h.ask(npm, "GET", NPM);
+    expect((await h.ask(GH, "GET", REFS)).status).toBe(403);
+    expect((await h.ask(GH, "GET", BAD)).status).toBe(429);
+    const calls = h.runnerCalls();
+    expect((await h.ask(GH, "GET", REFS)).status).toBe(429);
+    expect(h.runnerCalls()).toBe(calls);
+    expect((await h.ask(npm, "GET", NPM)).status).toBe(200);
+    expect(h.runnerCalls()).toBe(calls + 1);
+  });
+
+  it("refuses a request out once the budget of requests is spent, with no call; an internal one still asks", async () => {
+    const h = harness(npm, { requests: 1, denials: 0 });
+    expect((await h.ask(npm, "GET", NPM)).status).toBe(200);
+    expect((await h.ask(npm, "GET", NPM)).status).toBe(429);
+    const calls = h.runnerCalls();
+    expect((await h.ask(npm, "GET", NPM)).status).toBe(429);
+    expect(h.runnerCalls()).toBe(calls);
+    const box = await h.ask(BOX, "POST", "http://job.mergeloop.internal/jobs/self/done");
+    expect(box.status).toBe(200);
+    expect(h.runnerCalls()).toBe(calls + 1);
+  });
+});
+
+describe("a lease the runner refuses", () => {
+  it("adds no bytes: the next response, however small, is cut too", async () => {
+    const npm = props({ host: "registry.npmjs.org" });
+    const h = harness(npm, { lease: 10, bytes: 0 });
+    h.set({ answer: () => new Response("x") });
+    for (const path of ["a", "b"])
+      await expect(
+        (await h.ask(npm, "GET", `https://registry.npmjs.org/${path}`)).text(),
+      ).rejects.toThrow(/response bytes/);
+  });
+});

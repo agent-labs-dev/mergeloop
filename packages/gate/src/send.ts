@@ -5,8 +5,10 @@
 // - Props that do not decode get a bare 404, and touch nothing: no custody, no budget, no record.
 // - A refusal answers 403 with its reason in the body, so the job's output can show it, and is
 //   recorded as a denial. Once the job's budget of denials is spent, a refusal is 429, with no
-//   call to the runner at all: neither custody nor the denials record hears of it. Every refusal
-//   cancels the request's body.
+//   call to the runner at all: neither custody nor the denials record hears of it. That holds for
+//   a request `decide` allows that the runner has already said it will refuse: a credential it
+//   refused (a window never reopens), or the budget of requests once spent. Every refusal cancels
+//   the request's body.
 // - A request on an external row counts against the job's budget of requests, in the same answer
 //   as its grant; past it, 429, recorded, and no window sees it. The mailbox, the model proxy and
 //   the bundle's parts are not external, and count against neither that budget nor the response
@@ -23,6 +25,7 @@
 import { type Budgets, RESPONSE_LEASE } from "./budgets.ts";
 import type * as Custody from "./custody.ts";
 import { type Decision, type Denial, decide, type Reason } from "./decide.ts";
+import type { Credential } from "./rows.ts";
 
 export interface Deps {
   /**
@@ -79,6 +82,13 @@ export const sender = (deps: Deps) => {
   let pool = 0;
   /** The job's budget of denials is spent: no refusal reaches the runner again. */
   let deniedSpent = false;
+  /**
+   * What the runner's grants have said for good: credentials refused (a window never reopens), and
+   * the job's budget of requests spent (it never grows). Past the denials' budget, a request either
+   * says will be refused is refused here, with no call to the runner; any other still asks.
+   */
+  const closed = new Set<Credential>();
+  let overBudget = false;
 
   /** The one lease being asked for, which every response short of bytes waits on. */
   let refilling: Promise<boolean> | undefined;
@@ -131,11 +141,23 @@ export const sender = (deps: Deps) => {
     }
     if (decision._tag === "Deny" && deniedSpent) return refuse(req, decision.denial, false);
     const external = decision._tag === "Allow" && decision.url.startsWith("https://");
+    if (decision._tag === "Allow" && deniedSpent) {
+      const host = new URL(decision.url).host;
+      if (decision.credential !== null && closed.has(decision.credential))
+        return refuse(req, denialOf(decision.url, host, "window"));
+      if (external && overBudget) return refuse(req, denialOf(decision.url, host, "budget"));
+    }
     const grant = await deps.grant(decision, external);
     if (decision._tag === "Deny") return refuse(req, decision.denial);
     const host = new URL(decision.url).host;
-    if (grant._tag === "Refused") return refuse(req, denialOf(decision.url, host, "window"));
-    if (grant._tag === "OverBudget") return refuse(req, denialOf(decision.url, host, "budget"));
+    if (grant._tag === "Refused") {
+      if (decision.credential !== null) closed.add(decision.credential);
+      return refuse(req, denialOf(decision.url, host, "window"));
+    }
+    if (grant._tag === "OverBudget") {
+      overBudget = true;
+      return refuse(req, denialOf(decision.url, host, "budget"));
+    }
     const headers = [...decision.headers];
     if (grant._tag === "Inject")
       headers.push(["authorization", authorization(decision.row, grant.token)]);

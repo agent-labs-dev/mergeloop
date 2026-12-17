@@ -687,17 +687,26 @@ export const threadTitle = (title: string): string =>
 
 /**
  * The title of the finding a thread of MergeLoop's is about, from the comment that starts it:
- * after the first mark of `FINDING_MARKS`, in their order, that it holds, up to ` -->`.
+ * after the last mark of `FINDING_MARKS` it holds, of either kind, up to ` -->`. The comment ends
+ * in its own mark; one earlier is text the comment quotes, from the PR or the agent.
+ *
+ * Unlike the Rust, on purpose: the Rust read the first mark, so a comment quoting another
+ * finding's mark was taken for that finding's thread.
  */
 export const findingTitle = (firstComment: string): Option.Option<string> => {
+  let at = -1;
+  let found = "";
   for (const mark of FINDING_MARKS) {
-    const i = firstComment.indexOf(mark);
-    if (i < 0) continue;
-    const rest = firstComment.slice(i + mark.length);
-    const end = rest.indexOf(" -->");
-    return end < 0 ? Option.none() : Option.some(rest.slice(0, end));
+    const i = firstComment.lastIndexOf(mark);
+    if (i > at) {
+      at = i;
+      found = mark;
+    }
   }
-  return Option.none();
+  if (at < 0) return Option.none();
+  const rest = firstComment.slice(at + found.length);
+  const end = rest.indexOf(" -->");
+  return end < 0 ? Option.none() : Option.some(rest.slice(0, end));
 };
 
 // ---------------------------------------------------------------------------------------------

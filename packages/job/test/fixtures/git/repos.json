@@ -48,5 +48,9 @@
   "deleted": {
     "main": "864eb99d8bb45dd173f413844f229eb27cfa778a",
     "pr": "9be0f8003cd5b62945a9de3a49ef69b0c08acdf7"
+  },
+  "review": {
+    "main": "c7f0ca2062ccc21e20c8dfc15c6ceefa2427ab34",
+    "pr": "4da89ab54271fb1ec30636d359ae38acbf1506ec"
   }
 }

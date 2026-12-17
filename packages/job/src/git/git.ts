@@ -7,6 +7,9 @@
 //
 // Differs from the Rust on purpose: an argument it would pass on and git would misread is refused
 // with an `argument` failure before any git runs.
+
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { Str } from "@mergeloop/core";
 import {
   type Arg,
@@ -14,6 +17,7 @@ import {
   fixed,
   operand,
   option,
+  path,
   type Refspec,
   range,
   refspec,
@@ -318,4 +322,106 @@ export const createBundle = async (repo: string, bundle: string, rev: string, ex
   ];
   await git(repo, [...fixed("update-ref", "refs/heads/result"), operand(rev)]);
   await git(repo, args);
+};
+
+/** What git printed, as the Rust's `from_utf8_lossy` reads it, a NUL as U+FFFD. */
+const lossy = (bytes: Uint8Array) =>
+  Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .toString("utf8")
+    .replaceAll("\0", "\uFFFD");
+
+/** Paths as they are: no character of a path from the repository or a reply is magic. */
+const LITERAL = { env: { GIT_LITERAL_PATHSPECS: "1" } };
+
+/** A text's lines that are not empty: the Rust's `lines`. */
+const lines = (text: string) => text.split(/\r?\n/).filter((l) => l !== "");
+
+/**
+ * The commits `base..head`, each as `<short id> <subject>`, those of a message with a line that
+ * starts with one of `trailers` alone when it names any.
+ */
+export const commitsWith = async (
+  wt: string,
+  base: string,
+  head: string,
+  trailers: ReadonlyArray<string>,
+) =>
+  lines(
+    await text(wt, [
+      ...fixed("log", "--format=%h %s"),
+      ...trailers.flatMap((t) => option("--grep", `^${t}`)),
+      range(operand(base), operand(head)),
+    ]),
+  );
+
+/**
+ * `file`'s changes from `from` to `to`, with three lines of context, as the Rust reads them: NUL
+ * as U+FFFD, bytes not UTF-8 replaced. Its path is literal.
+ */
+export const diffFile = async (wt: string, from: string, to: string, file: string) =>
+  lossy(
+    (
+      await git(
+        wt,
+        [
+          ...fixed("diff", "--no-renames", "-U3"),
+          operand(from),
+          operand(to),
+          ...fixed("--"),
+          path(file),
+        ],
+        LITERAL,
+      )
+    ).stdout,
+  );
+
+/**
+ * A file's text at `rev`, or `undefined` when it has no such file, or is binary: holds a NUL byte,
+ * as git itself tells binary from text.
+ */
+export const showFile = async (wt: string, rev: string, file: string) => {
+  let out: Uint8Array;
+  try {
+    out = (await git(wt, [...fixed("show"), operand(`${rev}:${file}`)])).stdout;
+  } catch {
+    return undefined;
+  }
+  return out.includes(0) ? undefined : lossy(out);
+};
+
+/**
+ * What the worktree changed in `files` since `rev`, new files included, as a patch `apply` takes,
+ * with no context lines. A file that is not there is left out; none there, no patch. Where it is
+ * looked for is the Rust's `Path::join`: an absolute path is itself, which git then refuses as
+ * outside the repository. Differs from the Rust on purpose: a path with a NUL is refused, where the
+ * Rust finds no such file and leaves it out.
+ */
+export const patchOf = async (wt: string, rev: string, files: ReadonlyArray<string>) => {
+  const paths = files.map((f) => ({ f, arg: path(f) }));
+  const there = paths.filter(({ f }) => existsSync(isAbsolute(f) ? f : join(wt, f)));
+  if (there.length === 0) return "";
+  const named = [...fixed("--"), ...there.map(({ arg }) => arg)];
+  await git(wt, [...fixed("add", "-A"), ...named], LITERAL);
+  return text(
+    wt,
+    [...fixed("diff", "--cached", "--binary", "--no-renames", "-U0"), operand(rev), ...named],
+    LITERAL,
+  );
+};
+
+/**
+ * The worktree back at `rev` as a fresh checkout has it: ignored files go too, as build output and
+ * installed packages left behind could change what a command shows.
+ */
+export const resetTo = async (wt: string, rev: string) => {
+  await git(wt, [...fixed("reset", "-q", "--hard"), operand(rev)]);
+  await git(wt, fixed("clean", "-q", "-fdx"));
+};
+
+/** Applies a patch from `patchOf` to the worktree. */
+export const apply = async (wt: string, patch: string) => {
+  await git(wt, fixed("apply", "--unidiff-zero", "--whitespace=nowarn", "-"), {
+    input: patch,
+    what: "git apply",
+  });
 };

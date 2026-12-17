@@ -135,6 +135,37 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
                 .collect();
             json!({ "heads": heads.replace(&head, "<rev>"), "requires": needs })
         }
+        "diffFile" => json!(git.diff_file(wt, a(1), a(2), a(3), 3).await?),
+        "showFile" => json!(git.show_file(wt, a(1), a(2)).await?),
+        "commitsWith" => {
+            // The agent's trailers, as `mergepatrol_core::AGENT_TRAILERS` holds them.
+            let trailers: &[&str] = match s.get(3).and_then(Value::as_str) {
+                Some("agent") => &[
+                    "Fixed-by: mergeloop",
+                    "Resolved-by: mergeloop",
+                    "Fixed-by: mergepatrol",
+                    "Resolved-by: mergepatrol",
+                ],
+                _ => &[],
+            };
+            json!(git.commits_with(wt, a(1), a(2), trailers).await?)
+        }
+        "patchOf" => {
+            let files: Vec<String> = s[2..]
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            json!(git.patch_of(wt, a(1), &files).await?)
+        }
+        "resetTo" => {
+            git.reset_to(wt, a(1)).await?;
+            Value::Null
+        }
+        "apply" => {
+            git.apply(wt, a(1)).await?;
+            Value::Null
+        }
         "state" => state(wt, a(1)),
         "fetchFresh" => {
             let fresh = tmp.join("fresh");

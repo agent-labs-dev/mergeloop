@@ -411,11 +411,13 @@ export const patchOf = async (wt: string, rev: string, files: ReadonlyArray<stri
 
 /**
  * The worktree back at `rev` as a fresh checkout has it: ignored files go too, as build output and
- * installed packages left behind could change what a command shows.
+ * installed packages left behind could change what a command shows, and so does a repository a
+ * command cloned or made in it. Differs from the Rust on purpose: its `clean -fdx` leaves an
+ * untracked directory that is a repository; the second `-f` takes it.
  */
 export const resetTo = async (wt: string, rev: string) => {
   await git(wt, [...fixed("reset", "-q", "--hard"), operand(rev)]);
-  await git(wt, fixed("clean", "-q", "-fdx"));
+  await git(wt, fixed("clean", "-q", "-ffdx"));
 };
 
 /** Applies a patch from `patchOf` to the worktree. */

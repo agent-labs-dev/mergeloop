@@ -111,6 +111,15 @@ describe("what a review takes and puts back", () => {
     });
   });
 
+  it("is a tree reset to the head with a repository made in it gone, which the Rust's -fdx leaves", async () => {
+    await withReview(async (wt, git) => {
+      git("init", "-q", "made");
+      writeFileSync(join(wt, "made", "f.txt"), "in a nested repository\n");
+      await Git.resetTo(wt, "HEAD");
+      expect(existsSync(join(wt, "made"))).toBe(false);
+    });
+  });
+
   it("is a tree reset to the head with ignored files gone too", async () => {
     await withReview(async (wt) => {
       writeFileSync(join(wt, ".git", "info", "exclude"), "*.out\n");

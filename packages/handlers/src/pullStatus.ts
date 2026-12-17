@@ -10,7 +10,8 @@
 // not caught up with: the view answers under the name asked.
 //
 // Where it reads:
-// - the repo's row in D1 (`Workspaces.repoState`), by its id;
+// - the repo's row in D1 (`Workspaces.repoState`), by its id. Without a live row (never ours, or
+//   forgotten) the repo is off and nothing more of it is read, D1's projections included;
 // - for a repo whose queue runs, its object, once (`QueueLanes.read`): its lanes as the queue's
 //   route shows them, the newest review of each PR folded in, and the PRs' last exits, in one
 //   transaction, so a PR that just left its lane is seen with its exit, never as neither queued nor
@@ -22,7 +23,9 @@
 // Unlike the Rust, on purpose:
 // - a repo of a suspended installation is off, as its queue runs it (`isOn`); the Rust's read it
 //   as on;
-// - the repo is GitHub's by id; the Rust's read its rows by the name asked.
+// - the repo is GitHub's by id; the Rust's read its rows by the name asked;
+// - an off repo's last exits are D1's projection, which trails its object, where the Rust has one
+//   store. No object writes the projection yet, so today an off repo reads no exits at all.
 import type { V1 } from "@mergeloop/api";
 import type { Views } from "@mergeloop/api/routes";
 import { ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
@@ -282,12 +285,13 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
                 .repoState(id, repoId)
                 .pipe(failed("the repo's row in D1"));
               const view = repoStatus(true, state);
-              const mergeloop = Option.isSome(state)
-                ? yield* holding(name, id, state.value, view)
-                : view;
+              // A repo we hold no live row of, never ours or forgotten: off, and nothing of it read.
+              if (Option.isNone(state))
+                return pullStates(name, config.publicUrl, view, NONE, numbers);
+              const mergeloop = yield* holding(name, id, state.value, view);
               // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects
               // made. How their PRs last left reads from D1.
-              const read = Option.exists(state, isOn)
+              const read = isOn(state.value)
                 ? yield* queues.read(repoId, name, numbers).pipe(failed("the repo's object"))
                 : yield* projected(id, repoId, numbers);
               return pullStates(name, config.publicUrl, mergeloop, read, numbers);

@@ -9,7 +9,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { REPO_ID } from "../src/Delivery.ts";
-import { objectRead } from "../src/RepoQueue.ts";
+import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
+import { FAILING, objectRead } from "../src/RepoQueue.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
@@ -30,6 +31,20 @@ describe("a repository object's read for a PR's status", () => {
         ["o/r", "main", [4]],
       ]);
       expect(read.exits.map((e) => [e.pr, e.outcome, e.detail])).toEqual([[8, "merged", "abc"]]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("says of each lane that the queue keeps failing, when it does", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      yield* store.saveLane("main", lane);
+      const failure = Object.keys(FAILURES)[0] as keyof typeof FAILURES;
+      yield* store.setMeta(FAILING, JSON.stringify({ since: 0, count: FAILING_AFTER, failure }));
+      const read = yield* store.transaction(objectRead(42, "o/r", [4]));
+      expect(read.lanes.map((l) => l.unavailable)).toEqual([
+        `its queue keeps failing, ${FAILING_AFTER} times since 1970-01-01T00:00:00.000Z: ${FAILURES[failure]}`,
+      ]);
     }).pipe(Effect.provide(stores)),
   );
 

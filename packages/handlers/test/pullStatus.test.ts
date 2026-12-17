@@ -7,7 +7,7 @@ import { BillingUnavailable, QueueBilling } from "@mergeloop/billing";
 import { Hold, Lane, RepoName } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, CHATGPT_LOGIN, Scope, SecretRowsError, Vault } from "@mergeloop/vault";
-import { Workspaces } from "@mergeloop/workspace";
+import { History, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -273,6 +273,62 @@ describe("crates/web/src/v1.rs statuses", () => {
         expect(failed).toMatchObject({ _tag: "PullStatusFailed", what: "the repo's object" });
         // Its message names what failed, and why, for the log.
         expect(failed.message).toBe("the repo's object: QueueLanesFailed");
+      }),
+    );
+  });
+});
+
+describe("a repo our rows no longer hold", () => {
+  it.effect("is off, and nothing of it is read: its former exits stay unshown", () => {
+    const a = app({ queueRead: () => read });
+    const statusOf = statusIn(a);
+    return a.run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/r");
+        yield* project([
+          exitRow({ installationId: 1, repoId: ID }, 1, {
+            pr: 8,
+            outcome: "merged",
+            detail: "abc",
+            at: T0 - HOUR,
+            summary: Lane.emptyPrSummary,
+          }),
+        ]);
+        yield* setUp((w) => w.forget(1, ID, T0));
+        const [eight] = yield* statusOf([8]);
+        expect([eight?.mergeloop.state, eight?.mergeloop.installed, eight?.merged]).toEqual([
+          "off",
+          true,
+          null,
+        ]);
+        expect(a.lanes).toEqual([]);
+      }),
+    );
+  });
+});
+
+/** The read, its History's `lastExits` failing. */
+const exitsDown = (a: World) =>
+  statusIn(a)([8]).pipe(
+    Effect.updateService(History, (h) =>
+      History.of({
+        ...h,
+        lastExits: () => Effect.fail(new Store.StoreError({ message: "D1 is gone" })),
+      }),
+    ),
+  );
+
+describe("a failed read of D1's exits", () => {
+  it.effect("fails the status, never reads as no exit, and says why", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* setUp((w) => w.setHasConfig(1, { repoId: ID, name: repo }, false, 0));
+        const failed = yield* Effect.flip(exitsDown(a));
+        expect([failed._tag, failed.message]).toEqual([
+          "PullStatusFailed",
+          "the exits in D1: StoreError: D1 is gone",
+        ]);
       }),
     );
   });

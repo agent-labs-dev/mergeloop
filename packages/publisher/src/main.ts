@@ -4,16 +4,18 @@
 // place of the image's stub, with the stub's contract:
 // - its spec from `GET <remote>/spec`; its phase, publishing or a fork's push, from the spec;
 // - `fetched`, its report as `result.json`, then `done`, each in its phase's order;
-// - on SIGTERM it exits at once, writing nothing more.
+// - on SIGTERM it stops every git it started, each one's process group, and exits at once,
+//   writing nothing more.
 // It works in `--work <dir>` (`/work`, the image's, by default), in a directory of its own made
 // there. Exit: 0 once it has reported; 1 when the phase ended with no report, saying why on
 // stderr; 2 for arguments it does not take.
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
+import { Group } from "@mergeloop/job";
 import { type Mailbox, mailbox } from "./mailbox.ts";
-import { publish } from "./publishing.ts";
-import { push } from "./push.ts";
-import { remote } from "./remote.ts";
+import { type Fetch, publish } from "./publishing.ts";
+import { type Push, push } from "./push.ts";
+import { type Clock, realClock, remote } from "./remote.ts";
 
 export const USAGE = "usage: mergeloop-publisher --remote <mailbox> [--work <dir>]\n";
 
@@ -30,12 +32,20 @@ export const parse = (
     else if (flag === "--work") work = value;
     else return undefined;
   }
-  return at === "" ? undefined : { remote: at, work };
+  return at === "" || work === "" ? undefined : { remote: at, work };
 };
+
+/** The longest a phase runs, as the runner's own bound on a Publisher's phase. */
+export const PHASE_MS = 20 * 60_000;
 
 export interface Deps {
   readonly send: typeof fetch;
   readonly mailbox?: Mailbox;
+  /** How git fetches and pushes: git's own over the gate, by default. */
+  readonly fetch?: Fetch;
+  readonly push?: Push;
+  /** The clock retries wait by; the real one, with the phase's deadline from now, by default. */
+  readonly clock?: Clock;
 }
 
 /** Runs the phase its spec names; its exit status. */
@@ -53,9 +63,17 @@ export const main = async (
   try {
     const spec = await box.spec();
     const work = mkdtempSync(join(parsed.work, "phase-"));
-    if (spec.phase === "publishing")
-      await publish({ mailbox: box, remote: remote(spec.repo, deps.send), work }, spec);
-    else await push({ mailbox: box, work }, spec);
+    const ports = {
+      ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+      ...(deps.push === undefined ? {} : { push: deps.push }),
+    };
+    if (spec.phase === "publishing") {
+      const clock = deps.clock ?? realClock(Date.now() + PHASE_MS);
+      await publish(
+        { mailbox: box, remote: remote(spec.repo, deps.send, clock), work, ...ports },
+        spec,
+      );
+    } else await push({ mailbox: box, work, ...ports }, spec);
     return 0;
   } catch (e) {
     err(`mergeloop-publisher: ${e instanceof Error ? e.message : String(e)}\n`);
@@ -64,6 +82,10 @@ export const main = async (
 };
 
 if (import.meta.main) {
-  process.on("SIGTERM", () => process.exit(143));
+  // Every git it started is stopped, its whole process group, before it exits.
+  process.on("SIGTERM", () => {
+    Group.stopAll();
+    process.exit(143);
+  });
   process.exitCode = await main(process.argv.slice(2));
 }

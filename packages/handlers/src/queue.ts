@@ -8,15 +8,15 @@
 //
 // The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
 // repo and the repos the user can read are found by name among the installation's live repos
-// first (`History.reposNamed`), in one read, and a name that is no live repo's reads nothing.
-// `lanes` finds them without regard to ASCII case (`History.reposCalled`), as GitHub's names
-// are, and each answers under its stored name.
+// first, in one read, without regard to ASCII case (`History.reposCalled`), as GitHub's names
+// are, and a name that is no live repo's reads nothing. Unlike the Rust, which compares names
+// exactly, so `?repo=O/R` reads nothing there where `o/r` reads the repo's history.
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable } from "@mergeloop/auth";
-import { type Lane, RepoName, Steps } from "@mergeloop/core";
+import { type Lane, RepoName, Steps, Str } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
 import {
   type DeveloperStats,
@@ -111,7 +111,7 @@ export interface Named {
   readonly repo: Option.Option<Option.Option<number>>;
 }
 
-/** `Named`, from one read of the installation's live repos by name. */
+/** `Named`, from one read of the installation's live repos by name, whatever its case. */
 export const named = (
   history: Reads,
   id: number,
@@ -121,10 +121,10 @@ export const named = (
   Effect.gen(function* () {
     const asked = Option.map(repo, (r) => r.toString());
     const found = yield* history
-      .reposNamed(id, [...readable.names, ...Option.toArray(asked)])
+      .reposCalled(id, [...readable.names, ...Option.toArray(asked)])
       .pipe(Effect.mapError(storeFailed));
-    const ids = new Map(found.map((r) => [r.name, r.repoId]));
-    const idOf = (n: string) => Option.fromNullishOr(ids.get(n));
+    const ids = new Map(found.map((r) => [Str.asciiLowercase(r.name), r.repoId]));
+    const idOf = (n: string) => Option.fromNullishOr(ids.get(Str.asciiLowercase(n)));
     return {
       within: readable.names.flatMap((n) => Option.toArray(idOf(n))),
       repo: Option.map(asked, idOf),

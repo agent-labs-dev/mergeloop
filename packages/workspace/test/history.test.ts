@@ -459,28 +459,6 @@ describe("History", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("reposNamedAreTheInstallationsLiveReposByExactName", () =>
-    Effect.gen(function* () {
-      const history = yield* History;
-      yield* repo(1, A, "o/a");
-      yield* repo(1, B, "o/b");
-      yield* repo(2, 103, "o/c");
-      const named = (installationId: number, names: ReadonlyArray<string>) =>
-        Effect.map(history.reposNamed(installationId, names), (rs) =>
-          rs.map((r) => [r.repoId, r.name]).sort(),
-        );
-      expect(yield* named(1, ["o/a", "o/b", "o/c", "O/A", "o/a"])).toEqual([
-        [A, "o/a"],
-        [B, "o/b"],
-      ]);
-      expect(yield* named(2, ["o/a", "o/c"])).toEqual([[103, "o/c"]]);
-      expect(yield* named(1, [])).toEqual([]);
-      // More names than one bound list holds go in runs, as one batch.
-      const many = Array.from({ length: 40_000 }, (_, i) => `owner-${i}/a-repository-${i}`);
-      expect(yield* named(1, [...many, "o/b"])).toEqual([[B, "o/b"]]);
-    }).pipe(Effect.provide(Services)),
-  );
-
   it.effect("reposCalledAreTheInstallationsLiveReposWhateverTheirCase", () =>
     Effect.gen(function* () {
       const history = yield* History;
@@ -502,6 +480,9 @@ describe("History", () => {
       yield* repo(1, 104, "o/é");
       expect(yield* called(1, ["o/É"])).toEqual([]);
       expect(yield* called(1, ["O/é"])).toEqual([[104, "o/é"]]);
+      // More names than one bound list holds go in runs, as one batch.
+      const many = Array.from({ length: 40_000 }, (_, i) => `owner-${i}/a-repository-${i}`);
+      expect(yield* called(1, [...many, "o/b"])).toEqual([[B, "o/b"]]);
     }).pipe(Effect.provide(Services)),
   );
 

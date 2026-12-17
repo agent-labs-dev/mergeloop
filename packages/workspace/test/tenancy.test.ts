@@ -85,7 +85,7 @@ const everythingOf = (installationId: number) =>
         (p) => p.rows,
       )).length,
       reviewStats: (yield* h.reviewStats(installationId, everything, 30, NOW)).prs,
-      named: (yield* h.reposNamed(installationId, ["a/r", "b/r"])).map((r) => r.name),
+      named: (yield* h.reposCalled(installationId, ["a/r", "b/r"])).map((r) => r.name),
     };
   });
 

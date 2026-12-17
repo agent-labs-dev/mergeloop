@@ -244,7 +244,6 @@ export const readsAllTenants = queueOver((h) => {
         all((installationId) => h.exits({ ...q, installationId }, now)),
         (rows) => [...rows].sort((a, b) => b.id - a.id).slice(0, q.limit),
       ),
-    reposNamed: (_, names) => all((id) => h.reposNamed(id, names)),
     reposCalled: (_, names) => all((id) => h.reposCalled(id, names)),
   };
 });

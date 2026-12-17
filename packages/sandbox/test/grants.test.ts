@@ -2,7 +2,7 @@
 // only while that run is the live one, the attempt's external requests counted in the same step,
 // and its response bytes and denials bounded.
 import { describe, expect, it } from "@effect/vitest";
-import { Budgets, Gate } from "@mergeloop/gate";
+import { Budgets, Gate, Send } from "@mergeloop/gate";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import * as C from "../src/custody.ts";
@@ -121,17 +121,32 @@ describe("the budgets", () => {
       const { job } = yield* started;
       const open = G.grant(ledger(job), G.none(1), caller, true, fetchOf(job), true, 0);
       expect(open.grant).toMatchObject({ _tag: "Inject" });
-      for (const decision of [fetchOf(job), npmOf(job), specOf(job)]) {
+      for (const decision of [fetchOf(job), npmOf(job)]) {
         const l = ledger(job);
         const spent = G.none(1);
         const gone = G.grant(l, spent, caller, false, decision, true, 0);
         expect(gone).toEqual({ ledger: l, spent, grant: { _tag: "Refused" } });
       }
+      // What it asks of an internal host with no token goes on, and changes nothing.
+      const l = ledger(job);
+      const spent = { ...G.none(1), requests: Budgets.EXTERNAL_REQUESTS };
+      expect(G.grant(l, spent, caller, false, specOf(job), false, 0)).toEqual({
+        ledger: l,
+        spent,
+        grant: { _tag: "Pass" },
+      });
       // Live is the record's live run, of the caller's attempt and run, within its deadlines.
       expect(C.isLive(job, caller, 0)).toBe(true);
       expect(C.isLive(job, { attempt: 1, run: 2 }, 0)).toBe(false);
       expect(C.isLive(job, { attempt: 2, run: 1 }, 0)).toBe(false);
       expect(C.isLive(job, caller, R.BOOT_MS)).toBe(false);
+      // Nor once it has reported: its result is in.
+      if (job.phase._tag !== "Running") throw new Error(job.phase._tag);
+      const reported = {
+        ...job,
+        phase: { ...job.phase, ending: { _tag: "Output", output: "ok" } },
+      };
+      expect(C.isLive(reported as R.Job, caller, 0)).toBe(false);
     }),
   );
 
@@ -148,6 +163,10 @@ describe("the budgets", () => {
         expect(G.grant(C.EMPTY, G.none(1), caller, true, fetchOf(job), true, 0).grant).toEqual({
           _tag: "Refused",
         });
+        // Its external requests still counted against the attempt's budget, and refused past it.
+        const spent = { ...G.none(1), requests: Budgets.EXTERNAL_REQUESTS };
+        const over = G.grant(C.EMPTY, spent, caller, true, npmOf(job), true, 0);
+        expect([over.grant._tag, over.spent]).toEqual(["OverBudget", spent]);
       }),
   );
 
@@ -170,6 +189,9 @@ describe("the budgets", () => {
       yield* TestClock.adjust(R.BOOT_MS);
       expect(yield* runner.grant(caller, fetchOf(job), true)).toEqual({ _tag: "Refused" });
       expect(yield* runner.responseBytes(caller, 1)).toBe(false);
+      expect(yield* runner.denied(caller, { host: "x.test", reason: "host", path: "/" })).toBe(
+        false,
+      );
       expect(yield* h.storage.budget).toEqual(before);
     }),
   );
@@ -245,5 +267,83 @@ describe("the budgets", () => {
       );
       expect(yield* h.storage.budget).toMatchObject({ attempt: 1, bytes: 5, denials: 1 });
     }),
+  );
+});
+
+describe("the gate's own sender", () => {
+  /** The gate's sender for `of`'s requests, the runner answering it, the mailbox recording each. */
+  type Runner = Effect.Success<ReturnType<typeof JR.make>>;
+  const senderFor = (
+    runner: Pick<Runner, "grant" | "responseBytes" | "denied">,
+    of: { attempt: number; run: number },
+  ) =>
+    Effect.gen(function* () {
+      const run = Effect.runPromiseWith(yield* Effect.context<never>());
+      const reached: Array<string> = [];
+      const send = Send.sender({
+        grant: (d, e) => run(runner.grant(of, d, e)),
+        budgets: {
+          responseBytes: (b) => run(runner.responseBytes(of, b)),
+          denied: (d) => run(runner.denied(of, d)),
+        },
+        fetch: async (url, init) => {
+          reached.push(`${init.method} ${url}`);
+          return new Response("{}", { status: 200 });
+        },
+      });
+      return {
+        reached,
+        send: (props: unknown, req: Request) => Effect.promise(() => send(props, req)),
+      };
+    });
+  const post = (url: string) =>
+    new Request(url, { method: "POST", headers: { "content-length": "0" }, body: "" });
+
+  it.effect(
+    "takes a done to the mailbox from a run no longer live, before its deadline or after, and refuses it an external request",
+    () =>
+      Effect.gen(function* () {
+        const { h, runner, job } = yield* started;
+        yield* runner.spec(caller);
+        yield* runner.done(caller);
+        const after = h.s.job as R.Job;
+        expect(C.isLive(after, caller, 0)).toBe(false);
+        const box = yield* senderFor(runner, caller);
+        const done = "http://job.mergeloop.internal/jobs/self/done";
+        // The JobBox's done asked again: the mailbox answers it, as it answers every done.
+        expect((yield* box.send(propsOn(job, "job.mergeloop.internal"), post(done))).status).toBe(
+          200,
+        );
+        // A Publisher's done after its report.
+        const publisher = {
+          ...C.propsOf(after, {
+            _tag: "StartContainer",
+            attempt: 1,
+            run: 2,
+            container: "publisher",
+            inactivityTimeoutMs: 1,
+          }),
+          host: "job.mergeloop.internal",
+        };
+        yield* runner.publisherFetched(1, 2);
+        yield* runner.published(1, 2, { _tag: "Created", created: "c".repeat(40) });
+        expect(C.isLive(h.s.job, { attempt: 1, run: 2 }, 0)).toBe(false);
+        const pub = yield* senderFor(runner, { attempt: 1, run: 2 });
+        expect((yield* pub.send(publisher, post(done))).status).toBe(200);
+        // And past every deadline.
+        yield* TestClock.adjust(R.RUN_MS * 2);
+        expect((yield* box.send(propsOn(job, "job.mergeloop.internal"), post(done))).status).toBe(
+          200,
+        );
+        expect(box.reached).toEqual([`POST ${done}`, `POST ${done}`]);
+        expect(pub.reached).toEqual([`POST ${done}`]);
+        // An external request from a run no longer live: refused, no token, never sent.
+        const npm = new Request("https://registry.npmjs.org/effect");
+        const refused = yield* box.send(propsOn(job, "registry.npmjs.org"), npm);
+        expect(refused.status).not.toBe(200);
+        expect(box.reached).toHaveLength(2);
+        // None of it counted: no request, no denial, the attempt's budgets never written.
+        expect(yield* h.storage.budget).toBeUndefined();
+      }),
   );
 });

@@ -4,10 +4,11 @@
 //
 // A grant comes only from custody: a token is injected only as the run's custody record says, for
 // the run the platform bound to the container's intercept, and only while that run is the record's
-// live run: before its report, within its deadlines, at the transaction's own clock. Nothing passes
-// for a run that is not live, with a token or without, and its call changes nothing: no budget of
-// the attempt's is read or written for it. A live run with no custody left (each token let go) is
-// answered as a run with no window: no token, and what needs none goes on.
+// live run: before its report, within its deadlines, at the transaction's own clock. A run that is
+// not live gets no token and no external request, and its call changes nothing: no budget of the
+// attempt's is read or written for it. What it asks of an internal host with no token goes on, as
+// a done after its report: the mailbox judges its caller itself. A live run with no custody left
+// (each token let go) is answered as a run with no window: no token, and what needs none goes on.
 //
 // The budgets are the attempt's, kept in one row beside the record, purged with it: external
 // requests (`EXTERNAL_REQUESTS`), response bytes (`RESPONSE_BYTES`), and denials (`DENIED_REQUESTS`).
@@ -57,8 +58,15 @@ export const grant = (
   external: boolean,
   now: number,
 ): { readonly ledger: C.Ledger; readonly spent: Spent; readonly grant: Custody.Grant } => {
-  // A run no longer live is refused everything, and changes nothing.
-  if (!live) return { ledger, spent, grant: { _tag: "Refused" } };
+  // A run no longer live changes nothing. What it asks of an internal host, where no row carries a
+  // token, goes on, counted against nothing: the mailbox judges its caller itself. Anything else
+  // is refused.
+  if (!live)
+    return {
+      ledger,
+      spent,
+      grant: !external && decision._tag === "Allow" ? { _tag: "Pass" } : { _tag: "Refused" },
+    };
   const k = ledger.runs.find((r) => r.attempt === of.attempt && r.run === of.run);
   const over = external && spent.requests >= Budgets.EXTERNAL_REQUESTS;
   // A live run whose tokens are all let go (its windows closed, each revoked) holds no custody:

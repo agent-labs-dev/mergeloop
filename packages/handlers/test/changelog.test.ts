@@ -1,5 +1,6 @@
 // `crates/web/src/changelog.rs`' tests, over `content/changelog/` and the bundle written from it.
 import { readdirSync, readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import entries from "../src/changelog.json" with { type: "json" };
 import { type Bundled, bundle, type Entry, order, parse, stems } from "../src/changelog.ts";
@@ -30,7 +31,7 @@ describe("crates/web/src/changelog.rs", () => {
 
   // Every picture an entry names, in its header or its body, is in `ui/public`.
   it("every_picture_exists", () => {
-    const pub = new URL("../../../ui/public", import.meta.url).pathname;
+    const pub = fileURLToPath(new URL("../../../ui/public", import.meta.url));
     for (const [stem, source] of files) {
       const e = parsed(stem, source);
       const inline = e.body
@@ -125,8 +126,15 @@ describe("the parse's rules, each refusing with its own reason", () => {
 });
 
 describe("the bundle the Worker carries", () => {
-  it("is the folder's every entry, in order: run `pnpm changelog` after adding one", () => {
+  it("is the folder's every entry, in order: run `pnpm --filter @mergeloop/handlers changelog` after adding one", () => {
     expect(entries).toEqual(bundle(files));
+  });
+
+  it("takes a folder's entries only: no README, picture, dotfile or name without .md", () => {
+    expect(stems(["README.md", "2026-10-30-a.md", "a.png", ".DS_Store", "notes", "b.md"])).toEqual([
+      "2026-10-30-a",
+      "b",
+    ]);
   });
 
   it("orders a day's entries of one kind by slug", () => {

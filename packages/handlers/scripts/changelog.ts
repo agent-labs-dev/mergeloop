@@ -1,4 +1,4 @@
-// Writes `src/changelog.json` from `content/changelog/`: `pnpm changelog` after adding an entry.
+// Writes `src/changelog.json` from `content/changelog/`: `pnpm --filter @mergeloop/handlers changelog` after adding an entry.
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { bundle, stems } from "../src/changelog.ts";
 

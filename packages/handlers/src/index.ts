@@ -89,7 +89,7 @@
 // What stays 501: `pull_status`, which reads a repo's queue; the queue's `open_pulls` and `events`,
 // which read a repo's object and GitHub; GitHub's webhook, which the Worker mounts itself. The
 // changelog's entries, which the Rust builds into its binary, are `changelog.json`, written from
-// `content/changelog/` by `pnpm changelog`.
+// `content/changelog/` by `pnpm --filter @mergeloop/handlers changelog`.
 //
 // Where the history routes differ from the Rust on purpose, each with the test that holds it:
 //

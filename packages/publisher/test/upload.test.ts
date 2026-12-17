@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Budget } from "@mergeloop/job";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Bundle, Git, Trees, Upload } from "../src/index.ts";
 import type { Remote } from "../src/remote.ts";
 import { plain, scratch } from "./support.ts";
@@ -30,8 +30,39 @@ const commit = (t: string, ...parents: ReadonlyArray<string>) =>
 const blobId = (bytes: Uint8Array) =>
   createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 
+/**
+ * The bytes of blobs held, from their read until GitHub answers for them (`answered`): the most
+ * at once, which the bound is on, not only what is in flight to GitHub.
+ */
+const holding = () => {
+  let held = 0;
+  let most = 0;
+  const original = Trees.Objects.prototype.read;
+  const spy = vi.spyOn(Trees.Objects.prototype, "read").mockImplementation(async function (
+    this: Trees.Objects,
+    oid,
+    budget,
+  ) {
+    const o = await original.call(this, oid, budget);
+    if (o.type === "blob") {
+      held += o.data.length;
+      most = Math.max(most, held);
+    }
+    return o;
+  });
+  return {
+    answered: (n: number) => {
+      held -= n;
+    },
+    most: () => most,
+    restore: () => spy.mockRestore(),
+  };
+};
+
 /** A GitHub that makes each blob it is sent, answering its id (or `answer`'s), after `ms`. */
-const fake = (o: { ms?: number; answer?: (id: string) => string } = {}) => {
+const fake = (
+  o: { ms?: number; answer?: (id: string) => string; held?: ReturnType<typeof holding> } = {},
+) => {
   const sent: Array<string> = [];
   let now = 0;
   let most = 0;
@@ -48,6 +79,7 @@ const fake = (o: { ms?: number; answer?: (id: string) => string } = {}) => {
       await new Promise((done) => setTimeout(done, o.ms ?? 1));
       now -= 1;
       bytes -= content.length;
+      o.held?.answered(content.length);
       return o.answer?.(id) ?? id;
     },
   };
@@ -152,22 +184,42 @@ describe("in flight", () => {
 
   it("are at most so many uploads", async () => {
     const ids = Array.from({ length: 12 }, (_, i) => blob(`blob ${i}`));
-    const gh = fake({ ms: 5 });
-    await Upload.upload(repo, gh.remote, ids, { uploads: 3, bytes: 1 << 20 });
-    expect(gh.sent.sort()).toEqual([...ids].sort());
-    expect(gh.most()).toBe(3);
+    const held = holding();
+    try {
+      const gh = fake({ ms: 5, held });
+      await Upload.upload(repo, gh.remote, ids, { uploads: 3, bytes: 1 << 20 });
+      expect(gh.sent.sort()).toEqual([...ids].sort());
+      expect(gh.most()).toBe(3);
+      // Held from their read: no more than three blobs' bytes at once.
+      expect(held.most()).toBeLessThanOrEqual(3 * "blob 10".length);
+    } finally {
+      held.restore();
+    }
   });
 
-  it("are at most so many bytes, a blob larger than them going alone", async () => {
+  it("are at most so many bytes held, a blob larger than them going alone", async () => {
     const ids = Array.from({ length: 6 }, (_, i) => blob(`${i}`.repeat(1000)));
-    const gh = fake({ ms: 5 });
-    await Upload.upload(repo, gh.remote, ids, { uploads: 8, bytes: 2500 });
-    expect(gh.most()).toBe(2);
-    expect(gh.mostBytes()).toBeLessThanOrEqual(2500);
+    const held = holding();
+    try {
+      const gh = fake({ ms: 5, held });
+      await Upload.upload(repo, gh.remote, ids, { uploads: 8, bytes: 2500 });
+      expect(gh.most()).toBe(2);
+      expect(gh.mostBytes()).toBeLessThanOrEqual(2500);
+      expect(held.most()).toBeLessThanOrEqual(2500);
+    } finally {
+      held.restore();
+    }
     const big = blob("x".repeat(4000));
-    const alone = fake({ ms: 5 });
-    await Upload.upload(repo, alone.remote, [big, ...ids.slice(0, 2)], { uploads: 8, bytes: 2500 });
-    expect(alone.sent).toHaveLength(3);
-    expect(alone.mostBytes()).toBe(4000);
+    const alone = holding();
+    try {
+      const gh = fake({ ms: 5, held: alone });
+      await Upload.upload(repo, gh.remote, [big, ...ids.slice(0, 2)], { uploads: 8, bytes: 2500 });
+      expect(gh.sent).toHaveLength(3);
+      expect(gh.mostBytes()).toBe(4000);
+      // The large one held alone: nothing else read while it was.
+      expect(alone.most()).toBe(4000);
+    } finally {
+      alone.restore();
+    }
   });
 });

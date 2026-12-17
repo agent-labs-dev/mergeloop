@@ -16,7 +16,7 @@ import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable } from "@mergeloop/auth";
-import { type Lane, RepoName, Steps, Str } from "@mergeloop/core";
+import { type Lane, type PrNumber, RepoName, Steps, Str } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
 import {
   type DeveloperStats,
@@ -35,6 +35,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { authError, internal } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
+import type { QueueRead } from "./pullStatus.ts";
 
 type HistoryQuery = {
   readonly days: number;
@@ -55,14 +56,21 @@ export class QueueLanesFailed extends Data.TaggedError("QueueLanesFailed")<{
   readonly cause: unknown;
 }> {}
 
-/** Each repository's lanes, as its object shows them (`laneViews.ts` `repoLanes`). */
+/** What each repository's object shows of its queue. */
 export class QueueLanes extends Context.Service<
   QueueLanes,
   {
+    /** Its lanes, as the queue's route shows them (`laneViews.ts` `repoLanes`). */
     readonly ofRepo: (
       repoId: number,
       repo: RepoName,
     ) => Effect.Effect<ReadonlyArray<Views.LaneView>, QueueLanesFailed>;
+    /** Its lanes and the last exits of `prs`, from one transaction (`pullStatus.ts` `queueRead`). */
+    readonly read: (
+      repoId: number,
+      repo: RepoName,
+      prs: ReadonlyArray<PrNumber>,
+    ) => Effect.Effect<QueueRead, QueueLanesFailed>;
   }
 >()("@mergeloop/handlers/QueueLanes") {}
 

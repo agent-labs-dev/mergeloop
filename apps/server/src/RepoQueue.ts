@@ -2,7 +2,13 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
-import { appKeyOf, InstanceDefaults, repoLanes } from "@mergeloop/handlers";
+import {
+  appKeyOf,
+  InstanceDefaults,
+  type QueueRead,
+  queueRead,
+  repoLanes,
+} from "@mergeloop/handlers";
 import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
@@ -465,6 +471,24 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                     const lanes = yield* repoLanes(name);
                     const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
                     return lanesSaying(repo, lanes, failing);
+                  }),
+                ),
+              ),
+          }),
+        /**
+         * Its lanes, as `lanes` answers them, and the last exits of `prs`, from one transaction:
+         * what a PR's status reads (`queueRead`).
+         */
+        read: (repo: string, prs: ReadonlyArray<number>) =>
+          Option.match(RepoName.parse(repo), {
+            onNone: () => Effect.succeed<QueueRead>({ lanes: [], exits: [] }),
+            onSome: (name) =>
+              provideStore(
+                store.transaction(
+                  Effect.gen(function* () {
+                    const read = yield* queueRead(name, prs);
+                    const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
+                    return { ...read, lanes: lanesSaying(repo, read.lanes, failing) };
                   }),
                 ),
               ),

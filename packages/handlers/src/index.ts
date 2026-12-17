@@ -270,6 +270,14 @@ export {
   StoredLogin,
 } from "./Providers.ts";
 export {
+  gateLive,
+  type LastExit,
+  PullStatus,
+  PullStatusFailed,
+  type QueueRead,
+  queueRead,
+} from "./pullStatus.ts";
+export {
   HISTORY_PAGE,
   LANES_AT_ONCE,
   llmStats,

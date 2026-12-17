@@ -50,7 +50,8 @@ describe("RepoQueues", () => {
     await Effect.runPromise(queues.deliver(42, message));
     await Effect.runPromise(queues.door(42));
     await Effect.runPromise(queues.lanes(42, Option.getOrThrow(RepoName.parse("o/r"))));
-    expect(names).toEqual(["repo:42", "repo:42", "repo:42", "repo:42", "repo:42"]);
+    await Effect.runPromise(queues.read(42, Option.getOrThrow(RepoName.parse("o/r")), [1]));
+    expect(names).toEqual(["repo:42", "repo:42", "repo:42", "repo:42", "repo:42", "repo:42"]);
     await Effect.runPromise(queues.probe);
     expect(names.at(-1)).toBe(PROBE_OBJECT);
   });
@@ -126,6 +127,40 @@ describe("the queue route's lanes", () => {
   it("fails, saying which, when the object does not answer", async () => {
     const exit = await lanesOver(RepoQueues.layerUnavailable);
     expect(Exit.isFailure(exit)).toBe(true);
+    expect(JSON.stringify(exit)).toContain("QueueLanesFailed");
+    expect(JSON.stringify(exit)).toContain('"repoId":42');
+  });
+});
+
+describe("a PR's status, read of its repository's object", () => {
+  const OR = Option.getOrThrow(RepoName.parse("o/r"));
+  const readOver = (queues: Layer.Layer<RepoQueues>) =>
+    Effect.runPromiseExit(
+      Effect.flatMap(QueueLanes, (l) => l.read(42, OR, [4, 5])).pipe(
+        Effect.provide(RepoQueues.lanes.pipe(Layer.provide(queues))),
+      ),
+    );
+
+  it("asks the object by its id, under the name asked by, for the PRs asked", async () => {
+    const asked: Array<string> = [];
+    const answer = { lanes: [], exits: [{ pr: 4, outcome: "merged", detail: "abc", at: "t" }] };
+    const queues = Layer.succeed(
+      RepoQueues,
+      RepoQueues.of({
+        ...Effect.runSync(Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.layerMemory))),
+        read: (repoId, repo, prs) =>
+          Effect.sync(() => {
+            asked.push(`${repoId} ${repo.toString()} ${prs.join(",")}`);
+            return answer;
+          }),
+      }),
+    );
+    expect(await readOver(queues)).toEqual(Exit.succeed(answer));
+    expect(asked).toEqual(["42 o/r 4,5"]);
+  });
+
+  it("fails, saying which, when the object does not answer", async () => {
+    const exit = await readOver(RepoQueues.layerUnavailable);
     expect(JSON.stringify(exit)).toContain("QueueLanesFailed");
     expect(JSON.stringify(exit)).toContain('"repoId":42');
   });

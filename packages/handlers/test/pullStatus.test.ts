@@ -1,0 +1,452 @@
+// The read every route takes a PR's status from (`PullStatus`), against what the Rust's
+// `statuses` and `RepoStatusView::read` answer (`crates/web/src/v1.rs`), over the world's stores:
+// the cases of the Rust's `v1_*` tests in `lib.rs`, read here without a route.
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, it } from "@effect/vitest";
+import { QueueBilling } from "@mergeloop/billing";
+import { Hold, Lane, RepoName } from "@mergeloop/core";
+import * as Store from "@mergeloop/store";
+import { apiKeySecret, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import { Workspaces } from "@mergeloop/workspace";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { expect } from "vitest";
+import { laneView } from "../src/laneViews.ts";
+import {
+  missingKeyMessage,
+  PullStatus,
+  pullStates,
+  type QueueRead,
+  queueOf,
+  queueRead,
+  repoStatus,
+} from "../src/pullStatus.ts";
+import { QueueLanes } from "../src/queue.ts";
+import { Stripe } from "../src/Stripe.ts";
+import { known, REPOS } from "./seed.ts";
+import { app, PUBLIC_URL } from "./support.ts";
+
+const repo = Option.getOrThrow(RepoName.parse("o/r"));
+const ID = REPOS.readable.repoId;
+const decodeEntry = Schema.decodeUnknownSync(Lane.Entry);
+
+/** A lane entry of `number`, as the Rust test's `entry` makes it: priority for #5. */
+const entry = (number: number, state: Lane.EntryState, layers: Array<number> = []): Lane.Entry => ({
+  ...decodeEntry({ number, priority: number === 5, state: "Waiting", layers }),
+  state,
+});
+
+/** The Rust test's lane, as the queue's route shows it: #6 and #7 a stack held for #6's draft. */
+const lane: Lane.Lane = {
+  ...Lane.emptyLane,
+  entries: [
+    entry(7, { kind: "held", hold: { kind: "layer", number: 6, hold: { kind: "draft" } } }, [6, 7]),
+    entry(5, { kind: "waiting" }),
+    entry(4, { kind: "active" }),
+  ],
+  batchPr: Option.some(99),
+};
+
+const shown = Effect.runSync(
+  laneView("o/r", "main", lane, {
+    kinds: () => Effect.succeed([]),
+    review: () => Option.none(),
+  }),
+);
+
+/** The object's answer: the lane, and exits of #8 merged, #9 ejected, and #5 ejected before. */
+const read: QueueRead = {
+  lanes: [shown],
+  exits: [
+    { pr: 8, outcome: "merged", detail: "abc", at: "2026-12-01T00:00:00.000Z" },
+    { pr: 9, outcome: "ejected", detail: "checks failed", at: "2026-12-01T00:01:00.000Z" },
+    { pr: 5, outcome: "ejected", detail: "old", at: "2026-12-01T00:02:00.000Z" },
+  ],
+};
+
+type World = ReturnType<typeof app>;
+
+/** The read, over `a`'s stores, objects and billing. */
+const statusIn =
+  (a: World) =>
+  (numbers: ReadonlyArray<number>, installation = Option.some(1), name = repo) =>
+    Effect.flatMap(PullStatus, (s) => s.of(name, installation, numbers)).pipe(
+      Effect.provide(a.pullStatus),
+    );
+
+const setUp = (
+  ...steps: ReadonlyArray<(w: Workspaces["Service"]) => Effect.Effect<unknown, unknown>>
+) => Effect.flatMap(Workspaces, (w) => Effect.forEach(steps, (step) => step(w)));
+
+const named = { repoId: ID, name: repo };
+
+describe("crates/web/src/v1.rs statuses", () => {
+  it.effect(
+    "says where each PR is: its place, its stack, its hold, how it last left (v1_says_where_each_pr_is)",
+    () => {
+      const a = app({ queueRead: () => read });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          yield* known(1, ID, "o/r");
+          const [six] = yield* statusOf([6]);
+          expect(six).toEqual({
+            repo: "o/r",
+            number: 6,
+            url: `${PUBLIC_URL}/o/r/pull/6`,
+            mergeloop: {
+              state: "on",
+              installed: true,
+              has_config: true,
+              override: null,
+              config_error: null,
+              hold: null,
+              missing_key: null,
+            },
+            queue: {
+              trunk: "main",
+              state: "held",
+              stage: null,
+              hold: { reason: "draft", layer: 6, message: "#6 is not ready: the PR is a draft" },
+              priority: false,
+              position: 3,
+              stack: { id: 7, layers: [6, 7] },
+              batch_pr: null,
+            },
+            merged: null,
+            ejected: null,
+          });
+          const pulls = yield* statusOf([4, 5, 8, 9, 10]);
+          expect(pulls.map((p) => p.number)).toEqual([4, 5, 8, 9, 10]);
+          const [four, five, eight, nine, ten] = pulls;
+          expect(four?.queue).toMatchObject({ state: "running", position: 1, batch_pr: 99 });
+          expect(five?.queue).toMatchObject({ state: "waiting", priority: true, batch_pr: null });
+          // Ejected once, and queued again: the ejection is over.
+          expect(five?.ejected).toBeNull();
+          expect([eight?.queue, eight?.merged]).toEqual([
+            null,
+            { at: "2026-12-01T00:00:00.000Z", sha: "abc" },
+          ]);
+          expect([nine?.ejected?.reason, nine?.merged]).toEqual(["checks failed", null]);
+          // Never queued.
+          expect([ten?.queue, ten?.merged, ten?.ejected]).toEqual([null, null, null]);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "reads the repo's object once, by the PRs asked, and never for a repo it does not know",
+    () => {
+      const asked: Array<ReadonlyArray<number>> = [];
+      const a = app({
+        queueRead: (_id, prs) => {
+          asked.push(prs);
+          return read;
+        },
+      });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          yield* statusOf([1]);
+          expect(asked).toEqual([]);
+          yield* known(1, ID, "o/r");
+          yield* statusOf([4, 5]);
+          expect(asked).toEqual([[4, 5]]);
+          expect(a.lanes).toEqual([ID]);
+        }),
+      );
+    },
+  );
+
+  it.effect("finds the repo by its name ignoring ASCII case, and answers by the name asked", () => {
+    const a = app({ queueRead: () => read });
+    const statusOf = statusIn(a);
+    return a.run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/r");
+        const upper = Option.getOrThrow(RepoName.parse("O/R"));
+        const [four] = yield* statusOf([4], Option.some(1), upper);
+        expect([four?.repo, four?.url, four?.queue?.state]).toEqual([
+          "O/R",
+          `${PUBLIC_URL}/O/R/pull/4`,
+          "running",
+        ]);
+      }),
+    );
+  });
+
+  it.effect("fails, never answers nothing, when the repo's object cannot be read", () => {
+    const a = app({ lanesDown: [ID] });
+    const statusOf = statusIn(a);
+    return a.run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/r");
+        const failed = yield* Effect.flip(statusOf([4]));
+        expect(failed).toMatchObject({ _tag: "PullStatusFailed", what: "the repo's queue" });
+      }),
+    );
+  });
+});
+
+describe("crates/web/src/v1.rs RepoStatusView::read", () => {
+  it.effect("says whether a repo uses MergeLoop (v1_says_whether_a_repo_uses_mergeloop)", () => {
+    const a = app();
+    const statusOf = statusIn(a);
+    return a.run(
+      Effect.gen(function* () {
+        const mergeloop = Effect.map(statusOf([1]), ([p]) => p?.mergeloop);
+        const off = yield* Effect.map(statusOf([1], Option.none()), ([p]) => p?.mergeloop);
+        expect([off?.state, off?.installed, off?.has_config]).toEqual(["off", false, false]);
+        // Installed, without a config file.
+        yield* setUp((w) => w.setHasConfig(1, named, false, 0));
+        const noFile = yield* mergeloop;
+        expect([noFile?.state, noFile?.installed, noFile?.has_config]).toEqual([
+          "off",
+          true,
+          false,
+        ]);
+        yield* setUp((w) => w.setEnabled(1, named, Option.some(true), 0));
+        const forced = yield* mergeloop;
+        expect([forced?.state, forced?.override]).toEqual(["on", "on"]);
+        yield* setUp((w) => w.setConfigError(1, ID, Option.some("bad yaml")));
+        const paused = yield* mergeloop;
+        expect([paused?.state, paused?.config_error]).toEqual(["paused", "bad yaml"]);
+        yield* setUp((w) => w.setEnabled(1, named, Option.some(false), 0));
+        const turnedOff = yield* mergeloop;
+        expect([turnedOff?.state, turnedOff?.override]).toEqual(["off", "off"]);
+      }),
+    );
+  });
+
+  it.effect(
+    "says what holds or stops a PR before it is queued (v1_says_what_holds_or_stops_a_pr_before_it_is_queued)",
+    () => {
+      const a = app();
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          const mergeloop = Effect.map(statusOf([1]), ([p]) => p?.mergeloop);
+          yield* known(1, ID, "o/r");
+          // Before the queue first read the repo, nothing is known to hold it.
+          const unread = yield* mergeloop;
+          expect([unread?.hold, unread?.missing_key]).toEqual([null, null]);
+          const agent = [
+            { task: "rebase", provider: "anthropic" },
+            { task: "fix", provider: "anthropic" },
+            { task: "review", provider: "openai" },
+          ] as const;
+          yield* setUp((w) => w.setRepoRead(1, ID, true, agent));
+          const priv = yield* mergeloop;
+          expect(priv?.state).toBe("on");
+          expect(priv?.hold).toEqual({
+            reason: "no_subscription",
+            layer: null,
+            message: "private repos need a MergeLoop subscription",
+          });
+          expect(priv?.missing_key).toEqual({
+            tasks: [
+              { task: "rebase", provider: "anthropic" },
+              { task: "fix", provider: "anthropic" },
+              { task: "review", provider: "openai" },
+            ],
+            message: `the workspace has no Anthropic API key for the agent to resolve a rebase's conflicts or fix failed checks, and no OpenAI API key or ChatGPT login for the agent to review PRs: add one in the dashboard's settings, ${PUBLIC_URL}/o/settings`,
+            settings_url: `${PUBLIC_URL}/o/settings`,
+          });
+          // A key for Anthropic, and a ChatGPT plan for OpenAI's models.
+          const vault = yield* Vault;
+          const scope = Scope.installation(1);
+          yield* vault.set(scope, apiKeySecret("anthropic"), "sk-ant");
+          const reviewOnly = yield* mergeloop;
+          expect(reviewOnly?.missing_key?.tasks).toEqual([{ task: "review", provider: "openai" }]);
+          yield* vault.set(scope, CHATGPT_LOGIN, "{}");
+          expect((yield* mergeloop)?.missing_key).toBeNull();
+          // A public repo, under the fair-use limit, needs no subscription.
+          yield* setUp((w) => w.setRepoRead(1, ID, false, agent));
+          expect((yield* mergeloop)?.hold).toBeNull();
+          // Nor does anything hold a PR where the queue is off.
+          yield* setUp(
+            (w) => w.setRepoRead(1, ID, true, agent),
+            (w) => w.setEnabled(1, named, Option.some(false), 0),
+          );
+          expect((yield* mergeloop)?.hold).toBeNull();
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "holds nothing for a subscription without billing (v1_holds_nothing_for_a_subscription_without_billing)",
+    () => {
+      const a = app({ stripe: Stripe.off });
+      const statusOf = statusIn(a);
+      return a.run(
+        Effect.gen(function* () {
+          yield* known(1, ID, "o/r");
+          yield* setUp((w) =>
+            w.setRepoRead(1, ID, true, [{ task: "rebase", provider: "anthropic" }]),
+          );
+          const [p] = yield* statusOf([1]);
+          // Self-hosted, a private repo queues; the workspace still needs its own key.
+          expect(p?.mergeloop.hold).toBeNull();
+          expect(p?.mergeloop.missing_key?.tasks[0]?.task).toBe("rebase");
+        }),
+      );
+    },
+  );
+});
+
+describe("the read's parts", () => {
+  it.effect("asks billing's gate only of a repo the queue has read, as private or not", () => {
+    const gated: Array<boolean> = [];
+    const status = PullStatus.layer({ publicUrl: PUBLIC_URL }).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(
+            QueueBilling,
+            QueueBilling.of({
+              gate: (_id, _account, isPrivate) =>
+                Effect.sync(() => {
+                  gated.push(isPrivate);
+                  return Option.some({ reason: { kind: "fair_use_limit" }, comment: "" });
+                }),
+              queued: () => Effect.void,
+              jobStarted: () => Effect.void,
+              jobEnded: () => Effect.void,
+            }),
+          ),
+          Layer.succeed(QueueLanes, {
+            ofRepo: () => Effect.succeed([]),
+            read: () => Effect.succeed({ lanes: [], exits: [] }),
+          }),
+        ),
+      ),
+    );
+    const hold = Effect.map(
+      Effect.flatMap(PullStatus, (s) => s.of(repo, Option.some(1), [1])),
+      ([p]) => p?.mergeloop.hold?.reason ?? null,
+    ).pipe(Effect.provide(status));
+    return app().run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/r");
+        expect(yield* hold).toBeNull();
+        yield* setUp((w) => w.setRepoRead(1, ID, false, []));
+        expect(yield* hold).toBe("fair_use_limit");
+        expect(gated).toEqual([false]);
+      }),
+    );
+  });
+
+  it("tells a merge outside the queue as merged, and any other exit as neither", () => {
+    const states = pullStates(
+      repo,
+      "https://m.test/",
+      repoStatus(false, Option.none()),
+      {
+        lanes: [],
+        exits: [
+          { pr: 1, outcome: "merged-outside", detail: "def", at: "t1" },
+          { pr: 2, outcome: "dequeued", detail: "removed", at: "t2" },
+          { pr: 3, outcome: "cancelled", detail: "closed", at: "t3" },
+        ],
+      },
+      [1, 2, 3],
+    );
+    expect(states.map((p) => [p.merged, p.ejected])).toEqual([
+      [{ at: "t1", sha: "def" }, null],
+      [null, null],
+      [null, null],
+    ]);
+    // The dashboard's address, however it was given.
+    expect(states[0]?.url).toBe("https://m.test/o/r/pull/1");
+  });
+
+  it("a_layer_holds_its_stack_for_its_own_reason", () => {
+    const hold: Hold.Hold = { kind: "layer", number: 4, hold: { kind: "changes_requested" } };
+    const view = Effect.runSync(
+      laneView(
+        "o/r",
+        "main",
+        { ...lane, entries: [entry(7, { kind: "held", hold }, [4, 7])] },
+        {
+          kinds: () => Effect.succeed([]),
+          review: () => Option.none(),
+        },
+      ),
+    );
+    expect(queueOf([view], 4)?.hold).toEqual({
+      reason: "changes_requested",
+      layer: 4,
+      message: Hold.display(hold),
+    });
+  });
+
+  it("a repo of a suspended installation is off (unlike the Rust, which read it as on)", () => {
+    const state = {
+      repoId: ID,
+      repo,
+      installationId: 1,
+      enabled: Option.some(true),
+      hasConfig: true,
+      configError: Option.none(),
+      private: Option.none(),
+      agent: [],
+      suspended: true,
+    };
+    expect(repoStatus(true, Option.some(state)).state).toBe("off");
+    expect(repoStatus(true, Option.some({ ...state, suspended: false })).state).toBe("on");
+    expect(repoStatus(false, Option.some({ ...state, suspended: false })).state).toBe("off");
+  });
+
+  it("names each provider once, its tasks in their order", () => {
+    expect(
+      missingKeyMessage(
+        [
+          { task: "review", provider: "openrouter" },
+          { task: "rebase", provider: "anthropic" },
+          { task: "fix", provider: "openrouter" },
+        ],
+        "u",
+      ),
+    ).toBe(
+      "the workspace has no OpenRouter API key for the agent to review PRs or fix failed checks, and no Anthropic API key for the agent to resolve a rebase's conflicts: add one in the dashboard's settings, u",
+    );
+  });
+});
+
+describe("the repository object's side of the read", () => {
+  const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
+
+  it.effect(
+    "is its lanes as the queue's route shows them, and the last exit of each PR asked",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.RepoStore;
+        yield* store.saveLane("main", lane);
+        const summary = Lane.emptyPrSummary;
+        yield* store.recordExit("main", 8, "merged", "abc", Option.none(), summary, 1_000);
+        yield* store.recordExit("main", 9, "ejected", "first", Option.none(), summary, 2_000);
+        yield* store.recordExit(
+          "main",
+          9,
+          "ejected",
+          "checks failed",
+          Option.none(),
+          summary,
+          3_000,
+        );
+        yield* store.recordExit("main", 11, "merged", "not asked", Option.none(), summary, 4_000);
+        const got = yield* queueRead(repo, [8, 9, 10]);
+        expect(got.lanes).toEqual([shown]);
+        expect(
+          [...got.exits].sort((a, b) => a.pr - b.pr).map((e) => [e.pr, e.outcome, e.detail]),
+        ).toEqual([
+          [8, "merged", "abc"],
+          [9, "ejected", "checks failed"],
+        ]);
+        expect(Object.keys(got.exits[0] ?? {}).sort()).toEqual(["at", "detail", "outcome", "pr"]);
+      }).pipe(Effect.provide(stores)),
+  );
+});

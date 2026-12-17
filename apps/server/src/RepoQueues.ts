@@ -1,7 +1,7 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { Views } from "@mergeloop/api/routes";
 import type { RepoName } from "@mergeloop/core";
-import { QueueLanes, QueueLanesFailed } from "@mergeloop/handlers";
+import { QueueLanes, QueueLanesFailed, type QueueRead } from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import type { DoorMessageEncoded } from "@mergeloop/webhooks";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
@@ -105,6 +105,12 @@ export class RepoQueues extends Context.Service<
       repoId: number,
       repo: RepoName,
     ) => Effect.Effect<ReadonlyArray<Views.LaneView>, QueueUnavailable>;
+    /** Its lanes and the last exits of `prs`, from one transaction (`queueRead`). */
+    readonly read: (
+      repoId: number,
+      repo: RepoName,
+      prs: ReadonlyArray<number>,
+    ) => Effect.Effect<QueueRead, QueueUnavailable>;
     /**
      * Starts the repository's queue, the switch on, if it has no alarm yet, its first alarm
      * `delayMs` on (`RepoQueue.start`).
@@ -130,6 +136,8 @@ export class RepoQueues extends Context.Service<
         door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
         lanes: (repoId, repo) =>
           onRepo(repoId)((name) => queues.getByName(name).lanes(repo.toString())),
+        read: (repoId, repo, prs) =>
+          onRepo(repoId)((name) => queues.getByName(name).read(repo.toString(), prs)),
         dev: (repoId) => {
           const on = onRepo(repoId);
           return {
@@ -188,8 +196,9 @@ export class RepoQueues extends Context.Service<
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
       door: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
-      // No object, so no lane.
+      // No object, so no lane, and no exit.
       lanes: () => Effect.succeed([]),
+      read: () => Effect.succeed({ lanes: [], exits: [] }),
       dev: noDev,
       start: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
@@ -212,6 +221,7 @@ export class RepoQueues extends Context.Service<
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       lanes: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      read: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       dev: noDev,
       start: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       startCursor: Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),
@@ -227,6 +237,11 @@ export class RepoQueues extends Context.Service<
         ofRepo: (repoId, repo) =>
           Effect.mapError(
             queues.lanes(repoId, repo),
+            (cause) => new QueueLanesFailed({ repoId, cause }),
+          ),
+        read: (repoId, repo, prs) =>
+          Effect.mapError(
+            queues.read(repoId, repo, prs),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
       }),

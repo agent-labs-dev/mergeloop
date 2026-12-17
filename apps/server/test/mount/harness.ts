@@ -6,7 +6,7 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import type { WebhooksHandlers } from "@mergeloop/api/handlers";
 import { rereads } from "@mergeloop/discovery";
-import { type BillingServices, fixedAt, Limiter, repoLanes } from "@mergeloop/handlers";
+import { type BillingServices, fixedAt, Limiter, queueRead, repoLanes } from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import {
@@ -262,6 +262,12 @@ export const makeWorld = async (options: Options = {}) => {
         return obj === undefined
           ? Effect.succeed([])
           : repoLanes(repo).pipe(Effect.provide(obj.context), Effect.orDie);
+      },
+      read: (repoId, repo, prs) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed({ lanes: [], exits: [] })
+          : queueRead(repo, prs).pipe(Effect.provide(obj.context), Effect.orDie);
       },
     }),
   );

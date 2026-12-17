@@ -6,7 +6,7 @@
 // with `Unfinished` for a program that reported anything but done), and what the job's program
 // reported, its `result.json` as the protocol has it. Until the runner's lands, the types are
 // written here in its shape; then they become imports of it.
-import type { JobResult } from "@mergeloop/protocol";
+import type { JobResult, ReviewOutput } from "@mergeloop/protocol";
 import type { Job, Runner } from "@mergeloop/sandbox";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -40,6 +40,10 @@ export interface Delivered {
    * allows. None when no program reported: a clean rebase, an attempt that never ran.
    */
   readonly ran: JobResult | null;
+  /** A done review's findings, as checked at done; else none. The runner's always says. */
+  readonly review?: ReviewOutput | null;
+  /** A done question's answer, as checked at done; else none. The runner's always says. */
+  readonly answer?: string | null;
   /**
    * The proxy's meter, a `Metered.Summary` of `@mergeloop/core`, which the requester writes to
    * history as it is and reads nothing of. Absent until the runner carries it.

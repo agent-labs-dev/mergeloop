@@ -4,9 +4,9 @@
 //
 // A grant comes only from custody: a token is injected only as the run's custody record says, for
 // the run the platform bound to the container's intercept, and only while that run is the record's
-// live run. Once its run has reported or its phase has left, a run is answered as its windows ended
-// would answer: no token, whatever its windows were. A run with no custody (no container of it
-// should be running) is refused.
+// live run: before its report, within its deadlines, at the transaction's own clock. Nothing passes
+// for a run that is not live, with a token or without, and its call changes nothing: no budget of
+// the attempt's is read or written for it. A run with no custody is refused the same.
 //
 // The budgets are the attempt's, kept in one row beside the record, purged with it: external
 // requests (`EXTERNAL_REQUESTS`), response bytes (`RESPONSE_BYTES`), and denials (`DENIED_REQUESTS`).
@@ -54,11 +54,10 @@ export const grant = (
   now: number,
 ): { readonly ledger: C.Ledger; readonly spent: Spent; readonly grant: Custody.Grant } => {
   const k = ledger.runs.find((r) => r.attempt === of.attempt && r.run === of.run);
-  if (k === undefined) return { ledger, spent, grant: { _tag: "Refused" } };
-  // A run no longer live is answered as its windows ended: no token, whatever they were.
-  const state = live ? k.state : Custody.step(k.state, { _tag: "End" }).state;
+  // A run with no custody, or no longer live, is refused everything, and changes nothing.
+  if (k === undefined || !live) return { ledger, spent, grant: { _tag: "Refused" } };
   const over = external && spent.requests >= Budgets.EXTERNAL_REQUESTS;
-  const stepped = Custody.step(state, { _tag: "Request", decision, now, spent: over });
+  const stepped = Custody.step(k.state, { _tag: "Request", decision, now, spent: over });
   const goes =
     external &&
     decision._tag === "Allow" &&
@@ -79,6 +78,10 @@ export const lease = (
   spent: Spent,
   bytes: number,
 ): { readonly spent: Spent; readonly ok: boolean } =>
+  // A whole number of bytes, from one to a lease's size: nothing else is a lease.
+  !Number.isSafeInteger(bytes) ||
+  bytes < 1 ||
+  bytes > Budgets.RESPONSE_LEASE ||
   spent.bytes + bytes > Budgets.RESPONSE_BYTES
     ? { spent, ok: false }
     : { spent: { ...spent, bytes: spent.bytes + bytes }, ok: true };

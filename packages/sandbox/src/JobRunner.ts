@@ -310,7 +310,7 @@ const revokeOwed = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage, c
     for (let round = 0; round < REVOKE_ROUNDS; round++) {
       const owed = yield* commit((now) =>
         Effect.gen(function* () {
-          const l = C.ended(yield* ledgerOf(storage), C.live(yield* storage.job), now);
+          const l = C.ended(yield* ledgerOf(storage), C.live(yield* storage.job, now), now);
           const owed = C.owed(l, now);
           // While it owes, this command reads the ledger again; once it finds none, a token owed
           // after owes another (`keep`).
@@ -346,7 +346,7 @@ const keep = (storage: Storage, now: number) =>
     const l = yield* storage.custody;
     if (l === undefined || l.owing) return;
     const job = yield* storage.job;
-    if (!C.owes(l, C.live(job), now)) return;
+    if (!C.owes(l, C.live(job, now), now)) return;
     yield* storage.owe([{ _tag: "Revoke", attempt: job?.attempt ?? 0 }], now);
     yield* storage.putCustody({ ...l, owing: true });
   });
@@ -639,7 +639,7 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
               ledger,
               spent,
               caller,
-              C.isLive(job, caller),
+              C.isLive(job, caller, now),
               decision,
               external,
               now,
@@ -649,19 +649,27 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
             return g.grant;
           }),
         ),
-      /** A lease of `bytes` of the attempt's response bytes: false once its budget is spent. */
+      /**
+       * A lease of `bytes` of the attempt's response bytes: false once its budget is spent, and for
+       * a caller that is not the live run, which changes nothing.
+       */
       responseBytes: (caller: Mailbox.Caller, bytes: number) =>
-        object.transact(() =>
+        object.transact((_step, now) =>
           Effect.gen(function* () {
+            if (!C.isLive(yield* storage.job, caller, now)) return false;
             const l = G.lease(G.spentOf(yield* storage.budget, caller.attempt), bytes);
             if (l.ok) yield* storage.putBudget(l.spent);
             return l.ok;
           }),
         ),
-      /** A denial of the attempt's recorded: false once its budget of denials is spent. */
+      /**
+       * A denial of the attempt's recorded: false once its budget of denials is spent, and for a
+       * caller that is not the live run, which changes nothing.
+       */
       denied: (caller: Mailbox.Caller, denial: Gate.Denial) =>
-        object.transact(() =>
+        object.transact((_step, now) =>
           Effect.gen(function* () {
+            if (!C.isLive(yield* storage.job, caller, now)) return false;
             const d = G.denied(G.spentOf(yield* storage.budget, caller.attempt), denial);
             if (d.ok) yield* storage.putBudget(d.spent);
             return d.ok;

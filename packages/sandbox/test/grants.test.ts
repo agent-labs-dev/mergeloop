@@ -4,10 +4,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Budgets, Gate } from "@mergeloop/gate";
 import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
 import * as C from "../src/custody.ts";
 import * as G from "../src/grants.ts";
 import * as JR from "../src/JobRunner.ts";
-import type * as R from "../src/runner.ts";
+import * as R from "../src/runner.ts";
 import { harness } from "./support/custodyHarness.ts";
 import { requestOf } from "./support/request.ts";
 
@@ -28,6 +29,12 @@ const fetchOf = (job: R.Job) =>
   Gate.decide(propsOn(job, "github.com"), {
     method: "GET",
     url: "https://github.com/o/r.git/info/refs?service=git-upload-pack",
+    headers: [],
+  });
+const npmOf = (job: R.Job) =>
+  Gate.decide(propsOn(job, "registry.npmjs.org"), {
+    method: "GET",
+    url: "https://registry.npmjs.org/effect",
     headers: [],
   });
 const specOf = (job: R.Job) =>
@@ -109,24 +116,82 @@ describe("the budgets", () => {
     }),
   );
 
-  it.effect("give a run no longer live no token, its windows open or not", () =>
+  it.effect("refuse a run no longer live everything, a token or none, and change nothing", () =>
     Effect.gen(function* () {
       const { job } = yield* started;
       const open = G.grant(ledger(job), G.none(1), caller, true, fetchOf(job), true, 0);
       expect(open.grant).toMatchObject({ _tag: "Inject" });
-      const gone = G.grant(ledger(job), G.none(1), caller, false, fetchOf(job), true, 0);
-      expect(gone.grant._tag).not.toBe("Inject");
-      // Live is the record's live run, of the caller's attempt and run.
-      expect(C.isLive(job, caller)).toBe(true);
-      expect(C.isLive(job, { attempt: 1, run: 2 })).toBe(false);
-      expect(C.isLive(job, { attempt: 2, run: 1 })).toBe(false);
+      for (const decision of [fetchOf(job), npmOf(job), specOf(job)]) {
+        const l = ledger(job);
+        const spent = G.none(1);
+        const gone = G.grant(l, spent, caller, false, decision, true, 0);
+        expect(gone).toEqual({ ledger: l, spent, grant: { _tag: "Refused" } });
+      }
+      // Live is the record's live run, of the caller's attempt and run, within its deadlines.
+      expect(C.isLive(job, caller, 0)).toBe(true);
+      expect(C.isLive(job, { attempt: 1, run: 2 }, 0)).toBe(false);
+      expect(C.isLive(job, { attempt: 2, run: 1 }, 0)).toBe(false);
+      expect(C.isLive(job, caller, R.BOOT_MS)).toBe(false);
     }),
   );
 
-  it("lease response bytes while the budget holds them", () => {
+  it.effect("are not reached by a caller that is not the live run, nor past its deadline", () =>
+    Effect.gen(function* () {
+      const { h, runner, job } = yield* started;
+      yield* h.storage.putBudget({ ...G.none(1), requests: 7, bytes: 9, denials: 3 });
+      const before = yield* h.storage.budget;
+      const stale = { attempt: 2, run: 1 };
+      expect(yield* runner.responseBytes(stale, 1)).toBe(false);
+      expect(yield* runner.denied(stale, { host: "x.test", reason: "host", path: "/" })).toBe(
+        false,
+      );
+      expect(yield* runner.grant(stale, npmOf(job), true)).toEqual({ _tag: "Refused" });
+      expect(yield* runner.grant({ attempt: 1, run: 2 }, npmOf(job), true)).toEqual({
+        _tag: "Refused",
+      });
+      expect(yield* h.storage.budget).toEqual(before);
+      // Past the boot deadline, before the alarm has run: no token, nothing counted.
+      yield* TestClock.adjust(R.BOOT_MS);
+      expect(yield* runner.grant(caller, fetchOf(job), true)).toEqual({ _tag: "Refused" });
+      expect(yield* runner.responseBytes(caller, 1)).toBe(false);
+      expect(yield* h.storage.budget).toEqual(before);
+    }),
+  );
+
+  it.effect("store what the grant made of the run's custody: its window's use counted", () =>
+    Effect.gen(function* () {
+      const { h, runner, job } = yield* started;
+      const usesOf = (l: C.Ledger | undefined) =>
+        l?.runs[0]?.state.run.windows.find((w) => w.credential === "read")?.uses;
+      expect(usesOf(yield* h.storage.custody)).toBe(0);
+      yield* runner.grant(caller, fetchOf(job), true);
+      expect(usesOf(yield* h.storage.custody)).toBe(1);
+    }),
+  );
+
+  it.effect("name each run's custody by its attempt and its run", () =>
+    Effect.gen(function* () {
+      const { job } = yield* started;
+      expect(propsOn(job, "github.com").nonce).toBe("1/1");
+      expect(
+        C.propsOf(job, {
+          _tag: "StartContainer",
+          attempt: 3,
+          run: 4,
+          container: "jobbox",
+          inactivityTimeoutMs: 1,
+        }).nonce,
+      ).toBe("3/4");
+    }),
+  );
+
+  it("lease response bytes while the budget holds them, a whole positive lease at a time", () => {
     const at = { ...G.none(1), bytes: Budgets.RESPONSE_BYTES - 10 };
     expect(G.lease(at, 10)).toEqual({ spent: { ...at, bytes: Budgets.RESPONSE_BYTES }, ok: true });
     expect(G.lease(at, 11)).toEqual({ spent: at, ok: false });
+    for (const bytes of [Number.NaN, -1, 0, 1.5, Budgets.RESPONSE_LEASE + 1, Infinity])
+      expect(G.lease(G.none(1), bytes), String(bytes)).toEqual({ spent: G.none(1), ok: false });
+    expect(G.lease(G.none(1), Budgets.RESPONSE_LEASE).ok).toBe(true);
   });
 
   it("record denials, keeping a bounded few, and refuse once spent", () => {

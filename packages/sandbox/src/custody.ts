@@ -55,17 +55,22 @@ export interface Of {
 
 const same = (a: Of, b: Of) => a.attempt === b.attempt && a.run === b.run;
 
-/** The record's live run: its container phase's, before that container reported. */
-export const live = (job: R.Job | undefined): Of | undefined => {
+/**
+ * The record's live run at `now`: its container phase's, before that container reported and within
+ * the phase's deadlines, as the machine judges them at that time.
+ */
+export const live = (job: R.Job | undefined, now: number): Of | undefined => {
   const p = job?.phase;
   if (job === undefined || p === undefined) return undefined;
   if (p._tag !== "Preparing" && p._tag !== "Running" && p._tag !== "Publishing") return undefined;
-  return p.ending === undefined ? { attempt: job.attempt, run: p.run } : undefined;
+  return p.ending === undefined && !R.pastDeadline(job, now)
+    ? { attempt: job.attempt, run: p.run }
+    : undefined;
 };
 
-/** Whether `of` is the record's live run. */
-export const isLive = (job: R.Job | undefined, of: Of): boolean => {
-  const alive = live(job);
+/** Whether `of` is the record's live run at `now`. */
+export const isLive = (job: R.Job | undefined, of: Of, now: number): boolean => {
+  const alive = live(job, now);
   return alive !== undefined && same(alive, of);
 };
 

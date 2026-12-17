@@ -3429,7 +3429,9 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       }
       c.p.spendFork(now.number, Option.none(), 1);
     }
-    const timeout = ms((yield* QueueConfig).jobTimeout);
+    // Never less than the sandbox's own allowance for a job: one the queue gives up on first is
+    // cancelled while it still runs.
+    const timeout = Math.max(ms((yield* QueueConfig).jobTimeout), (yield* Sandbox).waitsMs ?? 0);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
       id,

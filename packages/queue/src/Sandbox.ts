@@ -109,5 +109,11 @@ export class Sandbox extends Context.Service<
      * nothing. A job already done, or never started, is no matter.
      */
     readonly cancel: (id: string) => Effect.Effect<void>;
+    /**
+     * How long, from its record, a job may take to report as this sandbox runs it, in ms: the
+     * queue waits at least as long before it takes the job for lost. None: the queue's own
+     * `jobTimeout` bounds it.
+     */
+    readonly waitsMs?: number;
   }
 >()("@mergeloop/queue/Sandbox") {}

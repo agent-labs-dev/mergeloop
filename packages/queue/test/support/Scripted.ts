@@ -50,6 +50,8 @@ export class Scripted {
   refuse: "notPorted" | "transient" | undefined = undefined;
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
+  /** The sandbox's own allowance for a job, as its seam gives it: none, the queue's bounds it. */
+  waitsMs: number | undefined;
   /** Answers each job at its start, with what the script says, rather than later. */
   atOnce = false;
   /** How many rebases a run makes before it is taken for a loop. */

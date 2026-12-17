@@ -59,6 +59,8 @@ it.effect("theRunRetiresAtItsJobsResultAndTheNextPrStartsAtOnce", () => {
     Effect.gen(function* () {
       const { first, started } = yield* outcome;
       expect(first?.finished_at).toBe(220_000);
+      // It reported first: nothing is asked to stop.
+      expect(run.rebase.cancelled).toEqual([]);
       expect(started, "PR 3 starts as PR 1's run retires").toBe(new Date(220_000).toISOString());
     }),
     run.layer,
@@ -77,6 +79,10 @@ it.effect("theRunRetiringAtItsJobsDeadlineFinishesTheJob", () => {
       // Finished jobs are pruned by then: one left unfinished is not.
       const { first, unfinished } = yield* outcome;
       expect(unfinished.filter((id) => id === first?.id || id.includes("main/1/"))).toEqual([]);
+      // Its sandbox is asked to stop each job the run ended without, once the ending stands.
+      // Each job outlives its deadline: each is asked to stop, PR 1's at its retire.
+      expect(run.rebase.cancelled).toEqual(run.rebase.started);
+      expect(run.rebase.cancelled[0]).toContain("main/1/");
     }),
     run.layer,
   );

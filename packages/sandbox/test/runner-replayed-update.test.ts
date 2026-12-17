@@ -9,7 +9,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task: "rebase",
     agent: true,
     publishMode: "move",
@@ -23,7 +23,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
     number: 5,
     baseRepoId: 42,
     baseFullName: "o/r",
-    headSha: "head0",
+    headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     headRepoId: 42,
     headFullName: "o/r",
     headRef: "feat",
@@ -60,7 +60,12 @@ it("does not report not moved while a replayed update still has an unanswered ex
   const read = reads.find((c) => c._tag === "ReadBranch");
   if (read === undefined) throw new Error("no branch read");
   const retry = feed(
-    { _tag: "BranchRead", attempt: 1, read: read.read, sha: "head0" },
+    {
+      _tag: "BranchRead",
+      attempt: 1,
+      read: read.read,
+      sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+    },
     R.MOVE_MS - 1,
   ).find((c) => c._tag === "UpdateBranch");
   if (retry === undefined) throw new Error("no update retry");
@@ -68,7 +73,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
 
   // An eviction replays a command that was sent but not struck from the outbox.
   // Both executions pass the same current() guard and carry the same update number.
-  let branch = "head0";
+  let branch = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
   const pending: Array<typeof retry> = [];
   // As the shell sends it: in the transaction that finds it current, it records the send.
   const send = () => {

@@ -22,7 +22,7 @@ export const requestOf = (task: J.Task = "review", more: Partial<J.Request> = {}
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     agent: true,
     publishMode: "move",
     trunk: "main",

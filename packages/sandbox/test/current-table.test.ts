@@ -23,7 +23,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -88,7 +88,12 @@ const walk = (seed: number): Array<Sent> => {
       { _tag: "RunsDestroyed", ...id },
       { _tag: "UpdateSent", attempt: j.attempt, update: p.updates ?? 0 },
       { _tag: "BranchUpdateFailed", attempt: j.attempt, update: p.updates ?? 0 },
-      { _tag: "BranchRead", attempt: j.attempt, read: p.reads ?? 0, sha: pick(["head0", "other"]) },
+      {
+        _tag: "BranchRead",
+        attempt: j.attempt,
+        read: p.reads ?? 0,
+        sha: pick(["a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", "other"]),
+      },
       { _tag: "DeliveryFailed", attempt: j.attempt },
       { _tag: "Cancel", digest: "d" },
     ];

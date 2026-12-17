@@ -10,7 +10,7 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task: "review",
     // Changed: params added, as a review now requires (R3-F5).
     params: { base: "main", since: null, settings: {} },

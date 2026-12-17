@@ -41,6 +41,27 @@ type Asked = {
   readonly update: Update;
 };
 
+/**
+ * A branch name as git's `check-ref-format --branch` takes it, and as the Publisher's spec checks
+ * one (#615, `isBranch`): printable ASCII, at most 255, none of git's special characters or
+ * sequences, no leading `-`, no component that starts with `.` or ends with `.lock`.
+ */
+export const isBranch = (u: unknown): u is string => {
+  if (typeof u !== "string" || u.length === 0 || u.length > 255) return false;
+  if (!/^[\x21-\x7e]+$/.test(u) || /[:?*[\\^~]/.test(u)) return false;
+  if (
+    u === "@" ||
+    u === "HEAD" ||
+    u.startsWith("-") ||
+    u.includes("..") ||
+    u.includes("@{") ||
+    u.includes("//")
+  )
+    return false;
+  if (u.endsWith("/") || u.endsWith(".")) return false;
+  return u.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
+};
+
 /** A commit id: 40 or 64 lowercase hex digits, not all zeros. */
 export const isCommit = (u: unknown): u is string =>
   typeof u === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(u) && !/^0+$/.test(u);
@@ -169,18 +190,22 @@ const shaped = (
     return invalid("task");
   const withParams = task === "review" || task === "answer";
   if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
-  if (!isString(u.requesterTag) || !isString(u.requesterId) || !isString(u.expectedHead))
-    return invalid("a text field");
+  if (!isString(u.requesterTag) || !isString(u.requesterId)) return invalid("a text field");
+  if (!isCommit(u.expectedHead)) return invalid("expectedHead");
   if (!isInt(u.installationId) || !isInt(u.repoId) || !isInt(u.prNumber))
     return invalid("a number field");
   if (typeof u.agent !== "boolean") return invalid("agent");
   if (u.publishMode !== "move" && u.publishMode !== "createOnly") return invalid("publishMode");
-  if (!isString(u.trunk) || u.trunk === "") return invalid("trunk");
+  if (!isBranch(u.trunk)) return invalid("trunk");
   if (!isCommit(u.trunkSha)) return invalid("trunkSha");
-  // A layer below names both its branch and its head as it was, or neither.
-  if (u.base === null ? u.upstream !== null : !isString(u.base) || u.base === "")
-    return invalid("base");
-  if (u.base !== null && !isCommit(u.upstream)) return invalid("upstream");
+  if (u.base !== null && !isBranch(u.base)) return invalid("base");
+  // What a stack layer's job names of the layer below, per task, as the Rust's requesters set it:
+  // a rebase or a fix replays the layer's own commits, so names the layer below's branch and its
+  // head as it was, or neither (`queue.rs:4381-4384`, `4772-4779`); a review or an answer names
+  // only the branch, its changes read against it, and no head (`review.rs:540-543`, `1325-1328`).
+  if (task === "rebase" || task === "fix") {
+    if (u.base === null ? u.upstream !== null : !isCommit(u.upstream)) return invalid("upstream");
+  } else if (u.upstream !== null) return invalid("upstream");
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
   const p = u.params;

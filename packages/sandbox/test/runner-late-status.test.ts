@@ -10,7 +10,7 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       repoId: 42,
       requesterId: "w1",
       prNumber: 5,
-      expectedHead: "head0",
+      expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
       task: "review",
       // Changed: params added, as a review now requires (R3-F5).
       params: { base: "main", since: null, settings: {} },
@@ -26,7 +26,7 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       number: 5,
       baseRepoId: 42,
       baseFullName: "o/r",
-      headSha: "head0",
+      headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
       headRepoId: 42,
       headFullName: "o/r",
       headRef: "feat",

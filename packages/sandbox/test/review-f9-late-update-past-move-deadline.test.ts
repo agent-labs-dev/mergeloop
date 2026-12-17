@@ -13,7 +13,7 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "rebase",
   agent: true,
   publishMode: "move",
@@ -28,7 +28,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -118,7 +118,7 @@ describe("UpdateBranch owed past MOVE_MS is not sent on rebuild", () => {
               _tag: "BranchRead",
               attempt: c.attempt,
               read: c.read,
-              sha: "head0",
+              sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
             });
           return Effect.succeed(undefined);
         },

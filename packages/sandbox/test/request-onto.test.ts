@@ -31,18 +31,87 @@ describe("what a job goes onto", () => {
       [{ trunkSha: "abc" }, "trunkSha"],
       [{ trunkSha: "A".repeat(40) }, "trunkSha"],
       [{ trunkSha: "0".repeat(40) }, "trunkSha"],
+      [{ trunkSha: "0".repeat(64) }, "trunkSha"],
       [{ trunkSha: "a".repeat(41) }, "trunkSha"],
       [{ base: "layer-1", upstream: null }, "upstream"],
-      [{ base: null, upstream: A }, "base"],
+      [{ base: null, upstream: A }, "upstream"],
       [{ base: "", upstream: A }, "base"],
+      [{ base: 1, upstream: A }, "base"],
       [{ base: "layer-1", upstream: "head0" }, "upstream"],
       [{ update: "squash" }, "update"],
       [{ update: null }, "update"],
+      [{ expectedHead: "head0" }, "expectedHead"],
+      [{ expectedHead: "0".repeat(40) }, "expectedHead"],
+      [{ expectedHead: "-evil" }, "expectedHead"],
     ];
     for (const [more, reason] of refused)
       expect(decoded(more), JSON.stringify(more)).toEqual({ _tag: "Invalid", reason });
     const { trunkSha: _, ...without } = requestOf("rebase");
     expect(J.decodeRequest(without)).toEqual({ _tag: "Invalid", reason: "fields" });
+  });
+
+  it("names its branches as git takes them, the trunk and the layer below alike", () => {
+    const refused = [
+      "-evil",
+      "--all",
+      "a..b",
+      "a@{0}",
+      "a:b",
+      "a b",
+      "a\u0000b",
+      "a~1",
+      "a^",
+      "a?",
+      "a*",
+      "a[b",
+      "a\\b",
+      "/a",
+      "a/",
+      "a//b",
+      "a.",
+      "a/.b",
+      ".a",
+      "a.lock",
+      "a/b.lock/c",
+      "@",
+      "HEAD",
+      "x".repeat(256),
+    ];
+    for (const name of refused) {
+      expect(decoded({ trunk: name }), `trunk ${name.slice(0, 20)}`).toEqual({
+        _tag: "Invalid",
+        reason: "trunk",
+      });
+      expect(decoded({ base: name, upstream: A }), `base ${name.slice(0, 20)}`).toEqual({
+        _tag: "Invalid",
+        reason: "base",
+      });
+    }
+    for (const name of ["main", "release/1.2", "feat_x-y", "a@b", "x".repeat(255)])
+      expect(decoded({ trunk: name, base: name, upstream: A })._tag, name.slice(0, 20)).toBe(
+        "Request",
+      );
+  });
+
+  it("names the layer below as its task's requester does: a review or an answer its branch alone", () => {
+    for (const task of ["rebase", "fix"] as const) {
+      const r = (more: Record<string, unknown>) => J.decodeRequest({ ...requestOf(task), ...more });
+      expect(r({ base: "layer-1", upstream: A })._tag, task).toBe("Request");
+      expect(r({ base: "layer-1", upstream: null }), task).toEqual({
+        _tag: "Invalid",
+        reason: "upstream",
+      });
+    }
+    for (const task of ["review", "answer"] as const) {
+      const r = (more: Record<string, unknown>) => J.decodeRequest({ ...requestOf(task), ...more });
+      expect(r({ base: "layer-1", upstream: null })._tag, task).toBe("Request");
+      expect(r({ base: null, upstream: null })._tag, task).toBe("Request");
+      expect(r({ base: "layer-1", upstream: A }), task).toEqual({
+        _tag: "Invalid",
+        reason: "upstream",
+      });
+      expect(r({ base: null, upstream: A }), task).toEqual({ _tag: "Invalid", reason: "upstream" });
+    }
   });
 
   it("is covered by the request's digest, each field", async () => {
@@ -60,6 +129,14 @@ describe("what a job goes onto", () => {
 });
 
 describe("a record stored before requests named what a job goes onto", () => {
+  it("is told by each of the five fields it lacks", () => {
+    for (const key of ["trunk", "trunkSha", "base", "upstream", "update"]) {
+      const { [key]: _, ...old } = requestOf("fix") as unknown as Record<string, unknown>;
+      expect(J.namesItsBase(old as unknown as J.Request), key).toBe(false);
+    }
+    expect(J.namesItsBase(requestOf("fix"))).toBe(true);
+  });
+
   it("is refused as its PR is read, before any container starts", () => {
     const { trunk, trunkSha, base, upstream, update, ...old } = requestOf("fix");
     void [trunk, trunkSha, base, upstream, update];
@@ -70,7 +147,7 @@ describe("a record stored before requests named what a job goes onto", () => {
       number: 5,
       baseRepoId: 42,
       baseFullName: "o/r",
-      headSha: "head0",
+      headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
       headRepoId: 42,
       headFullName: "o/r",
       headRef: "feat",

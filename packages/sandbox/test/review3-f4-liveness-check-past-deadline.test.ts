@@ -15,7 +15,7 @@ const request = (task: J.Task): J.Request =>
     repoId: 42,
     requesterId: "w1",
     prNumber: 5,
-    expectedHead: "head0",
+    expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task,
     // Changed: a review's params added, as it now requires (R3-F5).
     ...(task === "review" ? { params: { base: "main", since: null, settings: {} } } : {}),
@@ -32,7 +32,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",

@@ -14,7 +14,7 @@ const request: J.Request = {
   repoId: 42,
   requesterId: "w1",
   prNumber: 5,
-  expectedHead: "head0",
+  expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "review",
   // Changed: params added, as a review now requires (R3-F5).
   params: { base: "main", since: null, settings: {} },
@@ -31,7 +31,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -134,7 +134,7 @@ describe("unanswered start/destroy cannot be represented on Containers port with
           github: {
             readPr: () => Effect.succeed(JR.Did(pr)),
             updateBranch: () => Effect.succeed(JR.Did()),
-            branchSha: () => Effect.succeed(JR.Did("head0")),
+            branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
           revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),

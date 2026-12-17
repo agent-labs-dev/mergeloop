@@ -55,7 +55,7 @@ const pr: J.Pr = {
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -261,7 +261,7 @@ export const life = (
     const said = new Set<string>();
     const m = memory(mode, at, slowMs);
     const { s } = m;
-    const branch = { sha: "head0", lost: false };
+    const branch = { sha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0", lost: false };
     const violations: Array<string> = [];
     const states = m.stored;
     const bad = (what: string) =>

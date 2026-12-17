@@ -56,7 +56,7 @@ interface Keyed {
   readonly repoId: number;
 }
 
-/** A repository's event that tells of an agent run, under the object's own `seq`. */
+/** A repository's event, under the object's own `seq`: what it tells of a run is in `RunRow`. */
 export interface EventRow extends Keyed {
   readonly _tag: "Event";
   readonly seq: number;
@@ -239,28 +239,9 @@ const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string
       case "Event": {
         yield* ids({ seq: row.seq, pr: row.pr, at: row.at });
         const message = cutText(row.message, TEXT_CAP);
-        // Parsed from the whole message, before any cut.
-        const spend = Option.getOrNull(Spend.parse(row.kind, row.message));
-        const model = spend === null ? null : Option.getOrNull(spend.model);
-        const effort = spend === null ? null : Option.getOrNull(spend.effort);
-        yield* reason(
-          fits("events", { kind: row.kind, message, task: spend?.task ?? null, model, effort }),
-        );
+        yield* reason(fits("events", { kind: row.kind, message }));
         const json = yield* bindable(
-          JSON.stringify([
-            ...key,
-            row.seq,
-            row.pr,
-            row.at,
-            row.kind,
-            message,
-            spend?.task ?? null,
-            spend === null ? null : bit(spend.done),
-            spend?.turns ?? null,
-            spend === null ? null : Option.getOrNull(spend.costUsd),
-            model,
-            effort,
-          ]),
+          JSON.stringify([...key, row.seq, row.pr, row.at, row.kind, message]),
           "event",
         );
         return { kind: "events", json };
@@ -625,9 +606,8 @@ export class Projection extends Context.Service<
                 bytes: utf8Bytes(c),
                 rows,
                 statements: [
-                  sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message,
-                      task, done, turns, cost_usd, model, effort)
-                    SELECT ${sql.literal(columns(13))} FROM json_each(${c}) WHERE ${known}
+                  sql`INSERT INTO events (installation_id, repo_id, seq, pr, at, kind, message)
+                    SELECT ${sql.literal(columns(7))} FROM json_each(${c}) WHERE ${known}
                     ON CONFLICT DO NOTHING`,
                 ],
               })),

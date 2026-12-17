@@ -1,4 +1,4 @@
-import { Lane, type Metered, RepoName, Steps } from "@mergeloop/core";
+import { Lane, type Metered, RepoName, Spend, Steps } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { EventRow, ExitRow, RunRow } from "../src/Projection.ts";
@@ -105,3 +105,33 @@ export const run = (
   metered: o.metered ?? metered(),
   shown: o.shown ?? { runs: 1, failed: 0, turns: 3 },
 });
+
+/**
+ * The run a job's event tells of, as the Rust read its history from it, written as that job's
+ * metered spend: its cost in dollars, or tokens for a run with none; the grant's model, or
+ * `unnamed` for an event from before the job named one.
+ */
+export const spent = (
+  repoId: number,
+  seq: number,
+  pr: number,
+  kind: string,
+  message: string,
+  at = T0,
+  installationId = INSTALLATION,
+): RunRow => {
+  const s = Option.getOrThrow(Spend.parse(kind, message));
+  const cost = Option.getOrNull(s.costUsd);
+  return run(repoId, `job-${repoId}-${seq}`, pr, {
+    installationId,
+    at,
+    task: s.task,
+    effort: s.effort,
+    metered: metered({
+      unit: cost === null ? "tokens" : "usd",
+      amount: cost ?? 1000,
+      model: Option.getOrElse(s.model, () => "unnamed"),
+    }),
+    shown: { runs: 1, failed: s.done ? 0 : 1, turns: s.turns },
+  });
+};

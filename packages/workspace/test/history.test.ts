@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Statement from "effect/sql/Statement";
 import { type ExitQuery, everything, History, interpolate, type Slice } from "../src/History.ts";
 import { Projection } from "../src/Projection.ts";
-import { anHourWaiting, by, event, exit, repo, summary } from "./fixtures.ts";
+import { anHourWaiting, by, event, exit, repo, spent, summary } from "./fixtures.ts";
 import { DAY, exec, HOUR, Services, T0 } from "./support.ts";
 
 const A = 101;
@@ -39,12 +39,12 @@ describe("History", () => {
       yield* repo(1, A, "o/a");
       yield* repo(1, B, "o/b");
       yield* (yield* Projection).apply([
-        event(A, 1, 1, "resolved", `x.rs in 3 turns${run}`),
-        event(A, 2, 1, "fix", `2 turns${run}`),
+        spent(A, 1, 1, "resolved", `x.rs in 3 turns${run}`),
+        spent(A, 2, 1, "fix", `2 turns${run}`),
         event(A, 3, 1, "fixing", "ci"),
-        event(A, 4, 1, "unfixed", `5 turns${run}`),
-        event(B, 1, 2, "fix", "4 turns"),
-        event(A, 5, 3, "fix", "9 turns", T0 - 40 * DAY),
+        spent(A, 4, 1, "unfixed", `5 turns${run}`),
+        spent(B, 1, 2, "fix", "4 turns"),
+        spent(A, 5, 3, "fix", "9 turns", T0 - 40 * DAY),
       ]);
       // Rust listed the runs and the dashboard summed them; here they come summed.
       expect(
@@ -59,10 +59,10 @@ describe("History", () => {
         [7, 1, 0],
         [3, 0.5, 0],
       ]);
-      // A run from before the job named its model: a group of its own, unpriced.
+      // A job counted in tokens: a group of its own model, its runs unpriced, no cost.
       const b = yield* Effect.map(history.spendStats(1, inRepo(B), 30, T0), (g) => g.rows);
       expect(b.map((s) => [s.model, s.task, s.runs, s.turns, s.costUsd, s.unpriced])).toEqual([
-        [Option.none(), "fix", 1, 4, 0, 1],
+        [Option.some("unnamed"), "fix", 1, 4, 0, 1],
       ]);
       expect(yield* Effect.map(history.spendStats(2, everything, 30, T0), (g) => g.rows)).toEqual(
         [],
@@ -190,7 +190,7 @@ describe("History", () => {
       yield* repo(1, A, "o/a");
       yield* repo(1, B, "o/b");
       yield* (yield* Projection).apply([
-        event(A, 1, 1, "fix", `2 turns${run}`),
+        spent(A, 1, 1, "fix", `2 turns${run}`),
         exit(A, 2, 1, "merged", {
           detail: "abc",
           summary: by("ann", "old"),
@@ -204,7 +204,7 @@ describe("History", () => {
           enqueuedAt: T0,
           at: T0 + 1,
         }),
-        event(B, 2, 3, "fix", `4 turns${run}`),
+        spent(B, 2, 3, "fix", `4 turns${run}`),
         exit(B, 3, 3, "merged", {
           detail: "def",
           summary: by("bob", "b"),
@@ -214,7 +214,7 @@ describe("History", () => {
         // A deleted account counts in every repo's numbers, but for no developer.
         exit(B, 4, 4, "dequeued", { at: T0 + 3 }),
         // A run on a PR still in the queue has no author yet.
-        event(B, 5, 5, "fix", `1 turns${run}`),
+        spent(B, 5, 5, "fix", `1 turns${run}`),
       ]);
       const now = T0 + 10;
       const devs = yield* Effect.map(history.developerStats(1, everything, 30, now), (g) => g.rows);
@@ -491,13 +491,13 @@ describe("History", () => {
       const history = yield* History;
       yield* repo(1, A, "o/a");
       yield* (yield* Projection).apply([
-        event(A, 1, 1, "fix", "1 turns, $0.10, by m at low effort"),
-        event(A, 2, 1, "fix", "1 turns, $0.10, by m at high effort"),
-        event(A, 3, 1, "resolved", "a in 1 turns, $0.10, by m at low effort"),
-        event(A, 4, 1, "fix", "1 turns, $0.10, by m at low effort"),
+        spent(A, 1, 1, "fix", "1 turns, $0.10, by m at low effort"),
+        spent(A, 2, 1, "fix", "1 turns, $0.10, by m at high effort"),
+        spent(A, 3, 1, "resolved", "a in 1 turns, $0.10, by m at low effort"),
+        spent(A, 4, 1, "fix", "1 turns, $0.10, by m at low effort"),
       ]);
       const rows = (yield* history.spendStats(1, everything, 30, T0)).rows;
-      const ids = (yield* exec("SELECT id, seq FROM events ORDER BY seq")).map((r) => r.id);
+      const ids = (yield* exec("SELECT id FROM runs ORDER BY job_key")).map((r) => r.id);
       expect(rows.map((r) => [r.effort, r.task, r.first])).toEqual([
         [Option.some("high"), "fix", ids[1]],
         [Option.some("low"), "fix", ids[0]],

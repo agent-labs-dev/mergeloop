@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import { type ExitQuery, everything, History } from "../src/History.ts";
 import { type LaneRow, Projection, type ReviewRow } from "../src/Projection.ts";
 import { Workspaces } from "../src/Workspaces.ts";
-import { by, event, exit, metered, name, run } from "./fixtures.ts";
+import { by, exit, metered, name, run, spent } from "./fixtures.ts";
 import { HOUR, Services, T0 } from "./support.ts";
 
 const A = 1;
@@ -104,8 +104,8 @@ describe("tenancy", () => {
           steps: { waiting: 1 },
           at: T0,
         }),
-        event(R, 2, 1, "fix", "2 turns", T0, A),
-        run(R, "job-r", 1, { installationId: A, metered: metered({ refusals: 2, responses: 0 }) }),
+        spent(R, 2, 1, "fix", "2 turns", T0, A),
+        run(R, "job-r", 1, { installationId: A, metered: metered({ amount: 0, refusals: 2, responses: 0 }) }),
         lane(A, 1),
         review(A, 1),
       ]);
@@ -220,9 +220,9 @@ const sameKeys = (installationId: number, title: string, waited: number) => [
     at: T0,
   }),
   exit(R, 2, 2, "ejected", { installationId, summary: by("ann", title), at: T0 + 1 }),
-  event(R, 3, 1, "fix", `${waited} turns, $0.50, by m-${title} at high effort`, T0, installationId),
+  spent(R, 3, 1, "fix", `${waited} turns, $0.50, by m-${title} at high effort`, T0, installationId),
   // The same job key in both: each reads its own calls.
-  run(R, "job-r", 1, { installationId, metered: metered({ refusals: waited, responses: 0 }) }),
+  run(R, "job-r", 1, { installationId, metered: metered({ amount: 0, refusals: waited, responses: 0 }) }),
   {
     ...lane(installationId, 1),
     // Entries at the same positions, of other PRs: A's PR 10, B's PRs 20 and 21.
@@ -395,7 +395,7 @@ describe("two installations on the same keys", () => {
       yield* w.setHasConfig(A, { repoId: R, name: name("a/r") }, true, T0);
       yield* p.apply([
         exit(R, 1, 1, "merged", { installationId: A, summary: by("ann") }),
-        event(R, 2, 1, "fix", "3 turns", T0, A),
+        spent(R, 2, 1, "fix", "3 turns", T0, A),
       ]);
       yield* w.setHasConfig(B, { repoId: R, name: name("b/r") }, true, T0 + 1);
       // B's PR 1, under the same repo id, is bob's.

@@ -16,7 +16,7 @@ import { Redeliveries } from "../src/Redeliveries.ts";
 import { PROJECTIONS, RETENTION_MS, Retention } from "../src/Retention.ts";
 import { Sessions } from "../src/Sessions.ts";
 import { Workspaces } from "../src/Workspaces.ts";
-import { by, event, exit, INSTALLATION, name, repo, summary } from "./fixtures.ts";
+import { by, exit, INSTALLATION, name, repo, spent, summary } from "./fixtures.ts";
 import { exec, Services, T0 } from "./support.ts";
 
 const NOW = T0 + 1;
@@ -93,7 +93,7 @@ describe("bugs", () => {
       const applied = yield* Effect.provide(
         Effect.gen(function* () {
           return yield* (yield* Projection).apply([
-            event(1, 1, 1, "fix", "1 turns"),
+            spent(1, 1, 1, "fix", "1 turns"),
             exit(1, 2, 1, "merged", { steps: { waiting: 1 } }),
             laneRow(Option.some(Lane.emptyLane)),
             {
@@ -146,7 +146,7 @@ describe("bugs", () => {
       const applied = yield* Effect.provide(
         Effect.gen(function* () {
           return yield* (yield* Projection).apply([
-            event(1, 1, 1, "fix", "1 turns"),
+            spent(1, 1, 1, "fix", "1 turns"),
             exit(1, 2, 1, "merged"),
             laneRow(Option.some(Lane.emptyLane)),
           ]);
@@ -168,7 +168,7 @@ describe("bugs", () => {
           enqueuedAt: T0 - 1000,
           steps: { waiting: 1 },
         }),
-        event(1, 2, 1, "fix", "2 turns"),
+        spent(1, 2, 1, "fix", "2 turns"),
       ]);
       // Repo 1, and filler ids up to the bound.
       // Each filler id is 8 bytes as JSON with its comma.
@@ -335,7 +335,7 @@ describe("bounds", () => {
       yield* repo(1, 1, "o/a");
       yield* (yield* Projection).apply(
         Array.from({ length: MAX_GROUPS + 1 }, (_, i) =>
-          event(1, i + 1, 1, "fix", `1 turns, $0.50, by model-${i} at high effort`),
+          spent(1, i + 1, 1, "fix", `1 turns, $0.50, by model-${i} at high effort`),
         ),
       );
       const s = yield* (yield* History).spendStats(1, everything, 30, NOW);

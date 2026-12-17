@@ -162,7 +162,7 @@ export const WORKSPACE_DDL: ReadonlyArray<string> = [
   // key. `id` is assigned at insert, the order lists page in, as Postgres's identity was.
   // A repository's events that tell of agent runs, by the object's own `seq`, with the run
   // as `Spend.parse` reads it from the event, so the statistics sum in SQL: `task` NULL for an
-  // event that tells of none.
+  // event that tells of none. `12_events_without_spend` drops the run's columns.
   `CREATE TABLE events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     installation_id INTEGER NOT NULL,
@@ -484,6 +484,19 @@ export const RUNS_DDL: ReadonlyArray<string> = [
   "CREATE INDEX runs_age ON runs (at)",
 ];
 
+/**
+ * What an event told of an agent run, as the Rust's history read it from the message: no longer
+ * read, since a job's spend is the proxy's meter (`runs`). The message keeps all of it.
+ */
+export const EVENTS_WITHOUT_SPEND_DDL: ReadonlyArray<string> = [
+  "ALTER TABLE events DROP COLUMN task",
+  "ALTER TABLE events DROP COLUMN done",
+  "ALTER TABLE events DROP COLUMN turns",
+  "ALTER TABLE events DROP COLUMN cost_usd",
+  "ALTER TABLE events DROP COLUMN model",
+  "ALTER TABLE events DROP COLUMN effort",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -497,6 +510,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "9_sign_ins": SIGN_INS_DDL,
   "10_fair_use_keys": FAIR_USE_KEYS_DDL,
   "11_runs": RUNS_DDL,
+  "12_events_without_spend": EVENTS_WITHOUT_SPEND_DDL,
 };
 
 /**

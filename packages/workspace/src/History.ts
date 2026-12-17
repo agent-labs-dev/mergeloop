@@ -153,9 +153,13 @@ export interface ReviewStats {
   };
 }
 
-/** The agent runs of one model at one effort, for one task: Rust's `LlmRunsView`. */
+/**
+ * The agent runs of one model at one effort, for one task: Rust's `LlmRunsView`. The cost is the
+ * model proxy's meter; the runs, failures and turns are what the jobs' own events said, which the
+ * meter cannot see, for display only.
+ */
 export interface SpendStats {
-  /** `None` in events from before the job named them. */
+  /** The grant's model. `Option` as Rust's, whose events from before the job named it had none. */
   readonly model: Option.Option<string>;
   readonly effort: Option.Option<string>;
   readonly task: Spend.SpendTask;
@@ -163,9 +167,9 @@ export interface SpendStats {
   /** The runs that did not do their task. */
   readonly failed: number;
   readonly turns: number;
-  /** Of the runs whose cost is known. */
+  /** Of the jobs counted in dollars. */
   readonly costUsd: number;
-  /** The runs without a cost. */
+  /** The runs of jobs counted in tokens, which have no cost: an unpriced model, a ChatGPT plan. */
   readonly unpriced: number;
   /** The id of the group's first run: the order Rust's `llm_stats` met the groups in. */
   readonly first: number;
@@ -476,11 +480,11 @@ export class History extends Context.Service<
       now: number,
     ) => Effect.Effect<ReadonlyArray<number>, StoreError>;
     /**
-     * The agent runs of the last `days`, summed per model, effort and task: what Rust's
-     * `spends` gave the dashboard's `llm_stats` to sum, summed here. With an author, only the
-     * runs on PRs that left the queue: a PR's author is known from its exit. One statement.
-     * Models and efforts are the jobs' own words: the `MAX_GROUPS` groups with the most runs,
-     * `truncated` when there were more.
+     * The agent runs of the last `days`, summed per model, effort and task from the jobs'
+     * metered spend (`runs`): what Rust's `spends` gave the dashboard's `llm_stats` to sum, which
+     * the Rust read from the jobs' own events. With an author, only the runs on PRs that left the
+     * queue: a PR's author is known from its exit. One statement. The `MAX_GROUPS` groups with
+     * the most runs, `truncated` when there were more.
      */
     readonly spendStats: (
       installationId: number,
@@ -964,7 +968,10 @@ export class History extends Context.Service<
                 WHERE x.installation_id = e.installation_id AND x.repo_id = e.repo_id
                   AND x.pr = e.pr AND x.author_login = ${slice.author.value})`);
             }
-            // The groups with the most runs, `MAX_GROUPS` of them, by model, effort and task.
+            // The groups with the most runs, `MAX_GROUPS` of them, by model, effort and task. The
+            // cost is the proxy's meter, in dollars where the job was counted in them; the runs,
+            // failures and turns are what the jobs' own events said, for display. A job that
+            // made no call and told of no run (one with no agent at work) is none.
             const rows = yield* sql<{
               model: string | null;
               effort: string | null;
@@ -977,11 +984,15 @@ export class History extends Context.Service<
               first: number;
               rk: number;
             }>`${sl.with()} SELECT * FROM (
-                SELECT e.model, e.effort, e.task, count(*) AS runs, sum(1 - e.done) AS failed,
-                  sum(e.turns) AS turns, total(e.cost_usd) AS cost,
-                  sum(e.cost_usd IS NULL) AS unpriced, min(e.id) AS first,
-                  row_number() OVER (ORDER BY count(*) DESC, e.model, e.effort, e.task) AS rk
-                FROM events e WHERE ${sql.and(where)} AND e.task IS NOT NULL
+                SELECT e.model, e.effort, e.task, sum(e.shown_runs) AS runs,
+                  sum(e.shown_failed) AS failed, sum(e.shown_turns) AS turns,
+                  total(CASE WHEN e.unit = 'tokens' THEN NULL ELSE e.amount END) AS cost,
+                  sum(CASE WHEN e.unit = 'tokens' THEN e.shown_runs ELSE 0 END) AS unpriced,
+                  min(e.id) AS first,
+                  row_number() OVER (ORDER BY sum(e.shown_runs) DESC, e.model, e.effort, e.task)
+                    AS rk
+                FROM runs e WHERE ${sql.and(where)}
+                  AND (e.unit IS NOT NULL OR e.shown_runs > 0)
                   AND e.at > ${now - n * DAY_MS}
                 GROUP BY e.model, e.effort, e.task)
               WHERE rk <= ${MAX_GROUPS + 1} ORDER BY model, effort, task`;

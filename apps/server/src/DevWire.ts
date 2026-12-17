@@ -5,10 +5,17 @@
 // JSON keeps plain data. The rest is tagged under a key no GitHub field has, `$`:
 // - `undefined` and an `Option`;
 // - a `DateTime`, a `RepoName`, and a commit's `Checks`, rebuilt by `Checks.make`;
-// - the seams' errors, each by its own schema.
+// - the seams' errors, each by its own schema, and a spent budget (`GitHubBudgetExceeded`) by its
+//   own tag and limit, never as the `GitHubFailed` it extends;
 // A value of any other class is refused, so a call that would lose something fails loudly.
 import { RepoName } from "@mergeloop/core";
-import { Checks, GitHubFailed, GitHubNotFound, GitHubRateLimited } from "@mergeloop/github";
+import {
+  Checks,
+  GitHubBudgetExceeded,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import { NotPorted, SandboxError } from "@mergeloop/queue";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -50,8 +57,16 @@ export const encode = (value: unknown): unknown => {
       workflowsRunning: encode(value.workflowsRunning),
       reruns: [...value.reruns],
     };
+  // Before the errors: it has `GitHubFailed`'s tag, and is the caller's stop signal.
+  if (value instanceof GitHubBudgetExceeded)
+    return { $: "GitHubBudgetExceeded", limit: value.limit };
   const tag = (value as { readonly _tag?: unknown })._tag;
   if (isErrorTag(tag) && value instanceof ERRORS[tag]) {
+    // Another class with the tag would cross as its parent and lose what it is.
+    if (Object.getPrototypeOf(value) !== ERRORS[tag].prototype)
+      throw new Uncarried(
+        `a ${Object.getPrototypeOf(value)?.constructor?.name ?? "subclass"} of ${tag}`,
+      );
     const schema = ERRORS[tag] as unknown as Schema.Codec<unknown, unknown>;
     return { $: "Error", tag, fields: Schema.encodeSync(schema)(value) };
   }
@@ -91,6 +106,8 @@ export const decode = (json: unknown): unknown => {
         workflowsRunning: decode(o.workflowsRunning) as Option.Option<boolean>,
         reruns: o.reruns as ReadonlyArray<readonly [string, number]>,
       });
+    case "GitHubBudgetExceeded":
+      return new GitHubBudgetExceeded(o.limit as number);
     case "Error": {
       if (!isErrorTag(o.tag)) throw new Uncarried(`an error ${String(o.tag)}`);
       const schema = ERRORS[o.tag] as unknown as Schema.Codec<unknown, unknown>;

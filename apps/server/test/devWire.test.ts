@@ -2,6 +2,7 @@
 // every GitHub call's arguments, and every answer or error, sent through `DevWire` and back, as
 // a dev stack's object sends them to the test's fakes. A value the wire changed or refused fails
 // the scenario that carried it.
+import { GitHubBudgetExceeded, GitHubFailed, isBudgetExceeded } from "@mergeloop/github";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
@@ -57,6 +58,21 @@ describe("the dev wire", () => {
       expect(wire(value)).toEqual(value);
     }
     expect(JSON.stringify(encode(at))).toBe(String(at));
+  });
+
+  // A spent budget has `GitHubFailed`'s tag; it crosses as itself, with its limit, never as the
+  // plain failure it extends.
+  it("carries a spent budget as one", () => {
+    const back = wire(new GitHubBudgetExceeded(800));
+    expect(isBudgetExceeded(back)).toBe(true);
+    expect((back as GitHubBudgetExceeded).limit).toBe(800);
+    expect(isBudgetExceeded(wire(new GitHubFailed({ reason: "502" })))).toBe(false);
+  });
+
+  // Any other class under a carried error's tag would cross as its parent: refused.
+  it("refuses another subclass of an error it carries", () => {
+    class Other extends GitHubFailed {}
+    expect(() => encode(new Other({ reason: "x" }))).toThrow(Uncarried);
   });
 
   it("refuses what it cannot carry rather than lose it", () => {

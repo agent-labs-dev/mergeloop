@@ -70,3 +70,9 @@ export const forwardedSandbox = (url: string) =>
         ) as Effect.Effect<void, SandboxError | NotPorted>,
     }),
   );
+
+/** The test's fakes an object answers to: only on a dev stack, never on a deployment. */
+export const seamsFor = (dev: boolean) =>
+  Effect.gen(function* () {
+    return dev ? yield* devSeamsAtRuntime : Option.none<string>();
+  });

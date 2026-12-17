@@ -23,6 +23,7 @@ import * as Budget from "./budget.ts";
 import * as Child from "./child.ts";
 import * as Command from "./command.ts";
 import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
+import { fix } from "./fixTask.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
 import { resolvePrompt, type Stopped } from "./prompts.ts";
@@ -487,7 +488,7 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
   // The gate adds the fetch's credential; a job given one of its own holds what it never should.
   if (spec.token !== "")
     throw new Error("the job was given a token: the gate adds the fetch's credential");
-  if (spec.task.type !== "rebase" && spec.task.type !== "review")
+  if (spec.task.type === "question")
     throw new Error(`a ${spec.task.type} job is not part of this job program yet`);
   const refspecs = [
     Git.refspec(`refs/heads/${spec.trunk}`, `refs/remotes/origin/${spec.trunk}`),
@@ -518,6 +519,16 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
     return review({ spec, maxTurns, dir, out, checks, event: (k, m) => event(events, k, m) }, task);
   }
   const job: Job = { spec, dir, out, checks: await checksFor(spec, dir, events), events };
+  if (task.type === "fix_checks") {
+    const verifying = (what: string) => verify(spec, dir, what, events);
+    const said = (kind: string, message: string) => event(events, kind, message);
+    await fix({ ...job, event: said, verify: verifying }, task.failures);
+    // The bundle holds the fix, on top of the PR's head.
+    const head = await Git.revParse(dir, "HEAD");
+    await Git.createBundle(dir, join(out, BUNDLE_FILE), head, spec.head_sha);
+    event(events, "fixed", head);
+    return;
+  }
   await update(job);
   if (
     (await Git.revParse(dir, "HEAD^{tree}")) ===

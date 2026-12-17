@@ -173,6 +173,13 @@ describe("a window's end", () => {
     expect(request(s, FETCH).answer).toEqual({ _tag: "Refused" });
   });
 
+  it("clears, on one token's revoke, that token alone: another owed stays owed", () => {
+    let s = Custody.start(pub("publishing"), 0, 100, { read: READ, write: WRITE });
+    s = Custody.step(s, { _tag: "End" }).state;
+    s = Custody.step(s, { _tag: "Revoked", token: "fake-read" }).state;
+    expect(Custody.owed(s, 0)).toEqual(["fake-write"]);
+  });
+
   it("owes no revoke for a token past its expiry, and a tick drops it", () => {
     const s = Custody.step(job(), { _tag: "End" }).state;
     expect(Custody.owed(s, HOUR)).toEqual([]);

@@ -32,6 +32,7 @@ const settingsOf = (rand: () => number): J.Settings => ({
   effort: pick(rand, ["low", "medium", "high"]),
   verify: Array.from({ length: Math.floor(rand() * 3) }, (_, i) => `make check-${i}`),
   settingsUrl: rand() < 0.5 ? null : "https://mergeloop.test/acme/settings",
+  onPlan: false,
 });
 const pick = <A>(rand: () => number, xs: ReadonlyArray<A>): A =>
   xs[Math.floor(rand() * xs.length)] as A;
@@ -215,7 +216,6 @@ describe("what a job is asked", () => {
                 branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
               },
               credentials: CREDENTIALS,
-              revoke: () => Effect.succeed(JR.Did()),
               deliver: () => Effect.succeed(JR.Did()),
               specOf: (job) => {
                 made.push(job.request);

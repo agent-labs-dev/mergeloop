@@ -24,6 +24,7 @@ it("does not treat elapsed time as proof that a replayed update cannot still lan
       effort: "medium",
       verify: [],
       settingsUrl: null,
+      onPlan: false,
     },
   };
   const pr: Pr = {

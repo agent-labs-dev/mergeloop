@@ -8,6 +8,7 @@ export const SETTINGS: J.Settings = {
   effort: "medium",
   verify: [],
   settingsUrl: "https://mergeloop.test/acme/settings",
+  onPlan: false,
 };
 
 /** The commit a test's job goes onto. */

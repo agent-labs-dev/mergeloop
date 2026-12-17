@@ -41,6 +41,7 @@ const req: J.Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 const pr: J.Pr = {

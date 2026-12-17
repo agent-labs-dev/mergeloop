@@ -28,6 +28,7 @@ const request: J.Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 const running = (attempt: number): R.Job => {

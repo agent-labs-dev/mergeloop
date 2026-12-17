@@ -39,6 +39,7 @@ const request: J.Request = {
     effort: "medium",
     verify: [],
     settingsUrl: null,
+    onPlan: false,
   },
 };
 
@@ -147,7 +148,6 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
             branchSha: () => Effect.succeed(JR.Did("a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0")),
           },
           credentials: CREDENTIALS,
-          revoke: () => Effect.succeed(JR.Did()),
           deliver: () => Effect.succeed(JR.Did()),
           specOf: (job) => `spec-${job.attempt}`,
           check: (job) =>

@@ -24,6 +24,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
       effort: "medium",
       verify: [],
       settingsUrl: null,
+      onPlan: false,
     },
   };
   const pr: Pr = {

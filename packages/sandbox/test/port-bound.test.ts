@@ -4,6 +4,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
+import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
@@ -34,8 +35,10 @@ const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
     { _tag: "ReadBranch", attempt: 1, ref: "feat", read: 1 },
     (p) => ({ ...p, github: { ...p.github, branchSha: never } }),
   ],
-  // Of an attempt with no live run: only then is the attempt's own revoke asked.
-  [{ _tag: "Revoke", attempt: 0 }, (p) => ({ ...p, revoke: never })],
+  [
+    { _tag: "Revoke", attempt: 1 },
+    (p) => ({ ...p, credentials: { ...p.credentials, revoke: never } }),
+  ],
   [{ _tag: "Deliver", attempt: 1, result, delivery: 1 }, (p) => ({ ...p, deliver: never })],
   [
     { _tag: "StopContainer", attempt: 1, run: 1, check: 1 } as O.Action,
@@ -58,6 +61,12 @@ describe("a port that never answers", () => {
       const runner = yield* JR.make(w.storage, w.alarm, w.ports);
       yield* runner.start(requestOf());
       const job = w.s.job as R.Job;
+      // A token owed a revoke, so the revoke has a call to make.
+      yield* w.storage.putCustody({
+        ...C.EMPTY,
+        runs: [],
+        loose: [{ token: "fake-read-0", expiresAt: Number.MAX_SAFE_INTEGER }],
+      });
       const wrong: Array<string> = [];
       for (const [c, silence] of COMMANDS) {
         const world = JR.world(silence(w.ports), w.storage);

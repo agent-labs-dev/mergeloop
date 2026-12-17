@@ -1,5 +1,6 @@
 // The job runner's rows, in its Durable Object's SQLite: the machine's record, the commands it
-// owes, the count of attempts begun, the mailbox's box and the spec it serves, and the job's parts.
+// owes, the count of attempts begun, the mailbox's box and the spec it serves, custody, the model
+// proxy's token, and the job's parts.
 // One lock runs every transaction alone, and every part's write between them, so nothing written
 // outside a transaction can land inside one and roll back with it.
 import type * as cf from "@cloudflare/workers-types";
@@ -10,6 +11,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as C from "./custody.ts";
 import type * as JR from "./JobRunner.ts";
 import * as Mailbox from "./mailbox.ts";
+import type * as P from "./proxyToken.ts";
 import type * as O from "./RunnerObject.ts";
 import type * as R from "./runner.ts";
 
@@ -81,6 +83,7 @@ export const make = Effect.gen(function* () {
   const spec = text("spec");
   // Kept through a purge: the tokens it owes outlive the record that minted them.
   const custody = one<C.Ledger>("custody");
+  const proxy = one<P.Held>("proxy");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -119,8 +122,8 @@ export const make = Effect.gen(function* () {
     lastAttempt: Effect.map(last.get, (n) => n ?? 0),
     setLastAttempt: last.put,
     // The record of that attempt or an earlier one, with the box and parts of those attempts and
-    // the answers done gave their runs, and the spec once no record is left to serve it; never
-    // what is owed, nor the last attempt.
+    // the answers done gave their runs, their token for the model proxy, and the spec once no record
+    // is left to serve it; never what is owed, nor the last attempt.
     purge: (attempt) =>
       Effect.gen(function* () {
         const record = yield* job.get;
@@ -130,6 +133,8 @@ export const make = Effect.gen(function* () {
         else if (kept?.earlier?.some((e) => e.attempt <= attempt))
           yield* box.put({ ...kept, earlier: kept.earlier.filter((e) => e.attempt > attempt) });
         if ((yield* job.get) === undefined) yield* spec.put(undefined);
+        const held = yield* proxy.get;
+        if (held !== undefined && held.attempt <= attempt) yield* proxy.put(undefined);
         yield* run(
           sql`DELETE FROM runner_chunk WHERE CAST(substr(part, 1, instr(part, '/') - 1) AS INTEGER) <= ${attempt}`,
         );
@@ -137,6 +142,8 @@ export const make = Effect.gen(function* () {
     spec: spec.get,
     custody: custody.get,
     putCustody: custody.put,
+    proxy: proxy.get,
+    putProxy: proxy.put,
     putSpec: spec.put,
     forgetSpec: spec.put(undefined),
     box: box.get,

@@ -22,8 +22,9 @@ export type Provider = "anthropic" | "openai" | "openrouter";
 /**
  * What the job's spec takes from the repo's and the workspace's configuration, as the Rust's
  * `job_spec` reads it: the agent's provider, model and effort for this job's task (the task's own
- * model over the default, as `AgentSettings::model` picks it), the repo's verify commands, and the
- * workspace's settings page a failure links to (none for a fork's PR).
+ * model over the default, as `AgentSettings::model` picks it), the repo's verify commands, the
+ * workspace's settings page a failure links to (none for a fork's PR), and whether the workspace's
+ * credential for the provider is a ChatGPT plan (the Rust's `on_plan`), which only OpenAI's is.
  */
 // A type, not an interface: a request is JSON, and only a type literal is one by its shape.
 export type Settings = {
@@ -32,6 +33,7 @@ export type Settings = {
   readonly effort: string;
   readonly verify: ReadonlyArray<string>;
   readonly settingsUrl: string | null;
+  readonly onPlan: boolean;
 };
 
 /** The longest model name and effort a request names, in bytes of UTF-8. */
@@ -349,7 +351,10 @@ export const decodeRequest = (
 
 /** Why `u` is not a request's settings, if it is not: their field, named. */
 const settingsInvalid = (u: unknown): string | undefined => {
-  if (!isObject(u) || !exactly(u, ["provider", "model", "effort", "verify", "settingsUrl"]))
+  if (
+    !isObject(u) ||
+    !exactly(u, ["provider", "model", "effort", "verify", "settingsUrl", "onPlan"])
+  )
     return "settings";
   if (u.provider !== "anthropic" && u.provider !== "openai" && u.provider !== "openrouter")
     return "settings.provider";
@@ -360,6 +365,9 @@ const settingsInvalid = (u: unknown): string | undefined => {
     return "settings.verify";
   const url = u.settingsUrl;
   if (url !== null && !isPage(url)) return "settings.settingsUrl";
+  // A ChatGPT plan calls OpenAI's models through Codex's backend, and nothing else.
+  if (typeof u.onPlan !== "boolean" || (u.onPlan && u.provider !== "openai"))
+    return "settings.onPlan";
   return undefined;
 };
 

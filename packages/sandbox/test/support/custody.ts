@@ -1,19 +1,26 @@
-// Custody for tests that do not look at it: a ledger kept in memory, and credentials that mint
-// obviously fake tokens, an hour long, and revoke them.
+// Custody for tests that do not look at it: a ledger and the model proxy's token kept in memory,
+// and credentials that mint obviously fake tokens, an hour long, and revoke them.
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as C from "../../src/custody.ts";
 import * as JR from "../../src/JobRunner.ts";
+import type * as P from "../../src/proxyToken.ts";
 import type * as O from "../../src/RunnerObject.ts";
 
-/** A storage's custody, in memory. */
+/** A storage's custody and proxy token, in memory. */
 export const custodyStore = () => {
   let ledger: C.Ledger | undefined;
+  let proxy: P.Held | undefined;
   return {
     custody: Effect.sync(() => ledger),
     putCustody: (l: C.Ledger) =>
       Effect.sync(() => {
         ledger = l;
+      }),
+    proxy: Effect.sync(() => proxy),
+    putProxy: (h: P.Held | undefined) =>
+      Effect.sync(() => {
+        proxy = h;
       }),
   };
 };

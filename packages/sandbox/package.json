@@ -21,6 +21,7 @@
     "@mergeloop/core": "workspace:*",
     "@mergeloop/gate": "workspace:*",
     "@mergeloop/protocol": "workspace:*",
+    "@mergeloop/proxy": "workspace:*",
     "alchemy": "2.0.0-beta.88",
     "effect": "4.2.1"
   },

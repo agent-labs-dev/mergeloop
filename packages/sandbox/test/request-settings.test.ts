@@ -63,6 +63,22 @@ describe("a request's settings", () => {
     expect(withSettings({ settingsUrl: null })._tag).toBe("Request");
   });
 
+  it("name a ChatGPT plan only for OpenAI's models, which only Codex's backend calls", () => {
+    expect(withSettings({ provider: "openai", onPlan: true })._tag).toBe("Request");
+    for (const provider of ["anthropic", "openrouter"])
+      expect(withSettings({ provider, onPlan: true }), provider).toEqual({
+        _tag: "Invalid",
+        reason: "settings.onPlan",
+      });
+    for (const provider of ["anthropic", "openai", "openrouter"])
+      expect(withSettings({ provider, onPlan: false })._tag, provider).toBe("Request");
+    const { onPlan: _, ...without } = SETTINGS;
+    expect(J.decodeRequest({ ...requestOf("fix"), settings: without })).toEqual({
+      _tag: "Invalid",
+      reason: "settings",
+    });
+  });
+
   it("are refused one field at a time", () => {
     const refused: Array<[Record<string, unknown>, string]> = [
       [{ provider: "gemini" }, "settings.provider"],
@@ -78,6 +94,8 @@ describe("a request's settings", () => {
       [{ settingsUrl: "http://mergeloop.test/acme/settings" }, "settings.settingsUrl"],
       [{ settingsUrl: "" }, "settings.settingsUrl"],
       [{ settingsUrl: `https://${"u".repeat(J.URL_MAX - 7)}` }, "settings.settingsUrl"],
+      [{ onPlan: "yes" }, "settings.onPlan"],
+      [{ onPlan: null }, "settings.onPlan"],
       [{ extra: 1 }, "settings"],
     ];
     for (const [more, reason] of refused)

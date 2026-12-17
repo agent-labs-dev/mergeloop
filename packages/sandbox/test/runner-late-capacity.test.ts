@@ -34,6 +34,7 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
       effort: "medium",
       verify: [],
       settingsUrl: null,
+      onPlan: false,
     },
   };
   const started = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0);

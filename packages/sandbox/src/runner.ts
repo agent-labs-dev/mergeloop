@@ -424,7 +424,8 @@ const sameRun = (job: Job, c: { readonly run: number }) => c.run === runOf(job.p
 const stops = (s: State) => s === "Stopping" || s.endsWith(":ending") || s === "Preparing:conflict";
 /** The box's container works: booting or working, before its deadlines and the job's ceiling. */
 const works = (s: State) => s.endsWith(":booting") || s.endsWith(":working");
-const boxEndsAt = (job: Job) => {
+/** When the phase's container must be done: the first of its deadlines and the job's ceiling. */
+export const boxEndsAt = (job: Job) => {
   const b = box_(job);
   return b === undefined ? -Infinity : boxDeadline(b, ceiling(job));
 };

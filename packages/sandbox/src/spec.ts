@@ -1,14 +1,13 @@
 // The spec a JobBox run fetches, written from the runner's record as the Rust's `job_spec` builds
 // it (`queue.rs:4149-4214`): the repo and the PR's head from GitHub's record (the derived job), what
 // it goes onto, its settings and its task from the request, and the Rust's own constants for the
-// agent's time and turns.
-//
-// Not yet: the agent's API token and its URL (`resolver.api`), the proxy's per-job token, which the
-// runner does not mint yet. Until it does, `api` is none, and a job whose agent is needed fails
-// saying there is no key.
+// agent's time and turns. The agent's API (`resolver.api`) is the model proxy's, with the
+// attempt's token (`proxyToken.ts`), for a job with an agent; none otherwise, and a job whose agent
+// is needed then fails saying there is no key, as the Rust's does without one.
 import { JobSpec, type Task as SpecTask } from "@mergeloop/protocol";
 import * as Schema from "effect/Schema";
 import type * as J from "./job.ts";
+import { baseUrl } from "./proxyToken.ts";
 import type * as R from "./runner.ts";
 
 /**
@@ -42,10 +41,11 @@ const encode = Schema.encodeSync(JobSpec);
 const decode = Schema.decodeUnknownSync(JobSpec);
 
 /**
- * The JobBox's spec for `job`, as JSON text. Throws for a record with no derived job: no JobBox
- * starts before its PR is read.
+ * The JobBox's spec for `job`, as JSON text, its agent calling the model proxy with `token`, the
+ * attempt's, if it was given one. Throws for a record with no derived job: no JobBox starts before
+ * its PR is read.
  */
-export const jobSpecOf = (job: R.Job): string => {
+export const jobSpecOf = (job: R.Job, token: string | null): string => {
   const d = job.derived;
   if (d === undefined) throw new Error("no spec before the PR is read");
   const r = job.request;
@@ -71,7 +71,11 @@ export const jobSpecOf = (job: R.Job): string => {
       effort: s.effort,
       timeout_secs: RESOLVER_TIMEOUT_SECS,
       max_turns: RESOLVER_MAX_TURNS,
-      api: null,
+      // Only an agent's: a token given to a job without one is not written.
+      api:
+        token === null || !d.agent
+          ? null
+          : { base_url: baseUrl(s.provider, s.model), token, on_plan: s.onPlan },
       // None for a fork's PR, whatever was asked: the Rust's `job_spec` gives it none.
       settings_url: d.fork ? null : s.settingsUrl,
     },

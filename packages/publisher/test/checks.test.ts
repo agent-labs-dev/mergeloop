@@ -270,11 +270,24 @@ describe("a commit of many parents", () => {
 
   it("is rejected, not a failure, as a fix's result or a rebase's, however many it has", async () => {
     const tree = plain(work, ["rev-parse", `${head}^{tree}`]);
-    for (const n of [2, 5_000]) {
-      const result = octopus(tree, head, trunk, n);
-      await expect(fix(result)).rejects.toThrow(new Checks.Rejected(MANY));
-      await expect(rebase(result, "either")).rejects.toThrow(new Checks.Rejected(MANY));
-    }
+    // 5,001 parents: past the small read of a commit's parents, which stops at two's worth.
+    const result = octopus(tree, head, trunk, 5_000);
+    await expect(fix(result)).rejects.toThrow(new Checks.Rejected(MANY));
+    await expect(rebase(result, "either")).rejects.toThrow(new Checks.Rejected(MANY));
+  });
+
+  it("is named for its parents' number, when the read of them is short enough to hold them", async () => {
+    const tree = plain(work, ["rev-parse", `${head}^{tree}`]);
+    await expect(fix(octopus(tree, head, trunk, 2))).rejects.toThrow(
+      new Checks.Rejected("the job's result has a commit of 3 parents"),
+    );
+  });
+
+  it("is rejected below a rebase's tip, though its line fits in the walk's bytes", async () => {
+    const tree = plain(work, ["rev-parse", `${trunk}^{tree}`]);
+    const below = octopus(tree, trunk, base, 100);
+    const tip = commitOn(below, { "a.txt": "pr\n" });
+    await expect(rebase(tip, "either")).rejects.toThrow(new Checks.Rejected(MANY));
   });
 
   it("is rejected below a rebase's tip", async () => {
@@ -282,6 +295,16 @@ describe("a commit of many parents", () => {
     const below = octopus(tree, trunk, base, 5_000);
     const tip = commitOn(below, { "a.txt": "pr\n" });
     await expect(rebase(tip, "either")).rejects.toThrow(new Checks.Rejected(MANY));
+  });
+});
+
+describe("a rebase's own reason", () => {
+  it("is too many commits, for five plain commits on a PR of one", async () => {
+    let tip = trunk;
+    for (let i = 0; i < 5; i++) tip = commitOn(tip, { "a.txt": `${i}\n` });
+    await expect(rebase(tip)).rejects.toThrow(
+      new Checks.Rejected("the rebase made more than 2 commits, the PR's and one more"),
+    );
   });
 });
 

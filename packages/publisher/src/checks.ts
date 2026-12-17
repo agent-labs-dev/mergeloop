@@ -20,7 +20,7 @@
 //
 // Every tree walk reads the trees itself (`Trees.diff`), within `PATHS_MAX` trees read and paths
 // found, and `WALK_BYTES` of them, each.
-import { Budget } from "@mergeloop/job";
+import { Budget, Child } from "@mergeloop/job";
 import type { Update } from "@mergeloop/protocol";
 import * as Git from "./git.ts";
 import * as Trees from "./trees.ts";
@@ -97,7 +97,7 @@ export const parents = async (repo: Git.Repo, rev: string) => {
     throw e;
   }
   const ps = line.split(" ").slice(1);
-  if (ps.length > 2) throw new Rejected(MANY_PARENTS);
+  if (ps.length > 2) throw new Rejected(`the job's result has a commit of ${ps.length} parents`);
   return ps;
 };
 
@@ -158,8 +158,13 @@ const checkRebase = async (
   await Git.stream(
     repo,
     ["rev-list", "--first-parent", "--parents", result, "--not", onto],
-    { entries: most, bytes: most * LINE_MAX, sep: "\n" },
-    (e) => walk.push(e.toString("latin1").split(" ")),
+    // Room for one read of git's output past the commits allowed, so a run of plain commits is
+    // counted, and refused, for its number; a line past one of two parents is refused for that.
+    { entries: most, bytes: most * LINE_MAX + Child.READ_MAX, sep: "\n" },
+    (e) => {
+      if (e.length > LINE_MAX) throw new Rejected(MANY_PARENTS);
+      walk.push(e.toString("latin1").split(" "));
+    },
   ).catch((e: unknown) => {
     if (e instanceof Git.GitFailed && e.bound === "entries")
       throw new Rejected(`the rebase made more than ${most} commits, the PR's and one more`);

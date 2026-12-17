@@ -26,6 +26,13 @@ const request: J.Request = {
   base: null,
   upstream: null,
   update: "rebase",
+  settings: {
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    effort: "medium",
+    verify: [],
+    settingsUrl: null,
+  },
 };
 
 const pr: J.Pr = {

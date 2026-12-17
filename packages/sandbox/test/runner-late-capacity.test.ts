@@ -13,7 +13,7 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
     expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
     task: "review",
     // Changed: params added, as a review now requires (R3-F5).
-    params: { base: "main", since: null, settings: {} },
+    params: { base: "main", since: null },
     agent: true,
     publishMode: "move",
     trunk: "main",
@@ -21,6 +21,13 @@ it("releases an acquired lease when an earlier capacity refusal arrives first", 
     base: null,
     upstream: null,
     update: "rebase",
+    settings: {
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "medium",
+      verify: [],
+      settingsUrl: null,
+    },
   };
   const started = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0);
   const command = started.effects.find((c) => c._tag === "AcquireLease");

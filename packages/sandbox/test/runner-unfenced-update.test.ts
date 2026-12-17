@@ -18,6 +18,13 @@ it("does not treat elapsed time as proof that a replayed update cannot still lan
     base: null,
     upstream: null,
     update: "rebase",
+    settings: {
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "medium",
+      verify: [],
+      settingsUrl: null,
+    },
   };
   const pr: Pr = {
     number: 5,

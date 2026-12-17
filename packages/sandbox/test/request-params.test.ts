@@ -24,13 +24,14 @@ const prng = (seed: number) => {
   };
 };
 
-/** Settings as a requester may encode them: any JSON, nested. */
-const settingsOf = (rand: () => number, depth = 0): J.Json => {
-  const r = rand();
-  if (depth > 2 || r < 0.3) return pick(rand, ["a", 1, true, null, "deep"]);
-  if (r < 0.6) return [settingsOf(rand, depth + 1), settingsOf(rand, depth + 1)];
-  return { model: "m", depth, inner: settingsOf(rand, depth + 1), effort: "high" };
-};
+/** Settings as a requester may name them: the agent's, and some verify commands. */
+const settingsOf = (rand: () => number): J.Settings => ({
+  provider: pick(rand, ["anthropic", "openai", "openrouter"] as const),
+  model: pick(rand, ["claude-opus-5-5", "gpt-5.5", "anthropic/claude-sonnet-5-5"]),
+  effort: pick(rand, ["low", "medium", "high"]),
+  verify: Array.from({ length: Math.floor(rand() * 3) }, (_, i) => `make check-${i}`),
+  settingsUrl: rand() < 0.5 ? null : "https://mergeloop.test/acme/settings",
+});
 const pick = <A>(rand: () => number, xs: ReadonlyArray<A>): A =>
   xs[Math.floor(rand() * xs.length)] as A;
 
@@ -50,12 +51,12 @@ const requestOf = (task: J.Task, rand: () => number): J.Request =>
     base: null,
     upstream: null,
     update: "rebase",
+    settings: settingsOf(rand),
     ...(task === "review"
       ? {
           params: {
             base: "base0",
             since: rand() < 0.5 ? null : "since0",
-            settings: settingsOf(rand),
           },
         }
       : task === "answer"
@@ -63,7 +64,6 @@ const requestOf = (task: J.Task, rand: () => number): J.Request =>
             params: {
               reviewId: 9,
               question: { id: "q1", finding: rand() < 0.5 ? null : "f1", body: "why?" },
-              settings: settingsOf(rand),
             },
           }
         : {}),
@@ -285,36 +285,49 @@ describe("what a job is asked", () => {
         refused("a fractional repo id", { ...r, repoId: 4.2 });
         refused("not an object", [r]);
         for (const [path] of changedAlone(r))
-          if (!path.startsWith("params.settings"))
-            refused(`${path} as an object`, setAt(r, path.split("."), { a: 1 }));
+          refused(`${path} as an object`, setAt(r, path.split("."), { a: 1 }));
       }
     expect(cases).toBeGreaterThan(200);
   });
 
   it("takes a request at its bounds, and refuses one past them", () => {
-    const base = requestOf("review", prng(3)) as Extract<J.Request, { task: "review" }>;
-    const withSettings = (settings: J.Json) => ({
-      ...base,
-      params: { ...base.params, settings },
-    });
-    // Its text at the size bound, then one over.
-    const fill = J.REQUEST_MAX_CHARS - JSON.stringify(withSettings("")).length;
-    expect(J.decodeRequest(withSettings("x".repeat(fill)))._tag).toBe("Request");
-    expect(J.decodeRequest(withSettings("x".repeat(fill + 1)))._tag).toBe("Invalid");
-    // Its nesting at the depth bound, then one deeper: the request nests two, its settings the rest.
+    const base = requestOf("review", prng(3));
+    // Its text at the size bound, then one over: filled with verify commands, each within its own.
+    const withVerify = (chars: number) => {
+      const empty = JSON.stringify({ ...base, settings: { ...base.settings, verify: [] } }).length;
+      const left = chars - empty;
+      // Each command takes its text, two quotes, and a comma but the first.
+      const k = Math.ceil((left + 1) / (J.COMMAND_MAX + 3));
+      const text = left - 2 * k - (k - 1);
+      const verify = Array.from({ length: k }, (_, i) =>
+        "x".repeat(Math.floor(text / k) + (i < text % k ? 1 : 0)),
+      );
+      return { ...base, settings: { ...base.settings, verify } };
+    };
+    const at = withVerify(J.REQUEST_MAX_CHARS);
+    expect(JSON.stringify(at).length).toBe(J.REQUEST_MAX_CHARS);
+    expect(J.decodeRequest(at)._tag).toBe("Request");
+    const past = { ...at, settings: { ...at.settings, verify: [...at.settings.verify] } };
+    past.settings.verify[0] = `${past.settings.verify[0]}x`;
+    expect(J.decodeRequest(past)).toEqual({ _tag: "Invalid", reason: "too large" });
+    // Nesting past the depth bound is refused as such, before it is read; at it, by its shape.
     const nested = (n: number): J.Json => {
       let v: J.Json = 1;
       for (let i = 0; i < n; i++) v = [v];
       return v;
     };
-    const room = J.REQUEST_MAX_DEPTH - 2;
-    expect(J.decodeRequest(withSettings(nested(room)))._tag).toBe("Request");
-    expect(J.decodeRequest(withSettings(nested(room + 1)))._tag).toBe("Invalid");
+    const room = J.REQUEST_MAX_DEPTH - 1;
+    expect(J.decodeRequest({ ...base, requesterId: nested(room) })).toEqual({
+      _tag: "Invalid",
+      reason: "a text field",
+    });
+    expect(J.decodeRequest({ ...base, requesterId: nested(room + 1) })).toEqual({
+      _tag: "Invalid",
+      reason: "too deep",
+    });
     // Brackets and escaped quotes in a string nest nothing.
     const text = `\\"${"[{".repeat(J.REQUEST_MAX_DEPTH)}\\"`;
-    expect(
-      J.decodeRequest(withSettings({ text: nested(room - 1) as J.Json, also: text }))._tag,
-    ).toBe("Request");
+    expect(J.decodeRequest({ ...base, requesterId: text })._tag).toBe("Request");
   });
 
   it.effect(
@@ -384,7 +397,7 @@ describe("what a job is asked", () => {
         for (const [kind, make] of kinds)
           for (const task of TASKS) {
             const r = requestOf(task, prng(7));
-            // At every leaf, the settings among them, and as the whole input.
+            // At every leaf, and as the whole input.
             const inputs: Array<[string, unknown]> = [
               ["the whole request", make()],
               ...changedAlone(r).map(([path]): [string, unknown] => [
@@ -392,11 +405,6 @@ describe("what a job is asked", () => {
                 setAt(r, path.split("."), make()),
               ]),
             ];
-            if (task === "review" || task === "answer")
-              inputs.push([
-                "params.settings",
-                setAt(r, ["params", "settings"], { nested: [make(), { deeper: make() }] }),
-              ]);
             for (const [where, input] of inputs) {
               const label = `${kind} at ${where}, ${task}`;
               const w = memoryWorld();
@@ -460,13 +468,11 @@ describe("what a job is asked", () => {
   it("R3-F5: canonical respects toJSON so Date values match JSON round-trip and do not collide with {}", () => {
     const d1 = new Date(1_000);
     const d2 = new Date(2_000);
-    const withSettings = (settings: unknown) => ({
-      ...requestOf("review", prng(1)),
-      params: { base: "main", since: null, settings },
-    });
+    // At a text leaf, where a date's JSON is taken: the settings are typed, and take none.
+    const withSettings = (at: unknown) => ({ ...requestOf("review", prng(1)), requesterId: at });
     const one = J.decodeRequest(withSettings(d1));
     const two = J.decodeRequest(withSettings(d2));
-    const none = J.decodeRequest(withSettings({}));
+    const none = J.decodeRequest(withSettings("{}"));
     if (one._tag !== "Request" || two._tag !== "Request" || none._tag !== "Request")
       throw new Error("a date is stored as its JSON");
     expect(JR.canonical(one.request)).not.toBe(JR.canonical(two.request));
@@ -484,10 +490,7 @@ describe("what a job is asked", () => {
     const cyclic: Record<string, unknown> = {};
     cyclic.self = cyclic;
     for (const settings of [deep, cyclic]) {
-      const res = J.decodeRequest({
-        ...requestOf("review", prng(1)),
-        params: { base: "main", since: null, settings },
-      });
+      const res = J.decodeRequest({ ...requestOf("review", prng(1)), settings });
       expect(res._tag).toBe("Invalid");
     }
   });
@@ -502,11 +505,15 @@ describe("what a job is asked", () => {
       value: () => "boom",
       enumerable: false,
     });
-    for (const settings of [sparse, hiddenToJson]) {
-      const req = {
-        ...requestOf("review", prng(1)),
-        params: { base: "main", since: null, settings },
-      };
+    // A hole in the verify commands is a `null`, which no command is: refused. A hidden `toJSON`
+    // at a text leaf is what it gives: taken, and the same read back.
+    const holed = { ...requestOf("review", prng(1)) };
+    expect(J.decodeRequest({ ...holed, settings: { ...holed.settings, verify: sparse } })).toEqual({
+      _tag: "Invalid",
+      reason: "settings.verify",
+    });
+    for (const at of [hiddenToJson]) {
+      const req = { ...requestOf("review", prng(1)), requesterId: at };
       const decoded = J.decodeRequest(req);
       expect(decoded._tag).toBe("Request");
       if (decoded._tag !== "Request") continue;

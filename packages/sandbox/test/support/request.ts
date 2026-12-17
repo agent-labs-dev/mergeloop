@@ -1,15 +1,23 @@
 // Requests for the tests: every task's shape, a review's and an answer's with their parameters.
 import type * as J from "../../src/job.ts";
 
+/** The settings a test's job is asked with. */
+export const SETTINGS: J.Settings = {
+  provider: "anthropic",
+  model: "claude-opus-5-5",
+  effort: "medium",
+  verify: [],
+  settingsUrl: "https://mergeloop.test/acme/settings",
+};
+
 /** The commit a test's job goes onto. */
 export const TRUNK_SHA = "7".repeat(40);
 
 export const PARAMS = {
-  review: { base: "main", since: null, settings: { model: "m" } },
+  review: { base: "main", since: null },
   answer: {
     reviewId: 1,
     question: { id: "q1", finding: null, body: "why?" },
-    settings: { model: "m" },
   },
 } as const satisfies { review: J.ReviewParams; answer: J.AnswerParams };
 
@@ -30,6 +38,7 @@ export const requestOf = (task: J.Task = "review", more: Partial<J.Request> = {}
     base: null,
     upstream: null,
     update: "rebase",
+    settings: SETTINGS,
     ...params,
     ...more,
     task,

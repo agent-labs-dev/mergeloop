@@ -12,6 +12,65 @@ export type Json =
   | ReadonlyArray<Json>
   | { readonly [key: string]: Json };
 
+/** Whose model the agent runs: the job spec's `provider`. */
+export type Provider = "anthropic" | "openai" | "openrouter";
+
+/**
+ * What the job's spec takes from the repo's and the workspace's configuration, as the Rust's
+ * `job_spec` reads it: the agent's provider, model and effort for this job's task (the task's own
+ * model over the default, as `AgentSettings::model` picks it), the repo's verify commands, and the
+ * workspace's settings page a failure links to (none for a fork's PR).
+ */
+// A type, not an interface: a request is JSON, and only a type literal is one by its shape.
+export type Settings = {
+  readonly provider: Provider;
+  readonly model: string;
+  readonly effort: string;
+  readonly verify: ReadonlyArray<string>;
+  readonly settingsUrl: string | null;
+};
+
+/** The longest model name and effort a request names, in bytes of UTF-8. */
+export const MODEL_MAX = 256;
+export const EFFORT_MAX = 64;
+/** The most verify commands a request names, and the longest of each in bytes of UTF-8. */
+export const VERIFY_MAX = 32;
+export const COMMAND_MAX = 4096;
+/** The longest settings page a request names, in bytes of UTF-8. */
+export const URL_MAX = 2048;
+
+/** UTF-8 bytes of `s`. */
+export const bytesOf = (s: string): number => new TextEncoder().encode(s).length;
+
+/**
+ * A text as a request may carry one: within `max` bytes of UTF-8, no NUL, and well formed, with
+ * no lone surrogate. Every text a request carries is one.
+ */
+export const isText = (u: unknown, max: number, empty = false): u is string =>
+  typeof u === "string" &&
+  (empty || u !== "") &&
+  !u.includes("\0") &&
+  u.isWellFormed() &&
+  bytesOf(u) <= max;
+
+/**
+ * A name a CLI is given as one argument's value, as a model or an effort: printable ASCII, no
+ * whitespace, not starting with `-`, so it is never read as an option.
+ */
+const isToken = (u: unknown, max: number): u is string =>
+  isText(u, max) && /^[\x21-\x7e]+$/.test(u) && !u.startsWith("-");
+
+/** A settings page: an `https` URL, which a URL with no host is not, printable ASCII. */
+const isPage = (u: unknown): u is string => {
+  if (!isText(u, URL_MAX) || !/^[\x21-\x7e]+$/.test(u)) return false;
+  try {
+    const url = new URL(u);
+    return url.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
+
 /** How a rebase brings the PR up to date with its trunk: the job spec's `update`. */
 export type Update = "rebase" | "merge" | "either";
 
@@ -39,6 +98,7 @@ type Asked = {
   /** A stack layer's: the layer below's head as it was, from which the layer's own commits start. */
   readonly upstream: string | null;
   readonly update: Update;
+  readonly settings: Settings;
 };
 
 /**
@@ -79,8 +139,6 @@ export type ReviewParams = {
   readonly base: string;
   /** Review only the commits after this one. */
   readonly since: string | null;
-  /** The review's settings, with its model, as the requester encoded them. */
-  readonly settings: Json;
 };
 
 /** An answer's own: the review it answers about, and the question. */
@@ -91,7 +149,6 @@ export type AnswerParams = {
     readonly finding: string | null;
     readonly body: string;
   };
-  readonly settings: Json;
 };
 
 /**
@@ -148,6 +205,7 @@ const ASKED = [
   "base",
   "upstream",
   "update",
+  "settings",
   "task",
 ] as const;
 
@@ -175,6 +233,22 @@ export const decodeRequest = (
   if (text.length > REQUEST_MAX_CHARS) return invalid("too large");
   if (depthOf(text) > REQUEST_MAX_DEPTH) return invalid("too deep");
   return shaped(JSON.parse(text) as unknown);
+};
+
+/** Why `u` is not a request's settings, if it is not: their field, named. */
+const settingsInvalid = (u: unknown): string | undefined => {
+  if (!isObject(u) || !exactly(u, ["provider", "model", "effort", "verify", "settingsUrl"]))
+    return "settings";
+  if (u.provider !== "anthropic" && u.provider !== "openai" && u.provider !== "openrouter")
+    return "settings.provider";
+  if (!isToken(u.model, MODEL_MAX)) return "settings.model";
+  if (!isToken(u.effort, EFFORT_MAX)) return "settings.effort";
+  const v = u.verify;
+  if (!Array.isArray(v) || v.length > VERIFY_MAX || !v.every((c) => isText(c, COMMAND_MAX)))
+    return "settings.verify";
+  const url = u.settingsUrl;
+  if (url !== null && !isPage(url)) return "settings.settingsUrl";
+  return undefined;
 };
 
 /** A value read from JSON text, as a request, if it has its task's shape exactly. */
@@ -209,12 +283,14 @@ const shaped = (
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
   const p = u.params;
+  const settings = settingsInvalid(u.settings);
+  if (settings !== undefined) return invalid(settings);
   if (task === "review") {
-    if (!isObject(p) || !exactly(p, ["base", "since", "settings"])) return invalid("params");
+    if (!isObject(p) || !exactly(p, ["base", "since"])) return invalid("params");
     if (!isString(p.base) || !(p.since === null || isString(p.since))) return invalid("params");
   }
   if (task === "answer") {
-    if (!isObject(p) || !exactly(p, ["reviewId", "question", "settings"])) return invalid("params");
+    if (!isObject(p) || !exactly(p, ["reviewId", "question"])) return invalid("params");
     const q = p.question;
     if (!isInt(p.reviewId) || !isObject(q)) return invalid("params");
     if (!exactly(q, ["id", "finding", "body"]) || !isString(q.id) || !isString(q.body))

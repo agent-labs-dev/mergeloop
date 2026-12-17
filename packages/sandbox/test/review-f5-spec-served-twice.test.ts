@@ -19,7 +19,7 @@ const request: J.Request = {
   expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   task: "review",
   // Changed: params added, as a review now requires (R3-F5).
-  params: { base: "main", since: null, settings: {} },
+  params: { base: "main", since: null },
   agent: true,
   publishMode: "move",
   trunk: "main",
@@ -27,6 +27,13 @@ const request: J.Request = {
   base: null,
   upstream: null,
   update: "rebase",
+  settings: {
+    provider: "anthropic",
+    model: "claude-opus-5-5",
+    effort: "medium",
+    verify: [],
+    settingsUrl: null,
+  },
 };
 
 const pr: J.Pr = {

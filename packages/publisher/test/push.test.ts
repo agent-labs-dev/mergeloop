@@ -132,4 +132,40 @@ describe("a push phase", () => {
     expect(x.said).toEqual([]);
     expect(x.pushed).toEqual([]);
   });
+
+  it("ends with no report on a push past its time, or killed: only a refusal is reported", async () => {
+    for (const failed of [
+      new Git.GitFailed("git push", "past 600s", { bound: "time" }),
+      new Git.GitFailed("git push", "killed by SIGKILL", { code: null }),
+    ]) {
+      const r = repos();
+      const x = world(r);
+      await expect(
+        Push.push({ ...x.w, push: async () => Promise.reject(failed) }, spec(r)),
+      ).rejects.toBe(failed);
+      expect(x.said).toEqual(["POST /fetched"]);
+      s.done();
+      s = scratch();
+    }
+    expect(Push.PUSH_MS).toBe(10 * 60_000);
+  });
+
+  it("reports git's reason as printable text, its end kept within a thousand characters", async () => {
+    const r = repos();
+    const x = world(r);
+    const said = `${"x".repeat(5000)}\u0000\u001b[31m! [rejected] feature (stale info)`;
+    const report = await Push.push(
+      {
+        ...x.w,
+        push: async () =>
+          Promise.reject(new Git.GitFailed("git push", "refused", { code: 1, stderr: said })),
+      },
+      spec(r),
+    );
+    const reason = (report as { reason: string }).reason;
+    expect(reason).toMatch(
+      /^the push to the fork was refused: x+\?\?\[31m! \[rejected\] feature \(stale info\)$/,
+    );
+    expect(reason.length).toBeLessThanOrEqual("the push to the fork was refused: ".length + 1000);
+  });
 });

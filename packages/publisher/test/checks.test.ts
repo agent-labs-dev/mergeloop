@@ -100,9 +100,13 @@ describe("a fix", { timeout: 120_000 }, () => {
   });
 
   it("is refused where it changes CI's or the queue's config", async () => {
-    const result = commitOn(head, { ".github/workflows/ci.yml": "x\n", ".mergeloop/x": "x\n" });
+    const result = commitOn(head, {
+      ".github/workflows/ci.yml": "x\n",
+      ".mergeloop/x": "x\n",
+      ".mergepatrol/y": "x\n",
+    });
     await expect(fix(result)).rejects.toThrow(
-      "the fix changed files it may not: .github/workflows/ci.yml, .mergeloop/x",
+      "the fix changed files it may not: .github/workflows/ci.yml, .mergeloop/x, .mergepatrol/y",
     );
   });
 
@@ -249,5 +253,42 @@ describe("a merge", () => {
     plain(work, ["commit", "-q", "-a", "--amend", "--no-edit"]);
     const merged = keep(plain(work, ["rev-parse", "HEAD"]));
     await expect(rebase(merged, "either")).rejects.toThrow("outside the PR: b.txt");
+  });
+});
+
+describe("a commit of many parents", () => {
+  /** A commit of `tree` whose parents are `first`, then `rest` repeated `n` times. */
+  const octopus = (tree: string, first: string, rest: string, n: number) =>
+    keep(
+      plain(
+        work,
+        ["hash-object", "-t", "commit", "-w", "--stdin"],
+        `tree ${tree}\nparent ${first}\n${`parent ${rest}\n`.repeat(n)}author T <t@example.com> 1767225600 +0000\ncommitter T <t@example.com> 1767225600 +0000\n\noctopus\n`,
+      ),
+    );
+  const MANY = "the job's result has a commit of more than two parents";
+
+  it("is rejected, not a failure, as a fix's result or a rebase's, however many it has", async () => {
+    const tree = plain(work, ["rev-parse", `${head}^{tree}`]);
+    for (const n of [2, 5_000]) {
+      const result = octopus(tree, head, trunk, n);
+      await expect(fix(result)).rejects.toThrow(new Checks.Rejected(MANY));
+      await expect(rebase(result, "either")).rejects.toThrow(new Checks.Rejected(MANY));
+    }
+  });
+
+  it("is rejected below a rebase's tip", async () => {
+    const tree = plain(work, ["rev-parse", `${trunk}^{tree}`]);
+    const below = octopus(tree, trunk, base, 5_000);
+    const tip = commitOn(below, { "a.txt": "pr\n" });
+    await expect(rebase(tip, "either")).rejects.toThrow(new Checks.Rejected(MANY));
+  });
+});
+
+describe("a merge's parents", () => {
+  it("are refused when its first is not the PR's head, though its second is the base", async () => {
+    const other = commitOn(base, { "a.txt": "other\n" });
+    const merged = commitOf(plain(work, ["rev-parse", `${other}^{tree}`]), other, trunk);
+    await expect(rebase(merged, "either")).rejects.toThrow("not of the base branch");
   });
 });

@@ -68,7 +68,7 @@ const changes = async (
       throw new Rejected(`the job's result's tree walk passes ${PATHS_MAX} paths and trees`);
     if (e instanceof Trees.Past && e.bound === "bytes")
       throw new Rejected(`the job's result's tree walk passes ${WALK_BYTES} bytes`);
-    if (e instanceof Trees.NotUtf8) throw new Rejected(e.message);
+    if (e instanceof Trees.NotUtf8 || e instanceof Trees.TooLong) throw new Rejected(e.message);
     throw e;
   }
 };
@@ -79,9 +79,27 @@ const paths = async (objects: Trees.Objects, from: string, to: string) => {
   return found;
 };
 
-/** The parents of `rev`, the first first. */
-export const parents = async (repo: Git.Repo, rev: string) =>
-  (await Git.text(repo, ["rev-list", "--parents", "-n1", rev])).split(" ").slice(1);
+/**
+ * The most a line of `rev-list --parents` takes for a commit of two parents, ids of SHA-256 or
+ * shorter: what a line past it holds is a commit no check takes.
+ */
+const LINE_MAX = 3 * 65;
+
+const MANY_PARENTS = "the job's result has a commit of more than two parents";
+
+/** The parents of `rev`, the first first: a commit of more than two is `Rejected`, on a small read. */
+export const parents = async (repo: Git.Repo, rev: string) => {
+  let line: string;
+  try {
+    line = await Git.text(repo, ["rev-list", "--parents", "-n1", rev], { bytes: LINE_MAX });
+  } catch (e) {
+    if (e instanceof Git.GitFailed && e.bound === "bytes") throw new Rejected(MANY_PARENTS);
+    throw e;
+  }
+  const ps = line.split(" ").slice(1);
+  if (ps.length > 2) throw new Rejected(MANY_PARENTS);
+  return ps;
+};
 
 /** Fails with `Rejected` unless `result` is what `task` may hand back. Whether it is a merge. */
 export const check = async (repo: Git.Repo, task: Task, result: string): Promise<boolean> => {
@@ -140,11 +158,12 @@ const checkRebase = async (
   await Git.stream(
     repo,
     ["rev-list", "--first-parent", "--parents", result, "--not", onto],
-    { entries: most, sep: "\n" },
+    { entries: most, bytes: most * LINE_MAX, sep: "\n" },
     (e) => walk.push(e.toString("latin1").split(" ")),
   ).catch((e: unknown) => {
     if (e instanceof Git.GitFailed && e.bound === "entries")
       throw new Rejected(`the rebase made more than ${most} commits, the PR's and one more`);
+    if (e instanceof Git.GitFailed && e.bound === "bytes") throw new Rejected(MANY_PARENTS);
     throw e;
   });
   for (const [c, ...ps] of walk)

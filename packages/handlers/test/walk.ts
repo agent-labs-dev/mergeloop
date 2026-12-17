@@ -18,6 +18,7 @@ import type * as Supervisor from "effect/Supervisor";
 import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { ask } from "../../auth/src/consent.ts";
+import entries from "../src/changelog.json" with { type: "json" };
 import {
   ATTEMPTS,
   CHECKOUT_CALLS,
@@ -323,6 +324,9 @@ const asStripeHasIt = (step: Step) => {
     : `stored ${JSON.stringify(row)}, not Stripe's`;
 };
 
+/** The changelog's newest entry, which `/api/changelog` answers first. */
+const newest = entries[0]?.slug;
+
 export const RULES: Readonly<Record<string, Rule>> = {
   "auth.session": {
     rust: "no Caller: the view of whatever session the request holds; a token or a setup session is no user",
@@ -333,6 +337,14 @@ export const RULES: Readonly<Record<string, Rule>> = {
       return shown === (kind === "user" || kind === "other")
         ? undefined
         : "shows the user iff signed in";
+    },
+  },
+  "changelog.latest": {
+    rust: "no Caller: public, as /changelog is; the newest 20 entries",
+    status: all(200),
+    holds: (_kind, a) => {
+      const shown = jsonOf(a) as Array<{ slug: string }> | undefined;
+      return shown?.length === 20 && shown[0]?.slug === newest ? undefined : "not the newest 20";
     },
   },
   "auth.unlock": { rust: "no Caller: setup is done once the App exists, 409", status: all(409) },

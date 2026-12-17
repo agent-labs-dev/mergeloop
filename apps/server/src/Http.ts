@@ -2,8 +2,8 @@
 //
 // What it answers today: the probe, the dev routes, MCP's protocol, GitHub's webhook (`Webhooks.ts`),
 // and `@mergeloop/handlers`' groups: sessions and sign-in with first-run setup, the OAuth server,
-// the workspace's settings, the queue's history and statistics, the workspace's plan and Stripe's
-// webhook.
+// the workspace's settings, the queue's history and statistics, the workspace's plan, Stripe's
+// webhook and the changelog.
 // Every other route's port answers 501 until its ticket lands (`notImplementedExcept`). Who calls
 // comes from `Auth` over the Worker's sessions (`callersFromAuth`): the route's caller and MCP's
 // bearer together, the caller's check on the request's one clock.

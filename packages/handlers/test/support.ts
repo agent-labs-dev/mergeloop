@@ -24,6 +24,7 @@ import { type Call, type Options, type Scripted, world } from "../../auth/test/s
 import {
   AuthLive,
   BillingLive,
+  ChangelogLive,
   type ChatGptLogin,
   type DeviceLogin,
   GitHubAccess,
@@ -276,6 +277,7 @@ const LIVE = {
   reviewStats: ReviewStatsLive,
   billing: BillingLive,
   webhooks: WebhooksLive,
+  changelog: ChangelogLive,
 } as const;
 
 export interface AppOptions extends Options {

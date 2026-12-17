@@ -174,7 +174,10 @@ describe("crates/web/src/lib.rs", () => {
       Effect.gen(function* () {
         yield* session("tok");
         for (const route of ROUTES) {
-          if (route.tool === undefined || route.path === "/api/session") continue;
+          // The session status and the changelog alone are public.
+          if (route.tool === undefined || ["/api/session", "/api/changelog"].includes(route.path)) {
+            continue;
+          }
           const auths: Array<Record<string, string>> = [
             {},
             { authorization: "Bearer nope" },

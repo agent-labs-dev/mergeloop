@@ -86,10 +86,10 @@
 //    (`owners.ts`' `WRITES`); `/api/v1`, 84 a caller a minute (`v1.ts`). On a deployment,
 //    Cloudflare's rate-limit bindings count them, per location.
 //
-// What stays 501: `pull_status`, which reads a repo's queue; the queue's `lanes`, `open_pulls` and
-// `events`, which read a repo's object and GitHub; GitHub's webhook. The changelog group is not
-// here: its entries are built into the Rust's binary from `content/changelog/`, which the
-// Worker's build does not bundle yet.
+// What stays 501: `pull_status`, which reads a repo's queue; the queue's `open_pulls` and `events`,
+// which read a repo's object and GitHub; GitHub's webhook, which the Worker mounts itself. The
+// changelog's entries, which the Rust builds into its binary, are `changelog.json`, written from
+// `content/changelog/` by `pnpm changelog`.
 //
 // Where the history routes differ from the Rust on purpose, each with the test that holds it:
 //
@@ -163,6 +163,7 @@
 import * as Layer from "effect/Layer";
 import { AuthLive } from "./auth.ts";
 import { BillingLive } from "./billing.ts";
+import { ChangelogLive } from "./changelogRoute.ts";
 import { OAuthLive } from "./oauth.ts";
 import { QueueLive } from "./queue.ts";
 import { ReposLive } from "./repos.ts";
@@ -196,6 +197,7 @@ export {
   WEBHOOK_MS,
   WEBHOOK_WRITES,
 } from "./billing.ts";
+export { ChangelogLive } from "./changelogRoute.ts";
 export { InstanceDefaults, RUST_DEFAULTS } from "./InstanceDefaults.ts";
 export {
   type Allowance,
@@ -301,6 +303,7 @@ export const GROUPS = [
   "reviewStats",
   "billing",
   "webhooks",
+  "changelog",
 ] as const;
 
 /** Every port of `GROUPS`, real. */
@@ -314,4 +317,5 @@ export const HandlersLive = Layer.mergeAll(
   ReviewStatsLive,
   BillingLive,
   WebhooksLive,
+  ChangelogLive,
 );

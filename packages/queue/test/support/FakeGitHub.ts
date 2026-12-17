@@ -121,6 +121,8 @@ export class State {
   merged: Array<PrNumber> = [];
   /** Trees by commit, as the PRs merged into them in order: `t-1-2`. Unknown commits are `t`. */
   trees = new Map<string, string>();
+  /** Commits a test made, by sha: their parents and message, as `commit` reads them. */
+  made = new Map<string, { parents: ReadonlyArray<string>; message: string }>();
   /** The PR whose change breaks CI: every commit that has it fails `ci`. */
   breaks: Option.Option<PrNumber> = Option.none();
   /** PRs that conflict when merged into a batch. */
@@ -1229,6 +1231,8 @@ export class Fake {
           return 1000 + s.drafts.length;
         }),
       commitTree: (_, sha) => ok(() => s.tree(sha)),
+      commit: (_, sha) =>
+        ok(() => ({ tree: s.tree(sha), ...(s.made.get(sha) ?? { parents: [], message: "" }) })),
       // The TypeScript contract: a label the repo has already is no failure. The Rust's fake
       // asserted it was never created twice.
       createLabel: (_, label: RepoConfig.LabelSpec) =>

@@ -34,6 +34,7 @@ export const GITHUB_METHODS = [
   "mergeIntoBranch",
   "openDraftPr",
   "commitTree",
+  "commit",
   "createLabel",
   "addLabel",
   "removeLabel",

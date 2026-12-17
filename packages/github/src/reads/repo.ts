@@ -4,6 +4,7 @@ import { type PrNumber, RepoConfig, type RepoName, Trailers } from "@mergeloop/c
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
+import type { Commit } from "../GitHub.ts";
 import * as Q from "../graphql/queries.ts";
 import type { Api } from "../http/Api.ts";
 import { Cursors } from "../http/paging.ts";
@@ -457,4 +458,17 @@ export const mergeState = (
 export const commitTree = (api: Api_, repo: RepoName, sha: string) =>
   Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}/git/commits/${sha}`), (r) =>
     required(str(at(r, "tree", "sha")), "commit tree"),
+  );
+
+/** Commit `sha` as Git has it: its tree, its parents in order, and its message. */
+export const commit = (api: Api_, repo: RepoName, sha: string) =>
+  Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}/git/commits/${sha}`), (r) =>
+    Effect.gen(function* () {
+      const tree = yield* required(str(at(r, "tree", "sha")), "commit tree");
+      const listed = yield* required(arr(at(r, "parents")), "commit parents");
+      const parents: Array<string> = [];
+      for (const p of listed) parents.push(yield* required(str(at(p, "sha")), "commit parent"));
+      const message = yield* required(str(at(r, "message")), "commit message");
+      return { tree, parents, message } satisfies Commit;
+    }),
   );

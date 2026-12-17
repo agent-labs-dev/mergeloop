@@ -576,6 +576,7 @@ describe("hardening", () => {
         (gh) => gh.failedJobs(repo(), 1, ["gate"]),
         (gh) => gh.mergedAs(repo(), 7, "h"),
         (gh) => gh.commitTree(repo(), "c"),
+        (gh) => gh.commit(repo(), "c"),
         (gh) => gh.commitMessages(repo(), 7),
         (gh) => gh.prBody(repo(), 7),
         (gh) => gh.unresolvedThreads(repo(), 7),

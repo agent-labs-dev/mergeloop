@@ -27,6 +27,14 @@ import type {
   RepoSnapshot,
 } from "./pullRequest.ts";
 
+/** A commit as Git has it. */
+export interface Commit {
+  readonly tree: string;
+  /** In order: the first is the one it was made on. */
+  readonly parents: ReadonlyArray<string>;
+  readonly message: string;
+}
+
 export class GitHub extends Context.Service<
   GitHub,
   {
@@ -381,6 +389,13 @@ export class GitHub extends Context.Service<
      * Requests: 1.
      */
     readonly commitTree: (repo: RepoName, sha: string) => Effect.Effect<string, GitHubError>;
+    /**
+     * Commit `sha` as Git has it: its tree, its parents in order, and its message. A commit is
+     * immutable, so this never lags a push.
+     *
+     * Requests: 1.
+     */
+    readonly commit: (repo: RepoName, sha: string) => Effect.Effect<Commit, GitHubError>;
     /**
      * Creates the label, unless the repo already has it (422, `already_exists`).
      *

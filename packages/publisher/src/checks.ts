@@ -48,6 +48,13 @@ export type Task =
       readonly update: Update;
     };
 
+/** The paths a refusal names: the first `NAMED`, and how many more. */
+export const NAMED = 10;
+export const named = (paths: ReadonlyArray<string>) =>
+  paths.length <= NAMED
+    ? paths.join(", ")
+    : `${paths.slice(0, NAMED).join(", ")} and ${paths.length - NAMED} more`;
+
 /** A result the checks refuse: why, in words a job's failure can carry. */
 export class Rejected extends Error {}
 
@@ -139,9 +146,9 @@ const checkFix = async (repo: Git.Repo, objects: Trees.Objects, head: string, re
     if ((c.to === GITLINK || c.to === SYMLINK) && c.from !== c.to) links.push(c.path);
   });
   if (protectedPaths.length > 0)
-    throw new Rejected(`the fix changed files it may not: ${protectedPaths.join(", ")}`);
+    throw new Rejected(`the fix changed files it may not: ${named(protectedPaths)}`);
   if (links.length > 0)
-    throw new Rejected(`the fix adds a submodule or a symlink: ${links.join(", ")}`);
+    throw new Rejected(`the fix adds a submodule or a symlink: ${named(links)}`);
 };
 
 const outside = (changed: Set<string>, pr: Set<string>) => [...changed].filter((f) => !pr.has(f));
@@ -162,7 +169,7 @@ const checkRebase = async (
       throw new Rejected("the job's merge is not of the base branch into the PR");
     const out = outside(await paths(objects, onto, result), pr);
     if (out.length > 0)
-      throw new Rejected(`the rebase changed files outside the PR: ${out.join(", ")}`);
+      throw new Rejected(`the rebase changed files outside the PR: ${named(out)}`);
     return true;
   }
   const most = Number(await Git.text(repo, ["rev-list", "--count", `${start}..${head}`])) + 1;
@@ -193,9 +200,7 @@ const checkRebase = async (
   for (const [c = "", p = ""] of walk.toReversed()) {
     const out = outside(await paths(objects, p, c), pr);
     if (out.length > 0)
-      throw new Rejected(
-        `the rebase's commit ${c} changed files outside the PR: ${out.join(", ")}`,
-      );
+      throw new Rejected(`the rebase's commit ${c} changed files outside the PR: ${named(out)}`);
   }
   return false;
 };

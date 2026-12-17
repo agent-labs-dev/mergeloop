@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Publisher } from "@mergeloop/protocol";
+import { type Publisher, Publisher as PublisherProtocol } from "@mergeloop/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Mailbox, Publishing, Remote } from "../src/index.ts";
 import { fakeGitHub } from "./fakeGitHub.ts";
@@ -47,16 +47,19 @@ const github = () => {
 /** The job's result, as its program bundles it: `refs/heads/result`, past the commits it built on. */
 const bundled = (
   tree: (g: ReturnType<typeof build>) => string,
-  parent: string,
+  parent: string | ReadonlyArray<string>,
   exclude: ReadonlyArray<string>,
+  o: { readonly message?: string; readonly ref?: string } = {},
 ) => {
   const job = join(s.dir, "job.git");
   plain(s.dir, ["clone", "-q", "--bare", gh.gitDir, job]);
   const g = build(at(job));
-  const result = g.commit(tree(g), "add p", parent);
-  at(job)(["update-ref", "refs/heads/result", result]);
+  const parents = typeof parent === "string" ? [parent] : parent;
+  const result = g.commit(tree(g), o.message ?? "add p", ...parents);
+  const ref = o.ref ?? "refs/heads/result";
+  at(job)(["update-ref", ref, result]);
   const path = join(s.dir, "job.bundle");
-  at(job)(["bundle", "create", "-q", path, "refs/heads/result", ...exclude.map((e) => `^${e}`)]);
+  at(job)(["bundle", "create", "-q", path, ref, ...exclude.map((e) => `^${e}`)]);
   const bytes = readFileSync(path);
   // Two parts, as the mailbox would have them.
   const half = Math.floor(bytes.length / 2);
@@ -113,10 +116,7 @@ const rebaseSpec = (
   onto: h.onto,
   upstream: null,
   update: "rebase",
-  fetch: [
-    { ref: "refs/heads/main", sha: h.onto },
-    { ref: "refs/heads/pr", sha: h.head },
-  ],
+  refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: null },
   parts: parts.map(hash),
 });
 
@@ -167,7 +167,7 @@ describe("a publishing phase", () => {
       task: "fix",
       onto: null,
       update: null,
-      fetch: [{ ref: "refs/heads/pr", sha: h.head }],
+      refs: { head: "refs/heads/pr", onto: null, upstream: null },
     };
     const report = await Publishing.publish(world(mailboxFor(spec, parts)), spec);
     const created = (report as { created: string }).created;
@@ -220,5 +220,110 @@ describe("a publishing phase", () => {
       "refs/heads/pr was fetched at",
     );
     expect(box.said).toEqual([]);
+  });
+
+  it("creates a merge where the job merged and may, on the head and the base", async () => {
+    const h = github();
+    const { parts } = bundled(
+      (g) => g.tree(`100644 blob ${h.A2}\ta`, `100644 blob ${h.P}\tp`),
+      [h.head, h.onto],
+      [h.onto, h.head],
+      { message: "Merge main" },
+    );
+    const spec = { ...rebaseSpec(h, parts), update: "either" as const };
+    const report = await Publishing.publish(world(mailboxFor(spec, parts)), spec);
+    const created = (report as { created: string }).created;
+    expect(at(gh.gitDir)(["rev-list", "--parents", "-n1", created]).split(" ").slice(1)).toEqual([
+      h.head,
+      h.onto,
+    ]);
+    expect(gh.made.commits.map((c) => c.message)).toEqual(["Merge main"]);
+  });
+
+  it("reports a bundle its bounds refuse, creating nothing", async () => {
+    const h = github();
+    const { parts } = bundled((g) => g.tree(`100644 blob ${h.A2}\ta`), h.onto, [h.onto], {
+      ref: "refs/heads/other",
+    });
+    const spec = rebaseSpec(h, parts);
+    const report = await Publishing.publish(world(mailboxFor(spec, parts)), spec);
+    expect(report).toEqual({
+      _tag: "Rejected",
+      reason: expect.stringContaining("names a ref other than refs/heads/result"),
+    });
+    expect(gh.made).toEqual({ blobs: [], trees: [], commits: [] });
+  });
+
+  it("reports an object GitHub makes other than the one asked for: never transient", async () => {
+    const h = github();
+    const { parts } = bundled(
+      (g) => g.tree(`100644 blob ${h.A2}\ta`, `100644 blob ${h.P}\tp`),
+      h.onto,
+      [h.onto, h.head],
+    );
+    const spec = rebaseSpec(h, parts);
+    const box = mailboxFor(spec, parts);
+    const wrong = (async (url: string, init: RequestInit) => {
+      const res = await gh.send(url, init);
+      if (!url.endsWith("/git/trees")) return res;
+      const json = (await res.json()) as Record<string, unknown>;
+      return new Response(JSON.stringify({ ...json, sha: "f".repeat(40) }), { status: 201 });
+    }) as unknown as typeof fetch;
+    const report = await Publishing.publish(
+      { ...world(box), remote: Remote.remote("o/r", wrong) },
+      spec,
+    );
+    expect(report).toEqual({ _tag: "Rejected", reason: expect.stringContaining("came out as") });
+    expect(box.said.slice(-2)).toEqual(["POST /files/result.json", "POST /done"]);
+  });
+
+  it("reports a refusal naming many long paths within the report's bound, decodably", async () => {
+    const h = github();
+    const long = (i: number) => `${"d".repeat(200)}/${"e".repeat(200)}/${i}`;
+    const { parts } = bundled(
+      (g) => {
+        const b = g.blob("x");
+        const dir = g.tree(...Array.from({ length: 40 }, (_, i) => `100644 blob ${b}\t${i}`));
+        const e = g.tree(`040000 tree ${dir}\t${"e".repeat(200)}`);
+        return g.tree(
+          `100644 blob ${h.A2}\ta`,
+          `100644 blob ${h.P}\tp`,
+          `040000 tree ${e}\t${"d".repeat(200)}`,
+        );
+      },
+      h.onto,
+      [h.onto, h.head],
+    );
+    const spec = rebaseSpec(h, parts);
+    const box = mailboxFor(spec, parts);
+    const report = await Publishing.publish(world(box), spec);
+    expect(report._tag).toBe("Rejected");
+    const reason = (report as { reason: string }).reason;
+    expect(reason).toContain(long(0));
+    expect(reason).toContain(`and ${40 - 10} more`);
+    expect(new TextEncoder().encode(reason).length).toBeLessThanOrEqual(
+      PublisherProtocol.REASON_MAX,
+    );
+    expect(PublisherProtocol.decodePublishReport(JSON.stringify(box.report()))._tag).toBe(
+      "Decoded",
+    );
+  });
+
+  it("fetches with git's own bounds: no tags, a minimum speed, each ref into itself", () => {
+    expect(
+      Publishing.fetchArgs("https://github.com/o/r.git", ["refs/heads/a", "refs/pull/7/head"]),
+    ).toEqual([
+      "-c",
+      "http.lowSpeedLimit=1000",
+      "-c",
+      "http.lowSpeedTime=60",
+      "fetch",
+      "-q",
+      "--no-tags",
+      "--no-write-fetch-head",
+      "https://github.com/o/r.git",
+      "+refs/heads/a:refs/heads/a",
+      "+refs/pull/7/head:refs/pull/7/head",
+    ]);
   });
 });

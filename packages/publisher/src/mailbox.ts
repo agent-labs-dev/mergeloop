@@ -96,7 +96,7 @@ export const mailbox = (remote: string, send: typeof fetch = fetch): Mailbox => 
         closeSync(fd);
       }
     },
-    report: (report) => post("files/result.json", JSON.stringify(report)),
+    report: (report) => post("files/result.json", Publisher.encodeReport(report)),
     done: () => post("done", ""),
   };
 };

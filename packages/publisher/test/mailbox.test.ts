@@ -78,3 +78,20 @@ describe("a post", () => {
     await expect(Mailbox.mailbox(REMOTE, refused).done()).rejects.toThrow("POST done: 409");
   });
 });
+
+describe("every request", () => {
+  it("follows no redirect, and reads an answer within its bound", async () => {
+    const seen: Array<RequestInit | undefined> = [];
+    const send = answering((url, init) => {
+      seen.push(init);
+      if (url.endsWith("/spec")) return new Response("{}");
+      if (url.includes("/bundle/")) return new Response("x");
+      return new Response("y".repeat(64 * 1024 + 1));
+    });
+    const box = Mailbox.mailbox(REMOTE, send);
+    await box.spec().catch(() => {});
+    await box.bundle([hash(Buffer.from("x"))], join(s.dir, "b"));
+    await expect(box.fetched()).rejects.toThrow("past 65536 bytes");
+    expect(seen.map((i) => i?.redirect)).toEqual(["manual", "manual", "manual"]);
+  });
+});

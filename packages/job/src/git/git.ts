@@ -178,6 +178,32 @@ export const isDirty = async (wt: string) =>
 export const untrackedFiles = (wt: string) =>
   paths(wt, fixed("ls-files", "--others", "--exclude-standard"));
 
+/**
+ * Commits the changes to tracked files, and the untracked files in `added` still there, as
+ * MergeLoop, with `message`: `crates/git`'s `commit`. The paths go to git on stdin, NUL-separated
+ * and literal, never as arguments.
+ */
+export const commit = async (wt: string, added: ReadonlyArray<string>, message: string) => {
+  await git(wt, fixed("add", "-u"));
+  const left = new Set(await untrackedFiles(wt));
+  const still = added.filter((f) => left.has(f));
+  if (still.length > 0)
+    await git(wt, fixed("add", "--pathspec-from-file=-", "--pathspec-file-nul"), {
+      input: still.join("\0"),
+      ...LITERAL,
+      what: "git add",
+    });
+  await git(
+    wt,
+    [
+      ...fixed("commit", "-q"),
+      ...option("--author", `${COMMITTER.name} <${COMMITTER.email}>`),
+      ...fixed("-F", "-"),
+    ],
+    { input: message, what: "git commit" },
+  );
+};
+
 export const commitMessage = async (wt: string, rev: string) =>
   Str.trimEnd(await text(wt, [...fixed("log", "-1", "--format=%B"), operand(rev)]));
 

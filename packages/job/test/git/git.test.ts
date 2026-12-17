@@ -134,6 +134,8 @@ const run = async (
       return Git.commitsWith(wt, a, b, s[3] === "agent" ? Trailers.AGENT_TRAILERS : []);
     case "patchOf":
       return Git.patchOf(wt, a, s.slice(2));
+    case "commit":
+      return Git.commit(wt, s.slice(2), a).then(() => null);
     case "resetTo":
       return Git.resetTo(wt, a).then(() => null);
     case "apply":

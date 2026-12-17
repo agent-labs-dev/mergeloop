@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import * as Alchemy from "alchemy";
@@ -65,11 +66,15 @@ export default class Api extends Cloudflare.Worker<Api>()(
   Effect.gen(function* () {
     // This runs running too, where no `AlchemyContext` says the stack is dev: there the
     // bindings' checks read dev from the dev routes the plan bound, as every other read does.
-    const env =
-      (yield* Alchemy.ALCHEMY_PHASE) === "plan"
-        ? yield* bindingsForStack(yield* stackIsDev)
-        : yield* bindingsAtRuntime;
-    return { main: import.meta.url, env };
+    const plan = (yield* Alchemy.ALCHEMY_PHASE) === "plan";
+    const env = plan ? yield* bindingsForStack(yield* stackIsDev) : yield* bindingsAtRuntime;
+    // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
+    // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
+    if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
+    // Loaded at plan alone: its build and file reads have no place in the Worker.
+    const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    return { main: import.meta.url, env, assets: yield* dashboardAssets(root) };
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);

@@ -478,6 +478,116 @@
     "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"x\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
   },
   {
+    "name": "a review whose evidence names an ignored file fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "git config advice.addIgnoredFile false\nprintf '*.ignored\\n' > .gitignore\nprintf 'x\\n' > temp.ignored\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Shown by a file git ignores\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"f\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"true\\\", \\\"files\\\": [\\\"temp.ignored\\\"]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review after findings went back on a head the trunk was since merged into reads the whole PR",
+    "repo": "review",
+    "spec": {
+      "trunk": "trunk-moved",
+      "trunk_sha": "trunk-moved",
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "trunk-merged",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review whose agent runs out of its time says so",
+    "repo": "review",
+    "spec": {
+      "timeout_secs": 1,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "sleep 5\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"late\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a review that cannot read what the PR changes fails before reading its checks",
+    "repo": "unrelated",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"s\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
     "name": "a review reads the whole PR, its prompt as the Rust's",
     "repo": "review",
     "spec": {

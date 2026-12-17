@@ -24,6 +24,8 @@ import type { Verify } from "./verify.ts";
 
 export interface ReviewJob {
   readonly spec: JobSpec;
+  /** Its turns, from `reviewTurns`. */
+  readonly maxTurns: number;
   readonly dir: string;
   readonly out: string;
   readonly checks: Verify;
@@ -98,8 +100,15 @@ export const reviewReads = async (dir: string, spec: JobSpec) => {
   return (await Git.changedFiles(dir, base, spec.head_sha)).length;
 };
 
-/** A `u32` sum as Rust's `saturating_add` makes it. */
-const saturating = (a: number, b: number) => Math.min(a + b, 0xffff_ffff);
+/**
+ * A review's turns: the task's, or the agent's and one for each file the PR changes. Read before
+ * anything else the review does, as the Rust reads them. The Rust's sum saturates at a `u32`; this
+ * one cannot overflow, and no run's turns come near either.
+ */
+export const reviewTurns = async (dir: string, spec: JobSpec, task: ReviewTask) =>
+  Option.isSome(task.max_turns)
+    ? task.max_turns.value
+    : spec.resolver.max_turns + (await reviewReads(dir, spec));
 
 const failure = (e: Reply.ReviewError): Error => {
   switch (e._tag) {
@@ -117,13 +126,7 @@ const failure = (e: Reply.ReviewError): Error => {
 /** Has the agent review the PR, and writes what it found, each finding with its code. */
 export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> => {
   const { spec, dir, out, event } = job;
-  // Its turns: the task's, or the agent's and one for each file the PR changes.
-  const resolver = {
-    ...spec.resolver,
-    max_turns: Option.isSome(task.max_turns)
-      ? task.max_turns.value
-      : saturating(spec.resolver.max_turns, await reviewReads(dir, spec)),
-  };
+  const resolver = { ...spec.resolver, max_turns: job.maxTurns };
   const [trunk, head] = [spec.trunk_sha, spec.head_sha];
   const base = await Git.mergeBase(dir, trunk, head);
   const approved = await pushedOn(dir, trunk, head, base, task.since);
@@ -157,8 +160,13 @@ export const review = async (job: ReviewJob, task: ReviewTask): Promise<void> =>
   let found: ReviewOutput | undefined;
   let failed: Error | undefined;
   if (Result.isSuccess(parsed)) {
-    const findings = await Evidence.takePatches(head, dir, parsed.success.findings);
-    found = { ...parsed.success, findings };
+    // A patch it cannot take fails the review as no review does: its run is spent all the same.
+    try {
+      const findings = await Evidence.takePatches(head, dir, parsed.success.findings);
+      found = { ...parsed.success, findings };
+    } catch (e) {
+      failed = e instanceof Error ? e : new Error(String(e));
+    }
   } else failed = failure(parsed.failure);
   // `merged`: what the run spent, however it ended.
   const spend: Spend.Spend = {

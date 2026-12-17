@@ -270,5 +270,22 @@ const repos = {
     );
     git("checkout", "-q", "main");
   }),
+  // A PR with no history in common with the trunk, whose CI names a check: a review cannot read
+  // what it changes. Last, so that no other commit's time moves.
+  unrelated: make("unrelated", (git, write) => {
+    commit(git, write, "trunk.txt", "trunk\n");
+    git("checkout", "-q", "--orphan", "pr");
+    git("rm", "-rqf", ".");
+    execFileSync("mkdir", ["-p", ".github/workflows"], {
+      cwd: git("rev-parse", "--show-toplevel"),
+    });
+    commit(
+      git,
+      write,
+      ".github/workflows/ci.yml",
+      "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n",
+    );
+    git("checkout", "-q", "main");
+  }),
 };
 writeFileSync(join(here, "repos.json"), `${JSON.stringify(repos, null, 2)}\n`);

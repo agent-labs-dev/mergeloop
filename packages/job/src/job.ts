@@ -26,7 +26,7 @@ import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
 import { resolvePrompt, type Stopped } from "./prompts.ts";
-import { review } from "./reviewTask.ts";
+import { review, reviewTurns } from "./reviewTask.ts";
 import type { Verify } from "./verify.ts";
 
 /** How a rebase's failure starts when it stopped at a conflict, as `leave_conflicts` asks. */
@@ -511,9 +511,11 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
   await Git.checkoutDetached(dir, spec.head_sha);
   const task = spec.task;
   if (task.type === "review") {
-    // A review reads what it returns, not code: it writes `review.json`, and no bundle.
+    // A review reads what it returns, not code: it writes `review.json`, and no bundle. Its turns
+    // are read before the checks, as the Rust reads them.
+    const maxTurns = await reviewTurns(dir, spec, task);
     const checks = await checksFor(spec, dir, events);
-    return review({ spec, dir, out, checks, event: (k, m) => event(events, k, m) }, task);
+    return review({ spec, maxTurns, dir, out, checks, event: (k, m) => event(events, k, m) }, task);
   }
   const job: Job = { spec, dir, out, checks: await checksFor(spec, dir, events), events };
   await update(job);

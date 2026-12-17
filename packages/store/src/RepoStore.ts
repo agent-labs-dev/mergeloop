@@ -171,6 +171,10 @@ export class RepoStore extends Context.Service<
      * PR that never joined.
      */
     readonly hasLeft: (pr: PrNumber) => Effect.Effect<boolean, StoreError>;
+    /** The PR's standing enqueue: its newest `enqueued` event's seq. None if it never joined. */
+    readonly enqueueSeq: (pr: PrNumber) => Effect.Effect<Option.Option<number>, StoreError>;
+    /** Whether the PR's enqueue `seq` has its exit recorded. */
+    readonly enqueueEnded: (pr: PrNumber, seq: number) => Effect.Effect<boolean, StoreError>;
     readonly exits: (
       query: ExitQuery,
       now: number,
@@ -373,6 +377,19 @@ export class RepoStore extends Context.Service<
             WHERE joined.seq IS NOT NULL`.pipe(
             Effect.map((rows) => rows[0]?.left === 1),
             wrap("read whether a PR left"),
+          ),
+        enqueueSeq: (pr) =>
+          sql<{ seq: number | null }>`SELECT max(seq) AS seq FROM events
+            WHERE pr = ${pr} AND kind = 'enqueued'`.pipe(
+            Effect.map((rows) => option(rows[0]?.seq)),
+            wrap("read a PR's enqueue"),
+          ),
+        enqueueEnded: (pr, seq) =>
+          sql<{ ended: number }>`SELECT EXISTS (
+              SELECT 1 FROM exits WHERE pr = ${pr} AND joined_seq = ${seq}
+            ) AS ended`.pipe(
+            Effect.map((rows) => rows[0]?.ended === 1),
+            wrap("read whether an enqueue ended"),
           ),
         exits: (q, now) =>
           Effect.gen(function* () {

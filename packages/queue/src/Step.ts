@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
+import type { Enqueues } from "./Run.ts";
 import { Analytics } from "./Seams.ts";
 
 type Logged =
@@ -359,6 +360,19 @@ export class Pending {
                 self.now,
               );
             }
+          }
+          // A run this commit starts acts for each PR's enqueue standing now, unless it ended:
+          // the records above may hold either (`Enqueues`).
+          for (const [trunk, run] of self.runs) {
+            const enqueues = (run as { enqueues?: Enqueues } | null)?.enqueues;
+            if (enqueues === undefined || !enqueues.some(([, seq]) => seq === null)) continue;
+            const standing: Array<readonly [PrNumber, number | null]> = [];
+            for (const [pr, seq] of enqueues) {
+              const now = seq ?? Option.getOrNull(yield* store.enqueueSeq(pr));
+              const open = now !== null && !(yield* store.enqueueEnded(pr, now));
+              standing.push([pr, open ? now : null]);
+            }
+            yield* q.saveRun(trunk, { ...(run as object), enqueues: standing });
           }
           for (const [pr, label, head] of self.labelHeads) {
             yield* Option.match(head, {

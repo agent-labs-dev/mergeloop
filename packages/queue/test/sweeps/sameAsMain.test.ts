@@ -29,6 +29,11 @@ const AGAINST = process.env.DIFF_AGAINST;
  */
 const DIFFERS: ReadonlyArray<string> = [
   "refused: a fork layer's ejection, its trigger removal refused for three minutes",
+  // A run acts only for its enqueue: once the sync ejects its PR before its merge is asked, it
+  // retires without a word. Main's run lived on: a second exit, `cancelled`, and a comment that
+  // the label was removed. Its poll, its ask and a merge pending compare equal.
+  "running: forkStackHere, sandbox",
+  "running: forkStackThere, sandbox",
 ];
 
 const named = new Set(scenarios.map((s) => s.name));

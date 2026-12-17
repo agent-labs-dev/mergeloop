@@ -94,7 +94,20 @@ export interface JobRun {
   /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */
   readonly syncedAt: number;
   readonly waiting: Waiting;
+  readonly enqueues: Enqueues;
 }
+
+/**
+ * The enqueue a run acts for, each of its PRs': the seq of the PR's `enqueued` event standing at
+ * the commit that starts the run, which `Pending.commit` writes in place of `null`. It stays
+ * `null` for a PR with no enqueue open then: none on record, or its last one already ended (a
+ * layer that left a stack keeps its entry, and joins no enqueue anew). A step finds the run
+ * retired once any of them has an exit it did not record (`retired`).
+ */
+export type Enqueues = ReadonlyArray<readonly [PrNumber, number | null]>;
+
+/** A run's enqueues, before the commit that starts it resolves them. */
+export const enqueuesOf = (prs: ReadonlyArray<PrNumber>): Enqueues => prs.map((n) => [n, null]);
 
 /** A merge a restart cut short that GitHub still has pending: Rust's `resume_merge`. */
 export interface ResumeRun {

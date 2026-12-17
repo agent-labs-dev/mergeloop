@@ -213,5 +213,27 @@
       ["resetTo", "HEAD"],
       ["isDirty"]
     ]
+  },
+  {
+    "name": "a fix's commit: what changed of the tracked files, and the new files it names that are still there",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["write", "a.txt", "fixed\n"],
+      ["write", "made.txt", "made by the fix\n"],
+      ["write", "[m].txt", "a name like a pattern\n"],
+      ["write", "m.txt", "not named\n"],
+      ["write", "left.txt", "left by a check\n"],
+      [
+        "commit",
+        "Fix the check\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
+        "made.txt",
+        "[m].txt",
+        "missing.txt"
+      ],
+      ["state", "origin/pr"],
+      ["untracked"],
+      ["isDirty"]
+    ]
   }
 ]

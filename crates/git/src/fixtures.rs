@@ -158,6 +158,15 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
                 .collect();
             json!(git.patch_of(wt, a(1), &files).await?)
         }
+        "commit" => {
+            let added: Vec<String> = s[2..]
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            git.commit(wt, &added, a(1)).await?;
+            Value::Null
+        }
         "resetTo" => {
             git.reset_to(wt, a(1)).await?;
             Value::Null

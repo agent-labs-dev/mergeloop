@@ -6,17 +6,22 @@
 import { exempt, group } from "@mergeloop/api";
 import { QueueStatus, StoreProbe } from "@mergeloop/api/dev";
 import { RoutesApi } from "@mergeloop/api/routes";
+import { RepoName } from "@mergeloop/core";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
+import { Workspaces } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import type { RepoQueueState } from "./RepoQueue.ts";
 import { RepoQueues } from "./RepoQueues.ts";
+import { START_EVERY_MS } from "./Runs.ts";
 
 /** A repository id in a dev route: from 1, in decimal digits only. */
 const RepoId: Schema.Codec<number, string> = Schema.String.check(Schema.isPattern(/^[0-9]+$/)).pipe(
@@ -27,13 +32,13 @@ const RepoId: Schema.Codec<number, string> = Schema.String.check(Schema.isPatter
 );
 
 /** The App's credentials a dev stack takes webhooks under: none of it reaches GitHub. */
-export const devApp = (webhookSecret: string) => ({
+export const devApp = (webhookSecret: string, pem = "not a key") => ({
   id: 1,
   slug: "mergeloop-dev",
   client_id: "dev",
   client_secret: "dev",
   webhook_secret: webhookSecret,
-  pem: "not a key",
+  pem,
   owner: "dev",
   html_url: "http://localhost/apps/mergeloop-dev",
 });
@@ -76,8 +81,88 @@ export class DevGroup extends group(
     DEV,
   ),
   exempt(
+    HttpApiEndpoint.post("set", "/api/dev/repos/:repo_id/set", {
+      params: RepoParams,
+      payload: Schema.Struct({
+        queue: Schema.Literals(["on", "off"]),
+        sandbox: Schema.Literals(["on", "none"]),
+      }),
+      success: HttpApiSchema.NoContent,
+      error: HttpApiError.ServiceUnavailable,
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("advance", "/api/dev/repos/:repo_id/advance", {
+      params: RepoParams,
+      payload: Schema.Struct({
+        ms: Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 1e10 })),
+      }),
+      success: HttpApiSchema.NoContent,
+      error: HttpApiError.ServiceUnavailable,
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("alarm", "/api/dev/repos/:repo_id/alarm", {
+      params: RepoParams,
+      success: Schema.Struct({
+        outcome: Schema.String,
+        ran: Schema.Array(Schema.String),
+        activation: Schema.String,
+      }),
+      error: HttpApiError.ServiceUnavailable,
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("jobFinished", "/api/dev/repos/:repo_id/job-finished", {
+      params: RepoParams,
+      payload: Schema.Struct({ id: Schema.String, result: Schema.Json }),
+      success: HttpApiSchema.NoContent,
+      error: HttpApiError.ServiceUnavailable,
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("evict", "/api/dev/repos/:repo_id/evict", {
+      params: RepoParams,
+      success: HttpApiSchema.NoContent,
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.get("lanes", "/api/dev/repos/:repo_id/lanes", {
+      params: RepoParams,
+      query: { repo: Schema.String },
+      success: Schema.Json,
+      error: [HttpApiError.ServiceUnavailable, HttpApiError.BadRequest],
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("record", "/api/dev/repos/:repo_id/record", {
+      params: RepoParams,
+      payload: Schema.Struct({ installation_id: Schema.Int, name: Schema.String }),
+      success: HttpApiSchema.NoContent,
+      error: [HttpApiError.ServiceUnavailable, HttpApiError.BadRequest],
+    }),
+    DEV,
+  ),
+  exempt(
+    HttpApiEndpoint.post("start", "/api/dev/repos/:repo_id/start", {
+      params: RepoParams,
+      success: Schema.String,
+      error: HttpApiError.ServiceUnavailable,
+    }),
+    DEV,
+  ),
+  exempt(
     HttpApiEndpoint.post("webhookSecret", "/api/dev/webhook-secret", {
-      payload: Schema.Struct({ secret: Schema.NullOr(Schema.String) }),
+      payload: Schema.Struct({
+        secret: Schema.NullOr(Schema.String),
+        pem: Schema.optionalKey(Schema.String),
+      }),
       success: HttpApiSchema.NoContent,
       error: HttpApiError.ServiceUnavailable,
     }),
@@ -103,6 +188,7 @@ export const DevLive = HttpApiBuilder.group(
   Effect.fn(function* (handlers) {
     const queues = yield* RepoQueues;
     const vault = yield* Vault;
+    const workspaces = yield* Workspaces;
     return (
       handlers
         .handle("wake", ({ params }) =>
@@ -136,6 +222,48 @@ export const DevLive = HttpApiBuilder.group(
             unavailable,
           ),
         )
+        .handle("set", ({ params, payload }) =>
+          queues.dev(params.repo_id).set(payload.queue, payload.sandbox).pipe(unavailable),
+        )
+        .handle("advance", ({ params, payload }) =>
+          queues.dev(params.repo_id).advance(payload.ms).pipe(unavailable),
+        )
+        .handle("alarm", ({ params }) => queues.dev(params.repo_id).alarm.pipe(unavailable))
+        .handle("jobFinished", ({ params, payload }) =>
+          queues.dev(params.repo_id).jobFinished(payload.id, payload.result).pipe(unavailable),
+        )
+        // The object's abort fails the call that made it: evicted, as asked.
+        .handle("evict", ({ params }) => Effect.ignore(queues.dev(params.repo_id).evict))
+        .handle("lanes", ({ params, query }) =>
+          Option.match(RepoName.parse(query.repo), {
+            onNone: () => Effect.fail(new HttpApiError.BadRequest()),
+            onSome: (repo) =>
+              queues.lanes(params.repo_id, repo).pipe(
+                Effect.map((views) => JSON.parse(JSON.stringify(views)) as Schema.Json),
+                unavailable,
+              ),
+          }),
+        )
+        // The workspace's live row of the repository, with its config file: what an alarm acts as.
+        .handle("record", ({ params, payload }) =>
+          Option.match(RepoName.parse(payload.name), {
+            onNone: () => Effect.fail(new HttpApiError.BadRequest()),
+            onSome: (name) =>
+              Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                workspaces.setHasConfig(
+                  payload.installation_id,
+                  { repoId: params.repo_id, name },
+                  true,
+                  now,
+                ),
+              ).pipe(unavailable),
+          }),
+        )
+        // What the start run asks of the repository's object (`Runs.startQueues`), its first alarm as
+        // late as the run would set it: the test's own rounds run it first.
+        .handle("start", ({ params }) =>
+          queues.start(params.repo_id, START_EVERY_MS).pipe(unavailable),
+        )
         // `null` takes the dev App away again, as a test that set one leaves the stack.
         .handle("webhookSecret", ({ payload }) =>
           (payload.secret === null
@@ -143,7 +271,7 @@ export const DevLive = HttpApiBuilder.group(
             : vault.set(
                 Scope.instance,
                 GITHUB_APP,
-                Redacted.make(JSON.stringify(devApp(payload.secret))),
+                Redacted.make(JSON.stringify(devApp(payload.secret, payload.pem))),
               )
           ).pipe(unavailable),
         )

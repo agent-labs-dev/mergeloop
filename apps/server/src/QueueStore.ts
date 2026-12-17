@@ -87,6 +87,10 @@ export const QUEUE_KEY = "queue.key";
 /** The `meta` rows the queue keeps besides its repo's key: its last wake, its ticks. */
 export const WOKE_AT = "queue.woke_at";
 export const TICKS = "queue.ticks";
+/** A dev stack's test's overrides of one object (`RepoQueue`'s dev RPCs): never set elsewhere. */
+export const DEV_QUEUE = "dev.queue";
+export const DEV_SANDBOX = "dev.sandbox";
+export const DEV_SKEW = "dev.skew";
 
 /** How long after a wake the alarm fires. */
 export const TICK_AFTER_MS = 1_000;

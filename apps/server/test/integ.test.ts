@@ -103,6 +103,30 @@ test(
   { timeout: 120_000 },
 );
 
+// This stack binds no test's fakes (`MERGELOOP_DEV_SEAMS`): its objects refuse every call of the
+// dev driver, as a deployment's would, dev routes or not.
+test(
+  "an object with no test's fakes refuses the dev driver",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    yield* Test.getWhenReady(`${url}/api/health`);
+    const post = (path: string, body?: unknown) =>
+      HttpClient.post(`${url}/api/dev/repos/4103/${path}`, {
+        headers: { "content-type": "application/json" },
+        body: HttpBody.text(JSON.stringify(body ?? {}), "application/json"),
+      });
+    for (const [path, body] of [
+      ["alarm", undefined],
+      ["advance", { ms: 1000 }],
+      ["set", { queue: "off", sandbox: "none" }],
+      ["job-finished", { id: "j", result: null }],
+    ] as const) {
+      expect([path, (yield* post(path, body)).status]).toEqual([path, 503]);
+    }
+  }),
+  { timeout: 120_000 },
+);
+
 test(
   "the store passes its probe inside the queue's Durable Object",
   Effect.gen(function* () {

@@ -120,15 +120,6 @@ describe("a job's start", () => {
     expect(w.runner.request("R/main/1/1/0")).toMatchObject({ task: "rebase", update: "either" });
   });
 
-  it("of a rebase already on its trunk is answered at once: rebased, as it is", async () => {
-    const w = world({ behind: [] });
-    expect(await run(w.adapter.sandbox.start(rebaseJob()))).toEqual({
-      kind: "event",
-      event: { kind: "Rebased", head: HEAD, base: TRUNK_SHA },
-    });
-    expect(w.runner.calls).toEqual([]);
-  });
-
   it("of a fix whose workspace has no key for its agent fails it at once, as the Rust's", async () => {
     const w = world({ keyed: false });
     expect(await run(w.adapter.sandbox.start(fixJob()))).toEqual({

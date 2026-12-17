@@ -86,6 +86,13 @@ const VARIANTS: ReadonlyArray<Variant> = [
   { beforeFix: true, merge: true },
 ];
 
+/** Why the runner refused a start for now, as a person reads it. */
+const REFUSED = {
+  AtCapacity: "the sandbox is at capacity",
+  GitHubUnavailable: "the sandbox could not read the PR from GitHub",
+  Accepting: "the sandbox is still taking the job",
+} as const;
+
 const transient = (what: string) => (e: unknown) =>
   new SandboxError({ reason: `${what}: ${e instanceof Error ? e.message : String(e)}` });
 
@@ -136,19 +143,16 @@ export const make = (deps: Deps) => {
         case "IdReused":
           return Effect.succeed(undefined);
         case "Refused":
-          return Effect.fail(
-            new SandboxError({ reason: `the runner refused it: ${reply.reason}` }),
-          );
+          return Effect.fail(new SandboxError({ reason: REFUSED[reply.reason] }));
       }
     });
 
-  /** A rebase of the PR, or nothing to do: it is on the trunk already. */
+  /**
+   * A rebase of the PR onto the trunk's head. One already on it the runner's Publisher finds
+   * clean, and publishes as it is.
+   */
   const rebase = (job: SandboxJob, variant: Variant) =>
     Effect.gen(function* () {
-      const pr = layerOf(job);
-      // A layer already on what it goes onto needs no job.
-      if (!(yield* deps.github.behind(repo, job.trunkSha, pr.headRefOid)))
-        return event({ kind: "Rebased", head: pr.headRefOid, base: job.trunkSha });
       yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job)));
       return undefined;
     });

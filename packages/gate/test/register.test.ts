@@ -1,7 +1,7 @@
 // Registration by role: each container is intercepted for its rows' hosts alone.
 import { describe, expect, it } from "@effect/vitest";
 import { MAX_REGISTRATIONS, registrations } from "../src/register.ts";
-import type { Props } from "../src/rows.ts";
+import { type Props, ROWS, type Row } from "../src/rows.ts";
 
 const base = (p: Partial<Omit<Props, "host">> = {}): Omit<Props, "host"> => ({
   role: "job",
@@ -47,5 +47,21 @@ describe("a container is registered for its rows' hosts alone", () => {
 
   it("each with its own host in its props, the rest as given", () => {
     for (const r of registrations(base())) expect(r.props).toEqual({ ...base(), host: r.host });
+  });
+});
+
+describe("a table registration refuses", () => {
+  const row = ROWS[0] as Row;
+  it("names a host under two schemes", () => {
+    const rows = [row, { ...row, scheme: "http:" as const }];
+    expect(() => registrations(base(), rows)).toThrow("is named under two schemes");
+  });
+
+  it(`names more hosts than the platform's ${MAX_REGISTRATIONS}`, () => {
+    const hosts = Array.from({ length: MAX_REGISTRATIONS + 1 }, (_, i) => `h${i}.example.com`);
+    expect(() => registrations(base(), [{ ...row, hosts }])).toThrow("past the platform's");
+    expect(registrations(base(), [{ ...row, hosts: hosts.slice(1) }]).length).toBe(
+      MAX_REGISTRATIONS,
+    );
   });
 });

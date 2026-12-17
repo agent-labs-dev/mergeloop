@@ -7,8 +7,8 @@
 // - at the first request through the gate that is neither the mailbox's `GET /jobs/self/spec` nor
 //   row 1, refused requests included: the job program fetches first, before any of the
 //   repository's code runs;
-// - after `FETCH_USES` requests on row 1;
-// - `FETCH_WINDOW_MS` after it opened, the Rust's fetch timeout.
+// - as the `FETCH_USES`th request on row 1 is let through, with the token on it;
+// - `FETCH_WINDOW_MS` after it opened, the Rust's fetch timeout, or at the job's deadline if sooner.
 //
 // A Publisher's read window (P1) opens as it starts and closes when it reports `fetched` to its
 // mailbox, or at its phase's deadline. Its write window (P3 while `publishing`, P2 for a fork's
@@ -48,10 +48,17 @@ const window = (
   most: number | null = null,
 ): Window => ({ credential, rows: [row], until, uses: 0, most, closed: null });
 
-/** A run's windows as its container starts at `now`; a Publisher's phase ends at `deadline`. */
+/**
+ * A run's windows as its container starts at `now`, its phase ending at `deadline`. A JobBox's
+ * container starts as the runner enters `running`, so its read window opens there, as its fetch
+ * window is meant to; it never outlives the job's deadline.
+ */
 export const open = (props: Props, now: number, deadline: number): Run => {
   if (props.role === "job")
-    return { role: "job", windows: [window("read", "1", now + FETCH_WINDOW_MS, FETCH_USES)] };
+    return {
+      role: "job",
+      windows: [window("read", "1", Math.min(now + FETCH_WINDOW_MS, deadline), FETCH_USES)],
+    };
   const writes =
     props.phase === "publishing"
       ? [window("write", "P3", deadline)]
@@ -112,22 +119,15 @@ export const see = (run: Run, decision: Decision, now: number): Seen => {
   );
   const w = first.run.windows[at];
   if (w === undefined) return { run: first.run, inject: null, refused: true, closed: first.closed };
-  if (w.most !== null && w.uses >= w.most) {
-    const shut: Window = { ...w, closed: "uses" };
-    const windows = first.run.windows.map((x, i) => (i === at ? shut : x));
-    return {
-      run: { ...first.run, windows },
-      inject: null,
-      refused: true,
-      closed: [...first.closed, shut],
-    };
-  }
-  const windows = first.run.windows.map((x, i) => (i === at ? { ...w, uses: w.uses + 1 } : x));
+  // Its last use: the token goes onto this request, and the window closes with it.
+  const uses = w.uses + 1;
+  const last = w.most !== null && uses >= w.most;
+  const next: Window = { ...w, uses, closed: last ? "uses" : null };
   return {
-    run: { ...first.run, windows },
+    run: { ...first.run, windows: first.run.windows.map((x, i) => (i === at ? next : x)) },
     inject: credential,
     refused: false,
-    closed: first.closed,
+    closed: last ? [...first.closed, next] : first.closed,
   };
 };
 

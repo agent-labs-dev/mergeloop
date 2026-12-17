@@ -46,7 +46,7 @@ const seeAll = (
 describe("the JobBox's read window", () => {
   const gh = job();
   const box = job({ host: "job.mergeloop.internal" });
-  const start = () => Windows.open(gh, 0, 0);
+  const start = () => Windows.open(gh, 0, 1e12);
 
   it("lets the token onto the fetch of the job's repository, after its spec", () => {
     const [spec, refs, pack] = seeAll(start(), [
@@ -92,18 +92,25 @@ describe("the JobBox's read window", () => {
     expect(seen[1]).toMatchObject({ refused: true });
   });
 
-  it(`lets the token onto ${Windows.FETCH_USES} requests, and refuses the next`, () => {
+  it(`lets the token onto ${Windows.FETCH_USES} requests, closing as the last goes through, and refuses the next`, () => {
     const seen = seeAll(
       start(),
       Array.from({ length: Windows.FETCH_USES + 1 }, () => [gh, PACK] as const),
     );
     expect(seen.slice(0, -1).every((s) => s.inject === "read")).toBe(true);
-    expect(seen.at(-1)).toMatchObject({ inject: null, refused: true });
-    expect(seen.at(-1)?.closed.map((w) => w.closed)).toEqual(["uses"]);
+    expect(seen.slice(0, -2).every((s) => s.closed.length === 0)).toBe(true);
+    expect(seen.at(-2)?.closed.map((w) => w.closed)).toEqual(["uses"]);
+    expect(seen.at(-1)).toMatchObject({ inject: null, refused: true, closed: [] });
+  });
+
+  it("never outlives the job's deadline", () => {
+    const run = Windows.open(gh, 0, 100);
+    expect(run.windows[0]?.until).toBe(100);
+    expect(Windows.see(run, decide(gh, ...FETCH), 101)).toMatchObject({ refused: true });
   });
 
   it(`closes ${Windows.FETCH_WINDOW_MS / 60_000} minutes after it opened`, () => {
-    const run = Windows.open(gh, 1_000, 0);
+    const run = Windows.open(gh, 1_000, 1e12);
     expect(Windows.see(run, decide(gh, ...FETCH), 1_000 + Windows.FETCH_WINDOW_MS).inject).toBe(
       "read",
     );
@@ -118,6 +125,31 @@ describe("the JobBox's read window", () => {
     expect(ended.closed.map((w) => w.closed)).toEqual(["ended"]);
     expect(Windows.see(ended.run, decide(gh, ...FETCH), 0)).toMatchObject({ refused: true });
     expect(Windows.end(ended.run).closed).toEqual([]);
+  });
+});
+
+describe("a window's token goes only onto its own rows' requests", () => {
+  const allow = (row: string, credential: "read" | "write"): Gate.Decision => ({
+    _tag: "Allow",
+    row,
+    method: "POST",
+    url: "https://github.com/someone/repo.git/git-receive-pack",
+    headers: [],
+    credential,
+    length: null,
+  });
+
+  it("not onto another row of the same credential", () => {
+    const run = Windows.open(publisher("publishing"), 0, 100);
+    expect(Windows.see(run, allow("P2", "write"), 0)).toMatchObject({
+      inject: null,
+      refused: true,
+    });
+  });
+
+  it("not onto its row asking for another credential", () => {
+    const run = Windows.open(publisher("publishing"), 0, 100);
+    expect(Windows.see(run, allow("P3", "read"), 0)).toMatchObject({ inject: null, refused: true });
   });
 });
 

@@ -6,6 +6,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vitest";
 import { type Done, reviewBody } from "../src/ReviewBody.ts";
+import { TEXT_CHARS } from "../src/ThreadText.ts";
 
 const dir = new URL("./fixtures/", import.meta.url);
 const jsonl = (name: string): Array<Record<string, unknown>> =>
@@ -42,4 +43,24 @@ describe("the review's summary, as the Rust writes it", () => {
         reviewBody(e.mention as string, repo, number, doneOf(e.done as Record<string, unknown>)),
       ).toBe(rust.get(e.id as string));
     });
+});
+
+describe("the review's summary, past what the Rust's fixtures reach", () => {
+  it("cuts a long reason the agent does not review the PR to its length", () => {
+    const repo = Option.getOrThrow(RepoName.parse("acme/app"));
+    const number = Schema.decodeSync(PrNumber)(7);
+    const why = "e".repeat(5_000);
+    const body = reviewBody("@mergeloop", repo, number, {
+      error: Option.some(why),
+      refused: true,
+      ranOut: Option.none(),
+      summary: "",
+      findings: [],
+      asked: [],
+    });
+    expect(body).toContain(
+      `The agent does not review this PR: ${Review.clip(why, TEXT_CHARS)}\n\n`,
+    );
+    expect(body).not.toContain("e".repeat(TEXT_CHARS));
+  });
 });

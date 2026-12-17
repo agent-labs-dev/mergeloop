@@ -1,10 +1,15 @@
-// What the agent's review reads of a PR on GitHub, as one installation: `threads_marked`,
-// `files_changed` and `can_write` of `crates/github/src/repo.rs`, and the code owners as the
-// Rust's `codeowners` (`crates/mergepatrol/src/review.rs`) finds them.
+// What the agent's review reads and writes of a PR on GitHub, as one installation:
+// `threads_marked`, `files_changed`, `can_write`, `review_lines`, `reply_in_thread`,
+// `resolve_thread`, `request_reviewers` and `comment` of `crates/github/src/repo.rs`, and the code
+// owners as the Rust's `codeowners` (`crates/mergepatrol/src/review.rs`) finds them.
+//
+// Retries follow `writes/index.ts`: a review, a reply and a comment are each posted once, as a
+// repeat would post them twice; resolving a thread and asking for reviewers set a state, and are
+// retried.
 //
 // Its own service, not more methods of `GitHub`: the queue's interface stays as it is, and what
 // reviews asks for this alone.
-import type { PrNumber, RepoName } from "@mergeloop/core";
+import { type PrNumber, type RepoName, Str } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -14,7 +19,8 @@ import { catchFailure, type GitHubError, GitHubFailed, GitHubNotFound } from "./
 import { defaultBranchFile } from "./files.ts";
 import { Api, statusError } from "./http/Api.ts";
 import { part, refPath } from "./http/paths.ts";
-import { arr, at, bool, obj, str, u64, WireError } from "./wire/json.ts";
+import { arr, at, bool, type Json, obj, str, u64, WireError } from "./wire/json.ts";
+import { ok, writeError } from "./writes/failure.ts";
 
 type Api_ = Api["Service"];
 
@@ -46,7 +52,7 @@ export const CODEOWNERS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"
 const failed = (what: string, why: string) => new GitHubFailed({ reason: `${what}: ${why}` });
 
 /** The first comment of a thread's `key` connection, read strictly as the Rust's serde does. */
-const comment = (t: unknown, key: "first" | "last") => {
+const commentOf = (t: unknown, key: "first" | "last") => {
   const nodes = arr(at(t, key, "nodes"));
   if (nodes === undefined) throw new WireError(`missing field \`${key}\``);
   const c = nodes[0];
@@ -91,9 +97,9 @@ export const threadsMarked = (
           const id = str(at(t, "id"));
           const resolved = bool(at(t, "isResolved"));
           if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
-          const first = comment(t, "first");
+          const first = commentOf(t, "first");
           if (first === undefined || !marks.some((m) => first.body.includes(m))) return [];
-          const last = comment(t, "last");
+          const last = commentOf(t, "last");
           return [
             {
               id,
@@ -176,6 +182,180 @@ export const codeOwners = (
     return Option.none();
   });
 
+/** The most characters GitHub takes in a comment. */
+export const COMMENT_CHARS = 65_536;
+
+const CUT = "\n\n… (cut: too long for GitHub)";
+
+/** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */
+export const fitComment = (text: string): string => {
+  const chars = [...text];
+  if (chars.length <= COMMENT_CHARS) return text;
+  return `${chars.slice(0, COMMENT_CHARS - [...CUT].length).join("")}${CUT}`;
+};
+
+/** A comment that starts a review thread: on `line` of `path`, or on the whole file. */
+export interface ThreadComment {
+  readonly path: string;
+  readonly line: Option.Option<number>;
+  readonly body: string;
+}
+
+/** What a review says of a PR. */
+export type Verdict = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
+
+const charCount = (s: string) => [...s].length;
+
+/**
+ * The review's body with each comment's thread in it, as one that GitHub would not take on its
+ * line goes: whole while it fits, else saying where it is; then fitted.
+ */
+export const withComments = (body: string, comments: ReadonlyArray<ThreadComment>): string => {
+  let all = Str.trim(body);
+  for (const c of comments) {
+    const place = Option.match(c.line, { onNone: () => c.path, onSome: (l) => `${c.path}:${l}` });
+    const whole = `\n\n**\`${place}\`**\n${c.body}`;
+    const short = `\n\n**\`${place}\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.`;
+    const room = Math.max(0, COMMENT_CHARS - charCount(all));
+    if (charCount(whole) <= room) all += whole;
+    else if (charCount(short) <= room) all += short;
+  }
+  return fitComment(all);
+};
+
+/**
+ * Posts a review of `head` with `verdict`: its body, and a thread for each comment. Each try
+ * GitHub turns down (422) gives way to the next, as the Rust's: the comments in the body instead
+ * (a line outside the diff), then as a comment (a request for changes on a PR the App opened),
+ * then both. Any other answer fails it, as does the last try turned down.
+ *
+ * Requests: 1 to 4.
+ */
+export const reviewLines = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+  head: string,
+  verdict: Verdict,
+  body: string,
+  comments: ReadonlyArray<ThreadComment>,
+): Effect.Effect<void, GitHubError> =>
+  Effect.gen(function* () {
+    const path = `/repos/${repo.toString()}/pulls/${number}/reviews`;
+    const lines: Array<Json> = comments.map((c) =>
+      Option.match(c.line, {
+        onNone: () => ({ path: c.path, subject_type: "file", body: c.body }),
+        onSome: (line) => ({ path: c.path, line, side: "RIGHT", body: c.body }),
+      }),
+    );
+    const all = withComments(body, comments);
+    const tries: Array<readonly [Verdict, Array<Json>, string]> = [[verdict, lines, body]];
+    if (comments.length > 0) tries.push([verdict, [], all]);
+    if (verdict !== "COMMENT") {
+      tries.push(["COMMENT", lines, body]);
+      if (comments.length > 0) tries.push(["COMMENT", [], all]);
+    }
+    let last: GitHubError | undefined;
+    for (const [event, these, text] of tries) {
+      const res = yield* api.request(
+        "POST",
+        path,
+        { commit_id: head, event, body: text, comments: these },
+        { retries: false },
+      );
+      if (ok(res)) return;
+      last = writeError(`POST ${path}`, res);
+      if (res.status !== 422) return yield* last;
+    }
+    return yield* last ?? failed(`POST ${path}`, "nothing to post");
+  });
+
+/**
+ * Replies in the thread review comment `commentId` starts, fitted.
+ *
+ * Requests: 1.
+ */
+export const replyInThread = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+  commentId: number,
+  body: string,
+): Effect.Effect<void, GitHubError> =>
+  Effect.flatMap(
+    api.request(
+      "POST",
+      `/repos/${repo.toString()}/pulls/${number}/comments/${commentId}/replies`,
+      { body: fitComment(body) },
+      { retries: false },
+    ),
+    (res) => (ok(res) ? Effect.void : Effect.fail(writeError(`reply in #${number}`, res))),
+  );
+
+const RESOLVE =
+  "mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id } } }";
+const UNRESOLVE =
+  "mutation($id: ID!) { unresolveReviewThread(input: { threadId: $id }) { thread { id } } }";
+
+/**
+ * Resolves review thread `id`, or opens it again.
+ *
+ * Requests: 1.
+ */
+export const resolveThread = (
+  api: Api_,
+  id: string,
+  resolved: boolean,
+): Effect.Effect<void, GitHubError> =>
+  Effect.asVoid(api.graphql("resolve thread", resolved ? RESOLVE : UNRESOLVE, { id }));
+
+/**
+ * Asks these users, and teams as `org/team`, to review the PR. GitHub skips the PR's author.
+ * Nothing to ask asks nothing.
+ *
+ * Requests: 0 or 1.
+ */
+export const requestReviewers = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+  asked: ReadonlyArray<string>,
+): Effect.Effect<void, GitHubError> =>
+  asked.length === 0
+    ? Effect.void
+    : Effect.asVoid(
+        api.rest("POST", `/repos/${repo.toString()}/pulls/${number}/requested_reviewers`, {
+          reviewers: asked.filter((a) => !a.includes("/")),
+          team_reviewers: asked.flatMap((a) => {
+            const at = a.indexOf("/");
+            return at < 0 ? [] : [a.slice(at + 1)];
+          }),
+        }),
+      );
+
+/**
+ * Comments on the PR as the App.
+ *
+ * Requests: 1.
+ */
+export const comment = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+  body: string,
+): Effect.Effect<void, GitHubError> =>
+  Effect.flatMap(
+    api.request(
+      "POST",
+      `/repos/${repo.toString()}/issues/${number}/comments`,
+      { body },
+      {
+        retries: false,
+      },
+    ),
+    (res) => (ok(res) ? Effect.void : Effect.fail(writeError(`comment on #${number}`, res))),
+  );
+
 export class Reviewing extends Context.Service<
   Reviewing,
   {
@@ -193,6 +373,31 @@ export class Reviewing extends Context.Service<
     readonly codeOwners: (
       repo: RepoName,
     ) => Effect.Effect<Option.Option<CodeOwners.CodeOwners>, GitHubError>;
+    readonly reviewLines: (
+      repo: RepoName,
+      number: PrNumber,
+      head: string,
+      verdict: Verdict,
+      body: string,
+      comments: ReadonlyArray<ThreadComment>,
+    ) => Effect.Effect<void, GitHubError>;
+    readonly replyInThread: (
+      repo: RepoName,
+      number: PrNumber,
+      commentId: number,
+      body: string,
+    ) => Effect.Effect<void, GitHubError>;
+    readonly resolveThread: (id: string, resolved: boolean) => Effect.Effect<void, GitHubError>;
+    readonly requestReviewers: (
+      repo: RepoName,
+      number: PrNumber,
+      asked: ReadonlyArray<string>,
+    ) => Effect.Effect<void, GitHubError>;
+    readonly comment: (
+      repo: RepoName,
+      number: PrNumber,
+      body: string,
+    ) => Effect.Effect<void, GitHubError>;
   }
 >()("@mergeloop/github/Reviewing") {
   /** As the installation `Tokens` acts for. */
@@ -204,6 +409,13 @@ export class Reviewing extends Context.Service<
         filesChanged: (repo, base, head) => filesChanged(api, repo, base, head),
         canWrite: (repo, login) => canWrite(api, repo, login),
         codeOwners: (repo) => codeOwners(api, repo),
+        reviewLines: (repo, number, head, verdict, body, comments) =>
+          reviewLines(api, repo, number, head, verdict, body, comments),
+        replyInThread: (repo, number, commentId, body) =>
+          replyInThread(api, repo, number, commentId, body),
+        resolveThread: (id, resolved) => resolveThread(api, id, resolved),
+        requestReviewers: (repo, number, asked) => requestReviewers(api, repo, number, asked),
+        comment: (repo, number, body) => comment(api, repo, number, body),
       }),
     ),
   ).pipe(Layer.provide(Api.layer));

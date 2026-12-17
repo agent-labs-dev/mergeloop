@@ -249,13 +249,29 @@ describe("the repo's code owners", () => {
     }),
   );
 
-  it.effect("wait out GitHub's rate limit rather than pass a place over", () =>
-    Effect.gen(function* () {
-      const { effect } = withReviewing(
-        [[403, "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9007199254740991\r\n", "{}"]],
-        (r) => Effect.flip(r.codeOwners(repo())),
-      );
-      expect((yield* effect)._tag).toBe("GitHubRateLimited");
-    }),
+  it.effect(
+    "fail at once on GitHub's rate limit, for the caller, rather than pass a place over",
+    () =>
+      Effect.gen(function* () {
+        const { effect, calls } = withReviewing(
+          [[403, "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9007199254740991\r\n", "{}"]],
+          (r) => Effect.flip(r.codeOwners(repo())),
+        );
+        expect(yield* effect).toMatchObject({
+          _tag: "GitHubRateLimited",
+          until: expect.anything(),
+        });
+        expect(calls).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
+    "are an empty file's when the first place that has one is empty: the search stops",
+    () =>
+      Effect.gen(function* () {
+        const { effect, calls } = withReviewing([file("")], (r) => r.codeOwners(repo()));
+        expect(yield* effect).toEqual(Option.some({ branch: "main", lines: [] }));
+        expect(calls).toHaveLength(1);
+      }),
   );
 });

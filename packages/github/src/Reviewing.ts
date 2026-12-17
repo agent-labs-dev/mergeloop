@@ -155,8 +155,8 @@ export const canWrite = (
 
 /**
  * The repo's code owners on its default branch, from the first of `CODEOWNERS` that has a file
- * there; none when none does. A path GitHub cannot read is passed over, as the Rust's; its rate
- * limit is the caller's.
+ * there, empty or not; none when none does. A path GitHub cannot read is passed over, as the
+ * Rust's; its rate limit is not: the read fails at once with `GitHubRateLimited`, for the caller.
  *
  * Requests: 1 to 3.
  */

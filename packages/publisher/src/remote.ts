@@ -17,8 +17,15 @@ export const ANSWER_MAX = 64 * 1024;
 const SAID_MAX = 200;
 
 const OID = /^[0-9a-f]{40}$/;
-/** `owner/name`, as GitHub spells them: no other segment, no dot segment. */
-const REPO = /^(?!\.\.?\/)[A-Za-z0-9_.-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/;
+/** An owner and a name as the gate checks them: GitHub's alphabets, and no `.` or `..` name. */
+const OWNER = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const isRepo = (repo: string) => {
+  const [owner = "", name = "", more] = repo.split("/");
+  return (
+    more === undefined && OWNER.test(owner) && NAME.test(name) && name !== "." && name !== ".."
+  );
+};
 
 /** A request GitHub did not answer with the object asked for. */
 export class RemoteFailed extends Error {}
@@ -61,7 +68,7 @@ const said = (text: string) =>
  * creation is one request, never repeated here: a failure fails the phase.
  */
 export const remote = (repo: string, send: typeof fetch = fetch): Remote => {
-  if (!REPO.test(repo)) throw new RemoteFailed(`not a repository's name: ${said(repo)}`);
+  if (!isRepo(repo)) throw new RemoteFailed(`not a repository's name: ${said(repo)}`);
   const post = async (kind: "blobs" | "trees" | "commits", body: unknown): Promise<string> => {
     const what = `POST /repos/${repo}/git/${kind}`;
     const res = await send(`${API}/repos/${repo}/git/${kind}`, {

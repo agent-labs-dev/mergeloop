@@ -107,6 +107,19 @@ describe("which blobs", () => {
     await Upload.upload(repo, gh.remote, missing);
     expect(gh.sent).toEqual([]);
   });
+
+  it("stops listing the PR's own objects past its bound", async () => {
+    expect(Upload.KNOWN_MAX).toBe(1_000_000);
+    const a = blob("a");
+    const base = commit(tree(`100644 blob ${a}\ta`));
+    const own = ["one", "two", "three"].map(blob);
+    const head = commit(tree(...own.map((b, i) => `100644 blob ${b}\t${i}`)), base);
+    const result = commit(tree(`100644 blob ${blob("new")}\tn`), base);
+    const found = await changes(base, result);
+    // The PR's commit, its tree and three blobs: five objects.
+    await expect(Upload.missing(repo, found, base, head, 4)).rejects.toThrow("past 4 entries");
+    expect(await Upload.missing(repo, found, base, head, 5)).toHaveLength(1);
+  });
 });
 
 describe("each upload", () => {

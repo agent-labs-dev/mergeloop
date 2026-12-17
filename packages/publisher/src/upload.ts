@@ -35,12 +35,14 @@ export class Mismatch extends Error {}
 /**
  * The blobs `changes` name that GitHub may lack: none of a submodule or a deleted path, and none
  * the PR's commits, `head` past `base`, already hold. In the order `changes` names them, each once.
+ * Fails past `knownMax` objects of the PR's, naming the bound.
  */
 export const missing = async (
   repo: Git.Repo,
   changes: Iterable<Trees.Change>,
   base: string,
   head: string,
+  knownMax: number = KNOWN_MAX,
 ): Promise<Array<string>> => {
   const wanted = new Set<string>();
   for (const c of changes) if (c.oid !== null && c.to !== GITLINK) wanted.add(c.oid);
@@ -49,7 +51,7 @@ export const missing = async (
   await Git.stream(
     repo,
     ["rev-list", "--objects", "--no-object-names", head, "--not", base],
-    { entries: KNOWN_MAX, bytes: (KNOWN_MAX + 1) * LINE, sep: "\n" },
+    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
     (e) => {
       const oid = e.toString("latin1");
       if (wanted.has(oid)) known.add(oid);

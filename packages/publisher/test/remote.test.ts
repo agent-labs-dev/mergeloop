@@ -56,9 +56,9 @@ describe("a blob's creation", () => {
     }
   });
 
-  it("names no repository but one `owner/name`", () => {
-    for (const repo of ["o", "o/r/x", "../r", "o/..", "o/.", "o r/x", "o/r?x", ""])
+  it("names no repository but one `owner/name`, checked as the gate checks it", () => {
+    for (const repo of ["o", "o/r/x", "../r", "o/..", "o/.", "o r/x", "o/r?x", "-o/r", ".o/r", ""])
       expect(() => Remote.remote(repo)).toThrow(Remote.RemoteFailed);
-    expect(() => Remote.remote("a-b.c/d_e.f")).not.toThrow();
+    expect(() => Remote.remote("a-b/d_e.f")).not.toThrow();
   });
 });

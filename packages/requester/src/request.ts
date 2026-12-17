@@ -101,25 +101,32 @@ export interface Place {
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
 
-/** The repo's agent settings for `task`, as the Rust's `job_spec` reads them. */
+/**
+ * The repo's agent settings for `task`, as the Rust's `job_spec` reads them. `onPlan`: the
+ * workspace's credential for the task's provider is a ChatGPT login (`Deps.onPlan`).
+ */
 export const settingsOf = (
   place: Place,
   job: SandboxJob,
   task: Spend.SpendTask,
   fork: boolean,
+  onPlan: boolean,
 ): Job.Settings => {
   const settings = decodeSettings(job.settings);
   const [provider, model] = RepoConfig.agentModel(settings.agent, task);
-  const owner = job.repo.split("/")[0] ?? "";
   return {
     provider,
     model,
     effort: settings.agent.effort,
     verify: settings.verify,
-    // A fork PR's job gets no agent, and no page to add a key on.
-    settingsUrl: fork ? null : `${place.publicUrl.replace(/\/+$/, "")}/${owner}/settings`,
+    settingsUrl: settingsUrlOf(place, job, fork),
+    onPlan,
   };
 };
+
+/** The workspace's settings page a failure links to. A fork PR's job gets no agent, and none. */
+export const settingsUrlOf = (place: Place, job: SandboxJob, fork: boolean): string | null =>
+  fork ? null : `${place.publicUrl.replace(/\/+$/, "")}/${job.repo.split("/")[0] ?? ""}/settings`;
 
 /** The single PR a job of adapter I is on. */
 export const layerOf = (job: SandboxJob) => {
@@ -151,6 +158,7 @@ export const rebaseRequest = (
   variant: Variant,
   mayMerge: boolean,
   onto: string,
+  onPlan: boolean,
 ): Job.Request => {
   const pr = layerOf(job);
   const resolve = variant.beforeFix || (job.task === "rebase" && job.conflicts === "resolve");
@@ -162,7 +170,7 @@ export const rebaseRequest = (
     agent: resolve,
     trunkSha: onto,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
-    settings: settingsOf(place, job, "rebase", pr.isCrossRepository),
+    settings: settingsOf(place, job, "rebase", pr.isCrossRepository, onPlan),
   };
 };
 
@@ -178,6 +186,7 @@ const SLACK = 1024;
 export const fixRequest = (
   place: Place,
   job: Extract<SandboxJob, { readonly task: "fix" }>,
+  onPlan: boolean,
 ): Job.Request => {
   const failures = job.failures.slice(0, Job.FAILURES_MAX);
   const build = (details: number): Job.Request => ({
@@ -187,7 +196,7 @@ export const fixRequest = (
     agent: true,
     trunkSha: job.base,
     update: "rebase",
-    settings: settingsOf(place, job, "fix", layerOf(job).isCrossRepository),
+    settings: settingsOf(place, job, "fix", layerOf(job).isCrossRepository, onPlan),
     params: {
       failures: failures.map((f) => ({
         name: Job.cut(f.name, Job.CHECK_NAME_MAX),

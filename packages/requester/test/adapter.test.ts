@@ -5,7 +5,7 @@ import { RepoName, Trailers } from "@mergeloop/core";
 import { GitHubFailed } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
-import { Runner } from "@mergeloop/sandbox";
+import { Job, Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -30,6 +30,7 @@ import {
   PLACE,
   rebaseJob,
   recheckJob,
+  settings,
   TRUNK_SHA,
   unfinished,
 } from "./support.ts";
@@ -54,6 +55,10 @@ const world = (
   o: {
     behind?: ReadonlyArray<string>;
     keyed?: boolean;
+    /** The providers whose credential is a ChatGPT login; each ask of one is logged. */
+    plan?: ReadonlyArray<string>;
+    /** The read of whether a credential is a ChatGPT login fails. */
+    planFails?: boolean;
     moveFails?: boolean;
     /** As the move is made, an earlier try's commit, or one like it, is on the branch already. */
     movedFirst?: Made;
@@ -118,6 +123,13 @@ const world = (
       setTitle: (_, __, title) => Effect.sync(() => void titles.push(title)),
     },
     hasKey: () => Effect.succeed(o.keyed ?? true),
+    onPlan: (provider) =>
+      Effect.suspend(() => {
+        log.push(`on plan? ${provider}`);
+        return o.planFails === true
+          ? Effect.fail(new Error("the vault is down"))
+          : Effect.succeed((o.plan ?? []).includes(provider));
+      }),
     extended: (id, ms) => Effect.sync(() => void log.push(`extended ${id} ${ms}`)),
     job: (named) =>
       Effect.sync(() =>
@@ -277,6 +289,47 @@ describe("a job's start", () => {
     });
   });
 
+  it("of a rebase whose agent runs on a ChatGPT login says so, and the runner takes it", async () => {
+    const w = world({ plan: ["openai"] });
+    await w.open(rebaseJob({ settings: settings({ provider: "openai", model: "gpt-x" }) }));
+    expect(w.log).toContain("on plan? openai");
+    const request = w.runner.request(RID);
+    expect(request?.settings).toMatchObject({ provider: "openai", onPlan: true });
+    expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
+    // Out of time, the same rebase asked again as a merge runs on the same login.
+    await run(w.adapter.delivered(w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
+    expect(w.runner.request(MERGE)?.settings).toMatchObject({ onPlan: true });
+  });
+
+  it("of a fix says whether its agent runs on a ChatGPT login or an API key", async () => {
+    const openai = { settings: settings({ provider: "openai", model: "gpt-x" }) };
+    const key = world({ behind: [ON_TRUNK] });
+    await key.open(fixJob(openai));
+    expect(key.log).toContain("on plan? openai");
+    expect(key.runner.request(RID)?.settings).toMatchObject({ provider: "openai", onPlan: false });
+    const plan = world({ plan: ["openai"], behind: [ON_TRUNK] });
+    await plan.open(fixJob(openai));
+    expect(plan.runner.request(RID)?.settings).toMatchObject({ provider: "openai", onPlan: true });
+  });
+
+  it("asks of the job's own provider: a ChatGPT login is no plan for another's model", async () => {
+    const w = world({ plan: ["openai"], behind: [ON_TRUNK] });
+    await w.open(fixJob());
+    expect(w.log.filter((l) => l.startsWith("on plan?"))).toEqual(["on plan? anthropic"]);
+    const request = w.runner.request(RID);
+    expect(request?.settings).toMatchObject({ provider: "anthropic", onPlan: false });
+    expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
+  });
+
+  it("whose read of the plan fails is asked again, as a failed read of the key is", async () => {
+    for (const job of [rebaseJob(), fixJob()]) {
+      const w = world({ planFails: true, behind: [ON_TRUNK] });
+      const exit = await exitOf(w.adapter.sandbox.start(job));
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
+      expect(w.runner.calls).toEqual([]);
+    }
+  });
+
   it("of a fix on its base asks for the fix", async () => {
     const w = world({ behind: [ON_TRUNK] });
     await w.open(fixJob());
@@ -367,10 +420,12 @@ describe("a job's start", () => {
   it("of a stack's job, or a fork's rebase, is not ported: the PR leaves once, told why", async () => {
     const w = world();
     const stack = { ...rebaseJob(), stacked: true } as SandboxJob;
-    for (const job of [stack, rebaseJob({ fork: true })]) {
+    for (const job of [stack, rebaseJob({ fork: true }), fixJob({ fork: true })]) {
       const exit = await exitOf(w.adapter.sandbox.start(job));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("NotPorted");
     }
+    // A fork's job asks nothing of its credential.
+    expect(w.log.filter((l) => l.startsWith("on plan?"))).toEqual([]);
   });
 
   it("the runner refuses for now: the queue starts it again", async () => {
@@ -416,6 +471,7 @@ describe("a delivered attempt", () => {
       "taken",
     );
     expect(w.log).toEqual([
+      "on plan? anthropic",
       `start ${RID}`,
       `record ${RID}:1`,
       `spent ${ID} 1`,

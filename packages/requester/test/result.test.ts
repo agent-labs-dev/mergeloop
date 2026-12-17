@@ -21,7 +21,7 @@ const rebase = rebaseOf(rebaseJob());
 const leave = rebaseOf(rebaseJob({ conflicts: "leave" }));
 const either = rebaseOf(rebaseJob(), FIRST, true);
 const beforeFix = { beforeFix: true, merge: false };
-const fix = fixRequest(PLACE, fixJob());
+const fix = fixRequest(PLACE, fixJob(), false);
 
 const event = (e: unknown) => ({ kind: "result", result: { kind: "event", event: e } });
 const error = (reason: string, agentUnavailable: string | null = null) => ({

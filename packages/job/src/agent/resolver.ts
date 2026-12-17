@@ -17,8 +17,8 @@ export interface Agent {
     transcript: string,
   ) => Promise<Claude.Resolution>;
   /**
-   * Checks a claim in `workdir` as `prompt` asks, reading only, within `withinMs`: `verify` of the
-   * Rust's resolvers. A panel gives what is left of one timeout, never more than the agent's own.
+   * Checks a claim in `workdir` as `prompt` asks, reading only, within `withinMs` or its own
+   * timeout, whichever ends first: `verify` of the Rust's resolvers (`req.within.min(self.timeout)`).
    */
   readonly verify: (
     workdir: string,
@@ -53,7 +53,15 @@ export const agentOf = (
       resolve: (workdir, prompt, transcript) =>
         Claude.resolve(config, workdir, prompt, "Edit", transcript, env),
       verify: (workdir, prompt, transcript, withinMs) =>
-        Claude.resolve(config, workdir, prompt, "Read", transcript, env, withinMs),
+        Claude.resolve(
+          config,
+          workdir,
+          prompt,
+          "Read",
+          transcript,
+          env,
+          Math.min(withinMs, timeoutMs),
+        ),
     };
   }
   const config: Codex.Config = {
@@ -71,6 +79,6 @@ export const agentOf = (
     resolve: (workdir, prompt, transcript) =>
       Codex.resolve(config, workdir, prompt, transcript, env),
     verify: (workdir, prompt, transcript, withinMs) =>
-      Codex.resolve(config, workdir, prompt, transcript, env, withinMs),
+      Codex.resolve(config, workdir, prompt, transcript, env, Math.min(withinMs, timeoutMs)),
   };
 };

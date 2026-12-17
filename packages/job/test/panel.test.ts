@@ -167,7 +167,81 @@ describe("a panel", () => {
   });
 });
 
+describe("an abstention", () => {
+  it("keeps a bounded reason with no NUL, however much the failed run said", async () => {
+    await withCheckout(async (dir, head, out) => {
+      const found = await Panel.verifyFindings(
+        panels(
+          dir,
+          head,
+          out,
+          async (tree) => {
+            if (seatOf(tree) === 2) throw new Error("thrown at once");
+            return answered("", { _tag: "Failed", why: `${"e".repeat(40_000)}\0end` });
+          },
+          [],
+        ),
+        [{ ...finding({}), id: "f1" }],
+      );
+      const votes = Option.getOrThrow(found[0]?.verified ?? Option.none()).votes;
+      expect(votes.map((v) => v.verdict)).toEqual(["abstained", "abstained", "abstained"]);
+      expect(votes[1]?.why).toBe("the agent failed: thrown at once");
+      for (const v of [votes[0], votes[2]]) {
+        expect(Buffer.byteLength(v?.why ?? "")).toBeLessThanOrEqual(16_384);
+        expect(v?.why).not.toContain("\0");
+      }
+    });
+  });
+
+  it("is what a verifier that throws before it awaits gives", async () => {
+    await withCheckout(async (dir, head, out) => {
+      const found = await Panel.verifyFindings(
+        panels(
+          dir,
+          head,
+          out,
+          (() => {
+            throw new Error("no agent");
+          }) as unknown as Panel.Panels["agent"]["verify"],
+          [],
+        ),
+        [{ ...finding({}), id: "f1" }],
+      );
+      const votes = Option.getOrThrow(found[0]?.verified ?? Option.none()).votes;
+      expect(votes.every((v) => v.why === "the agent failed: no agent")).toBe(true);
+    });
+  });
+});
+
 describe("the panels for several findings", () => {
+  it(`run at most ${Panel.SEATS_AT_ONCE} agents at once: three panels, then the fourth`, async () => {
+    expect(Panel.SEATS_AT_ONCE).toBe(9);
+    await withCheckout(async (dir, head, out) => {
+      let now = 0;
+      let most = 0;
+      // Every agent waits for a gate that opens well after the first sits: by then, the whole
+      // batch has sat, however slowly its worktrees were added one at a time.
+      let gate: Promise<void> | undefined;
+      await Panel.verifyFindings(
+        panels(
+          dir,
+          head,
+          out,
+          async () => {
+            gate ??= new Promise((r) => setTimeout(r, 1_500));
+            most = Math.max(most, ++now);
+            await gate;
+            now--;
+            return answered(`Yes.\n${HOLDS}`);
+          },
+          [],
+        ),
+        Array.from({ length: 4 }, (_, i) => ({ ...finding({}), id: `f${i + 1}` })),
+      );
+      expect(most).toBe(9);
+    });
+  });
+
   it("sit at once, and each verdict lands on its own", async () => {
     await withCheckout(async (dir, head, out) => {
       const seats = 3 * Review.PANEL_FINDING.seats;

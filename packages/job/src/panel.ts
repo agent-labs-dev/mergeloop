@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import type { Resolution } from "./agent/claude.ts";
 import type { Agent } from "./agent/resolver.ts";
 import * as Bench from "./bench.ts";
+import { bounded } from "./markers.ts";
 import { verifyPrompt } from "./question.ts";
 import { claim, vote } from "./verdicts.ts";
 
@@ -41,7 +42,8 @@ export interface Panels {
   readonly event: (kind: string, message: string) => void;
 }
 
-const abstain = (why: string): Review.Vote => ({ verdict: "abstained", why });
+/** An abstention, its reason bounded and made keepable as a vote's is: a run's error is any size. */
+const abstain = (why: string): Review.Vote => ({ verdict: "abstained", why: bounded(why) });
 
 /** A verifier's vote, from how its run ended: one that broke or gave up abstains. */
 export const cast = (run: Resolution): Review.Vote =>
@@ -63,19 +65,20 @@ export const verifyFindings = async (
     const batch = wanted.slice(from, from + perBatch);
     const ran = await Promise.allSettled(
       batch.map(({ i, f }) =>
-        Bench.seat(p.bench, `verify${i}`, panel.seats, (seat, workdir) =>
-          p.agent
-            .verify(
+        Bench.seat(p.bench, `verify${i}`, panel.seats, async (seat, workdir) => {
+          // However the agent fails to run, thrown at once among them, the seat abstains.
+          try {
+            const run = await p.agent.verify(
               workdir,
               verifyPrompt({ base: p.base, prTitle: p.prTitle, claim: claim(f) }),
               `${p.transcripts}/verify-${f.id}-${seat}-${p.bench.head.slice(0, 12)}.jsonl`,
               Math.max(deadline - performance.now(), 0),
-            )
-            .then(
-              (run) => ({ ok: true as const, run }),
-              (e: unknown) => ({ ok: false as const, why: `the agent failed: ${message(e)}` }),
-            ),
-        ),
+            );
+            return { ok: true as const, run };
+          } catch (e) {
+            return { ok: false as const, why: `the agent failed: ${message(e)}` };
+          }
+        }),
       ),
     );
     for (const [k, { i, f }] of batch.entries()) {

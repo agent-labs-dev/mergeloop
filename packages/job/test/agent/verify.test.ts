@@ -47,6 +47,20 @@ describe("a verifier", () => {
     });
   });
 
+  it("ends at its own timeout when its panel gives it longer, as the Rust's does", async () => {
+    await withClaude(5, async (env, dir) => {
+      const started = performance.now();
+      const run = await agentOf({ ...spec, timeout_secs: 1 }, env).verify(
+        dir,
+        "p",
+        join(dir, "t.jsonl"),
+        30_000,
+      );
+      expect(run.outcome._tag).toBe("TimedOut");
+      expect(performance.now() - started).toBeLessThan(4_000);
+    });
+  });
+
   it("ends as timed out once the time its panel gave it is up", async () => {
     await withClaude(5, async (env, dir) => {
       const started = performance.now();

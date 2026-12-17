@@ -8,7 +8,7 @@ const pr = (title: string, body: string): J.Pr => ({
   number: 5,
   baseRepoId: 42,
   baseFullName: "o/r",
-  headSha: "head0",
+  headSha: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   headRepoId: 42,
   headFullName: "o/r",
   headRef: "feat",
@@ -23,7 +23,8 @@ const derived = (title: string, body: string) => {
 };
 
 describe("the PR's title and body", () => {
-  it("are kept as GitHub has them, at their bounds", () => {
+  it("are kept as GitHub has them, at their bounds in bytes of UTF-8", () => {
+    expect([J.TITLE_MAX, J.BODY_MAX]).toEqual([1024, 65_536]);
     expect(derived("Fix the lane", "It moves.\n")).toMatchObject({
       title: "Fix the lane",
       body: "It moves.\n",
@@ -33,18 +34,27 @@ describe("the PR's title and body", () => {
     expect(derived(t, b)).toMatchObject({ title: t, body: b });
   });
 
-  it("are cut past them", () => {
-    const d = derived("t".repeat(J.TITLE_MAX + 5), "b".repeat(J.BODY_MAX + 5));
+  it("are cut past them, in bytes, where a character ends", () => {
+    const d = derived("t".repeat(J.TITLE_MAX + 5), "漢".repeat(J.BODY_MAX));
     expect(d.title.length).toBe(J.TITLE_MAX);
-    expect(d.body.length).toBe(J.BODY_MAX);
+    expect(J.bytesOf(d.body)).toBe(J.BODY_MAX - (J.BODY_MAX % 3));
+    expect(d.body).toBe("漢".repeat(Math.floor(J.BODY_MAX / 3)));
   });
 
-  it("are never cut between the halves of a surrogate pair", () => {
-    const at = "t".repeat(J.TITLE_MAX - 1);
-    const d = derived(`${at}😀more`, "");
-    expect(d.title).toBe(at);
-    expect(J.cut(`ab😀`, 3)).toBe("ab");
-    expect(J.cut(`ab😀`, 4)).toBe("ab😀");
+  it("are cut never inside a character, a surrogate pair's or a three-byte one's", () => {
+    expect(J.cut("ab😀", 3)).toBe("ab");
+    expect(J.cut("ab😀", 5)).toBe("ab");
+    expect(J.cut("ab😀", 6)).toBe("ab😀");
+    expect(J.cut("abＡ", 4)).toBe("ab");
+    expect(J.cut("abＡ", 5)).toBe("abＡ");
     expect(J.cut("abc", 3)).toBe("abc");
+  });
+
+  it("hold no NUL and no lone surrogate: each is U+FFFD", () => {
+    expect(J.cut("a\u0000b", 10)).toBe("a\uFFFDb");
+    expect(J.cut("a\ud800b", 10)).toBe("a\uFFFDb");
+    expect(J.cut("a\udc00", 10)).toBe("a\uFFFD");
+    expect(derived("t\u0000", "b\ud83d").body).toBe("b\uFFFD");
+    expect(derived("t\u0000", "b").title).toBe("t\uFFFD");
   });
 });

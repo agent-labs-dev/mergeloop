@@ -434,17 +434,29 @@ export interface Pr {
 }
 
 /**
- * The longest PR title and body a job's spec carries, in UTF-16 code units: GitHub's own limits.
- * GitHub's record is cut to them, so a PR's author cannot grow a record past them.
+ * The longest PR title and body a job's spec carries, in bytes of UTF-8: a title of GitHub's 256
+ * characters at their widest, and a body of 64 KiB. A PR's author writes them, so GitHub's record
+ * is cut to them.
  */
-export const TITLE_MAX = 256;
+export const TITLE_MAX = 1024;
 export const BODY_MAX = 65_536;
 
-/** `s` cut to at most `max` code units, never between the halves of a surrogate pair. */
+/**
+ * `s` as a text a job's spec may carry: well formed, a lone surrogate replaced; each NUL as
+ * U+FFFD; and within `max` bytes of UTF-8, cut where a character ends.
+ */
 export const cut = (s: string, max: number): string => {
-  if (s.length <= max) return s;
-  const end = s.charCodeAt(max - 1);
-  return s.slice(0, end >= 0xd800 && end <= 0xdbff ? max - 1 : max);
+  const text = s.toWellFormed().replaceAll("\0", "\uFFFD");
+  if (bytesOf(text) <= max) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const n = bytesOf(ch);
+    if (bytes + n > max) break;
+    bytes += n;
+    end += ch.length;
+  }
+  return text.slice(0, end);
 };
 
 export interface Derived {
@@ -459,7 +471,7 @@ export interface Derived {
     readonly ref: string;
     readonly maintainerCanModify: boolean;
   };
-  /** The PR's title and body, cut to `TITLE_MAX` and `BODY_MAX`. */
+  /** The PR's title and body, cut to `TITLE_MAX` and `BODY_MAX` bytes. */
   readonly title: string;
   readonly body: string;
 }

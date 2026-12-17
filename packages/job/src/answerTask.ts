@@ -13,6 +13,7 @@ import type { Resolution } from "./agent/claude.ts";
 import { agentOf } from "./agent/resolver.ts";
 import { AgentUnavailable } from "./errors.ts";
 import * as Git from "./git/git.ts";
+import { ANSWER_MAX } from "./handed.ts";
 import { questionPrompt } from "./question.ts";
 
 export interface AnswerJob {
@@ -47,6 +48,24 @@ const failure = (run: Resolution, done: boolean): Error | undefined => {
   }
 };
 
+/**
+ * The answer as its reader takes it, made so where it is made: no more than `ANSWER_MAX`
+ * characters, the rest cut. Differs from the Rust on purpose: it wrote the answer whole, which its
+ * reader then refused. A reply's verdict is its last line, so one cut off is read as no verdict:
+ * the finding stands. (A NUL never reaches here: each agent's driver makes its text keepable.)
+ */
+export const kept = (text: string): string => {
+  const chars = [...text];
+  return chars.length <= ANSWER_MAX ? text : chars.slice(0, ANSWER_MAX).join("");
+};
+
+/**
+ * Whether `text` says nothing: Unicode white space, as the Rust trims it, and byte order marks,
+ * which its reader counts as nothing too. Differs from the Rust on purpose, which wrote an answer
+ * of BOMs as an answer, and its reader refused.
+ */
+const nothing = (text: string): boolean => Str.trim(text.replaceAll("\ufeff", "")) === "";
+
 /** Has the agent answer the question about its finding, and writes the answer. */
 export const answer = async (job: AnswerJob, q: Question): Promise<void> => {
   const { spec, dir, out } = job;
@@ -65,7 +84,7 @@ export const answer = async (job: AnswerJob, q: Question): Promise<void> => {
       throw new Error(`the agent failed: ${e instanceof Error ? e.message : String(e)}`);
     });
   const text = Str.trim(run.text);
-  const done = run.outcome._tag === "Resolved" && text !== "";
+  const done = run.outcome._tag === "Resolved" && !nothing(text);
   const spend: Spend.Spend = {
     task: "review",
     done,
@@ -78,5 +97,5 @@ export const answer = async (job: AnswerJob, q: Question): Promise<void> => {
   job.event(Spend.kind(spend), Spend.message(spend));
   const failed = failure(run, done);
   if (failed !== undefined) throw failed;
-  await writeFile(join(out, ANSWER_FILE), text);
+  await writeFile(join(out, ANSWER_FILE), kept(text));
 };

@@ -2,6 +2,8 @@
 // head for a stack layer, and how it brings the PR up to date. One source for the JobBox's spec and
 // the Publisher's; a record stored before requests named these is refused before any container.
 import { describe, expect, it } from "@effect/vitest";
+import { isBranch } from "@mergeloop/core";
+import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
@@ -168,5 +170,12 @@ describe("a record stored before requests named what a job goes onto", () => {
     t = R.step(t.job, { _tag: "LeaseAcquired", attempt: 1 }, 1);
     t = R.step(t.job, { _tag: "PrRead", attempt: 1, pr }, 2);
     expect(t.effects.map((e) => e._tag)).toContain("StartContainer");
+  });
+});
+
+describe("a request's branch", () => {
+  it("is checked by the one rule the Publisher's spec checks a branch by", () => {
+    expect(J.isBranch).toBe(isBranch);
+    expect(Publisher.isBranch).toBe(isBranch);
   });
 });

@@ -4,7 +4,7 @@
 //
 // What it reads: until it is cut, each chunk is spent from its budget and goes to the caller's
 // callback; a chunk past the budget's bytes, or its time running out, cuts it, and that chunk is
-// not taken. From the instant it is cut, its group is killed, no callback is called again, and
+// not taken. A callback that spends the budget itself (its entries) cuts it as it returns. From the instant it is cut, its group is killed, no callback is called again, and
 // what each pipe gives is dropped, still spent. A pipe that gives `DRAIN_MAX` bytes once cut is
 // closed then: past what its killed group can have left in it, only something outside the group
 // is writing. A read takes at most `READ_MAX` bytes, so each pipe gives fewer than
@@ -174,6 +174,10 @@ export const run = (o: Options): Promise<Ended> =>
           if (past === undefined) {
             taken += chunk.length;
             take(chunk);
+            // What the caller spent of the budget as it took the chunk (its entries) cuts it now,
+            // not at the next chunk.
+            const spent = Budget.past(o.budget);
+            if (spent !== undefined) cut(spent === "time" ? "timeout" : "output");
             return;
           }
           // Past its budget: not taken, and the first of what the pipe gives once cut.

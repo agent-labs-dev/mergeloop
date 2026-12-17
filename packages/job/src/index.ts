@@ -3,6 +3,8 @@ export * as Cli from "./agent/cli.ts";
 export * as Codex from "./agent/codex.ts";
 export * as Group from "./agent/group.ts";
 export * as Resolver from "./agent/resolver.ts";
+export * as Budget from "./budget.ts";
+export * as Child from "./child.ts";
 export * as Command from "./command.ts";
 export * as Git from "./git/git.ts";
 export * as GitRun from "./git/run.ts";

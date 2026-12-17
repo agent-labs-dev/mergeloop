@@ -27,8 +27,8 @@ export class Retention extends Context.Service<
   Retention,
   {
     /**
-     * One batch, each step deleting up to `limit` rows: step rows, exits, events and review
-     * facts older than `RETENTION_MS` at `now`; lane tombstones deleted that long ago; every
+     * One batch, each step deleting up to `limit` rows: step rows, exits, events, runs and
+     * review facts older than `RETENTION_MS` at `now`; lane tombstones deleted that long ago; every
      * projection row of repositories gone that long; then up to `limit` of those repositories
      * once nothing refers to them. `remaining` counts, up to `REMAINING_CAP`, the rows still
      * due, each once. Call again while it is not 0.
@@ -90,6 +90,8 @@ export class Retention extends Context.Service<
                 (SELECT id FROM exits WHERE at < ${cut} LIMIT ${limit}) RETURNING 1 AS n`,
               sql<{ n: number }>`DELETE FROM events WHERE id IN
                 (SELECT id FROM events WHERE at < ${cut} LIMIT ${limit}) RETURNING 1 AS n`,
+              sql<{ n: number }>`DELETE FROM runs WHERE id IN
+                (SELECT id FROM runs WHERE at < ${cut} LIMIT ${limit}) RETURNING 1 AS n`,
               sql<{ n: number }>`DELETE FROM review_facts WHERE rowid IN
                 (SELECT rowid FROM review_facts WHERE created_at < ${cut} LIMIT ${limit})
                 RETURNING 1 AS n`,
@@ -102,6 +104,8 @@ export class Retention extends Context.Service<
               sql<{ n: number }>`DELETE FROM exits WHERE id IN (${ofGone("exits", "id")})
                 RETURNING 1 AS n`,
               sql<{ n: number }>`DELETE FROM events WHERE id IN (${ofGone("events", "id")})
+                RETURNING 1 AS n`,
+              sql<{ n: number }>`DELETE FROM runs WHERE id IN (${ofGone("runs", "id")})
                 RETURNING 1 AS n`,
               sql<{ n: number }>`DELETE FROM review_facts WHERE rowid IN
                 (${ofGone("review_facts", "rowid")}) RETURNING 1 AS n`,
@@ -116,6 +120,7 @@ export class Retention extends Context.Service<
                 ${due(sql`FROM exit_steps WHERE at < ${cut} OR (installation_id, repo_id) IN (${gone})`)}
                 + ${due(sql`FROM exits WHERE at < ${cut} OR (installation_id, repo_id) IN (${gone})`)}
                 + ${due(sql`FROM events WHERE at < ${cut} OR (installation_id, repo_id) IN (${gone})`)}
+                + ${due(sql`FROM runs WHERE at < ${cut} OR (installation_id, repo_id) IN (${gone})`)}
                 + ${due(sql`FROM review_facts WHERE created_at < ${cut}
                     OR (installation_id, repo_id) IN (${gone})`)}
                 + ${due(sql`FROM lane_views WHERE (header IS NULL AND at < ${cut})
@@ -123,9 +128,9 @@ export class Retention extends Context.Service<
                 + ${due(sql`FROM lane_entries WHERE (installation_id, repo_id) IN (${gone})`)}
                 + ${due(sql`FROM repos WHERE gone_at < ${cut}`)}, ${REMAINING_CAP}) AS n`,
             ]);
-            const left = results[12];
+            const left = results[14];
             let deleted = 0;
-            for (const r of results.slice(0, 12)) deleted += r.length;
+            for (const r of results.slice(0, 14)) deleted += r.length;
             return { deleted, remaining: left[0]?.n ?? 0 };
           }).pipe(wrap("prune history")),
         forgetInstallation: (installationId, now, limit) =>

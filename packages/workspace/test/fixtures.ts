@@ -1,7 +1,7 @@
-import { Lane, RepoName, Steps } from "@mergeloop/core";
+import { Lane, type Metered, RepoName, Steps } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import type { EventRow, ExitRow } from "../src/Projection.ts";
+import type { EventRow, ExitRow, RunRow } from "../src/Projection.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 import { HOUR, T0 } from "./support.ts";
 
@@ -73,3 +73,35 @@ export const event = (
   at = T0,
   installationId = INSTALLATION,
 ): EventRow => ({ _tag: "Event", installationId, repoId, seq, pr, at, kind, message });
+
+/** A priced job's metered spend: $`amount` over one model call, answered. */
+export const metered = (overrides: Partial<Metered.Summary> = {}): Metered.Summary => ({
+  unit: "usd",
+  amount: 0.5,
+  tokens: { input: 100, cacheRead: 2000, cacheWrite: 50, cacheWriteLong: 25, output: 40 },
+  model: "m",
+  refusals: 0,
+  responses: 1,
+  cut: 0,
+  ...overrides,
+});
+
+/** Attempt `attempt` of job `jobKey`, on PR `pr` of `repoId`, as its requester writes it. */
+export const run = (
+  repoId: number,
+  jobKey: string,
+  pr: number,
+  o: Partial<Omit<RunRow, "_tag" | "repoId" | "jobKey" | "pr">> = {},
+): RunRow => ({
+  _tag: "Run",
+  installationId: o.installationId ?? INSTALLATION,
+  repoId,
+  jobKey,
+  attempt: o.attempt ?? 1,
+  pr,
+  at: o.at ?? T0,
+  task: o.task ?? "fix",
+  effort: o.effort ?? Option.some("high"),
+  metered: o.metered ?? metered(),
+  shown: o.shown ?? { runs: 1, failed: 0, turns: 3 },
+});

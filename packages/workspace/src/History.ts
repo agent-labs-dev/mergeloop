@@ -171,6 +171,12 @@ export interface SpendStats {
   readonly first: number;
 }
 
+/** A job's generation calls, over its attempts: refused by a provider, and answered by a model. */
+export interface JobCalls {
+  readonly refusals: number;
+  readonly responses: number;
+}
+
 /** A live repo of the installation, by the name GitHub gives it now. */
 /** `name` with its ASCII letters in lower case, as SQLite's `lower` makes it; others as they are. */
 const asciiLower = (name: string) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
@@ -482,6 +488,15 @@ export class History extends Context.Service<
       days: number,
       now: number,
     ) => Effect.Effect<Grouped<SpendStats>, StoreError>;
+    /**
+     * What the model proxy's record said of a job's calls, over every attempt of it written:
+     * the calls a provider refused and those a model answered, as the refund rule reads them.
+     * `None` while no attempt of it is written, which may be before its result is delivered.
+     */
+    readonly calls: (
+      installationId: number,
+      jobKey: string,
+    ) => Effect.Effect<Option.Option<JobCalls>, StoreError>;
     /**
      * The installation's lanes of live repos, by repo name and trunk, up to `limit` (at most
      * `MAX_LANES`) after `after`: each header and its entries from one batch.
@@ -986,6 +1001,17 @@ export class History extends Context.Service<
               truncated: rows.length > MAX_GROUPS,
             };
           }).pipe(wrap("read spend stats")),
+        calls: (installationId, jobKey) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId });
+            const [row] = yield* sql<{ attempts: number; refusals: number; responses: number }>`
+              SELECT count(*) AS attempts, total(refusals) AS refusals,
+                total(responses) AS responses
+              FROM runs WHERE installation_id = ${installationId} AND job_key = ${jobKey}`;
+            return row === undefined || row.attempts === 0
+              ? Option.none()
+              : Option.some({ refusals: row.refusals, responses: row.responses });
+          }).pipe(wrap("read a job's calls")),
         lanes: (installationId, limit, after) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, limit });

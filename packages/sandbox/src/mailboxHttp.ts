@@ -68,11 +68,30 @@ export const responseOf = (a: Mailbox.Answer): Response => {
 
 const FILES = "/jobs/self/files/";
 
-/** The declared length of a request's body: none when it has none, or one that is not a number. */
+/** A length past every bound the mailbox keeps: what a declared length of more digits is read as. */
+const PAST_ANY = 10 ** 15;
+
+/**
+ * The declared length of a request's body: none when it has none, or one that is not a number;
+ * one of more than 15 digits as past every bound, never as a number it is not.
+ */
 const lengthOf = (request: Request): number | undefined => {
   const v = request.headers.get("content-length");
-  if (v === null || !/^[0-9]{1,16}$/.test(v)) return undefined;
-  return Number(v);
+  if (v === null || !/^[0-9]+$/.test(v)) return undefined;
+  return v.length > 15 ? PAST_ANY : Number(v);
+};
+
+/**
+ * Why `request` is not one the mailbox takes as it is sent, if it is not: its own host over the
+ * internal scheme, on no port, with no query or fragment; and one framing of its body,
+ * its declared length, never `Transfer-Encoding`.
+ */
+const unlike = (request: Request, host: string): string | undefined => {
+  const url = new URL(request.url);
+  if (url.protocol !== "http:" || url.hostname !== host || url.port !== "") return "no such host";
+  if (url.hash !== "" || request.url.includes("?")) return "no such route";
+  if (request.headers.has("transfer-encoding")) return "one framing only: a declared length";
+  return undefined;
 };
 
 /** The container's request to the mailbox, served with the props bound to it. */
@@ -84,6 +103,8 @@ export const serve =
       const caller = p === undefined ? undefined : callerOf(p.nonce);
       if (p === undefined || caller === undefined || p.host !== Rows.INTERNAL.job)
         return yield* notFound(request, "no such container");
+      const why = unlike(request, p.host);
+      if (why !== undefined) return yield* notFound(request, why);
       const url = new URL(request.url);
       const rows = Gate.rowsFor(p).filter((r) => r.hosts.includes(Rows.INTERNAL.job));
       const open = rows.some((r) =>

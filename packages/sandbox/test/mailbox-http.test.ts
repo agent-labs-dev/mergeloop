@@ -152,6 +152,48 @@ describe("the mailbox over HTTP", () => {
     }),
   );
 
+  it.effect("serves only its own host over the internal scheme, in one framing", () =>
+    Effect.gen(function* () {
+      const { serve } = yield* running;
+      for (const url of [
+        "https://job.mergeloop.internal/jobs/self/spec",
+        "http://elsewhere.test/jobs/self/spec",
+        "http://job.mergeloop.internal:8080/jobs/self/spec",
+        "http://job.mergeloop.internal/jobs/self/spec#x",
+        "http://job.mergeloop.internal/jobs/self/spec?",
+      ])
+        expect((yield* serve(props(), new Request(url))).status, url).toBe(404);
+      const chunked = at("/jobs/self/spec", { headers: { "transfer-encoding": "chunked" } });
+      expect(yield* read(yield* serve(props(), chunked))).toEqual([
+        404,
+        "mergeloop mailbox: one framing only: a declared length",
+      ]);
+      // Still served as it should be.
+      expect((yield* serve(props(), at("/jobs/self/spec"))).status).toBe(200);
+    }),
+  );
+
+  it.effect("reads a declared length of more than 15 digits as too large, never as a number", () =>
+    Effect.gen(function* () {
+      const { serve } = yield* running;
+      yield* serve(props(), at("/jobs/self/spec"));
+      const big = (length: string) =>
+        serve(
+          props(),
+          at("/jobs/self/files/result.json", {
+            method: "POST",
+            body: new Uint8Array(1),
+            headers: { "content-length": length },
+          }),
+        );
+      expect(yield* read(yield* big("9999999999999999"))).toEqual([
+        413,
+        "mergeloop mailbox: a part past 16 MiB",
+      ]);
+      expect((yield* big("999999999999999")).status).toBe(413);
+    }),
+  );
+
   it("names a container's run in its nonce, and reads it back", () => {
     expect(H.nonceOf({ attempt: 3, run: 7 })).toBe("3/7");
     expect(H.callerOf("3/7")).toEqual({ attempt: 3, run: 7 });

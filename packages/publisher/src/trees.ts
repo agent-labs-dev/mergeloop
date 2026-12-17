@@ -274,6 +274,8 @@ export const diff = async (
     let i = 0;
     let j = 0;
     while (i < as.length || j < bs.length) {
+      // Every entry is under the walk's time, the unchanged ones too.
+      Budget.check(budget);
       const x = as[i];
       const y = bs[j];
       const order = x === undefined ? 1 : y === undefined ? -1 : Buffer.compare(x.key, y.key);
@@ -308,6 +310,7 @@ export const diff = async (
     const [a, b] = [await treeOf(objects, from, budget), await treeOf(objects, to, budget)];
     oidBytes = a.length / 2;
     await walk(a, b);
+    Budget.check(budget);
   } catch (e) {
     objects.stop(e);
     if (e instanceof Budget.Spent) throw new Past(e);

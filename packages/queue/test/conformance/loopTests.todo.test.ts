@@ -109,13 +109,6 @@ describe("loop_tests", () => {
   todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "fixes");
   todo("aBatchWithAStackPicksUpWhereItWasAfterARestart", "batches");
   todo("aForkPrIsNeverTestedInABatch", "batches");
-  todo("aPrivateRepoWaitsOnHoldUntilSubscribed", "billing");
-  todo("aPublicRepoOverItsFairUseWaitsForTheHour", "billing");
-  todo("aBuiltPrIsItsDevelopersForSeatsAndHistory", "billing");
-  todo("aDeveloperWithABuiltPrAndTheirOwnTakesOneSeat", "billing");
-  todo("aPrAPersonOpenedStaysTheirsWhateverABuildRecords", "billing");
-  todo("aBuildTakenOverCountsForWhoeverHoldsItWhenTheCountIsMade", "billing");
-  todo("aBuildTakenOverIsItsNewHoldersWhenItsPrLeavesUnmerged", "billing");
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
   todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");

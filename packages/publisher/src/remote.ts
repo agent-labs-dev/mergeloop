@@ -287,7 +287,8 @@ export const remote = (
       const madeParents = Array.isArray(json.parents)
         ? json.parents.map((p) => (p as { sha?: unknown } | null)?.sha)
         : undefined;
-      if (madeTree !== tree) throw new Mismatch(`GitHub made the commit of another tree than ${tree}`);
+      if (madeTree !== tree)
+        throw new Mismatch(`GitHub made the commit of another tree than ${tree}`);
       if (
         madeParents === undefined ||
         madeParents.length !== parents.length ||

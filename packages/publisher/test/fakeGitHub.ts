@@ -32,6 +32,8 @@ export const fakeGitHub = (
   o: {
     /** Changes an answer before it is sent. */
     readonly answer?: (kind: string, json: Record<string, unknown>) => Record<string, unknown>;
+    /** A tree of more entries than this times out, as GitHub answers a large one. */
+    readonly treeTimeout?: number;
   } = {},
 ) => {
   const gitDir = join(dir, "github.git");
@@ -66,6 +68,14 @@ export const fakeGitHub = (
       } else if (kind === "trees") {
         const entries = body.tree as Array<{ path: string; mode: string; sha: string | null }>;
         made.trees.push({ base_tree: String(body.base_tree), tree: entries });
+        // As GitHub: a tree with no entries is refused, and one past its time times out.
+        if (entries.length === 0)
+          return new Response(JSON.stringify({ message: "Invalid tree info" }), { status: 422 });
+        if (o.treeTimeout !== undefined && entries.length > o.treeTimeout)
+          return new Response(
+            JSON.stringify({ message: "The request timed out. Try with fewer entries." }),
+            { status: 422 },
+          );
         const env = { GIT_INDEX_FILE: index };
         git(["read-tree", String(body.base_tree)], undefined, env);
         const lines = entries

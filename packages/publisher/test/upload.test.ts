@@ -122,7 +122,7 @@ describe("which blobs", () => {
     );
     const found = await changes(onto, result);
     expect(found.map((c) => c.path).sort()).toEqual(["copy", "gone", "p", "r", "sub"]);
-    const missing = await Upload.missing(repo, found, onto, head);
+    const missing = await Upload.missing(repo, Upload.blobsOf(found), onto, head);
     expect(missing.sort()).toEqual([a2, resolved].sort());
     const gh = fake();
     await Upload.upload(repo, gh.remote, missing);
@@ -133,7 +133,12 @@ describe("which blobs", () => {
     const a = blob("a");
     const base = commit(tree(`100644 blob ${a}\ta`));
     const result = commit(tree(), base);
-    const missing = await Upload.missing(repo, await changes(base, result), base, base);
+    const missing = await Upload.missing(
+      repo,
+      Upload.blobsOf(await changes(base, result)),
+      base,
+      base,
+    );
     expect(missing).toEqual([]);
     const gh = fake();
     await Upload.upload(repo, gh.remote, missing);
@@ -149,8 +154,10 @@ describe("which blobs", () => {
     const result = commit(tree(`100644 blob ${blob("new")}\tn`), base);
     const found = await changes(base, result);
     // The PR's commit, its tree and three blobs: five objects.
-    await expect(Upload.missing(repo, found, base, head, 4)).rejects.toThrow("past 4 entries");
-    expect(await Upload.missing(repo, found, base, head, 5)).toHaveLength(1);
+    await expect(Upload.missing(repo, Upload.blobsOf(found), base, head, 4)).rejects.toThrow(
+      "past 4 entries",
+    );
+    expect(await Upload.missing(repo, Upload.blobsOf(found), base, head, 5)).toHaveLength(1);
   });
 });
 
@@ -221,5 +228,23 @@ describe("in flight", () => {
     } finally {
       alone.restore();
     }
+  });
+});
+
+describe("the blobs of changes", () => {
+  it("are their new objects, but no submodule's commit and no deleted path, each once", () => {
+    const c = (path: string, to: string, oid: string | null) => ({ path, from: "100644", to, oid });
+    const X = "1".repeat(40);
+    const Y = "2".repeat(40);
+    expect(
+      Upload.blobsOf([
+        c("a", "100644", X),
+        c("b", "100755", X),
+        c("s", "160000", Y),
+        c("d", "000000", null),
+        c("l", "120000", Y),
+      ]),
+    ).toEqual([X, Y]);
+    expect(Upload.blobsOf([c("s", "160000", Y)])).toEqual([]);
   });
 });

@@ -118,7 +118,6 @@ export interface ResumeRun {
   readonly retried: boolean;
   readonly since: number;
   readonly settings: unknown;
-  readonly enqueues: Enqueues;
 }
 
 export type LaneRun = JobRun | ResumeRun;

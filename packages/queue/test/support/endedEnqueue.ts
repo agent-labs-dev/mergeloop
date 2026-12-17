@@ -1,16 +1,18 @@
 // A run whose enqueue another step ends. PR 1 runs on `main`; at a chosen point of its run the
 // enqueue it runs for is ended elsewhere: a fork layer joins it in a stack that this trunk's sync
 // ejects, or the other trunk's; or it is retargeted to the other trunk, which queues it anew. The
-// points: its sandbox job, a poll of its checks, its merge being asked, GitHub's merge pending, its
-// merge landed and settling, and its merge resumed by a tick with no run. Then it is queued again
-// or not. Each played whole, and cut by an eviction at each commit from the ending on, so a cut
+// points: its sandbox job, a poll of its checks, the step that asks for its merge (the ending
+// landing as it asks), GitHub's merge pending, its merge landed and settling, and its merge
+// resumed by a tick with no run. Before its merge is asked the run retires without a word; once
+// asked, it sees the merge through as main's run does (`runOfAnEndedEnqueueAtItsMerge`; the
+// differential holds those rows equal to main). Then it is queued again or not. Each played whole, and cut by an eviction at each commit from the ending on, so a cut
 // ejection's mark is finished by a later tick too. Whatever the way, point, re-queue and cut:
 // - each PR has at most one exit per enqueue, and nothing after it but a new enqueue. Main's own
 //   rule stands: a PR that left one trunk's lane and is ejected as a layer of a fork stack on the
 //   other, never queued there, leaves twice (`stacksRules`), whatever any run does;
 // - no PR is told its label was removed: every removal is the queue's;
-// - nothing is started or merged for PR 1 between the ending and a new enqueue: a job's start
-//   and a merge each record an event, which would follow the exit;
+// - nothing is started for PR 1 between the ending and a new enqueue: a job's start records an
+//   event, which would follow the exit;
 // - no run is left, and no lane keeps an entry for an ended enqueue;
 // - queued again, PR 1's new enqueue runs and merges.
 import { expect } from "@effect/vitest";

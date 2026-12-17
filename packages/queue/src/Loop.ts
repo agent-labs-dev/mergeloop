@@ -2582,7 +2582,6 @@ const resumeMerge = (
           retried: outcome.retried,
           since: p.now,
           settings: encodeSettings(read.settings),
-          enqueues: enqueuesOf(merge.prs),
         };
         p.saveRun(trunk, run);
         p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
@@ -2708,7 +2707,7 @@ const runSummaries = (
   });
 
 /** Whether something other than the run ended an enqueue it acts for (`Enqueues`). */
-const retired = (run: LaneRun): Effect.Effect<boolean, StoreError, RepoStore> =>
+const retired = (run: JobRun): Effect.Effect<boolean, StoreError, RepoStore> =>
   Effect.gen(function* () {
     const store = yield* RepoStore;
     for (const [pr, seq] of run.enqueues) {
@@ -2718,18 +2717,19 @@ const retired = (run: LaneRun): Effect.Effect<boolean, StoreError, RepoStore> =>
   });
 
 /**
- * A run whose enqueue another step ended goes before it acts: its entry leaves the lane, with a
- * merge intent naming it (`leaveLane`), and it records and says nothing, as the ending said it
- * all. A sandbox job it waits for ends with it. The tick goes on at once.
+ * A run whose enqueue another step ended goes before any new effect, up to and with the step that
+ * would ask for its merge: its entry leaves the lane, with a merge intent naming it (`leaveLane`),
+ * and it records and says nothing, as the ending said it all. A sandbox job it waits for ends with
+ * it. The tick goes on at once.
  */
 const retire = (
   trunk: string,
-  run: LaneRun,
+  run: JobRun,
   p: Pending,
 ): Effect.Effect<StepResult, StoreError, RepoStore> =>
   Effect.gen(function* () {
-    const number = run.kind === "job" ? run.unit.number : decodeMerge(run.merge).number;
-    if (run.kind === "job" && run.waiting.kind === "sandbox") {
+    const number = run.unit.number;
+    if (run.waiting.kind === "sandbox") {
       p.finishJob(run.waiting.id, {
         kind: "error",
         reason: "its enqueue ended",
@@ -2751,8 +2751,11 @@ export const laneStep = (
     const found = yield* p.run(trunk);
     if (Option.isNone(found)) return "idle" as const;
     const run = found.value as LaneRun;
-    if (yield* retired(run)) return yield* retire(trunk, run, p);
     if (run.kind === "resume") return yield* resumeStep(repo, trunk, run, p);
+    // A merge asked is seen through, as main's run sees it: retiring would leave it to land unsaid.
+    if (run.waiting.kind !== "mergeStatus" && (yield* retired(run))) {
+      return yield* retire(trunk, run, p);
+    }
     const c: Ctx = {
       repo,
       trunk,
@@ -4069,7 +4072,6 @@ export const laneFailed = (
         retried: run.waiting.retried,
         since: run.waiting.since,
         settings: run.settings,
-        enqueues: run.enqueues,
       };
       p.noteFailing(trunk, number);
       p.saveRun(trunk, resume);

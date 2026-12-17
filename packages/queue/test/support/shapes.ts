@@ -327,18 +327,18 @@ const resumed = (): Array<Shape> => {
  */
 /**
  * A running PR's enqueue ended by another step (`endedEnqueue.ts`): a fork layer joining its stack
- * here or on the other trunk, or the PR retargeted there, as its sandbox job runs or as GitHub
- * has its merge pending.
+ * here or on the other trunk, or the PR retargeted there, as its sandbox job runs, as it polls its
+ * checks, as it asks for its merge, or as GitHub has its merge pending.
  */
 const running = (): Array<Shape> =>
   ENDINGS.flatMap((ending) =>
-    (["sandbox", "mergeStatus"] as const).map((when) => ({
+    (["sandbox", "poll", "mergeAsk", "mergeStatus"] as const).map((when) => ({
       name: `running: ${ending}, ${when}`,
       make: () => endedEnqueue(ending, when, false).run,
-      // A run that retires with GitHub's merge pending asks after it no more, and the fake lands
-      // a merge only when asked: the cut sweep, which wants every merge settled, leaves it to
-      // `endedEnqueues`.
-      ...(when === "mergeStatus" && ending !== "retarget" ? { differential: true as const } : {}),
+      // The ending comes at a call of the run's ask or poll, which a cut's replay makes again: cut,
+      // it lands before the ask (the run then retires, asking nothing) or moves among the polls.
+      // `endedEnqueues` cuts these rows against its rules; the differential holds them as main's.
+      ...(when === "mergeAsk" || when === "mergeStatus" ? { differential: true as const } : {}),
     })),
   );
 

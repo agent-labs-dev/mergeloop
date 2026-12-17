@@ -9,13 +9,14 @@
 // stop the attempt's containers without the record, before reading it, so a runner whose storage
 // is broken still stops what it runs. `confirm` only reads.
 
-import type { Custody, Rows } from "@mergeloop/gate";
+import type { Custody, Gate, Rows } from "@mergeloop/gate";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as C from "./custody.ts";
+import * as G from "./grants.ts";
 import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
 import * as P from "./proxyToken.ts";
@@ -131,6 +132,9 @@ export interface Storage extends O.Storage, Omit<Mailbox.Storage, "job" | "trans
   /** The attempt's token for the model proxy, beside the record: written only by the world. */
   readonly proxy: Effect.Effect<P.Held | undefined>;
   readonly putProxy: (held: P.Held | undefined) => Effect.Effect<void>;
+  /** The attempt's budgets on what the gate lets through, beside the record. */
+  readonly budget: Effect.Effect<G.Spent | undefined>;
+  readonly putBudget: (spent: G.Spent | undefined) => Effect.Effect<void>;
 }
 
 /** What the slots ask a runner about: one lease of one attempt. */
@@ -619,6 +623,50 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           ),
         ),
       upload: mailbox.upload,
+      /**
+       * The gate's grant for one request of the run the platform bound to the container's
+       * intercept: that run's custody step, and the attempt's budget of external requests, in one
+       * transaction of the record, at its time. It asks no port and waits on nothing: what the gate
+       * does with it follows at once.
+       */
+      grant: (caller: Mailbox.Caller, decision: Gate.Decision, external: boolean) =>
+        object.transact((_step, now) =>
+          Effect.gen(function* () {
+            const job = yield* storage.job;
+            const ledger = (yield* storage.custody) ?? C.EMPTY;
+            const spent = G.spentOf(yield* storage.budget, caller.attempt);
+            const g = G.grant(
+              ledger,
+              spent,
+              caller,
+              C.isLive(job, caller),
+              decision,
+              external,
+              now,
+            );
+            if (g.ledger !== ledger) yield* storage.putCustody(g.ledger);
+            if (g.spent !== spent) yield* storage.putBudget(g.spent);
+            return g.grant;
+          }),
+        ),
+      /** A lease of `bytes` of the attempt's response bytes: false once its budget is spent. */
+      responseBytes: (caller: Mailbox.Caller, bytes: number) =>
+        object.transact(() =>
+          Effect.gen(function* () {
+            const l = G.lease(G.spentOf(yield* storage.budget, caller.attempt), bytes);
+            if (l.ok) yield* storage.putBudget(l.spent);
+            return l.ok;
+          }),
+        ),
+      /** A denial of the attempt's recorded: false once its budget of denials is spent. */
+      denied: (caller: Mailbox.Caller, denial: Gate.Denial) =>
+        object.transact(() =>
+          Effect.gen(function* () {
+            const d = G.denied(G.spentOf(yield* storage.budget, caller.attempt), denial);
+            if (d.ok) yield* storage.putBudget(d.spent);
+            return d.ok;
+          }),
+        ),
       /**
        * What the model proxy reads of the job for a call from the run the platform bound to its
        * intercept: the attempt's token, and whether that run may call, until when, with which

@@ -102,6 +102,8 @@ export const harness = (answers: Answers = {}) => {
     }),
     putCustody: cs.putCustody,
     proxy: cs.proxy,
+    budget: cs.budget,
+    putBudget: cs.putBudget,
     putProxy: cs.putProxy,
     transaction: (e) =>
       Semaphore.withPermit(

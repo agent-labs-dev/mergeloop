@@ -63,13 +63,20 @@ export const live = (job: R.Job | undefined): Of | undefined => {
   return p.ending === undefined ? { attempt: job.attempt, run: p.run } : undefined;
 };
 
+/** Whether `of` is the record's live run. */
+export const isLive = (job: R.Job | undefined, of: Of): boolean => {
+  const alive = live(job);
+  return alive !== undefined && same(alive, of);
+};
+
 /** The gate's props of the run `start` begins, from the record it was found current against. */
 export const propsOf = (job: R.Job, start: Start): Rows.Props => {
   const d = job.derived;
   if (d === undefined) throw new Error("no custody before the PR is read");
   const base = {
     key: job.digest,
-    nonce: String(start.attempt),
+    // The run's own: `<attempt>/<run>`, as the mailbox reads its caller from it.
+    nonce: `${start.attempt}/${start.run}`,
     host: "",
     repo: d.repo,
     agent: d.agent,

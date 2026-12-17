@@ -1,0 +1,168 @@
+// The gate's grant and budgets, as the runner answers them: a token only as the run's custody says,
+// only while that run is the live one, the attempt's external requests counted in the same step,
+// and its response bytes and denials bounded.
+import { describe, expect, it } from "@effect/vitest";
+import { Budgets, Gate } from "@mergeloop/gate";
+import * as Effect from "effect/Effect";
+import * as C from "../src/custody.ts";
+import * as G from "../src/grants.ts";
+import * as JR from "../src/JobRunner.ts";
+import type * as R from "../src/runner.ts";
+import { harness } from "./support/custodyHarness.ts";
+import { requestOf } from "./support/request.ts";
+
+const caller = { attempt: 1, run: 1 };
+
+/** The job's props on `host`, as the platform binds them to its JobBox's intercept. */
+const propsOn = (job: R.Job, host: string) => ({
+  ...C.propsOf(job, {
+    _tag: "StartContainer",
+    attempt: 1,
+    run: 1,
+    container: "jobbox",
+    inactivityTimeoutMs: 1,
+  }),
+  host,
+});
+const fetchOf = (job: R.Job) =>
+  Gate.decide(propsOn(job, "github.com"), {
+    method: "GET",
+    url: "https://github.com/o/r.git/info/refs?service=git-upload-pack",
+    headers: [],
+  });
+const specOf = (job: R.Job) =>
+  Gate.decide(propsOn(job, "job.mergeloop.internal"), {
+    method: "GET",
+    url: "http://job.mergeloop.internal/jobs/self/spec",
+    headers: [],
+  });
+
+/** A fix's JobBox started, its read token in custody, and the runner over it. */
+const started = Effect.gen(function* () {
+  const h = harness();
+  const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+  yield* runner.start(requestOf("fix"));
+  return { h, runner, job: h.s.job as R.Job };
+});
+
+describe("the gate's grant", () => {
+  it.effect("injects the run's token for a request its window opens, and counts it", () =>
+    Effect.gen(function* () {
+      const { h, runner, job } = yield* started;
+      const calls = h.minted.length + h.revoked.length + h.started.length;
+      const fetch = fetchOf(job);
+      expect(fetch).toMatchObject({ _tag: "Allow", credential: "read" });
+      expect(yield* runner.grant(caller, fetch, true)).toEqual({
+        _tag: "Inject",
+        credential: "read",
+        token: "fake-read-1",
+      });
+      expect((yield* h.storage.budget)?.requests).toBe(1);
+      // An internal request goes on with no token, and is not counted.
+      expect(yield* runner.grant(caller, specOf(job), false)).toEqual({ _tag: "Pass" });
+      expect((yield* h.storage.budget)?.requests).toBe(1);
+      // It asked no port: its answer is the record's alone.
+      expect(h.minted.length + h.revoked.length + h.started.length).toBe(calls);
+    }),
+  );
+
+  it.effect("gives no token to a run with no custody, or one no longer live", () =>
+    Effect.gen(function* () {
+      const { h, runner, job } = yield* started;
+      expect(yield* runner.grant({ attempt: 1, run: 2 }, fetchOf(job), true)).toEqual({
+        _tag: "Refused",
+      });
+      expect(yield* runner.grant({ attempt: 2, run: 1 }, fetchOf(job), true)).toEqual({
+        _tag: "Refused",
+      });
+      // Its report: the run is no longer live, and no window of it gives its token.
+      yield* runner.spec(caller);
+      yield* runner.done(caller);
+      expect((yield* runner.grant(caller, fetchOf(job), true))._tag).not.toBe("Inject");
+      void h;
+    }),
+  );
+});
+
+describe("the budgets", () => {
+  const ledger = (job: R.Job) => {
+    const pending = C.minted(C.EMPTY, caller, "read", { token: "fake-read", expiresAt: 9e15 });
+    return C.started(
+      pending,
+      job,
+      { _tag: "StartContainer", attempt: 1, run: 1, container: "jobbox", inactivityTimeoutMs: 1 },
+      0,
+    );
+  };
+
+  it.effect("refuse an external request past the attempt's budget, and count it not", () =>
+    Effect.gen(function* () {
+      const { job } = yield* started;
+      const full = { ...G.none(1), requests: Budgets.EXTERNAL_REQUESTS };
+      const g = G.grant(ledger(job), full, caller, true, fetchOf(job), true, 0);
+      expect(g.grant).toEqual({ _tag: "OverBudget" });
+      expect(g.spent.requests).toBe(Budgets.EXTERNAL_REQUESTS);
+      const below = { ...full, requests: Budgets.EXTERNAL_REQUESTS - 1 };
+      expect(G.grant(ledger(job), below, caller, true, fetchOf(job), true, 0).spent.requests).toBe(
+        Budgets.EXTERNAL_REQUESTS,
+      );
+    }),
+  );
+
+  it.effect("give a run no longer live no token, its windows open or not", () =>
+    Effect.gen(function* () {
+      const { job } = yield* started;
+      const open = G.grant(ledger(job), G.none(1), caller, true, fetchOf(job), true, 0);
+      expect(open.grant).toMatchObject({ _tag: "Inject" });
+      const gone = G.grant(ledger(job), G.none(1), caller, false, fetchOf(job), true, 0);
+      expect(gone.grant._tag).not.toBe("Inject");
+      // Live is the record's live run, of the caller's attempt and run.
+      expect(C.isLive(job, caller)).toBe(true);
+      expect(C.isLive(job, { attempt: 1, run: 2 })).toBe(false);
+      expect(C.isLive(job, { attempt: 2, run: 1 })).toBe(false);
+    }),
+  );
+
+  it("lease response bytes while the budget holds them", () => {
+    const at = { ...G.none(1), bytes: Budgets.RESPONSE_BYTES - 10 };
+    expect(G.lease(at, 10)).toEqual({ spent: { ...at, bytes: Budgets.RESPONSE_BYTES }, ok: true });
+    expect(G.lease(at, 11)).toEqual({ spent: at, ok: false });
+  });
+
+  it("record denials, keeping a bounded few, and refuse once spent", () => {
+    let spent = G.none(1);
+    for (let i = 0; i < G.DENIAL_KEYS + 5; i++) {
+      const d = G.denied(spent, { host: `h${i}.test`, reason: "host", path: "/x" });
+      expect(d.ok).toBe(true);
+      spent = d.spent;
+    }
+    expect(spent.denials).toBe(G.DENIAL_KEYS + 5);
+    expect(spent.denied).toHaveLength(G.DENIAL_KEYS);
+    // A host already kept keeps counting.
+    const again = G.denied(spent, { host: "h0.test", reason: "host", path: "/y" });
+    expect(new Map(again.spent.denied).get("h0.test host")?.count).toBe(2);
+    const last = { ...spent, denials: Budgets.DENIED_REQUESTS };
+    expect(G.denied(last, { host: "h.test", reason: "host", path: "/" })).toEqual({
+      spent: last,
+      ok: false,
+    });
+  });
+
+  it("are an attempt's own: another attempt's are none spent", () => {
+    const kept = { ...G.none(1), requests: 7 };
+    expect(G.spentOf(kept, 1)).toBe(kept);
+    expect(G.spentOf(kept, 2)).toEqual(G.none(2));
+    expect(G.spentOf(undefined, 1)).toEqual(G.none(1));
+  });
+
+  it.effect("are kept beside the record through the runner", () =>
+    Effect.gen(function* () {
+      const { h, runner } = yield* started;
+      expect(yield* runner.responseBytes(caller, 5)).toBe(true);
+      expect(yield* runner.denied(caller, { host: "x.test", reason: "host", path: "/" })).toBe(
+        true,
+      );
+      expect(yield* h.storage.budget).toMatchObject({ attempt: 1, bytes: 5, denials: 1 });
+    }),
+  );
+});

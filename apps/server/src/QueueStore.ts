@@ -30,7 +30,12 @@ export interface Alarms {
 /** What an object with a store works through: the stores, and its alarm. */
 export interface QueueStore {
   readonly context: Context.Context<
-    Store.RepoStore | Store.ReadCache | Store.ReviewStore | Store.Heard | SqlClient.SqlClient
+    | Store.RepoStore
+    | Store.ReadCache
+    | Store.ReviewStore
+    | Store.Heard
+    | Store.QueueStore
+    | SqlClient.SqlClient
   >;
   readonly store: Store.RepoStore["Service"];
   readonly alarms: Alarms;
@@ -55,7 +60,9 @@ export const buildStore = (
     yield* RuntimeContext;
     const native = state.raw as unknown as cf.DurableObjectState;
     const context = yield* Layer.buildWithScope(
-      Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ storage: native.storage }))),
+      Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+        Layer.provideMerge(SqliteClient.layer({ storage: native.storage })),
+      ),
       Scope.makeUnsafe(),
     );
     const store = Context.get(context, Store.RepoStore);

@@ -8,6 +8,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -204,6 +205,26 @@ describe("the rebase job", () => {
       type: "failed",
       reason: "a fix_checks job is not part of this job program yet",
     });
+  });
+
+  it("leaves, for a task it refuses, a failed result and nothing a completed job leaves", async () => {
+    const finding = { title: "t", confidence: 80, lean: "change", finding: "f" };
+    for (const task of [
+      { type: "fix_checks", failures: [] },
+      { type: "question", finding, question: "Why?", sent_back: false },
+    ]) {
+      const out = join(realpathSync(mkdtempSync(join(tmpdir(), "job-refused-"))), "out");
+      await Job.runTo(base({ task }), out);
+      // No bundle, no review, no answer: only the result, which says it failed.
+      expect(readdirSync(out)).toEqual(["result.json"]);
+      expect(JSON.parse(readFileSync(join(out, "result.json"), "utf8"))).toEqual({
+        outcome: {
+          type: "failed",
+          reason: `a ${task.type} job is not part of this job program yet`,
+        },
+        events: [],
+      });
+    }
   });
 
   it("writes a result whatever fails, the fetch included", async () => {

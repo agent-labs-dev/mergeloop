@@ -25,6 +25,11 @@ import type { Update } from "@mergeloop/protocol";
 import * as Git from "./git.ts";
 import * as Trees from "./trees.ts";
 
+/**
+ * Matched as a prefix of a path's bytes exactly, as the Rust's: a path is the bytes git stores,
+ * decoded one to one (`Trees`), so a lookalike such as one led by U+FEFF is not under these, and
+ * the PR's own paths, compared as strings, are compared as bytes.
+ */
 export const PROTECTED = [".github/", ".mergeloop/", ".mergepatrol/"] as const;
 export const PATHS_MAX = 100_000;
 export const WALK_BYTES = 64 * 1024 * 1024;

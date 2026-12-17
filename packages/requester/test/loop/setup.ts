@@ -38,6 +38,11 @@ const DIFFER = new Map([
   ["aLateResultOfATimedOutJobIsRefused", THE_RUNNERS_DEADLINE],
   ["theRunRetiringAtItsJobsDeadlineFinishesTheJob", THE_RUNNERS_DEADLINE],
   ["is never given less: a shorter extension keeps its deadline", THE_RUNNERS_DEADLINE],
+  ["an extension committed before a timeout's commit keeps the job running", THE_RUNNERS_DEADLINE],
+  [
+    "an extended job reporting before the stale timeout commits keeps its run",
+    THE_RUNNERS_DEADLINE,
+  ],
   ["is asked again by the same id at the next poll, and its run goes on", THE_SCRIPTS_NOT_YET],
   ["never taken by its deadline fails as a job that could not start", THE_SCRIPTS_NOT_YET],
 ]);

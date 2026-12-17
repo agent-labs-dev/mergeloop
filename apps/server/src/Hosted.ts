@@ -168,7 +168,8 @@ const SLOW = `ran past its ${ALARM_WALL_MS / 60_000} minutes`;
 /**
  * The due steps of `queue`, within `ALARM_WALL_MS`, then its next wakeup. Never fails.
  *
- * A step that failed with its failure recorded (`StepFailed`, `recorded`) is the queue's: it
+ * An alarm whose failures were all recorded (`StepFailed.recorded`: the queue folds them with
+ * `oneFailure`, which answers unrecorded if any one was) is the queue's: it
  * committed what follows and set that wakeup again (a rate limit, a lane's failure, one trunk's
  * tick among them) while the other wakeups went on. Only what the queue did not handle is
  * `failed`, and backs off: a failure it could not record (before any wakeup was taken, or reading

@@ -112,6 +112,8 @@ export class Run {
   prep: Prep["Service"] | undefined;
   /** The review gate, what a test sets of it: off otherwise. */
   review: Partial<ReviewGate["Service"]> | undefined;
+  /** The queue store's calls as a test makes them, over the real ones. */
+  queueStore: ((q: QueueStore["Service"]) => Partial<QueueStore["Service"]>) | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -252,7 +254,15 @@ export class Run {
         }),
       ),
     ).pipe(Layer.provide(RepoStore.layer));
-    const stores = Layer.mergeAll(hooked, QueueStore.layer).pipe(Layer.provideMerge(db));
+    const patch = this.queueStore;
+    const queueStore =
+      patch === undefined
+        ? QueueStore.layer
+        : Layer.effect(
+            QueueStore,
+            Effect.map(QueueStore, (q) => QueueStore.of({ ...q, ...patch(q) })),
+          ).pipe(Layer.provide(QueueStore.layer));
+    const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({

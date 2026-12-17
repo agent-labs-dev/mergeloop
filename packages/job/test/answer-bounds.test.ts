@@ -116,6 +116,9 @@ describe("an answer", () => {
     expect(result.outcome.type).toBe("done");
     expect([...(answer ?? "")].length).toBe(Handed.ANSWER_MAX);
     expect(answer?.includes("VERDICT")).toBe(false);
+    expect(
+      answer?.endsWith("(This answer was cut here: it was longer than its reader takes.)"),
+    ).toBe(true);
     expect(checked._tag).toBe("Accepted");
   }, 60_000);
 

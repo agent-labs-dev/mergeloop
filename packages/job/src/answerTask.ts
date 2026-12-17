@@ -48,15 +48,20 @@ const failure = (run: Resolution, done: boolean): Error | undefined => {
   }
 };
 
+/** What a cut answer ends with: a last line that is no verdict, so the cut cannot leave one. */
+export const CUT = "\n\n(This answer was cut here: it was longer than its reader takes.)";
+
 /**
  * The answer as its reader takes it, made so where it is made: no more than `ANSWER_MAX`
- * characters, the rest cut. Differs from the Rust on purpose: it wrote the answer whole, which its
- * reader then refused. A reply's verdict is its last line, so one cut off is read as no verdict:
- * the finding stands. (A NUL never reaches here: each agent's driver makes its text keepable.)
+ * characters, and one that was longer ends with `CUT` inside that bound. Differs from the Rust on
+ * purpose: it wrote the answer whole, which its reader then refused. A reply's verdict is its last
+ * line, so a cut answer has none, whatever line the cut fell after: the finding stands.
+ * (A NUL never reaches here: each agent's driver makes its text keepable.)
  */
 export const kept = (text: string): string => {
   const chars = [...text];
-  return chars.length <= ANSWER_MAX ? text : chars.slice(0, ANSWER_MAX).join("");
+  if (chars.length <= ANSWER_MAX) return text;
+  return chars.slice(0, ANSWER_MAX - [...CUT].length).join("") + CUT;
 };
 
 /**

@@ -6,7 +6,8 @@
 // the run the platform bound to the container's intercept, and only while that run is the record's
 // live run: before its report, within its deadlines, at the transaction's own clock. Nothing passes
 // for a run that is not live, with a token or without, and its call changes nothing: no budget of
-// the attempt's is read or written for it. A run with no custody is refused the same.
+// the attempt's is read or written for it. A live run with no custody left (each token let go) is
+// answered as a run with no window: no token, and what needs none goes on.
 //
 // The budgets are the attempt's, kept in one row beside the record, purged with it: external
 // requests (`EXTERNAL_REQUESTS`), response bytes (`RESPONSE_BYTES`), and denials (`DENIED_REQUESTS`).
@@ -14,6 +15,9 @@
 // entries, each with its count and first paths (`Gate.recordDenial`); past them, only the count.
 import { Budgets, Custody, Gate } from "@mergeloop/gate";
 import type * as C from "./custody.ts";
+
+/** The custody of a run with no window: what a live run holds once each of its tokens is let go. */
+const NO_WINDOWS: Custody.State = { run: { role: "job", windows: [] }, creds: {}, owed: [] };
 
 /** How many host-and-reason entries of the denials are kept, each up to its paths. */
 export const DENIAL_KEYS = 32;
@@ -53,21 +57,31 @@ export const grant = (
   external: boolean,
   now: number,
 ): { readonly ledger: C.Ledger; readonly spent: Spent; readonly grant: Custody.Grant } => {
+  // A run no longer live is refused everything, and changes nothing.
+  if (!live) return { ledger, spent, grant: { _tag: "Refused" } };
   const k = ledger.runs.find((r) => r.attempt === of.attempt && r.run === of.run);
-  // A run with no custody, or no longer live, is refused everything, and changes nothing.
-  if (k === undefined || !live) return { ledger, spent, grant: { _tag: "Refused" } };
   const over = external && spent.requests >= Budgets.EXTERNAL_REQUESTS;
-  const stepped = Custody.step(k.state, { _tag: "Request", decision, now, spent: over });
+  // A live run whose tokens are all let go (its windows closed, each revoked) holds no custody:
+  // it is answered as a run with no window, so no token goes on, and what needs none goes on.
+  const stepped = Custody.step(k?.state ?? NO_WINDOWS, {
+    _tag: "Request",
+    decision,
+    now,
+    spent: over,
+  });
   const goes =
     external &&
     decision._tag === "Allow" &&
     stepped.answer._tag !== "OverBudget" &&
     stepped.answer._tag !== "Refused";
   return {
-    ledger: {
-      ...ledger,
-      runs: ledger.runs.map((r) => (r === k ? { ...r, state: stepped.state } : r)),
-    },
+    ledger:
+      k === undefined
+        ? ledger
+        : {
+            ...ledger,
+            runs: ledger.runs.map((r) => (r === k ? { ...r, state: stepped.state } : r)),
+          },
     spent: goes ? { ...spent, requests: spent.requests + 1 } : spent,
     grant: stepped.answer,
   };

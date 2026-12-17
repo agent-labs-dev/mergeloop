@@ -135,6 +135,22 @@ describe("the budgets", () => {
     }),
   );
 
+  it.effect(
+    "pass a live run's request that needs no token once its tokens are let go, and give it none",
+    () =>
+      Effect.gen(function* () {
+        const { job } = yield* started;
+        // Its read window closed and its token revoked: custody keeps nothing of the run.
+        const spec = G.grant(C.EMPTY, G.none(1), caller, true, specOf(job), false, 0);
+        expect(spec).toEqual({ ledger: C.EMPTY, spent: G.none(1), grant: { _tag: "Pass" } });
+        const npm = G.grant(C.EMPTY, G.none(1), caller, true, npmOf(job), true, 0);
+        expect([npm.grant, npm.spent.requests]).toEqual([{ _tag: "Pass" }, 1]);
+        expect(G.grant(C.EMPTY, G.none(1), caller, true, fetchOf(job), true, 0).grant).toEqual({
+          _tag: "Refused",
+        });
+      }),
+  );
+
   it.effect("are not reached by a caller that is not the live run, nor past its deadline", () =>
     Effect.gen(function* () {
       const { h, runner, job } = yield* started;

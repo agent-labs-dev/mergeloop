@@ -324,13 +324,19 @@ export const requestReviewers = (
   asked.length === 0
     ? Effect.void
     : Effect.asVoid(
-        api.rest("POST", `/repos/${repo.toString()}/pulls/${number}/requested_reviewers`, {
-          reviewers: asked.filter((a) => !a.includes("/")),
-          team_reviewers: asked.flatMap((a) => {
-            const at = a.indexOf("/");
-            return at < 0 ? [] : [a.slice(at + 1)];
-          }),
-        }),
+        api.rest(
+          "POST",
+          `/repos/${repo.toString()}/pulls/${number}/requested_reviewers`,
+          {
+            reviewers: asked.filter((a) => !a.includes("/")),
+            team_reviewers: asked.flatMap((a) => {
+              const at = a.indexOf("/");
+              return at < 0 ? [] : [a.slice(at + 1)];
+            }),
+          },
+          // It sets who is asked: asking again asks no one twice.
+          { retries: true },
+        ),
       );
 
 /**

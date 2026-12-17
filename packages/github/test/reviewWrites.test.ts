@@ -2,9 +2,11 @@
 // `with_comments` and `review_lines` by name, and each write's requests and bodies.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
 import {
   COMMENT_CHARS,
@@ -35,6 +37,17 @@ const withReviewing = <A, E>(
     effect: Effect.provide(Reviewing.use(f), layerOver(http)),
   };
 };
+
+/** Runs `effect` to its end, letting the transport's retry waits pass. */
+const passingTime = <A, E>(effect: Effect.Effect<A, E>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(Effect.exit(effect));
+    for (let i = 0; i < 40; i++) {
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+      yield* TestClock.adjust("1 second");
+    }
+    return yield* Fiber.join(fiber);
+  });
 
 const line = (path: string, n: number, body: string): ThreadComment => ({
   path,
@@ -205,6 +218,53 @@ describe("a reply, a thread's state, reviewers and a comment", () => {
       yield* effect;
       expect(lines()).toEqual(["POST /repos/o/r/issues/7/comments"]);
       expect(bodies()).toEqual([{ body: "hello" }]);
+    }),
+  );
+
+  it.effect(
+    "ask for reviewers again after a 502: it sets who is asked, as the Rust retries it",
+    () =>
+      Effect.gen(function* () {
+        const { effect, lines } = withReviewing(
+          [
+            [502, "", "{}"],
+            [201, "", "{}"],
+          ],
+          (r) => r.requestReviewers(repo(), 7, ["alice"]),
+        );
+        expect((yield* passingTime(effect))._tag).toBe("Success");
+        expect(lines()).toEqual([
+          "POST /repos/o/r/pulls/7/requested_reviewers",
+          "POST /repos/o/r/pulls/7/requested_reviewers",
+        ]);
+      }),
+  );
+
+  it.effect("a reply and a comment are sent once: a 502 fails them, never posting twice", () =>
+    Effect.gen(function* () {
+      const reply = withReviewing([[502, "", "{}"]], (r) => r.replyInThread(repo(), 7, 11, "x"));
+      expect((yield* passingTime(reply.effect))._tag).toBe("Failure");
+      expect(reply.lines()).toHaveLength(1);
+      const comment = withReviewing([[502, "", "{}"]], (r) => r.comment(repo(), 7, "x"));
+      expect((yield* passingTime(comment.effect))._tag).toBe("Failure");
+      expect(comment.lines()).toHaveLength(1);
+    }),
+  );
+});
+
+describe("an approval of a head", () => {
+  it.effect("GitHub turns down goes as a comment, as a request for changes does", () =>
+    Effect.gen(function* () {
+      const { effect, bodies } = withReviewing([turnedDown, turnedDown, turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "APPROVE", "body", [line("a.rs", 1, "x")]),
+      );
+      yield* effect;
+      expect(bodies().map((b) => [b.event, b.comments.length])).toEqual([
+        ["APPROVE", 1],
+        ["APPROVE", 0],
+        ["COMMENT", 1],
+        ["COMMENT", 0],
+      ]);
     }),
   );
 });

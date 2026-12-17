@@ -6,7 +6,7 @@
 // - Each count names its key (the PR's enqueue, the job), so a replayed start or a retried step
 //   counts once; the Rust counts every call, and takes a job back by its second alone.
 // - A job is taken back only when the proxy's record says the provider would not run it, not when
-//   the job says so of itself.
+//   the job says so of itself; and a start told again after that is not counted again.
 // A plan it cannot read is `BillingUnavailable`, never an answer: as in the Rust, the loop's tick
 // for the repo fails and runs again at the next poll; nothing merges, and nothing is held under a
 // reason that is not so.
@@ -104,21 +104,34 @@ export type PlansShape = Context.Service.Shape<typeof Plans>;
 export class ProviderVerdict extends Context.Service<
   ProviderVerdict,
   { readonly notRun: (jobKey: string) => Effect.Effect<boolean, StoreError> }
->()("@mergeloop/billing/ProviderVerdict") {}
+>()("@mergeloop/billing/ProviderVerdict") {
+  /** A deployment whose proxy keeps no record the gate reads: every job counts as one that ran. */
+  static readonly unrecorded = Layer.succeed(
+    ProviderVerdict,
+    ProviderVerdict.of({ notRun: () => Effect.succeed(false) }),
+  );
+}
 
 /**
  * The plan could not be read, or a count could not be made or taken back: distinct from every
- * answer. The loop runs the step again; it never goes on as if answered.
+ * answer. `reason` says which, and why, for a person to read; `cause` is the store's failure. The
+ * loop runs the step again; it never goes on as if answered.
  */
 export class BillingUnavailable extends Data.TaggedError("BillingUnavailable")<{
+  readonly reason: string;
   readonly cause: unknown;
-}> {}
+}> {
+  override get message(): string {
+    return this.reason;
+  }
+}
 
 /**
  * Keys are the workspace's, counted once each within it: a caller names its enqueue or job so no
  * other repo of the workspace can name the same one (with the repo, and MergeLoop's own numbers:
- * the PR's number and head, the job's id), never text a PR's author chooses alone. A `jobKey` is
- * also how the proxy's record is found, so it is the job's id across the deployment.
+ * the unit's PR number and which enqueue of it this is, the job's id), never text a PR's author
+ * chooses alone. A `jobKey` is also how the proxy's record is found, so it is the job's id across
+ * the deployment.
  */
 export interface QueueBillingShape {
   /** Why the waiting PRs of a repo of `account`'s workspace go on hold, if they do. */
@@ -151,7 +164,23 @@ export interface QueueBillingShape {
   ) => Effect.Effect<void, BillingUnavailable>;
 }
 
-const unavailable = Effect.mapError((cause: unknown) => new BillingUnavailable({ cause }));
+/**
+ * What a count is kept under: the SHA-256 of its key, in hex. The store takes visible ASCII of at
+ * most 200 characters; a caller's key (an enqueue's parts, a job's id with its trunk's name) may be
+ * longer or other text, and is the same count whatever it is.
+ */
+export const countKey = (key: string): Effect.Effect<string> =>
+  Effect.promise(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode(key))).pipe(
+    Effect.map((d) =>
+      Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join(""),
+    ),
+  );
+
+/** A store's failure as `BillingUnavailable`: `what` could not be done, and the store's word why. */
+const unavailable = (what: string) =>
+  Effect.mapError(
+    (cause: StoreError) => new BillingUnavailable({ reason: `${what}: ${cause.message}`, cause }),
+  );
 
 const unsubscribed = (url: string, tried: boolean): Held => {
   const what = tried
@@ -210,12 +239,14 @@ export class QueueBilling extends Context.Service<QueueBilling, QueueBillingShap
 
         return QueueBilling.of({
           gate: (installationId, account, isPrivate) =>
-            answer(installationId, account, isPrivate).pipe(unavailable),
+            answer(installationId, account, isPrivate).pipe(
+              unavailable("the workspace's plan could not be read"),
+            ),
           queued: (installationId, isPrivate, authors, key) =>
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis;
               if (!isPrivate) {
-                yield* plans.countOnce(installationId, "pr", key, now);
+                yield* plans.countOnce(installationId, "pr", yield* countKey(key), now);
                 return;
               }
               for (const login of authors) {
@@ -224,24 +255,30 @@ export class QueueBilling extends Context.Service<QueueBilling, QueueBillingShap
                     Effect.annotateLogs({ installation: installationId, login }),
                   );
               }
-            }).pipe(unavailable),
+            }).pipe(unavailable("the PR's place in the plan could not be recorded")),
+          // A start told again after its job was taken back (the provider would not run it) is
+          // that job still: not counted again.
           jobStarted: (installationId, isPrivate, jobKey) =>
             isPrivate
               ? Effect.void
-              : Clock.currentTimeMillis.pipe(
-                  Effect.flatMap((now) => plans.countOnce(installationId, "job", jobKey, now)),
-                  Effect.asVoid,
-                  unavailable,
-                ),
+              : Effect.gen(function* () {
+                  if (yield* verdict.notRun(jobKey)) return;
+                  const now = yield* Clock.currentTimeMillis;
+                  yield* plans.countOnce(installationId, "job", yield* countKey(jobKey), now);
+                }).pipe(unavailable("the job's count could not be recorded")),
           jobEnded: (installationId, isPrivate, jobKey) =>
             isPrivate
               ? Effect.void
               : verdict.notRun(jobKey).pipe(
                   Effect.flatMap((notRun) =>
-                    notRun ? plans.uncount(installationId, "job", jobKey) : Effect.void,
+                    notRun
+                      ? Effect.flatMap(countKey(jobKey), (k) =>
+                          plans.uncount(installationId, "job", k),
+                        )
+                      : Effect.void,
                   ),
                   Effect.asVoid,
-                  unavailable,
+                  unavailable("the job's count could not be taken back"),
                 ),
         });
       }),

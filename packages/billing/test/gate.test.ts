@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import {
   Access,
+  countKey,
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
   type Held,
@@ -297,8 +298,8 @@ describe("counting, exact enough for money", () => {
       for (let i = 0; i < 3; i++) yield* gate((b) => b.jobStarted(1, false, "job:7"));
       for (let i = 0; i < 3; i++) yield* gate((b) => b.queued(1, false, ["ada"], "pr:1:5:abc"));
       expect(state.uses.map((u) => [u.kind, u.key])).toEqual([
-        ["job", "job:7"],
-        ["pr", "pr:1:5:abc"],
+        ["job", yield* countKey("job:7")],
+        ["pr", yield* countKey("pr:1:5:abc")],
       ]);
     }).pipe(Effect.provide(hosted(plans)));
   });
@@ -314,7 +315,7 @@ describe("counting, exact enough for money", () => {
         yield* gate((b) => b.jobEnded(1, false, "refused"));
         // Told again, as a retried step: nothing more is taken back.
         yield* gate((b) => b.jobEnded(1, false, "refused"));
-        expect(state.uses.map((u) => u.key)).toEqual(["ran"]);
+        expect(state.uses.map((u) => u.key)).toEqual([yield* countKey("ran")]);
       }).pipe(Effect.provide(hosted(plans, new Set(["refused"]))));
     },
   );
@@ -333,7 +334,7 @@ describe("a plan that cannot be read, hosted", () => {
       for (const step of [
         (b: QueueBillingShape) => b.queued(1, false, ["ada"], "pr:o/r:1:a"),
         (b: QueueBillingShape) => b.queued(1, true, ["ada"], "pr:o/p:1:a"),
-        (b: QueueBillingShape) => b.jobStarted(1, false, "j"),
+        (b: QueueBillingShape) => b.jobStarted(1, false, "started"),
         (b: QueueBillingShape) => b.jobEnded(1, false, "j"),
       ])
         expect(failure(yield* Effect.exit(gate(step)))).toBe("BillingUnavailable");
@@ -342,14 +343,20 @@ describe("a plan that cannot be read, hosted", () => {
 
   it.effect("a refund the proxy's record cannot give is a failure, not a lost refund", () => {
     const { state, plans } = memoryPlans();
+    // The record is reachable as the job starts, and not when it ends.
+    let unreachable = false;
     const down = Layer.succeed(
       ProviderVerdict,
       ProviderVerdict.of({
-        notRun: () => Effect.fail(new StoreError({ message: "the record is unreachable" })),
+        notRun: () =>
+          unreachable
+            ? Effect.fail(new StoreError({ message: "the record is unreachable" }))
+            : Effect.succeed(false),
       }),
     );
     return Effect.gen(function* () {
       yield* gate((b) => b.jobStarted(1, false, "j"));
+      unreachable = true;
       expect(failure(yield* Effect.exit(gate((b) => b.jobEnded(1, false, "j"))))).toBe(
         "BillingUnavailable",
       );
@@ -555,7 +562,7 @@ describe("wrong gates in the fixtures", () => {
       const keepsPublic = (b: QueueBillingShape) =>
         Effect.gen(function* () {
           yield* TestClock.setTime(NOW);
-          state.uses = [{ installation: 1, kind: "job", at: NOW, key: "j" }];
+          state.uses = [{ installation: 1, kind: "job", at: NOW, key: yield* countKey("j") }];
           yield* b.jobEnded(1, true, "j");
           if (state.uses.length !== 1) yield* Effect.fail("taken back");
         });

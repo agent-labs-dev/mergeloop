@@ -46,7 +46,7 @@ const recording = (down = false) => {
       Effect.suspend(() => {
         calls.push([name, ...a]);
         return down
-          ? Effect.fail(new BillingUnavailable({ cause: "D1 is unreachable" }))
+          ? Effect.fail(new BillingUnavailable({ reason: "D1 is unreachable", cause: undefined }))
           : Effect.succeed(value);
       });
   const b: QueueBillingShape = {

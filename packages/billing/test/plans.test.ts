@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import {
+  countKey,
   FAIR_USE_JOBS,
   FAIR_USE_WINDOW_MS,
   KEEP_MS,
@@ -58,7 +59,7 @@ describe("the gate over the store", () => {
       const b = yield* Billing;
       // Exactly the forty, each once: taking each back finds it, and then none is left.
       for (let i = 0; i < 40; i++)
-        expect(yield* b.uncount(1, "job", `repo${i % 2}/job${i}`)).toBe(true);
+        expect(yield* b.uncount(1, "job", yield* countKey(`repo${i % 2}/job${i}`))).toBe(true);
       expect(yield* jobsCounted(1)).toBe(0);
     }).pipe(Effect.provide(Hosted(new Set()))),
   );
@@ -122,7 +123,7 @@ describe("differs from the Rust on purpose", () => {
         expect(yield* jobsCounted(1)).toBe(1);
         const b = yield* Billing;
         // The one left is the job that ran: taking back "ran" by key still finds it.
-        expect(yield* b.uncount(1, "job", "ran")).toBe(true);
+        expect(yield* b.uncount(1, "job", yield* countKey("ran"))).toBe(true);
       }).pipe(Effect.provide(Hosted(new Set(["refused"])))),
   );
 

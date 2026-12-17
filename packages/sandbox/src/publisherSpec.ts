@@ -3,6 +3,8 @@
 // goes onto from the request, and the bundle's parts from the mailbox. Nothing serves it yet: the
 // Publisher's mailbox takes it with its own slice.
 //
+// - Preparing: a rebase's replay onto the request's `trunkSha`, fetched from the trunk's branch,
+//   with its update; the Publisher answers it `Conflict` until its pre-attempt is built.
 // - Publishing: a fix's result goes onto the PR's head, naming no base; a rebase's goes onto the
 //   request's `trunkSha`, fetched from the trunk's branch.
 // - Push: a fork's branch moved to the head the publishing phase created, leased on the head the
@@ -70,6 +72,25 @@ export const publishingSpecOf = (job: R.Job, parts: ReadonlyArray<Mailbox.Part>)
     };
   }
   return checked(spec);
+};
+
+/** The preparing phase's spec for `job`, a rebase's: its replay onto what it goes onto. */
+export const preparingSpecOf = (job: R.Job): Written => {
+  const d = derivedOf(job);
+  const r = job.request;
+  if (r.task !== "rebase") return { _tag: "Refused", reason: `a ${r.task} is not prepared` };
+  if (r.base !== null)
+    return { _tag: "Refused", reason: "a stack layer's rebase: no ref is known at its onto" };
+  return checked({
+    phase: "preparing",
+    repo: d.repo,
+    pr: r.prNumber,
+    head: r.expectedHead,
+    onto: r.trunkSha,
+    upstream: null,
+    update: r.update,
+    refs: { head: d.headRef, onto: `refs/heads/${r.trunk}`, upstream: null },
+  });
 };
 
 /**

@@ -43,7 +43,9 @@ export interface Mailbox {
    * within `max` bytes (`MAX_BUNDLE_BYTES` by default).
    */
   readonly bundle: (hashes: ReadonlyArray<string>, path: string, max?: number) => Promise<void>;
-  readonly report: (report: Publisher.PublishReport | Publisher.PushReport) => Promise<void>;
+  readonly report: (
+    report: Publisher.PrepareReport | Publisher.PublishReport | Publisher.PushReport,
+  ) => Promise<void>;
   readonly done: () => Promise<void>;
 }
 

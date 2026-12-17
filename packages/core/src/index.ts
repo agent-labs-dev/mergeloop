@@ -4,6 +4,7 @@ export * as Closing from "./closing.ts";
 export * as Hold from "./hold.ts";
 export * as Job from "./job.ts";
 export * as Lane from "./lane.ts";
+export * as Metered from "./metered.ts";
 export { mergeRequested, PrNumber } from "./pr.ts";
 export * as Price from "./price.ts";
 export * as Provider from "./provider.ts";

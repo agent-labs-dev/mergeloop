@@ -1,3 +1,4 @@
+export { isBranch } from "./branch.ts";
 export { CheckFailure } from "./checkFailure.ts";
 export * as Ci from "./ci.ts";
 export * as Closing from "./closing.ts";

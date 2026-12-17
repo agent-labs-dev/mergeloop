@@ -1,6 +1,7 @@
 // What a job is, as the runner holds it: the request, what GitHub says of the PR, the job derived
 // from that, and the runner's key. What is fetched and whether an agent runs come from GitHub's
 // record of the PR, never from the request.
+import { isBranch } from "@mergeloop/core";
 import { Task as SpecTask } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -108,26 +109,8 @@ type Asked = {
   readonly settings: Settings;
 };
 
-/**
- * A branch name as git's `check-ref-format --branch` takes it, and as the Publisher's spec checks
- * one (#615, `isBranch`): printable ASCII, at most 255, none of git's special characters or
- * sequences, no leading `-`, no component that starts with `.` or ends with `.lock`.
- */
-export const isBranch = (u: unknown): u is string => {
-  if (typeof u !== "string" || u.length === 0 || u.length > 255) return false;
-  if (!/^[\x21-\x7e]+$/.test(u) || /[:?*[\\^~]/.test(u)) return false;
-  if (
-    u === "@" ||
-    u === "HEAD" ||
-    u.startsWith("-") ||
-    u.includes("..") ||
-    u.includes("@{") ||
-    u.includes("//")
-  )
-    return false;
-  if (u.endsWith("/") || u.endsWith(".")) return false;
-  return u.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
-};
+/** A branch name as git's `check-ref-format --branch` takes it: the Publisher's spec checks the same. */
+export { isBranch };
 
 /** A commit id: 40 or 64 lowercase hex digits, not all zeros. */
 export const isCommit = (u: unknown): u is string =>

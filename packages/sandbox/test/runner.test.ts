@@ -247,9 +247,25 @@ describe("step, rule by rule", () => {
     expect(R.step(third, fromFirst, R.BOOT_MS + 3).job).toBe(third);
   });
 
-  it("a cancel is taken before the run's result only", () => {
-    expect(drive({}, ev.cancel).job?.phase._tag).toBe("Accepting");
-    expect(drive({}, ev.lease, ev.cancel).job?.phase._tag).toBe("Accepting");
+  it("a cancel is taken before the run's result only, from accepting on", () => {
+    // Accepting, then leased: the job ends there, no container started, its start answered and
+    // its lease released, delivered as a cancelled job is.
+    for (const before of [[], [ev.lease]]) {
+      const was = drive({}, ...before);
+      const c = R.step(was.job, ev.cancel(was.job as R.Job), 1);
+      expect(c.job?.phase).toMatchObject({ _tag: "Notifying", result: { failure: "Cancelled" } });
+      expect(tags(c.effects)).toEqual(["Reply", "Revoke", "ReleaseLease", "Deliver"]);
+      expect(c.effects[0]).toMatchObject({ reply: { _tag: "Accepted" } });
+      expect(c.effects.some((e) => e._tag === "StartContainer" || e._tag === "ReadPr")).toBe(false);
+    }
+    // A cancel of another digest changes nothing, accepting or leased.
+    for (const before of [[], [ev.lease]]) {
+      const was = drive({}, ...before);
+      expect(R.step(was.job, { _tag: "Cancel", digest: "other" }, 1)).toEqual({
+        job: was.job,
+        effects: [],
+      });
+    }
     expect(drive({}, ...accepted, ev.cancel).job?.phase).toMatchObject({
       _tag: "Stopping",
       result: { failure: "Cancelled" },
@@ -1214,11 +1230,13 @@ const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = 
     LeaseAcquired: "Leased [ReadPr]",
     AtCapacity: "none [ReleaseLease Reply]",
     Alarm: "Accepting []",
+    Cancel: "Notifying [Reply Revoke ReleaseLease Deliver]",
   },
   Leased: {
     PrRead: "Running:booting [Reply StartContainer]",
     GitHubUnavailable: "none [Revoke ReleaseLease Reply]",
     Alarm: "Leased []",
+    Cancel: "Notifying [Reply Revoke ReleaseLease Deliver]",
   },
   "Running:booting": { ...box("Running"), Cancel: STOP },
   "Running:working": {
@@ -1495,8 +1513,9 @@ describe("the runner over interleavings", () => {
         if (
           event._tag === "Cancel" &&
           before !== undefined &&
-          out.job?.phase._tag === "Stopping" &&
-          before.phase._tag !== "Stopping"
+          ((out.job?.phase._tag === "Stopping" && before.phase._tag !== "Stopping") ||
+            // Cancelled while accepting: no container, told at once.
+            (before.phase._tag === "Accepting" && out.job?.phase._tag === "Notifying"))
         ) {
           world.cancelled.add(before.attempt);
         }

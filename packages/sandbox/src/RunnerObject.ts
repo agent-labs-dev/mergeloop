@@ -321,7 +321,15 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     /** An event from outside: stepped, stored, then what it owes run. */
     const event = (e: R.Event) =>
       Effect.gen(function* () {
-        yield* answer(attemptOf(e), yield* commit((now) => stepIn(e, now)));
+        // A reply goes to the start waiting on its attempt: an event that names none (a cancel)
+        // is about the attempt the record holds as it is taken.
+        const { attempt, replies } = yield* commit((now) =>
+          Effect.gen(function* () {
+            const attempt = attemptOf(e) ?? (yield* storage.job)?.attempt;
+            return { attempt, replies: yield* stepIn(e, now) };
+          }),
+        );
+        yield* answer(attempt, replies);
         yield* drain;
       });
 

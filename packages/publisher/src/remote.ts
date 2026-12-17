@@ -3,8 +3,15 @@
 // the job's write token on exactly these requests while their phase lasts, and drops any
 // `authorization` the Publisher could send. It moves no ref; the trusted side does.
 //
-// What GitHub answers is read within `ANSWER_MAX` bytes, and only the id it names is kept, as an
-// object id: whatever else an answer carries, the job's bytes among it, is read no further.
+// What GitHub answers is read within a bound for its route, and only the ids it names are kept:
+// whatever else an answer carries, the job's bytes among it, is read no further. A blob's answer
+// is a few hundred bytes (`ANSWER_MAX`); a tree's lists its root's entries, whose names are the
+// job's (`TREE_ANSWER_MAX`); a commit's echoes its message, which is the job's too, so a message
+// is held to `MESSAGE_MAX` bytes and the answer to that, escaped, and more (`commitAnswerMax`).
+//
+// A tree is made as the Rust's `create_tree` makes it (`crates/github/src/repo.rs`): no entries is
+// the base tree, as GitHub refuses a tree with none; when GitHub answers that it timed out on many
+// entries, each half goes on the tree the half before made, at most 2 × entries - 1 requests.
 //
 // A transient failure is sent again, as the Rust's client sends it (`crates/github/src/app.rs`,
 // `send` and `retry_after`): at most `ATTEMPTS` times in all; a network error or a 5xx after a
@@ -27,6 +34,13 @@ export const ATTEMPTS = 5;
 export const BACKOFF_MS = 1000;
 /** The longest a rate limit is waited for: the Rust's. */
 export const MAX_WAIT_MS = 10 * 60_000;
+/** A tree's answer: its root's entries, at most `Checks.PATHS_MAX` of them, each a name and two ids. */
+export const TREE_ANSWER_MAX = 32 * 1024 * 1024;
+/** The longest commit message created, in UTF-8 bytes. */
+export const MESSAGE_MAX = 64 * 1024;
+/** A commit's answer: its message, each byte escaped at worst into six, and the rest. */
+export const commitAnswerMax = (message: string) =>
+  ANSWER_MAX + 6 * new TextEncoder().encode(message).length;
 /** How much of a refusal's text a failure keeps. */
 const SAID_MAX = 200;
 
@@ -49,11 +63,44 @@ export class RemoteFailed extends Error {}
 /** GitHub made an object other than the one asked for: never transient. */
 export class Mismatch extends Error {}
 
+/**
+ * One entry of a tree to make, as GitHub takes it: a blob's id (a file or a symlink), a commit's
+ * for a submodule (mode `160000`, type `commit`), or `null` to delete the path.
+ */
+export interface Entry {
+  readonly path: string;
+  readonly mode: string;
+  readonly type: "blob" | "commit";
+  readonly sha: string | null;
+}
+
 /** What the Publisher creates, each answered with the new object's id. */
 export interface Remote {
   /** A blob of `content`. */
   readonly createBlob: (content: Uint8Array) => Promise<string>;
+  /** `baseTree` with `entries` applied; none is `baseTree`. */
+  readonly createTree: (baseTree: string, entries: ReadonlyArray<Entry>) => Promise<string>;
+  /**
+   * A commit of `tree` on `parents`, with no author or committer: GitHub makes it the App's, and
+   * signs it. Its answer must name the tree and the parents asked for, or it is a `Mismatch`.
+   */
+  readonly createCommit: (
+    message: string,
+    tree: string,
+    parents: ReadonlyArray<string>,
+  ) => Promise<string>;
 }
+
+/** Whether GitHub gave up on a tree for taking too long: a 422 that says so (the Rust's `timed_out`). */
+const timedOut = (status: number, text: string) => {
+  if (status !== 422) return false;
+  try {
+    const message = (JSON.parse(text) as { message?: unknown } | null)?.message;
+    return typeof message === "string" && message.includes("timed out");
+  } catch {
+    return false;
+  }
+};
 
 /** The clock a client waits by, and the phase's deadline on it. */
 export interface Clock {
@@ -132,13 +179,15 @@ export const remote = (
   repo: string,
   send: typeof fetch = fetch,
   clock: Clock = realClock(),
+  bounds: { readonly treeAnswerMax: number } = { treeAnswerMax: TREE_ANSWER_MAX },
 ): Remote => {
   if (!isRepo(repo)) throw new RemoteFailed(`not a repository's name: ${said(repo)}`);
-  const post = async (
+  /** The answer to one creation, once it is no transient failure: its status and its text. */
+  const request = async (
     kind: "blobs" | "trees" | "commits",
     body: unknown,
     max: number,
-  ): Promise<Record<string, unknown>> => {
+  ): Promise<{ readonly status: number; readonly text: string }> => {
     const what = `POST /repos/${repo}/git/${kind}`;
     const text = JSON.stringify(body);
     let backoff = BACKOFF_MS;
@@ -179,19 +228,25 @@ export const remote = (
         backoff *= 2;
         continue;
       }
-      const got = res as Response;
-      if (got.status !== 201) throw new RemoteFailed(`${what}: ${got.status} ${said(answered)}`);
-      let json: unknown;
-      try {
-        json = JSON.parse(answered);
-      } catch {
-        throw new RemoteFailed(`${what}: an answer that is not JSON`);
-      }
-      if (!isOid((json as { sha?: unknown } | null)?.sha))
-        throw new RemoteFailed(`${what}: an answer with no object id`);
-      return json as Record<string, unknown>;
+      return { status: (res as Response).status, text: answered };
     }
   };
+  /** A creation GitHub must answer 201 with an object's id: its answer. */
+  const made = (kind: string, a: { readonly status: number; readonly text: string }) => {
+    const what = `POST /repos/${repo}/git/${kind}`;
+    if (a.status !== 201) throw new RemoteFailed(`${what}: ${a.status} ${said(a.text)}`);
+    let json: unknown;
+    try {
+      json = JSON.parse(a.text);
+    } catch {
+      throw new RemoteFailed(`${what}: an answer that is not JSON`);
+    }
+    if (!isOid((json as { sha?: unknown } | null)?.sha))
+      throw new RemoteFailed(`${what}: an answer with no object id`);
+    return json as Record<string, unknown>;
+  };
+  const post = async (kind: "blobs" | "trees" | "commits", body: unknown, max: number) =>
+    made(kind, await request(kind, body, max));
   const shaOf = (json: Record<string, unknown>) => json.sha as string;
   return {
     createBlob: async (content) =>
@@ -207,5 +262,39 @@ export const remote = (
           ANSWER_MAX,
         ),
       ),
+    createTree: async (baseTree, entries) => {
+      let tree = baseTree;
+      const chunks: Array<ReadonlyArray<Entry>> = [entries];
+      for (let chunk = chunks.pop(); chunk !== undefined; chunk = chunks.pop()) {
+        if (chunk.length === 0) continue;
+        const a = await request("trees", { base_tree: tree, tree: chunk }, bounds.treeAnswerMax);
+        if (timedOut(a.status, a.text) && chunk.length > 1) {
+          const half = Math.floor(chunk.length / 2);
+          chunks.push(chunk.slice(half), chunk.slice(0, half));
+        } else tree = shaOf(made("trees", a));
+      }
+      return tree;
+    },
+    createCommit: async (message, tree, parents) => {
+      if (new TextEncoder().encode(message).length > MESSAGE_MAX)
+        throw new RemoteFailed(`a commit message past ${MESSAGE_MAX} bytes`);
+      const json = await post(
+        "commits",
+        { message, tree, parents: [...parents] },
+        commitAnswerMax(message),
+      );
+      const madeTree = (json.tree as { sha?: unknown } | undefined)?.sha;
+      const madeParents = Array.isArray(json.parents)
+        ? json.parents.map((p) => (p as { sha?: unknown } | null)?.sha)
+        : undefined;
+      if (madeTree !== tree) throw new Mismatch(`GitHub made the commit of another tree than ${tree}`);
+      if (
+        madeParents === undefined ||
+        madeParents.length !== parents.length ||
+        madeParents.some((p, i) => p !== parents[i])
+      )
+        throw new Mismatch(`GitHub made the commit on other parents than ${parents.join(" ")}`);
+      return shaOf(json);
+    },
   };
 };

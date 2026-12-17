@@ -55,26 +55,34 @@ export class Rejected extends Error {}
  * Each path `to`'s tree changes of `from`'s, handed to `each` (`Trees.diff`): within `PATHS_MAX`
  * trees read and paths found, and `WALK_BYTES` of them.
  */
+/** One tree walk's budget: `PATHS_MAX` trees read and paths found, and `WALK_BYTES` of them. */
+export const walkBudget = (from: string, to: string) =>
+  Budget.of(`the tree walk from ${from} to ${to}`, {
+    bytes: WALK_BYTES,
+    entries: PATHS_MAX,
+    ms: Git.TIMEOUT_MS,
+  });
+
+/** What a failed walk fails with: a result past a bound, or with a path no check takes, `Rejected`. */
+export const walkRefusal = (e: unknown): unknown => {
+  if (e instanceof Trees.Past && e.bound === "entries")
+    return new Rejected(`the job's result's tree walk passes ${PATHS_MAX} paths and trees`);
+  if (e instanceof Trees.Past && e.bound === "bytes")
+    return new Rejected(`the job's result's tree walk passes ${WALK_BYTES} bytes`);
+  if (e instanceof Trees.NotUtf8 || e instanceof Trees.TooLong) return new Rejected(e.message);
+  return e;
+};
+
 const changes = async (
   objects: Trees.Objects,
   from: string,
   to: string,
   each: (c: Trees.Change) => void,
 ) => {
-  const budget = Budget.of(`the tree walk from ${from} to ${to}`, {
-    bytes: WALK_BYTES,
-    entries: PATHS_MAX,
-    ms: Git.TIMEOUT_MS,
-  });
   try {
-    await Trees.diff(objects, from, to, budget, each);
+    await Trees.diff(objects, from, to, walkBudget(from, to), each);
   } catch (e) {
-    if (e instanceof Trees.Past && e.bound === "entries")
-      throw new Rejected(`the job's result's tree walk passes ${PATHS_MAX} paths and trees`);
-    if (e instanceof Trees.Past && e.bound === "bytes")
-      throw new Rejected(`the job's result's tree walk passes ${WALK_BYTES} bytes`);
-    if (e instanceof Trees.NotUtf8 || e instanceof Trees.TooLong) throw new Rejected(e.message);
-    throw e;
+    throw walkRefusal(e);
   }
 };
 

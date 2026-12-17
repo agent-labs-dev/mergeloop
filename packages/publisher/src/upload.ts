@@ -88,6 +88,34 @@ const headers = async (
   return out;
 };
 
+/**
+ * The blobs `changes` name that only `tip` holds, of none of `known`: what a merge made itself (the
+ * files both sides changed, and a resolution), as the Rust's `create_merge` picks them. Fails
+ * past `knownMax` objects, naming the bound.
+ */
+export const made = async (
+  repo: Git.Repo,
+  changes: Iterable<Trees.Change>,
+  tip: string,
+  known: ReadonlyArray<string>,
+  knownMax: number = KNOWN_MAX,
+): Promise<Array<string>> => {
+  const wanted = new Set<string>();
+  for (const c of changes) if (c.oid !== null && c.to !== GITLINK) wanted.add(c.oid);
+  if (wanted.size === 0) return [];
+  const found = new Set<string>();
+  await Git.stream(
+    repo,
+    ["rev-list", "--objects", "--no-object-names", tip, "--not", ...known],
+    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
+    (e) => {
+      const oid = e.toString("latin1");
+      if (wanted.has(oid)) found.add(oid);
+    },
+  );
+  return [...wanted].filter((oid) => found.has(oid));
+};
+
 export interface Bounds {
   readonly uploads: number;
   readonly bytes: number;
@@ -101,7 +129,7 @@ export interface Bounds {
  */
 export const upload = async (
   repo: Git.Repo,
-  remote: Remote,
+  remote: Pick<Remote, "createBlob">,
   oids: ReadonlyArray<string>,
   bounds: Bounds = { uploads: UPLOADS, bytes: UPLOAD_BYTES },
 ): Promise<void> => {

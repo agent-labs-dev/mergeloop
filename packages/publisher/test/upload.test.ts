@@ -68,7 +68,7 @@ const fake = (
   let most = 0;
   let bytes = 0;
   let mostBytes = 0;
-  const remote: Remote = {
+  const remote: Pick<Remote, "createBlob"> = {
     createBlob: async (content) => {
       const id = blobId(content);
       sent.push(id);

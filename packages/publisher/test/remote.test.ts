@@ -171,3 +171,49 @@ describe("an answer's id", () => {
     );
   });
 });
+const T = "b".repeat(40);
+const P = "c".repeat(40);
+
+describe("a tree's and a commit's creation", () => {
+  it("sends a tree as the base tree and its entries", async () => {
+    const { seen, send } = answering(201, JSON.stringify({ sha: SHA, tree: [] }));
+    const entries = [{ path: "a/b", mode: "100644", type: "blob", sha: null } as const];
+    expect(await Remote.remote("o/r", send).createTree(T, entries)).toBe(SHA);
+    expect(seen[0]?.url).toBe("https://api.github.com/repos/o/r/git/trees");
+    expect(JSON.parse(String(seen[0]?.init.body))).toEqual({ base_tree: T, tree: entries });
+  });
+
+  it("sends a commit with no author or committer, and takes it only on the tree and parents asked for", async () => {
+    const answer = (tree: string, parents: ReadonlyArray<string>) =>
+      JSON.stringify({ sha: SHA, tree: { sha: tree }, parents: parents.map((p) => ({ sha: p })) });
+    const good = answering(201, answer(T, [P]));
+    expect(await Remote.remote("o/r", good.send).createCommit("m", T, [P])).toBe(SHA);
+    expect(JSON.parse(String(good.seen[0]?.init.body))).toEqual({
+      message: "m",
+      tree: T,
+      parents: [P],
+    });
+    for (const [tree, parents, why] of [
+      [P, [P], "another tree"],
+      [T, [T], "other parents"],
+      [T, [P, T], "other parents"],
+      [T, [], "other parents"],
+    ] as const) {
+      const { send } = answering(201, answer(tree, parents));
+      await expect(Remote.remote("o/r", send).createCommit("m", T, [P])).rejects.toThrow(why);
+    }
+  });
+
+  it("refuses a message past its bound before sending it, and reads the answer within the message's", async () => {
+    const { seen, send } = answering(201, "{}");
+    await expect(
+      Remote.remote("o/r", send).createCommit("x".repeat(Remote.MESSAGE_MAX + 1), T, [P]),
+    ).rejects.toThrow(`past ${Remote.MESSAGE_MAX} bytes`);
+    expect(seen).toEqual([]);
+    expect(Remote.commitAnswerMax("é")).toBe(Remote.ANSWER_MAX + 12);
+    const long = answering(201, `{"sha":"${SHA}","pad":"${"x".repeat(Remote.ANSWER_MAX + 60)}"}`);
+    await expect(
+      Remote.remote("o/r", long.send).createCommit("0123456789", T, [P]),
+    ).rejects.toThrow(`past ${Remote.commitAnswerMax("0123456789")} bytes`);
+  });
+});

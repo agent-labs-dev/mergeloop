@@ -34,7 +34,8 @@ const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
     { _tag: "ReadBranch", attempt: 1, ref: "feat", read: 1 },
     (p) => ({ ...p, github: { ...p.github, branchSha: never } }),
   ],
-  [{ _tag: "Revoke", attempt: 1 }, (p) => ({ ...p, revoke: never })],
+  // Of an attempt with no live run: only then is the attempt's own revoke asked.
+  [{ _tag: "Revoke", attempt: 0 }, (p) => ({ ...p, revoke: never })],
   [{ _tag: "Deliver", attempt: 1, result, delivery: 1 }, (p) => ({ ...p, deliver: never })],
   [
     { _tag: "StopContainer", attempt: 1, run: 1, check: 1 } as O.Action,

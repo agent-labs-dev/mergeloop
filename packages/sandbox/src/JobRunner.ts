@@ -106,7 +106,7 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly credentials: Credentials;
   /**
    * Revokes what the attempt holds besides its runs' tokens, which custody owes and the world
-   * revokes first: the proxy's.
+   * revokes first: the proxy's. Asked only once no run of the attempt lives.
    */
   readonly revoke: (attempt: number) => Effect.Effect<Answer>;
   /** Hands the requester the result; did not: the requester did not take it. */
@@ -416,6 +416,9 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
         case "Revoke":
           if (!(yield* revokeOwed(ports, storage, commit)))
             return yield* Effect.fail(new Unanswered({ command: c._tag }));
+          // The proxy's token is the attempt's while a run of it lives: a closed window's revoke
+          // lets it be, and the attempt's end owes its own.
+          if (C.live(yield* commit(() => storage.job))?.attempt === attempt) return undefined;
           return yield* heard(c, yield* asked(ports.revoke(attempt)), { did: none });
         case "Deliver":
           return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {

@@ -227,7 +227,11 @@ describe("the queue's world in a repository's object", () => {
   it.effect("startsJobsOnTheSandboxItIsGivenOnADevStack", () => {
     const started: Array<string> = [];
     const sandbox = Sandbox.of({
-      start: (job) => Effect.sync(() => void started.push(job.id)),
+      start: (job) =>
+        Effect.sync(() => {
+          started.push(job.id);
+          return undefined;
+        }),
       cancel: () => Effect.void,
     });
     return Effect.gen(function* () {

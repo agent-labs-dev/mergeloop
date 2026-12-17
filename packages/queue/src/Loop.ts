@@ -3035,11 +3035,11 @@ const retire = (
   trunk: string,
   run: JobRun,
   p: Pending,
-): Effect.Effect<StepResult, StoreError, RepoStore> =>
+): Effect.Effect<StepResult, StoreError, RepoStore | QueueStore> =>
   Effect.gen(function* () {
     const number = run.unit.number;
     if (run.waiting.kind === "sandbox") {
-      p.finishJob(run.waiting.id, {
+      yield* p.endJob(run.waiting.id, {
         kind: "error",
         reason: "its enqueue ended",
         agentUnavailable: null,
@@ -3134,8 +3134,13 @@ export const laneStep = (
         // before its executor runs it: a job the queue ends before this is never counted. A step
         // that repeats tells it again by the same id.
         yield* counting((yield* Billing).jobStarted(isPrivate, w.id));
-        yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        const answered = yield* (yield* Sandbox).start(record.spec as SandboxJob);
         p.jobStarted(w.id);
+        // Answered at its start: its result, read by the next step, as any job's.
+        if (answered !== undefined) {
+          p.finishJob(w.id, answered, false);
+          return save(c, { waiting: { ...w, started: true } }, p.now);
+        }
         return save(c, { waiting: { ...w, started: true } }, record.deadline);
       }
       case "mergeAsk":
@@ -4165,7 +4170,7 @@ const finish = (
     }
     // A job the run still waits for ends with it, finished, so it is pruned with the rest.
     if (c.run.waiting.kind === "sandbox") {
-      p.finishJob(c.run.waiting.id, {
+      yield* p.endJob(c.run.waiting.id, {
         kind: "error",
         reason: `the job's run ended: ${outcome.kind}`,
         agentUnavailable: null,
@@ -4453,7 +4458,7 @@ export const laneFailed = (
       return true;
     }
     if (run.waiting.kind === "sandbox") {
-      p.finishJob(run.waiting.id, {
+      yield* p.endJob(run.waiting.id, {
         kind: "error",
         reason: describe(error),
         agentUnavailable: null,

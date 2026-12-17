@@ -1,6 +1,7 @@
-// A job its run ends without is asked to stop, once the ending has committed: the sandbox's
-// `cancel`. A job that reports first, or never started, is not asked; a cancel asked in vain
-// changes nothing, the job's result coming all the same.
+// The sandbox seam's two ends of a job besides its result. A job its run ends without is asked to
+// stop, once the ending has committed (`cancel`): a job that reports first is not asked, and a
+// cancel asked in vain changes nothing. A job the sandbox answers at its start goes on as one
+// that reported: its result read by the next step.
 import { describe, expect, it } from "@effect/vitest";
 import { Queue } from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
@@ -73,6 +74,38 @@ describe("a job its run ends without", () => {
       Effect.gen(function* () {
         yield* until(run, 20);
         expect(run.merged()).toEqual([1]);
+        expect(run.rebase.cancelled).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("a job answered at its start", () => {
+  it.effect("goes on as one that reported, and is never asked to stop", () => {
+    const run = Run.new(new Fake(behind));
+    run.rebase.atOnce = true;
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* until(run, 20);
+        expect(run.merged()).toEqual([1]);
+        expect(yield* run.kinds(1)).toContain("published");
+        expect(run.rebase.completions).toEqual([]);
+        expect(run.rebase.cancelled).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("that failed ejects the PR as one that reported its failure", () => {
+    const run = Run.new(new Fake(behind));
+    run.rebase.atOnce = true;
+    run.rebase.fail = "it would not apply";
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* until(run, 20);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(1)).toContain("ejected");
         expect(run.rebase.cancelled).toEqual([]);
       }),
       run.layer,

@@ -43,7 +43,13 @@ type JobWrite =
       readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
     }
   | { readonly kind: "started"; readonly id: string }
-  | { readonly kind: "finish"; readonly id: string; readonly result: unknown };
+  /** `unwaited`: its run ended without it, which asks the sandbox to stop it once committed. */
+  | {
+      readonly kind: "finish";
+      readonly id: string;
+      readonly result: unknown;
+      readonly unwaited: boolean;
+    };
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
@@ -180,6 +186,19 @@ export class Pending {
       },
     );
   };
+
+  /**
+   * The job `id` ends with its run, with `result`: the sandbox is asked to stop it once committed,
+   * unless it has reported already.
+   */
+  readonly endJob = (id: string, result: unknown): Effect.Effect<void, StoreError, QueueStore> =>
+    Effect.map(this.job(id), (record) =>
+      this.finishJob(
+        id,
+        result,
+        Option.match(record, { onNone: () => true, onSome: (r) => Option.isNone(r.result) }),
+      ),
+    );
 
   /** The job `id` as the store has it: the step's own job writes are not read back. */
   readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
@@ -324,9 +343,13 @@ export class Pending {
   jobStarted(id: string): void {
     this.jobs.push({ kind: "started", id });
   }
-  /** The job `id` ends with `result`, which any later report of the job cannot replace. */
-  finishJob(id: string, result: unknown): void {
-    this.jobs.push({ kind: "finish", id, result });
+  /**
+   * The job `id` ends with `result`, which any later report of the job cannot replace. `unwaited`
+   * (the default): its run ended without it, and the sandbox is asked to stop it; else the
+   * sandbox answered it at its start.
+   */
+  finishJob(id: string, result: unknown, unwaited = true): void {
+    this.jobs.push({ kind: "finish", id, result, unwaited });
   }
   /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
   noteFailing(trunk: string, pr: PrNumber): void {
@@ -510,7 +533,7 @@ export class Pending {
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
       }
       // The jobs a run ended without, now the ending stands.
-      const unwaited = self.jobs.flatMap((j) => (j.kind === "finish" ? [j.id] : []));
+      const unwaited = self.jobs.flatMap((j) => (j.kind === "finish" && j.unwaited ? [j.id] : []));
       if (unwaited.length > 0) {
         const sandbox = yield* Sandbox;
         for (const id of unwaited) yield* sandbox.cancel(id);

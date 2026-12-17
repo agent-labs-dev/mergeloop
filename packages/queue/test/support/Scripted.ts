@@ -50,6 +50,8 @@ export class Scripted {
   refuse: "notPorted" | "transient" | undefined = undefined;
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
+  /** Answers each job at its start, with what the script says, rather than later. */
+  atOnce = false;
   /** How many rebases a run makes before it is taken for a loop. */
   maxRebases = 5;
 
@@ -67,7 +69,7 @@ export class Scripted {
     this.rebases += 1;
   }
 
-  start(job: SandboxJob): Effect.Effect<void, SandboxError | NotPorted> {
+  start(job: SandboxJob): Effect.Effect<JobResult | undefined, SandboxError | NotPorted> {
     const self = this;
     return Effect.gen(function* () {
       if (self.refuse === "notPorted") {
@@ -79,13 +81,15 @@ export class Scripted {
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
-      if (self.started.includes(job.id)) return;
+      if (self.started.includes(job.id)) return undefined;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      if (self.atOnce) return scripted.result;
       const after = Duration.toMillis(scripted.after ?? self.delay);
       self.completions.push({ id: job.id, at: now + after, result: scripted.result });
+      return undefined;
     });
   }
 

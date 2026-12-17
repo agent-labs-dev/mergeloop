@@ -81,7 +81,9 @@ export class Sandbox extends Context.Service<
   {
     /**
      * Starts `job`, and returns once it runs, never once it is done: its result goes to
-     * `Queue.jobFinished` with `job.id`, once. Idempotent by `job.id`: a start replayed after an
+     * `Queue.jobFinished` with `job.id`, once. Or answers it at once, with its result, where the
+     * job needs no run of its own (a re-check's commit, a fix with no key for its agent): then
+     * nothing goes to `Queue.jobFinished`. Idempotent by `job.id`: a start replayed after an
      * eviction attaches to the job already running, or already done, and starts nothing.
      *
      * Fails with `SandboxError` when the job cannot start for now (the executor down or at
@@ -89,7 +91,9 @@ export class Sandbox extends Context.Service<
      * outside the PR, until `JOB_ERRORS_FOR`. Fails with `NotPorted` (feature `sandbox`) where the
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
      */
-    readonly start: (job: SandboxJob) => Effect.Effect<void, SandboxError | NotPorted>;
+    readonly start: (
+      job: SandboxJob,
+    ) => Effect.Effect<JobResult | undefined, SandboxError | NotPorted>;
     /**
      * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
      * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a

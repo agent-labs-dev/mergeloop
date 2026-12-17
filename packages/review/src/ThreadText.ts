@@ -44,7 +44,7 @@ export const fitted = (render: (patch: boolean) => string): string => {
  * are dropped.
  */
 export const plainOutput = (output: string): string => {
-  type State = "ground" | "escape" | "intermediate" | "csi" | "csiIgnore" | "osc" | "string";
+  type State = "ground" | "escape" | "intermediate" | "csi" | "osc" | "string";
   let state: State = "ground";
   let out = "";
   for (const ch of output) {
@@ -56,6 +56,11 @@ export const plainOutput = (output: string): string => {
     }
     if (c === 0x1b) {
       state = "escape";
+      continue;
+    }
+    // A line break or a tab inside an escape or a CSI sequence is executed as it comes, and kept.
+    if ((c === 0x0a || c === 0x09) && state !== "osc" && state !== "string") {
+      out += ch;
       continue;
     }
     switch (state) {
@@ -74,9 +79,7 @@ export const plainOutput = (output: string): string => {
         if (c >= 0x30 && c <= 0x7e) state = "ground";
         break;
       case "csi":
-      case "csiIgnore":
         if (c >= 0x40 && c <= 0x7e) state = "ground";
-        else if (c >= 0x80) state = "csiIgnore";
         break;
       case "osc":
         if (c === 0x07) state = "ground";
@@ -90,7 +93,8 @@ export const plainOutput = (output: string): string => {
 
 /** A fence longer than every backtick run in `text`, so the text stays inside it. */
 export const codeBlock = (text: string, language: string): string => {
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
+  let longest = 0;
+  for (const run of text.matchAll(/`+/g)) longest = Math.max(longest, run[0].length);
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${language}\n${text}\n${fence}`;
 };

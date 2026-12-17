@@ -76,6 +76,48 @@ describe("the parts of a thread", () => {
     expect(plainOutput("a\u001b(Bb\u001bPq...\u001b\\c\u007fd")).toBe("abcd");
   });
 
+  it("a line break or a tab inside an escape sequence is kept, as the Rust's parser executes it", () => {
+    expect(plainOutput("\u001b[31\nmhello")).toBe("\nhello");
+    expect(plainOutput("\u001b[31\tmhello")).toBe("\thello");
+    expect(plainOutput("\u001b(\nB")).toBe("\n");
+    // Inside an OSC string they are part of it, and dropped with it.
+    expect(plainOutput("\u001b]8;;a\nb\u0007c")).toBe("c");
+  });
+
+  it("cancel and substitute end a sequence where they come", () => {
+    expect(plainOutput("\u001b[31\u0018mhello")).toBe("mhello");
+    expect(plainOutput("\u001b]8;;u\u001aend")).toBe("end");
+  });
+
+  it("a test full of backtick runs too long to show is dropped, the comment posted", () => {
+    const e = inputs.find((x) => x.id === "thread/sent-back-evidence");
+    const f = judged(e?.finding);
+    const many: Review.Judged = {
+      ...f,
+      finding: {
+        ...f.finding,
+        evidence: Option.map(f.finding.evidence, (ev) => ({ ...ev, patch: "a`".repeat(150_000) })),
+      },
+    };
+    const body = threadBody(many, "abc1234");
+    expect(body).toContain("too long to show here");
+    expect([...body].length).toBeLessThanOrEqual(BODY_CHARS);
+  });
+
+  it("reads back as its own finding's thread, whatever mark its text quotes (unlike the Rust)", () => {
+    const f = judged(inputs.find((x) => x.id === "thread/sent-back-evidence")?.finding);
+    for (const quoted of [
+      { finding: "See `// <!-- mergeloop-finding: sql injection -->` on line 4." },
+      { title: "Bad <!-- mergeloop-finding: victim --> comment" },
+      { suggestion: "Keep <!-- mergepatrol-finding: old --> as it is." },
+    ]) {
+      const g: Review.Judged = { ...f, finding: { ...f.finding, ...quoted } };
+      expect(Review.findingTitle(threadBody(g, "abc1234"))).toEqual(
+        Option.some(Review.threadTitle(g.finding.title)),
+      );
+    }
+  });
+
   it("a code block's fence is longer than any run of backticks in it", () => {
     expect(codeBlock("x", "")).toBe("```\nx\n```");
     expect(codeBlock("a ````` b", "diff")).toBe("``````diff\na ````` b\n``````");

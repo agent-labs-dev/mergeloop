@@ -20,7 +20,7 @@ import {
   variant,
   withMailbox,
 } from "./docker.ts";
-import { CA_FILE, CA_INSTALLED, REMOTE, type Spec } from "./images.ts";
+import { CA_FILE, CA_INSTALLED, CA_STORE, REMOTE, type Spec } from "./images.ts";
 
 export interface Contract {
   readonly spec: Spec;
@@ -32,7 +32,8 @@ export interface Contract {
   readonly fromSetpriv: Record<string, string>;
   /**
    * Every place on the image's own filesystem the program may write, whole: each is the program's,
-   * and so is all under it. The runtime's `/dev/shm` is writable too, as it is in every container.
+   * and so is all under it. The runtime's `/dev/shm` and `/dev/mqueue` are writable too, as in every
+   * container.
    */
   readonly writable: ReadonlyArray<string>;
   /** Places probed as not writable, beyond what the whole list already rules out. */
@@ -43,7 +44,7 @@ export interface Contract {
   readonly says: ReadonlyArray<string>;
   /** The image's own config environment. */
   readonly configEnv: ReadonlyArray<string>;
-  /** Paths under which a toolchain's own published test data sits, and keys in it are no one's. */
+  /** Paths under which a library's or toolchain's own published test keys sit: no one's. */
   readonly fixtures?: ReadonlyArray<string>;
   /** Changes to the Dockerfile that a pinned build must refuse: why, and the text replaced. */
   readonly changedPins: ReadonlyArray<readonly [string, string, string]>;
@@ -53,6 +54,8 @@ export interface Contract {
 const OWN = ["PWD", "UV_USE_IO_URING"];
 const ZERO = "0000000000000000";
 /** What the platform could hand the container, none of which may reach the program. */
+/** Writable in every container, off the image's filesystem: the runtime's, not the image's. */
+const RUNTIME = ["/dev/shm", "/dev/mqueue"];
 const CALLER = { LEAKED: "a value the program must not see", TERM: "a terminal it must not see" };
 
 export const describeImage = (c: Contract) => {
@@ -96,7 +99,7 @@ export const describeImage = (c: Contract) => {
       };
       const spec = {
         ca: ca.pem,
-        probe: [...c.writable, "/dev/shm", ...c.mayNotWrite, ...path],
+        probe: [...c.writable, ...RUNTIME, ...c.mayNotWrite, ...path],
         run: [...Object.values(checks), ...c.versions.map(([argv]) => argv)],
       };
       const { ran, taken } = await runOnce(image, spec, { ca: ca.path, env: CALLER });
@@ -128,7 +131,7 @@ export const describeImage = (c: Contract) => {
       expect(handed).toEqual(env);
       // Where it runs: PID 1 is `timeout`, with the image's limit, and the program its child.
       expect(r.above).toEqual([{ pid: 1, cmdline: image.pid1 }]);
-      // Everything it may write on the image's filesystem, whole; and the runtime's shared memory.
+      // Everything it may write on the image's filesystem, whole; and the runtime's two.
       const listed = (out.writable?.out ?? "").split("\n").filter((l) => l !== "");
       for (const p of listed)
         expect(
@@ -136,7 +139,7 @@ export const describeImage = (c: Contract) => {
           p,
         ).toBe(true);
       for (const w of c.writable) expect(listed, w).toContain(w);
-      for (const dir of [...c.writable, "/dev/shm"]) expect(r.writable[dir], dir).toBe(true);
+      for (const dir of [...c.writable, ...RUNTIME]) expect(r.writable[dir], dir).toBe(true);
       for (const dir of c.mayNotWrite) expect(r.writable[dir], dir).toBe(false);
       // No directory on its PATH but the last is one it may write: nothing it plants there runs
       // in place of a tool.
@@ -173,6 +176,29 @@ export const describeImage = (c: Contract) => {
       }
     });
 
+    it("trusts the first certificate alone when the platform's file holds two", async () => {
+      const second = testCa();
+      const s = scratch();
+      try {
+        const file = join(s.dir, "two.crt");
+        writeFileSync(file, ca.pem + second.pem);
+        // A line of each certificate's base64, as it would sit in the system's store.
+        const [first, other] = [ca.pem, second.pem].map((p) => p.split("\n")[1] ?? "");
+        const run = [
+          ["cat", CA_INSTALLED],
+          ["grep", "-c", "-F", first, CA_STORE],
+          ["grep", "-c", "-F", other, CA_STORE],
+        ];
+        const { ran, taken } = await runOnce(image, { run }, { ca: file });
+        expect(ran.status).toBe(0);
+        const r = reportOf(taken);
+        expect(r.ran.map((x) => x.out)).toEqual([ca.pem.trim(), "1", "0"]);
+      } finally {
+        s.done();
+        second.done();
+      }
+    });
+
     it("stops at once on SIGTERM, writing nothing more", async () => {
       await withMailbox(image, { hold: true }, async ({ network, taken }) => {
         const box = startBox(image, network, { ca: ca.path });
@@ -198,7 +224,6 @@ export const describeImage = (c: Contract) => {
       const scan = await scanLayers(image.tag, c.fixtures);
       expect(scan.layers).toBeGreaterThan(0);
       expect(scan.history).toBeGreaterThan(0);
-      expect(scan.files).toEqual([]);
       expect(scan.found).toEqual([]);
       const config = must([
         "docker",

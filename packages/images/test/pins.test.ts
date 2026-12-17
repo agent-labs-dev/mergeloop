@@ -18,8 +18,8 @@ const DOWNLOADS: Record<string, ReadonlyArray<string>> = {
     "apt-get -o Acquire::Check-Valid-Until=false update && sha256sum --strict --check /etc/apt/InRelease.sha256 && apt-get install -y --no-install-recommends git=1:2.47.3-0+deb13u1 ca-certificates=20250419+deb13u1 && rm -rf /var/lib/apt/lists/* /var/log/apt /var/log/dpkg.log /var/cache/ldconfig/aux-cache",
   ],
 };
-/** What the final stage may set in its environment: nothing. */
-const ENV: ReadonlyArray<string> = [];
+/** The only instructions any stage may use. */
+const OPS = ["FROM", "WORKDIR", "COPY", "RUN", "ENTRYPOINT", "CMD"];
 
 const KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg";
 const PINNED = /^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$/;
@@ -28,12 +28,15 @@ const PINNED = /^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$/;
 const squeeze = (s: string) => s.replace(/\s+/g, " ").trim();
 
 /**
- * A Dockerfile's instructions, by stage: comments dropped, continued lines joined. A heredoc, or a
- * backslash followed by spaces before its line's end, is refused: each hides lines from the rest.
+ * A Dockerfile's instructions, by stage: comments dropped, continued lines joined. A heredoc, a
+ * backslash followed by spaces before its line's end, a comment ending in a backslash, or a parser
+ * directive is refused: each changes which lines are which.
  */
 const stagesOf = (text: string) => {
   if (/\\[ \t]+\r?\n/.test(text)) throw new Error("a backslash followed by spaces");
   if (/<</.test(text)) throw new Error("a heredoc");
+  if (/^[ \t]*#.*\\[ \t]*\r?$/m.test(text)) throw new Error("a comment ending in a backslash");
+  if (/^[ \t]*#[ \t]*[a-z]+[ \t]*=/im.test(text)) throw new Error("a parser directive");
   const steps = text
     .replace(/\\\r?\n/g, " ")
     .split("\n")
@@ -67,15 +70,20 @@ const stanzasOf = (text: string) =>
       }),
     );
 
-/** A shell script, comments and blank lines dropped, continued lines joined, spaces squeezed. */
-const scriptOf = (text: string) =>
-  text
+/**
+ * A shell script, comments and blank lines dropped, continued lines joined, spaces squeezed. A
+ * comment ending in a backslash is refused: the shell ends the comment there, and runs the next line.
+ */
+const scriptOf = (text: string) => {
+  if (/^[ \t]*#.*\\[ \t]*\r?$/m.test(text)) throw new Error("a comment ending in a backslash");
+  return text
     .replace(/\\\r?\n/g, " ")
     .split("\n")
     .filter((l, i) => i === 0 || !l.trim().startsWith("#"))
     .map(squeeze)
     .filter((l) => l !== "")
     .join("\n");
+};
 
 const describeSpec = (spec: Spec) => {
   const text = read(spec.dockerfile);
@@ -104,7 +112,10 @@ const describeSpec = (spec: Spec) => {
         const from = c.find((a) => a.startsWith("--from="))?.slice("--from=".length);
         if (from !== undefined && !names.includes(from)) expect(from).toMatch(PINNED);
       }
-      expect(all.some((s) => s.op === "ADD")).toBe(false);
+    });
+
+    it("uses no instruction but these, in any stage", () => {
+      for (const s of all) expect(OPS, `${s.op} ${s.args}`).toContain(s.op);
     });
 
     it("has the network only in the downloads stated for it, each exactly as stated", () => {
@@ -112,6 +123,9 @@ const describeSpec = (spec: Spec) => {
         .filter((s) => s.op === "RUN" && !s.args.startsWith("--network=none "))
         .map((s) => s.args);
       expect(networked).toEqual(DOWNLOADS[spec.name]);
+      // No flag on a step but the one that takes its network away.
+      for (const s of all.filter((s) => s.op === "RUN"))
+        expect(s.args.match(/^(--\S+ )*/)?.[0].trim(), s.args).toMatch(/^(--network=none)?$/);
     });
 
     it("takes Debian from one snapshot, signed, and the snapshot's index files by hash", () => {
@@ -162,12 +176,10 @@ const describeSpec = (spec: Spec) => {
           expect(existsSync(join(CONTEXT, source)), source).toBe(true);
     });
 
-    it("ends in a stage that runs its entrypoint as root, with no command, user or other environment", () => {
+    it("ends in a stage that runs its entrypoint as root, with no command", () => {
       const of = (op: string) => final.filter((s) => s.op === op).map((s) => s.args);
       expect(of("ENTRYPOINT")).toEqual(['["/usr/local/bin/entrypoint"]']);
       expect(of("CMD")).toEqual(["[]"]);
-      expect(of("USER")).toEqual([]);
-      expect(of("ENV")).toEqual(ENV);
       // The entrypoint and the program, executable.
       expect(of("COPY")).toContain(`--chmod=0755 ${spec.entrypoint} /usr/local/bin/entrypoint`);
       expect(of("COPY")).toContain(`--chmod=0755 stub/stub.mjs /usr/local/bin/${spec.program}`);

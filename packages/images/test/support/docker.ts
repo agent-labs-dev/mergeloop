@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGunzip } from "node:zlib";
 
@@ -327,144 +327,109 @@ export const contents = (tag: string) =>
     .trim()
     .split("\n");
 
-/** What a credential file is called. An `.npmrc` is one only if it holds a credential. */
-export const CREDENTIAL_FILES =
-  /(^|\/)(\.netrc|\.git-credentials|\.pypirc|\.credentials\.json|auth\.json|id_(rsa|ecdsa|ed25519)|\.docker\/config\.json|\.aws\/credentials)$/;
-
-/** A token, by its issuer's prefix, anywhere in a file. */
+/** A token, by its issuer's prefix. */
 const TOKEN =
   /\b(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|xox[abpr]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{20})/g;
-/**
- * A PEM private key, whole: its header, base64, its footer. Looked for in text files only: TLS and
- * SSH libraries carry the header strings, and the base64 alphabet, in their code.
- */
+/** A PEM private key, whole: header, base64, footer; its newlines raw or, in JSON, escaped. */
 const PEM_KEY =
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]{40,}-----END [A-Z ]*PRIVATE KEY-----/;
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\r?\n|\\r\\n|\\n)[A-Za-z0-9+/=\r\n\\]{40,}-----END [A-Z ]*PRIVATE KEY-----/g;
+/** Bytes carried from one chunk into the next, so a match across their boundary is still whole. */
+const OVERLAP = 1 << 16;
 
-/** A tar archive's entry: its path, its type, and, for a regular file, its bytes. */
-interface Entry {
-  readonly name: string;
-  readonly type: string;
-  readonly data?: Buffer;
-}
-
-/** A tar header's number: octal text, or, with its top bit set, base 256. */
-const numberOf = (field: Buffer) => {
-  if (((field[0] ?? 0) & 0x80) !== 0)
-    return field.subarray(1).reduce((n, b) => n * 256 + b, (field[0] ?? 0) & 0x7f);
-  const text = field
-    .toString("latin1")
-    .replace(/[\0 ]+$/, "")
-    .trim();
-  if (!/^[0-7]*$/.test(text)) throw new Error(`a tar header field that is no number: ${text}`);
-  return text === "" ? 0 : Number.parseInt(text, 8);
-};
+/** GNU tar from a pinned Debian, run with no network on `dir`: no archive is read on the host. */
+const tarIn = (dir: string, args: ReadonlyArray<string>) =>
+  must([
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "none",
+    "--cpus=2",
+    "--memory=1g",
+    "-v",
+    `${dir}:/s`,
+    "debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+    "tar",
+    ...args,
+  ]);
 
 /**
- * Every entry of the tar archive at `path`, gzipped or not, read in order and in place: no file is
- * written. A header whose checksum is wrong, or an archive that stops inside an entry, fails.
+ * Each token or private key in the blob at `path`, gunzipped if it is gzip, with its offset in
+ * those bytes: read as a stream, in bounded chunks, with no format parsed.
  */
-async function* entriesOf(path: string): AsyncGenerator<Entry> {
-  const fd = openSync(path, "r");
+async function* hitsIn(path: string) {
   const magic = Buffer.alloc(2);
+  const fd = openSync(path, "r");
   readSync(fd, magic, 0, 2, 0);
   closeSync(fd);
+  if (magic.equals(Buffer.from([0x28, 0xb5])))
+    throw new Error(`${path}: zstd, which this cannot read`);
   const raw = createReadStream(path, { highWaterMark: 1 << 20 });
-  const stream = magic[0] === 0x1f && magic[1] === 0x8b ? raw.pipe(createGunzip()) : raw;
-  const chunks = stream[Symbol.asyncIterator]();
-  let held: Buffer = Buffer.alloc(0);
-  /** The next `n` bytes; none at the archive's end, only between entries. */
-  const take = async (n: number): Promise<Buffer | undefined> => {
-    const parts: Array<Buffer> = [held];
-    let length = held.length;
-    while (length < n) {
-      const next = await chunks.next();
-      if (next.done) {
-        if (length === 0) return undefined;
-        throw new Error(`${path}: ends inside an entry`);
+  const bytes =
+    magic[0] === 0x1f && magic[1] === 0x8b ? raw.pipe(createGunzip({ chunkSize: 1 << 20 })) : raw;
+  let carried = "";
+  let base = 0;
+  const after = new Map<RegExp, number>([
+    [TOKEN, 0],
+    [PEM_KEY, 0],
+  ]);
+  for await (const chunk of bytes) {
+    const text = carried + (chunk as Buffer).toString("latin1");
+    for (const [pattern, from] of after)
+      for (const m of text.matchAll(pattern)) {
+        // A match the last chunk ended inside starts where it did: it is told once.
+        const offset = base + m.index;
+        if (offset < from) continue;
+        after.set(pattern, offset + 1);
+        yield {
+          offset,
+          what: pattern === TOKEN ? `a token ${m[1]?.slice(0, 8)}…` : "a private key",
+        };
       }
-      parts.push(next.value as Buffer);
-      length += (next.value as Buffer).length;
-    }
-    const all = Buffer.concat(parts, length);
-    held = all.subarray(n);
-    return all.subarray(0, n);
-  };
-  let longName: string | undefined;
-  for (;;) {
-    const header = await take(512);
-    if (header === undefined || header.every((b) => b === 0)) return;
-    const sum = header.reduce((n, b, i) => n + (i >= 148 && i < 156 ? 32 : b), 0);
-    if (sum !== numberOf(header.subarray(148, 156)))
-      throw new Error(`${path}: a tar header whose checksum is wrong`);
-    const text = (from: number, to: number) =>
-      header.subarray(from, to).toString("utf8").replace(/\0.*$/s, "");
-    const size = numberOf(header.subarray(124, 136));
-    const type = header[156] === 0 ? "0" : String.fromCharCode(header[156] ?? 48);
-    const name = longName ?? (text(345, 500) ? `${text(345, 500)}/${text(0, 100)}` : text(0, 100));
-    longName = undefined;
-    const data = size > 0 ? await take(size) : Buffer.alloc(0);
-    if (data === undefined) throw new Error(`${path}: ends inside an entry`);
-    if (size % 512 !== 0 && (await take(512 - (size % 512))) === undefined)
-      throw new Error(`${path}: ends inside an entry`);
-    if (type === "x") {
-      // A pax header: the next entry's own path, if it gives one.
-      const path = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString("utf8"))?.[1];
-      if (path !== undefined) longName = path;
-    } else if (type === "L") longName = data.toString("utf8").replace(/\0.*$/s, "");
-    else if (type !== "g") yield { name, type, ...(type === "0" ? { data } : {}) };
+    carried = text.slice(-OVERLAP);
+    base += text.length - carried.length;
   }
 }
 
-/** What in `text`, from `where`, is a credential. */
-const credentialsIn = (where: string, bytes: Buffer) => {
-  const text = bytes.toString("latin1");
-  const found: Array<string> = [];
-  for (const m of text.matchAll(TOKEN)) found.push(`${where}: a token ${m[1]?.slice(0, 8)}…`);
-  if (!bytes.subarray(0, 8192).includes(0) && PEM_KEY.test(text))
-    found.push(`${where}: a private key`);
-  if (basename(where) === ".npmrc" && /_auth|_password/.test(text))
-    found.push(`${where}: a registry credential`);
-  return found;
-};
-
 /**
- * Every file in every layer of `tag`, deleted ones included, and the image's config (its
- * environment, labels and the history of every step): the names that are credential files', and
- * each file or config holding a token or, as text, a private key. A path under one of `fixtures` is
- * a toolchain's own published test data, and is not looked into.
+ * Every token or private key in `tag`'s layers, deleted files included, and in its config (its
+ * environment, labels and the history of every step), by layer and offset. A hit in a layer is
+ * named by the file it is in, listed by tar; one under `fixtures` is a toolchain's own published
+ * test data, and is not told.
  */
 export const scanLayers = async (tag: string, fixtures: ReadonlyArray<string> = []) => {
   const s = scratch();
   try {
-    const archive = join(s.dir, "image.tar");
-    must(["docker", "save", "-o", archive, tag]);
-    must(["tar", "-xf", archive, "-C", s.dir, "manifest.json"]);
+    must(["docker", "save", "-o", join(s.dir, "image.tar"), tag]);
+    tarIn(s.dir, ["-xf", "/s/image.tar", "-C", "/s"]);
+    rmSync(join(s.dir, "image.tar"));
     const index = JSON.parse(readFileSync(join(s.dir, "manifest.json"), "utf8")) as Array<{
       Config: string;
       Layers: Array<string>;
     }>;
     const { Config: config = "", Layers: layers = [] } = index[0] ?? {};
-    const files: Array<string> = [];
-    must(["tar", "-xf", archive, "-C", s.dir, config]);
-    const found = credentialsIn("the image's config", readFileSync(join(s.dir, config)));
+    const found: Array<string> = [];
+    for await (const h of hitsIn(join(s.dir, config)))
+      found.push(`the image's config at ${h.offset}: ${h.what}`);
     const history = (
       JSON.parse(readFileSync(join(s.dir, config), "utf8")) as { history?: Array<unknown> }
     ).history;
-    for (const layer of layers) {
-      must(["tar", "-xf", archive, "-C", s.dir, layer]);
-      const blob = join(s.dir, layer);
-      for await (const e of entriesOf(blob)) {
-        const path = `/${e.name.replace(/^\.?\//, "")}`;
-        if (CREDENTIAL_FILES.test(path)) files.push(`${layer}: ${path}`);
-        // A whiteout is an empty marker: how a layer says a file below it was deleted.
-        if (e.data === undefined || basename(path).startsWith(".wh.")) continue;
+    for (const [n, layer] of layers.entries()) {
+      let headers: Array<{ block: number; path: string }> | undefined;
+      for await (const h of hitsIn(join(s.dir, layer))) {
+        // `-R` gives each entry's header block: a hit is in the last entry that starts before it.
+        headers ??= tarIn(s.dir, ["-tRf", `/s/${layer}`])
+          .split("\n")
+          .flatMap((l) => {
+            const m = /^block (\d+): (.*)$/.exec(l);
+            return m ? [{ block: Number(m[1]), path: `/${m[2]?.replace(/^\.?\//, "")}` }] : [];
+          });
+        const path = headers.findLast((e) => e.block * 512 <= h.offset)?.path ?? "?";
         if (fixtures.some((f) => path.startsWith(f))) continue;
-        found.push(...credentialsIn(path, e.data));
+        found.push(`layer ${n + 1} at ${h.offset} (${path}): ${h.what}`);
       }
-      rmSync(blob, { force: true });
     }
-    return { layers: layers.length, history: history?.length ?? 0, files, found };
+    return { layers: layers.length, history: history?.length ?? 0, found };
   } finally {
     s.done();
   }

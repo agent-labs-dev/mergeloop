@@ -3,10 +3,10 @@
 # to `git` for good and runs the Publisher under a hard time limit; one exec chain, so the exports
 # survive the drop. It runs nothing unless the CA is a certificate, installed readable by `git`,
 # and taken into the system's store: the program's requests out, through the platform's HTTPS
-# intercept, need it.
+# intercept, need it. What is installed is the one certificate parsed, the file's first, read once.
 set -eu
-openssl x509 -in /etc/cloudflare/certs/cloudflare-containers-ca.crt -noout
-install -m 0644 /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt
+openssl x509 -in /etc/cloudflare/certs/cloudflare-containers-ca.crt -out /usr/local/share/ca-certificates/cloudflare-containers-ca.crt
+chmod 0644 /usr/local/share/ca-certificates/cloudflare-containers-ca.crt
 update-ca-certificates >/dev/null
 openssl verify -partial_chain -CAfile /etc/ssl/certs/ca-certificates.crt /usr/local/share/ca-certificates/cloudflare-containers-ca.crt >/dev/null
 # The drop: to git and git's groups only; no capability permitted, effective, inheritable or

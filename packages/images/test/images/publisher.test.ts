@@ -31,6 +31,8 @@ describeImage({
     [["node", "--version"], "v24.23.0"],
   ],
   says: ["fetched"],
+  // GnuTLS's self-test keys, compiled into the library.
+  fixtures: ["/usr/lib/x86_64-linux-gnu/libgnutls.so."],
   configEnv: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
   changedPins: [
     [

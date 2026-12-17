@@ -59,8 +59,8 @@ export const entrypointOf = (spec: Spec) =>
   [
     "#!/bin/sh",
     "set -eu",
-    `openssl x509 -in ${CA_FILE} -noout`,
-    `install -m 0644 ${CA_FILE} ${CA_INSTALLED}`,
+    `openssl x509 -in ${CA_FILE} -out ${CA_INSTALLED}`,
+    `chmod 0644 ${CA_INSTALLED}`,
     "update-ca-certificates >/dev/null",
     `openssl verify -partial_chain -CAfile ${CA_STORE} ${CA_INSTALLED} >/dev/null`,
     "unset TERM",

@@ -26,10 +26,10 @@ it("finds a token in a step's history alone, and in a deleted file", async () =>
     const b = build(join(s.dir, "Dockerfile"), tag, { context: s.dir });
     expect(b.status, b.stderr.slice(-2000)).toBe(0);
     const scan = await scanLayers(tag);
-    expect(scan.found).toEqual([
-      "the image's config: a token ghp_A1A1…",
-      "the image's config: a token ghp_A1A1…",
-      "/kept-then-deleted: a token ghp_A1A1…",
+    expect(scan.found.map((f) => f.replace(/ at \d+/, " at N"))).toEqual([
+      "the image's config at N: a token ghp_A1A1…",
+      "the image's config at N: a token ghp_A1A1…",
+      "layer 3 at N (/kept-then-deleted): a token ghp_A1A1…",
     ]);
   } finally {
     sh(["docker", "image", "rm", tag]);

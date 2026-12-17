@@ -153,19 +153,25 @@ export interface ReviewStats {
   };
 }
 
-/** The agent runs of one model at one effort, for one task: Rust's `LlmRunsView`. */
+/**
+ * The agent runs of one model at one effort, for one task: Rust's `LlmRunsView`. The cost is the
+ * model proxy's meter; the runs, failures and turns are what the jobs' own events said, which the
+ * meter cannot see, for display only.
+ */
 export interface SpendStats {
-  /** `None` in events from before the job named them. */
+  /** The grant's model. `Option` as Rust's, whose events from before the job named it had none. */
   readonly model: Option.Option<string>;
   readonly effort: Option.Option<string>;
   readonly task: Spend.SpendTask;
+  /** Each listed job's runs: the one the meter proves, or as many as its events told of. */
   readonly runs: number;
-  /** The runs that did not do their task. */
+  /** The runs that did not do their task, as the jobs' events told. */
   readonly failed: number;
+  /** As the jobs' events told. */
   readonly turns: number;
-  /** Of the runs whose cost is known. */
+  /** The meter's, of the jobs counted in dollars. */
   readonly costUsd: number;
-  /** The runs without a cost. */
+  /** The runs of jobs the meter counted in tokens, which have no cost: an unpriced model, a plan. */
   readonly unpriced: number;
   /** The id of the group's first run: the order Rust's `llm_stats` met the groups in. */
   readonly first: number;
@@ -476,11 +482,11 @@ export class History extends Context.Service<
       now: number,
     ) => Effect.Effect<ReadonlyArray<number>, StoreError>;
     /**
-     * The agent runs of the last `days`, summed per model, effort and task: what Rust's
-     * `spends` gave the dashboard's `llm_stats` to sum, summed here. With an author, only the
-     * runs on PRs that left the queue: a PR's author is known from its exit. One statement.
-     * Models and efforts are the jobs' own words: the `MAX_GROUPS` groups with the most runs,
-     * `truncated` when there were more.
+     * The agent runs of the last `days`, summed per model, effort and task from the jobs'
+     * metered spend (`runs`): what Rust's `spends` gave the dashboard's `llm_stats` to sum, which
+     * the Rust read from the jobs' own events. With an author, only the runs on PRs that left the
+     * queue: a PR's author is known from its exit. One statement. The `MAX_GROUPS` groups that
+     * spent the most, `truncated` when there were more.
      */
     readonly spendStats: (
       installationId: number,
@@ -964,7 +970,14 @@ export class History extends Context.Service<
                 WHERE x.installation_id = e.installation_id AND x.repo_id = e.repo_id
                   AND x.pr = e.pr AND x.author_login = ${slice.author.value})`);
             }
-            // The groups with the most runs, `MAX_GROUPS` of them, by model, effort and task.
+            // What is listed, ordered, counted and summed as spend reads the meter's own fields:
+            // a job is listed once the meter shows work (an amount spent, or a model's answer); the
+            // groups kept, `MAX_GROUPS` of them, are those that spent the most (dollars, then
+            // weighted tokens, then jobs), by model, effort and task; the cost sums the dollars,
+            // and a job counted in tokens is unpriced. The jobs' own counts are shown only: each
+            // listed job is at least the one run the meter proves, and its runs beyond that, its
+            // failures and its turns are what its events said. Summed as floats (`total`), as
+            // nothing a job says may overflow a statement.
             const rows = yield* sql<{
               model: string | null;
               effort: string | null;
@@ -977,11 +990,18 @@ export class History extends Context.Service<
               first: number;
               rk: number;
             }>`${sl.with()} SELECT * FROM (
-                SELECT e.model, e.effort, e.task, count(*) AS runs, sum(1 - e.done) AS failed,
-                  sum(e.turns) AS turns, total(e.cost_usd) AS cost,
-                  sum(e.cost_usd IS NULL) AS unpriced, min(e.id) AS first,
-                  row_number() OVER (ORDER BY count(*) DESC, e.model, e.effort, e.task) AS rk
-                FROM events e WHERE ${sql.and(where)} AND e.task IS NOT NULL
+                SELECT e.model, e.effort, e.task, total(max(e.shown_runs, 1)) AS runs,
+                  total(e.shown_failed) AS failed, total(e.shown_turns) AS turns,
+                  total(CASE WHEN e.unit = 'tokens' THEN NULL ELSE e.amount END) AS cost,
+                  total(CASE WHEN e.unit = 'tokens' THEN max(e.shown_runs, 1) ELSE 0 END)
+                    AS unpriced,
+                  min(e.id) AS first,
+                  row_number() OVER (ORDER BY
+                    total(CASE WHEN e.unit = 'tokens' THEN NULL ELSE e.amount END) DESC,
+                    total(CASE WHEN e.unit = 'tokens' THEN e.amount ELSE 0 END) DESC,
+                    count(*) DESC, e.model, e.effort, e.task) AS rk
+                FROM runs e WHERE ${sql.and(where)}
+                  AND (e.amount > 0 OR e.responses > 0)
                   AND e.at > ${now - n * DAY_MS}
                 GROUP BY e.model, e.effort, e.task)
               WHERE rk <= ${MAX_GROUPS + 1} ORDER BY model, effort, task`;

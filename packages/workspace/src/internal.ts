@@ -130,12 +130,6 @@ export const TABLES = {
     at: 0,
     kind: 64,
     message: 16 * 1024,
-    task: 16,
-    done: 0,
-    turns: 0,
-    cost_usd: 0,
-    model: 256,
-    effort: 64,
   },
   exits: {
     id: 0,

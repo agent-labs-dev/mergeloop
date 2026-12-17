@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { everything, History, type ReviewFact, reviewStats } from "../src/History.ts";
 import { type FindingFact, Projection, type ReviewRow } from "../src/Projection.ts";
-import { by, event, exit, INSTALLATION, repo } from "./fixtures.ts";
+import { by, exit, INSTALLATION, repo, spent } from "./fixtures.ts";
 import { DAY, Services, T0 } from "./support.ts";
 
 const A = 1;
@@ -41,8 +41,8 @@ describe("windows", () => {
       yield* (yield* Projection).apply([
         merged(1, EDGE),
         merged(2, EDGE + 1),
-        event(A, 3, 1, "fix", "1 turns", EDGE),
-        event(A, 4, 2, "fix", "2 turns", EDGE + 1),
+        spent(A, 3, 1, "fix", "1 turns", EDGE),
+        spent(A, 4, 2, "fix", "2 turns", EDGE + 1),
       ]);
       // `at > now - days`: the edge is out.
       expect(

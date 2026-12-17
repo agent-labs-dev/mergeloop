@@ -36,13 +36,14 @@ describe("a rebase's request", () => {
         effort: "medium",
         verify: ["pnpm test"],
         settingsUrl: "https://mergeloop.test/o/settings",
+        onPlan: false,
       },
       task: "rebase",
     });
   });
 
   it("is one the runner takes", () => {
-    for (const r of [rebaseOf(rebaseJob()), fixRequest(PLACE, fixJob())])
+    for (const r of [rebaseOf(rebaseJob()), fixRequest(PLACE, fixJob(), false)])
       expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
   });
 
@@ -71,7 +72,7 @@ describe("a rebase's request", () => {
   it("before a fix is on the head the fix was asked on, which the PR's own read may lag behind", () => {
     const lagging = fixJob({ prHead: "f".repeat(40) });
     expect(rebaseOf(lagging, { beforeFix: true, merge: false }).expectedHead).toBe(HEAD);
-    expect(fixRequest(PLACE, lagging).expectedHead).toBe(HEAD);
+    expect(fixRequest(PLACE, lagging, false).expectedHead).toBe(HEAD);
     expect(rebaseOf(rebaseJob({ prHead: "f".repeat(40) })).expectedHead).toBe("f".repeat(40));
   });
 
@@ -92,14 +93,14 @@ describe("a rebase's request", () => {
     };
     const request = rebaseOf(rebaseJob({ settings: own }));
     expect([request.settings.provider, request.settings.model]).toEqual(["openai", "gpt-x"]);
-    const fix = fixRequest(PLACE, fixJob({ settings: own }));
+    const fix = fixRequest(PLACE, fixJob({ settings: own }), false);
     expect(fix.settings.model).toBe("default-model");
   });
 });
 
 describe("a fix's request", () => {
   it("names the head with the failures, on its base", () => {
-    const request = fixRequest(PLACE, fixJob());
+    const request = fixRequest(PLACE, fixJob(), false);
     expect(request).toMatchObject({
       task: "fix",
       expectedHead: HEAD,
@@ -115,7 +116,7 @@ describe("a fix's request", () => {
       name: `check ${i}`.padEnd(Job.CHECK_NAME_MAX + 10, "n"),
       details: "d".repeat(Job.DETAILS_MAX + 10),
     }));
-    const request = fixRequest(PLACE, fixJob({ failures: many }));
+    const request = fixRequest(PLACE, fixJob({ failures: many }), false);
     const failures = request.task === "fix" ? request.params.failures : [];
     expect(failures).toHaveLength(Job.FAILURES_MAX);
     expect(failures.every((f) => f.name.length === Job.CHECK_NAME_MAX)).toBe(true);
@@ -128,13 +129,14 @@ describe("a fix's request", () => {
     const wide = fixRequest(
       PLACE,
       fixJob({ failures: [{ name: "é", details: "é".repeat(Job.DETAILS_MAX) }] }),
+      false,
     );
     const details = wide.task === "fix" ? (wide.params.failures[0]?.details ?? "") : "";
     expect(Job.bytesOf(details)).toBe(Job.DETAILS_MAX);
     expect(details).toBe("é".repeat(Job.DETAILS_MAX / 2));
     expect(Job.decodeRequest(JSON.parse(JSON.stringify(wide)))._tag).toBe("Request");
     // One failure keeps its details whole, to their own bound.
-    const one = fixRequest(PLACE, fixJob({ failures: many.slice(0, 1) }));
+    const one = fixRequest(PLACE, fixJob({ failures: many.slice(0, 1) }), false);
     expect(one.task === "fix" && one.params.failures[0]?.details.length).toBe(Job.DETAILS_MAX);
   });
 });

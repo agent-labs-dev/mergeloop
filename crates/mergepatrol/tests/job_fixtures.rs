@@ -1,7 +1,8 @@
 //! What the Rust job leaves for each scenario of `packages/job/test/fixtures/job/scenarios.json`:
 //! the real `mergepatrol job` binary, given the scenario's spec on stdin and run on its fixture
 //! repository with the commit time fixed, so that its commits have the same ids each time. It
-//! writes the result file whole and what the bundle holds to `job.rust.jsonl` beside them, for the
+//! writes the result file whole, a review's file whole where there is one, and what the bundle
+//! holds to `job.rust.jsonl` beside them, for the
 //! job program's port to be held to. Regenerate with `packages/job/test/fixtures/regenerate.sh`.
 
 #![cfg(test)]
@@ -187,10 +188,12 @@ fn the_job_fixtures_are_what_the_rust_job_leaves() {
         let result = std::fs::read_to_string(out.join("result.json")).expect("a result");
         let bundled = out.join("result.bundle");
         let bundle = bundled.exists().then(|| bundle(&tmp, &fixture, &bundled));
-        written.push_str(&format!(
-            "{}\n",
-            json!({ "name": sc["name"], "result": result, "bundle": bundle })
-        ));
+        let mut entry = json!({ "name": sc["name"], "result": result, "bundle": bundle });
+        // A review's file, whole: only where the job wrote one.
+        if let Ok(review) = std::fs::read_to_string(out.join("review.json")) {
+            entry["review"] = json!(review);
+        }
+        written.push_str(&format!("{entry}\n"));
     }
     let path = fixtures().join("job/job.rust.jsonl");
     if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {

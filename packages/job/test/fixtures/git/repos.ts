@@ -242,6 +242,49 @@ const repos = {
       numbered(40).replace("line 5\n", "line 5 changed\n").replace("line 30\n", "line 30 fixed\n"),
       "fix the check\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
     );
+    // Named last, so that no commit's time moves: the PR's first commit, the author's.
+    git("branch", "author", "pr~1");
+    // After it, so the same holds: the trunk moved on, and merged into the author's commit, which
+    // moves the PR's base past it.
+    git("checkout", "-q", "-b", "trunk-moved", "main");
+    commit(git, write, "x.txt", "plain x, moved\n", "the trunk moves on");
+    git("checkout", "-q", "-b", "trunk-merged", "author");
+    git("merge", "-q", "--no-ff", "-m", "merge the trunk", "trunk-moved");
+    // A commit of the queue's agent before the approved one, and one after it.
+    git("checkout", "-q", "-b", "queue-first", "main");
+    commit(
+      git,
+      write,
+      "x.txt",
+      "plain x, fixed\n",
+      "fix x\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
+    );
+    commit(git, write, "a.txt", numbered(40, " approved"), "the approved change");
+    git("branch", "queue-first-approved");
+    commit(
+      git,
+      write,
+      "x.txt",
+      "plain x, fixed again\n",
+      "fix x again\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
+    );
+    git("checkout", "-q", "main");
+  }),
+  // A PR with no history in common with the trunk, whose CI names a check: a review cannot read
+  // what it changes. Last, so that no other commit's time moves.
+  unrelated: make("unrelated", (git, write) => {
+    commit(git, write, "trunk.txt", "trunk\n");
+    git("checkout", "-q", "--orphan", "pr");
+    git("rm", "-rqf", ".");
+    execFileSync("mkdir", ["-p", ".github/workflows"], {
+      cwd: git("rev-parse", "--show-toplevel"),
+    });
+    commit(
+      git,
+      write,
+      ".github/workflows/ci.yml",
+      "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n",
+    );
     git("checkout", "-q", "main");
   }),
 };

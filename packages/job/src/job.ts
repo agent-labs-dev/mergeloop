@@ -22,18 +22,17 @@ import { agentOf } from "./agent/resolver.ts";
 import * as Budget from "./budget.ts";
 import * as Child from "./child.ts";
 import * as Command from "./command.ts";
+import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
 import { resolvePrompt, type Stopped } from "./prompts.ts";
+import { review, reviewTurns } from "./reviewTask.ts";
 import type { Verify } from "./verify.ts";
 
 /** How a rebase's failure starts when it stopped at a conflict, as `leave_conflicts` asks. */
 export const LEFT_CONFLICT = "it conflicts";
 
-/** The agent outlasted its time: not the PR's failure, and the job says so. */
-export class AgentTimedOut extends Error {}
-/** The model's provider would not run the agent, before it did any work. */
-export class AgentUnavailable extends Error {}
+export { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 
 const event = (events: Array<JobEvent>, kind: string, message: string) => {
   console.error(`${kind}: ${message}`);
@@ -488,7 +487,7 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
   // The gate adds the fetch's credential; a job given one of its own holds what it never should.
   if (spec.token !== "")
     throw new Error("the job was given a token: the gate adds the fetch's credential");
-  if (spec.task.type !== "rebase")
+  if (spec.task.type !== "rebase" && spec.task.type !== "review")
     throw new Error(`a ${spec.task.type} job is not part of this job program yet`);
   const refspecs = [
     Git.refspec(`refs/heads/${spec.trunk}`, `refs/remotes/origin/${spec.trunk}`),
@@ -510,6 +509,14 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
     }
   }
   await Git.checkoutDetached(dir, spec.head_sha);
+  const task = spec.task;
+  if (task.type === "review") {
+    // A review reads what it returns, not code: it writes `review.json`, and no bundle. Its turns
+    // are read before the checks, as the Rust reads them.
+    const maxTurns = await reviewTurns(dir, spec, task);
+    const checks = await checksFor(spec, dir, events);
+    return review({ spec, maxTurns, dir, out, checks, event: (k, m) => event(events, k, m) }, task);
+  }
   const job: Job = { spec, dir, out, checks: await checksFor(spec, dir, events), events };
   await update(job);
   if (
@@ -538,9 +545,11 @@ export const runTo = async (spec: JobSpec, out: string) => {
     outcome =
       e instanceof AgentTimedOut
         ? { type: "timed_out", reason }
-        : e instanceof AgentUnavailable
-          ? { type: "unavailable", reason }
-          : { type: "failed", reason };
+        : e instanceof AgentOverTurns
+          ? { type: "over_turns", reason }
+          : e instanceof AgentUnavailable
+            ? { type: "unavailable", reason }
+            : { type: "failed", reason };
   }
   await rm(dir, { recursive: true, force: true });
   // As serde_json writes it, pretty.

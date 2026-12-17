@@ -21,7 +21,7 @@ import type * as Statement from "effect/sql/Statement";
 import { Batch } from "./Batch.ts";
 import { boundedList, chunksOf, LIST_BYTES } from "./internal.ts";
 import { type AnswerFact, AnswerFacts, type FindingFact, FindingFacts } from "./Projection.ts";
-import { type Page, pageSize } from "./Workspaces.ts";
+import { ON, type Page, pageSize } from "./Workspaces.ts";
 
 /** Which PRs a read counts within the installation: one repo's or all, one author's or all. */
 export interface Slice {
@@ -172,9 +172,14 @@ export interface SpendStats {
 }
 
 /** A live repo of the installation, by the name GitHub gives it now. */
+/** `name` with its ASCII letters in lower case, as SQLite's `lower` makes it; others as they are. */
+const asciiLower = (name: string) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
 export interface NamedRepo {
   readonly repoId: number;
   readonly name: string;
+  /** Its queue runs (`isOn`): on, of an installation not suspended. */
+  readonly on: boolean;
 }
 
 type ExitRowDb = {
@@ -395,6 +400,15 @@ export class History extends Context.Service<
      * its input: one row a name at most; the names go in runs within `LIST_BYTES`, as one batch.
      */
     readonly reposNamed: (
+      installationId: number,
+      names: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
+    /**
+     * The installation's live repos called any of `names`, as GitHub's names are: without regard
+     * to ASCII case. Each repo once, by its id, under the name it is stored by, however `names`
+     * spelled it, and however many of them did. Bounded by its input, as `reposNamed`.
+     */
+    readonly reposCalled: (
       installationId: number,
       names: ReadonlyArray<string>,
     ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
@@ -688,13 +702,47 @@ export class History extends Context.Service<
             const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
             const results = (yield* batch.run(
               runs.map(
-                (run) => sql<{ repo_id: number; name: string }>`SELECT repo_id, name FROM repos
+                (run) => sql<{
+                  repo_id: number;
+                  name: string;
+                  is_on: number;
+                }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
                   WHERE installation_id = ${installationId} AND gone_at IS NULL
                     AND name IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
               ),
-            )) as unknown as ReadonlyArray<ReadonlyArray<{ repo_id: number; name: string }>>;
-            return results.flat().map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name }));
+            )) as unknown as ReadonlyArray<
+              ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
+            >;
+            return results
+              .flat()
+              .map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name, on: r.is_on === 1 }));
           }).pipe(wrap("read repos by name")),
+        reposCalled: (installationId, names) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId });
+            // SQLite's `lower` folds ASCII only, as this does: GitHub's names ignore ASCII case.
+            const unique = [...new Set(names.map(asciiLower))];
+            if (unique.length === 0) return [];
+            const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
+            const results = (yield* batch.run(
+              runs.map(
+                (run) => sql<{
+                  repo_id: number;
+                  name: string;
+                  is_on: number;
+                }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
+                  WHERE installation_id = ${installationId} AND gone_at IS NULL
+                    AND lower(name) IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
+              ),
+            )) as unknown as ReadonlyArray<
+              ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
+            >;
+            const byId = new Map<number, NamedRepo>();
+            for (const r of results.flat()) {
+              byId.set(r.repo_id, { repoId: r.repo_id, name: r.name, on: r.is_on === 1 });
+            }
+            return [...byId.values()];
+          }).pipe(wrap("read repos by name, ignoring case")),
         exits: (q, now) =>
           Effect.gen(function* () {
             yield* naturals({ now });

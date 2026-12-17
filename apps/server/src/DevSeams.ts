@@ -7,7 +7,13 @@
 // (`MERGELOOP_DEV_ROUTES`), which the plan binds false into every deployment. Nothing a request
 // carries sets either.
 import { GitHub } from "@mergeloop/github";
-import { type NotPorted, Sandbox, type SandboxError } from "@mergeloop/queue";
+import {
+  type JobResult,
+  type NotPorted,
+  Sandbox,
+  type SandboxError,
+  type SandboxNotYet,
+} from "@mergeloop/queue";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
@@ -64,10 +70,10 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
   Effect.map(Effect.context<HttpClient.HttpClient>(), (context) =>
     Sandbox.of({
       start: (job) =>
+        // Its answer as the test's sandbox gave it: a job's result at once, or none.
         forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(
-          Effect.as(undefined),
           Effect.provide(context),
-        ) as Effect.Effect<undefined, SandboxError | NotPorted>,
+        ) as Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>,
       // Best effort, as every sandbox's: a cancel the test's fakes do not take changes nothing.
       cancel: (id) =>
         forward(url, { seam: "sandbox", method: "cancel", args: [id], repoId }).pipe(

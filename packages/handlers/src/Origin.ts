@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import { prefixes } from "./RouterPaths.ts";
 
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -54,15 +55,16 @@ export const CookieOrigin = HttpRouter.middleware(
  */
 export const PRIVATE = ["/api/session", "/api/w/", "/auth/", "/setup/"] as const;
 
-/** `no-store` on every answer under `PRIVATE`, whatever answered it. */
+const isPrivate = prefixes(PRIVATE);
+
+/** `no-store` on every answer under `PRIVATE`, whatever answered it, as the router reads the path. */
 export const NoStore = HttpRouter.middleware(
   <E, R>(effect: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
-    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
-      const path = new URL(request.url, "http://x").pathname;
-      return PRIVATE.some((p) => path.startsWith(p))
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+      isPrivate(request.url)
         ? Effect.map(effect, HttpServerResponse.setHeader("cache-control", "no-store"))
-        : effect;
-    }),
+        : effect,
+    ),
   { global: true },
 );
 

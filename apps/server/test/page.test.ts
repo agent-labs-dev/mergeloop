@@ -9,7 +9,9 @@ import { RoutesApi } from "@mergeloop/api/routes";
 import { Limiter } from "@mergeloop/handlers";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
+import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -17,9 +19,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ApiLive } from "../src/Http.ts";
 import { webhookServices } from "../src/Mount.ts";
 import {
+  ASSETS_FAILED,
   type AssetFetcher,
+  BAD_TARGET,
+  filled,
   NOT_BUILT,
   PLACEHOLDER,
+  page,
   SECTIONS,
   SERVER_PREFIXES,
   Site,
@@ -46,11 +52,16 @@ const PICTURE = "/changelog/you-tab/needs-you.png";
  * The assets as the deploy binds them (`htmlHandling: "none"`): a path's own file, with its ETag
  * and a 304 to a request that names it, else 404. Never `index.html` for `/`.
  */
-const assets = (asked: Array<string>, methods: Array<string> = []): AssetFetcher => ({
+const assets = (
+  asked: Array<string>,
+  methods: Array<string> = [],
+  sent: Array<Headers> = [],
+): AssetFetcher => ({
   fetch: async (request) => {
     const path = new URL(request.url).pathname;
     asked.push(path);
     methods.push(request.method);
+    sent.push(request.headers);
     const files: Record<string, readonly [string, string]> = {
       "/index.html": [INDEX, "text/html"],
       [BUNDLE]: ["console.log(1)", "text/javascript"],
@@ -212,6 +223,155 @@ describe("the Worker's URL, and a client route of it", () => {
     const res = await serve(undefined)("/");
     expect(res.status).toBe(404);
     expect(await res.text()).toBe(NOT_BUILT);
+  });
+});
+
+/** What the page handler answers, called itself: status, content type, body. */
+const direct = async (target: string, fetcher: AssetFetcher | undefined = assets([])) => {
+  const response = await Effect.runPromise(
+    page({ publicUrl: URL_, assets: () => fetcher }, { method: "GET", target, headers: {} }),
+  );
+  const web = HttpServerResponse.toWeb(response);
+  return {
+    status: web.status,
+    type: web.headers.get("content-type") ?? "",
+    text: await web.text(),
+  };
+};
+
+describe("the path, read as the router reads it", () => {
+  it("is the server's own whatever its case, its slashes or its escapes: a plain 404", async () => {
+    const at = serve(assets([]));
+    for (const path of [
+      "//api/nothing",
+      "/API/nothing",
+      "/%61pi/nothing",
+      "/api%2Fnothing",
+      "/Api/",
+    ]) {
+      const res = await at(path);
+      expect([path, res.status, res.headers.get("content-type")]).toEqual([
+        path,
+        404,
+        "text/plain",
+      ]);
+      expect(await res.text()).toBe("not found");
+    }
+    // As the router reads them, those are its routes'.
+    for (const path of ["//api/health", "/API/health", "/%61pi/health"])
+      expect([path, (await at(path)).status]).toEqual([path, 200]);
+  });
+
+  it("finds a section and a file through repeated slashes, as the router does", async () => {
+    const at = serve(assets([]));
+    const section = await at("//docs/queue");
+    expect([section.status, section.headers.get("content-type")]).toEqual([
+      404,
+      "text/html; charset=utf-8",
+    ]);
+    const file = await at("//assets/index-abc123.js");
+    expect([file.status, file.headers.get("content-type")]).toEqual([200, "text/javascript"]);
+  });
+
+  it("never throws on a target it cannot take as a host, nor on a malformed escape", async () => {
+    const at = serve(assets([]));
+    // Read as a path, `api:bad` is no prefix of the server's: a client route.
+    const colon = await at("//api:bad/x");
+    expect([colon.status, colon.headers.get("content-type")]).toEqual([
+      200,
+      "text/html; charset=utf-8",
+    ]);
+    // The router finds a malformed escape nowhere; the page, handed one, says so in plain text.
+    const routed = await at("/acme/%E0%A4%A");
+    expect([routed.status, routed.headers.get("content-type")]).toEqual([404, null]);
+    expect(await direct("/acme/%E0%A4%A")).toEqual({
+      status: 400,
+      type: "text/plain",
+      text: BAD_TARGET,
+    });
+  });
+
+  it("never answers 200 HTML for a path any route of the router answers, however spelled", async () => {
+    const routes = Object.values(RoutesApi.groups as unknown as Record<string, HttpApiGroup.Top>)
+      .flatMap((g) => Object.values(g.endpoints))
+      .map((e) => (e as { path: string }).path.replace(/:[^/]+/g, "x1"));
+    expect(routes.length).toBeGreaterThan(20);
+    const spellings = (p: string) => [
+      p,
+      p.toUpperCase(),
+      `/${p}`,
+      `${p}/`,
+      `/%${p.charCodeAt(1).toString(16)}${p.slice(2)}`,
+      p.replace(/\//g, "//"),
+    ];
+    for (const path of routes.flatMap(spellings)) {
+      const got = await direct(path);
+      expect([path, got.status === 200 && got.type.startsWith("text/html")]).toEqual([path, false]);
+    }
+  });
+
+  it("takes a trailing slash's last segment as the last: a missing file's is a bare 404", async () => {
+    const res = await serve(assets([]))("/og.png/");
+    expect([res.status, await res.text()]).toEqual([404, ""]);
+  });
+});
+
+describe("the asset read", () => {
+  it("is sent only the headers a static read uses: never the caller's cookie, token or host", async () => {
+    const sent: Array<Headers> = [];
+    const at = serve(assets([], [], sent));
+    const first = await at(BUNDLE, "GET", {
+      cookie: "mp_session=PLANTED0session0cookie",
+      authorization: "Bearer PLANTED0bearer0token",
+      host: "evil.example",
+    });
+    const etag = first.headers.get("etag") ?? "";
+    const again = await at(BUNDLE, "GET", {
+      cookie: "mp_session=PLANTED0session0cookie",
+      "if-none-match": etag,
+    });
+    expect(again.status).toBe(304);
+    for (const h of sent) {
+      expect([h.get("cookie"), h.get("authorization")]).toEqual([null, null]);
+      expect(h.get("host") ?? "").not.toBe("evil.example");
+    }
+    expect(sent.at(-1)?.get("if-none-match")).toBe(etag);
+  });
+
+  it("of the page: none in the build is not built, 404; the assets failing to answer, 503", async () => {
+    // Each file is not found; the page, `status`.
+    const answering = (status: number): AssetFetcher => ({
+      fetch: async (request) =>
+        new Response("", {
+          status: new URL(request.url).pathname === "/index.html" ? status : 404,
+        }),
+    });
+    expect(await direct("/acme/queue", answering(404))).toEqual({
+      status: 404,
+      type: "text/plain",
+      text: NOT_BUILT,
+    });
+    expect(await direct("/acme/queue", answering(500))).toEqual({
+      status: 503,
+      type: "text/plain",
+      text: ASSETS_FAILED,
+    });
+  });
+});
+
+describe("the server's address in the page", () => {
+  it("is escaped for where it lands, and taken as it is, `$` and all", () => {
+    const url = "https://m.test/a&b\"c<d$&e$'f";
+    const page = filled(INDEX, url);
+    expect(page).not.toContain(PLACEHOLDER);
+    expect(page).toContain(
+      '<link rel="canonical" href="https://m.test/a&#38;b&#34;c&#60;d$&#38;e$&#39;f/" />',
+    );
+    const ld = /<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(page)?.[1] ?? "";
+    expect(ld).not.toContain("<");
+    expect((JSON.parse(ld) as { url: string }).url).toBe(`${url}/`);
+    // A trailing slash given is dropped, as before.
+    expect(filled(INDEX, "https://m.test/")).toContain('href="https://m.test/"');
   });
 });
 

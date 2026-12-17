@@ -1,4 +1,3 @@
-import { fileURLToPath } from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import * as Alchemy from "alchemy";
@@ -72,11 +71,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
     // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
     if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
-    // Loaded at plan alone: its build (`alchemy/Command`, Node's processes) has no place in the
-    // Worker's bundle.
+    // Loaded at plan alone: the Worker's bundle carries it as a chunk it never loads.
     const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
-    const root = fileURLToPath(new URL("../../../", import.meta.url));
-    return { main: import.meta.url, env, assets: yield* dashboardAssets(root) };
+    return { main: import.meta.url, env, assets: yield* dashboardAssets() };
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);

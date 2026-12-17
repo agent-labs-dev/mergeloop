@@ -8,7 +8,7 @@ import { CommandExecutor, CommandExecutorLive } from "alchemy/Command";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { afterEach, describe, expect, it } from "vitest";
-import { ASSETS_CONFIG, BUILD, buildProps, INSTALL, UI_DIR, UI_OUT } from "../src/Dashboard.ts";
+import { ASSETS_CONFIG, assetsOf, buildProps, INSTALL, UI_DIR, UI_OUT } from "../src/Dashboard.ts";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const scratch = fileURLToPath(new URL("../node_modules/.cache/", import.meta.url));
@@ -38,13 +38,36 @@ const run = (props: ReturnType<typeof buildProps> & { readonly env?: Record<stri
 const writes = (file: string) => `node -e "require('fs').writeFileSync('${file}', '')"`;
 
 describe("the dashboard's build", () => {
-  it("installs then builds the dashboard's own workspace, from the repo's root", () => {
-    expect(buildProps(root)).toEqual({
-      command: `${INSTALL} && ${BUILD}`,
-      shell: true,
-      cwd: `${root}${UI_DIR}`,
-      outdir: UI_OUT,
-    });
+  it("installs then builds the dashboard's own workspace, from the repo's root", async () => {
+    // A `pnpm` of the test's own on the PATH, which writes down each call, and fails the install
+    // when told to: the build's own command, as Alchemy's executor runs it, with no real install.
+    const bin = fresh();
+    writeFileSync(
+      `${bin}/pnpm`,
+      '#!/bin/sh\necho "$*" >> "$PNPM_LOG"\n[ "$1" = install ] && [ -n "$FAIL_INSTALL" ] && exit 1\nexit 0\n',
+      { mode: 0o755 },
+    );
+    const props = buildProps(root);
+    expect([props.cwd, props.outdir]).toEqual([`${root}${UI_DIR}`, UI_OUT]);
+    const ran = async (env: Record<string, string>) => {
+      const log = `${fresh()}/calls`;
+      writeFileSync(log, "");
+      const done = await run({
+        ...props,
+        cwd: bin,
+        env: { PATH: `${bin}:${process.env.PATH ?? ""}`, PNPM_LOG: log, ...env },
+      }).then(
+        () => "done",
+        () => "failed",
+      );
+      return [done, readFileSync(log, "utf8").trim().split("\n")];
+    };
+    expect(await ran({})).toEqual(["done", ["install --frozen-lockfile --prod=false", "build"]]);
+    // An install that fails stops the build.
+    expect(await ran({ FAIL_INSTALL: "1" })).toEqual([
+      "failed",
+      ["install --frozen-lockfile --prod=false"],
+    ]);
   });
 
   it("runs both steps of its command, as Alchemy's executor runs it", async () => {
@@ -80,7 +103,14 @@ describe("the dashboard's build", () => {
 });
 
 describe("the dashboard's assets", () => {
-  it("are bound with the Worker first for every path, and each path only as itself", () => {
+  it("are the build's files and their hash, bound with the Worker first and each path as itself", () => {
+    expect(assetsOf({ outdir: "ui/dist", hash: { output: "the-hash" } })).toEqual({
+      directory: "ui/dist",
+      hash: "the-hash",
+      runWorkerFirst: true,
+      htmlHandling: "none",
+      notFoundHandling: "none",
+    });
     expect(ASSETS_CONFIG).toEqual({
       runWorkerFirst: true,
       htmlHandling: "none",

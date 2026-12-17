@@ -5,6 +5,7 @@
 // path. The Worker asks the `ASSETS` binding for a path itself (`Page.ts`), and with no HTML
 // handling the binding answers that exact path's file or 404, never `page.html` for `/page` nor
 // `index.html` for `/`.
+import { fileURLToPath } from "node:url";
 import * as Command from "alchemy/Command";
 import * as Effect from "effect/Effect";
 
@@ -35,10 +36,19 @@ export const ASSETS_CONFIG = {
   notFoundHandling: "none",
 } as const;
 
+/** The Worker's `assets` of a build: its files and their hash, bound as `ASSETS_CONFIG` says. */
+export const assetsOf = <D, H>(build: {
+  readonly outdir: D;
+  readonly hash: { readonly output: H };
+}) => ({
+  directory: build.outdir,
+  hash: build.hash.output,
+  ...ASSETS_CONFIG,
+});
+
+/** The repo's root, from this file, which only the deploy loads. */
+const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+
 /** The dashboard built, and the Worker's `assets` of it. Rebuilt only when `ui/` changes. */
-export const dashboardAssets = (root: string) =>
-  Effect.map(Command.Build("Dashboard", buildProps(root)), (build) => ({
-    directory: build.outdir,
-    hash: build.hash.output,
-    ...ASSETS_CONFIG,
-  }));
+export const dashboardAssets = (root: string = ROOT) =>
+  Effect.map(Command.Build("Dashboard", buildProps(root)), assetsOf);

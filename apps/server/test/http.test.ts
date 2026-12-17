@@ -477,7 +477,16 @@ describe("the Worker mounts every route", () => {
   });
 
   it("lets no cache keep what is private, whichever group's route answered", async () => {
-    for (const path of ["/api/w/1/lanes", "/api/session", "/auth/login", "/setup/installed"]) {
+    for (const path of [
+      "/api/w/1/lanes",
+      "/api/session",
+      "/auth/login",
+      "/setup/installed",
+      // However the router reads them as those.
+      "//api/w/1/lanes",
+      "/API/session",
+      "/%61uth/login",
+    ]) {
       const res = await serve()(path);
       expect([path, res.headers.get("cache-control")]).toEqual([path, "no-store"]);
     }

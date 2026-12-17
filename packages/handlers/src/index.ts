@@ -270,6 +270,7 @@ export {
   QueueLanesFailed,
   QueueLive,
 } from "./queue.ts";
+export { prefixes } from "./RouterPaths.ts";
 export { appKeyOf, GitHubAccess, QueueWake } from "./repoGitHub.ts";
 export { BUDGETS } from "./repoSettings.ts";
 export { REPO_PAGE, REPO_PAGES, REPOS_BUDGET, ReposLive } from "./repos.ts";

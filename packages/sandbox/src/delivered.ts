@@ -7,10 +7,16 @@
 // file's own budget at done (`FILE_MAX`, 1 MiB) and the checks there: at most 500 events, each
 // message within 8 KiB, no NUL.
 //
+// A review's findings (`review.json`) and an answer (`answer.md`) are delivered beside the report,
+// as the done check decoded them: the task's own file, only when its outcome is done. They are
+// bounded by their files' budgets at done (2 MiB, 64 KiB). The whole delivery is put together when
+// a requester fetches it, from the record and the stored parts, never stored whole and never put on
+// a queue: a queue's message only names the attempt.
+//
 // `unavailable` is the program's word that the provider would not run the agent. It stands only as
 // the refund rule allows: a provider refused at least once and no model ever answered, by the
 // proxy's record of the whole job. Otherwise the requester is told `failed`, with the same reason.
-import type { JobOutcome, JobResult } from "@mergeloop/protocol";
+import type { JobOutcome, JobResult, ReviewOutput } from "@mergeloop/protocol";
 import type * as J from "./job.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as R from "./runner.ts";
@@ -45,11 +51,22 @@ export interface Delivered {
    * None when no program reported: a clean rebase the Publisher did alone, or one that never ran.
    */
   readonly ran: JobResult | null;
+  /** A done review's findings, as checked at done; else none. */
+  readonly review: ReviewOutput | null;
+  /** A done question's answer, as checked at done; else none. */
+  readonly answer: string | null;
+}
+
+/** What the job's program handed back, as the done check decoded it. */
+export interface Handed {
+  readonly result: JobResult;
+  readonly review?: ReviewOutput;
+  readonly answer?: string;
 }
 
 /** The done check's answer, as the job program's `Handed.check` gives it. */
 export type Checked =
-  | { readonly _tag: "Accepted"; readonly result: JobResult }
+  | ({ readonly _tag: "Accepted" } & Handed)
   | { readonly _tag: "Invalid"; readonly reason: string };
 
 /**
@@ -88,11 +105,14 @@ export const ranOf = (result: JobResult, answered: Answered | null): JobResult =
   outcome: allowed(result.outcome, answered),
 });
 
-/** The delivery of `job`'s attempt, ended as `ending`, with what its program reported. */
+/**
+ * The delivery of `job`'s attempt, ended as `ending`, with what its program handed back: none when
+ * no program reported.
+ */
 export const deliveredOf = (
   job: R.Job,
   ending: R.Result,
-  ran: JobResult | null,
+  handed: Handed | null,
   answered: Answered | null,
 ): Delivered => ({
   who: whoOf(job.request),
@@ -100,5 +120,7 @@ export const deliveredOf = (
   request: job.request,
   digest: job.digest,
   ending,
-  ran: ran === null ? null : ranOf(ran, answered),
+  ran: handed === null ? null : ranOf(handed.result, answered),
+  review: handed?.review ?? null,
+  answer: handed?.answer ?? null,
 });

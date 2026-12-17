@@ -340,11 +340,11 @@ const PUBLISHING = box("Published", false, "PublisherFetched");
 
 /**
  * The events each state accepts, besides `Start`, whose rules are its own. A cancel is accepted
- * before the run's result only: not while accepting, nor after "done".
+ * before the run's result only, from accepting on: not after "done".
  */
 export const ACCEPTS: Record<State, ReadonlyArray<Tag>> = {
-  Accepting: ["LeaseAcquired", "AtCapacity", "Alarm"],
-  Leased: ["PrRead", "GitHubUnavailable", "Alarm"],
+  Accepting: ["LeaseAcquired", "AtCapacity", "Alarm", "Cancel"],
+  Leased: ["PrRead", "GitHubUnavailable", "Alarm", "Cancel"],
   "Preparing:booting": PREPARING.booting,
   "Preparing:working": PREPARING.working,
   "Preparing:ending": PREPARING.ending,
@@ -774,6 +774,16 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
   });
   switch (p._tag) {
     case "Accepting": {
+      // Cancelled before any container: the start is answered, and the job ends there, delivered
+      // as a cancelled job is, its lease released.
+      if (e._tag === "Cancel") {
+        const ended = finish(job, fail("Cancelled"), now);
+        return out(
+          ended.job,
+          { _tag: "Reply", reply: { _tag: "Accepted", acceptedAt: job.acceptedAt } },
+          ...ended.effects,
+        );
+      }
       if (!p.leased) {
         // A refusal can outrun the answer of the same acquire sent again, which a freed slot
         // let through: the attempt's lease, if it has one, goes with the record.

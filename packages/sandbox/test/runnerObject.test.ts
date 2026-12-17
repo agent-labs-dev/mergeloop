@@ -589,6 +589,8 @@ describe("the runner's object", () => {
       yield* obj.event({ _tag: "Cancel", digest: "d1" });
       release();
       expect(yield* Fiber.join(start)).toEqual({ _tag: "Accepted", acceptedAt: 0 });
+      // Cancelled while its lease was asked for: it ends there, told as a cancelled job is.
+      expect((yield* obj.job)?.phase).toMatchObject({ result: { failure: "Cancelled" } });
     }),
   );
 

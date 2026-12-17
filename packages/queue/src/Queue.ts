@@ -165,6 +165,12 @@ export class Queue extends Context.Service<
     readonly labelChanged: (names: ReadonlyArray<string>) => Effect.Effect<void, StoreError>;
     /** The sandbox job `id` reported: its lane reads the result at its next step. */
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
+    /**
+     * The sandbox runs job `id` again (a merge, after a rebase that ran out of time): the job may
+     * take `ms` more from now before its lane takes it for lost. Never shortens its deadline; a
+     * job never recorded, or finished, is no matter.
+     */
+    readonly jobExtended: (id: string, ms: number) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -448,6 +454,12 @@ export class Queue extends Context.Service<
                 }),
               );
             }),
+          jobExtended: (id, ms) =>
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              // The lane's alarm at the old deadline finds the job not yet due, and is set again
+              // at the new one.
+              store.transaction(Effect.asVoid(q.extendJob(id, now + ms))),
+            ),
           calls: Effect.sync(() => calls),
         });
       }),

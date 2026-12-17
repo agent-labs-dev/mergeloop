@@ -217,6 +217,7 @@ import {
   Sandbox,
   type SandboxError,
   type SandboxJob,
+  type SandboxNotYet,
   type Task,
 } from "./Sandbox.ts";
 import {
@@ -344,6 +345,7 @@ export type LoopError =
   | JobFailed
   | ForkRefused
   | SandboxError
+  | SandboxNotYet
   | BillingUnavailable
   | ReviewUnavailable;
 
@@ -391,6 +393,8 @@ export const describe = (e: LoopError): string => {
     case "ReviewUnavailable":
       return e.message;
     case "SandboxError":
+      return e.reason;
+    case "SandboxNotYet":
       return e.reason;
   }
 };
@@ -4429,6 +4433,13 @@ export const laneFailed = (
     }
     // Nor could the reviews: the same, as the Rust's review store and the queue's are one.
     if (error._tag === "ReviewUnavailable") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
+    // The sandbox has yet to say whether it takes the job: the same job, by the same id, is
+    // started again at the next poll, until its deadline. Nothing of the run ends, and nothing is
+    // asked to stop: a second job under a new id could run beside the first.
+    if (error._tag === "SandboxNotYet") {
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }

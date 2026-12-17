@@ -2,7 +2,13 @@
 // Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
 import type { Job } from "@mergeloop/core";
-import { type JobResult, NotPorted, SandboxError, type SandboxJob } from "@mergeloop/queue";
+import {
+  type JobResult,
+  NotPorted,
+  SandboxError,
+  type SandboxJob,
+  SandboxNotYet,
+} from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -48,6 +54,9 @@ export class Scripted {
    * as one at capacity, for now.
    */
   refuse: "notPorted" | "transient" | undefined = undefined;
+  /** How many starts of each job the sandbox answers that it has yet to take it. */
+  notYet = 0;
+  private readonly asked = new Map<string, number>();
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
   /** The sandbox's own allowance for a job, as its seam gives it: none, the queue's bounds it. */
@@ -71,7 +80,9 @@ export class Scripted {
     this.rebases += 1;
   }
 
-  start(job: SandboxJob): Effect.Effect<JobResult | undefined, SandboxError | NotPorted> {
+  start(
+    job: SandboxJob,
+  ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> {
     const self = this;
     return Effect.gen(function* () {
       if (self.refuse === "notPorted") {
@@ -83,6 +94,11 @@ export class Scripted {
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
+      const asked = (self.asked.get(job.id) ?? 0) + 1;
+      self.asked.set(job.id, asked);
+      if (asked <= self.notYet) {
+        return yield* new SandboxNotYet({ reason: "the sandbox is still taking the job" });
+      }
       if (self.started.includes(job.id)) return undefined;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;

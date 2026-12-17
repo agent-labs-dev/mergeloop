@@ -83,6 +83,15 @@ export class SandboxError extends Schema.TaggedError<SandboxError>()("SandboxErr
   reason: Schema.String,
 }) {}
 
+/**
+ * The sandbox has not yet said whether it takes the job: it may still, or may not. The same job is
+ * started again, by its id, at the lane's next poll, and its run goes on meanwhile: neither a
+ * failure of the job nor a start.
+ */
+export class SandboxNotYet extends Schema.TaggedError<SandboxNotYet>()("SandboxNotYet", {
+  reason: Schema.String,
+}) {}
+
 export class Sandbox extends Context.Service<
   Sandbox,
   {
@@ -97,10 +106,12 @@ export class Sandbox extends Context.Service<
      * capacity, the platform not starting it, a timeout): the job runs again, as on any failure
      * outside the PR, until `JOB_ERRORS_FOR`. Fails with `NotPorted` (feature `sandbox`) where the
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
+     * Fails with `SandboxNotYet` while the sandbox has yet to say whether it takes the job: the
+     * same job is started again at the next poll, until its deadline.
      */
     readonly start: (
       job: SandboxJob,
-    ) => Effect.Effect<JobResult | undefined, SandboxError | NotPorted>;
+    ) => Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>;
     /**
      * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
      * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a
@@ -112,7 +123,8 @@ export class Sandbox extends Context.Service<
     /**
      * How long, from its record, a job may take to report as this sandbox runs it, in ms: the
      * queue waits at least as long before it takes the job for lost. None: the queue's own
-     * `jobTimeout` bounds it.
+     * `jobTimeout` bounds it. A sandbox that runs a job a second time (a merge, after a rebase
+     * that ran out of time) gives it more time by `Queue.jobExtended`.
      */
     readonly waitsMs?: number;
   }

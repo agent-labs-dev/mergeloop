@@ -93,8 +93,12 @@ type Asked = {
   readonly agent: boolean;
   /** `createOnly`: a stack layer, whose refs the adapter moves together. */
   readonly publishMode: "move" | "createOnly";
-  /** The branch the PR merges into, and the commit of it the job goes onto. */
+  /** The branch the PR merges into. */
   readonly trunk: string;
+  /**
+   * The commit the job goes onto, the Rust's `onto`: the trunk's head, or for a stack layer the
+   * rebased layer below's.
+   */
   readonly trunkSha: string;
   /** A stack layer's: the layer below's branch, where its changes start. `null` for a PR or a stack's bottom. */
   readonly base: string | null;

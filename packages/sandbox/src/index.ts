@@ -8,3 +8,4 @@ export * as Runner from "./runner.ts";
 export * as SlotRows from "./SlotRows.ts";
 export * as SlotsObject from "./SlotsObject.ts";
 export * as Slots from "./slots.ts";
+export * as Spec from "./spec.ts";

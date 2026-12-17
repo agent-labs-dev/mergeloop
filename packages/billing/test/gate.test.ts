@@ -88,7 +88,7 @@ const memoryPlans = () => {
 const verdicts = (notRun: ReadonlySet<string>) =>
   Layer.succeed(
     ProviderVerdict,
-    ProviderVerdict.of({ notRun: (key) => Effect.succeed(notRun.has(key)) }),
+    ProviderVerdict.of({ notRun: (_, key) => Effect.succeed(notRun.has(key)) }),
   );
 
 const hosted = (plans: PlansShape, notRun: ReadonlySet<string> = new Set()) =>

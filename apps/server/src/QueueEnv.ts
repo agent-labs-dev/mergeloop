@@ -50,7 +50,7 @@ import {
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -264,11 +264,15 @@ const billing = (held: Held, given: Given) =>
         }),
       );
     const store = yield* BillingStore;
+    const history = yield* History;
     const gate = yield* Effect.provide(
       QueueBilling,
       QueueBilling.layer({ publicUrl: given.publicUrl }).pipe(
         Layer.provide(plansFromWorkspace.pipe(Layer.provide(Layer.succeed(BillingStore, store)))),
-        Layer.provide(ProviderVerdict.unrecorded),
+        // A job's refund from its record in history, once its requester has written it.
+        Layer.provide(
+          ProviderVerdict.recorded.pipe(Layer.provide(Layer.succeed(History, history))),
+        ),
       ),
     );
     return Layer.succeed(

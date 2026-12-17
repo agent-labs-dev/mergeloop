@@ -24,7 +24,7 @@ import {
 } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, Settings, Workspaces } from "@mergeloop/workspace";
+import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -150,6 +150,10 @@ const around = (w: World = {}) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
+    // No job of these has a record of its calls: each counts as one that ran.
+    Layer.succeed(History, {
+      calls: () => Effect.succeed(Option.none()),
+    } as unknown as History["Service"]),
     Layer.succeed(InstanceDefaults, RUST_DEFAULTS),
     FetchHttpClient.layer,
   );

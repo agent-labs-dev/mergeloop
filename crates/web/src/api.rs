@@ -32,6 +32,13 @@ pub struct LaneView {
     pub entries: Vec<EntryView>,
     /// The draft PR that tests the active PRs together.
     pub batch: Option<u32>,
+    /// Why the repo's queue cannot be shown, or keeps failing, where the TypeScript API says so:
+    /// on its lanes, or on an entry of its own with no trunk and no PRs, whose contents are then
+    /// unknown, never an empty queue. This server reads every lane from one database, and never
+    /// sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
@@ -912,6 +919,7 @@ pub(crate) async fn lanes(
             trunk: key.trunk,
             batch: lane.batch_pr.map(|n| n as u32),
             entries,
+            unavailable: None,
         });
     }
     Ok(Json(views))

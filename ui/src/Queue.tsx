@@ -93,6 +93,9 @@ export function Queue({ workspace }: { workspace: number }) {
   }
 
   const lane = current ?? lanes.data[0];
+  // A repo whose queue could not be read, or keeps failing, says why. One with no trunk has no
+  // lane to show: its PRs are unknown, never an empty lane.
+  const unknown = lane.unavailable !== undefined && lane.trunk === "";
   const queued = lane.entries;
   const ejected = lastEjected(exits.data ?? [], lane);
   // The queue lists the active PRs first, so the batch is the head of the lane.
@@ -118,9 +121,12 @@ export function Queue({ workspace }: { workspace: number }) {
           >
             <span className="truncate" title={l.repo}>
               {l.repo.split("/")[1]}
-              <span className="text-faint"> → {l.trunk}</span>
+              <span className="text-faint"> → {l.trunk === "" ? "unavailable" : l.trunk}</span>
             </span>
             <span className="flex items-center gap-1.5 text-xs text-faint tabular-nums">
+              {l.unavailable !== undefined && (
+                <span className="size-1.5 rounded-full bg-bad" title={l.unavailable} />
+              )}
               {l.entries.some((e) => e.state === "held") && (
                 <span className="size-1.5 rounded-full bg-warn" title="A PR is held" />
               )}
@@ -132,65 +138,76 @@ export function Queue({ workspace }: { workspace: number }) {
       <div className="min-h-0 flex-1 overflow-y-auto bg-surface">
         <div className="sticky top-0 border-b border-line bg-surface px-4 py-3">
           <p className="font-medium">{lane.repo}</p>
-          <p className="text-xs text-muted">Into {lane.trunk}</p>
-        </div>
-        <ListHead title="Merge lane" note="one at a time" count={batched.length + inLine.length} />
-        <ol>
-          {lane.batch !== null && (
-            <li className="border-b border-line-soft">
-              <p className="flex items-center gap-2 bg-sunken px-4 py-2 text-xs text-muted">
-                <span className="font-medium text-fg-2">Batch</span>
-                testing {batched.length} PRs together in
-                <a
-                  href={`https://github.com/${lane.repo}/pull/${lane.batch}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="tabular-nums text-fg-2 underline decoration-line-strong underline-offset-2 hover:text-fg hover:decoration-fg"
-                >
-                  #{lane.batch}
-                </a>
-              </p>
-              <ol className="shadow-[inset_2px_0_0_0_var(--color-blue-400)]">
-                {batched.map((e) => (
-                  <li key={e.number}>
-                    <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={place(e)} />
-                  </li>
-                ))}
-              </ol>
-            </li>
+          {lane.trunk !== "" && <p className="text-xs text-muted">Into {lane.trunk}</p>}
+          {lane.unavailable !== undefined && (
+            <p className="mt-1 text-xs text-bad">Unavailable: {lane.unavailable}</p>
           )}
-          {inLine.map((e) => (
-            <li key={e.number}>
-              <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={place(e)} />
-            </li>
-          ))}
-        </ol>
-        {lane.batch === null && inLine.length === 0 && <Empty>No PRs in the lane</Empty>}
-        <Rows
-          title="Getting ready"
-          note="each on its own, then the line"
-          items={reviewing}
-          empty="No PRs getting ready"
-        >
-          {(e) => <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={null} track />}
-        </Rows>
-        <Rows title="Held" note="until GitHub would merge it" items={held} empty="No PRs held">
-          {(e) => <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={null} />}
-        </Rows>
-        <Rows
-          title="Ejected"
-          note="label it again on GitHub to retry"
-          items={ejected}
-          empty={
-            exits.isError
-              ? "Could not load the ejected PRs."
-              : exits.data
-                ? `No PRs ejected in the last ${EJECTED_DAYS} days`
-                : "Loading…"
-          }
-        >
-          {(x) => <EjectedRow exit={x} />}
-        </Rows>
+        </div>
+        {!unknown && (
+          <>
+            <ListHead
+              title="Merge lane"
+              note="one at a time"
+              count={batched.length + inLine.length}
+            />
+            <ol>
+              {lane.batch !== null && (
+                <li className="border-b border-line-soft">
+                  <p className="flex items-center gap-2 bg-sunken px-4 py-2 text-xs text-muted">
+                    <span className="font-medium text-fg-2">Batch</span>
+                    testing {batched.length} PRs together in
+                    <a
+                      href={`https://github.com/${lane.repo}/pull/${lane.batch}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="tabular-nums text-fg-2 underline decoration-line-strong underline-offset-2 hover:text-fg hover:decoration-fg"
+                    >
+                      #{lane.batch}
+                    </a>
+                  </p>
+                  <ol className="shadow-[inset_2px_0_0_0_var(--color-blue-400)]">
+                    {batched.map((e) => (
+                      <li key={e.number}>
+                        <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={place(e)} />
+                      </li>
+                    ))}
+                  </ol>
+                </li>
+              )}
+              {inLine.map((e) => (
+                <li key={e.number}>
+                  <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={place(e)} />
+                </li>
+              ))}
+            </ol>
+            {lane.batch === null && inLine.length === 0 && <Empty>No PRs in the lane</Empty>}
+            <Rows
+              title="Getting ready"
+              note="each on its own, then the line"
+              items={reviewing}
+              empty="No PRs getting ready"
+            >
+              {(e) => <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={null} track />}
+            </Rows>
+            <Rows title="Held" note="until GitHub would merge it" items={held} empty="No PRs held">
+              {(e) => <Row repo={lane.repo} trunk={lane.trunk} entry={e} place={null} />}
+            </Rows>
+            <Rows
+              title="Ejected"
+              note="label it again on GitHub to retry"
+              items={ejected}
+              empty={
+                exits.isError
+                  ? "Could not load the ejected PRs."
+                  : exits.data
+                    ? `No PRs ejected in the last ${EJECTED_DAYS} days`
+                    : "Loading…"
+              }
+            >
+              {(x) => <EjectedRow exit={x} />}
+            </Rows>
+          </>
+        )}
       </div>
     </div>
   );

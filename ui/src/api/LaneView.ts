@@ -5,4 +5,11 @@ export type LaneView = { repo: string, trunk: string, entries: Array<EntryView>,
 /**
  * The draft PR that tests the active PRs together.
  */
-batch: number | null, };
+batch: number | null, 
+/**
+ * Why the repo's queue cannot be shown, or keeps failing, where the TypeScript API says so:
+ * on its lanes, or on an entry of its own with no trunk and no PRs, whose contents are then
+ * unknown, never an empty queue. This server reads every lane from one database, and never
+ * sets it.
+ */
+unavailable?: string, };

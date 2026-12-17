@@ -593,7 +593,7 @@ export class QueueGroup extends group(
       name: "list_queue",
       effect: "reads",
       description:
-        "The queues, one per repo and branch PRs merge into, each in the order it takes them, with each PR's `stage` (`rebase`, `checks`, `review` or `lane`), what the queue is doing with its active PR as `step` (`rebasing`, `checks`, `fixing` or `merging`), and the `fixes` it has used of its `fix_budget`. A stack's `number` is its top PR and `stack_id` GitHub's id of the stack, which is no PR; it lists its PRs, bottom to top, in `stack`, each with its title, author, diff and checks; `hold.layer` is the one that holds it. Without a `repo`, those of the workspace's repos you can read: that needs a MergeLoop sign-in.",
+        "The queues, one per repo and branch PRs merge into, each in the order it takes them, with each PR's `stage` (`rebase`, `checks`, `review` or `lane`), what the queue is doing with its active PR as `step` (`rebasing`, `checks`, `fixing` or `merging`), and the `fixes` it has used of its `fix_budget`. A stack's `number` is its top PR and `stack_id` GitHub's id of the stack, which is no PR; it lists its PRs, bottom to top, in `stack`, each with its title, author, diff and checks; `hold.layer` is the one that holds it. Without a `repo`, those of the workspace's repos you can read: that needs a MergeLoop sign-in. A repo whose queue could not be read, or keeps failing, says why in `unavailable`; one with no `trunk` has no lane to show, and its PRs are unknown, not none.",
       args: { repo: "Only this repo's queues, as `owner/name`." },
     },
   ),

@@ -165,14 +165,65 @@ export type AnswerParams = {
   readonly sent_back: boolean;
 };
 
+/**
+ * What a request's parameters may hold, as one rule: every text within its bound in bytes of UTF-8,
+ * with no NUL and no lone surrogate; every list within its bound, nested ones included. A field's
+ * own bound where it has one; else a text's is `TEXT_MAX`, what the job's result reader holds every
+ * string to, and a list's `LIST_MAX`, the longest a finding's code may be. The lists of a finding
+ * are held to what that reader holds them to.
+ */
+export const TEXT_MAX = 16 * 1024;
+/** The longest requester's tag and id, in bytes of UTF-8. */
+export const TAG_MAX = 256;
+export const LIST_MAX = 200;
 /** The most failed checks a fix is told of, the longest name of one, and the most of its details. */
 export const FAILURES_MAX = 32;
 export const CHECK_NAME_MAX = 256;
 export const DETAILS_MAX = 32 * 1024;
 /** The most findings a review is told were answered, or went back, on earlier heads. */
 export const EARLIER_MAX = 100;
-/** The longest reply, answer note, or question a request carries from GitHub. */
-export const SAID_MAX = 16 * 1024;
+/** The longest name a finding's answer is signed with. */
+export const BY_MAX = 256;
+/** The most places, related places, checks and evidence files a finding names, and votes it has. */
+export const PLACES_MAX = 20;
+export const VOTES_MAX = 9;
+
+/** Each list's bound by its key, wherever it is. */
+const LISTS: Readonly<Record<string, number>> = {
+  failures: FAILURES_MAX,
+  answered: EARLIER_MAX,
+  sent_back: EARLIER_MAX,
+  also_at: PLACES_MAX,
+  related: PLACES_MAX,
+  checked: PLACES_MAX,
+  files: PLACES_MAX,
+  votes: VOTES_MAX,
+};
+/** Each text's bound by its key, wherever it is. */
+const TEXTS: Readonly<Record<string, number>> = {
+  name: CHECK_NAME_MAX,
+  details: DETAILS_MAX,
+  by: BY_MAX,
+};
+
+/** Why `u`, under `key`, breaks the parameters' rule, if it does: the key it breaks it at. */
+const heldTo = (u: unknown, key: string): string | undefined => {
+  if (typeof u === "string") return isText(u, TEXTS[key] ?? TEXT_MAX, true) ? undefined : key;
+  if (Array.isArray(u)) {
+    if (u.length > (LISTS[key] ?? LIST_MAX)) return key;
+    for (const x of u) {
+      const bad = heldTo(x, key);
+      if (bad !== undefined) return bad;
+    }
+    return undefined;
+  }
+  if (isObject(u))
+    for (const [k, v] of Object.entries(u)) {
+      const bad = heldTo(v, k);
+      if (bad !== undefined) return bad;
+    }
+  return undefined;
+};
 
 const PARAMS: Readonly<Record<"fix" | "review" | "answer", ReadonlyArray<string>>> = {
   fix: ["failures"],
@@ -181,30 +232,43 @@ const PARAMS: Readonly<Record<"fix" | "review" | "answer", ReadonlyArray<string>
 };
 const SPEC_TASK = { fix: "fix_checks", review: "review", answer: "question" } as const;
 const decodeTask = Schema.decodeUnknownExit(SpecTask, { onExcessProperty: "error" });
+const encodeTask = Schema.encodeUnknownSync(SpecTask);
+/** A finding's `settled`, when it says one: the protocol's own, which it reads leniently. */
+const SETTLED: ReadonlyArray<unknown> = [null, "fixed", "wrong", "intended"];
+
+/** The findings among task `task`'s parameters. */
+const findingsOf = (task: "review" | "answer", p: Record<string, unknown>) =>
+  task === "answer"
+    ? [p.finding]
+    : [
+        ...(p.answered as Array<{ finding: unknown }>),
+        ...(p.sent_back as Array<{ finding: unknown }>),
+      ].map((e) => e.finding);
+
+/**
+ * The most task parameters may take, in bytes of UTF-8, as the job's spec carries them: decoded and
+ * encoded again, every default filled in.
+ */
+export const PARAMS_MAX_BYTES = 512 * 1024;
 
 /** Why `p` is not task `task`'s parameters, if it is not. */
 const paramsInvalid = (task: "fix" | "review" | "answer", p: unknown): string | undefined => {
   if (!isObject(p) || !exactly(p, PARAMS[task])) return "params";
-  if (Exit.isFailure(decodeTask({ type: SPEC_TASK[task], ...p }))) return "params";
-  const long = (u: unknown, max: number) => typeof u === "string" && u.length > max;
-  if (task === "fix") {
-    const f = p.failures as ReadonlyArray<Failure>;
-    if (f.length > FAILURES_MAX) return "params.failures";
-    if (f.some((x) => long(x.name, CHECK_NAME_MAX) || long(x.details, DETAILS_MAX)))
-      return "params.failures";
-  }
+  const bad = heldTo(p, "params");
+  if (bad !== undefined) return `params.${bad}`;
+  const decoded = decodeTask({ type: SPEC_TASK[task], ...p });
+  if (Exit.isFailure(decoded)) return "params";
+  if (bytesOf(JSON.stringify(encodeTask(decoded.value))) > PARAMS_MAX_BYTES) return "params.size";
   if (task === "review") {
-    const answered = p.answered as ReadonlyArray<{ answer: { note?: unknown } }>;
-    const back = p.sent_back as ReadonlyArray<{ reply?: unknown }>;
-    if (answered.length > EARLIER_MAX || back.length > EARLIER_MAX) return "params.earlier";
-    if (
-      answered.some((a) => long(a.answer.note, SAID_MAX)) ||
-      back.some((b) => long(b.reply, SAID_MAX))
-    )
-      return "params.earlier";
+    if (!(p.since === null || isCommit(p.since))) return "params.since";
+    if (!(p.reviewed === null || isCommit(p.reviewed))) return "params.reviewed";
     if (!Number.isSafeInteger(p.max_turns)) return "params";
   }
-  if (task === "answer" && long(p.question, SAID_MAX)) return "params.question";
+  // Read leniently by the protocol, so held here: a value it would drop is not what was asked.
+  if (task !== "fix")
+    for (const f of findingsOf(task, p))
+      if (isObject(f) && Object.hasOwn(f, "settled") && !SETTLED.includes(f.settled))
+        return "params.settled";
   return undefined;
 };
 
@@ -221,11 +285,11 @@ export type Request =
 export type Task = Request["task"];
 
 /**
- * The most a request's text may hold, in UTF-16 code units: what is stored, settings and a review's
- * earlier findings and all. At three bytes a unit, it stays within the 2 MB a SQLite row holds,
- * with the rest of the record.
+ * The most a request's JSON text may hold, in bytes of UTF-8: what is stored, settings and a
+ * review's earlier findings and all. With the PR's text, it keeps the record's row, and the
+ * spec's, well within the object's row limit (`spec.ts`, `ROW_MAX`).
  */
-export const REQUEST_MAX_CHARS = 512 * 1024;
+export const REQUEST_MAX_BYTES = 384 * 1024;
 /** The deepest a request's JSON may nest, its settings included. */
 export const REQUEST_MAX_DEPTH = 32;
 
@@ -252,7 +316,6 @@ const isObject = (u: unknown): u is Record<string, unknown> =>
 const exactly = (u: Record<string, unknown>, keys: ReadonlyArray<string>) =>
   Object.keys(u).length === keys.length && keys.every((k) => Object.hasOwn(u, k));
 const isInt = (u: unknown): u is number => Number.isSafeInteger(u);
-const isString = (u: unknown): u is string => typeof u === "string";
 const ASKED = [
   "requesterTag",
   "installationId",
@@ -274,7 +337,7 @@ const ASKED = [
 /**
  * `u` as a request, if it is one, exactly. It is written as JSON once, here; a value that cannot
  * be, as a cycle, a big integer or a getter that throws, is refused, as is a text past
- * `REQUEST_MAX_CHARS` or nesting past `REQUEST_MAX_DEPTH`. From then on the request is that text,
+ * `REQUEST_MAX_BYTES` or nesting past `REQUEST_MAX_DEPTH`. From then on the request is that text,
  * read back: what the code holds, stores and digests is what JSON says, never the caller's object.
  * It must have the fields of its task and no others, each of its type, every number a whole one
  * but the settings'. Else why not.
@@ -292,7 +355,7 @@ export const decodeRequest = (
     return invalid("not JSON");
   }
   if (text === undefined) return invalid("not JSON");
-  if (text.length > REQUEST_MAX_CHARS) return invalid("too large");
+  if (bytesOf(text) > REQUEST_MAX_BYTES) return invalid("too large");
   if (depthOf(text) > REQUEST_MAX_DEPTH) return invalid("too deep");
   return shaped(JSON.parse(text) as unknown);
 };
@@ -326,7 +389,8 @@ const shaped = (
     return invalid("task");
   const withParams = task !== "rebase";
   if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
-  if (!isString(u.requesterTag) || !isString(u.requesterId)) return invalid("a text field");
+  if (!isText(u.requesterTag, TAG_MAX) || !isText(u.requesterId, TAG_MAX))
+    return invalid("a text field");
   if (!isCommit(u.expectedHead)) return invalid("expectedHead");
   if (!isInt(u.installationId) || !isInt(u.repoId) || !isInt(u.prNumber))
     return invalid("a number field");

@@ -59,8 +59,8 @@ const requestOf = (task: J.Task, rand: () => number): J.Request =>
             params: {
               answered: [],
               sent_back: [],
-              since: rand() < 0.5 ? null : "since0",
-              reviewed: rand() < 0.5 ? null : "reviewed0",
+              since: rand() < 0.5 ? null : "5".repeat(40),
+              reviewed: rand() < 0.5 ? null : "6".repeat(40),
               depth: pick(rand, ["quick", "standard", "deep"] as const),
               max_turns: 100,
             },
@@ -310,8 +310,8 @@ describe("what a job is asked", () => {
       }));
       return { ...base, params: { failures } };
     };
-    const at = withDetails(J.REQUEST_MAX_CHARS);
-    expect(JSON.stringify(at).length).toBe(J.REQUEST_MAX_CHARS);
+    const at = withDetails(J.REQUEST_MAX_BYTES);
+    expect(JSON.stringify(at).length).toBe(J.REQUEST_MAX_BYTES);
     expect(J.decodeRequest(at)._tag).toBe("Request");
     const failures = [...at.params.failures];
     failures[0] = { name: "t", details: `${failures[0]?.details.slice(1)}xx` };
@@ -397,7 +397,7 @@ describe("what a job is asked", () => {
           ["a lone surrogate", () => "\ud800x"],
           ["an object with no prototype", () => Object.assign(Object.create(null), { a: 1 })],
           ["a class instance", () => new Settings()],
-          ["a text past the size bound", () => "x".repeat(J.REQUEST_MAX_CHARS)],
+          ["a text past the size bound", () => "x".repeat(J.REQUEST_MAX_BYTES)],
         ];
         let stored = 0;
         let refused = 0;

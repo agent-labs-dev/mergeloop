@@ -148,12 +148,13 @@ export const make = (deps: Deps) => {
     });
 
   /**
-   * A rebase of the PR onto the trunk's head. One already on it the runner's Publisher finds
-   * clean, and publishes as it is.
+   * A rebase of the PR onto the trunk's head as the job starts. One already on it the runner's
+   * Publisher finds clean, and publishes as it is.
    */
   const rebase = (job: SandboxJob, variant: Variant) =>
     Effect.gen(function* () {
-      yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job)));
+      const onto = yield* deps.github.branchSha(repo, job.trunk);
+      yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job), onto));
       return undefined;
     });
 
@@ -264,7 +265,8 @@ export const make = (deps: Deps) => {
             [{ kind: "merging-base", message: next.why }],
             `${key}:again`,
           );
-          yield* ask(rebaseRequest(place, job, next.variant, true));
+          // The same rebase, onto the same head, as a merge.
+          yield* ask(rebaseRequest(place, job, next.variant, true, d.request.trunkSha));
           break;
         case "retitle": {
           const result = !validTitle(next.title)

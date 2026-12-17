@@ -55,7 +55,7 @@ const world = (
           strict: false,
           mergeMethods: ["squash", "merge", "rebase"],
         } as never),
-      branchSha: () => Effect.sync(() => branch),
+      branchSha: (_, name) => Effect.sync(() => (name === "main" ? TRUNK_SHA : branch)),
       commitTree: (_, sha) => Effect.succeed(`tree-of-${sha}`),
     },
     gitData: {

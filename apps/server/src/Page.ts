@@ -31,6 +31,7 @@
 import { prefixes, serverOwns } from "@mergeloop/handlers";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as HttpMethod from "effect/http/HttpMethod";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
@@ -191,12 +192,22 @@ export const page = (site: SiteService, asked: Asked) =>
     return html(filled(body.value, site.publicUrl), inSection(path) ? 404 : 200);
   });
 
-/** The route that takes every path no other route does: after them all, as the router ranks it. */
+/**
+ * The route that takes every path no other route does: after them all, as the router ranks it.
+ * Under every method but HEAD, which the router answers with a GET route when none is HEAD's own:
+ * so a HEAD finds a route's GET before it finds this, and reaches this as the GET it stands for.
+ */
 export const PageRoute = Layer.unwrap(
   Effect.gen(function* () {
     const site = yield* Site;
-    return HttpRouter.add("*", "/*", (request) =>
-      page(site, { method: request.method, target: request.url, headers: request.headers }),
+    return HttpRouter.addAll(
+      [...HttpMethod.all]
+        .filter((method) => method !== "HEAD")
+        .map((method) =>
+          HttpRouter.route(method, "/*", (request) =>
+            page(site, { method: request.method, target: request.url, headers: request.headers }),
+          ),
+        ),
     );
   }),
 );

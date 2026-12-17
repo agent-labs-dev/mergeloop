@@ -47,11 +47,36 @@ describe("every git it runs", () => {
       expect(await Git.text(repo, ["config", "--get", key]), key).toBe(value);
   });
 
-  it("allows the file transport only in the bundle's import", async () => {
-    expect(await Git.text(repo, ["config", "--get", "protocol.file.allow"], { file: "user" })).toBe(
-      "user",
+  it("gives index-pack the severities fetch.fsck sets, for a bundle's import to run it with", () => {
+    expect(Git.FSCK).toBe("badFilemode=error");
+  });
+
+  it("refuses, on a fetch over git's transport, a tree of a bad file mode: a warning by git's default", async () => {
+    // A repository holding a tree whose entry has mode 100664, which git never writes.
+    const source = join(s.dir, "source.git");
+    plain(s.dir, ["init", "-q", "--bare", source]);
+    const blob = plain(source, ["hash-object", "-w", "--stdin"], "payload");
+    const tree = plain(
+      source,
+      ["hash-object", "--literally", "-w", "-t", "tree", "--stdin"],
+      Buffer.concat([Buffer.from("100664 file\0"), Buffer.from(blob, "hex")]),
     );
-    expect(Git.IMPORT).toBe("user");
+    plain(source, [
+      "update-ref",
+      "refs/heads/bad",
+      plain(source, ["commit-tree", tree, "-m", "m"]),
+    ]);
+    // The file transport, allowed here alone, stands in for GitHub's: both fetch through upload-pack.
+    const fetched = Git.run(repo, [
+      "-c",
+      "protocol.file.allow=user",
+      "fetch",
+      "-q",
+      "--no-tags",
+      `file://${source}`,
+      "refs/heads/bad",
+    ]);
+    await expect(fetched).rejects.toThrow(/badFilemode/);
   });
 
   it("has an environment of PATH, HOME, no system or global config and no prompt, nothing else", () => {
@@ -115,7 +140,7 @@ describe("every git it runs", () => {
     expect(existsSync(ran)).toBe(false);
   });
 
-  it("refuses the file and ext transports in any fetch but the import", async () => {
+  it("refuses the file and ext transports", async () => {
     const other = join(s.dir, "other");
     plain(s.dir, ["init", "-q", other]);
     plain(other, ["commit", "-q", "--allow-empty", "-m", "m"]);
@@ -123,7 +148,6 @@ describe("every git it runs", () => {
     await expect(file).rejects.toThrow(/transport 'file' not allowed/);
     const ext = Git.run(repo, ["fetch", "-q", "ext::sh -c true", "HEAD"]);
     await expect(ext).rejects.toThrow(/transport 'ext' not allowed/);
-    await Git.run(repo, ["fetch", "-q", "--no-tags", `file://${other}`, "HEAD"], { file: "user" });
   });
 });
 

@@ -6,9 +6,10 @@
 //   global configuration (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), no prompt;
 // - before its arguments, an explicit `--git-dir` (git never looks for a repository) and the
 //   settings in `SETTINGS`: no hook, no fsmonitor, no `ext::` or `file://` transport, no submodule
-//   recursion, no credential helper, and every object it takes checked by fsck;
-// - the one fetch that imports a bundle (`IMPORT`) allows the file transport, as it must; every
-//   other git refuses it;
+//   recursion, no credential helper, and every object a fetch takes checked by fsck, at the
+//   severities `fetch.fsck.*` sets. Git applies those on a fetch over its own transport. Git 2.47
+//   does not apply them to a fetch from a bundle, so a bundle is never fetched: its import runs
+//   `index-pack` with them itself (`bundle.ts`, `FSCK`);
 // - a repository is bare, made with no template, and its own config is written here, read-only.
 //
 // Every git runs in a process group of its own, with a budget (`Budget`, from `@mergeloop/job`) of
@@ -29,7 +30,13 @@ export const SETTINGS: ReadonlyArray<readonly [string, string]> = [
   ["transfer.fsckObjects", "true"],
   ["fetch.fsckObjects", "true"],
   ["fetch.fsck.badFilemode", "error"],
+  ["protocol.file.allow", "never"],
 ];
+
+/** The severities `fetch.fsck.*` sets, as `index-pack --strict=` takes them. */
+export const FSCK = SETTINGS.filter(([k]) => k.startsWith("fetch.fsck."))
+  .map(([k, v]) => `${k.slice("fetch.fsck.".length)}=${v}`)
+  .join(",");
 
 /** What every git's environment holds besides `PATH` and `HOME`. */
 export const ENV: Readonly<Record<string, string>> = {
@@ -37,10 +44,6 @@ export const ENV: Readonly<Record<string, string>> = {
   GIT_CONFIG_GLOBAL: "/dev/null",
   GIT_TERMINAL_PROMPT: "0",
 };
-
-/** The file transport: refused, but for the one fetch that imports a bundle. */
-export type FileTransport = "never" | "user";
-export const IMPORT: FileTransport = "user";
 
 /** The longest a git may take, and the most it may print, unless its call says otherwise. */
 export const TIMEOUT_MS = 10 * 60_000;
@@ -56,7 +59,6 @@ export interface Repo {
 export interface Call {
   /** What git reads on stdin: nothing, unless given. */
   readonly input?: string | Uint8Array;
-  readonly file?: FileTransport;
   readonly ms?: number;
   readonly bytes?: number;
   /** Its exit status is an answer the caller reads, not a failure. */
@@ -84,11 +86,9 @@ export class GitFailed extends Error {
 }
 
 /** The arguments every git is given before the call's own. */
-export const argv = (repo: Repo, args: ReadonlyArray<string>, file: FileTransport = "never") => [
+export const argv = (repo: Repo, args: ReadonlyArray<string>) => [
   `--git-dir=${repo.gitDir}`,
   ...SETTINGS.flatMap(([k, v]) => ["-c", `${k}=${v}`]),
-  "-c",
-  `protocol.file.allow=${file}`,
   ...args,
 ];
 
@@ -114,7 +114,7 @@ const spawn = async (
   const err = Child.held(STDERR_KEPT);
   const ended = await Child.run({
     file: "git",
-    args: argv(repo, args, call.file),
+    args: argv(repo, args),
     // Not the repository: git finds it by `--git-dir` alone.
     cwd: "/",
     env: env(),

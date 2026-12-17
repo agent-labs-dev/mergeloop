@@ -86,6 +86,18 @@ export interface Fault {
 /** Every service a test of the queue may use. */
 export type Env = Layer.Success<Run["layer"]>;
 
+/**
+ * What runs a run's jobs, in place of the scripted sandbox's start and its results' delivery: for
+ * a suite that runs the loop's tests through another sandbox over the same script (the
+ * requester's adapter over a fake runner). Unset, the script runs them itself.
+ */
+export interface Jobs {
+  readonly sandbox: (run: Run) => Sandbox["Service"];
+  /** Hands the queue each result due by now, as `Run.results` hands the script's. */
+  readonly results: (run: Run, queue: Queue["Service"]) => Effect.Effect<void, never, Env>;
+}
+export const jobsThrough: { current: Jobs | undefined } = { current: undefined };
+
 /** What a tick did: Rust's `Ran`, or `cut` for a tick a restart cut short. */
 export type Ran = "job" | "idle" | "cut";
 
@@ -263,11 +275,21 @@ export class Run {
             Effect.map(QueueStore, (q) => QueueStore.of({ ...q, ...patch(q) })),
           ).pipe(Layer.provide(QueueStore.layer));
     const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
+    const through = jobsThrough.current?.sandbox(this);
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({
         start: (job) =>
-          this.intercept("sandbox.start", ["sandbox", job.number, job.id], this.rebase.start(job)),
+          this.intercept(
+            "sandbox.start",
+            ["sandbox", job.number, job.id],
+            through === undefined ? this.rebase.start(job) : through.start(job),
+          ),
+        // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
+        cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
+          ? {}
+          : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),
       }),
     );
     const status = Layer.succeed(
@@ -698,6 +720,8 @@ export class Run {
         const effect = change(self.gh.state);
         if (Effect.isEffect(effect)) yield* Effect.orDie(effect);
       }
+      const through = jobsThrough.current;
+      if (through !== undefined) return yield* through.results(self, queue);
       // A callback the object was evicted in is delivered again, as the sandbox retries it.
       for (const c of self.rebase.completions.filter((c) => c.at <= now)) {
         yield* self.entry(queue.jobFinished(c.id, c.result));

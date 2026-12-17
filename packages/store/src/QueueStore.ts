@@ -211,6 +211,11 @@ export class QueueStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     readonly job: (id: string) => Effect.Effect<Option.Option<JobRecord>, StoreError>;
+    /**
+     * Moves the deadline of job `id` to `deadline`, if later and the job has not finished: whether
+     * it moved.
+     */
+    readonly extendJob: (id: string, deadline: number) => Effect.Effect<boolean, StoreError>;
     /** Deletes the jobs that finished before `before`: how many. */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
 
@@ -441,6 +446,14 @@ export class QueueStore extends Context.Service<
             ),
             wrap("read job"),
           ),
+        extendJob: (id, deadline) =>
+          Effect.gen(function* () {
+            yield* naturals({ deadline });
+            const rows = yield* sql<{ id: string }>`UPDATE jobs SET deadline = ${deadline}
+              WHERE id = ${id} AND finished_at IS NULL AND deadline < ${deadline}
+              RETURNING id`;
+            return rows.length === 1;
+          }).pipe(wrap("extend job")),
         pruneJobs: (before) =>
           sql<{ id: string }>`DELETE FROM jobs WHERE finished_at < ${before} RETURNING id`.pipe(
             Effect.map((rows) => rows.length),

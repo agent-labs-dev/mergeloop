@@ -30,6 +30,13 @@ export interface JobContext {
   readonly trunkSha: string;
   /** `RepoSettings`, encoded. */
   readonly settings: unknown;
+  /**
+   * The repo's merge method and the methods it allows, as the run read the repo: what a rebase
+   * job reads, with the trunk's rules, to know whether it may merge the trunk in instead
+   * (the Rust's `merge_method`).
+   */
+  readonly mergeMethod: string;
+  readonly mergeMethods: ReadonlyArray<string>;
   readonly number: PrNumber;
   readonly base: string;
   readonly stacked: boolean;
@@ -76,19 +83,49 @@ export class SandboxError extends Schema.TaggedError<SandboxError>()("SandboxErr
   reason: Schema.String,
 }) {}
 
+/**
+ * The sandbox has not yet said whether it takes the job: it may still, or may not. The same job is
+ * started again, by its id, at the lane's next poll, and its run goes on meanwhile: neither a
+ * failure of the job nor a start.
+ */
+export class SandboxNotYet extends Schema.TaggedError<SandboxNotYet>()("SandboxNotYet", {
+  reason: Schema.String,
+}) {}
+
 export class Sandbox extends Context.Service<
   Sandbox,
   {
     /**
      * Starts `job`, and returns once it runs, never once it is done: its result goes to
-     * `Queue.jobFinished` with `job.id`, once. Idempotent by `job.id`: a start replayed after an
+     * `Queue.jobFinished` with `job.id`, once. Or answers it at once, with its result, where the
+     * job needs no run of its own (a re-check's commit, a fix with no key for its agent): then
+     * nothing goes to `Queue.jobFinished`. Idempotent by `job.id`: a start replayed after an
      * eviction attaches to the job already running, or already done, and starts nothing.
      *
      * Fails with `SandboxError` when the job cannot start for now (the executor down or at
      * capacity, the platform not starting it, a timeout): the job runs again, as on any failure
      * outside the PR, until `JOB_ERRORS_FOR`. Fails with `NotPorted` (feature `sandbox`) where the
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
+     * Fails with `SandboxNotYet` while the sandbox has yet to say whether it takes the job: the
+     * same job is started again at the next poll, until its deadline.
      */
-    readonly start: (job: SandboxJob) => Effect.Effect<void, SandboxError | NotPorted>;
+    readonly start: (
+      job: SandboxJob,
+    ) => Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>;
+    /**
+     * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
+     * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a
+     * job is cancelled only for an ending that stands. Best effort, never failing: a job asked in
+     * vain runs to its end, and its result, which the run's ending already replaced, changes
+     * nothing. A job already done, or never started, is no matter.
+     */
+    readonly cancel: (id: string) => Effect.Effect<void>;
+    /**
+     * How long, from its record, a job may take to report as this sandbox runs it, in ms: the
+     * queue waits at least as long before it takes the job for lost. None: the queue's own
+     * `jobTimeout` bounds it. A sandbox that runs a job a second time (a merge, after a rebase
+     * that ran out of time) gives it more time by `Queue.jobExtended`.
+     */
+    readonly waitsMs?: number;
   }
 >()("@mergeloop/queue/Sandbox") {}

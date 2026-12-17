@@ -217,6 +217,7 @@ import {
   Sandbox,
   type SandboxError,
   type SandboxJob,
+  type SandboxNotYet,
   type Task,
 } from "./Sandbox.ts";
 import {
@@ -314,6 +315,8 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   reason: Schema.String,
   /** The model provider would not run the agent: Rust's `AgentUnavailable`. */
   agentUnavailable: Schema.NullOr(Schema.String),
+  /** A time-out's: the job's deadline the step found past. */
+  deadline: Schema.optionalKey(Schema.Number),
 }) {}
 
 /**
@@ -344,6 +347,7 @@ export type LoopError =
   | JobFailed
   | ForkRefused
   | SandboxError
+  | SandboxNotYet
   | BillingUnavailable
   | ReviewUnavailable;
 
@@ -391,6 +395,8 @@ export const describe = (e: LoopError): string => {
     case "ReviewUnavailable":
       return e.message;
     case "SandboxError":
+      return e.reason;
+    case "SandboxNotYet":
       return e.reason;
   }
 };
@@ -3035,11 +3041,11 @@ const retire = (
   trunk: string,
   run: JobRun,
   p: Pending,
-): Effect.Effect<StepResult, StoreError, RepoStore> =>
+): Effect.Effect<StepResult, StoreError, RepoStore | QueueStore> =>
   Effect.gen(function* () {
     const number = run.unit.number;
     if (run.waiting.kind === "sandbox") {
-      p.finishJob(run.waiting.id, {
+      yield* p.endJob(run.waiting.id, {
         kind: "error",
         reason: "its enqueue ended",
         agentUnavailable: null,
@@ -3120,6 +3126,7 @@ export const laneStep = (
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
             agentUnavailable: null,
+            deadline: record.deadline,
           });
         }
         if (w.started) {
@@ -3134,8 +3141,13 @@ export const laneStep = (
         // before its executor runs it: a job the queue ends before this is never counted. A step
         // that repeats tells it again by the same id.
         yield* counting((yield* Billing).jobStarted(isPrivate, w.id));
-        yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        const answered = yield* (yield* Sandbox).start(record.spec as SandboxJob);
         p.jobStarted(w.id);
+        // Answered at its start: its result, read by the next step, as any job's.
+        if (answered !== undefined) {
+          p.finishJob(w.id, answered, false);
+          return save(c, { waiting: { ...w, started: true } }, p.now);
+        }
         return save(c, { waiting: { ...w, started: true } }, record.deadline);
       }
       case "mergeAsk":
@@ -3424,7 +3436,9 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       }
       c.p.spendFork(now.number, Option.none(), 1);
     }
-    const timeout = ms((yield* QueueConfig).jobTimeout);
+    // Never less than the sandbox's own allowance for a job: one the queue gives up on first is
+    // cancelled while it still runs.
+    const timeout = Math.max(ms((yield* QueueConfig).jobTimeout), (yield* Sandbox).waitsMs ?? 0);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
       id,
@@ -3432,6 +3446,8 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       trunk: c.trunk,
       trunkSha: c.run.snap.trunkSha,
       settings: c.run.settings,
+      mergeMethod: c.run.snap.mergeMethod,
+      mergeMethods: c.run.snap.mergeMethods,
       number: now.number,
       base: now.base,
       stacked: now.stacked,
@@ -4165,7 +4181,7 @@ const finish = (
     }
     // A job the run still waits for ends with it, finished, so it is pruned with the rest.
     if (c.run.waiting.kind === "sandbox") {
-      p.finishJob(c.run.waiting.id, {
+      yield* p.endJob(c.run.waiting.id, {
         kind: "error",
         reason: `the job's run ended: ${outcome.kind}`,
         agentUnavailable: null,
@@ -4423,6 +4439,13 @@ export const laneFailed = (
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
+    // The sandbox has yet to say whether it takes the job: the same job, by the same id, is
+    // started again at the next poll, until its deadline. Nothing of the run ends, and nothing is
+    // asked to stop: a second job under a new id could run beside the first.
+    if (error._tag === "SandboxNotYet") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
     if (run.kind === "resume") {
       // Its merge is asked for no more: it is polled again, until GitHub answers at
       // `MERGE_PENDING_FOR` that it has not landed. Then the run goes, the failure counts toward
@@ -4453,7 +4476,9 @@ export const laneFailed = (
       return true;
     }
     if (run.waiting.kind === "sandbox") {
-      p.finishJob(run.waiting.id, {
+      if (error._tag === "JobFailed" && error.deadline !== undefined)
+        p.whileDue(run.waiting.id, error.deadline);
+      yield* p.endJob(run.waiting.id, {
         kind: "error",
         reason: describe(error),
         agentUnavailable: null,

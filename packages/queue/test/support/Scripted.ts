@@ -2,7 +2,13 @@
 // Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
 import type { Job } from "@mergeloop/core";
-import { type JobResult, NotPorted, SandboxError, type SandboxJob } from "@mergeloop/queue";
+import {
+  type JobResult,
+  NotPorted,
+  SandboxError,
+  type SandboxJob,
+  SandboxNotYet,
+} from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -48,10 +54,20 @@ export class Scripted {
    * as one at capacity, for now.
    */
   refuse: "notPorted" | "transient" | undefined = undefined;
+  /** How many starts of each job the sandbox answers that it has yet to take it. */
+  notYet = 0;
+  private readonly asked = new Map<string, number>();
   /** A test's own sandbox, in place of the script: Rust tests that implement `Sandbox`. */
   custom: ((job: SandboxJob, gh: Fake) => Scripting) | undefined;
+  /** The sandbox's own allowance for a job, as its seam gives it: none, the queue's bounds it. */
+  waitsMs: number | undefined;
+  /** Answers each job at its start, with what the script says, rather than later. */
+  atOnce = false;
   /** How many rebases a run makes before it is taken for a loop. */
   maxRebases = 5;
+
+  /** The ids asked to stop, in order, each time asked: the job's result still comes. */
+  readonly cancelled: Array<string> = [];
 
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
@@ -64,7 +80,9 @@ export class Scripted {
     this.rebases += 1;
   }
 
-  start(job: SandboxJob): Effect.Effect<void, SandboxError | NotPorted> {
+  start(
+    job: SandboxJob,
+  ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> {
     const self = this;
     return Effect.gen(function* () {
       if (self.refuse === "notPorted") {
@@ -76,14 +94,25 @@ export class Scripted {
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
-      if (self.started.includes(job.id)) return;
+      const asked = (self.asked.get(job.id) ?? 0) + 1;
+      self.asked.set(job.id, asked);
+      if (asked <= self.notYet) {
+        return yield* new SandboxNotYet({ reason: "the sandbox is still taking the job" });
+      }
+      if (self.started.includes(job.id)) return undefined;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      if (self.atOnce) return scripted.result;
       const after = Duration.toMillis(scripted.after ?? self.delay);
       self.completions.push({ id: job.id, at: now + after, result: scripted.result });
+      return undefined;
     });
+  }
+
+  cancel(id: string): Effect.Effect<void> {
+    return Effect.sync(() => void this.cancelled.push(id));
   }
 
   private run(job: SandboxJob): JobResult {

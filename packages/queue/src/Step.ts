@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import { limitUntil, metaNumber } from "./Meta.ts";
 import type { Op } from "./Outbox.ts";
 import type { Enqueues } from "./Run.ts";
+import { Sandbox } from "./Sandbox.ts";
 import { Analytics, type GateStep } from "./Seams.ts";
 
 type Logged =
@@ -42,7 +43,13 @@ type JobWrite =
       readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
     }
   | { readonly kind: "started"; readonly id: string }
-  | { readonly kind: "finish"; readonly id: string; readonly result: unknown };
+  /** `unwaited`: its run ended without it, which asks the sandbox to stop it once committed. */
+  | {
+      readonly kind: "finish";
+      readonly id: string;
+      readonly result: unknown;
+      readonly unwaited: boolean;
+    };
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
@@ -75,6 +82,7 @@ export class Pending {
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
+  private readonly due: Array<readonly [string, number]> = [];
   /** The review gate's rows, each of a PR's decision, made inside the step's transaction. */
   private writes: Array<{
     readonly pr: PrNumber;
@@ -180,6 +188,19 @@ export class Pending {
     );
   };
 
+  /**
+   * The job `id` ends with its run, with `result`: the sandbox is asked to stop it once committed,
+   * unless it has reported already.
+   */
+  readonly endJob = (id: string, result: unknown): Effect.Effect<void, StoreError, QueueStore> =>
+    Effect.map(this.job(id), (record) =>
+      this.finishJob(
+        id,
+        result,
+        Option.match(record, { onNone: () => true, onSome: (r) => Option.isNone(r.result) }),
+      ),
+    );
+
   /** The job `id` as the store has it: the step's own job writes are not read back. */
   readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
     Effect.flatMap(QueueStore, (q) => q.job(id));
@@ -243,6 +264,14 @@ export class Pending {
   deleteRun(trunk: string): void {
     this.runs.set(trunk, null);
   }
+  /**
+   * Commits nothing unless job `id` is still as the step found it, unreported and past `deadline`:
+   * a job given more time meanwhile (`Queue.jobExtended`), or that reported, has not timed out.
+   */
+  whileDue(id: string, deadline: number): void {
+    this.due.push([id, deadline]);
+  }
+
   /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
   consumeOnlyAt(key: string, value: number): void {
     this.consumeAt = Option.some([key, value]);
@@ -323,9 +352,13 @@ export class Pending {
   jobStarted(id: string): void {
     this.jobs.push({ kind: "started", id });
   }
-  /** The job `id` ends with `result`, which any later report of the job cannot replace. */
-  finishJob(id: string, result: unknown): void {
-    this.jobs.push({ kind: "finish", id, result });
+  /**
+   * The job `id` ends with `result`, which any later report of the job cannot replace. `unwaited`
+   * (the default): its run ended without it, and the sandbox is asked to stop it; else the
+   * sandbox answered it at its start.
+   */
+  finishJob(id: string, result: unknown, unwaited = true): void {
+    this.jobs.push({ kind: "finish", id, result, unwaited });
   }
   /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
   noteFailing(trunk: string, pr: PrNumber): void {
@@ -397,18 +430,32 @@ export class Pending {
 
   /**
    * Commits it all in one transaction, taking the wakeup the step ran for if it is still set for
-   * `consumed`, then tells analytics.
+   * `consumed`, then tells analytics, and asks the sandbox to stop each job a run ended without.
    */
   commit(
     consumed: Option.Option<readonly [string, number]>,
-  ): Effect.Effect<Option.Option<number>, StoreError, RepoStore | QueueStore | Analytics | GitHub> {
+  ): Effect.Effect<
+    Option.Option<number>,
+    StoreError,
+    RepoStore | QueueStore | Analytics | GitHub | Sandbox
+  > {
     const self = this;
     return Effect.gen(function* () {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
       const analytics = yield* Analytics;
-      yield* store.transaction(
+      /** The jobs this commit ended, which their runs ended without. */
+      let stopped: Array<string> = [];
+      const stood = yield* store.transaction(
         Effect.gen(function* () {
+          stopped = [];
+          // A time-out stands only while its job is as the step read it: one given more time
+          // since, or that has reported, is read again, and a result is taken before a deadline.
+          for (const [id, deadline] of self.due) {
+            const job = yield* q.job(id);
+            if (Option.exists(job, (r) => Option.isSome(r.result) || r.deadline !== deadline))
+              return false;
+          }
           const unchanged = yield* Option.match(self.consumeAt, {
             onNone: () => Effect.succeed(true),
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
@@ -432,7 +479,9 @@ export class Pending {
                 yield* q.jobStarted(j.id);
                 break;
               case "finish":
-                yield* q.finishJob(j.id, j.result, self.now);
+                // Asked to stop only if this commit ended it: one that reported first keeps its result.
+                if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)
+                  stopped.push(j.id);
                 break;
             }
           }
@@ -498,11 +547,19 @@ export class Pending {
           }
           if (Option.isSome(self.stickyBefore))
             yield* q.pruneStickyComments(self.stickyBefore.value);
+          return true;
         }),
       );
+      // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
+      if (!stood) return Option.none();
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);
+      }
+      // The jobs a run ended without, now the ending stands.
+      if (stopped.length > 0) {
+        const sandbox = yield* Sandbox;
+        for (const id of stopped) yield* sandbox.cancel(id);
       }
       // The review gate's writes on GitHub: only now, after what they show has committed, and
       // none of a PR the step refused, or ended: ejected, let go or merged.

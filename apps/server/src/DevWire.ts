@@ -16,7 +16,7 @@ import {
   GitHubNotFound,
   GitHubRateLimited,
 } from "@mergeloop/github";
-import { NotPorted, SandboxError } from "@mergeloop/queue";
+import { NotPorted, SandboxError, SandboxNotYet } from "@mergeloop/queue";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -27,6 +27,7 @@ const ERRORS = {
   GitHubRateLimited,
   NotPorted,
   SandboxError,
+  SandboxNotYet,
 } as const;
 type ErrorTag = keyof typeof ERRORS;
 

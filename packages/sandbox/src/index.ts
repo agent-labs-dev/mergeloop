@@ -4,6 +4,7 @@ export * as JobRunnerRows from "./JobRunnerRows.ts";
 export * as JobSlots from "./JobSlots.ts";
 export * as Job from "./job.ts";
 export * as Mailbox from "./mailbox.ts";
+export * as MailboxHttp from "./mailboxHttp.ts";
 export * as PublisherSpec from "./publisherSpec.ts";
 export * as RunnerObject from "./RunnerObject.ts";
 export * as Runner from "./runner.ts";

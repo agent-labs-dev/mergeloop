@@ -20,8 +20,10 @@
 //   came, and the request that follows it passes the gate again, as any other.
 // - What an external row's upstream answers is read within the job's budget of response bytes: a
 //   pool for the job, filled a lease at a time from the runner and spent byte by byte, whatever the
-//   response. Responses short of bytes at once wait on the one lease being asked for. Past the
-//   budget, the body is cut. An eviction loses at most one lease's unspent bytes.
+//   response. Responses short of bytes at once wait on the one lease being asked for. A chunk is
+//   split at the bytes granted, which go out before the next lease is asked for. Past the budget,
+//   the body is cut. An eviction loses at most one lease's unspent bytes.
+// - The response goes back as upstream's bytes, not encoded again, with its declared length.
 import { type Budgets, RESPONSE_LEASE } from "./budgets.ts";
 import type * as Custody from "./custody.ts";
 import { type Decision, type Denial, decide, type Reason } from "./decide.ts";
@@ -56,6 +58,20 @@ export interface Deps {
   /** The bytes a lease of response bytes holds: `RESPONSE_LEASE`, but in a test. */
   readonly lease?: number;
 }
+
+// Two workerd options the DOM types lack. A Worker's `Response` encodes its body again per its
+// `content-encoding` unless `encodeBody` is "manual", and sends a stream's `content-length` only
+// when the stream says its length (`expectedLength`); without one it drops the header and sends the
+// body chunked. Node ignores both.
+interface WorkerdResponseInit {
+  readonly encodeBody: "manual";
+}
+
+/** A response's declared length, when it declares one. */
+const lengthOf = (headers: Headers): number | undefined => {
+  const value = headers.get("content-length");
+  return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : undefined;
+};
 
 /** Rows whose token goes to GitHub's API, as `Bearer`; every other row's is git's. */
 const BEARER = new Set(["P3"]);
@@ -102,22 +118,44 @@ export const sender = (deps: Deps) => {
       .finally(() => {
         refilling = undefined;
       }));
-  const spend = async (n: number) => {
-    while (pool < n)
+  /** Bytes of the pool to spend now, at most `n`, waiting on a lease when it is empty. */
+  const take = async (n: number) => {
+    while (pool === 0)
       if (!(await refill()))
         throw new Error("mergeloop gate: the job's budget of response bytes is spent");
-    pool -= n;
+    const got = Math.min(pool, n);
+    pool -= got;
+    return got;
   };
 
-  const metered = (body: ReadableStream<Uint8Array>) =>
-    body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        async transform(chunk, out) {
-          await spend(chunk.length);
-          out.enqueue(chunk);
-        },
-      }),
-    );
+  /**
+   * `body` read within the budget: each chunk split at the bytes the pool holds, the granted part
+   * delivered before the next lease is asked for. A stream pulls only with its queue empty, so a
+   * cut finds every granted byte already read.
+   */
+  const metered = (body: ReadableStream<Uint8Array>, length: number | undefined) => {
+    const reader = body.getReader();
+    let rest: Uint8Array = new Uint8Array(0);
+    const source = {
+      // workerd's own option, which a variable carries past the DOM type.
+      expectedLength: length,
+      async pull(out: ReadableStreamDefaultController<Uint8Array>) {
+        while (rest.length === 0) {
+          const next = await reader.read();
+          if (next.done) return out.close();
+          rest = next.value;
+        }
+        const n = await take(rest.length).catch(async (e: unknown) => {
+          await reader.cancel().catch(() => {});
+          throw e;
+        });
+        out.enqueue(rest.subarray(0, n));
+        rest = rest.subarray(n);
+      },
+      cancel: (reason: unknown) => reader.cancel(reason),
+    };
+    return new ReadableStream<Uint8Array>(source);
+  };
 
   const refuse = async (req: Request, denial: Denial, recorded = true): Promise<Response> => {
     await req.body?.cancel().catch(() => {});
@@ -170,10 +208,16 @@ export const sender = (deps: Deps) => {
       length: bodyless ? null : decision.length,
       redirect: "manual",
     });
-    return new Response(answer.body === null || !external ? answer.body : metered(answer.body), {
+    const init: ResponseInit & WorkerdResponseInit = {
       status: answer.status,
       statusText: answer.statusText,
       headers: answer.headers,
-    });
+      encodeBody: "manual",
+    };
+    const body =
+      answer.body === null || !external
+        ? answer.body
+        : metered(answer.body, lengthOf(answer.headers));
+    return new Response(body, init);
   };
 };

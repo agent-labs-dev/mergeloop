@@ -353,6 +353,21 @@ describe("the job's budgets", () => {
     await expect(res.text()).rejects.toThrow(/response bytes/);
   });
 
+  it("cancels upstream's body when it cuts it", async () => {
+    const h = harness(GH, { bytes: 0 });
+    let cancelled = false;
+    const body = () =>
+      new ReadableStream<Uint8Array>({
+        pull: (c) => c.enqueue(new Uint8Array(1)),
+        cancel: () => {
+          cancelled = true;
+        },
+      });
+    h.set({ answer: () => new Response(body()) });
+    await expect((await h.ask(GH, "GET", REFS)).text()).rejects.toThrow(/response bytes/);
+    expect(cancelled).toBe(true);
+  });
+
   it("spends response bytes from one pool for the job: 97 one-byte answers take one lease", async () => {
     const h = harness(props({ host: "registry.npmjs.org" }));
     h.set({ answer: () => new Response("x") });

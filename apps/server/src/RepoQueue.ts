@@ -44,7 +44,7 @@ import { publicUrlAtRuntime } from "./PublicUrl.ts";
 import {
   type AppNow,
   appGitHub,
-  billingOn,
+  billingSetup,
   doorEnv,
   queueEnv,
   readApp,
@@ -268,7 +268,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         const given = {
           github: fakes?.github ?? github.success,
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
-          billing: yield* billingOn,
+          billing: yield* billingSetup,
+          publicUrl,
           ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
         };
         // The review gate reads and writes the object's own reviews, beside the queue's rows.

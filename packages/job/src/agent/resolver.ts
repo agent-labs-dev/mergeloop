@@ -26,6 +26,15 @@ export interface Agent {
     transcript: string,
     withinMs: number,
   ) => Promise<Claude.Resolution>;
+  /**
+   * Answers a question about a finding in `workdir` as `prompt` asks, within its own timeout:
+   * `question` of the Rust's resolvers. Claude Code only reads; Codex runs as it does for any task.
+   */
+  readonly question: (
+    workdir: string,
+    prompt: string,
+    transcript: string,
+  ) => Promise<Claude.Resolution>;
 }
 
 /** Whether the spec's model is called through the Messages API. */
@@ -62,6 +71,8 @@ export const agentOf = (
           env,
           Math.min(withinMs, timeoutMs),
         ),
+      question: (workdir, prompt, transcript) =>
+        Claude.resolve(config, workdir, prompt, "Read", transcript, env),
     };
   }
   const config: Codex.Config = {
@@ -80,5 +91,7 @@ export const agentOf = (
       Codex.resolve(config, workdir, prompt, transcript, env),
     verify: (workdir, prompt, transcript, withinMs) =>
       Codex.resolve(config, workdir, prompt, transcript, env, Math.min(withinMs, timeoutMs)),
+    question: (workdir, prompt, transcript) =>
+      Codex.resolve(config, workdir, prompt, transcript, env),
   };
 };

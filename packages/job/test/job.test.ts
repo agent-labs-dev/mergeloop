@@ -8,7 +8,6 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -129,7 +128,14 @@ describe("the job, against the Rust binary", () => {
       .split("\n")
       .filter((l) => l !== "")
       .map(
-        (l) => JSON.parse(l) as { name: string; result: string; bundle: unknown; review?: string },
+        (l) =>
+          JSON.parse(l) as {
+            name: string;
+            result: string;
+            bundle: unknown;
+            review?: string;
+            answer?: string;
+          },
       );
     expect(rust.map((r) => r.name)).toEqual(scenarios.map((s) => s.name));
     const saved = { ...process.env };
@@ -163,6 +169,9 @@ describe("the job, against the Rust binary", () => {
         const reviewed = join(out, "review.json");
         const review = existsSync(reviewed) ? readFileSync(reviewed, "utf8") : undefined;
         expect(review, sc.name).toBe(rust[i]?.review);
+        const answered = join(out, "answer.md");
+        const answer = existsSync(answered) ? readFileSync(answered, "utf8") : undefined;
+        expect(answer, sc.name).toBe(rust[i]?.answer);
       }
     } finally {
       process.env = saved;
@@ -211,41 +220,6 @@ describe("the rebase job", () => {
     expect(git(join(here, "checkout"), "remote", "get-url", "origin").trim()).toBe(url);
   });
 
-  it("says a task it does not run yet is not part of it yet", async () => {
-    expect(
-      await outcomeOf(
-        base({
-          task: {
-            type: "question",
-            finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
-            question: "Why?",
-            sent_back: false,
-          },
-        }),
-      ),
-    ).toEqual({
-      type: "failed",
-      reason: "a question job is not part of this job program yet",
-    });
-  });
-
-  it("leaves, for a task it refuses, a failed result and nothing a completed job leaves", async () => {
-    const finding = { title: "t", confidence: 80, lean: "change", finding: "f" };
-    for (const task of [{ type: "question", finding, question: "Why?", sent_back: false }]) {
-      const out = join(realpathSync(mkdtempSync(join(tmpdir(), "job-refused-"))), "out");
-      await Job.runTo(base({ task }), out);
-      // No bundle, no review, no answer: only the result, which says it failed.
-      expect(readdirSync(out)).toEqual(["result.json"]);
-      expect(JSON.parse(readFileSync(join(out, "result.json"), "utf8"))).toEqual({
-        outcome: {
-          type: "failed",
-          reason: `a ${task.type} job is not part of this job program yet`,
-        },
-        events: [],
-      });
-    }
-  });
-
   it("writes a result whatever fails, the fetch included", async () => {
     const outcome = await outcomeOf({
       ...base({}),
@@ -271,17 +245,6 @@ describe("the rebase job", () => {
         [{ head_sha: "--all" }, 'git: refused an argument it would read as an option: "--all"'],
         [{ trunk_sha: "--all" }, 'git: refused an argument it would read as an option: "--all"'],
         [{ upstream: "^main" }, 'git: refused an argument it would read as an exclusion: "^main"'],
-        [
-          {
-            task: {
-              type: "question",
-              finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
-              question: "Why?",
-              sent_back: false,
-            },
-          },
-          "a question job is not part of this job program yet",
-        ],
       ] as const) {
         expect(await outcomeOf({ ...base(more), clone_url: url }), reason).toEqual({
           type: "failed",

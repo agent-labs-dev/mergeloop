@@ -72,7 +72,15 @@ describe("bugs", () => {
 
   it("1: everyTableKeyedByInstallationAndRepoIsAProjection", () => {
     expect([...PROJECTIONS].sort()).toEqual(
-      ["events", "exit_steps", "exits", "lane_entries", "lane_views", "review_facts"].sort(),
+      [
+        "events",
+        "exit_steps",
+        "exits",
+        "lane_entries",
+        "lane_views",
+        "review_facts",
+        "runs",
+      ].sort(),
     );
   });
 

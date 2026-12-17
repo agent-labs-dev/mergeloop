@@ -446,6 +446,44 @@ export const FAIR_USE_KEYS_DDL: ReadonlyArray<string> = [
   "CREATE UNIQUE INDEX fair_use_by_key ON fair_use (installation_id, kind, key) WHERE key IS NOT NULL",
 ];
 
+/**
+ * What each attempt of a job spent, as the model proxy metered it, under the job's key and
+ * attempt: written by the job's requester as its result is delivered, once, a replay changing
+ * nothing. `unit` NULL: no call was admitted. The cost in dollars is `amount` unless `unit` is
+ * `tokens`, when there is none. `shown_*` are what the job's own events said of its agent runs,
+ * for the dashboard alone: billing never reads them.
+ */
+export const RUNS_DDL: ReadonlyArray<string> = [
+  `CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    installation_id INTEGER NOT NULL,
+    repo_id INTEGER NOT NULL,
+    job_key TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    pr INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    task TEXT NOT NULL CHECK (task IN ('rebase', 'fix', 'review')),
+    model TEXT NOT NULL,
+    effort TEXT,
+    unit TEXT CHECK (unit IN ('usd', 'tokens')),
+    amount REAL NOT NULL CHECK (amount >= 0),
+    input INTEGER NOT NULL,
+    cache_read INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL,
+    cache_write_long INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    refusals INTEGER NOT NULL,
+    responses INTEGER NOT NULL,
+    cut INTEGER NOT NULL,
+    shown_runs INTEGER NOT NULL,
+    shown_failed INTEGER NOT NULL CHECK (shown_failed <= shown_runs),
+    shown_turns INTEGER NOT NULL,
+    UNIQUE (installation_id, job_key, attempt)
+  ) STRICT`,
+  "CREATE INDEX runs_by_at ON runs (installation_id, at)",
+  "CREATE INDEX runs_age ON runs (at)",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -458,6 +496,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "8_session_user": SESSION_USER_DDL,
   "9_sign_ins": SIGN_INS_DDL,
   "10_fair_use_keys": FAIR_USE_KEYS_DDL,
+  "11_runs": RUNS_DDL,
 };
 
 /**

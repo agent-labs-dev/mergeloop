@@ -158,6 +158,27 @@ describe("a job's spend, as its result carries it", () => {
     expect(Metered.unavailable(s)).toBe(true);
   });
 
+  it("a call in another unit than the job's is refused, never converted: dollars then tokens", async () => {
+    const { record, memory } = memoryRecord(access({ provider: "openai", model: "gpt-6.1-sol" }));
+    await record.settle(await admitted(record, "usd", 2), 0.5, usage());
+    // The workspace moved to its ChatGPT plan mid-job: the next call is metered in tokens.
+    expect(await record.admit("generation", "tokens", 200_000, T0 + 1)).toEqual({
+      _tag: "Capped",
+      cap: "unit",
+    });
+    const s = summary(memory);
+    expect([s.unit, s.amount, Metered.costUsd(s)]).toEqual(["usd", 0.5, 0.5]);
+    expect(memory.inFlight.size).toBe(0);
+  });
+
+  it("and tokens then dollars: real dollars never hide behind a null cost", async () => {
+    const { record, memory } = memoryRecord(access({ provider: "openai", model: "gpt-6.1-sol" }));
+    // Its first call settled at nothing (refused), but it fixed the job's unit as tokens.
+    await record.settle(await admitted(record, "tokens", 200_000), 0);
+    expect((await record.admit("generation", "usd", 5, T0 + 1))._tag).toBe("Capped");
+    expect(summary(memory)).toMatchObject({ unit: "tokens", amount: 0 });
+  });
+
   it("a record never granted a model has none to carry", () => {
     expect(summaryOf(memoryRecord(undefined).memory)).toBeUndefined();
   });

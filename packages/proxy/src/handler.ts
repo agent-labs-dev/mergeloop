@@ -752,7 +752,14 @@ const forward = async (
     }
     const cap = admitted.cap;
     await held.event({ kind: "proxy-cap", cap });
-    return answer(api, CAPPED.status, CAPPED.type, `proxy-cap: ${cap}: the job reached its cap`);
+    return answer(
+      api,
+      CAPPED.status,
+      CAPPED.type,
+      cap === "unit"
+        ? "proxy-cap: unit: the job's calls are metered in another unit than this one's"
+        : `proxy-cap: ${cap}: the job reached its cap`,
+    );
   }
 
   // The job asked again at the last moment: nothing is sent for a job that has ended, or at or

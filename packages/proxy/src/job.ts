@@ -82,8 +82,11 @@ export const mintToken = (): string => {
 export const live = (access: Access | undefined, now: number): access is Access =>
   access?.running === true && now < access.deadline;
 
-/** A cap that refuses at once: no settle can make room under it. */
-export type Cap = "requests" | "spend";
+/**
+ * A cap that refuses at once: no settle can make room under it. `unit`: the call is metered in
+ * another unit than the job's, fixed by its first admitted call.
+ */
+export type Cap = "requests" | "spend" | "unit";
 /** A cap that a call waits on: room is made as calls in flight end. */
 export type Room = "in-flight" | "exposure";
 
@@ -243,6 +246,10 @@ export const memoryRecord = (
         leave();
         return { _tag: "Capped", cap: c };
       };
+      // A job's spend is counted in one unit: a call in another is refused, never converted. The
+      // credential is read again on every call, so a workspace that moves from its key to its
+      // ChatGPT plan, or back, mid-job would otherwise meter dollars and tokens as one amount.
+      if (memory.unit !== undefined && memory.unit !== unit) return capped("unit");
       if (route === "generation" ? memory.requests >= caps.requests : memory.counts >= caps.counts)
         return capped("requests");
       if (memory.spent + amount > cap) return capped("spend");

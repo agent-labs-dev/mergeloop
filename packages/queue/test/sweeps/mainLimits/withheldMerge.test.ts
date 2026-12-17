@@ -1,6 +1,11 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a merge its screening
-// withholds every time is screened for ever.
-// A fix would have to count each withheld merge toward `JOB_ERRORS_FOR` and eject the unit past it.
+// Main's own fault, pinned as an expected failure: a merge its screening withholds every time (the
+// PR's reads a moment apart disagree each time) is screened for ever, holding its lane.
+// To fix after the switch: count the consecutive withholds where two reads a moment apart disagree
+// (review threads, heads, a stack's listing) on the run, a count any other outcome clears, on the
+// job's path and a resumed merge's alike, and eject past its bound with "withheld its merge:
+// <why>".
+// The job's error clock is not it: a real push or hold seen at the merge, or an unrelated error,
+// would eject honest PRs.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";

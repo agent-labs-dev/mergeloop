@@ -1,7 +1,9 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a PR GitHub no longer has is
-// ejected at `JOB_ERRORS_FOR`, or holds its tick, rather than leaving.
-// A fix would have to read a PR GitHub answers gone as left, waiting or running, and let the PR
-// behind it go on.
+// Main's own fault, as the Rust's, pinned as an expected failure: a PR GitHub no longer has
+// (deleted, its repo still there) holds its trunk for good, waiting or running. A fix differs from
+// the Rust on purpose: such a PR leaves as dequeued, "no such PR", and the PR behind it merges.
+// To fix after the switch: treat a PR GitHub answers gone at the one place every path goes through
+// (the unit's read), not at each exit: a running PR's merge resumed, its ejection's labels and its
+// failures' bound each reach the PR by another way.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";

@@ -1,7 +1,11 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a merge its screening
-// withholds past `JOB_ERRORS_FOR` is screened for ever, as `withheldMerge` is.
-// A fix would have to count a withheld merge toward the error bound in a resume run too, and eject
-// past it.
+// Main's own fault, pinned as an expected failure: the same, through a merge GitHub had pending and
+// rejected for its method, whose retry is withheld every time.
+// To fix after the switch: count the consecutive withholds where two reads a moment apart disagree
+// (review threads, heads, a stack's listing) on the run, a count any other outcome clears, on the
+// job's path and a resumed merge's alike, and eject past its bound with "withheld its merge:
+// <why>".
+// The job's error clock is not it: a real push or hold seen at the merge, or an unrelated error,
+// would eject honest PRs.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import { QueueStore } from "@mergeloop/store";

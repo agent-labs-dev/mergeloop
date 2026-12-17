@@ -1,7 +1,6 @@
-// Main's own fault, pinned as an expected failure until it is fixed: a PR whose reads keep failing
-// has its job tried, and said, without a bound until `JOB_ERRORS_FOR`.
-// A fix would have to space a failing job's tries so the sandbox rebases it a bounded number of
-// times before the bound.
+// A stated limit, as the Rust's: a PR whose reads keep failing has its job run again at every poll
+// (a rebase and its status each time) until `JOB_ERRORS_FOR`, then is ejected. Spacing the tries
+// would need a new "not before" per failing PR; kept as an expected failure so a change is seen.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Clock from "effect/Clock";

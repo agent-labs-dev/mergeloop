@@ -2,7 +2,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
-import { InstanceDefaults } from "@mergeloop/handlers";
+import { appKeyOf, InstanceDefaults } from "@mergeloop/handlers";
 import { Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
@@ -158,7 +158,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const withDoorQueue = <A, E, R>(use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>) =>
         withQueue(UNNAMED, doorEnv, use);
 
-      /** The App's client as last built, kept while App and installation stay, for its tokens. */
+      /**
+       * The App's client as last built, kept while App, key and installation stay, for its tokens.
+       * Keyed by a digest of the App and its private key (`appKeyOf`): a rotated key is a new client.
+       */
       let client:
         | {
             readonly key: string;
@@ -168,7 +171,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         | undefined;
       const gitHubFor = (app: AppNow, installationId: number) =>
         Effect.gen(function* () {
-          const key = `${installationId}:${app.creds.id}:${app.creds.pem}`;
+          const key = `${installationId}:${yield* appKeyOf(app.creds.id, app.creds.pem)}`;
           if (client?.key === key) return client.github;
           const scope = Scope.makeUnsafe();
           const github = yield* Scope.provide(appGitHub(app, installationId), scope).pipe(

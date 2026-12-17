@@ -35,9 +35,9 @@ const recording = (fail: ReadonlyArray<string> = [], next = Option.some(5_000)) 
         if (fail.includes(`${name}Hangs`)) return Effect.never;
         // A step the queue recorded fails with its wakeup's key; one before any wakeup, with none.
         if (fail.includes(`${name}Keyed`))
-          return Effect.fail(new StepFailed({ key: "tick:release", error: "502" }));
+          return Effect.fail(new StepFailed({ key: "tick:release", error: "502", recorded: true }));
         if (fail.includes(`${name}Unkeyed`))
-          return Effect.fail(new StepFailed({ key: "", error: "store" }));
+          return Effect.fail(new StepFailed({ key: "", error: "store", recorded: false }));
         return fail.includes(name) ? Effect.die(new Error(name)) : Effect.void;
       });
   const queue = {

@@ -82,11 +82,14 @@ export interface StepReport {
 /**
  * A step failed: its writes were not committed, or a part of a tick failed. `key` is the wakeup
  * it ran for, `${TICK}:<part>` for a part of a tick, or `""` when it failed before a wakeup was
- * picked: reading the store, or delivering.
+ * picked: reading the store, or delivering. `recorded` is whether the queue committed what follows
+ * the failure (the wakeup set again, a lane's failure counted, a rate limit kept): a step whose
+ * read or commit itself failed names its wakeup, and recorded nothing.
  */
 export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
+  recorded: Schema.Boolean,
 }) {
   /** The failure itself, as the step raised it. */
   get failure(): LoopError | GitHubError | SandboxError | StoreError {
@@ -187,7 +190,9 @@ export class Queue extends Context.Service<
           Effect.provideContext(self, context);
 
         const rateLimitedUntil = metaNumber(META.rateLimitUntil);
-        const failure = (key: string) => (error: unknown) => new StepFailed({ key, error });
+        // A read or a commit of the step's that failed: nothing of the failure was recorded.
+        const failure = (key: string) => (error: unknown) =>
+          new StepFailed({ key, error, recorded: false });
 
         /** Makes the writes that are due within `budget`, and arms the outbox for the rest. */
         const delivered = (budget: Budget) =>
@@ -234,7 +239,11 @@ export class Queue extends Context.Service<
                 yield* delivered(budget).pipe(Effect.mapError(failure(due.key)));
                 const first = ran.success[0];
                 if (first !== undefined) {
-                  return yield* new StepFailed({ key: `${due.key}:${first[0]}`, error: first[1] });
+                  return yield* new StepFailed({
+                    key: `${due.key}:${first[0]}`,
+                    error: first[1],
+                    recorded: true,
+                  });
                 }
                 return Option.some<StepReport>({ key: due.key, result: "idle" });
               }
@@ -250,7 +259,7 @@ export class Queue extends Context.Service<
                 failed.arm(TICK, now + Duration.toMillis((yield* QueueConfig).poll));
                 yield* failed.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
               }
-              return yield* new StepFailed({ key: due.key, error: ran.failure });
+              return yield* new StepFailed({ key: due.key, error: ran.failure, recorded: true });
             }
 
             const p = new Pending(`${due.key}@${seq}`, now);
@@ -282,7 +291,7 @@ export class Queue extends Context.Service<
               // The wakeup stays due, for when the limit lifts, which commits with the failure.
               failed.limitUntil(Math.max(now, DateTime.toEpochMillis(error.until)));
               yield* failed.commit(Option.none()).pipe(Effect.mapError(failure(due.key)));
-              return yield* new StepFailed({ key: due.key, error });
+              return yield* new StepFailed({ key: due.key, error, recorded: true });
             }
             let stands = true;
             if (Option.isSome(lane)) {
@@ -294,7 +303,7 @@ export class Queue extends Context.Service<
             }
             yield* failed.commit(Option.some(consumed)).pipe(Effect.mapError(failure(due.key)));
             if (!stands) return Option.some<StepReport>({ key: due.key, result: "continue" });
-            return yield* new StepFailed({ key: due.key, error });
+            return yield* new StepFailed({ key: due.key, error, recorded: true });
           });
 
         const writeBudget = () => ({ left: Context.get(context, QueueConfig).writeBudget });

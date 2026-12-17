@@ -168,11 +168,12 @@ const SLOW = `ran past its ${ALARM_WALL_MS / 60_000} minutes`;
 /**
  * The due steps of `queue`, within `ALARM_WALL_MS`, then its next wakeup. Never fails.
  *
- * A step that failed with its wakeup's key (`StepFailed`, key not empty) is the queue's: it
- * recorded the failure and set that wakeup again (a rate limit, a lane's failure, one trunk's
+ * A step that failed with its failure recorded (`StepFailed`, `recorded`) is the queue's: it
+ * committed what follows and set that wakeup again (a rate limit, a lane's failure, one trunk's
  * tick among them) while the other wakeups went on. Only what the queue did not handle is
- * `failed`, and backs off: a failure before any wakeup was taken (an empty key: the outbox, the
- * rate limit's own record), a defect, the wall-clock bound, or a next wakeup it cannot read.
+ * `failed`, and backs off: a failure it could not record (before any wakeup was taken, or reading
+ * or committing the step itself, whose wakeup stays due), a defect, the wall-clock bound, or a
+ * next wakeup it cannot read.
  */
 export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
   Effect.gen(function* () {
@@ -192,7 +193,7 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
       !Cause.hasDies(steps.cause) &&
       Option.exists(
         Cause.findErrorOption(steps.cause),
-        (e) => e._tag === "StepFailed" && e.key !== "",
+        (e) => e._tag === "StepFailed" && e.recorded,
       );
     if (!recorded) {
       const what = detail(steps.cause);

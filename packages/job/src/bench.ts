@@ -15,6 +15,7 @@
 // Differs from the Rust on purpose: every worktree a bench added is removed however it ends, a
 // later add failing or an agent's run throwing among them, where the Rust leaves those it added when
 // a later add fails.
+import { resolve } from "node:path";
 import * as Git from "./git/git.ts";
 
 /** A checkout's seats: off `dir`, the job's checkout, each a worktree of `head`. */
@@ -34,16 +35,20 @@ const GIT: Trees = { add: Git.addWorktree, remove: Git.removeWorktree };
 /** The last call each checkout's queue holds, settled either way: what the next one waits for. */
 const queues = new Map<string, Promise<void>>();
 
-/** Runs `f` once every call queued before it on `repo` has ended, however it ended. */
+/**
+ * Runs `f` once every call queued before it on `repo` has ended, however it ended. One queue per
+ * checkout however its path is spelled: keyed by the path resolved.
+ */
 export const inTurn = <A>(repo: string, f: () => Promise<A>): Promise<A> => {
-  const next = (queues.get(repo) ?? Promise.resolve()).then(f);
+  const key = resolve(repo);
+  const next = (queues.get(key) ?? Promise.resolve()).then(f);
   const tail = next.then(
     () => {},
     () => {},
   );
-  queues.set(repo, tail);
+  queues.set(key, tail);
   void tail.then(() => {
-    if (queues.get(repo) === tail) queues.delete(repo);
+    if (queues.get(key) === tail) queues.delete(key);
   });
   return next;
 };
@@ -61,16 +66,20 @@ export const seat = async <T>(
   run: (seat: number, workdir: string) => Promise<T>,
   trees: Trees = GIT,
 ): Promise<Array<T>> => {
+  // Resolved once: a trailing slash would put the seats inside the checkout, not beside it.
+  const dir = resolve(bench.dir);
   const added: Array<string> = [];
   let failed: { readonly e: unknown } | undefined;
   let ran: Array<T> = [];
   try {
     for (let s = 1; s <= seats; s++) {
-      const tree = `${bench.dir}.${label}-seat${s}`;
-      await inTurn(bench.dir, () => trees.add(bench.dir, tree, bench.head));
+      const tree = `${dir}.${label}-seat${s}`;
+      await inTurn(dir, () => trees.add(dir, tree, bench.head));
       added.push(tree);
     }
-    const settled = await Promise.allSettled(added.map((tree, i) => run(i + 1, tree)));
+    // Each run as a promise, one that throws before its first await among them: every run started
+    // ends before any seat is removed.
+    const settled = await Promise.allSettled(added.map(async (tree, i) => run(i + 1, tree)));
     for (const r of settled) if (r.status === "rejected") failed ??= { e: r.reason };
     ran = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   } catch (e) {
@@ -78,7 +87,7 @@ export const seat = async <T>(
   }
   for (const tree of added) {
     try {
-      await inTurn(bench.dir, () => trees.remove(bench.dir, tree));
+      await inTurn(dir, () => trees.remove(dir, tree));
     } catch (e) {
       failed ??= { e };
     }

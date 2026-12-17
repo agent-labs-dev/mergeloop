@@ -155,7 +155,86 @@ describe("a bench", () => {
   });
 });
 
+describe("a bench, however it ends", () => {
+  it("waits for every started run before removing any seat, when one throws before it awaits", async () => {
+    await withRepo(async (dir, head) => {
+      let firstSawItsTree = false;
+      await expect(
+        Bench.seat({ dir, head }, "verify0", 2, (seat, tree) => {
+          if (seat === 2) throw new Error("thrown at once");
+          return new Promise<void>((r) =>
+            setTimeout(() => {
+              firstSawItsTree = existsSync(join(tree, "a.txt"));
+              r();
+            }, 50),
+          );
+        }),
+      ).rejects.toThrow("thrown at once");
+      expect(firstSawItsTree).toBe(true);
+      expect(worktrees(dir)).toEqual([]);
+    });
+  });
+
+  it("removes every other seat when one remove fails, and says the first failure", async () => {
+    const removed: Array<string> = [];
+    const trees: Bench.Trees = {
+      add: async () => {},
+      remove: async (_, tree) => {
+        removed.push(tree);
+        if (tree.endsWith("seat1")) throw new Error("busy");
+      },
+    };
+    await expect(
+      Bench.seat(
+        { dir: "/job", head: "h" },
+        "verify0",
+        3,
+        async (seat) => {
+          if (seat === 2) throw new Error("the agent broke");
+        },
+        trees,
+      ),
+    ).rejects.toThrow("the agent broke");
+    expect(removed).toEqual(["/job.verify0-seat1", "/job.verify0-seat2", "/job.verify0-seat3"]);
+    // With no run failing, the remove's failure is the bench's.
+    await expect(
+      Bench.seat({ dir: "/job", head: "h" }, "verify1", 1, async () => {}, {
+        ...trees,
+        remove: async () => {
+          throw new Error("busy");
+        },
+      }),
+    ).rejects.toThrow("busy");
+  });
+
+  it("puts its seats beside the checkout, however the checkout's path is spelled", async () => {
+    const added: Array<string> = [];
+    const trees: Bench.Trees = {
+      add: async (repo, tree) => {
+        added.push(`${repo} ${tree}`);
+      },
+      remove: async () => {},
+    };
+    await Bench.seat({ dir: "/job/", head: "h" }, "verify0", 1, async () => {}, trees);
+    await Bench.seat({ dir: "/x/../job/.", head: "h" }, "verify1", 1, async () => {}, trees);
+    expect(added).toEqual(["/job /job.verify0-seat1", "/job /job.verify1-seat1"]);
+  });
+});
+
 describe("a checkout's queue", () => {
+  it("is one for each checkout, however its path is spelled", async () => {
+    const order: Array<string> = [];
+    const first = Bench.inTurn("/q2/", async () => {
+      await new Promise((r) => setTimeout(r, 20));
+      order.push("first");
+    });
+    const second = Bench.inTurn("/q2", async () => {
+      order.push("second");
+    });
+    await Promise.all([first, second]);
+    expect(order).toEqual(["first", "second"]);
+  });
+
   it("runs a call after the one before it, however that one ended", async () => {
     const order: Array<string> = [];
     const first = Bench.inTurn("/q", async () => {

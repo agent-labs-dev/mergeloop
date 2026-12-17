@@ -1,5 +1,5 @@
 // The Publisher's spec and reports: decoded exactly, from text within a bound, failing closed on
-// anything else.
+// anything else; and every report the encoder makes decodes again.
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 import { Publisher } from "../src/index.ts";
@@ -18,13 +18,22 @@ const rebase = {
   onto: B,
   upstream: null,
   update: "either",
-  fetch: [
-    { ref: "refs/heads/main", sha: B },
-    { ref: "refs/heads/feature", sha: A },
-  ],
+  refs: { head: "refs/heads/feature", onto: "refs/heads/main", upstream: null },
   parts: [HASH, HASH],
 };
-const fix = { ...rebase, task: "fix", onto: null, update: null, fetch: [rebase.fetch[1]] };
+const fix = {
+  ...rebase,
+  task: "fix",
+  onto: null,
+  update: null,
+  refs: { head: "refs/pull/7/head", onto: null, upstream: null },
+};
+const layer = {
+  ...rebase,
+  upstream: C,
+  update: "rebase",
+  refs: { ...rebase.refs, upstream: "refs/heads/below" },
+};
 const push = {
   phase: "push",
   repo: "o/r",
@@ -41,7 +50,7 @@ const refused = (u: unknown) => expect(spec(u)._tag).toBe("Invalid");
 
 describe("a spec", () => {
   it("decodes each phase's, exactly as written", () => {
-    for (const u of [rebase, fix, push, { ...rebase, upstream: C, update: "rebase" }])
+    for (const u of [rebase, fix, layer, push])
       expect(spec(u)).toEqual({ _tag: "Decoded", value: u });
   });
 
@@ -49,8 +58,11 @@ describe("a spec", () => {
     refused({ ...rebase, phase: "preparing" });
     refused({ ...rebase, task: "review" });
     refused({ ...rebase, extra: 1 });
+    refused({ ...push, extra: 1 });
     const { parts: _, ...noParts } = rebase;
     refused(noParts);
+    const { branch: __, ...noBranch } = push;
+    refused(noBranch);
     refused([rebase]);
     expect(Publisher.decodeSpec("not json")._tag).toBe("Invalid");
     expect(
@@ -75,23 +87,25 @@ describe("a spec", () => {
     refused({ ...rebase, update: "squash" });
   });
 
-  it("bounds what it fetches and the bundle's parts", () => {
-    refused({ ...rebase, fetch: [] });
-    refused({
-      ...rebase,
-      fetch: Array.from({ length: 4 }, (_, i) => ({ ref: `refs/heads/b${i}`, sha: A })),
-    });
-    refused({ ...rebase, fetch: [rebase.fetch[0], rebase.fetch[0]] });
+  it("names a ref for each commit it names, and none for one it does not", () => {
+    refused({ ...rebase, refs: { ...rebase.refs, onto: null } });
+    refused({ ...fix, refs: { ...fix.refs, onto: "refs/heads/main" } });
+    refused({ ...layer, refs: { ...layer.refs, upstream: null } });
+    refused({ ...rebase, refs: { ...rebase.refs, upstream: "refs/heads/below" } });
+    refused({ ...rebase, refs: { ...rebase.refs, onto: rebase.refs.head } });
+    refused({ ...rebase, refs: { ...rebase.refs, sha: A } });
+    refused({ ...rebase, refs: [rebase.refs.head] });
     for (const ref of ["main", "refs/main", "refs/heads/../x", "refs/heads/a:b", "refs/heads/"])
-      refused({ ...rebase, fetch: [{ ref, sha: A }] });
-    refused({ ...rebase, fetch: [{ ref: "refs/heads/main", sha: A, extra: 1 }] });
+      refused({ ...rebase, refs: { ...rebase.refs, head: ref } });
+  });
+
+  it("bounds the bundle's parts", () => {
     refused({ ...rebase, parts: [] });
     refused({ ...rebase, parts: Array.from({ length: Publisher.PARTS_MAX + 1 }, () => HASH) });
     refused({ ...rebase, parts: ["d".repeat(63)] });
     refused({ ...rebase, parts: ["D".repeat(64)] });
-    expect(
-      spec({ ...rebase, parts: Array.from({ length: Publisher.PARTS_MAX }, () => HASH) })._tag,
-    ).toBe("Decoded");
+    const most = { ...rebase, parts: Array.from({ length: Publisher.PARTS_MAX }, () => HASH) };
+    expect(spec(most)._tag).toBe("Decoded");
   });
 
   it("checks the repository and the fork as the gate does, and the PR's number", () => {
@@ -107,10 +121,12 @@ describe("a spec", () => {
     ])
       refused({ ...rebase, repo });
     refused({ ...push, fork: "../r" });
+    // A fork's push never goes to the repository itself.
+    refused({ ...push, fork: "O/R" });
     for (const pr of [0, -1, 1.5, 2 ** 31, "7"]) refused({ ...rebase, pr });
   });
 
-  it("takes a push's branch only as git would, without a colon, and its ref outside refs/heads", () => {
+  it("takes a push's branch only as git would, and its ref only as the runner names it", () => {
     for (const branch of [
       "a:b",
       ".x",
@@ -118,6 +134,7 @@ describe("a spec", () => {
       "a/.b",
       "a..b",
       "@",
+      "HEAD",
       "-x",
       "x/",
       "x.",
@@ -134,29 +151,20 @@ describe("a spec", () => {
       "",
     ])
       refused({ ...push, branch });
-    refused({ ...push, ref: "refs/heads/feature" });
-    refused({ ...push, ref: "refs/x" });
+    expect(Publisher.publishRef(7)).toBe("refs/mergepatrol/publish/7");
+    for (const ref of ["refs/heads/feature", "refs/mergepatrol/publish/8", "refs/x/publish/7"])
+      refused({ ...push, ref });
   });
 
   it("takes no branch name that git's own check refuses", () => {
-    const names = [
-      "feature",
-      "a/b-c_d.e",
-      "release/1.0",
-      "x@y",
-      "a.b/c",
-      "UPPER",
-      "a+b",
-      "a=b",
-      "#1",
-      "a!b",
-      "a,b",
-    ];
-    for (const name of names) {
+    const names = ["feature", "a/b-c_d.e", "release/1.0", "x@y", "a.b/c", "UPPER", "a+b", "#1"];
+    const refusedByGit = ["HEAD", "@", "a..b", "-x", "x.lock"];
+    for (const name of [...names, ...refusedByGit]) {
       const git = spawnSync("git", ["check-ref-format", "--branch", name]).status === 0;
       if (Publisher.isBranch(name)) expect(git, name).toBe(true);
     }
     expect(names.every((n) => Publisher.isBranch(n))).toBe(true);
+    expect(refusedByGit.some((n) => Publisher.isBranch(n))).toBe(false);
   });
 });
 
@@ -167,10 +175,7 @@ describe("a report", () => {
       _tag: "Decoded",
       value: created,
     });
-    const rejected = {
-      _tag: "Rejected",
-      reason: "the job's result does not sit on the base branch",
-    };
+    const rejected = { _tag: "Rejected", reason: "the job's result does not sit on the base" };
     expect(Publisher.decodePublishReport(JSON.stringify(rejected))).toEqual({
       _tag: "Decoded",
       value: rejected,
@@ -195,12 +200,47 @@ describe("a report", () => {
     expect(Publisher.decodePushReport('{"_tag":"Rejected","reason":"the fork moved"}')._tag).toBe(
       "Decoded",
     );
-    for (const text of [
-      '{"_tag":"Pushed","head":"x"}',
-      '{"_tag":"Created","created":"x"}',
-      "[]",
-      "nope",
+    for (const u of [
+      { _tag: "Pushed", head: "x" },
+      { _tag: "Created", created: C },
+      { _tag: "Rejected", reason: "" },
+      { _tag: "Rejected", reason: "a\u0000b" },
+      { _tag: "Rejected", reason: "x".repeat(Publisher.REASON_MAX + 1) },
+      { _tag: "Rejected", reason: "r", extra: 1 },
+      [],
     ])
-      expect(Publisher.decodePushReport(text)._tag).toBe("Invalid");
+      expect(Publisher.decodePushReport(JSON.stringify(u))._tag).toBe("Invalid");
+    expect(Publisher.decodePushReport("nope")._tag).toBe("Invalid");
+  });
+
+  it("is refused past its bound, before it is parsed", () => {
+    const big = `{"_tag":"Pushed","pad":"${" ".repeat(Publisher.REPORT_MAX)}"}`;
+    for (const decode of [Publisher.decodePublishReport, Publisher.decodePushReport])
+      expect(decode(big)).toEqual({
+        _tag: "Invalid",
+        reason: `the report past ${Publisher.REPORT_MAX} bytes`,
+      });
+  });
+
+  it("decodes again whatever the encoder makes: a reason at the bound of characters that escape, or past it", () => {
+    for (const ch of ['"', "\\", "\n", "\u0001", "é", "😀", "\u0000"])
+      for (const n of [Publisher.REASON_MAX, Publisher.REASON_MAX * 3]) {
+        const reason = ch.repeat(Math.ceil(n / new TextEncoder().encode(ch).length));
+        for (const report of [
+          { _tag: "Rejected", reason } as const,
+          { _tag: "Rejected", reason } as const,
+        ]) {
+          const text = Publisher.encodeReport(report);
+          expect(Publisher.decodePublishReport(text)._tag, `${JSON.stringify(ch)} × ${n}`).toBe(
+            "Decoded",
+          );
+          expect(Publisher.decodePushReport(text)._tag).toBe("Decoded");
+        }
+      }
+    const cut = Publisher.reasonWithin("x".repeat(Publisher.REASON_MAX + 100));
+    expect(new TextEncoder().encode(cut).length).toBeLessThanOrEqual(Publisher.REASON_MAX);
+    expect(cut).toMatch(/ … \(\d+ bytes left out\)$/);
+    expect(Publisher.reasonWithin("short")).toBe("short");
+    expect(Publisher.encodeReport({ _tag: "Pushed" })).toBe('{"_tag":"Pushed"}');
   });
 });

@@ -11,23 +11,34 @@
 // checks it, every list bounded. A spec or report that is not exactly one fails closed.
 import type { Update } from "./protocol.ts";
 
-/** The most a spec's or a report's text may hold, in UTF-8 bytes. */
+/** The most a spec's text may hold, in UTF-8 bytes. */
 export const SPEC_MAX = 16 * 1024;
-export const REPORT_MAX = 16 * 1024;
 /** The most a rejection's reason may hold, in UTF-8 bytes, as a job's message. */
 export const REASON_MAX = 8 * 1024;
+/**
+ * The most a report's text may hold: any reason within `REASON_MAX`, each byte escaped at worst
+ * into six by JSON, and the rest of the report. So every report `encodeReport` makes decodes.
+ */
+export const REPORT_MAX = 6 * REASON_MAX + 1024;
 /** The bundle's parts: the mailbox takes at most 32. */
 export const PARTS_MAX = 32;
-/** The refs a publishing phase fetches: the trunk, the PR's head, the layer below. */
-export const FETCH_MAX = 3;
 /** The highest PR number GitHub's API takes. */
 const PR_MAX = 2 ** 31 - 1;
 
-/** A ref fetched through the read row, and the commit it must be at once fetched. */
-export interface Fetched {
-  readonly ref: string;
-  readonly sha: string;
+/**
+ * The refs a publishing phase fetches through the read row, by what each must then be at: `head`
+ * at the spec's `head` (the PR's branch, or `refs/pull/<n>/head` for a fork), `onto` at its `onto`
+ * (the trunk), `upstream` at its `upstream` (the layer below). One for each commit the spec names,
+ * and none other.
+ */
+export interface Refs {
+  readonly head: string;
+  readonly onto: string | null;
+  readonly upstream: string | null;
 }
+
+/** The ref a fork's push fetches its head from, which the runner makes: the Rust's own name. */
+export const publishRef = (pr: number) => `refs/mergepatrol/publish/${pr}`;
 
 /** A publishing phase's spec. */
 export interface PublishingSpec {
@@ -44,8 +55,8 @@ export interface PublishingSpec {
   readonly upstream: string | null;
   /** A rebase's: whether it may merge instead. A fix's: none. */
   readonly update: Update | null;
-  /** What it fetches before the bundle: every commit the bundle builds on. */
-  readonly fetch: ReadonlyArray<Fetched>;
+  /** The refs it fetches before the bundle, each for a commit the spec names. */
+  readonly refs: Refs;
   /** The SHA-256 of each of the bundle's parts, in order. */
   readonly parts: ReadonlyArray<string>;
 }
@@ -60,11 +71,11 @@ export interface PushSpec {
   readonly fork: string;
   /** The fork's branch, pushed to. */
   readonly branch: string;
-  /** The branch's head as it was: the push is leased on it. */
+  /** The branch's head the job was started for: the push is leased on it. */
   readonly before: string;
   /** The head pushed, created in the job's repository. */
   readonly after: string;
-  /** The ref of the job's repository that holds `after`, fetched through the read row. */
+  /** `publishRef(pr)`, which holds `after` in the job's repository: fetched through the read row. */
   readonly ref: string;
 }
 
@@ -113,12 +124,19 @@ export const isRepo = (u: unknown): u is string => {
 /**
  * A branch's name, as `git check-ref-format --branch` takes it, held to printable ASCII and 255
  * bytes: no `:` (a lease could not be split), no component led by `.` or ended by `.lock`, no
- * `..`, `@{`, `//`, or a lone `@`, and no leading `-` or trailing `/` or `.`.
+ * `..`, `@{`, `//`, a lone `@` or `HEAD`, and no leading `-` or trailing `/` or `.`.
  */
 export const isBranch = (u: unknown): u is string => {
   if (typeof u !== "string" || u.length === 0 || u.length > 255) return false;
   if (!/^[\x21-\x7e]+$/.test(u) || /[:?*[\\^~]/.test(u)) return false;
-  if (u === "@" || u.startsWith("-") || u.includes("..") || u.includes("@{") || u.includes("//"))
+  if (
+    u === "@" ||
+    u === "HEAD" ||
+    u.startsWith("-") ||
+    u.includes("..") ||
+    u.includes("@{") ||
+    u.includes("//")
+  )
     return false;
   if (u.endsWith("/") || u.endsWith(".")) return false;
   return u.split("/").every((c) => c !== "" && !c.startsWith(".") && !c.endsWith(".lock"));
@@ -162,7 +180,7 @@ const PUBLISHING = [
   "onto",
   "upstream",
   "update",
-  "fetch",
+  "refs",
   "parts",
 ];
 const PUSH = ["phase", "repo", "pr", "fork", "branch", "before", "after", "ref"];
@@ -191,16 +209,22 @@ const publishing = (u: Record<string, unknown>): Decoded<PublishingSpec> => {
     if (!(u.upstream === null || isOid(u.upstream))) return invalid("the spec's upstream");
     if (!UPDATES.includes(u.update)) return invalid("the spec's update");
   } else return invalid("the spec's task");
-  const fetch = u.fetch;
-  if (!Array.isArray(fetch) || fetch.length === 0 || fetch.length > FETCH_MAX)
-    return invalid("the spec's fetch");
-  const refs = new Set<string>();
-  for (const f of fetch) {
-    if (!isObject(f) || !exactly(f, ["ref", "sha"]) || !isRef(f.ref) || !isOid(f.sha))
-      return invalid("the spec's fetch");
-    if (refs.has(f.ref)) return invalid("the spec fetches a ref twice");
-    refs.add(f.ref);
-  }
+  const refs = u.refs;
+  if (!isObject(refs) || !exactly(refs, ["head", "onto", "upstream"]) || !isRef(refs.head))
+    return invalid("the spec's refs");
+  // A ref for each commit named, and none for one that is not.
+  if (
+    (refs.onto === null) !== (u.onto === null) ||
+    (refs.upstream === null) !== (u.upstream === null)
+  )
+    return invalid("the spec's refs");
+  if (
+    !(refs.onto === null || isRef(refs.onto)) ||
+    !(refs.upstream === null || isRef(refs.upstream))
+  )
+    return invalid("the spec's refs");
+  const named = [refs.head, refs.onto, refs.upstream].filter((r) => r !== null);
+  if (new Set(named).size !== named.length) return invalid("the spec fetches a ref twice");
   const parts = u.parts;
   if (!Array.isArray(parts) || parts.length === 0 || parts.length > PARTS_MAX)
     return invalid("the spec's parts");
@@ -212,17 +236,40 @@ const publishing = (u: Record<string, unknown>): Decoded<PublishingSpec> => {
 const push = (u: Record<string, unknown>): Decoded<PushSpec> => {
   if (!exactly(u, PUSH)) return invalid("the spec's fields");
   if (!isRepo(u.repo) || !isRepo(u.fork)) return invalid("the spec's repository or fork");
+  if (u.fork.toLowerCase() === u.repo.toLowerCase())
+    return invalid("the spec's fork is its repository");
   if (!isPr(u.pr)) return invalid("the spec's PR");
   if (!isBranch(u.branch)) return invalid("the spec's branch");
   if (!isOid(u.before) || !isOid(u.after)) return invalid("the spec's lease");
   if (u.before === u.after) return invalid("the spec pushes the head the branch has");
-  if (!isRef(u.ref) || u.ref.startsWith("refs/heads/")) return invalid("the spec's ref");
+  if (u.ref !== publishRef(u.pr)) return invalid("the spec's ref");
   return decoded(u as unknown as PushSpec);
 };
 
 /** A reason a report may carry: text within `REASON_MAX` bytes, with no NUL. */
 const isReason = (u: unknown): u is string =>
   typeof u === "string" && u.length > 0 && !u.includes("\0") && bytes(u) <= REASON_MAX;
+
+/**
+ * `text` as a report may carry it: each NUL as U+FFFD, and past `REASON_MAX` bytes cut where a
+ * character ends, saying how many bytes were left out. What it makes, `isReason` takes.
+ */
+export const reasonWithin = (text: string): string => {
+  const whole = (text === "" ? "rejected" : text).replaceAll("\0", "\uFFFD");
+  const b = new TextEncoder().encode(whole);
+  if (b.length <= REASON_MAX) return whole;
+  const kept = (n: number) => ` … (${b.length - n} bytes left out)`;
+  // The longest start, ended at a character, that leaves room for saying what was cut.
+  let n = REASON_MAX - bytes(kept(0)) - 4;
+  while (n > 0 && ((b[n] as number) & 0xc0) === 0x80) n--;
+  return `${new TextDecoder().decode(b.subarray(0, n))}${kept(n)}`;
+};
+
+/** A report as its text: whatever it holds, a reason made by `reasonWithin` decodes again. */
+export const encodeReport = (report: PublishReport | PushReport): string =>
+  JSON.stringify(
+    report._tag === "Rejected" ? { ...report, reason: reasonWithin(report.reason) } : report,
+  );
 
 /** A publishing phase's report in `text`, exactly one; else why not. */
 export const decodePublishReport = (text: string): Decoded<PublishReport> => {

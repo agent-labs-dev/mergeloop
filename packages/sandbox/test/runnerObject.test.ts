@@ -586,6 +586,8 @@ describe("the runner's object", () => {
       yield* Effect.yieldNow;
       // The lease is being asked for: the object still reads, and takes an event.
       expect((yield* obj.job)?.phase._tag).toBe("Accepting");
+      // Cancelled a second later: the start is told when it was accepted, not when it was cancelled.
+      yield* TestClock.adjust(1_000);
       yield* obj.event({ _tag: "Cancel", digest: "d1" });
       release();
       expect(yield* Fiber.join(start)).toEqual({ _tag: "Accepted", acceptedAt: 0 });

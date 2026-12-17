@@ -434,3 +434,18 @@ export const apply = async (wt: string, patch: string) => {
     what: "git apply",
   });
 };
+
+/**
+ * A worktree of `repo` at `dir`, detached at `rev`, any left at `dir` removed first: `crates/git`'s
+ * `add_worktree`. It writes `repo`'s administrative files (`.git/worktrees/`): see `bench.ts` for
+ * how calls on one repository are kept from running at once.
+ */
+export const addWorktree = async (repo: string, dir: string, rev: string) => {
+  await removeWorktree(repo, dir).catch(() => {});
+  await git(repo, [...fixed("worktree", "add", "-q", "--detach"), operand(dir), operand(rev)]);
+};
+
+/** Removes the worktree at `dir`, changes and all, and its entry in `repo`'s administrative files. */
+export const removeWorktree = async (repo: string, dir: string) => {
+  await git(repo, [...fixed("worktree", "remove", "--force"), operand(dir)]);
+};

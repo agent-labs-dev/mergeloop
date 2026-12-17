@@ -164,3 +164,28 @@ async fn the_excerpt_fixtures_are_what_the_rust_shows() {
         path.display()
     );
 }
+
+/// The file `unsafe_file` finds in each list of `packages/job/test/fixtures/unsafe.inputs.json`, or
+/// none, held to `unsafe.rust.jsonl`.
+#[test]
+fn the_unsafe_file_fixtures_are_what_the_rust_refuses() {
+    let lists: Vec<Vec<String>> = serde_json::from_str(
+        &std::fs::read_to_string(dir().join("unsafe.inputs.json")).expect("inputs"),
+    )
+    .expect("json");
+    let written: String = lists
+        .iter()
+        .map(|files| format!("{}\n", json!(super::unsafe_file(files))))
+        .collect();
+    let path = dir().join("unsafe.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &written).expect("write the fixtures");
+        return;
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        kept == written,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

@@ -9,8 +9,8 @@
 // `poll_chatgpt_login`), each with the tests that show it. "providers" is
 // `test/providers.test.ts`, "routes" `test/providerRoutes.test.ts`, "sign-in" `test/signIn.ts`,
 // "walk" the caller walk (`walk.test.ts`, its rules in `walk.ts`), "fixtures" the wrong ports it
-// rejects (`fixtures.test.ts`, "a model provider called subtly wrong" and "the sign-in run subtly
-// wrong").
+// rejects (`test/sweeps/fixtures.test.ts`, "a model provider called subtly wrong" and "the
+// sign-in run subtly wrong").
 //
 // 1. The same requests as the Rust's. For the same inputs, each request's method, URL, headers and
 //    body are those the Rust's own code sends, and the same is read from each answer: the key's

@@ -34,7 +34,11 @@ const harness = (
     lease?: number;
   } = {},
 ) => {
-  let state = Custody.start(runProps, 0, o.deadline ?? 1_000_000);
+  // Minted as the phase starts, before the container does.
+  const tokens = Object.fromEntries(
+    Custody.needs(runProps).map((c) => [c, { token: `fake-${c}-1`, expiresAt: 3_600_000 }]),
+  );
+  let state = Custody.start(runProps, 0, o.deadline ?? 1_000_000, tokens);
   let now = 0;
   const log: Array<string> = [];
   const sent: Array<{ url: string; auth: string | undefined; redirect: string }> = [];
@@ -44,53 +48,46 @@ const harness = (
   /** The response bytes the runner still has to lease, honoured to the byte. */
   let bytes = o.bytes ?? 1e12;
   const leased: Array<number> = [];
-  let minted = 0;
   let revoke: "ok" | "fail" = "ok";
   let answer: (url: string) => Response = () => new Response("ok");
   let runnerCalls = 0;
-  const custody = new Custody.Custody(
-    {
-      transaction: async (f) => {
-        const r = f(state);
-        state = r.state;
-        return r.out;
-      },
-      read: async () => state,
-    },
-    {
-      mint: async ({ contents }) => {
-        log.push(`mint ${contents}`);
-        return { token: `fake-${contents}-${++minted}`, expiresAt: now + 3_600_000 };
-      },
-      revoke: async (token) => {
-        log.push(`revoke ${token}`);
-        if (revoke === "fail") throw new Error("503");
-      },
-    },
-    { now: () => now, after: () => new Promise(() => {}) },
-  );
+  /** Every call to a port, in order. */
+  const ports: Array<string> = [];
+  /** The runner: one transaction per event, then the revokes the record owes, run after it. */
+  const apply = (e: Custody.Event) => {
+    const r = Custody.step(state, e);
+    state = r.state;
+    for (const token of Custody.owed(state, now)) {
+      log.push(`revoke ${token}`);
+      if (revoke === "ok") state = Custody.step(state, { _tag: "Revoked", token }).state;
+    }
+    return r.answer;
+  };
   const deps: Send.Deps = {
-    custody: {
-      request: (d) => {
-        runnerCalls++;
-        return custody.request(d);
-      },
+    grant: async (decision, external) => {
+      runnerCalls++;
+      ports.push("grant");
+      const answer = apply({ _tag: "Request", decision, now, spent: external && requests <= 0 });
+      if (external && (answer._tag === "Pass" || answer._tag === "Inject")) requests--;
+      return answer;
     },
     budgets: {
-      request: async () => requests-- > 0,
       responseBytes: async (n) => {
+        ports.push("responseBytes");
         leased.push(n);
         if (bytes < n) return false;
         bytes -= n;
         return true;
       },
       denied: async (d) => {
+        ports.push("denied");
         runnerCalls++;
         denials.push(d);
         return denials.length <= (o.denials ?? 1_000);
       },
     },
     fetch: async (url, init) => {
+      ports.push("fetch");
       const auth = init.headers.find(([n]) => n === "authorization")?.[1];
       sent.push({ url, auth, redirect: init.redirect });
       inits.push({ body: init.body, length: init.length });
@@ -106,7 +103,7 @@ const harness = (
     denials,
     log,
     leased,
-    custody,
+    ports,
     state: () => state,
     runnerCalls: () => runnerCalls,
     send,
@@ -125,8 +122,7 @@ const harness = (
       if (x.answer !== undefined) answer = x.answer;
     },
     end: async () => {
-      await custody.end();
-      await custody.settled();
+      apply({ _tag: "End" });
     },
   };
 };
@@ -200,7 +196,6 @@ describe("row 1: the job's fetch, with the read token", () => {
       "https://registry.npmjs.org/left-pad",
     );
     expect(h.state().creds.read).toEqual({ _tag: "Closed" });
-    await h.custody.settled();
     expect(h.log).toContain("revoke fake-read-1");
     const res = await h.ask(GH, "GET", REFS);
     expect(res.status).toBe(403);
@@ -214,7 +209,6 @@ describe("row 1: the job's fetch, with the read token", () => {
     await h.ask(GH, "GET", REFS);
     h.set({ revoke: "fail" });
     await h.ask(BOX, "POST", "http://job.mergeloop.internal/jobs/self/done");
-    await h.custody.settled();
     expect(h.state().owed.map((o) => o.token)).toEqual(["fake-read-1"]);
     expect((await h.ask(GH, "POST", PACK)).status).toBe(403);
     expect(h.sent.filter((s) => s.auth !== undefined).length).toBe(1);
@@ -225,7 +219,6 @@ describe("row 1: the job's fetch, with the read token", () => {
     await h.ask(GH, "GET", REFS);
     h.set({ now: Windows.FETCH_WINDOW_MS + 1 });
     expect((await h.ask(GH, "POST", PACK)).status).toBe(403);
-    await h.custody.settled();
     expect(h.log).toContain("revoke fake-read-1");
   });
 
@@ -246,7 +239,6 @@ describe("row 1: the job's fetch, with the read token", () => {
     });
     const last = await h.ask(GH, "POST", PACK);
     expect(h.sent.at(-1)?.auth).toBe(basic("fake-read-1"));
-    await h.custody.settled();
     expect(h.log).toContain("revoke fake-read-1");
     finish();
     await last.text();
@@ -279,7 +271,7 @@ describe("P1: a Publisher's fetch, with the read token", () => {
     const h = harness(P, { deadline: 100 });
     h.set({ now: 101 });
     expect((await h.ask(P, "GET", REFS)).status).toBe(403);
-    expect(h.log).not.toContain("mint read");
+    expect(h.sent).toEqual([]);
   });
 });
 
@@ -491,5 +483,64 @@ describe("a refusal's record", () => {
     const res = await h.ask(npm, "GET", `https://registry.npmjs.org/${"a".repeat(400)}`);
     expect(res.status).toBe(429);
     expect(h.denials.map((d) => [d.reason, d.path.length])).toEqual([["budget", 256]]);
+  });
+});
+
+describe("a grant and its fetch", () => {
+  it("have no call to any port between them: what custody granted is what goes out", async () => {
+    const h = harness(GH);
+    await h.ask(GH, "GET", REFS);
+    expect(h.ports).toEqual(["grant", "fetch"]);
+  });
+
+  it("past the budget of requests: no window sees it, nothing goes out, 429 recorded", async () => {
+    const h = harness(GH, { requests: 0 });
+    const res = await h.ask(GH, "GET", REFS);
+    expect(res.status).toBe(429);
+    expect(h.state().run.windows[0]).toMatchObject({ uses: 0, closed: null });
+    expect(h.sent).toEqual([]);
+    expect(h.denials.map((d) => d.reason)).toEqual(["budget"]);
+  });
+});
+
+describe("response bytes asked for at once", () => {
+  it("by 97 responses together, take one lease, all waiting on it", async () => {
+    const npm = props({ host: "registry.npmjs.org" });
+    const h = harness(npm);
+    h.set({ answer: () => new Response("x") });
+    const answers = await Promise.all(
+      Array.from({ length: 97 }, (_, i) => h.ask(npm, "GET", `https://registry.npmjs.org/p${i}`)),
+    );
+    const texts = await Promise.all(answers.map((r) => r.text()));
+    expect(texts.every((t) => t === "x")).toBe(true);
+    expect(h.leased).toEqual([64 * 1024 ** 2]);
+  });
+});
+
+describe("the bodies a refusal leaves", () => {
+  it("are cancelled on the bare 404 too", async () => {
+    const h = harness(GH);
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array([1]));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const res = await h.send(
+      { bad: true },
+      new Request(PACK, { method: "POST", body, duplex: "half" } as RequestInit),
+    );
+    expect(res.status).toBe(404);
+    expect(cancelled).toBe(true);
+  });
+
+  it("go with no length on a HEAD, even one that says its length is 0", async () => {
+    const npm = props({ host: "registry.npmjs.org" });
+    const h = harness(npm);
+    await h.ask(npm, "HEAD", "https://registry.npmjs.org/left-pad", { "content-length": "0" });
+    expect(h.inits).toEqual([{ body: null, length: null }]);
   });
 });

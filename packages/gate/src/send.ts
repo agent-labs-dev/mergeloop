@@ -1,15 +1,16 @@
 // The gate's sender: one request from a container, decided (`decide.ts`), granted or refused by the
-// run's custody (`custody.ts`) in the one step that sees it, then sent upstream with its row's token
-// injected.
+// runner in the one step of the run's custody (`custody.ts`) that sees it, then sent upstream with
+// its row's token injected.
 //
 // - Props that do not decode get a bare 404, and touch nothing: no custody, no budget, no record.
 // - A refusal answers 403 with its reason in the body, so the job's output can show it, and is
 //   recorded as a denial. Once the job's budget of denials is spent, a refusal is 429, with no
 //   call to the runner at all: neither custody nor the denials record hears of it. Every refusal
 //   cancels the request's body.
-// - A request on an external row counts against the job's budget of requests; past it, 429,
-//   recorded. The mailbox, the model proxy and the bundle's parts are not external, and count
-//   against neither that budget nor the response bytes.
+// - A request on an external row counts against the job's budget of requests, in the same answer
+//   as its grant; past it, 429, recorded, and no window sees it. The mailbox, the model proxy and
+//   the bundle's parts are not external, and count against neither that budget nor the response
+//   bytes. Nothing is awaited between a grant and the fetch it is for.
 // - A token goes on only as custody grants it: a git row's as the Rust's job sent one, `Basic` of
 //   `x-access-token:<token>`; the API's (row P3) as `Bearer`. `decide` keeps the container's own
 //   `authorization` on no external row.
@@ -17,14 +18,19 @@
 //   came, and the request that follows it passes the gate again, as any other.
 // - What an external row's upstream answers is read within the job's budget of response bytes: a
 //   pool for the job, filled a lease at a time from the runner and spent byte by byte, whatever the
-//   response. Past it, the body is cut. An eviction loses at most one lease's unspent bytes.
+//   response. Responses short of bytes at once wait on the one lease being asked for. Past the
+//   budget, the body is cut. An eviction loses at most one lease's unspent bytes.
 import { type Budgets, RESPONSE_LEASE } from "./budgets.ts";
 import type * as Custody from "./custody.ts";
-import { type Denial, decide, type Reason } from "./decide.ts";
+import { type Decision, type Denial, decide, type Reason } from "./decide.ts";
 
 export interface Deps {
-  /** The run's custody: one transaction sees the request and gives its grant. */
-  readonly custody: { readonly request: Custody.Custody["request"] };
+  /**
+   * The runner's answer to one request, in one transaction of its record: the custody step, with
+   * the job's budget of requests checked and spent for a request to an external host. Nothing is
+   * awaited between this answer and the fetch.
+   */
+  readonly grant: (decision: Decision, external: boolean) => Promise<Custody.Grant>;
   readonly budgets: Budgets;
   /**
    * Sends the request upstream. `body` and `length` are both null for a request with no body
@@ -74,12 +80,22 @@ export const sender = (deps: Deps) => {
   /** The job's budget of denials is spent: no refusal reaches the runner again. */
   let deniedSpent = false;
 
+  /** The one lease being asked for, which every response short of bytes waits on. */
+  let refilling: Promise<boolean> | undefined;
+  const refill = () =>
+    (refilling ??= deps.budgets
+      .responseBytes(lease)
+      .then((ok) => {
+        if (ok) pool += lease;
+        return ok;
+      })
+      .finally(() => {
+        refilling = undefined;
+      }));
   const spend = async (n: number) => {
-    while (pool < n) {
-      if (!(await deps.budgets.responseBytes(lease)))
+    while (pool < n)
+      if (!(await refill()))
         throw new Error("mergeloop gate: the job's budget of response bytes is spent");
-      pool += lease;
-    }
     pool -= n;
   };
 
@@ -114,13 +130,12 @@ export const sender = (deps: Deps) => {
       return new Response(null, { status: 404 });
     }
     if (decision._tag === "Deny" && deniedSpent) return refuse(req, decision.denial, false);
-    const grant = await deps.custody.request(decision);
+    const external = decision._tag === "Allow" && decision.url.startsWith("https://");
+    const grant = await deps.grant(decision, external);
     if (decision._tag === "Deny") return refuse(req, decision.denial);
     const host = new URL(decision.url).host;
     if (grant._tag === "Refused") return refuse(req, denialOf(decision.url, host, "window"));
-    const external = decision.url.startsWith("https://");
-    if (external && !(await deps.budgets.request()))
-      return refuse(req, denialOf(decision.url, host, "budget"));
+    if (grant._tag === "OverBudget") return refuse(req, denialOf(decision.url, host, "budget"));
     const headers = [...decision.headers];
     if (grant._tag === "Inject")
       headers.push(["authorization", authorization(decision.row, grant.token)]);

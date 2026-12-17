@@ -66,7 +66,8 @@ export const plainOutput = (output: string): string => {
     switch (state) {
       case "ground":
         if (c === 0x0a || c === 0x09) out += ch;
-        else if (c >= 0x20 && c !== 0x7f) out += ch;
+        // As `vte`'s ground state: the C1 controls are executed, so dropped; DEL is printed.
+        else if (c >= 0x20 && !(c >= 0x80 && c <= 0x9f)) out += ch;
         break;
       case "escape":
         if (c >= 0x20 && c <= 0x2f) state = "intermediate";

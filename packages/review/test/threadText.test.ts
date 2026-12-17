@@ -73,7 +73,7 @@ describe("the parts of a thread", () => {
         "\u001b[1;31mred\u001b[0m\r\n\u001b]8;;u\u001b\\link\u001b]8;;\u001b\\\tx\u0007y",
       ),
     ).toBe("red\nlink\txy");
-    expect(plainOutput("a\u001b(Bb\u001bPq...\u001b\\c\u007fd")).toBe("abcd");
+    expect(plainOutput("a\u001b(Bb\u001bPq...\u001b\\c\u007fd")).toBe("abc\u007fd");
   });
 
   it("a line break or a tab inside an escape sequence is kept, as the Rust's parser executes it", () => {

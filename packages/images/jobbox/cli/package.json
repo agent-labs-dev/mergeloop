@@ -1,0 +1,10 @@
+{
+  "name": "mergeloop-jobbox-cli",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The agent CLIs the JobBox image installs, at exact versions; package-lock.json holds each tarball's checksum.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.332",
+    "@openai/codex": "0.172.0"
+  }
+}

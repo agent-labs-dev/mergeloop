@@ -1,0 +1,13 @@
+# Debian bookworm as it stood at one instant: every package comes from this dated snapshot, and apt
+# checks each one against the archive's signed Release file.
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/20261208T000000Z
+Suites: bookworm bookworm-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian-security/20261208T000000Z
+Suites: bookworm-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

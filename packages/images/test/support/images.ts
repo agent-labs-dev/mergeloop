@@ -49,7 +49,41 @@ export const PUBLISHER: Spec = {
   limit: "25m",
 };
 
-export const SPECS: ReadonlyArray<Spec> = [PUBLISHER];
+/** The job's own box: its program runs as the base image's `node`. */
+export const JOBBOX: Spec = {
+  name: "jobbox",
+  dockerfile: "jobbox/Dockerfile",
+  entrypoint: "jobbox/entrypoint.sh",
+  sources: "jobbox/debian.sources",
+  suites: [
+    ["debian", "bookworm bookworm-updates"],
+    ["debian-security", "bookworm-security"],
+  ],
+  user: "node",
+  userFromBase: true,
+  home: "/home/node",
+  exports: [
+    ["HOME", "/home/node"],
+    // The one directory on it the program may write comes last.
+    [
+      "PATH",
+      "/usr/local/cargo/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin:/home/node/go/bin",
+    ],
+    ["RUSTUP_HOME", "/usr/local/rustup"],
+    ["CARGO_HOME", "/home/node/.cargo"],
+    ["NODE_EXTRA_CA_CERTS", CA_STORE],
+    ["SSL_CERT_FILE", CA_STORE],
+    ["REQUESTS_CA_BUNDLE", CA_STORE],
+    ["PIP_CERT", CA_STORE],
+    ["CARGO_HTTP_CAINFO", CA_STORE],
+    ["GIT_SSL_CAINFO", CA_STORE],
+    ["UV_NATIVE_TLS", "1"],
+  ],
+  program: "mergeloop-job",
+  limit: "47m",
+};
+
+export const SPECS: ReadonlyArray<Spec> = [PUBLISHER, JOBBOX];
 
 /** Where every box is told its mailbox is. */
 export const REMOTE = "http://job.mergeloop.internal/jobs/self";

@@ -13,7 +13,14 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       expectedHead: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
       task: "review",
       // Changed: params added, as a review now requires (R3-F5).
-      params: { base: "main", since: null },
+      params: {
+        answered: [],
+        sent_back: [],
+        since: null,
+        reviewed: null,
+        depth: "standard",
+        max_turns: 100,
+      },
       agent: true,
       publishMode: "move",
       trunk: "main",

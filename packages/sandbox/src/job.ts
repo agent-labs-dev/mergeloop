@@ -1,7 +1,10 @@
 // What a job is, as the runner holds it: the request, what GitHub says of the PR, the job derived
 // from that, and the runner's key. What is fetched and whether an agent runs come from GitHub's
 // record of the PR, never from the request.
+import { Task as SpecTask } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 
 /** A JSON value: all a request's settings can hold. */
 export type Json =
@@ -133,22 +136,76 @@ export const isCommit = (u: unknown): u is string =>
 export const namesItsBase = (req: Request): boolean =>
   ["trunk", "trunkSha", "base", "upstream", "update"].every((k) => Object.hasOwn(req, k));
 
-/** A review's own: what its spec is made with, past the PR. */
+/**
+ * Each task's own, as its job spec's task carries it on the wire, the Rust's `Task` names and all:
+ * decoded by that task's schema (`@mergeloop/protocol`), exactly, so what is asked is what the job
+ * is given. What GitHub shows, and a PR can shape, is bounded: a failed check's name and details,
+ * an author's reply, a human's answer and question.
+ */
+/** A failed check, as GitHub shows it: what a fix is told. */
+export type Failure = { readonly name: string; readonly details: string };
+export type FixParams = { readonly failures: ReadonlyArray<Failure> };
 export type ReviewParams = {
-  /** Where its changes start: the trunk, or the layer below. */
-  readonly base: string;
-  /** Review only the commits after this one. */
+  /** What humans answered on earlier heads, each a `Review.Answered` as the spec encodes it. */
+  readonly answered: ReadonlyArray<Json>;
+  /** What the last review sent back, each a `Review.SentBack`. */
+  readonly sent_back: ReadonlyArray<Json>;
+  /** The approved head, when only the commits after it need reading. */
   readonly since: string | null;
+  /** The head the last review's findings went back on. */
+  readonly reviewed: string | null;
+  readonly depth: "quick" | "standard" | "deep";
+  readonly max_turns: number;
+};
+export type AnswerParams = {
+  /** The finding asked about, a `Review.Finding` as the spec encodes it. */
+  readonly finding: Json;
+  readonly question: string;
+  /** The finding went back to the author, and this is their reply. */
+  readonly sent_back: boolean;
 };
 
-/** An answer's own: the review it answers about, and the question. */
-export type AnswerParams = {
-  readonly reviewId: number;
-  readonly question: {
-    readonly id: string;
-    readonly finding: string | null;
-    readonly body: string;
-  };
+/** The most failed checks a fix is told of, the longest name of one, and the most of its details. */
+export const FAILURES_MAX = 32;
+export const CHECK_NAME_MAX = 256;
+export const DETAILS_MAX = 32 * 1024;
+/** The most findings a review is told were answered, or went back, on earlier heads. */
+export const EARLIER_MAX = 100;
+/** The longest reply, answer note, or question a request carries from GitHub. */
+export const SAID_MAX = 16 * 1024;
+
+const PARAMS: Readonly<Record<"fix" | "review" | "answer", ReadonlyArray<string>>> = {
+  fix: ["failures"],
+  review: ["answered", "sent_back", "since", "reviewed", "depth", "max_turns"],
+  answer: ["finding", "question", "sent_back"],
+};
+const SPEC_TASK = { fix: "fix_checks", review: "review", answer: "question" } as const;
+const decodeTask = Schema.decodeUnknownExit(SpecTask, { onExcessProperty: "error" });
+
+/** Why `p` is not task `task`'s parameters, if it is not. */
+const paramsInvalid = (task: "fix" | "review" | "answer", p: unknown): string | undefined => {
+  if (!isObject(p) || !exactly(p, PARAMS[task])) return "params";
+  if (Exit.isFailure(decodeTask({ type: SPEC_TASK[task], ...p }))) return "params";
+  const long = (u: unknown, max: number) => typeof u === "string" && u.length > max;
+  if (task === "fix") {
+    const f = p.failures as ReadonlyArray<Failure>;
+    if (f.length > FAILURES_MAX) return "params.failures";
+    if (f.some((x) => long(x.name, CHECK_NAME_MAX) || long(x.details, DETAILS_MAX)))
+      return "params.failures";
+  }
+  if (task === "review") {
+    const answered = p.answered as ReadonlyArray<{ answer: { note?: unknown } }>;
+    const back = p.sent_back as ReadonlyArray<{ reply?: unknown }>;
+    if (answered.length > EARLIER_MAX || back.length > EARLIER_MAX) return "params.earlier";
+    if (
+      answered.some((a) => long(a.answer.note, SAID_MAX)) ||
+      back.some((b) => long(b.reply, SAID_MAX))
+    )
+      return "params.earlier";
+    if (!Number.isSafeInteger(p.max_turns)) return "params";
+  }
+  if (task === "answer" && long(p.question, SAID_MAX)) return "params.question";
+  return undefined;
 };
 
 /**
@@ -156,14 +213,19 @@ export type AnswerParams = {
  * leaf a JSON value. What the record keeps, and what its digest covers, is exactly this.
  */
 export type Request =
-  | (Asked & { readonly task: "rebase" | "fix" })
+  | (Asked & { readonly task: "rebase" })
+  | (Asked & { readonly task: "fix"; readonly params: FixParams })
   | (Asked & { readonly task: "review"; readonly params: ReviewParams })
   | (Asked & { readonly task: "answer"; readonly params: AnswerParams });
 
 export type Task = Request["task"];
 
-/** The most a request's text may hold, in UTF-16 code units: what is stored, settings and all. */
-export const REQUEST_MAX_CHARS = 64 * 1024;
+/**
+ * The most a request's text may hold, in UTF-16 code units: what is stored, settings and a review's
+ * earlier findings and all. At three bytes a unit, it stays within the 2 MB a SQLite row holds,
+ * with the rest of the record.
+ */
+export const REQUEST_MAX_CHARS = 512 * 1024;
 /** The deepest a request's JSON may nest, its settings included. */
 export const REQUEST_MAX_DEPTH = 32;
 
@@ -262,7 +324,7 @@ const shaped = (
   const task = u.task;
   if (task !== "rebase" && task !== "fix" && task !== "review" && task !== "answer")
     return invalid("task");
-  const withParams = task === "review" || task === "answer";
+  const withParams = task !== "rebase";
   if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
   if (!isString(u.requesterTag) || !isString(u.requesterId)) return invalid("a text field");
   if (!isCommit(u.expectedHead)) return invalid("expectedHead");
@@ -282,20 +344,11 @@ const shaped = (
   } else if (u.upstream !== null) return invalid("upstream");
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
-  const p = u.params;
   const settings = settingsInvalid(u.settings);
   if (settings !== undefined) return invalid(settings);
-  if (task === "review") {
-    if (!isObject(p) || !exactly(p, ["base", "since"])) return invalid("params");
-    if (!isString(p.base) || !(p.since === null || isString(p.since))) return invalid("params");
-  }
-  if (task === "answer") {
-    if (!isObject(p) || !exactly(p, ["reviewId", "question"])) return invalid("params");
-    const q = p.question;
-    if (!isInt(p.reviewId) || !isObject(q)) return invalid("params");
-    if (!exactly(q, ["id", "finding", "body"]) || !isString(q.id) || !isString(q.body))
-      return invalid("params");
-    if (!(q.finding === null || isString(q.finding))) return invalid("params");
+  if (task !== "rebase") {
+    const params = paramsInvalid(task, u.params);
+    if (params !== undefined) return invalid(params);
   }
   return { _tag: "Request", request: u as unknown as Request };
 };

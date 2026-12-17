@@ -52,21 +52,28 @@ const requestOf = (task: J.Task, rand: () => number): J.Request =>
     upstream: null,
     update: "rebase",
     settings: settingsOf(rand),
-    ...(task === "review"
-      ? {
-          params: {
-            base: "base0",
-            since: rand() < 0.5 ? null : "since0",
-          },
-        }
-      : task === "answer"
+    ...(task === "fix"
+      ? { params: { failures: [{ name: "test", details: rand() < 0.5 ? "" : "1 failed" }] } }
+      : task === "review"
         ? {
             params: {
-              reviewId: 9,
-              question: { id: "q1", finding: rand() < 0.5 ? null : "f1", body: "why?" },
+              answered: [],
+              sent_back: [],
+              since: rand() < 0.5 ? null : "since0",
+              reviewed: rand() < 0.5 ? null : "reviewed0",
+              depth: pick(rand, ["quick", "standard", "deep"] as const),
+              max_turns: 100,
             },
           }
-        : {}),
+        : task === "answer"
+          ? {
+              params: {
+                finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
+                question: "why?",
+                sent_back: rand() < 0.5,
+              },
+            }
+          : {}),
   }) as J.Request;
 
 /** Every leaf of `value`, by its path, each changed alone. */
@@ -275,13 +282,9 @@ describe("what a job is asked", () => {
           refused(`without ${f}`, without);
         }
         refused("an extra field", { ...r, extra: 1 });
-        // Another task, with this one's params or none: only a rebase and a fix share a shape.
+        // Another task, with this one's params or none: no two share a shape.
         for (const other of TASKS)
-          if (
-            other !== task &&
-            !(["rebase", "fix"].includes(task) && ["rebase", "fix"].includes(other))
-          )
-            refused(`as ${other}`, { ...r, task: other });
+          if (other !== task) refused(`as ${other}`, { ...r, task: other });
         refused("a fractional repo id", { ...r, repoId: 4.2 });
         refused("not an object", [r]);
         for (const [path] of changedAlone(r))
@@ -291,24 +294,28 @@ describe("what a job is asked", () => {
   });
 
   it("takes a request at its bounds, and refuses one past them", () => {
-    const base = requestOf("review", prng(3));
-    // Its text at the size bound, then one over: filled with verify commands, each within its own.
-    const withVerify = (chars: number) => {
-      const empty = JSON.stringify({ ...base, settings: { ...base.settings, verify: [] } }).length;
+    const base = requestOf("fix", prng(3)) as Extract<J.Request, { task: "fix" }>;
+    // Its text at the size bound, then one over: filled with failed checks' details, each within
+    // its own bound.
+    const withDetails = (chars: number) => {
+      const empty = JSON.stringify({ ...base, params: { failures: [] } }).length;
+      const one = JSON.stringify({ name: "t", details: "" }).length;
       const left = chars - empty;
-      // Each command takes its text, two quotes, and a comma but the first.
-      const k = Math.ceil((left + 1) / (J.COMMAND_MAX + 3));
-      const text = left - 2 * k - (k - 1);
-      const verify = Array.from({ length: k }, (_, i) =>
-        "x".repeat(Math.floor(text / k) + (i < text % k ? 1 : 0)),
-      );
-      return { ...base, settings: { ...base.settings, verify } };
+      // Each failure takes its fields, its details, and a comma but the first.
+      const k = Math.ceil((left + 1) / (J.DETAILS_MAX + one + 1));
+      const text = left - k * one - (k - 1);
+      const failures = Array.from({ length: k }, (_, i) => ({
+        name: "t",
+        details: "x".repeat(Math.floor(text / k) + (i < text % k ? 1 : 0)),
+      }));
+      return { ...base, params: { failures } };
     };
-    const at = withVerify(J.REQUEST_MAX_CHARS);
+    const at = withDetails(J.REQUEST_MAX_CHARS);
     expect(JSON.stringify(at).length).toBe(J.REQUEST_MAX_CHARS);
     expect(J.decodeRequest(at)._tag).toBe("Request");
-    const past = { ...at, settings: { ...at.settings, verify: [...at.settings.verify] } };
-    past.settings.verify[0] = `${past.settings.verify[0]}x`;
+    const failures = [...at.params.failures];
+    failures[0] = { name: "t", details: `${failures[0]?.details.slice(1)}xx` };
+    const past = { ...at, params: { failures } };
     expect(J.decodeRequest(past)).toEqual({ _tag: "Invalid", reason: "too large" });
     // Nesting past the depth bound is refused as such, before it is read; at it, by its shape.
     const nested = (n: number): J.Json => {

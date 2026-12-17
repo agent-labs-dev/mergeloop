@@ -106,18 +106,19 @@ describe("the JobBox's read window", () => {
   it("never outlives the job's deadline", () => {
     const run = Windows.open(gh, 0, 100);
     expect(run.windows[0]?.until).toBe(100);
-    expect(Windows.see(run, decide(gh, ...FETCH), 101)).toMatchObject({ refused: true });
+    expect(Windows.see(run, decide(gh, ...FETCH), 100)).toMatchObject({ refused: true });
   });
 
   it(`closes ${Windows.FETCH_WINDOW_MS / 60_000} minutes after it opened`, () => {
     const run = Windows.open(gh, 1_000, 1e12);
-    expect(Windows.see(run, decide(gh, ...FETCH), 1_000 + Windows.FETCH_WINDOW_MS).inject).toBe(
+    expect(Windows.see(run, decide(gh, ...FETCH), 999 + Windows.FETCH_WINDOW_MS).inject).toBe(
       "read",
     );
-    const late = Windows.see(run, decide(gh, ...FETCH), 1_001 + Windows.FETCH_WINDOW_MS);
+    // Closed at the instant: a request then gets no token.
+    const late = Windows.see(run, decide(gh, ...FETCH), 1_000 + Windows.FETCH_WINDOW_MS);
     expect(late).toMatchObject({ inject: null, refused: true });
     expect(late.closed.map((w) => w.closed)).toEqual(["expired"]);
-    expect(Windows.expire(run, 1_001 + Windows.FETCH_WINDOW_MS).closed.length).toBe(1);
+    expect(Windows.expire(run, 1_000 + Windows.FETCH_WINDOW_MS).closed.length).toBe(1);
   });
 
   it("closes when the job ends", () => {
@@ -176,8 +177,8 @@ describe("a Publisher's windows", () => {
   it("reads until its phase's deadline", () => {
     const p = publisher("preparing");
     const run = Windows.open(p, 0, 100);
-    expect(Windows.see(run, decide(p, ...FETCH), 100).inject).toBe("read");
-    expect(Windows.see(run, decide(p, ...FETCH), 101)).toMatchObject({ refused: true });
+    expect(Windows.see(run, decide(p, ...FETCH), 99).inject).toBe("read");
+    expect(Windows.see(run, decide(p, ...FETCH), 100)).toMatchObject({ refused: true });
   });
 
   it("writes objects only while publishing, past its fetch, to its deadline", () => {
@@ -188,7 +189,7 @@ describe("a Publisher's windows", () => {
       [api, BLOB],
     ]);
     expect(seen[1]?.inject).toBe("write");
-    expect(Windows.see(seen[1]?.run as Windows.Run, decide(api, ...BLOB), 101)).toMatchObject({
+    expect(Windows.see(seen[1]?.run as Windows.Run, decide(api, ...BLOB), 100)).toMatchObject({
       refused: true,
     });
     expect(Windows.open(publisher("preparing"), 0, 100).windows.map((w) => w.credential)).toEqual([

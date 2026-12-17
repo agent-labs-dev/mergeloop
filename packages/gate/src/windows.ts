@@ -10,6 +10,9 @@
 // - as the `FETCH_USES`th request on row 1 is let through, with the token on it;
 // - `FETCH_WINDOW_MS` after it opened, the Rust's fetch timeout, or at the job's deadline if sooner.
 //
+// A window is closed at its closing time itself: a request at that instant gets no token, and an
+// alarm then closes it.
+//
 // A Publisher's read window (P1) opens as it starts and closes when it reports `fetched` to its
 // mailbox, or at its phase's deadline. Its write window (P3 while `publishing`, P2 for a fork's
 // `push`) lasts the phase, to its deadline.
@@ -100,7 +103,7 @@ export const see = (run: Run, decision: Decision, now: number): Seen => {
   const row = allowed?.row;
   const path = allowed === undefined ? "" : pathOf(allowed.url);
   const first = closing(run, (w) => {
-    if (now > w.until) return "expired";
+    if (now >= w.until) return "expired";
     if (w.credential !== "read") return null;
     if (run.role === "job") {
       const fetching =
@@ -136,4 +139,4 @@ export const end = (run: Run) => closing(run, () => "ended");
 
 /** Windows whose time is up at `now`, closed: what an alarm does, with no request to see. */
 export const expire = (run: Run, now: number) =>
-  closing(run, (w) => (now > w.until ? "expired" : null));
+  closing(run, (w) => (now >= w.until ? "expired" : null));

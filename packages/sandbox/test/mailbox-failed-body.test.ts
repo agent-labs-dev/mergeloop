@@ -21,6 +21,13 @@ it.effect("cancels an unread body before answering a part-store failure", () =>
       base: null,
       upstream: null,
       update: "rebase",
+      settings: {
+        provider: "anthropic",
+        model: "claude-opus-5-5",
+        effort: "medium",
+        verify: [],
+        settingsUrl: null,
+      },
     };
     let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0)
       .job as R.Job;

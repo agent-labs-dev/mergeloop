@@ -12,6 +12,33 @@ export type Json =
   | ReadonlyArray<Json>
   | { readonly [key: string]: Json };
 
+/** Whose model the agent runs: the job spec's `provider`. */
+export type Provider = "anthropic" | "openai" | "openrouter";
+
+/**
+ * What the job's spec takes from the repo's and the workspace's configuration, as the Rust's
+ * `job_spec` reads it: the agent's provider, model and effort for this job's task (the task's own
+ * model over the default, as `AgentSettings::model` picks it), the repo's verify commands, and the
+ * workspace's settings page a failure links to (none for a fork's PR).
+ */
+// A type, not an interface: a request is JSON, and only a type literal is one by its shape.
+export type Settings = {
+  readonly provider: Provider;
+  readonly model: string;
+  readonly effort: string;
+  readonly verify: ReadonlyArray<string>;
+  readonly settingsUrl: string | null;
+};
+
+/** The longest model name and effort a request names, in UTF-16 code units. */
+export const MODEL_MAX = 256;
+export const EFFORT_MAX = 64;
+/** The most verify commands a request names, and the longest of each. */
+export const VERIFY_MAX = 32;
+export const COMMAND_MAX = 4096;
+/** The longest settings page a request names. */
+export const URL_MAX = 2048;
+
 /** How a rebase brings the PR up to date with its trunk: the job spec's `update`. */
 export type Update = "rebase" | "merge" | "either";
 
@@ -39,6 +66,7 @@ type Asked = {
   /** A stack layer's: the layer below's head as it was, from which the layer's own commits start. */
   readonly upstream: string | null;
   readonly update: Update;
+  readonly settings: Settings;
 };
 
 /**
@@ -79,8 +107,6 @@ export type ReviewParams = {
   readonly base: string;
   /** Review only the commits after this one. */
   readonly since: string | null;
-  /** The review's settings, with its model, as the requester encoded them. */
-  readonly settings: Json;
 };
 
 /** An answer's own: the review it answers about, and the question. */
@@ -91,7 +117,6 @@ export type AnswerParams = {
     readonly finding: string | null;
     readonly body: string;
   };
-  readonly settings: Json;
 };
 
 /**
@@ -148,6 +173,7 @@ const ASKED = [
   "base",
   "upstream",
   "update",
+  "settings",
   "task",
 ] as const;
 
@@ -175,6 +201,26 @@ export const decodeRequest = (
   if (text.length > REQUEST_MAX_CHARS) return invalid("too large");
   if (depthOf(text) > REQUEST_MAX_DEPTH) return invalid("too deep");
   return shaped(JSON.parse(text) as unknown);
+};
+
+const isText = (u: unknown, max: number): u is string =>
+  typeof u === "string" && u !== "" && u.length <= max;
+
+/** Why `u` is not a request's settings, if it is not: their field, named. */
+const settingsInvalid = (u: unknown): string | undefined => {
+  if (!isObject(u) || !exactly(u, ["provider", "model", "effort", "verify", "settingsUrl"]))
+    return "settings";
+  if (u.provider !== "anthropic" && u.provider !== "openai" && u.provider !== "openrouter")
+    return "settings.provider";
+  if (!isText(u.model, MODEL_MAX)) return "settings.model";
+  if (!isText(u.effort, EFFORT_MAX)) return "settings.effort";
+  const v = u.verify;
+  if (!Array.isArray(v) || v.length > VERIFY_MAX || !v.every((c) => isText(c, COMMAND_MAX)))
+    return "settings.verify";
+  const url = u.settingsUrl;
+  if (url !== null && !(isText(url, URL_MAX) && url.startsWith("https://")))
+    return "settings.settingsUrl";
+  return undefined;
 };
 
 /** A value read from JSON text, as a request, if it has its task's shape exactly. */
@@ -209,12 +255,14 @@ const shaped = (
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
   const p = u.params;
+  const settings = settingsInvalid(u.settings);
+  if (settings !== undefined) return invalid(settings);
   if (task === "review") {
-    if (!isObject(p) || !exactly(p, ["base", "since", "settings"])) return invalid("params");
+    if (!isObject(p) || !exactly(p, ["base", "since"])) return invalid("params");
     if (!isString(p.base) || !(p.since === null || isString(p.since))) return invalid("params");
   }
   if (task === "answer") {
-    if (!isObject(p) || !exactly(p, ["reviewId", "question", "settings"])) return invalid("params");
+    if (!isObject(p) || !exactly(p, ["reviewId", "question"])) return invalid("params");
     const q = p.question;
     if (!isInt(p.reviewId) || !isObject(q)) return invalid("params");
     if (!exactly(q, ["id", "finding", "body"]) || !isString(q.id) || !isString(q.body))

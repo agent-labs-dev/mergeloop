@@ -1,0 +1,16 @@
+{
+  "name": "@mergeloop/images",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --project pins",
+    "test:images": "vitest run --project images",
+    "images:clean": "node test/support/clean.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "vitest": "^5.1.2"
+  }
+}

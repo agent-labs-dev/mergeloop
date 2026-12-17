@@ -19,6 +19,11 @@
 // (`step`), which commits them together or not at all. What each write will do is decided from
 // what it read: the store's rows of the PR, which only the repo's object writes. GitHub's rate
 // limit is the caller's to wait out; any other failure to read GitHub is read as the Rust's is.
+//
+// A layer's decision is made from one value: its ask (the PR, its head, where its changes start,
+// its unresolved threads) and every read it makes after, recorded as made (`Reads`). Its key
+// with the step is that value, so a decision stands in a step only while all it read is the same:
+// any input changed, it is made again, and what the earlier one wrote is discarded with it.
 import {
   Hold,
   type PrNumber,
@@ -46,13 +51,41 @@ export interface Step {
   readonly record: (pr: PrNumber, kind: string, message: string) => void;
   /** A write of the review's own rows, of `pr`'s decision. */
   readonly writeRows: (pr: PrNumber, write: Effect.Effect<void, StoreError>) => void;
-  /** What each decision of this step came to, by key. */
-  readonly decided: Map<string, unknown>;
 }
 
-/** What one layer's head was decided to be in a step. */
+/** What one layer's decision came to: its status, and what it writes, not yet written. */
 interface Decided {
   readonly status: ReviewStatus.ReviewStatus;
+  readonly started: boolean;
+  readonly rows: ReadonlyArray<Effect.Effect<void, StoreError>>;
+  readonly events: ReadonlyArray<readonly [string, string]>;
+}
+
+/** What a layer's decision is asked of: all of it, the only inputs it has besides its reads. */
+interface LayerAsk {
+  readonly number: PrNumber;
+  readonly head: string;
+  /** Where its changes start: the trunk, or the head of the layer below. */
+  readonly base: string;
+  readonly unresolved: number;
+}
+
+/**
+ * Every input of one decision, in the order it was read: its ask first, then each read. The
+ * decision's key is made of it, so no input of a decision is outside its key.
+ */
+class Reads {
+  private readonly log: Array<unknown>;
+  constructor(ask: LayerAsk) {
+    this.log = [["ask", ask]];
+  }
+  /** `effect`, read as `what`: its value is an input of the decision. */
+  read<A, E, R>(what: string, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
+    return Effect.tap(effect, (a) => Effect.sync(() => void this.log.push([what, a])));
+  }
+  get key(): string {
+    return JSON.stringify(this.log);
+  }
 }
 
 export interface GateInput {
@@ -110,15 +143,16 @@ export const reviewHold = (
     for (const [i, [number, head, unresolved]] of input.heads.entries()) {
       // A layer's own changes start at the layer below.
       const base = i === 0 ? input.trunk : (input.heads[i - 1]?.[1] ?? input.trunk);
-      const key = `review:${number}@${head}:${base}`;
-      // A decision for the PR already made in this step at this head and base stands; any other
-      // is made, and what an earlier one wrote for the PR is discarded with it.
-      if (input.step.decide(number, key)) {
-        const layer = yield* decide(input, number, base, head, unresolved);
-        started ||= layer.started;
-        input.step.decided.set(key, { status: layer.status } satisfies Decided);
+      const ask: LayerAsk = { number, head, base, unresolved };
+      const reads = new Reads(ask);
+      const decided = yield* decide(input, ask, reads);
+      // The same decision, made of the same inputs, stands: nothing of it is written again. Any
+      // other is the PR's decision now, and what an earlier one wrote is discarded with it.
+      if (input.step.decide(number, `review:${number}:${reads.key}`)) {
+        for (const w of decided.rows) input.step.writeRows(number, w);
+        for (const [kind, message] of decided.events) input.step.record(number, kind, message);
+        started ||= decided.started;
       }
-      const decided = input.step.decided.get(key) as Decided;
       statuses.push([number, decided.status]);
       if (input.review.require_resolved && unresolved > 0 && Option.isNone(unresolvedHold)) {
         const hold: Hold.Hold = { kind: "unresolved_threads", count: unresolved };
@@ -131,61 +165,77 @@ export const reviewHold = (
     };
   });
 
-/** What decides PR `number`'s `head`, whose changes start at `base`, and what that writes. */
+/**
+ * What decides layer `ask`, and what that writes, made from `ask` and what it reads through
+ * `reads` alone: nothing is written here, and no input is read outside `reads`.
+ */
 const decide = (
   input: GateInput,
-  number: PrNumber,
-  base: string,
-  head: string,
-  unresolved: number,
-): Effect.Effect<
-  Decided & { readonly started: boolean },
-  StoreError | GitHubRateLimited,
-  ReviewStore | GitHub
-> =>
+  ask: LayerAsk,
+  reads: Reads,
+): Effect.Effect<Decided, StoreError | GitHubRateLimited, ReviewStore | GitHub> =>
   Effect.gen(function* () {
     const store = yield* ReviewStore;
     const gh = yield* GitHub;
-    const { step, now } = input;
-    const latest = yield* store.latestReview(number);
+    const { now } = input;
+    const { number, head, base, unresolved } = ask;
+    const latest = yield* reads.read("latest", store.latestReview(number));
     if (Option.isSome(latest) && latest.value.headSha === head && latest.value.status !== "stale") {
       const r = latest.value;
       // `approveResolved` approves a review of changes no human answered, as `resolved` asks.
-      if (resolved(r, unresolved) && (yield* noneOpenNow(input.repo, number))) {
-        step.writeRows(number, Effect.asVoid(store.approveResolved(r.id, now)));
-        step.record(number, "review-resolved", "the author resolved every comment");
-        return { status: "approved", started: false };
+      if (
+        resolved(r, unresolved) &&
+        (yield* reads.read("noneOpenNow", noneOpenNow(input.repo, number)))
+      ) {
+        return {
+          status: "approved",
+          started: false,
+          rows: [Effect.asVoid(store.approveResolved(r.id, now))],
+          events: [["review-resolved", "the author resolved every comment"]],
+        };
       }
-      return { status: r.status, started: false };
+      return { status: r.status, started: false, rows: [], events: [] };
     }
-    const reviews = yield* store.reviewsOf(number, Number.MAX_SAFE_INTEGER);
+    const reviews = yield* reads.read("reviews", store.reviewsOf(number, Number.MAX_SAFE_INTEGER));
     const atHead = reviews.find((r) => r.headSha === head);
     // A head with a review of its own keeps it, as `startReview` would: a stale one runs
     // again, any other stands, and nothing is read, written or told for it.
     if (atHead !== undefined && atHead.status !== "stale") {
-      return { status: atHead.status, started: false };
+      return { status: atHead.status, started: false, rows: [], events: [] };
     }
-    const diffId = yield* gh
-      .diffId(input.repo, base, head)
-      .pipe(orElse("could not read the PR's diff", number, Option.none<string>()));
-    const todo = yield* unreviewed(input.repo, number, reviews, base, head, diffId);
+    const diffId = yield* reads.read(
+      "diffId",
+      gh
+        .diffId(input.repo, base, head)
+        .pipe(orElse("could not read the PR's diff", number, Option.none<string>())),
+    );
+    const todo = yield* unreviewed(input.repo, number, reviews, base, head, diffId, reads);
     // `carryReview` copies an approved review to a head that has none.
     if (todo.kind === "nothing" && atHead === undefined) {
-      step.writeRows(number, Effect.asVoid(store.carryReview(number, todo.approved, head, now)));
-      step.record(number, "review-carried", "its changes are those of the head it approved");
-      return { status: "approved", started: false };
+      return {
+        status: "approved",
+        started: false,
+        rows: [Effect.asVoid(store.carryReview(number, todo.approved, head, now))],
+        events: [["review-carried", "its changes are those of the head it approved"]],
+      };
     }
     const since = todo.kind === "after" ? Option.some(todo.at) : Option.none<string>();
-    if (todo.kind === "after") {
-      step.record(
-        number,
-        "review-since",
-        `it approved the changes up to ${todo.at.slice(0, 7)}: only the commits pushed after it are reviewed`,
-      );
-    }
+    const events: Array<readonly [string, string]> =
+      todo.kind === "after"
+        ? [
+            [
+              "review-since",
+              `it approved the changes up to ${todo.at.slice(0, 7)}: only the commits pushed after it are reviewed`,
+            ],
+          ]
+        : [];
     // `startReview` makes a pending review, or waits a stale one's again.
-    step.writeRows(number, Effect.asVoid(store.startReview(number, head, diffId, since, now)));
-    return { status: "pending", started: true };
+    return {
+      status: "pending",
+      started: true,
+      rows: [Effect.asVoid(store.startReview(number, head, diffId, since, now))],
+      events,
+    };
   });
 
 /**
@@ -221,6 +271,7 @@ const unreviewed = (
   base: string,
   head: string,
   diffId: Option.Option<string>,
+  reads: Reads,
 ): Effect.Effect<Unreviewed, GitHubRateLimited, GitHub> =>
   Effect.gen(function* () {
     // A review that has yet to finish is of a head the PR left.
@@ -232,8 +283,11 @@ const unreviewed = (
     if (Option.isSome(id) && Option.isSome(diffId) && diffId.value === id.value) {
       return { kind: "nothing", approved: finished.headSha };
     }
-    const at = yield* approvedWithin(repo, base, finished.headSha, id, head).pipe(
-      orElse("could not read the PR's commits", number, Option.none<string>()),
+    const at = yield* reads.read(
+      "approvedWithin",
+      approvedWithin(repo, base, finished.headSha, id, head).pipe(
+        orElse("could not read the PR's commits", number, Option.none<string>()),
+      ),
     );
     return Option.match(at, {
       onNone: (): Unreviewed => ({ kind: "all" }),

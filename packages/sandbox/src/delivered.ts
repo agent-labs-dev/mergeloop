@@ -13,9 +13,13 @@
 // a requester fetches it, from the record and the stored parts, never stored whole and never put on
 // a queue: a queue's message only names the attempt.
 //
+// What the job spent is `metered`, from the model proxy's record of the whole job as the runner
+// keeps it (`meter.ts`), read once the job has ended; none for a job never granted the proxy.
+//
 // `unavailable` is the program's word that the provider would not run the agent. It stands only as
-// the refund rule allows: a provider refused at least once and no model ever answered, by the
-// proxy's record of the whole job. Otherwise the requester is told `failed`, with the same reason.
+// the refund rule allows: a provider refused at least once and no model ever answered, by that same
+// record. Otherwise the requester is told `failed`, with the same reason.
+import type { Metered } from "@mergeloop/core";
 import type { JobOutcome, JobResult, ReviewOutput } from "@mergeloop/protocol";
 import type * as J from "./job.ts";
 import type * as Mailbox from "./mailbox.ts";
@@ -55,6 +59,8 @@ export interface Delivered {
   readonly review: ReviewOutput | null;
   /** A done question's answer, as checked at done; else none. */
   readonly answer: string | null;
+  /** What the job spent, by the model proxy's record; none for a job never granted the proxy. */
+  readonly metered: Metered.Summary | null;
 }
 
 /** What the job's program handed back, as the done check decoded it. */
@@ -106,21 +112,22 @@ export const ranOf = (result: JobResult, answered: Answered | null): JobResult =
 });
 
 /**
- * The delivery of `job`'s attempt, ended as `ending`, with what its program handed back: none when
- * no program reported.
+ * The delivery of `job`'s attempt, ended as `ending`, with what its program handed back (none when
+ * no program reported) and what the proxy's record metered of it (none when never granted).
  */
 export const deliveredOf = (
   job: R.Job,
   ending: R.Result,
   handed: Handed | null,
-  answered: Answered | null,
+  metered: Metered.Summary | undefined,
 ): Delivered => ({
   who: whoOf(job.request),
   attempt: job.attempt,
   request: job.request,
   digest: job.digest,
   ending,
-  ran: handed === null ? null : ranOf(handed.result, answered),
+  ran: handed === null ? null : ranOf(handed.result, metered ?? null),
   review: handed?.review ?? null,
   answer: handed?.answer ?? null,
+  metered: metered ?? null,
 });

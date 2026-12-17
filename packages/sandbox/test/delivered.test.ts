@@ -1,6 +1,7 @@
 // What the runner delivers for an attempt: how the done check's answer becomes the machine's
 // result, the program's outcome as the refund rule allows it, and the delivery's worst-case size.
 import { describe, expect, it } from "@effect/vitest";
+import type { Metered } from "@mergeloop/core";
 import type { JobOutcome, JobResult } from "@mergeloop/protocol";
 import * as D from "../src/delivered.ts";
 import * as J from "../src/job.ts";
@@ -88,10 +89,21 @@ describe("a delivery", () => {
     phase: { _tag: "Accepting", leased: true },
   } as unknown as R.Job;
 
-  it("names its job, its attempt and the request it ran, with the program's report as allowed", () => {
+  /** What the proxy's record metered: a model answered twice. */
+  const metered: Metered.Summary = {
+    unit: "usd",
+    amount: 0.25,
+    tokens: { input: 10, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 4 },
+    model: "claude-opus-5-5",
+    refusals: 0,
+    responses: 2,
+    cut: 0,
+  };
+
+  it("names its job, its attempt and the request it ran, with the program's report as allowed, and what it spent", () => {
     const ending: R.Result = { _tag: "Failure", failure: "Unfinished", reason: "out of credit" };
     const ran = result({ type: "unavailable", reason: "out of credit" });
-    expect(D.deliveredOf(job, ending, { result: ran }, { refusals: 0, responses: 2 })).toEqual({
+    expect(D.deliveredOf(job, ending, { result: ran }, metered)).toEqual({
       who: {
         requesterTag: job.request.requesterTag,
         installationId: job.request.installationId,
@@ -105,9 +117,16 @@ describe("a delivery", () => {
       ran: { ...ran, outcome: { type: "failed", reason: "out of credit" } },
       review: null,
       answer: null,
+      metered,
     });
+    // A provider that refused and no model that answered: the program's word stands.
+    const refused = { ...metered, refusals: 1, responses: 0 };
+    expect(D.deliveredOf(job, ending, { result: ran }, refused).ran?.outcome).toEqual(ran.outcome);
+    // Never granted the proxy: nothing metered, and never unavailable.
+    const none = D.deliveredOf(job, ending, { result: ran }, undefined);
+    expect([none.metered, none.ran?.outcome.type]).toEqual([null, "failed"]);
     expect(
-      D.deliveredOf(job, { _tag: "Output", output: "a".repeat(40) }, null, null).ran,
+      D.deliveredOf(job, { _tag: "Output", output: "a".repeat(40) }, null, undefined).ran,
     ).toBeNull();
   });
 
@@ -118,14 +137,14 @@ describe("a delivery", () => {
       job,
       { _tag: "Output", output: "o" },
       { result: done, review },
-      null,
+      undefined,
     );
     expect([reviewed.review, reviewed.answer]).toEqual([review, null]);
     const answered = D.deliveredOf(
       job,
       { _tag: "Output", output: "o" },
       { result: done, answer: "a" },
-      null,
+      undefined,
     );
     expect([answered.review, answered.answer]).toEqual([null, "a"]);
   });

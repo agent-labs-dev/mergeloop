@@ -12,6 +12,7 @@ import type * as C from "./custody.ts";
 import type * as G from "./grants.ts";
 import type * as JR from "./JobRunner.ts";
 import * as Mailbox from "./mailbox.ts";
+import type * as Meter from "./meter.ts";
 import type * as P from "./proxyToken.ts";
 import type * as O from "./RunnerObject.ts";
 import type * as R from "./runner.ts";
@@ -106,6 +107,7 @@ export const make = Effect.gen(function* () {
   const custody = one<C.Ledger>("custody");
   const proxy = one<P.Held>("proxy");
   const budget = one<G.Spent>("budget");
+  const meter = one<Meter.Row>("meter");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -144,8 +146,9 @@ export const make = Effect.gen(function* () {
     lastAttempt: Effect.map(last.get, (n) => n ?? 0),
     setLastAttempt: last.put,
     // The record of that attempt or an earlier one, with the box and parts of those attempts and
-    // the answers done gave their runs, their token for the model proxy, and the spec once no record
-    // is left to serve it; never what is owed, nor the last attempt.
+    // the answers done gave their runs, their token for the model proxy and its record of their
+    // calls, and the spec once no record is left to serve it; never what is owed, nor the last
+    // attempt.
     purge: (attempt) =>
       Effect.gen(function* () {
         const record = yield* job.get;
@@ -159,6 +162,8 @@ export const make = Effect.gen(function* () {
         if (held !== undefined && held.attempt <= attempt) yield* proxy.put(undefined);
         const spent = yield* budget.get;
         if (spent !== undefined && spent.attempt <= attempt) yield* budget.put(undefined);
+        const metered = yield* meter.get;
+        if (metered !== undefined && metered.attempt <= attempt) yield* meter.put(undefined);
         yield* run(
           sql`DELETE FROM runner_chunk WHERE CAST(substr(part, 1, instr(part, '/') - 1) AS INTEGER) <= ${attempt}`,
         );
@@ -170,6 +175,8 @@ export const make = Effect.gen(function* () {
     putProxy: proxy.put,
     budget: budget.get,
     putBudget: budget.put,
+    meter: meter.get,
+    putMeter: meter.put,
     putSpec: spec.put,
     forgetSpec: spec.put(undefined),
     box: box.get,

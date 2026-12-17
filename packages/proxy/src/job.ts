@@ -195,49 +195,69 @@ const add = (a: Price.Usage, b: Price.Usage): Price.Usage => ({
   output: a.output + b.output,
 });
 
-/** The record kept in memory, with `caps`. */
-export const memoryRecord = (
-  access: Access | undefined,
-  caps: Caps = CAPS,
-): { record: JobRecord; memory: Memory } => {
-  const memory: Memory = {
-    access,
-    requests: 0,
-    counts: 0,
-    inFlight: new Map(),
-    leases: new Map(),
-    unit: undefined,
-    spent: 0,
-    tokens: Price.EMPTY_USAGE,
-    refusals: 0,
-    responses: 0,
-    cut: 0,
-    events: [],
-  };
-  let next = 0;
-  // The calls waiting for room, by ticket (the order they came), with when each last asked.
-  const waiting = new Map<number, number>();
-  let nextTicket = 0;
-  const { leases } = memory;
+/** How many of a job's events its record keeps; past them it counts the rest, unkept. */
+export const EVENTS_KEPT = 64;
+
+/**
+ * What a job's record keeps between calls, besides who may call: what `Memory` holds, the calls
+ * waiting for room (by ticket, with when each last asked), the ids last given, and the events past
+ * `EVENTS_KEPT`. One shape for the record in memory and the one the runner keeps durably.
+ */
+export interface Kept extends Omit<Memory, "access"> {
+  readonly waiting: Map<number, number>;
+  next: number;
+  nextTicket: number;
+  dropped: number;
+}
+
+export const emptyKept = (): Kept => ({
+  requests: 0,
+  counts: 0,
+  inFlight: new Map(),
+  leases: new Map(),
+  unit: undefined,
+  spent: 0,
+  tokens: Price.EMPTY_USAGE,
+  refusals: 0,
+  responses: 0,
+  cut: 0,
+  events: [],
+  waiting: new Map(),
+  next: 0,
+  nextTicket: 0,
+  dropped: 0,
+});
+
+/**
+ * The record's rules over `k`, which each one changes in place: the port's methods, each given who
+ * may call as the record reads it now. The record in memory and the runner's durable one both run
+ * these, so a property tested of one holds of the other.
+ */
+export const rules = (k: Kept, caps: Caps = CAPS) => {
   /** Ends call `id` at `spent`: settled with the provider's `usage`, else cut. */
   const release = (id: number, spent: number, usage?: Price.Usage) => {
-    leases.delete(id);
-    if (!memory.inFlight.delete(id)) return;
-    memory.spent += spent;
-    if (usage === undefined) memory.cut++;
-    else memory.tokens = add(memory.tokens, usage);
+    k.leases.delete(id);
+    if (!k.inFlight.delete(id)) return;
+    k.spent += spent;
+    if (usage === undefined) k.cut++;
+    else k.tokens = add(k.tokens, usage);
   };
-  const reserved = () => [...memory.inFlight.values()].reduce((a, b) => a + b, 0);
-
-  const record: JobRecord = {
-    access: async () => memory.access,
-    admit: async (route, unit, amount, now, ticket) => {
-      for (const [t, asked] of waiting) if (now - asked > STALE_MS) waiting.delete(t);
-      for (const [id, until] of leases) if (now >= until) release(id, memory.inFlight.get(id) ?? 0);
+  const reserved = () => [...k.inFlight.values()].reduce((a, b) => a + b, 0);
+  return {
+    admit: (
+      access: Access | undefined,
+      route: "generation" | "count",
+      unit: Unit,
+      amount: number,
+      now: number,
+      ticket?: number,
+    ): Admission => {
+      for (const [t, asked] of k.waiting) if (now - asked > STALE_MS) k.waiting.delete(t);
+      for (const [id, until] of k.leases) if (now >= until) release(id, k.inFlight.get(id) ?? 0);
       const leave = () => {
-        if (ticket !== undefined) waiting.delete(ticket);
+        if (ticket !== undefined) k.waiting.delete(ticket);
       };
-      if (!live(memory.access, now)) {
+      if (!live(access, now)) {
         leave();
         return { _tag: "Ended" };
       }
@@ -249,43 +269,97 @@ export const memoryRecord = (
       // A job's spend is counted in one unit: a call in another is refused, never converted. The
       // credential is read again on every call, so a workspace that moves from its key to its
       // ChatGPT plan, or back, mid-job would otherwise meter dollars and tokens as one amount.
-      if (memory.unit !== undefined && memory.unit !== unit) return capped("unit");
-      if (route === "generation" ? memory.requests >= caps.requests : memory.counts >= caps.counts)
+      if (k.unit !== undefined && k.unit !== unit) return capped("unit");
+      if (route === "generation" ? k.requests >= caps.requests : k.counts >= caps.counts)
         return capped("requests");
-      if (memory.spent + amount > cap) return capped("spend");
+      if (k.spent + amount > cap) return capped("spend");
       const wait = (room: Room): Admission => {
-        const t = ticket !== undefined && waiting.has(ticket) ? ticket : ++nextTicket;
-        waiting.set(t, now);
+        const t = ticket !== undefined && k.waiting.has(ticket) ? ticket : ++k.nextTicket;
+        k.waiting.set(t, now);
         return { _tag: "Wait", cap: room, ticket: t };
       };
       // An older waiter goes first.
-      const oldest = waiting.keys().next();
+      const oldest = k.waiting.keys().next();
       if (!oldest.done && oldest.value !== ticket)
-        return wait(memory.inFlight.size >= caps.inFlight ? "in-flight" : "exposure");
-      if (memory.inFlight.size >= caps.inFlight) return wait("in-flight");
-      if (memory.spent + reserved() + amount > cap) return wait("exposure");
+        return wait(k.inFlight.size >= caps.inFlight ? "in-flight" : "exposure");
+      if (k.inFlight.size >= caps.inFlight) return wait("in-flight");
+      if (k.spent + reserved() + amount > cap) return wait("exposure");
       leave();
-      if (route === "generation") memory.requests++;
-      else memory.counts++;
-      memory.unit ??= unit;
-      const id = ++next;
+      if (route === "generation") k.requests++;
+      else k.counts++;
+      k.unit ??= unit;
+      const id = ++k.next;
       const until = now + caps.callMs;
-      memory.inFlight.set(id, amount);
-      leases.set(id, until);
+      k.inFlight.set(id, amount);
+      k.leases.set(id, until);
       return { _tag: "Admitted", id, until };
     },
-    withdraw: async (ticket) => {
-      waiting.delete(ticket);
+    withdraw: (ticket: number) => {
+      k.waiting.delete(ticket);
     },
-    settle: async (id, amount, usage = Price.EMPTY_USAGE) => release(id, amount, usage),
-    cut: async (id) => release(id, memory.inFlight.get(id) ?? 0),
-    answered: async (outcome) => {
-      if (outcome === "refusal") memory.refusals++;
-      if (outcome === "model-response") memory.responses++;
+    settle: (id: number, amount: number, usage: Price.Usage = Price.EMPTY_USAGE) =>
+      release(id, amount, usage),
+    cut: (id: number) => release(id, k.inFlight.get(id) ?? 0),
+    /**
+     * Every call still in flight cut, as at the job's end: what its result then reads. A call
+     * waiting is told `Ended` when it asks again.
+     */
+    cutAll: () => {
+      for (const id of [...k.inFlight.keys()]) release(id, k.inFlight.get(id) ?? 0);
     },
-    event: async (e) => {
-      memory.events.push(e);
+    answered: (outcome: Outcome) => {
+      if (outcome === "refusal") k.refusals++;
+      if (outcome === "model-response") k.responses++;
     },
+    event: (e: ProxyEvent) => {
+      if (k.events.length < EVENTS_KEPT) k.events.push(e);
+      else k.dropped++;
+    },
+  };
+};
+
+/** `k` as text, for a row. */
+export const encodeKept = (k: Kept): string =>
+  JSON.stringify({
+    ...k,
+    inFlight: [...k.inFlight],
+    leases: [...k.leases],
+    waiting: [...k.waiting],
+  });
+
+/** A `Kept` back from its text; a fresh one for none. */
+export const decodeKept = (text: string | undefined): Kept => {
+  if (text === undefined) return emptyKept();
+  const o = JSON.parse(text) as Omit<Kept, "inFlight" | "leases" | "waiting"> & {
+    inFlight: Array<[number, number]>;
+    leases: Array<[number, number]>;
+    waiting: Array<[number, number]>;
+  };
+  return {
+    ...o,
+    unit: o.unit ?? undefined,
+    inFlight: new Map(o.inFlight),
+    leases: new Map(o.leases),
+    waiting: new Map(o.waiting),
+  };
+};
+
+/** The record kept in memory, with `caps`. */
+export const memoryRecord = (
+  access: Access | undefined,
+  caps: Caps = CAPS,
+): { record: JobRecord; memory: Memory } => {
+  const memory: Memory & Kept = { access, ...emptyKept() };
+  const r = rules(memory, caps);
+  const record: JobRecord = {
+    access: async () => memory.access,
+    admit: async (route, unit, amount, now, ticket) =>
+      r.admit(memory.access, route, unit, amount, now, ticket),
+    withdraw: async (ticket) => r.withdraw(ticket),
+    settle: async (id, amount, usage) => r.settle(id, amount, usage),
+    cut: async (id) => r.cut(id),
+    answered: async (outcome) => r.answered(outcome),
+    event: async (e) => r.event(e),
     ended: async () => memory.access?.running !== true,
   };
   return { record, memory };

@@ -4,6 +4,7 @@ export * as Create from "./create.ts";
 export * as Git from "./git.ts";
 export * as Mailbox from "./mailbox.ts";
 export * as Publishing from "./publishing.ts";
+export * as Push from "./push.ts";
 export * as Remote from "./remote.ts";
 export * as Trees from "./trees.ts";
 export * as Upload from "./upload.ts";

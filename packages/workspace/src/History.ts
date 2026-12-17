@@ -396,17 +396,10 @@ export class History extends Context.Service<
   History,
   {
     /**
-     * The installation's live repos named in `names`, compared exactly, each once. Bounded by
-     * its input: one row a name at most; the names go in runs within `LIST_BYTES`, as one batch.
-     */
-    readonly reposNamed: (
-      installationId: number,
-      names: ReadonlyArray<string>,
-    ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
-    /**
      * The installation's live repos called any of `names`, as GitHub's names are: without regard
      * to ASCII case. Each repo once, by its id, under the name it is stored by, however `names`
-     * spelled it, and however many of them did. Bounded by its input, as `reposNamed`.
+     * spelled it, and however many of them did. Bounded by its input: the names go in runs
+     * within `LIST_BYTES`, as one batch.
      */
     readonly reposCalled: (
       installationId: number,
@@ -694,29 +687,6 @@ export class History extends Context.Service<
         });
 
       return History.of({
-        reposNamed: (installationId, names) =>
-          Effect.gen(function* () {
-            yield* naturals({ installationId });
-            const unique = [...new Set(names)];
-            if (unique.length === 0) return [];
-            const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
-            const results = (yield* batch.run(
-              runs.map(
-                (run) => sql<{
-                  repo_id: number;
-                  name: string;
-                  is_on: number;
-                }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
-                  WHERE installation_id = ${installationId} AND gone_at IS NULL
-                    AND name IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
-              ),
-            )) as unknown as ReadonlyArray<
-              ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
-            >;
-            return results
-              .flat()
-              .map((r): NamedRepo => ({ repoId: r.repo_id, name: r.name, on: r.is_on === 1 }));
-          }).pipe(wrap("read repos by name")),
         reposCalled: (installationId, names) =>
           Effect.gen(function* () {
             yield* naturals({ installationId });

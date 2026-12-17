@@ -200,19 +200,27 @@ describe("the rebase job", () => {
     expect(git(join(here, "checkout"), "remote", "get-url", "origin").trim()).toBe(url);
   });
 
-  it("says a task other than a rebase is not part of it yet", async () => {
-    expect(await outcomeOf(base({ task: { type: "fix_checks", failures: [] } }))).toEqual({
+  it("says a task it does not run yet is not part of it yet", async () => {
+    expect(
+      await outcomeOf(
+        base({
+          task: {
+            type: "question",
+            finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
+            question: "Why?",
+            sent_back: false,
+          },
+        }),
+      ),
+    ).toEqual({
       type: "failed",
-      reason: "a fix_checks job is not part of this job program yet",
+      reason: "a question job is not part of this job program yet",
     });
   });
 
   it("leaves, for a task it refuses, a failed result and nothing a completed job leaves", async () => {
     const finding = { title: "t", confidence: 80, lean: "change", finding: "f" };
-    for (const task of [
-      { type: "fix_checks", failures: [] },
-      { type: "question", finding, question: "Why?", sent_back: false },
-    ]) {
+    for (const task of [{ type: "question", finding, question: "Why?", sent_back: false }]) {
       const out = join(realpathSync(mkdtempSync(join(tmpdir(), "job-refused-"))), "out");
       await Job.runTo(base({ task }), out);
       // No bundle, no review, no answer: only the result, which says it failed.
@@ -253,8 +261,15 @@ describe("the rebase job", () => {
         [{ trunk_sha: "--all" }, 'git: refused an argument it would read as an option: "--all"'],
         [{ upstream: "^main" }, 'git: refused an argument it would read as an exclusion: "^main"'],
         [
-          { task: { type: "fix_checks", failures: [] } },
-          "a fix_checks job is not part of this job program yet",
+          {
+            task: {
+              type: "question",
+              finding: { title: "t", confidence: 80, lean: "change", finding: "f" },
+              question: "Why?",
+              sent_back: false,
+            },
+          },
+          "a question job is not part of this job program yet",
         ],
       ] as const) {
         expect(await outcomeOf({ ...base(more), clone_url: url }), reason).toEqual({

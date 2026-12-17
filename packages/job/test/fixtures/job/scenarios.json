@@ -886,5 +886,345 @@
       }
     },
     "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\n*)\n  case \"${PWD##*seat}\" in\n  1)\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n    ;;\n  2)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"not a review\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n    ;;\n  3)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"over its turns\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n    ;;\n  esac\n  ;;\nesac\n"
+  },
+  {
+    "name": "a fix without a key fails with the reason",
+    "repo": "review",
+    "spec": {
+      "api": null,
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix is committed with the subject the agent writes",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I fixed it.\\nMERGELOOP_COMMIT: fix(a): keep line five\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix without a subject names the checks",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "lint",
+            "details": "a.txt: style"
+          },
+          {
+            "name": "test",
+            "details": "1 failed"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed both.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix keeps the agent's new files but not what the checks leave",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["touch left-by-check.txt"],
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nprintf 'a test\\n' > made.test.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Added a test.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix that proposes a title says it for the runner to set, and counts as done",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The title is wrong.\\nMERGEPATROL_RETITLE: fix(a): a title that says it\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix the agent gives up on fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_GIVE_UP: the failure is flaky, not the PR's\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent moves HEAD fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ngit -c user.name=a -c user.email=a@a commit -qam mine\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Committed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix that changes nothing fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Nothing to change.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose verify commands fail fails with what they printed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["echo still broken; exit 1"],
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix may change CI's config and files outside the PR: the job commits them, the Publisher judges",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nmkdir -p .github/workflows && printf 'on: push\\n' > .github/workflows/ci.yml\nprintf 'outside the PR\\n' > x.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent runs out of its time says so",
+    "repo": "review",
+    "spec": {
+      "timeout_secs": 1,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "sleep 5\nprintf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"late\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a fix the agent gives up on fails as given up, whatever title it also proposes",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_RETITLE: fix(a): a title\\nMERGEPATROL_GIVE_UP: the failure is not the PR's\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent fails, edits left, commits nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"the model broke off\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent runs past its turns, edits left, fails as failed and commits nothing",
+    "repo": "review",
+    "spec": {
+      "max_turns": 2,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix's prompt is the Rust's: its checksum in the commit's subject",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\nprintf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"Fixed.\\\\nMERGELOOP_COMMIT: fix prompt $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
   }
 ]

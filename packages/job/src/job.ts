@@ -26,6 +26,7 @@ import { AgentOverTurns, AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import { fix } from "./fixTask.ts";
 import * as Arg from "./git/arg.ts";
 import * as Git from "./git/git.ts";
+import { bounded } from "./markers.ts";
 import { resolvePrompt, type Stopped } from "./prompts.ts";
 import { review, reviewTurns } from "./reviewTask.ts";
 import type { Verify } from "./verify.ts";
@@ -552,7 +553,10 @@ export const runTo = async (spec: JobSpec, out: string) => {
     await run(spec, dir, out, events);
     outcome = { type: "done" };
   } catch (e) {
-    const reason = e instanceof Error ? e.message : String(e);
+    // Held to the bound its reader holds every string of the result to, and made keepable: a
+    // reason can carry a marker value at its own bound, or a run's error, after a prefix. The
+    // Rust writes it whole.
+    const reason = bounded(e instanceof Error ? e.message : String(e));
     outcome =
       e instanceof AgentTimedOut
         ? { type: "timed_out", reason }

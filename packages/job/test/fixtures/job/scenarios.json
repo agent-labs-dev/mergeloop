@@ -1162,5 +1162,69 @@
       }
     },
     "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_RETITLE: fix(a): a title\\nMERGEPATROL_GIVE_UP: the failure is not the PR's\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent fails, edits left, commits nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"the model broke off\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent runs past its turns, edits left, fails as failed and commits nothing",
+    "repo": "review",
+    "spec": {
+      "max_turns": 2,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix's prompt is the Rust's: its checksum in the commit's subject",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\nprintf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"Fixed.\\\\nMERGELOOP_COMMIT: fix prompt $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
   }
 ]

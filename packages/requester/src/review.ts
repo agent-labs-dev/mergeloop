@@ -104,6 +104,11 @@ export interface Asked {
   readonly fork: boolean;
   /** `RepoSettings`, encoded, as the queue's job carries them. */
   readonly settings: unknown;
+  /**
+   * The workspace's credential for the review's provider is a ChatGPT login: as the queue's
+   * adapter asks it (`Deps.onPlan`), of the review's own provider, as the review starts.
+   */
+  readonly onPlan: boolean;
 }
 
 /** A review's own: what it goes on from. */
@@ -271,6 +276,7 @@ const asked = (a: Asked, requesterId: string) => {
       effort: settings.agent.effort,
       verify: settings.verify,
       settingsUrl: a.fork ? null : `${a.place.publicUrl.replace(/\/+$/, "")}/${owner}/settings`,
+      onPlan: a.onPlan,
     },
   };
 };

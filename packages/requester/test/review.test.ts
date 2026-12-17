@@ -63,6 +63,7 @@ const ask = (over: Partial<ReviewAsk> = {}): ReviewAsk => ({
   below: null,
   fork: false,
   settings: settings({ model: "claude-x" }),
+  onPlan: false,
   depth: "standard",
   since: null,
   reviewed: null,
@@ -173,6 +174,28 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
     });
     // A fork PR's job gets no page to add a key on.
     expect(made(reviewRequest(ask({ fork: true }))).settings.settingsUrl).toBeNull();
+  });
+
+  it("says whether its agent runs on the workspace's ChatGPT login, for a review and an answer", () => {
+    const openai = settings({ provider: "openai", model: "gpt-x" });
+    const review = made(reviewRequest(ask({ settings: openai, onPlan: true })));
+    expect(review.settings).toMatchObject({ provider: "openai", onPlan: true });
+    const answer = made(
+      answerRequest({
+        ...ask({ settings: openai, onPlan: true }),
+        question: "q1",
+        finding,
+        text: "?",
+        sentBack: false,
+      }),
+    );
+    expect(answer.settings).toMatchObject({ provider: "openai", onPlan: true });
+    expect(made(reviewRequest(ask())).settings.onPlan).toBe(false);
+    // A plan for another provider's model is none the runner takes: no request is made.
+    expect(reviewRequest(ask({ onPlan: true }))).toMatchObject({
+      _tag: "Unbuildable",
+      why: expect.stringContaining("not what the job runner takes"),
+    });
   });
 
   it("runs on the review's own model where the repo sets one, for a review and an answer", () => {
@@ -733,6 +756,7 @@ describe("the review's requester and the queue's", () => {
           commit: nothing,
         },
         gitData: { createCommit: nothing, forceUpdateBranch: nothing, setTitle: nothing },
+        onPlan: nothing,
         hasKey: nothing,
         job: nothing,
         finished: nothing,

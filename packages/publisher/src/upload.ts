@@ -144,6 +144,8 @@ export const upload = async (
       const o = await objects.read(oid, budget);
       if (o.type !== "blob" || o.data.length !== size)
         throw new Error(`git cat-file read ${oid} other than it listed it`);
+      // An upload already sent may have failed while this one was read: it is not sent.
+      if (failed !== undefined) break;
       sent.push(
         remote
           .createBlob(o.data)

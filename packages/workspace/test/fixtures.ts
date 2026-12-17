@@ -78,7 +78,7 @@ export const event = (
 export const metered = (overrides: Partial<Metered.Summary> = {}): Metered.Summary => ({
   unit: "usd",
   amount: 0.5,
-  tokens: { input: 100, cacheRead: 2000, cacheWrite: 50, cacheWriteLong: 0, output: 40 },
+  tokens: { input: 100, cacheRead: 2000, cacheWrite: 50, cacheWriteLong: 25, output: 40 },
   model: "m",
   refusals: 0,
   responses: 1,

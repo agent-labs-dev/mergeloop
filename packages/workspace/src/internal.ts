@@ -1,6 +1,7 @@
 // What the workspace services share: D1's limits, and the conversions SQLite needs where
 // Postgres did the work. Internal.
 
+import { Metered } from "@mergeloop/core";
 import { StoreError } from "@mergeloop/store/errors";
 import { utf8Bytes } from "@mergeloop/store/internal";
 import * as Effect from "effect/Effect";
@@ -188,7 +189,7 @@ export const TABLES = {
     pr: 0,
     at: 0,
     task: 16,
-    model: 256,
+    model: Metered.MODEL_MAX,
     effort: 64,
     unit: 8,
     amount: 0,

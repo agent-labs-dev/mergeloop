@@ -5,7 +5,13 @@ import { Metered, Spend } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { History } from "../src/History.ts";
-import { JOB_KEY_MAX, Projection, shownOf } from "../src/Projection.ts";
+import {
+  JOB_KEY_MAX,
+  Projection,
+  SHOWN_RUNS_MAX,
+  SHOWN_TURNS_MAX,
+  shownOf,
+} from "../src/Projection.ts";
 import { RETENTION_MS, Retention } from "../src/Retention.ts";
 import { INSTALLATION, metered, repo, run } from "./fixtures.ts";
 import { exec, Services, T0 } from "./support.ts";
@@ -43,7 +49,7 @@ describe("a run's row", () => {
             input: 100,
             cache_read: 2000,
             cache_write: 50,
-            cache_write_long: 0,
+            cache_write_long: 25,
             output: 40,
             refusals: 1,
             responses: 3,
@@ -113,10 +119,28 @@ describe("a run's row", () => {
         run(1, "job-5", 7, { shown: { runs: 1, failed: 2, turns: 0 } }),
         run(1, "job-6", 7, { attempt: -1 }),
         run(1, "job-7", 7, { task: "deploy" as Spend.SpendTask }),
+        run(1, "job-9", 7, { shown: { runs: 1, failed: 0, turns: -1 } }),
+        run(1, "job-10", 7, { shown: { runs: 1.5, failed: 0, turns: 0 } }),
+        run(1, "job-11", 7, { shown: { runs: SHOWN_RUNS_MAX + 1, failed: 0, turns: 0 } }),
+        run(1, "job-12", 7, { shown: { runs: 1, failed: 0, turns: SHOWN_TURNS_MAX + 1 } }),
+        run(1, "job-13", 7, { effort: Option.some("e".repeat(65)) }),
       ];
       const applied = yield* (yield* Projection).apply([...bad, run(1, "job-8", 7)]);
       expect(applied.refused.map((r) => [r.index, r.retry])).toEqual(bad.map((_, i) => [i, false]));
       expect((yield* stored()).map((r) => r.job_key)).toEqual(["job-8"]);
+    }).pipe(Effect.provide(Services)),
+  );
+
+  it.effect("its shown counts at their bounds, and an effort at its bound, fit", () =>
+    Effect.gen(function* () {
+      yield* repo(INSTALLATION, 1, "o/a");
+      const applied = yield* (yield* Projection).apply([
+        run(1, "job-1", 7, {
+          shown: { runs: SHOWN_RUNS_MAX, failed: 0, turns: SHOWN_TURNS_MAX },
+          effort: Option.some("e".repeat(64)),
+        }),
+      ]);
+      expect(applied.refused).toEqual([]);
     }).pipe(Effect.provide(Services)),
   );
 

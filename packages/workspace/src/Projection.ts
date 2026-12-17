@@ -137,6 +137,14 @@ export const shownOf = (
 export const JOB_KEY_MAX = 512;
 
 /**
+ * The most a run's shown counts may say: the job's own word, held to what one job could tell
+ * (the runner keeps at most 500 of its events, each run's turns a `u32`), so no sum of them
+ * nears what SQLite's integers hold.
+ */
+export const SHOWN_RUNS_MAX = 1_000;
+export const SHOWN_TURNS_MAX = SHOWN_RUNS_MAX * 4_294_967_295;
+
+/**
  * What one attempt of a job spent, as the model proxy metered it, under the job's key and attempt:
  * written by the job's requester when its result is delivered.
  */
@@ -363,6 +371,8 @@ const encode = (row: ProjectionRow): Effect.Effect<Encoded | EncodedLane, string
         if (!TASKS.includes(row.task)) return yield* Effect.fail(`unknown task ${row.task}`);
         if (row.shown.failed > row.shown.runs)
           return yield* Effect.fail("more runs failed than the job ran");
+        if (row.shown.runs > SHOWN_RUNS_MAX || row.shown.turns > SHOWN_TURNS_MAX)
+          return yield* Effect.fail("more runs or turns than a job tells of");
         const read = Metered.decode(row.metered);
         if (Exit.isFailure(read)) return yield* Effect.fail("a metered spend that does not read");
         const m = read.value;

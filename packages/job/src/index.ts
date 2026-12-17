@@ -6,6 +6,7 @@ export * as Resolver from "./agent/resolver.ts";
 export * as Budget from "./budget.ts";
 export * as Child from "./child.ts";
 export * as Command from "./command.ts";
+export * as Excerpts from "./excerpts.ts";
 export * as Git from "./git/git.ts";
 export * as GitRun from "./git/run.ts";
 export * as Handed from "./handed.ts";

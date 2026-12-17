@@ -1,0 +1,175 @@
+[
+  {
+    "diff": "a.txt",
+    "line": 5
+  },
+  {
+    "diff": "a.txt",
+    "line": 30
+  },
+  {
+    "diff": "a.txt",
+    "line": null
+  },
+  {
+    "diff": "a.txt",
+    "line": 20
+  },
+  {
+    "diff": "a.txt",
+    "line": 1
+  },
+  {
+    "diff": "a.txt",
+    "line": 7
+  },
+  {
+    "diff": "a.txt",
+    "line": 32
+  },
+  {
+    "diff": "long.txt",
+    "line": 25
+  },
+  {
+    "diff": "long.txt",
+    "line": 10
+  },
+  {
+    "diff": "long.txt",
+    "line": 39
+  },
+  {
+    "diff": "long.txt",
+    "line": 40
+  },
+  {
+    "diff": "long.txt",
+    "line": null
+  },
+  {
+    "diff": "long.txt",
+    "line": 60
+  },
+  {
+    "diff": "new.txt",
+    "line": 1
+  },
+  {
+    "diff": "new.txt",
+    "line": 2
+  },
+  {
+    "diff": "new.txt",
+    "line": null
+  },
+  {
+    "diff": "gone.txt",
+    "line": 1
+  },
+  {
+    "diff": "gone.txt",
+    "line": null
+  },
+  {
+    "diff": "blob.bin",
+    "line": 1
+  },
+  {
+    "diff": "missing.txt",
+    "line": 3
+  },
+  {
+    "diff": "[x].txt",
+    "line": null
+  },
+  {
+    "file": "a.txt",
+    "line": null,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 0,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 1,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 4,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 5,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 38,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 40,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 41,
+    "rev": "pr"
+  },
+  {
+    "file": "a.txt",
+    "line": 100,
+    "rev": "pr"
+  },
+  {
+    "file": "gone.txt",
+    "line": 1,
+    "rev": "pr"
+  },
+  {
+    "file": "gone.txt",
+    "line": 1,
+    "rev": "main"
+  },
+  {
+    "file": "blob.bin",
+    "line": null,
+    "rev": "pr"
+  },
+  {
+    "file": "missing.txt",
+    "line": 2,
+    "rev": "pr"
+  },
+  {
+    "hunks": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"
+  },
+  {
+    "hunks": "diff --git a/x b/x\n--- a/x\n+++ b/x\n+not yet in a hunk\n@@ -3 +4 @@ ctx\n-x\n+y\n\\ No newline at end of file\n"
+  },
+  {
+    "hunks": "@@ -a,b +c @@\n kept\n+added\n"
+  },
+  {
+    "hunks": "@@ -+7,1 ++9,1 @@\n+signs\n"
+  },
+  {
+    "hunks": "@@ -1 +1 @@\r\n-crlf\r\n+lines\r\n kept\r\n"
+  },
+  {
+    "hunks": "@@ -5 +6 @@\n+no-break spaces\n"
+  },
+  {
+    "hunks": "@@ -1 +1 @@\n+é è\n+"
+  },
+  {
+    "hunks": ""
+  }
+]

@@ -303,6 +303,13 @@ const PROPOSE: Route = {
 /** The request each route is walked with. */
 export const ROUTES: ReadonlyArray<Route> = [
   {
+    group: "changelog",
+    endpoint: "latest",
+    method: "GET",
+    path: "/api/changelog",
+    tool: { name: "get_changelog", args: {} },
+  },
+  {
     group: "auth",
     endpoint: "session",
     method: "GET",

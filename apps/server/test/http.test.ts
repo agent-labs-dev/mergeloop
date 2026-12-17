@@ -485,10 +485,19 @@ describe("the Worker mounts every route", () => {
     expect(health.headers.get("cache-control")).toBeNull();
   });
 
-  it("answers a route whose handler is not ported yet 501", async () => {
+  // Every route but the changelog's that is not ported yet wants a caller first, and a caller
+  // needs GitHub: MCP's protocol test (`packages/mcp`) shows the 501 itself.
+  it("mounts a route whose handler is not ported yet behind its caller", async () => {
+    const res = await serve()("/api/w/1/builds");
+    expect(res.status).toBe(401);
+  });
+
+  it("answers the changelog's newest entries to anyone", async () => {
     const res = await serve()("/api/changelog");
-    expect(res.status).toBe(501);
-    expect(await res.text()).toBe("Not implemented yet: GET /api/changelog");
+    expect(res.status).toBe(200);
+    const shown = (await res.json()) as Array<{ slug: string; kind: string }>;
+    expect(shown).toHaveLength(20);
+    expect(Object.keys(shown[0] ?? {})).toEqual(["slug", "title", "kind"]);
   });
 
   it("points an MCP client at the sign-in", async () => {

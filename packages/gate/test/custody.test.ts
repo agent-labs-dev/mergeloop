@@ -74,12 +74,17 @@ describe("a run's start", () => {
   it("refuses a token that would expire before its window closes", () => {
     expect(() =>
       Custody.start(props(), 0, 1e12, {
-        read: { token: "fake", expiresAt: Windows.FETCH_WINDOW_MS },
+        read: { token: "fake", expiresAt: Windows.FETCH_WINDOW_MS - 1 },
       }),
     ).toThrow("expires before its window closes");
     expect(() =>
-      Custody.start(pub("preparing"), 0, 100, { read: { token: "fake", expiresAt: 100 } }),
+      Custody.start(pub("preparing"), 0, 100, { read: { token: "fake", expiresAt: 99 } }),
     ).toThrow("expires before its window closes");
+    // One that expires as its window closes covers it: the window is closed at that instant.
+    expect(
+      Custody.start(pub("preparing"), 0, 100, { read: { token: "fake", expiresAt: 100 } }).creds
+        .read,
+    ).toMatchObject({ _tag: "Held" });
   });
 });
 
@@ -129,8 +134,8 @@ describe("a request", () => {
 });
 
 describe("a window's end", () => {
-  it("by its time, at the runner's tick, closes its credential and owes the revoke", () => {
-    const s = Custody.step(job(), { _tag: "Tick", now: Windows.FETCH_WINDOW_MS + 1 }).state;
+  it("by its time, at the runner's tick at that instant, closes its credential and owes the revoke", () => {
+    const s = Custody.step(job(), { _tag: "Tick", now: Windows.FETCH_WINDOW_MS }).state;
     expect(s.creds.read).toEqual({ _tag: "Closed" });
     expect(s.owed).toEqual([READ]);
   });
@@ -140,12 +145,12 @@ describe("a window's end", () => {
       read: READ,
       write: WRITE,
     });
-    expect(request(s0, BLOB, 100).answer).toEqual({
+    expect(request(s0, BLOB, 99).answer).toEqual({
       _tag: "Inject",
       credential: "write",
       token: "fake-write",
     });
-    const s = request(s0, BLOB, 101);
+    const s = request(s0, BLOB, 100);
     expect(s.answer).toEqual({ _tag: "Refused" });
     expect(s.state.owed).toEqual([READ, WRITE]);
   });

@@ -57,7 +57,8 @@ export const start = (
   for (const w of run.windows) {
     const t = tokens[w.credential];
     if (t === undefined) throw new Error(`no ${w.credential} token for the run's window`);
-    if (t.expiresAt <= w.until)
+    // Open while `now < until`, good while `now < expiresAt`: one expiring as it closes will do.
+    if (t.expiresAt < w.until)
       throw new Error(`the ${w.credential} token expires before its window closes`);
     creds[w.credential] = { _tag: "Held", ...t };
   }

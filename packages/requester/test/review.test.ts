@@ -18,6 +18,7 @@ import {
   CUT,
   fromReviewId,
   held,
+  heldIn,
   REVIEW_BASE_TURNS,
   REVIEW_TAG,
   REVIEW_TIME_SECS,
@@ -355,6 +356,88 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
     ]);
   });
 
+  it("carries a sent-back finding's command only when it failed", () => {
+    const passed: Review.Finding = Schema.decodeUnknownSync(Review.Finding)({
+      ...Schema.encodeSync(Review.Finding)(heavy),
+      evidence: { command: "pnpm test auth", files: [], patch: "", output: "", failed: false },
+    });
+    const r = made(
+      reviewRequest(ask({ sentBack: [{ finding: passed, reply: "", resolved: false }] })),
+    );
+    const f = r.task === "review" ? (r.params.sent_back[0] as { finding: object }).finding : {};
+    expect(f).not.toHaveProperty("evidence");
+  });
+
+  it("cuts a sent-back finding's change and command past their bound, ending so", () => {
+    const long: Review.Finding = Schema.decodeUnknownSync(Review.Finding)({
+      ...Schema.encodeSync(Review.Finding)(heavy),
+      suggestion: "s".repeat(Job.TEXT_MAX + 1),
+      evidence: {
+        command: "c".repeat(Job.TEXT_MAX + 1),
+        files: [],
+        patch: "",
+        output: "",
+        failed: true,
+      },
+    });
+    const r = made(
+      reviewRequest(ask({ sentBack: [{ finding: long, reply: "", resolved: false }] })),
+    );
+    const f =
+      r.task === "review"
+        ? (
+            r.params.sent_back[0] as {
+              finding: { suggestion: string; evidence: { command: string } };
+            }
+          ).finding
+        : undefined;
+    for (const text of [f?.suggestion ?? "", f?.evidence.command ?? ""]) {
+      expect(text.endsWith(CUT)).toBe(true);
+      expect(Job.bytesOf(text)).toBeLessThanOrEqual(Job.TEXT_MAX);
+    }
+  });
+
+  it("makes a reply well formed and without NUL, which the runner refuses", () => {
+    const reply = "a\uD800b\0c";
+    const r = made(reviewRequest(ask({ sentBack: [{ finding: heavy, reply, resolved: false }] })));
+    const got = r.task === "review" ? (r.params.sent_back[0] as { reply: string }).reply : "";
+    expect(got).toBe("a\uFFFDb\uFFFDc");
+    expect(heldIn(reply, Job.TEXT_MAX, 3)).toBe("");
+  });
+
+  it("shares the room among the replies there are: an empty one takes none", () => {
+    const sentBack = (empty: number) => [
+      ...Array.from({ length: 2 }, (_, i) => ({
+        finding: { ...heavy, title: `long ${i}` },
+        reply: '"'.repeat(Job.TEXT_MAX),
+        resolved: false,
+      })),
+      ...Array.from({ length: empty }, (_, i) => ({
+        finding: { ...heavy, title: `empty ${i}` },
+        reply: "",
+        resolved: false,
+      })),
+    ];
+    const replies = (r: Job.Request) =>
+      r.task === "review" ? r.params.sent_back.map((x) => (x as { reply: string }).reply) : [];
+    // Two replies of quotes, each escaped to twice its bytes: the room is shared by two, so each
+    // is the same length whether 0 or 23 empty ones stand beside them.
+    const alone = replies(made(reviewRequest(ask({ sentBack: sentBack(0) }))));
+    const among = replies(made(reviewRequest(ask({ sentBack: sentBack(23) }))));
+    expect(among.slice(0, 2)).toEqual(alone);
+    expect(among.slice(2)).toEqual(Array.from({ length: 23 }, () => ""));
+  });
+
+  it("says the runner's own reason when a refusal is not about size", () => {
+    const b = reviewRequest(
+      ask({ sentBack: [{ finding: { ...heavy, title: "a\0b" }, reply: "", resolved: false }] }),
+    );
+    expect(b).toMatchObject({ _tag: "Unbuildable" });
+    expect(b._tag === "Unbuildable" && b.why).toMatch(
+      /^what the review is told of earlier heads is not what the job runner takes \(params\./,
+    );
+  });
+
   it("is not made when what earlier heads carry, at their bounds, is more than the runner takes", () => {
     const big: Review.Finding = {
       ...heavy,
@@ -396,7 +479,7 @@ describe("an answer's request, as the Rust's question fills its spec", () => {
         line: 7,
         finding: "It compares with ==.",
         suggestion: "Use a constant-time compare.",
-        unsure: "Whether the caller already checks.",
+        unsure: "",
         checked: [],
         code: [],
         related: [],
@@ -406,6 +489,14 @@ describe("an answer's request, as the Rust's question fills its spec", () => {
     const f = r.task === "answer" ? (r.params.finding as Record<string, unknown>) : {};
     expect(f).not.toHaveProperty("evidence");
     expect(f).not.toHaveProperty("verified");
+    // A question about a finding not sent back reads what the agent could not tell instead.
+    const q = made(
+      answerRequest({ ...ask(), question: "q2", finding: heavy, text: "why?", sentBack: false }),
+    );
+    expect(q.task === "answer" && q.params.finding).toMatchObject({
+      suggestion: "",
+      unsure: "Whether the caller already checks.",
+    });
   });
 
   it("cuts a long question and a long finding once to their bound, ending so", () => {

@@ -10,8 +10,8 @@
 //
 // Of earlier heads, the request carries what the job program reads of each finding, and nothing
 // else: its title and places, and for one sent back the change it asked for, the command seen to
-// fail on it and the author's reply; for a question, what the finding found and what the agent
-// could not tell. Unlike the Rust, on purpose: the Rust's spec carried every finding whole. Each
+// fail on it and the author's reply; for a question, what the finding found, and the change it
+// asked for when it was sent back or what the agent could not tell when it was not. Unlike the Rust, on purpose: the Rust's spec carried every finding whole. Each
 // text is held once to the runner's bound for a text, a cut one ending in `CUT`; a title, a path
 // and a human's answer are never cut. The replies in sent-back threads, free text from people,
 // share what room the request leaves (`reviewRequest`). A request the runner would not take is
@@ -176,14 +176,19 @@ const sentBackOf = (s: Review.SentBack, reply: string): Review.SentBack => ({
   finding: {
     ...named(s.finding),
     suggestion: held(s.finding.suggestion),
-    evidence: Option.map(s.finding.evidence, (e) => ({
-      command: held(e.command),
-      files: [],
-      patch: "",
-      output: "",
-      failed: e.failed,
-      truncated: Option.none(),
-    })),
+    // The prompt names the command only when it failed: a passing one is not carried.
+    evidence: Option.flatMap(s.finding.evidence, (e) =>
+      e.failed
+        ? Option.some({
+            command: held(e.command),
+            files: [],
+            patch: "",
+            output: "",
+            failed: true,
+            truncated: Option.none(),
+          })
+        : Option.none(),
+    ),
   },
   reply,
   resolved: s.resolved,
@@ -230,10 +235,17 @@ export type Built =
 
 const built = (request: Job.Request, what: string): Built => {
   const taken = Job.decodeRequest(JSON.parse(JSON.stringify(request)));
-  return taken._tag === "Request"
-    ? { _tag: "Request", request }
-    : { _tag: "Unbuildable", why: `${what} is more than the job runner takes (${taken.reason})` };
+  if (taken._tag === "Request") return { _tag: "Request", request };
+  return {
+    _tag: "Unbuildable",
+    why: SIZE.has(taken.reason)
+      ? `${what} is more than the job runner takes (${taken.reason})`
+      : `${what} is not what the job runner takes (${taken.reason})`,
+  };
 };
+
+/** The runner's refusals that are about size alone: of the request, and of its parameters. */
+const SIZE: ReadonlySet<string> = new Set(["too large", "params.size"]);
 
 const asked = (a: Asked, requesterId: string) => {
   const settings = decodeSettings(a.settings);
@@ -319,8 +331,9 @@ export const answerRequest = (a: AnswerAsk): Built =>
         finding: encodeFinding({
           ...named(a.finding),
           finding: held(a.finding.finding),
-          suggestion: held(a.finding.suggestion),
-          unsure: held(a.finding.unsure),
+          // The prompt reads the change asked for of a finding sent back, else what was unsure.
+          suggestion: a.sentBack ? held(a.finding.suggestion) : "",
+          unsure: a.sentBack ? "" : held(a.finding.unsure),
         }),
         question: held(a.text),
         sent_back: a.sentBack,

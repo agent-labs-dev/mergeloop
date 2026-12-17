@@ -18,6 +18,11 @@ describe("the arguments", () => {
       work: "/work",
     });
     expect(Main.parse(["--remote", "r", "--work", "/w"])).toEqual({ remote: "r", work: "/w" });
+    // A relative one, once, against the caller's working directory: git runs from `/`.
+    expect(Main.parse(["--remote", "r", "--work", "w"])).toEqual({
+      remote: "r",
+      work: join(process.cwd(), "w"),
+    });
     for (const args of [
       [],
       ["--remote"],

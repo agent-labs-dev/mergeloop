@@ -6,11 +6,12 @@
 // - `fetched`, its report as `result.json`, then `done`, each in its phase's order;
 // - on SIGTERM it stops every git it started, each one's process group, and exits at once,
 //   writing nothing more.
-// It works in `--work <dir>` (`/work`, the image's, by default), in a directory of its own made
+// It works in `--work <dir>` (`/work`, the image's, by default; a relative one is the caller's
+// working directory's, as git, which runs from `/`, is given it), in a directory of its own made
 // there. Exit: 0 once it has reported; 1 when the phase ended with no report, saying why on
 // stderr; 2 for arguments it does not take.
 import { mkdtempSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Group } from "@mergeloop/job";
 import { type Mailbox, mailbox } from "./mailbox.ts";
 import { type Fetch, publish } from "./publishing.ts";
@@ -19,7 +20,7 @@ import { type Clock, realClock, remote } from "./remote.ts";
 
 export const USAGE = "usage: mergeloop-publisher --remote <mailbox> [--work <dir>]\n";
 
-/** The arguments, or why not. */
+/** The arguments, or why not: `work` resolved against the caller's working directory. */
 export const parse = (
   args: ReadonlyArray<string>,
 ): { readonly remote: string; readonly work: string } | undefined => {
@@ -32,7 +33,7 @@ export const parse = (
     else if (flag === "--work") work = value;
     else return undefined;
   }
-  return at === "" || work === "" ? undefined : { remote: at, work };
+  return at === "" || work === "" ? undefined : { remote: at, work: resolve(work) };
 };
 
 /** The longest a phase runs, as the runner's own bound on a Publisher's phase. */

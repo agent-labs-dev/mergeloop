@@ -227,7 +227,7 @@ describe("the runner's object, from outside", () => {
       const spec = yield* runner.spec(caller);
       expect(spec).toMatchObject({ _tag: "Spec", body: "spec of 1" });
       expect(yield* runner.spec(caller)).toMatchObject({ _tag: "Refused", status: 410 });
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:working" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:working" });
       // Another run, or another attempt, is not this job's running container.
       expect(yield* runner.spec({ attempt: 1, run: 9 })).toMatchObject({ status: 404 });
       yield* runner.upload(caller, "result.json", 2, body);
@@ -247,7 +247,7 @@ describe("the runner's object, from outside", () => {
         "deliver 1 out",
       ]);
       yield* runner.ack(1);
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Delivered" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Delivered" });
       // A week on, the job's stored output is deleted with its record.
       yield* TestClock.adjust(R.PURGE_AFTER_MS);
       yield* runner.alarm;
@@ -308,14 +308,14 @@ describe("the runner's object, from outside", () => {
       const runner = yield* JR.make(m.storage, m.alarm, f.ports);
       yield* runner.start(request({ task: "fix" }));
       yield* runner.publisherFetched(1, 1);
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:booting" });
       // A fix's result is published by the Publisher, whose word counts in its phase.
       const caller = { attempt: 1, run: 1 };
       yield* runner.spec(caller);
       yield* runner.done(caller);
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Publishing:booting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Publishing:booting" });
       yield* runner.publisherFetched(1, 2);
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Publishing:working" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Publishing:working" });
     }),
   );
 
@@ -324,10 +324,12 @@ describe("the runner's object, from outside", () => {
       const m = memory();
       const runner = yield* JR.make(m.storage, m.alarm, fakes().ports);
       yield* runner.start(request({ task: "rebase" }));
+      // The status names the digest of the request it holds, by which a requester cancels.
       expect([yield* runner.status, m.s.spec]).toEqual([
-        { attempt: 1, state: "Preparing:booting" },
+        { attempt: 1, digest: m.s.job?.digest, state: "Preparing:booting" },
         undefined,
       ]);
+      expect(m.s.job?.digest).toMatch(/^[0-9a-f]{64}$/);
     }),
   );
 
@@ -343,7 +345,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.spec({ attempt: 1, run: 1 });
       yield* TestClock.adjust(R.TICK_MS);
       yield* runner.alarm;
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:working" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:working" });
     }),
   );
 
@@ -359,7 +361,7 @@ describe("the runner's object, from outside", () => {
         _tag: "Refused",
         reason: "Accepting",
       });
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Accepting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Accepting" });
     }),
   );
 
@@ -467,7 +469,7 @@ describe("the runner's object, from outside", () => {
       yield* runner.start(request({ task: "rebase" }));
       yield* runner.publisherFetched(1, 1);
       yield* runner.prepared(1, 1, { _tag: "Clean", created: "new0" });
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Moving:waiting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Moving:waiting" });
     }),
   );
 
@@ -538,11 +540,11 @@ describe("the runner's object, from outside", () => {
       for (let i = 0; i < 20 && done.pollUnsafe() === undefined; i++)
         yield* TestClock.adjust(JR.PORT_MS);
       yield* Fiber.join(done);
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Notifying" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Notifying" });
       yield* TestClock.adjust(R.NOTIFY_FOR_MS);
       m.s.alarm = null;
       yield* runner.alarm;
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Undeliverable" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Undeliverable" });
     }),
   );
 
@@ -624,7 +626,7 @@ describe("the runner's object, from outside", () => {
       expect(R.stateOf(m.s.job as R.Job)).toBe("Running:booting");
       const again = yield* JR.make(storage, m.alarm, f.ports);
       expect(yield* again.spec(caller)).toMatchObject({ _tag: "Spec", body: "spec of 1" });
-      expect(yield* again.status).toEqual({ attempt: 1, state: "Running:working" });
+      expect(yield* again.status).toMatchObject({ attempt: 1, state: "Running:working" });
     }),
   );
 
@@ -660,9 +662,9 @@ describe("the runner's object, from outside", () => {
       const f = fakes();
       const runner = yield* JR.make(m.storage, m.alarm, f.ports);
       yield* runner.start(request());
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:booting" });
       yield* runner.publisherFetched(1, runOf(m.s.job));
-      expect(yield* runner.status).toEqual({ attempt: 1, state: "Running:booting" });
+      expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Running:booting" });
     }),
   );
 
@@ -679,7 +681,7 @@ describe("the runner's object, from outside", () => {
         yield* runner.upload(caller, "result.json", 2, body);
         expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
         yield* runner.ack(1);
-        expect(yield* runner.status).toEqual({ attempt: 1, state: "Delivered" });
+        expect(yield* runner.status).toMatchObject({ attempt: 1, state: "Delivered" });
         expect(yield* runner.done(caller)).toMatchObject({ _tag: "Done" });
         expect(f.log.filter((l) => l.startsWith("check"))).toEqual(["check result.json"]);
       }),

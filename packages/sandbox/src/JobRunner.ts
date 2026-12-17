@@ -313,9 +313,11 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       ack: (attempt: number) => object.event({ _tag: "Ack", attempt }),
       /** The record as it is stored. */
       job: object.job,
-      /** The job's state, for whoever asked for it. */
+      /** The job's state, and the digest of the request it holds, for whoever asked for it. */
       status: Effect.map(object.job, (job) =>
-        job === undefined ? undefined : { attempt: job.attempt, state: R.stateOf(job) },
+        job === undefined
+          ? undefined
+          : { attempt: job.attempt, digest: job.digest, state: R.stateOf(job) },
       ),
       /**
        * The Publisher has its spec: taken only while a Publisher's phase runs, so it can never

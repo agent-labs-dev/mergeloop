@@ -30,14 +30,46 @@ export type Settings = {
   readonly settingsUrl: string | null;
 };
 
-/** The longest model name and effort a request names, in UTF-16 code units. */
+/** The longest model name and effort a request names, in bytes of UTF-8. */
 export const MODEL_MAX = 256;
 export const EFFORT_MAX = 64;
-/** The most verify commands a request names, and the longest of each. */
+/** The most verify commands a request names, and the longest of each in bytes of UTF-8. */
 export const VERIFY_MAX = 32;
 export const COMMAND_MAX = 4096;
-/** The longest settings page a request names. */
+/** The longest settings page a request names, in bytes of UTF-8. */
 export const URL_MAX = 2048;
+
+/** UTF-8 bytes of `s`. */
+export const bytesOf = (s: string): number => new TextEncoder().encode(s).length;
+
+/**
+ * A text as a request may carry one: within `max` bytes of UTF-8, no NUL, and well formed, with
+ * no lone surrogate. Every text a request carries is one.
+ */
+export const isText = (u: unknown, max: number, empty = false): u is string =>
+  typeof u === "string" &&
+  (empty || u !== "") &&
+  !u.includes("\0") &&
+  u.isWellFormed() &&
+  bytesOf(u) <= max;
+
+/**
+ * A name a CLI is given as one argument's value, as a model or an effort: printable ASCII, no
+ * whitespace, not starting with `-`, so it is never read as an option.
+ */
+const isToken = (u: unknown, max: number): u is string =>
+  isText(u, max) && /^[\x21-\x7e]+$/.test(u) && !u.startsWith("-");
+
+/** A settings page: an `https` URL, which a URL with no host is not, printable ASCII. */
+const isPage = (u: unknown): u is string => {
+  if (!isText(u, URL_MAX) || !/^[\x21-\x7e]+$/.test(u)) return false;
+  try {
+    const url = new URL(u);
+    return url.protocol === "https:";
+  } catch {
+    return false;
+  }
+};
 
 /** How a rebase brings the PR up to date with its trunk: the job spec's `update`. */
 export type Update = "rebase" | "merge" | "either";
@@ -203,23 +235,19 @@ export const decodeRequest = (
   return shaped(JSON.parse(text) as unknown);
 };
 
-const isText = (u: unknown, max: number): u is string =>
-  typeof u === "string" && u !== "" && u.length <= max;
-
 /** Why `u` is not a request's settings, if it is not: their field, named. */
 const settingsInvalid = (u: unknown): string | undefined => {
   if (!isObject(u) || !exactly(u, ["provider", "model", "effort", "verify", "settingsUrl"]))
     return "settings";
   if (u.provider !== "anthropic" && u.provider !== "openai" && u.provider !== "openrouter")
     return "settings.provider";
-  if (!isText(u.model, MODEL_MAX)) return "settings.model";
-  if (!isText(u.effort, EFFORT_MAX)) return "settings.effort";
+  if (!isToken(u.model, MODEL_MAX)) return "settings.model";
+  if (!isToken(u.effort, EFFORT_MAX)) return "settings.effort";
   const v = u.verify;
   if (!Array.isArray(v) || v.length > VERIFY_MAX || !v.every((c) => isText(c, COMMAND_MAX)))
     return "settings.verify";
   const url = u.settingsUrl;
-  if (url !== null && !(isText(url, URL_MAX) && url.startsWith("https://")))
-    return "settings.settingsUrl";
+  if (url !== null && !isPage(url)) return "settings.settingsUrl";
   return undefined;
 };
 

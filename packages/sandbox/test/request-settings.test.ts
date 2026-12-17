@@ -9,6 +9,45 @@ const withSettings = (more: Record<string, unknown>) =>
   J.decodeRequest({ ...requestOf("fix"), settings: { ...SETTINGS, ...more } });
 
 describe("a request's settings", () => {
+  it("are bounded as their body says, in bytes of UTF-8", () => {
+    expect([J.MODEL_MAX, J.EFFORT_MAX, J.VERIFY_MAX, J.COMMAND_MAX, J.URL_MAX]).toEqual([
+      256, 64, 32, 4096, 2048,
+    ]);
+    // A command of three-byte characters is held to its bytes, not its code units.
+    const at = "漢".repeat(Math.floor(J.COMMAND_MAX / 3));
+    expect(withSettings({ verify: [at] })._tag).toBe("Request");
+    expect(withSettings({ verify: [`${at}漢`] })).toEqual({
+      _tag: "Invalid",
+      reason: "settings.verify",
+    });
+  });
+
+  it("hold no NUL and no lone surrogate, and name a model and an effort as one argument's value", () => {
+    const refused: Array<[Record<string, unknown>, string]> = [
+      [{ verify: ["make\u0000test"] }, "settings.verify"],
+      [{ verify: ["make \ud800"] }, "settings.verify"],
+      [{ model: "-m" }, "settings.model"],
+      [{ model: "a model" }, "settings.model"],
+      [{ model: "m\nx" }, "settings.model"],
+      [{ model: "m\u0000" }, "settings.model"],
+      [{ effort: "-high" }, "settings.effort"],
+      [{ effort: "hi\ngh" }, "settings.effort"],
+      [{ settingsUrl: "https://" }, "settings.settingsUrl"],
+      [{ settingsUrl: "https://mergeloop.test/a b" }, "settings.settingsUrl"],
+      [{ settingsUrl: "https://mergeloop.test/\u0000" }, "settings.settingsUrl"],
+      [{ settingsUrl: "ftp://mergeloop.test/acme" }, "settings.settingsUrl"],
+    ];
+    for (const [more, reason] of refused)
+      expect(withSettings(more), JSON.stringify(more)).toEqual({ _tag: "Invalid", reason });
+    for (const ok of [
+      { model: "anthropic/claude-sonnet-5-5" },
+      { model: "gpt-5.5" },
+      { effort: "xhigh" },
+      { verify: ["make test\nmake lint"] },
+    ])
+      expect(withSettings(ok)._tag, JSON.stringify(ok)).toBe("Request");
+  });
+
   it("are taken for every provider, and at every bound", () => {
     for (const provider of ["anthropic", "openai", "openrouter"])
       expect(withSettings({ provider })._tag).toBe("Request");

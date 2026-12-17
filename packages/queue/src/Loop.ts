@@ -315,6 +315,8 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   reason: Schema.String,
   /** The model provider would not run the agent: Rust's `AgentUnavailable`. */
   agentUnavailable: Schema.NullOr(Schema.String),
+  /** A time-out's: the job's deadline the step found past. */
+  deadline: Schema.optionalKey(Schema.Number),
 }) {}
 
 /**
@@ -3124,6 +3126,7 @@ export const laneStep = (
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
             agentUnavailable: null,
+            deadline: record.deadline,
           });
         }
         if (w.started) {
@@ -4473,6 +4476,8 @@ export const laneFailed = (
       return true;
     }
     if (run.waiting.kind === "sandbox") {
+      if (error._tag === "JobFailed" && error.deadline !== undefined)
+        p.whileDue(run.waiting.id, error.deadline);
       yield* p.endJob(run.waiting.id, {
         kind: "error",
         reason: describe(error),

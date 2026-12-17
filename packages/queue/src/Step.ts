@@ -82,6 +82,7 @@ export class Pending {
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
+  private readonly due: Array<readonly [string, number]> = [];
   /** The review gate's rows, each of a PR's decision, made inside the step's transaction. */
   private writes: Array<{
     readonly pr: PrNumber;
@@ -263,6 +264,14 @@ export class Pending {
   deleteRun(trunk: string): void {
     this.runs.set(trunk, null);
   }
+  /**
+   * Commits nothing unless job `id`'s deadline is still `deadline`, the one the step found past:
+   * a job given more time meanwhile (`Queue.jobExtended`) has not timed out.
+   */
+  whileDue(id: string, deadline: number): void {
+    this.due.push([id, deadline]);
+  }
+
   /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
   consumeOnlyAt(key: string, value: number): void {
     this.consumeAt = Option.some([key, value]);
@@ -435,8 +444,14 @@ export class Pending {
       const store = yield* RepoStore;
       const q = yield* QueueStore;
       const analytics = yield* Analytics;
-      yield* store.transaction(
+      const stood = yield* store.transaction(
         Effect.gen(function* () {
+          // A time-out stands only while its job is still due: one given more time since is not.
+          for (const [id, deadline] of self.due) {
+            const job = yield* q.job(id);
+            if (Option.exists(job, (r) => Option.isNone(r.result) && r.deadline > deadline))
+              return false;
+          }
           const unchanged = yield* Option.match(self.consumeAt, {
             onNone: () => Effect.succeed(true),
             onSome: ([key, value]) => Effect.map(metaNumber(key), (now) => now === value),
@@ -526,8 +541,11 @@ export class Pending {
           }
           if (Option.isSome(self.stickyBefore))
             yield* q.pruneStickyComments(self.stickyBefore.value);
+          return true;
         }),
       );
+      // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
+      if (!stood) return Option.none();
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);

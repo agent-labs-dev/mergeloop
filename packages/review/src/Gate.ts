@@ -31,13 +31,22 @@ import { type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/stor
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
-/** What the step lets the gate write, committed with the step or not at all. */
+/**
+ * What the step lets the gate write, committed with the step or not at all. Each write is of the
+ * gate's decision for a PR, and a later decision for the PR discards an earlier one's: the step
+ * commits only the last decision made for each PR.
+ */
 export interface Step {
-  /** An event of the queue's, as the Rust's `record` writes it. */
+  /**
+   * Starts the decision `key` for PR `pr`, discarding what an earlier one for `pr` wrote. False
+   * when `pr`'s decision is `key` already: it stands, and is not made again.
+   */
+  readonly decide: (pr: PrNumber, key: string) => boolean;
+  /** An event of `pr`'s decision, as the Rust's `record` writes it. */
   readonly record: (pr: PrNumber, kind: string, message: string) => void;
-  /** A write of the review's own rows. */
-  readonly writeRows: (write: Effect.Effect<void, StoreError>) => void;
-  /** What was decided earlier in this step, by key: a second ask decides nothing again. */
+  /** A write of the review's own rows, of `pr`'s decision. */
+  readonly writeRows: (pr: PrNumber, write: Effect.Effect<void, StoreError>) => void;
+  /** What each decision of this step came to, by key. */
   readonly decided: Map<string, unknown>;
 }
 
@@ -102,13 +111,14 @@ export const reviewHold = (
       // A layer's own changes start at the layer below.
       const base = i === 0 ? input.trunk : (input.heads[i - 1]?.[1] ?? input.trunk);
       const key = `review:${number}@${head}:${base}`;
-      let decided = input.step.decided.get(key) as Decided | undefined;
-      if (decided === undefined) {
+      // A decision for the PR already made in this step at this head and base stands; any other
+      // is made, and what an earlier one wrote for the PR is discarded with it.
+      if (input.step.decide(number, key)) {
         const layer = yield* decide(input, number, base, head, unresolved);
         started ||= layer.started;
-        decided = { status: layer.status };
-        input.step.decided.set(key, decided);
+        input.step.decided.set(key, { status: layer.status } satisfies Decided);
       }
+      const decided = input.step.decided.get(key) as Decided;
       statuses.push([number, decided.status]);
       if (input.review.require_resolved && unresolved > 0 && Option.isNone(unresolvedHold)) {
         const hold: Hold.Hold = { kind: "unresolved_threads", count: unresolved };
@@ -142,28 +152,28 @@ const decide = (
       const r = latest.value;
       // `approveResolved` approves a review of changes no human answered, as `resolved` asks.
       if (resolved(r, unresolved) && (yield* noneOpenNow(input.repo, number))) {
-        step.writeRows(Effect.asVoid(store.approveResolved(r.id, now)));
+        step.writeRows(number, Effect.asVoid(store.approveResolved(r.id, now)));
         step.record(number, "review-resolved", "the author resolved every comment");
         return { status: "approved", started: false };
       }
       return { status: r.status, started: false };
     }
+    const reviews = yield* store.reviewsOf(number, Number.MAX_SAFE_INTEGER);
+    const atHead = reviews.find((r) => r.headSha === head);
+    // A head with a review of its own keeps it, as `startReview` would: a stale one runs
+    // again, any other stands, and nothing is read, written or told for it.
+    if (atHead !== undefined && atHead.status !== "stale") {
+      return { status: atHead.status, started: false };
+    }
     const diffId = yield* gh
       .diffId(input.repo, base, head)
       .pipe(orElse("could not read the PR's diff", number, Option.none<string>()));
-    const reviews = yield* store.reviewsOf(number, Number.MAX_SAFE_INTEGER);
-    const atHead = reviews.find((r) => r.headSha === head);
     const todo = yield* unreviewed(input.repo, number, reviews, base, head, diffId);
     // `carryReview` copies an approved review to a head that has none.
     if (todo.kind === "nothing" && atHead === undefined) {
-      step.writeRows(Effect.asVoid(store.carryReview(number, todo.approved, head, now)));
+      step.writeRows(number, Effect.asVoid(store.carryReview(number, todo.approved, head, now)));
       step.record(number, "review-carried", "its changes are those of the head it approved");
       return { status: "approved", started: false };
-    }
-    // A head with a review of its own keeps it, as `startReview` would: a stale one runs
-    // again, any other stands, and nothing is written or told for it.
-    if (atHead !== undefined && atHead.status !== "stale") {
-      return { status: atHead.status, started: false };
     }
     const since = todo.kind === "after" ? Option.some(todo.at) : Option.none<string>();
     if (todo.kind === "after") {
@@ -174,7 +184,7 @@ const decide = (
       );
     }
     // `startReview` makes a pending review, or waits a stale one's again.
-    step.writeRows(Effect.asVoid(store.startReview(number, head, diffId, since, now)));
+    step.writeRows(number, Effect.asVoid(store.startReview(number, head, diffId, since, now)));
     return { status: "pending", started: true };
   });
 

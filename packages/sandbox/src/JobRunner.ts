@@ -538,57 +538,65 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       published: (attempt: number, run: number, report: R.PublishReport) =>
         object.event({ _tag: "Published", attempt, run, report }),
       /**
-       * A Publisher's call through its mailbox, judged and done in one transaction at its time by
-       * the Publisher's sequence (`publisherMailbox.ts`): served only to the run the record holds,
-       * in the phase its props name, in the state where it is the call expected next. Else refused
-       * with why, and nothing is changed.
+       * A Publisher's call through its mailbox, judged and done in one transaction at its time
+       * against the record alone (`publisherMailbox.ts`). Else refused with why, and nothing is
+       * changed. Only a report owes the machine anything, the stop of the Publisher that sent it:
+       * that runs after its answer, not waited on. Fetched only marks the phase fetched, and the
+       * rest change nothing: none asks for a drain, and what custody's rule owes in their
+       * transaction, the alarm their commit set runs.
        */
-      publisher: (caller: Mailbox.Caller, phase: Rows.Phase | undefined, call: PublisherCall) =>
-        object.within((step, now) =>
-          Effect.gen(function* (): Effect.fn.Return<PublisherAnswer> {
-            const job = yield* storage.job;
-            const judged = PM.judge(job, caller, phase, call._tag, now);
-            if (judged._tag === "Refused" || job === undefined) return judged as PM.Refusal;
-            let answer: PublisherAnswer = { _tag: "Taken" };
-            switch (call._tag) {
-              case "spec": {
-                const written =
-                  judged.phase === "Preparing"
-                    ? PS.preparingSpecOf(job)
-                    : PS.publishingSpecOf(job, bundleParts(yield* storage.box, job.attempt));
-                if (written._tag === "Refused")
-                  return { _tag: "Refused", status: 409, reason: written.reason };
-                answer = { _tag: "Spec", body: written.text };
-                break;
+      publisher: (caller: Mailbox.Caller, phase: Rows.Phase | undefined, call: PublisherCall) => {
+        let reported = false;
+        return Effect.tap(
+          object.transact((step, now) =>
+            Effect.gen(function* (): Effect.fn.Return<PublisherAnswer> {
+              const job = yield* storage.job;
+              const judged = PM.judge(job, caller, phase, call._tag, now);
+              if (judged._tag === "Refused" || job === undefined) return judged as PM.Refusal;
+              let answer: PublisherAnswer = { _tag: "Taken" };
+              switch (call._tag) {
+                case "spec": {
+                  const written =
+                    judged.phase === "Preparing"
+                      ? PS.preparingSpecOf(job)
+                      : PS.publishingSpecOf(job, bundleParts(yield* storage.box, job.attempt));
+                  if (written._tag === "Refused")
+                    return { _tag: "Refused", status: 409, reason: written.reason };
+                  answer = { _tag: "Spec", body: written.text };
+                  break;
+                }
+                case "fetched":
+                  yield* step({ _tag: "PublisherFetched", ...caller });
+                  break;
+                case "report":
+                  reported = true;
+                  yield* step(
+                    judged.phase === "Preparing"
+                      ? { _tag: "Prepared", ...caller, report: call.report as R.PrepareReport }
+                      : { _tag: "Published", ...caller, report: call.report as R.PublishReport },
+                  );
+                  break;
+                case "part": {
+                  const box = yield* storage.box;
+                  const part = bundleParts(box, job.attempt)[call.index];
+                  if (box === undefined || part === undefined)
+                    return { _tag: "Refused", status: 404, reason: "no such part" };
+                  answer = {
+                    _tag: "Part",
+                    key: { attempt: job.attempt, run: box.run, name: part.name, seq: part.seq },
+                    part,
+                  };
+                  break;
+                }
+                case "done":
+                  break;
               }
-              case "fetched":
-                yield* step({ _tag: "PublisherFetched", ...caller });
-                break;
-              case "report":
-                yield* step(
-                  judged.phase === "Preparing"
-                    ? { _tag: "Prepared", ...caller, report: call.report as R.PrepareReport }
-                    : { _tag: "Published", ...caller, report: call.report as R.PublishReport },
-                );
-                break;
-              case "part": {
-                const box = yield* storage.box;
-                const part = bundleParts(box, job.attempt)[call.index];
-                if (box === undefined || part === undefined)
-                  return { _tag: "Refused", status: 404, reason: "no such part" };
-                answer = {
-                  _tag: "Part",
-                  key: { attempt: job.attempt, run: box.run, name: part.name, seq: part.seq },
-                  part,
-                };
-                break;
-              }
-              case "done":
-                break;
-            }
-            return answer;
-          }),
-        ),
+              return answer;
+            }),
+          ),
+          () => (reported ? object.drainLater : Effect.void),
+        );
+      },
       /**
        * Whether a Publisher's call would be taken now, judged as `publisher` judges it, changing
        * nothing: asked before a report's body is read, so no body is read for a call refused.

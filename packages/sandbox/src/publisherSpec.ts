@@ -1,7 +1,7 @@
 // The Publisher's spec for each phase, written from the runner's record (`@mergeloop/protocol`'s
 // `Publisher`): the repo and the PR's head from GitHub's record (the derived job), what the job
-// goes onto from the request, and the bundle's parts from the mailbox. Nothing serves it yet: the
-// Publisher's mailbox takes it with its own slice.
+// goes onto from the request, and the bundle's parts from the mailbox. The Publisher's mailbox
+// serves it (`mailboxHttp.ts`).
 //
 // - Preparing: a rebase's replay onto the request's `trunkSha`, fetched from the trunk's branch,
 //   with its update; the Publisher answers it `Conflict` until its pre-attempt is built.

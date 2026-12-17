@@ -183,10 +183,8 @@ describe("spec() durability across eviction between mailbox.spec and SpecFetched
         const caller = { attempt: 1, run: 1 };
 
         // Eviction lands after mailbox.spec commits forgetSpec + specServed=true, before SpecFetched.
-        // The transaction the crash lands in is the drain's, after the spec's own commit: the
-        // answer does not wait on it.
-        yield* Effect.exit(runner1.spec(caller));
-        yield* Effect.exit(runner1.settled);
+        const exit = yield* Effect.exit(runner1.spec(caller));
+        expect(exit._tag).toBe("Failure");
 
         // Rebuilt instance:
         const runner2 = yield* JR.make(storage, alarm, makePorts());

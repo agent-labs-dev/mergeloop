@@ -2,6 +2,7 @@
 // intercept, a request is served only on a route the gate's rows open to them, and what it answers
 // is the mailbox's own.
 import { describe, expect, it } from "@effect/vitest";
+import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
@@ -235,7 +236,8 @@ describe("the mailbox over HTTP", () => {
     "serves an honest Publisher in preparing its whole sequence, each call answered 200",
     () =>
       Effect.gen(function* () {
-        const m = yield* mailboxOver(memoryWorld());
+        const w = memoryWorld();
+        const m = yield* mailboxOver(w);
         yield* m.runner.start(requestOf("rebase"));
         const p = props({ role: "publisher", phase: "preparing" });
         const ask = (path: string, init?: RequestInit) =>
@@ -245,7 +247,10 @@ describe("the mailbox over HTTP", () => {
         const [status, body] = yield* ask("/jobs/self/spec");
         expect([status, JSON.parse(body)]).toMatchObject([200, { phase: "preparing", pr: 5 }]);
         expect(yield* ask("/jobs/self/fetched", { method: "POST" })).toEqual([200, "{}"]);
+        // Fetched owes nothing: the machine only marks the phase fetched.
+        yield* m.runner.settled;
         expect(yield* state).toBe("Preparing:working");
+        expect(w.s.owed).toEqual([]);
         expect(yield* report(ask, '{"_tag":"Conflict"}')).toEqual([200, "{}"]);
         // Answered as the transaction recorded it: the stop it owes runs after.
         yield* m.runner.settled;
@@ -365,6 +370,9 @@ describe("the mailbox over HTTP", () => {
         const [status, body] = yield* ask("/jobs/self/spec");
         expect(status).toBe(200);
         expect(JSON.parse(body).parts).toEqual(["2".repeat(64), "3".repeat(64)]);
+        // The bundle is the attempt's own JobBox's: another attempt's box serves none.
+        expect(JR.bundleParts(w.s.box, 1)).toHaveLength(2);
+        expect(JR.bundleParts(w.s.box, 2)).toEqual([]);
         // Not before fetched: its read window is open until then.
         expect(yield* read(yield* part("0"))).toEqual([
           409,
@@ -456,6 +464,48 @@ describe("the mailbox over HTTP", () => {
           400,
           "mergeloop mailbox: the body broke off",
         ]);
+        expect(yield* m.runner.status).toMatchObject({ state: "Preparing:working" });
+      }),
+  );
+
+  it.effect(
+    "refuses a report past its bound by its declared length, or not UTF-8, and lets fetched's body go",
+    () =>
+      Effect.gen(function* () {
+        const m = yield* mailboxOver(memoryWorld());
+        yield* m.runner.start(requestOf("rebase"));
+        const p = props({ role: "publisher", phase: "preparing" });
+        // Fetched takes no body: what it is sent is let go unread.
+        const t = tracked();
+        const fetched = yield* m.serve(
+          p,
+          at("/jobs/self/fetched", { method: "POST", body: t.body }),
+        );
+        expect([fetched.status, t.s.cancelled]).toEqual([200, true]);
+        // Past the bound by what it declares: refused before a byte is read.
+        const big = tracked();
+        const past = yield* m.serve(
+          p,
+          at("/jobs/self/files/result.json", {
+            method: "POST",
+            body: big.body,
+            headers: { "content-length": String(Publisher.REPORT_MAX + 1) },
+          }),
+        );
+        expect([yield* read(past), big.s.cancelled]).toEqual([
+          [413, `mergeloop mailbox: a report past ${Publisher.REPORT_MAX} bytes`],
+          true,
+        ]);
+        const bad = new Uint8Array([0x7b, 0xff, 0x7d]);
+        const notUtf8 = yield* m.serve(
+          p,
+          at("/jobs/self/files/result.json", {
+            method: "POST",
+            body: bad,
+            headers: { "content-length": "3" },
+          }),
+        );
+        expect(yield* read(notUtf8)).toEqual([400, "mergeloop mailbox: the report is not UTF-8"]);
         expect(yield* m.runner.status).toMatchObject({ state: "Preparing:working" });
       }),
   );
@@ -599,9 +649,11 @@ describe("the mailbox over HTTP", () => {
     const moved = job({ _tag: "Notifying", attempts: 0 }, 2);
     expect(judged(moved, "done")).toBe("allowed");
     expect(PM.judge(moved, { attempt: 1, run: 2 }, "publishing", "done", 0)._tag).toBe("Allowed");
-    expect(PM.judge(moved, { attempt: 1, run: 3 }, "publishing", "done", 0)).toMatchObject({
-      status: 404,
-    });
+    for (const run of [0, 3])
+      expect(
+        PM.judge(moved, { attempt: 1, run }, "publishing", "done", 0),
+        String(run),
+      ).toMatchObject({ status: 404 });
     expect(
       PM.judge(job({ _tag: "Notifying" }, 2, 2), caller, "publishing", "done", 0),
     ).toMatchObject({

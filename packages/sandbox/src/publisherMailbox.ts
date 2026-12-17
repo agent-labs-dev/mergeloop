@@ -45,7 +45,7 @@ export const judge = (
     return refused(404, "not this job's running Publisher");
   // Done changes nothing: a run of the attempt says it after its report, whatever has come since.
   if (call === "done")
-    return caller.run <= job.runs
+    return caller.run >= 1 && caller.run <= job.runs
       ? { _tag: "Allowed", phase: named }
       : refused(404, "not this job's running Publisher");
   const p = job.phase;

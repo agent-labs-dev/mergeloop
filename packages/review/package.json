@@ -14,6 +14,7 @@
   "dependencies": {
     "@mergeloop/core": "workspace:*",
     "@mergeloop/github": "workspace:*",
+    "@mergeloop/queue": "workspace:*",
     "@mergeloop/store": "workspace:*",
     "effect": "4.2.1"
   },

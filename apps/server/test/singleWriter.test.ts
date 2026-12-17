@@ -152,3 +152,82 @@ describe("the queue's tables", () => {
     expect(queueStoreMethods().length).toBeGreaterThan(30);
   });
 });
+
+/** The review's tables, which the review gate writes through its store, beside the queue's. */
+const REVIEW_TABLES = ["reviews", "review_findings", "review_questions"];
+
+/** `ReviewStore`'s methods that read: every other one writes. */
+const REVIEW_STORE_READS = new Set([
+  "review",
+  "latestReview",
+  "reviewAtHead",
+  "latestReviews",
+  "reviewsOf",
+  "reviewsSince",
+  "reviewsOfPrsSince",
+]);
+
+const reviewStoreWriters = () =>
+  [
+    ...readFileSync(join(ROOT, "packages", "store", "src", "ReviewStore.ts"), "utf8").matchAll(
+      /^ {4}readonly (\w+)/gm,
+    ),
+  ]
+    .map((m) => m[1] ?? "")
+    .filter((m) => !REVIEW_STORE_READS.has(m));
+
+const reviewWriterSql = new RegExp(
+  `\\b(insert(\\s+or\\s+\\w+)?\\s+into|replace\\s+into|update|delete\\s+from)\\s+["\`']?(${REVIEW_TABLES.join("|")})\\b`,
+  "i",
+);
+
+/** Each line of `text` a writer of the review's tables is on, as `writersIn` finds the queue's. */
+const reviewWritersIn = (text: string): Array<number> => {
+  const at = new Set<number>();
+  if (/\bReviewStore\b/.test(text)) {
+    const calls = new RegExp(`\\.(${reviewStoreWriters().join("|")})\\(`);
+    text.split("\n").forEach((line, i) => {
+      if (calls.test(line)) at.add(i + 1);
+    });
+  }
+  for (const m of text.matchAll(new RegExp(reviewWriterSql.source, "gi"))) {
+    at.add(text.slice(0, m.index).split("\n").length);
+  }
+  return [...at].sort((a, b) => a - b);
+};
+
+/** The review, and the store that defines its tables: the review's writers' homes. */
+const REVIEW_HOMES = [join(ROOT, "packages", "review"), join(ROOT, "packages", "store")];
+
+describe("the review's tables", () => {
+  it("haveNoWriterOutsideTheReview", () => {
+    const found = ["packages", "apps"]
+      .flatMap((top) =>
+        readdirSync(join(ROOT, top))
+          .map((name) => join(ROOT, top, name))
+          .filter((dir) => !REVIEW_HOMES.includes(dir) && statSync(dir).isDirectory())
+          .flatMap((dir) => (existsSync(join(dir, "src")) ? sources(join(dir, "src")) : [])),
+      )
+      .flatMap((file) =>
+        reviewWritersIn(readFileSync(file, "utf8")).map((l) => `${relative(ROOT, file)}:${l}`),
+      );
+    expect(found).toEqual([]);
+  });
+
+  it("areLookedForWhereTheyWouldBe", () => {
+    const probes = [
+      "      yield* store.startReview(1, h, id, since, now);",
+      "      yield* reviews.carryReview(1, a, b, now);",
+      "      yield* store.approveResolved(id, now);",
+      "      yield* store.answerReview(id, a, now);",
+      "      sql`INSERT INTO\n        reviews (number) VALUES (1)`",
+      "      sql`update review_findings set x = 1`",
+      "      sql`DELETE FROM review_questions`",
+    ];
+    for (const probe of probes) {
+      expect(reviewWritersIn(`// a file of the ReviewStore\n${probe}\n`), probe).toEqual([2]);
+    }
+    expect(reviewWritersIn("store.latestReview(1); sql`SELECT * FROM reviews`;")).toEqual([]);
+    expect(reviewStoreWriters().length).toBeGreaterThan(15);
+  });
+});

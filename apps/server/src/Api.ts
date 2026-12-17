@@ -71,7 +71,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
     // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
     if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
-    // Loaded at plan alone: its build and file reads have no place in the Worker.
+    // Loaded at plan alone: its build (`alchemy/Command`, Node's processes) has no place in the
+    // Worker's bundle.
     const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
     const root = fileURLToPath(new URL("../../../", import.meta.url));
     return { main: import.meta.url, env, assets: yield* dashboardAssets(root) };

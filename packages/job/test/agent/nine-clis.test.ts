@@ -1,8 +1,11 @@
 // Nine agent CLIs at once, as a review's panels seat them: real child processes, each printing as
 // fast as it can, streamed through the Claude driver to transcripts on disk. What the program holds
 // stays bounded however much they print: each CLI's output waits while its transcript is behind.
-// What is measured is what is live: the heap and buffers after a collection, every 50 ms. What
-// they print makes garbage the collector takes when it runs, which is not held.
+// What is measured is what is live: the heap and the memory outside it (Buffers among it) after a
+// full collection, and after the collector has let go of what it found dead, every 50 ms. What they
+// print makes garbage the collector takes when it runs, which is not held; nor is a dead Buffer
+// whose memory the collector frees on a thread of its own, which is why each sample collects, waits
+// a turn, and collects again before it reads.
 import { chmodSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,17 +19,27 @@ const MiB = 1024 * 1024;
 /** What each fake prints before its result: lines of 1,000 bytes and a newline, about 32 MiB. */
 const LINES = 33_000;
 const PRINTED = LINES * 1_001;
-/** What nine at once may add to the program's live heap and buffers, at their peak. */
-const HELD_MAX = 48 * MiB;
+/**
+ * What nine at once may add to the program's live heap and buffers, at their peak. Measured over
+ * twenty runs in a row: 3.9 to 4.5 MiB. The bound is over three times the most: well clear of any run,
+ * and far under what one CLI prints (32 MiB), which an unpaused CLI would pile up.
+ */
+const HELD_MAX = 16 * MiB;
 
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 
-/** The heap and buffers still live after a collection. */
-const held = () => {
+/**
+ * The heap and the memory outside it still live after a full collection: `external` counts every
+ * Buffer's memory already (`arrayBuffers` is a part of it, not more). Collected, then a turn for
+ * the collector to free what it found dead, then collected again.
+ */
+const held = async () => {
+  gc();
+  await new Promise((done) => setImmediate(done));
   gc();
   const m = process.memoryUsage();
-  return m.heapUsed + m.external + m.arrayBuffers;
+  return m.heapUsed + m.external;
 };
 
 describe("nine CLIs streaming at once", () => {
@@ -52,11 +65,15 @@ describe("nine CLIs streaming at once", () => {
       Cli.faults.at = (point) => {
         if (point === "transcript drain") drains.n++;
       };
-      const before = held();
+      const before = await held();
       let peak = before;
-      const sampler = setInterval(() => {
-        peak = Math.max(peak, held());
-      }, 50);
+      let running = true;
+      const sampler = (async () => {
+        while (running) {
+          peak = Math.max(peak, await held());
+          await new Promise((done) => setTimeout(done, 50));
+        }
+      })();
       const runs = await Promise.all(
         Array.from({ length: 9 }, (_, i) =>
           Claude.resolve(config, dir, "p", "Read", join(dir, `t${i}.jsonl`), {
@@ -65,8 +82,9 @@ describe("nine CLIs streaming at once", () => {
           }),
         ),
       );
-      clearInterval(sampler);
-      peak = Math.max(peak, held());
+      running = false;
+      await sampler;
+      peak = Math.max(peak, await held());
       for (const [i, run] of runs.entries()) {
         expect(run.outcome, JSON.stringify(run.outcome)).toEqual({ _tag: "Resolved" });
         expect(run.text).toBe("done");

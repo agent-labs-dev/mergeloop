@@ -30,6 +30,13 @@ export interface JobContext {
   readonly trunkSha: string;
   /** `RepoSettings`, encoded. */
   readonly settings: unknown;
+  /**
+   * The repo's merge method and the methods it allows, as the run read the repo: what a rebase
+   * job reads, with the trunk's rules, to know whether it may merge the trunk in instead
+   * (the Rust's `merge_method`).
+   */
+  readonly mergeMethod: string;
+  readonly mergeMethods: ReadonlyArray<string>;
   readonly number: PrNumber;
   readonly base: string;
   readonly stacked: boolean;

@@ -3437,6 +3437,8 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       trunk: c.trunk,
       trunkSha: c.run.snap.trunkSha,
       settings: c.run.settings,
+      mergeMethod: c.run.snap.mergeMethod,
+      mergeMethods: c.run.snap.mergeMethods,
       number: now.number,
       base: now.base,
       stacked: now.stacked,

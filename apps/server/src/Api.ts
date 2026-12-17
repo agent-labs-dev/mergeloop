@@ -1,6 +1,6 @@
-import { fileURLToPath } from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
+import { ROUTER_CONFIG } from "@mergeloop/handlers";
 import * as Alchemy from "alchemy";
 import * as Http from "alchemy/Http";
 import * as Effect from "effect/Effect";
@@ -11,6 +11,7 @@ import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
 import { webhookServices } from "./Mount.ts";
+import { Site } from "./Page.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import { rateLimits } from "./RateLimits.ts";
 import RepoQueue from "./RepoQueue.ts";
@@ -71,11 +72,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
     // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
     if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
-    // Loaded at plan alone: its build (`alchemy/Command`, Node's processes) has no place in the
-    // Worker's bundle.
+    // Loaded at plan alone: the Worker's bundle carries it as a chunk it never loads.
     const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
-    const root = fileURLToPath(new URL("../../../", import.meta.url));
-    return { main: import.meta.url, env, assets: yield* dashboardAssets(root) };
+    return { main: import.meta.url, env, assets: yield* dashboardAssets() };
   }),
   Effect.gen(function* () {
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
@@ -98,10 +97,17 @@ export default class Api extends Cloudflare.Worker<Api>()(
     // share it. A `fetch` that is still an Effect producing the handler would be run, and the
     // app rebuilt, on every request.
     const context = yield* Layer.build(services);
+    // The dashboard's page: its assets are the `ASSETS` binding of the deploy (`Dashboard.ts`),
+    // read as each request comes, as the Worker's environment fills in at exec.
+    const env = yield* Cloudflare.Workers.WorkerEnvironment;
+    const site = Layer.succeed(Site, { publicUrl: url, assets: () => env.ASSETS });
     const fetch = yield* ApiLive({ devRoutes: yield* devRoutes }).pipe(
       Layer.provide(Layer.succeedContext(context)),
+      Layer.provide(site),
       Layer.provide(Http.Platform),
       HttpRouter.toHttpEffect,
+      // The router reads its options where `toHttpEffect` runs; `prefixes` reads the same.
+      Effect.provideService(HttpRouter.RouterConfig, ROUTER_CONFIG),
     );
     // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
     yield* registerCrons(CRONS, context);

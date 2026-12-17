@@ -98,7 +98,8 @@ describe("lib.rs sign-in", () => {
         );
         expect(back._tag).toBe("Redirect");
         if (back._tag !== "Redirect") return;
-        expect(back.location).toBe("/o/repos");
+        // The new workspace's settings, where the Rust's `/o/repos` only redirected.
+        expect(back.location).toBe("/o/settings");
         const [sessionCookie, clearOauth, clearInstall] = back.cookies;
         expect(sessionCookie).toMatch(
           /^mp_session=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=34560000$/,

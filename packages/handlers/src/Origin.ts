@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
+import { serverOwns } from "./RouterPaths.ts";
 
 const READS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -49,20 +50,37 @@ export const CookieOrigin = HttpRouter.middleware(
 );
 
 /**
- * Where every answer is someone's own, so never kept by a cache: `Cache-Control: no-store` on
- * each, as the Rust sets it only on the consent pages. Differs on purpose.
+ * The routes that set a `Cache-Control` of their own, and what and why: the one list of answers a
+ * cache may keep, so each is a decision written down. A test walks every route and holds each
+ * answer to `no-store` or to this list. None does yet: the consent page and the token set
+ * `no-store` themselves, which is the rule's own answer.
  */
-export const PRIVATE = ["/api/session", "/api/w/", "/auth/", "/setup/"] as const;
+export const OWN_CACHE_CONTROL: ReadonlyArray<{
+  /** The route, as `group.endpoint` of `RoutesApi`. */
+  readonly route: string;
+  /** The answers it sets it on, by status, and the value. */
+  readonly statuses: ReadonlyArray<number>;
+  readonly sets: string;
+  readonly why: string;
+}> = [];
 
-/** `no-store` on every answer under `PRIVATE`, whatever answered it. */
+/**
+ * `no-store` on every answer under the server's own prefixes (`SERVER_PREFIXES`), as the router
+ * reads the path, unless the route that answered set a `Cache-Control` itself. The Rust sets it
+ * only on the consent pages and the token; differs on purpose. The dashboard's page and files are
+ * under none, and keep what they have.
+ */
 export const NoStore = HttpRouter.middleware(
   <E, R>(effect: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
-    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
-      const path = new URL(request.url, "http://x").pathname;
-      return PRIVATE.some((p) => path.startsWith(p))
-        ? Effect.map(effect, HttpServerResponse.setHeader("cache-control", "no-store"))
-        : effect;
-    }),
+    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+      serverOwns(request.url)
+        ? Effect.map(effect, (answer) =>
+            answer.headers["cache-control"] === undefined
+              ? HttpServerResponse.setHeader(answer, "cache-control", "no-store")
+              : answer,
+          )
+        : effect,
+    ),
   { global: true },
 );
 

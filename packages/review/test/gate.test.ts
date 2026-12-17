@@ -1094,4 +1094,66 @@ describe("the review gate", () => {
       }),
     ),
   );
+
+  // The review turned off between two asks of a step: the second decides nothing is held, and
+  // what the first wrote goes with its decision.
+  it.effect("keepsNothingOfAnAskBeforeTheReviewWasTurnedOffInTheStep", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        const fs = fakeStep();
+        const ask = (enabled: boolean) =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: { ...on, enabled, require_resolved: false },
+            stacked: false,
+            heads: [[pr(1), "h1", 0]],
+            now: NOW,
+            step: fs.step,
+          });
+        yield* ask(true);
+        expect((yield* ask(false)).hold).toEqual(Option.none());
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        const latest = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(1)));
+        expect(latest.status).toBe("changes");
+        expect(events).toEqual([]);
+      }),
+    ),
+  );
+
+  // An earlier review behind a pending one of another head, approved between two asks of a step:
+  // the second carries it to the head, as a fresh step would.
+  it.effect("decidesAgainWhenAnEarlierReviewChangesBetweenTwoAsksOfAStep", () =>
+    run(
+      { open: { 1: 0 }, diffIds: { "main..h1": "d1", "main..h2": "d1" } },
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        yield* reviewed(1, "h1", "changes", Option.some("d1"), { sentBack: true, threaded: true });
+        const earlier = Option.getOrThrow(yield* store.latestReview(pr(1)));
+        yield* store.startReview(pr(1), "hp", Option.none(), Option.none(), NOW - 5_000);
+        const fs = fakeStep();
+        const ask = () =>
+          reviewHold({
+            repo: REPO,
+            trunk: "main",
+            review: { ...on, require_resolved: false },
+            stacked: false,
+            heads: [[pr(1), "h2", 0]],
+            now: NOW,
+            step: fs.step,
+          });
+        yield* ask();
+        yield* store.approveResolved(earlier.id, NOW - 4_000);
+        yield* ask();
+        const { rows, events } = fs.take();
+        for (const w of rows) yield* w;
+        expect(events.map((e) => e.kind)).toEqual(["review-carried"]);
+        const reviews = yield* store.reviewsOf(pr(1), 100);
+        expect(reviews.find((r) => r.headSha === "h2")?.status).toBe("approved");
+      }),
+    ),
+  );
 });

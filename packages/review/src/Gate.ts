@@ -136,7 +136,12 @@ export const reviewHold = (
   input: GateInput,
 ): Effect.Effect<GateDecision, StoreError | GitHubRateLimited, ReviewStore | GitHub> =>
   Effect.gen(function* () {
-    if (!input.review.enabled) return { hold: Option.none(), started: false };
+    // The review off is a decision too: it replaces whatever an earlier ask of the step decided
+    // for each layer, as any other does.
+    if (!input.review.enabled) {
+      for (const [number] of input.heads) input.step.decide(number, `review:${number}:off`);
+      return { hold: Option.none(), started: false };
+    }
     const statuses: Array<readonly [PrNumber, ReviewStatus.ReviewStatus]> = [];
     let unresolvedHold = Option.none<Hold.Hold>();
     let started = false;

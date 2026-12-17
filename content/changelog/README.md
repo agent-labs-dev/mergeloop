@@ -47,5 +47,8 @@ user who reads the entry care? If not, skip it.
    "after" state, at the size and theme the PR used. No customer repos, names or avatars.
 5. Run `cargo test -p mergepatrol-web changelog`. It fails on a malformed header, a repeated
    slug, or a picture that isn't in `ui/public`, naming the file.
+6. Run `pnpm --filter @mergeloop/handlers changelog`, and commit the `changelog.json` it writes:
+   the dashboard's update notice lists entries from it. The handlers' tests check the same rules
+   as step 5 and fail when that file is not this folder's entries.
 
 The entry goes live when the PR merges to `main` and deploys.

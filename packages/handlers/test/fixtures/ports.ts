@@ -45,6 +45,7 @@ import { workspace } from "../../src/common.ts";
 import {
   AuthLive,
   BillingLive,
+  ChangelogLive,
   type DeviceLogin,
   type GROUPS,
   type KeyCheck,
@@ -77,6 +78,7 @@ const LIVE = {
   reviewStats: ReviewStatsLive,
   billing: BillingLive,
   webhooks: WebhooksLive,
+  changelog: ChangelogLive,
 } as const;
 type AnyPort = Record<
   string,

@@ -65,13 +65,16 @@ describe.each(GROUPS)("the caller walk, with %s's port swapped", (group) => {
     }),
   );
 
-  // Neither webhook reads a caller or a browser: there is no caller to ignore.
-  it.effect.skipIf(group === "webhooks")("rejects a port that ignores the caller", () =>
-    Effect.gen(function* () {
-      const found = breaches(yield* walk({ [group]: doEverything(group) }));
-      expect(found.length).toBeGreaterThan(0);
-      expect(found.filter((b) => !b.startsWith(`${group}.`))).toEqual([]);
-    }),
+  // Neither webhook reads a caller or a browser, nor does the changelog, which is public: there is
+  // no caller to ignore.
+  it.effect.skipIf(group === "webhooks" || group === "changelog")(
+    "rejects a port that ignores the caller",
+    () =>
+      Effect.gen(function* () {
+        const found = breaches(yield* walk({ [group]: doEverything(group) }));
+        expect(found.length).toBeGreaterThan(0);
+        expect(found.filter((b) => !b.startsWith(`${group}.`))).toEqual([]);
+      }),
   );
 });
 

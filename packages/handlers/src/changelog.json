@@ -1,0 +1,866 @@
+[
+  {
+    "slug": "repo-changes-follow-github-access",
+    "title": "Changing a repo's setup follows your access on GitHub",
+    "date": "2026-12-09",
+    "kind": "fixed"
+  },
+  {
+    "slug": "large-pr-pushes-and-agent-outages",
+    "title": "Pushes on an approved large pull request are reviewed, and an agent outage says so",
+    "date": "2026-12-05",
+    "kind": "fixed"
+  },
+  {
+    "slug": "reviews-out-of-time-or-turns",
+    "title": "A review that runs out of time or turns fails at once and says why",
+    "date": "2026-12-05",
+    "kind": "fixed"
+  },
+  {
+    "slug": "flaky-jobs-named-on-merge",
+    "title": "A job that passes when it runs again is named as flaky",
+    "date": "2026-12-04",
+    "kind": "improved"
+  },
+  {
+    "slug": "no-stale-threads-briefs",
+    "title": "The CLI no longer repeats a threads brief you already worked",
+    "date": "2026-12-04",
+    "kind": "fixed"
+  },
+  {
+    "slug": "too-large-prs-fail-review-at-once",
+    "title": "A pull request too large to review says so at once",
+    "date": "2026-12-04",
+    "kind": "fixed"
+  },
+  {
+    "slug": "verify-panels-together",
+    "title": "Reviews with several findings finish sooner",
+    "date": "2026-12-04",
+    "kind": "fixed"
+  },
+  {
+    "slug": "provider-refusal-is-not-a-failed-job",
+    "title": "A provider that refuses a job ejects it as unavailable and leaves it uncounted",
+    "date": "2026-12-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-pull-keeps-priority",
+    "title": "Queueing a PR no longer drops its priority",
+    "date": "2026-12-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-waits-only-for-the-checks-it-judges",
+    "title": "The queue no longer waits on unrelated workflows",
+    "date": "2026-12-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "required-check-from-an-earlier-run",
+    "title": "A required check that passed in an earlier CI run counts",
+    "date": "2026-12-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "cli-token-refused-exit",
+    "title": "The CLI exits 3 when the server does not take your GitHub token",
+    "date": "2026-12-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "ejections-name-their-cause",
+    "title": "Fewer wrong reasons when a PR leaves the queue",
+    "date": "2026-12-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "label-gated-checks",
+    "title": "Checks your CI runs only on queued PRs run on stacks and fixes",
+    "date": "2026-12-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-pull-open-prs-only",
+    "title": "Queueing a merged or closed PR is refused, and a stack lists by its top PR",
+    "date": "2026-12-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "review-again-without-kind",
+    "title": "A second review no longer fails on a finding it reports again",
+    "date": "2026-12-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "batch-carries-labels",
+    "title": "A batch's checks see the labels of the PRs in it",
+    "date": "2026-12-01",
+    "kind": "fixed"
+  },
+  {
+    "slug": "list-open-pulls",
+    "title": "Agents see every open PR, queued or not",
+    "date": "2026-11-28",
+    "kind": "new"
+  },
+  {
+    "slug": "agents-watch-until-merged",
+    "title": "Agents watch a queued PR until it merges or is ejected",
+    "date": "2026-11-27",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-names-its-wait",
+    "title": "The queue names the checks it waits for",
+    "date": "2026-11-23",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-again-after-failed-checks",
+    "title": "A PR queued again after failed checks joins at once",
+    "date": "2026-11-22",
+    "kind": "fixed"
+  },
+  {
+    "slug": "hosted-mcp-sign-in",
+    "title": "Hosted agents such as Nebula sign in to MergeLoop with GitHub",
+    "date": "2026-11-21",
+    "kind": "improved"
+  },
+  {
+    "slug": "pushes-stop-stale-jobs",
+    "title": "A push stops the agent's work on the old commits",
+    "date": "2026-11-20",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-since-approved",
+    "title": "A rebase keeps the review's approval, and new commits get a review of their own",
+    "date": "2026-11-20",
+    "kind": "improved"
+  },
+  {
+    "slug": "off-repo-says-why",
+    "title": "The CLI says why a repo's queue does not run",
+    "date": "2026-11-20",
+    "kind": "fixed"
+  },
+  {
+    "slug": "readable-review-output",
+    "title": "Read test output in review comments",
+    "date": "2026-11-20",
+    "kind": "fixed"
+  },
+  {
+    "slug": "failed-review-says-so",
+    "title": "A failed automatic review says it failed",
+    "date": "2026-11-19",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-permalinks",
+    "title": "Queue links keep the requested pull request",
+    "date": "2026-11-16",
+    "kind": "fixed"
+  },
+  {
+    "slug": "fast-checks",
+    "title": "Queue fixes run repository fast checks",
+    "date": "2026-11-15",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-retry",
+    "title": "Authors can retry a failed automatic review",
+    "date": "2026-11-15",
+    "kind": "improved"
+  },
+  {
+    "slug": "history-for-one-pr",
+    "title": "Ask the history for one PR",
+    "date": "2026-11-14",
+    "kind": "fixed"
+  },
+  {
+    "slug": "built-prs-count-their-developer",
+    "title": "A PR the build lane opened counts for the developer who built it",
+    "date": "2026-11-13",
+    "kind": "improved"
+  },
+  {
+    "slug": "sign-ins-ask-first",
+    "title": "A sign-in from an app or the terminal asks you first",
+    "date": "2026-11-13",
+    "kind": "improved"
+  },
+  {
+    "slug": "rate-limit-says-when",
+    "title": "A used up GitHub rate limit says when it resets",
+    "date": "2026-11-13",
+    "kind": "fixed"
+  },
+  {
+    "slug": "build-lane",
+    "title": "Label an issue, and a developer's machine builds it into a merged PR",
+    "date": "2026-11-12",
+    "kind": "new"
+  },
+  {
+    "slug": "mergeloop-approves-on-github",
+    "title": "MergeLoop approves a PR on GitHub once its review passes",
+    "date": "2026-11-12",
+    "kind": "improved"
+  },
+  {
+    "slug": "no-approval-beside-open-comments",
+    "title": "MergeLoop no longer approves a PR right after requesting changes on it",
+    "date": "2026-11-12",
+    "kind": "fixed"
+  },
+  {
+    "slug": "see-each-pr-of-a-stack",
+    "title": "See each PR of a stack in the queue",
+    "date": "2026-11-11",
+    "kind": "improved"
+  },
+  {
+    "slug": "stack-layers-keep-their-review",
+    "title": "A fix low in a stack no longer reviews every layer above it again",
+    "date": "2026-11-11",
+    "kind": "fixed"
+  },
+  {
+    "slug": "answer-the-review-on-github",
+    "title": "Answer the agent's review in its threads on GitHub",
+    "date": "2026-11-10",
+    "kind": "improved"
+  },
+  {
+    "slug": "github-is-your-inbox",
+    "title": "GitHub is your inbox again",
+    "date": "2026-11-10",
+    "kind": "improved"
+  },
+  {
+    "slug": "prs-open-on-github",
+    "title": "The queue page shows the queue, and PRs open on GitHub",
+    "date": "2026-11-10",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-depth",
+    "title": "Choose how hard the review looks, from Quick to Deep",
+    "date": "2026-11-07",
+    "kind": "new"
+  },
+  {
+    "slug": "agent-runs-local-is-gone",
+    "title": "MergeLoop's own agent does all of a PR's agent work again",
+    "date": "2026-11-07",
+    "kind": "improved"
+  },
+  {
+    "slug": "mergeloop-everywhere",
+    "title": "New repos queue with the mergeloop label",
+    "date": "2026-11-07",
+    "kind": "improved"
+  },
+  {
+    "slug": "openai-runs-show-their-cost",
+    "title": "OpenAI runs show what they cost",
+    "date": "2026-11-07",
+    "kind": "improved"
+  },
+  {
+    "slug": "failed-checks-run-again",
+    "title": "A check that fails once runs again before a fix",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "fix-commits-follow-your-convention",
+    "title": "Fix commits follow your repo's commit convention, and leave stray files out",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "merge-settings-and-failed-merges",
+    "title": "A PR GitHub merged is no longer ejected, and a merge-settings change no longer ejects the next PR",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "merge-the-base-in",
+    "title": "A PR that keeps up by merging gets a merge, not a rebase",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "review-skips-old-heads",
+    "title": "A review never posts about a commit you already replaced",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "status-comment-from-start-to-finish",
+    "title": "The status comment shows when a PR joins and leaves the queue",
+    "date": "2026-11-07",
+    "kind": "fixed"
+  },
+  {
+    "slug": "review-numbers",
+    "title": "See how the agent's review is doing",
+    "date": "2026-11-06",
+    "kind": "new"
+  },
+  {
+    "slug": "pre-existing-bugs-are-notes",
+    "title": "A bug your PR didn't bring is a note, not a hold",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "rereview-reads-only-new-commits",
+    "title": "A re-review reads only what you changed since",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-findings-go-to-the-author",
+    "title": "What the review finds goes to the PR's author, as a review that requests changes",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-flags-every-place-a-bug-recurs",
+    "title": "A bug that recurs is one finding, with every place it is",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-reads-your-instructions",
+    "title": "The review holds a PR to your repo's own instructions",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "security-findings-are-voted-on",
+    "title": "Security findings go back to you only when fresh agents agree",
+    "date": "2026-11-06",
+    "kind": "improved"
+  },
+  {
+    "slug": "local-review-checks-and-names",
+    "title": "Your agent's review now runs your CI's checks and names who ran it",
+    "date": "2026-11-05",
+    "kind": "improved"
+  },
+  {
+    "slug": "merges-close-commit-issues",
+    "title": "A merge closes the issues your commits close",
+    "date": "2026-11-05",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-shows-held-prs-and-mcp-scope-errors",
+    "title": "Held PRs stay held until the queue moves them on",
+    "date": "2026-11-05",
+    "kind": "fixed"
+  },
+  {
+    "slug": "review-tests-where-yours-live",
+    "title": "A review's test goes where your tests live",
+    "date": "2026-11-05",
+    "kind": "fixed"
+  },
+  {
+    "slug": "mergeloop-command",
+    "title": "Agents land a PR with the mergeloop command",
+    "date": "2026-11-04",
+    "kind": "new"
+  },
+  {
+    "slug": "your-agent-fixes-your-pr",
+    "title": "Your own agent can resolve conflicts and fix failed checks",
+    "date": "2026-11-04",
+    "kind": "new"
+  },
+  {
+    "slug": "your-agent-reviews-your-pr",
+    "title": "With agent.runs local, your own agent runs MergeLoop's review too",
+    "date": "2026-11-04",
+    "kind": "new"
+  },
+  {
+    "slug": "verify-from-ci",
+    "title": "A repo with no verify commands is checked by its own CI",
+    "date": "2026-11-04",
+    "kind": "improved"
+  },
+  {
+    "slug": "evidence-for-changes",
+    "title": "A change has to show its evidence, or it is only a note",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "image-lightbox",
+    "title": "See a PR's images without leaving MergeLoop",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-failed-checks-go-back",
+    "title": "A failed check no longer holds up the PRs behind it",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-evidence-is-run",
+    "title": "A review's evidence is a test MergeLoop saw fail",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-holds-what-must-change",
+    "title": "The review holds a PR only for what must change",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "skip-needless-rebases",
+    "title": "A green PR merges without a needless rebase",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "stacks-get-ready-off-the-queue",
+    "title": "Stacks get ready without holding up the queue",
+    "date": "2026-11-03",
+    "kind": "improved"
+  },
+  {
+    "slug": "agent-fixes-pr-titles",
+    "title": "A PR title check no longer ejects a PR",
+    "date": "2026-11-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "private-repo-images",
+    "title": "Images in a private repo's PRs show up",
+    "date": "2026-11-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "repos-you-can-read",
+    "title": "A workspace shows you only the repos you can read",
+    "date": "2026-11-03",
+    "kind": "fixed"
+  },
+  {
+    "slug": "agent-fixes-review-findings",
+    "title": "The agent fixes what its review finds",
+    "date": "2026-11-02",
+    "kind": "new"
+  },
+  {
+    "slug": "settings-one-page",
+    "title": "Repos and Settings are one page, with defaults for every repo",
+    "date": "2026-11-02",
+    "kind": "new"
+  },
+  {
+    "slug": "update-all-repos",
+    "title": "Update every repo from one button",
+    "date": "2026-11-02",
+    "kind": "new"
+  },
+  {
+    "slug": "mergeloop",
+    "title": "Meet MergeLoop",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "model-per-task",
+    "title": "A default model, with an override per task",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "one-queue-track",
+    "title": "One track for each PR in the queue",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "prs-get-ready-on-their-own",
+    "title": "PRs get ready on their own, without holding up the queue",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-conflicts-go-back",
+    "title": "A conflict no longer holds up the PRs behind it",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-every-list",
+    "title": "The queue page always shows every list",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-split-list",
+    "title": "The queue page shows what is in line and what is not yet",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "queue-stage-track",
+    "title": "See where each PR is on its way to merging",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "repos-list-detail",
+    "title": "The Repos page lists repos beside the one you pick",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-queue-changes",
+    "title": "The agent's own fixes get reviewed before they merge",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "settings-sections",
+    "title": "Settings that fit on one screen",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "status-says-why-it-cannot-queue",
+    "title": "The status says what will stop a PR, before you queue it",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "you-command-center",
+    "title": "The You tab is down to four folders",
+    "date": "2026-11-02",
+    "kind": "improved"
+  },
+  {
+    "slug": "agent-regenerates-generated-files",
+    "title": "The agent regenerates generated files when a rebase conflicts in them",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "answer-review-button",
+    "title": "Answer a review from the first PR in the queue",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "fewer-ejects",
+    "title": "Fewer PRs get ejected for reasons that aren't theirs",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "merge-method-from-rulesets",
+    "title": "Merges follow the base branch's rulesets",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-only-on-queued-prs",
+    "title": "The queue acts only on PRs you queued",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-shows-prs-behind-a-running-one",
+    "title": "PRs labeled while another runs show their place in the queue",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "queue-your-own-pr",
+    "title": "Queue your own PR, for a reviewer to approve",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "renamed-repos",
+    "title": "A renamed repo keeps its one queue",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "reviews-survive-deploys",
+    "title": "A review cut off by a restart starts again right away",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "sent-back-only-when-final",
+    "title": "The review only asks the author once the agent can't fix it",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "set-repo-with-github-token",
+    "title": "An agent with a GitHub token can turn a repo's queue on",
+    "date": "2026-11-02",
+    "kind": "fixed"
+  },
+  {
+    "slug": "publish-draft",
+    "title": "Publish a draft PR from the dashboard",
+    "date": "2026-11-01",
+    "kind": "new"
+  },
+  {
+    "slug": "agents-work-the-review",
+    "title": "Review comments go to the agent that built the PR, and resolving them is the gate",
+    "date": "2026-11-01",
+    "kind": "improved"
+  },
+  {
+    "slug": "open-review-comments",
+    "title": "See how many review comments are still open on a PR",
+    "date": "2026-11-01",
+    "kind": "improved"
+  },
+  {
+    "slug": "turn-on-from-your-pr",
+    "title": "Turn a repo on from the PR that needs it",
+    "date": "2026-11-01",
+    "kind": "improved"
+  },
+  {
+    "slug": "update-the-skill",
+    "title": "Update a repo's agent skill from Repos",
+    "date": "2026-11-01",
+    "kind": "improved"
+  },
+  {
+    "slug": "your-turn-sections",
+    "title": "Your turn splits your PRs by what they need",
+    "date": "2026-11-01",
+    "kind": "improved"
+  },
+  {
+    "slug": "install-return",
+    "title": "Continue setup in the workspace you just installed",
+    "date": "2026-11-01",
+    "kind": "fixed"
+  },
+  {
+    "slug": "compare",
+    "title": "Compare MergeLoop with the other merge queues",
+    "date": "2026-10-31",
+    "kind": "new"
+  },
+  {
+    "slug": "docs",
+    "title": "Docs and pricing on the website",
+    "date": "2026-10-31",
+    "kind": "new"
+  },
+  {
+    "slug": "footer",
+    "title": "A new footer, with San Francisco Bay in it",
+    "date": "2026-10-31",
+    "kind": "improved"
+  },
+  {
+    "slug": "review-answers-on-github",
+    "title": "Approving a PR on GitHub answers the agent's review",
+    "date": "2026-10-31",
+    "kind": "improved"
+  },
+  {
+    "slug": "approve-your-own-pr",
+    "title": "Approve your own PR into the queue",
+    "date": "2026-10-31",
+    "kind": "fixed"
+  },
+  {
+    "slug": "no-downtime-deploys",
+    "title": "MergeLoop stays up while it updates",
+    "date": "2026-10-31",
+    "kind": "fixed"
+  },
+  {
+    "slug": "review-answers-show-at-once",
+    "title": "Answering the agent's review moves the PR on at once",
+    "date": "2026-10-31",
+    "kind": "fixed"
+  },
+  {
+    "slug": "send-back-your-own-pr",
+    "title": "Send back your own PR",
+    "date": "2026-10-31",
+    "kind": "fixed"
+  },
+  {
+    "slug": "you-tab-queue-detail",
+    "title": "The You tab shows a queued PR as the Queue does",
+    "date": "2026-10-31",
+    "kind": "fixed"
+  },
+  {
+    "slug": "api-mcp-parity",
+    "title": "Everything the dashboard does, over MCP and the API",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "automatic-review",
+    "title": "The agent reviews each queued PR, and asks you only what it isn't sure of",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "mcp",
+    "title": "Coding agents can queue PRs over MCP",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "open-pr-detail",
+    "title": "Read a PR's summary, timeline and code before you queue it",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "queue-per-base",
+    "title": "One queue per base branch",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "update-toast",
+    "title": "The dashboard tells you when a new version is out",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "you-tab",
+    "title": "A You tab for your PRs and the reviews waiting on you",
+    "date": "2026-10-30",
+    "kind": "new"
+  },
+  {
+    "slug": "close-pr",
+    "title": "Close a PR from the queue page",
+    "date": "2026-10-30",
+    "kind": "improved"
+  },
+  {
+    "slug": "fast-clicks",
+    "title": "Queue, priority and remove clicks show at once",
+    "date": "2026-10-30",
+    "kind": "improved"
+  },
+  {
+    "slug": "snooze-close",
+    "title": "Snooze a PR, or close one you no longer want, from the You tab",
+    "date": "2026-10-30",
+    "kind": "improved"
+  },
+  {
+    "slug": "toasts",
+    "title": "Clearer notifications that stack",
+    "date": "2026-10-30",
+    "kind": "improved"
+  },
+  {
+    "slug": "tray-download",
+    "title": "Download the menu bar app from the dashboard",
+    "date": "2026-10-30",
+    "kind": "improved"
+  },
+  {
+    "slug": "empty-commit",
+    "title": "PRs with an empty commit get through the queue",
+    "date": "2026-10-30",
+    "kind": "fixed"
+  },
+  {
+    "slug": "history-switch",
+    "title": "The History page no longer blanks when you switch repos",
+    "date": "2026-10-30",
+    "kind": "fixed"
+  },
+  {
+    "slug": "merged-by-hand",
+    "title": "A PR merged by hand mid-job leaves the queue cleanly",
+    "date": "2026-10-30",
+    "kind": "fixed"
+  },
+  {
+    "slug": "sign-in-freeze",
+    "title": "The dashboard opens after you sign in again",
+    "date": "2026-10-30",
+    "kind": "fixed"
+  },
+  {
+    "slug": "state-badge",
+    "title": "Queue rows keep their state badge on one line",
+    "date": "2026-10-30",
+    "kind": "fixed"
+  },
+  {
+    "slug": "codex-plan",
+    "title": "Run Codex on your ChatGPT plan",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "developers",
+    "title": "Each developer's merges, ejects and queue time on History",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "forks",
+    "title": "Queue PRs from forks",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "pricing",
+    "title": "$15 a seat for private repos, public repos stay free",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "run-cost",
+    "title": "See which model ran each rebase and fix, and what it cost",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "tray",
+    "title": "Watch your merge queues from the macOS menu bar",
+    "date": "2026-10-29",
+    "kind": "new"
+  },
+  {
+    "slug": "phone",
+    "title": "The dashboard works on a phone",
+    "date": "2026-10-29",
+    "kind": "improved"
+  }
+]

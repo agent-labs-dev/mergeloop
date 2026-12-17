@@ -100,3 +100,67 @@ async fn the_command_fixtures_are_what_run_command_keeps() {
         path.display()
     );
 }
+
+/// The code `diff_lines`, `file_lines` and `hunks` make for each case of
+/// `packages/job/test/fixtures/excerpts.inputs.json`, on the `review` fixture repository from its
+/// trunk to its PR, held to `excerpts.rust.jsonl`.
+#[tokio::test]
+async fn the_excerpt_fixtures_are_what_the_rust_shows() {
+    let read = |p: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir().join(p)).expect(p)).expect("json")
+    };
+    let cases = read("excerpts.inputs.json");
+    let repos = read("git/repos.json");
+    let (base, head) = (
+        repos["review"]["main"].as_str().expect("main"),
+        repos["review"]["pr"].as_str().expect("pr"),
+    );
+    let tmp = tempfile::tempdir().expect("a temp dir");
+    let bundle = dir().join("git/repos/review.bundle");
+    let status = std::process::Command::new("git")
+        .args(["clone", "-q", bundle.to_str().expect("a path"), "repo"])
+        .current_dir(tmp.path())
+        .status()
+        .expect("git clone");
+    assert!(status.success());
+    let wt = tmp.path().join("repo");
+    let git = mergepatrol_git::Git;
+    let line = |c: &Value| c["line"].as_u64().map(|l| l as u32);
+    let mut written = String::new();
+    for c in cases.as_array().expect("cases") {
+        let code = if let Some(text) = c["hunks"].as_str() {
+            json!(super::hunks(text))
+        } else if let Some(file) = c["diff"].as_str() {
+            json!(
+                super::diff_lines(&git, &wt, base, head, file, line(c))
+                    .await
+                    .expect("diff_lines")
+            )
+        } else {
+            let file = c["file"].as_str().expect("file");
+            let rev = repos["review"][c["rev"].as_str().expect("rev")]
+                .as_str()
+                .expect("a commit");
+            json!(
+                super::file_lines(&git, &wt, rev, file, line(c))
+                    .await
+                    .expect("file_lines")
+            )
+        };
+        written.push_str(&format!(
+            "{}\n",
+            serde_json::to_string(&code).expect("json")
+        ));
+    }
+    let path = dir().join("excerpts.rust.jsonl");
+    if std::env::var_os("MERGELOOP_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &written).expect("write the fixtures");
+        return;
+    }
+    let kept = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        kept == written,
+        "{} is stale: run packages/job/test/fixtures/regenerate.sh",
+        path.display()
+    );
+}

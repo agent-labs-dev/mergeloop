@@ -9,7 +9,8 @@
 // with an `argument` failure before any git runs.
 
 import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { rm } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { Str } from "@mergeloop/core";
 import {
   type Arg,
@@ -410,13 +411,19 @@ export const patchOf = async (wt: string, rev: string, files: ReadonlyArray<stri
 };
 
 /**
- * The worktree back at `rev` as a fresh checkout has it: ignored files go too, as build output and
- * installed packages left behind could change what a command shows, and so does a repository a
- * command cloned or made in it. Differs from the Rust on purpose: its `clean -fdx` leaves an
- * untracked directory that is a repository; the second `-f` takes it.
+ * The worktree back at `rev` as a fresh checkout has it, for whatever ran in it: every tracked file
+ * as at `rev`; every submodule uninitialised, as a fresh clone leaves it, and the repository a
+ * command cloned for it (`.git/modules`) gone; and nothing untracked, ignored files and a
+ * repository a command made among them. What it does not put back is the repository's own git
+ * directory (its config, hooks, refs) and anything outside the worktree. Differs from the Rust on
+ * purpose: its `reset --hard` and `clean -fdx` leave an untracked repository and a submodule as a
+ * command left them.
  */
 export const resetTo = async (wt: string, rev: string) => {
   await git(wt, [...fixed("reset", "-q", "--hard"), operand(rev)]);
+  await git(wt, fixed("submodule", "deinit", "-q", "-f", "--all"));
+  const modules = Str.trim(await text(wt, fixed("rev-parse", "--git-path", "modules")));
+  await rm(resolve(wt, modules), { recursive: true, force: true });
   await git(wt, fixed("clean", "-q", "-ffdx"));
 };
 

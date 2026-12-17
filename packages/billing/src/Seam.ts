@@ -1,9 +1,8 @@
 // The queue loop's `Billing` seam (`packages/queue/src/Seams.ts`), satisfied by `QueueBilling` for
-// one repo, typed structurally so the queue package is no dependency. Two adapters: `today`, for
-// the seam as it is, and `typed`, for the seam with an error channel and keys; the binding picks
-// one by name in `adapters`.
-import { StoreError } from "@mergeloop/store/errors";
-import * as Effect from "effect/Effect";
+// one repo: `forQueue`. Typed here structurally, so the queue package is no dependency; the server,
+// which binds it, checks it against the seam itself.
+import type { PrNumber } from "@mergeloop/core";
+import type * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
 import type { BillingUnavailable, Held, QueueBillingShape } from "./Gate.ts";
 
@@ -11,71 +10,53 @@ export interface RepoOfWorkspace {
   readonly installationId: number;
   /** The workspace's account: the repo's owner. */
   readonly account: string;
-  /** `owner/name`, in the keys made here. */
+}
+
+/** An enqueue as the loop names it: the queue's `QueuedKey`. */
+export interface QueuedKey {
+  /** `owner/name`. */
   readonly repo: string;
+  /** The unit's own number: a PR's, or its stack's top. */
+  readonly pr: PrNumber;
+  /**
+   * Which enqueue of the unit it is (`enqueue <n>`, its nth, counted by the queue): the same for a
+   * count told again, another for each enqueue.
+   */
+  readonly enqueue: string;
 }
 
-/** The seam as it is: no error channel, no key. */
+/** The loop's `Billing` seam, as this package satisfies it. */
 export interface LoopBilling {
-  readonly gate: (isPrivate: boolean) => Effect.Effect<Option.Option<Held>>;
-  readonly queued: (isPrivate: boolean, authors: ReadonlyArray<string>) => Effect.Effect<void>;
-}
-
-/** The seam as it will be: each failure typed, each count named by the loop. */
-export interface LoopBillingTyped {
   readonly gate: (isPrivate: boolean) => Effect.Effect<Option.Option<Held>, BillingUnavailable>;
   readonly queued: (
     isPrivate: boolean,
     authors: ReadonlyArray<string>,
-    key: string,
+    key: QueuedKey,
   ) => Effect.Effect<void, BillingUnavailable>;
   readonly jobStarted: (
     isPrivate: boolean,
-    jobKey: string,
+    jobId: string,
   ) => Effect.Effect<void, BillingUnavailable>;
-  readonly jobEnded: (
-    isPrivate: boolean,
-    jobKey: string,
-  ) => Effect.Effect<void, BillingUnavailable>;
+  readonly jobEnded: (isPrivate: boolean, jobId: string) => Effect.Effect<void, BillingUnavailable>;
 }
 
 /**
- * The seam as it is, whose type says it cannot fail. A plan or count that cannot be read or made
- * fails the step with the loop's own `StoreError`, which its `LoopError` already holds and it
- * handles as a store failure: from `gate`, in the repo's read, the repo's tick fails and runs
- * again at the next poll, as the Rust's did; from `queued`, one trunk's step fails and the others
- * go on. Never a defect (it would escape the loop's per-trunk isolation), never an answer. Goes
- * when the loop's seam takes `typed`. Until the loop names its enqueues, each is counted under a
- * key of its own, as the Rust counted each call.
+ * The count's key for an enqueue: every part of it, so two enqueues differing in any part (another
+ * repo, PR, or enqueue of the same PR) count apart, and one told again counts once. A JSON array,
+ * so no part can be read as two.
  */
-const toLoop = (billing: QueueBillingShape, repo: RepoOfWorkspace): LoopBilling => {
-  const asStoreFailure = <A>(e: Effect.Effect<A, BillingUnavailable>) =>
-    Effect.mapError(
-      e,
-      (cause) => new StoreError({ message: `billing: ${String(cause.cause)}` }),
-    ) as unknown as Effect.Effect<A>;
-  return {
-    gate: (isPrivate) => asStoreFailure(billing.gate(repo.installationId, repo.account, isPrivate)),
-    queued: (isPrivate, authors) =>
-      asStoreFailure(
-        billing.queued(
-          repo.installationId,
-          isPrivate,
-          authors,
-          `pr:${repo.repo}:unkeyed:${crypto.randomUUID()}`,
-        ),
-      ),
-  };
-};
+export const enqueueKey = (key: QueuedKey): string =>
+  JSON.stringify(["enqueue", key.repo, key.pr, key.enqueue]);
 
-/** The seam as it will be: the gate's failures and the loop's keys, as they are. */
-const toLoopTyped = (billing: QueueBillingShape, repo: RepoOfWorkspace): LoopBillingTyped => ({
+/**
+ * `billing` for one repo of a workspace, as the loop calls it. A job's id is the deployment's own
+ * (`<repo node id>/<trunk>/<pr>/<run>/<n>`), which is also how the proxy's record finds the job: it
+ * is passed as it is, and the gate keeps its count under its hash (`countKey`).
+ */
+export const forQueue = (billing: QueueBillingShape, repo: RepoOfWorkspace): LoopBilling => ({
   gate: (isPrivate) => billing.gate(repo.installationId, repo.account, isPrivate),
-  queued: (isPrivate, authors, key) => billing.queued(repo.installationId, isPrivate, authors, key),
-  jobStarted: (isPrivate, jobKey) => billing.jobStarted(repo.installationId, isPrivate, jobKey),
-  jobEnded: (isPrivate, jobKey) => billing.jobEnded(repo.installationId, isPrivate, jobKey),
+  queued: (isPrivate, authors, key) =>
+    billing.queued(repo.installationId, isPrivate, authors, enqueueKey(key)),
+  jobStarted: (isPrivate, jobId) => billing.jobStarted(repo.installationId, isPrivate, jobId),
+  jobEnded: (isPrivate, jobId) => billing.jobEnded(repo.installationId, isPrivate, jobId),
 });
-
-/** The adapters by the seam they fit: the binding names one, so the switch is one word. */
-export const adapters = { today: toLoop, typed: toLoopTyped } as const;
-export type SeamVersion = keyof typeof adapters;

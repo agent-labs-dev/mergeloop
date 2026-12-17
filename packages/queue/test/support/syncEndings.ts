@@ -92,6 +92,18 @@ export const MAKINGS: ReadonlyArray<Making> = [
     ejects: true,
   },
   {
+    scenario: "aWaitingPrAGateRefusesIsEjected",
+    prs: [2],
+    said: "Ejected: MergeLoop cannot yet review",
+    ejects: true,
+  },
+  {
+    scenario: "aWaitingStackAGateRefusesIsEjectedWhole",
+    prs: [2, 3],
+    said: "Ejected: MergeLoop cannot yet review",
+    ejects: true,
+  },
+  {
     scenario: "aFailedRequiredCheckEjects",
     prs: [1],
     said: "Ejected:",

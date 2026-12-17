@@ -12,7 +12,7 @@
 // as the loop asks whether its merge landed before it asks for it again.
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
-import { Loop } from "@mergeloop/queue";
+import { Loop, NotPorted } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -687,6 +687,49 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
       }),
   },
+  ...(["aWaitingPrAGateRefusesIsEjected", "aWaitingStackAGateRefusesIsEjectedWhole"] as const).map(
+    (name): Scenario => ({
+      // A gate this deployment cannot check begins to refuse a waiting unit while another PR's
+      // job waits on its checks: the tick's sync ejects it, its job's own sync reads it between.
+      name,
+      make: () => {
+        const pending = () => new Map([["ci", "Pending" as const]]);
+        const run = Run.new(
+          new Fake((s) => {
+            s.required = ["ci"];
+            s.addPr(1);
+            s.checksOn.set("pr-1-r1", pending());
+            s.checksOn.set("pr-1-v0", pending());
+            if (name === "aWaitingPrAGateRefusesIsEjected") s.addPr(2);
+            else s.addStack(20, [2, 3], [2, 3]);
+          }),
+        );
+        let refusing = false;
+        run.review = {
+          hold: (_, __, heads) =>
+            refusing && heads.some(([n]) => n === 2 || n === 3)
+              ? Effect.fail(new NotPorted({ feature: "review", where: "this deployment" }))
+              : Effect.succeedNone,
+        };
+        run.at(2 * MIN, () => {
+          refusing = true;
+        });
+        run.at(5 * MIN, (s) => {
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+          s.checksOn.set("pr-1-v0", new Map([["ci", "Passed"]]));
+        });
+        return run;
+      },
+      check: (run) =>
+        Effect.gen(function* () {
+          expect(run.merged()).toEqual([1]);
+          expect(run.labels(2)).toEqual([FAILED]);
+          expect((yield* run.exits()).filter(([n]) => n === 2).map(([, o]) => o)).toEqual([
+            "ejected",
+          ]);
+        }),
+    }),
+  ),
   {
     // A queued fork ejected for its block by a tick's sync while another PR's job runs, whose own
     // sync reads the lane between ticks.
@@ -955,6 +998,58 @@ const logByPr = (log: ReadonlyArray<ReadonlyArray<unknown>>) => {
   return [...per].sort(([a], [b]) => (a < b ? -1 : 1));
 };
 
+/** The jobs billing was told of, by id: started, and taken back as not run. */
+interface Told {
+  readonly started: Set<string>;
+  readonly ended: Set<string>;
+}
+
+/**
+ * A billing that holds nothing and keeps each job by its id, as the plan's adapter does: a start
+ * or an end told twice is told once. Unless `run` has its own.
+ */
+const counting = (run: Run): Told | undefined => {
+  if (run.billing !== undefined) return undefined;
+  const told: Told = { started: new Set(), ended: new Set() };
+  run.billing = {
+    gate: () => Effect.succeedNone,
+    queued: () => Effect.void,
+    jobStarted: (_, id) => Effect.sync(() => void told.started.add(id)),
+    jobEnded: (_, id) => Effect.sync(() => void told.ended.add(id)),
+  };
+  return told;
+};
+
+/**
+ * Billing counts a run's jobs as the Rust's `counted` does, however the run was cut and replayed:
+ * each job the sandbox was asked to start, less each whose result says the model provider would
+ * not run its agent. The one job more it may count is one counted just before an eviction cut its
+ * sandbox call, whose replay found its PR gone: a job dropped once counted still counts.
+ */
+const countedAsTheRust = (run: Run, told: Told | undefined) =>
+  Effect.gen(function* () {
+    if (told === undefined) return;
+    const asked = new Set(
+      run.gh.log.filter(([name]) => name === "sandbox.start").map((e) => String(e[2])),
+    );
+    const notRun = new Set(
+      (yield* (yield* SqlClient.SqlClient)<{ id: string; result: string | null }>`
+        SELECT id, result FROM jobs`)
+        .filter((j) => j.result !== null && JSON.parse(j.result).agentUnavailable != null)
+        .map((j) => j.id),
+    );
+    const counted = [...told.started].filter((id) => !told.ended.has(id)).sort();
+    const rust = [...asked].filter((id) => !notRun.has(id)).sort();
+    const more = counted.filter((id) => !rust.includes(id));
+    expect(
+      counted.filter((id) => rust.includes(id)),
+      "counted as the Rust's rule",
+    ).toEqual(rust);
+    expect(more.length, "counted beyond it only for a cut sandbox call").toBeLessThanOrEqual(
+      run.evictedAfter === "sandbox.start" ? 1 : 0,
+    );
+  });
+
 /**
  * The scenario run to its end as deployed, alarm after alarm, from a webhook until the repo is
  * quiet: as `setUp` cuts it, if it does.
@@ -962,6 +1057,7 @@ const logByPr = (log: ReadonlyArray<ReadonlyArray<unknown>>) => {
 export const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, checked = false) => {
   const run = scenario.make();
   setUp(run);
+  const told = counting(run);
   return Effect.provide(
     Effect.gen(function* () {
       // Each play from the same time: its scheduled changes are at times of the play's own.
@@ -970,6 +1066,7 @@ export const play = (scenario: Scenario, setUp: (run: Run) => void = () => {}, c
       yield* run.webhook();
       yield* run.quiet();
       if (checked && scenario.check !== undefined) yield* scenario.check(run);
+      yield* countedAsTheRust(run, told);
       // Each trunk's lane as stored, whole: a merge intent or a bisect left behind shows here.
       const lanes = (yield* (yield* RepoStore).lanes).map((l) => [l.trunk, l.lane] as const);
       return { run, outcome: yield* outcome(run), lanes };

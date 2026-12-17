@@ -51,8 +51,8 @@ function mergedFrom(run: Run, n: number): Array<string> {
 
 /** What fork #`n` spent: each job started and each rebase, as the sandbox saw them. */
 function spent(run: Run, n: number): number {
-  const ids = run.rebase.started.filter((id) => id.startsWith(`main/${n}/`));
-  const runs = new Set(ids.map((id) => id.split("/").slice(0, 3).join("/")));
+  const ids = run.rebase.started.filter((id) => id.startsWith(`R/main/${n}/`));
+  const runs = new Set(ids.map((id) => id.split("/").slice(0, 4).join("/")));
   return runs.size + ids.length;
 }
 
@@ -474,7 +474,7 @@ describe("without webhooks, no fork runs or merges", () => {
         yield* seed(
           q.saveRun("main", {
             kind: "job",
-            id: "main/1/1",
+            id: "R/main/1/1",
             unit: {
               number: 1,
               base: "main",

@@ -23,6 +23,34 @@ export class NotPorted extends Schema.TaggedError<NotPorted>()("NotPorted", {
   }
 }
 
+/**
+ * The billing gate could not read the plan (its store down): the trunk's tick fails for now, and
+ * runs again at the next poll. Nothing is held under a reason it could not read, nothing merges.
+ */
+export class BillingUnavailable extends Schema.TaggedError<BillingUnavailable>()(
+  "BillingUnavailable",
+  { reason: Schema.String },
+) {
+  override get message(): string {
+    return `the plan could not be read: ${this.reason}`;
+  }
+}
+
+/** An enqueue as billing counts it: each once, however often a replay tells it. */
+export interface QueuedKey {
+  /** `owner/name`. */
+  readonly repo: string;
+  /** The unit's own number: a PR's, or its stack's. */
+  readonly pr: PrNumber;
+  /**
+   * Which enqueue of the unit it is: `enqueue <n>`, one more than the unit's enqueues committed,
+   * which the commit recording this one raises. Nothing that can move between a count and its
+   * replay is in the key: the same for a tick replayed after a crash or tried again, whatever was
+   * pushed or restacked between; another for each enqueue after, however close in time.
+   */
+  readonly enqueue: string;
+}
+
 /** How the queue runs: Rust's `Config`, as far as the loop reads it. */
 export class QueueConfig extends Context.Service<
   QueueConfig,
@@ -96,18 +124,60 @@ export class RepoStatus extends Context.Service<
 export class Billing extends Context.Service<
   Billing,
   {
-    /** Why every PR of the repo is held, with the comment that says so: Rust's `Billing::gate`. */
+    /**
+     * Why every waiting PR of the repo is held, with the comment that says so: Rust's
+     * `Billing::gate`, which the sync asks. `NotPorted` where the deployment bills and cannot
+     * check the plan: the unit leaves once, at the sync, before a merge, or at a merge resumed.
+     * `BillingUnavailable` where the plan cannot be read now.
+     */
     readonly gate: (
       isPrivate: boolean,
-    ) => Effect.Effect<Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>>;
-    /** A PR by `authors` joined the queue: Rust's `Billing::queued`. */
-    readonly queued: (isPrivate: boolean, authors: ReadonlyArray<string>) => Effect.Effect<void>;
+    ) => Effect.Effect<
+      Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>,
+      NotPorted | BillingUnavailable
+    >;
+    /**
+     * A PR by `authors` joined the queue: Rust's `Billing::queued`. A tick replayed tells it again
+     * with the same `key`: counted once.
+     */
+    readonly queued: (
+      isPrivate: boolean,
+      authors: ReadonlyArray<string>,
+      key: QueuedKey,
+    ) => Effect.Effect<void, BillingUnavailable>;
+    /**
+     * A sandbox job is starting, by its id (`<repo node id>/<trunk>/<pr>/<run>/<n>`, fixed as its
+     * run starts: one job in the whole deployment). Told as the sandbox is asked to take it, after
+     * the step checked its PR again, as the Rust's `counted` counts a job just before it runs: a job
+     * the queue ends before then is never told. Told again with the same id when a replay or a
+     * failure repeats the step, never for another job. `BillingUnavailable` fails the job, as the
+     * Rust's `counted` does.
+     */
+    readonly jobStarted: (
+      isPrivate: boolean,
+      jobId: string,
+    ) => Effect.Effect<void, BillingUnavailable>;
+    /**
+     * A sandbox job did no work, by its id: its result says the model provider would not run its
+     * agent, and its count is taken back, as the Rust's `counted` takes it back (`job_not_run`).
+     * No other end is told: a job that failed, timed out or was dropped still counts. Told again
+     * with the same id when the step repeats. `BillingUnavailable` fails the job, as the Rust's.
+     */
+    readonly jobEnded: (
+      isPrivate: boolean,
+      jobId: string,
+    ) => Effect.Effect<void, BillingUnavailable>;
   }
 >()("@mergeloop/queue/Billing") {
   /** Self-hosted, `billing: None`: nothing is held or counted. */
   static readonly off = Layer.succeed(
     Billing,
-    Billing.of({ gate: () => Effect.succeedNone, queued: () => Effect.void }),
+    Billing.of({
+      gate: () => Effect.succeedNone,
+      queued: () => Effect.void,
+      jobStarted: () => Effect.void,
+      jobEnded: () => Effect.void,
+    }),
   );
 }
 
@@ -131,17 +201,21 @@ export class Analytics extends Context.Service<
 }
 
 /**
- * The agent's review, the queue's first gate: Rust's `review_hold` and `pass_review` with the
- * repo's `ReviewSettings`.
+ * The agent's review, the queue's first gate: Rust's `review_hold` and `pass_review`, with the
+ * review settings the Rust's `read_repo` makes of the workspace's and the repo's `settings`.
  */
 export class ReviewGate extends Context.Service<
   ReviewGate,
   {
-    /** What the review holds the unit for, each layer with its head and unresolved threads. */
+    /**
+     * What the review holds the unit for, each layer with its head and unresolved threads.
+     * `NotPorted` where the review is on and the deployment cannot run it: the unit leaves once.
+     */
     readonly hold: (
+      settings: RepoConfig.RepoSettings,
       stacked: boolean,
       heads: ReadonlyArray<readonly [PrNumber, string, number]>,
-    ) => Effect.Effect<Option.Option<Hold.Hold>>;
+    ) => Effect.Effect<Option.Option<Hold.Hold>, NotPorted | StoreError>;
   }
 >()("@mergeloop/queue/ReviewGate") {
   /** `review.enabled = false`: no review holds a PR, and MergeLoop approves none. */

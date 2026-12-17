@@ -34,7 +34,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { fresh, opposed } from "./Labels.ts";
 import { limitUntil, META, metaNumber } from "./Meta.ts";
-import { Billing } from "./Seams.ts";
+import { Billing, type QueuedKey } from "./Seams.ts";
 
 export type Op =
   | { readonly op: "comment"; readonly pr: PrNumber; readonly body: string }
@@ -51,6 +51,7 @@ export type Op =
       readonly pr: PrNumber;
       readonly isPrivate: boolean;
       readonly authors: ReadonlyArray<string>;
+      readonly key: QueuedKey;
     };
 
 export const ATTEMPTS = 5;
@@ -164,7 +165,10 @@ const make = (
           return { kind: "label", retired: false };
         }
         case "billing":
-          yield* (yield* Billing).queued(op.isPrivate, op.authors);
+          // The plan's store down is a try that failed: made again later, as any.
+          yield* (yield* Billing)
+            .queued(op.isPrivate, op.authors, op.key)
+            .pipe(Effect.mapError((e) => new GitHubFailed({ reason: e.message })));
           return { kind: "billing" };
       }
     });

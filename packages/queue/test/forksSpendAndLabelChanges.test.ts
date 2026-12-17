@@ -502,6 +502,8 @@ describe("without webhooks, no fork runs or merges", () => {
             fixesCounted: true,
             syncedAt: 10 * SEC,
             waiting: { kind: "none" },
+            // Seeded with no enqueue on record.
+            enqueues: [[1, null]],
           }),
         );
         yield* seed(q.arm("lane:main", 10 * SEC));

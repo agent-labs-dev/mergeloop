@@ -8,6 +8,7 @@ import { Lane, type PrNumber } from "@mergeloop/core";
 import { RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { ENDINGS, make as endedEnqueue } from "./endedEnqueue.ts";
 import { Fake, TRIGGER } from "./FakeGitHub.ts";
 import { type Env, Run } from "./Run.ts";
 
@@ -57,7 +58,7 @@ export const generated = (): Array<Shape> => {
       }
     }
   }
-  return [...out, ...extended(), ...resumed(), ...refused()];
+  return [...out, ...extended(), ...resumed(), ...refused(), ...running()];
 };
 
 /** A fork from an organization's repo, behind its trunk: MergeLoop cannot push its rebase. */
@@ -324,6 +325,23 @@ const resumed = (): Array<Shape> => {
  * queues the later PR meanwhile; here the mark holds the repo until the ending's labels are
  * written, and the later PR is queued after it (`sameAsMain`, `DIFFERS`).
  */
+/**
+ * A running PR's enqueue ended by another step (`endedEnqueue.ts`): a fork layer joining its stack
+ * here or on the other trunk, or the PR retargeted there, as its sandbox job runs or as GitHub
+ * has its merge pending.
+ */
+const running = (): Array<Shape> =>
+  ENDINGS.flatMap((ending) =>
+    (["sandbox", "mergeStatus"] as const).map((when) => ({
+      name: `running: ${ending}, ${when}`,
+      make: () => endedEnqueue(ending, when, false).run,
+      // A run that retires with GitHub's merge pending asks after it no more, and the fake lands
+      // a merge only when asked: the cut sweep, which wants every merge settled, leaves it to
+      // `endedEnqueues`.
+      ...(when === "mergeStatus" && ending !== "retarget" ? { differential: true as const } : {}),
+    })),
+  );
+
 const refused = (): Array<Shape> => [
   {
     name: "refused: a fork layer's ejection, its trigger removal refused for three minutes",

@@ -29,6 +29,14 @@ const AGAINST = process.env.DIFF_AGAINST;
  */
 const DIFFERS: ReadonlyArray<string> = [
   "refused: a fork layer's ejection, its trigger removal refused for three minutes",
+  // A run acts only for its enqueue: once the sync ejects its PR, it retires without a word.
+  // Main's run lived on: a second exit, `cancelled`, and a comment that the label was removed.
+  "running: forkStackHere, sandbox",
+  "running: forkStackThere, sandbox",
+  // So with GitHub's merge pending: main's run saw it land and said "Merged as" after the
+  // ejection; here it asks after the merge no more, and records nothing past the ejection.
+  "running: forkStackHere, mergeStatus",
+  "running: forkStackThere, mergeStatus",
 ];
 
 const named = new Set(scenarios.map((s) => s.name));

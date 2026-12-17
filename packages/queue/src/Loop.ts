@@ -203,6 +203,7 @@ import {
   encodeMerge,
   encodeReason,
   encodeSettings,
+  enqueuesOf,
   type JobRun,
   type LaneRun,
   type ResumeRun,
@@ -2000,6 +2001,7 @@ const tickLane = (
       kind: "job",
       id: `${trunk}/${number}/${started}`,
       unit: unitRef(unit),
+      enqueues: enqueuesOf(unitPrs(unit)),
       settings: encodeSettings(read.settings),
       snap: {
         trunkSha,
@@ -2580,6 +2582,7 @@ const resumeMerge = (
           retried: outcome.retried,
           since: p.now,
           settings: encodeSettings(read.settings),
+          enqueues: enqueuesOf(merge.prs),
         };
         p.saveRun(trunk, run);
         p.arm(laneKey(trunk), p.now + ms(MERGE_STATUS_POLL));
@@ -2704,6 +2707,41 @@ const runSummaries = (
     return out;
   });
 
+/** Whether something other than the run ended an enqueue it acts for (`Enqueues`). */
+const retired = (run: LaneRun): Effect.Effect<boolean, StoreError, RepoStore> =>
+  Effect.gen(function* () {
+    const store = yield* RepoStore;
+    for (const [pr, seq] of run.enqueues) {
+      if (seq !== null && (yield* store.enqueueEnded(pr, seq))) return true;
+    }
+    return false;
+  });
+
+/**
+ * A run whose enqueue another step ended goes before it acts: its entry leaves the lane, with a
+ * merge intent naming it (`leaveLane`), and it records and says nothing, as the ending said it
+ * all. A sandbox job it waits for ends with it. The tick goes on at once.
+ */
+const retire = (
+  trunk: string,
+  run: LaneRun,
+  p: Pending,
+): Effect.Effect<StepResult, StoreError, RepoStore> =>
+  Effect.gen(function* () {
+    const number = run.kind === "job" ? run.unit.number : decodeMerge(run.merge).number;
+    if (run.kind === "job" && run.waiting.kind === "sandbox") {
+      p.finishJob(run.waiting.id, {
+        kind: "error",
+        reason: "its enqueue ended",
+        agentUnavailable: null,
+      } satisfies JobResult);
+    }
+    p.saveLane(trunk, leaveLane(p, trunk, yield* p.loadLane(trunk), number));
+    p.deleteRun(trunk);
+    p.arm(TICK, p.now);
+    return "finished" as const;
+  });
+
 export const laneStep = (
   repo: RepoName,
   trunk: string,
@@ -2713,6 +2751,7 @@ export const laneStep = (
     const found = yield* p.run(trunk);
     if (Option.isNone(found)) return "idle" as const;
     const run = found.value as LaneRun;
+    if (yield* retired(run)) return yield* retire(trunk, run, p);
     if (run.kind === "resume") return yield* resumeStep(repo, trunk, run, p);
     const c: Ctx = {
       repo,
@@ -4030,6 +4069,7 @@ export const laneFailed = (
         retried: run.waiting.retried,
         since: run.waiting.since,
         settings: run.settings,
+        enqueues: run.enqueues,
       };
       p.noteFailing(trunk, number);
       p.saveRun(trunk, resume);

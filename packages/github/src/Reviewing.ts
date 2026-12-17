@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as CodeOwners from "./codeOwners.ts";
-import { type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
+import { catchFailure, type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
 import { defaultBranchFile } from "./files.ts";
 import { Api, statusError } from "./http/Api.ts";
 import { part, refPath } from "./http/paths.ts";
@@ -156,7 +156,7 @@ export const canWrite = (
 /**
  * The repo's code owners on its default branch, from the first of `CODEOWNERS` that has a file
  * there, empty or not; none when none does. A path GitHub cannot read is passed over, as the
- * Rust's; its rate limit is not: the read fails at once with `GitHubRateLimited`, for the caller.
+ * Rust's; its rate limit and the caller's spent budget are not: the read fails at once with them.
  *
  * Requests: 1 to 3.
  */
@@ -168,9 +168,7 @@ export const codeOwners = (
     for (const path of CODEOWNERS) {
       const file = yield* defaultBranchFile(api, repo, path).pipe(
         Effect.map(Option.some),
-        Effect.catch((e) =>
-          e._tag === "GitHubRateLimited" ? Effect.fail(e) : Effect.succeed(Option.none()),
-        ),
+        catchFailure(() => Effect.succeed(Option.none())),
       );
       if (Option.isSome(file) && Option.isSome(file.value.text))
         return Option.some(CodeOwners.parse(file.value.branch, file.value.text.value));

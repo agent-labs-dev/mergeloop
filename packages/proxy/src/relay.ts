@@ -65,6 +65,7 @@
 //
 // Every write to the record is awaited, and the caller hands each to the platform's own keeping
 // (the Worker's `waitUntil`) so none is lost when the response ends.
+import { Price } from "@mergeloop/core";
 import * as Redacted from "effect/Redacted";
 import type { Api, Grant } from "./grant.ts";
 import { ANSWER_DEPTH, type Json, parse } from "./json.ts";
@@ -87,8 +88,11 @@ export type Outcome = "model-response" | "refusal" | "other";
 
 /** The job record, as the relay tells it how a call ended. Each call gets one settle or one cut. */
 export interface Ledger {
-  /** Commits what the call cost, in the job's unit; the held usage waits for it. */
-  readonly settle: (amount: number) => Promise<void>;
+  /**
+   * Commits what the call cost, in the job's unit, and the tokens the provider reported for it
+   * (none for a call settled at nothing); the held usage waits for it.
+   */
+  readonly settle: (amount: number, usage?: Price.Usage) => Promise<void>;
   /** The call ended before its usage: the reservation stays, spent. */
   readonly cut: () => Promise<void>;
   /** What the call was; told once. */
@@ -180,24 +184,38 @@ const dataOf = (
   }
 };
 
+/** What a call cost, in the job's unit, and the tokens it cost that for. */
+export interface Settled {
+  readonly amount: number;
+  readonly usage: Price.Usage;
+}
+
+/** A call the provider ran nothing for. */
+const NOTHING: Settled = { amount: 0, usage: Price.EMPTY_USAGE };
+
+const settled = (call: Call, usage: Price.Usage): Settled => ({
+  amount: settle(call.grant, usage),
+  usage,
+});
+
 /** What a call cost, from the usage the provider reported, or none when it names no input or output. */
 const cost = (
   call: Call,
   start: Json | undefined,
   usages: ReadonlyArray<Json>,
-): number | undefined => {
+): Settled | undefined => {
   if (call.api === "messages") {
     const deltas = usages.map((d) => (isObj(d) ? (d.usage ?? null) : null));
     const output = deltas.some((d) => counts(d, "output_tokens"));
     const input = [start ?? null, ...deltas].some((d) => counts(d, "input_tokens"));
     return output && input
-      ? settle(call.grant, messagesUsage(call.writes, start ?? null, deltas))
+      ? settled(call, messagesUsage(call.writes, start ?? null, deltas))
       : undefined;
   }
   const final = usages.at(-1);
   const usage = isObj(final) && isObj(final.response) ? final.response.usage : undefined;
   return counts(usage, "input_tokens") && counts(usage, "output_tokens")
-    ? settle(call.grant, responsesUsage(usage ?? null))
+    ? settled(call, responsesUsage(usage ?? null))
     : undefined;
 };
 
@@ -314,14 +332,15 @@ export const asked = async (write: () => Promise<void>): Promise<boolean> => {
 export class Unrecorded extends Error {}
 
 /**
- * The end policy, one for the relay and the handler: a call cut (`amount` none) is cut; one
+ * The end policy, one for the relay and the handler: a call cut (`cost` none) is cut; one
  * settled at nothing (the provider ran nothing) is settled at nothing, never cut; one with a cost
  * is settled at it, and cut only once that settle has failed every ask. Whether it was settled;
  * `Unrecorded` when the record took neither.
  */
-export const endAt = async (ledger: Ledger, amount: number | undefined): Promise<boolean> => {
-  if (amount !== undefined && (await asked(() => ledger.settle(amount)))) return true;
-  if (amount === 0) throw new Unrecorded("a settle at nothing the record did not take");
+export const endAt = async (ledger: Ledger, cost: Settled | undefined): Promise<boolean> => {
+  if (cost !== undefined && (await asked(() => ledger.settle(cost.amount, cost.usage))))
+    return true;
+  if (cost?.amount === 0) throw new Unrecorded("a settle at nothing the record did not take");
   if (await asked(() => ledger.cut())) return false;
   throw new Unrecorded("a cut the record did not take");
 };
@@ -335,8 +354,8 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
    * The record's one end (`END`), the first asked for: every later caller waits for it, and is told
    * whether the call was settled (false: cut). It rejects when the record took neither.
    */
-  const end = (amount: number | undefined): Promise<boolean> =>
-    (ending ??= endAt(call.ledger, amount));
+  const end = (cost: Settled | undefined): Promise<boolean> =>
+    (ending ??= endAt(call.ledger, cost));
   let told = false;
   const tell = async (outcome: Outcome) => {
     if (told) return;
@@ -363,7 +382,7 @@ export const relay = async (call: Call, upstream: Response): Promise<Response> =
     const raw = await readUpTo(upstream.body, MAX_ERROR, call.abort);
     // Settled at nothing, or left to the record's lease: never cut, whatever fails. What it was,
     // if the record does not take it, is let be: the CLI still gets the provider's status.
-    await end(0).catch(() => {});
+    await end(NOTHING).catch(() => {});
     await tell(refusingStatus(upstream.status) ? "refusal" : "other").catch(() => {});
     return written(upstream.status, raw);
   }

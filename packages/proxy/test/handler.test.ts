@@ -3,6 +3,7 @@
 // metered, and ended with the job. Against the in-memory record and an unkind upstream.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Price } from "@mergeloop/core";
 import * as Redacted from "effect/Redacted";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { AGED_MS, Bodies, ISOLATE_BODIES, JOB_BODIES } from "../src/bodies.ts";
@@ -304,19 +305,20 @@ describe("a forwarded call", () => {
         provider === "anthropic"
           ? (dataOf(answer(), "message_start") as { message: { usage: Json } }).message.usage
           : null;
-      expect(memory.spent).toBe(
+      const metered =
         provider === "anthropic"
-          ? settle(
-              grant,
-              // At the cache writes the request's own reservation read.
-              messagesUsage(
-                reserve("messages", grant, JSON.parse(r.body) as Json, text(r.body).length).writes,
-                start,
-                [(usage as { usage: Json }).usage],
-              ),
+          ? // At the cache writes the request's own reservation read.
+            messagesUsage(
+              reserve("messages", grant, JSON.parse(r.body) as Json, text(r.body).length).writes,
+              start,
+              [(usage as { usage: Json }).usage],
             )
-          : settle(grant, responsesUsage((usage as { response: { usage: Json } }).response.usage)),
-      );
+          : responsesUsage((usage as { response: { usage: Json } }).response.usage);
+      expect(memory.spent).toBe(settle(grant, metered));
+      // And its tokens, by kind, as the provider reported them.
+      expect(memory.tokens).toEqual(metered);
+      expect(memory.unit).toBe("usd");
+      expect(memory.cut).toBe(0);
       expect(memory.responses).toBe(1);
     }
   });
@@ -382,6 +384,8 @@ describe("a forwarded call", () => {
     expect((await leaks(res)).leaked).toBe(false);
     expect(memory.inFlight.size).toBe(0);
     expect(memory.spent).toBeGreaterThan(0);
+    expect(memory.cut).toBe(1);
+    expect(memory.tokens).toEqual(Price.EMPTY_USAGE);
     expect(unavailable(memory)).toBe(true);
   });
 
@@ -391,6 +395,8 @@ describe("a forwarded call", () => {
     expect(memory.refusals).toBe(1);
     expect(unavailable(memory)).toBe(true);
     expect(memory.spent).toBe(0);
+    // Settled at nothing, never cut: the provider ran nothing.
+    expect(memory.cut).toBe(0);
   });
 
   it("with no credential left is refused as the provider would, without calling it", async () => {

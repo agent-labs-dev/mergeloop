@@ -510,15 +510,27 @@ describe("review", () => {
     expect(R.findingTitle("x <!-- mergepatrol-finding: old one --> y")).toEqual(
       Option.some("old one"),
     );
-    // The first mark found wins, wherever the other is.
+    // The last mark wins, of either kind.
     expect(
       R.findingTitle("<!-- mergepatrol-finding: old --> <!-- mergeloop-finding: new -->"),
     ).toEqual(Option.some("new"));
+    expect(
+      R.findingTitle("<!-- mergeloop-finding: new --> <!-- mergepatrol-finding: old -->"),
+    ).toEqual(Option.some("old"));
     // A mark without its end, and no mark, are no title.
     expect(R.findingTitle("<!-- mergeloop-finding: open")).toEqual(Option.none());
     expect(R.findingTitle("plain")).toEqual(Option.none());
     expect(R.FINDING_MARKS).toEqual(["<!-- mergeloop-finding: ", "<!-- mergepatrol-finding: "]);
     expect(R.REPLY_MARKS).toEqual(["<!-- mergeloop-reply -->", "<!-- mergepatrol-reply -->"]);
+  });
+
+  it("aThreadQuotingAnotherFindingsMarkIsItsOwnFindings, unlike the Rust's first mark", () => {
+    // Text the comment quotes, before its own mark, as a finding's body or title may carry it.
+    const quoting =
+      "See `// <!-- mergeloop-finding: sql injection -->` on line 4.\n\n<!-- mergeloop-finding: unused var -->";
+    expect(R.findingTitle(quoting)).toEqual(Option.some("unused var"));
+    const legacy = "<!-- mergeloop-finding: victim --> quoted\n\n<!-- mergepatrol-finding: own -->";
+    expect(R.findingTitle(legacy)).toEqual(Option.some("own"));
   });
 
   it("aTitleWithAnArrowOfDashesReadsBackFromItsThread", () => {

@@ -1,19 +1,18 @@
-// Main's own fault, pinned as an expected failure until it is fixed: an ejection whose read of its
-// stack fails is tried again without a bound.
-// A fix would have to eject with what the tick last knew of the stack, reading nothing that can
-// fail.
+// A stack ejected at the job's error bound whose stack read then keeps failing: the ejection reads
+// no stack, as the Rust's ejects at its bound without one (`queue.rs`, `tick_lane`), so it completes
+// and the PR behind it merges.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import { Fake } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Fake } from "./support/FakeGitHub.ts";
+import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 const MIN = 60_000;
 
-describe("a stack in waiting:eject whose stackLayers read fails", () => {
-  it.effect.fails("completesItsEjectionWithoutDeadlockingTheLane", () => {
+describe("a stack ejected at the error bound, its stack read failing", () => {
+  it.effect("completesItsEjectionWithoutDeadlockingTheLane", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);

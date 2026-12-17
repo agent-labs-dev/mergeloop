@@ -27,12 +27,9 @@ const derivedOf = (job: R.Job) => {
   return d;
 };
 
-/** The bundle's parts of the JobBox's run, in the order it uploaded them. */
-const bundleOf = (parts: ReadonlyArray<Mailbox.Part>) =>
-  parts
-    .filter((p) => p.name === BUNDLE_FILE)
-    .toSorted((a, b) => a.seq - b.seq)
-    .map((p) => p.sha256);
+/** The bundle's parts of the JobBox's run, in the order it uploaded them: as the spec lists them. */
+export const bundleOf = (parts: ReadonlyArray<Mailbox.Part>): ReadonlyArray<Mailbox.Part> =>
+  parts.filter((p) => p.name === BUNDLE_FILE).toSorted((a, b) => a.seq - b.seq);
 
 /**
  * The publishing phase's spec for `job`, with the bundle among `parts`, the JobBox run's. Throws
@@ -44,7 +41,7 @@ export const publishingSpecOf = (job: R.Job, parts: ReadonlyArray<Mailbox.Part>)
   if (r.task !== "fix" && r.task !== "rebase")
     return { _tag: "Refused", reason: `a ${r.task} publishes nothing` };
   const common = { phase: "publishing", repo: d.repo, pr: r.prNumber, head: r.expectedHead };
-  const bundle = bundleOf(parts);
+  const bundle = bundleOf(parts).map((p) => p.sha256);
   let spec: Publisher.PublishingSpec;
   if (r.task === "fix")
     spec = {

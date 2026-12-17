@@ -9,7 +9,7 @@
 // stop the attempt's containers without the record, before reading it, so a runner whose storage
 // is broken still stops what it runs. `confirm` only reads.
 
-import type { Custody } from "@mergeloop/gate";
+import type { Custody, Rows } from "@mergeloop/gate";
 import * as Clock from "effect/Clock";
 import * as Data from "effect/Data";
 import * as Deferred from "effect/Deferred";
@@ -19,6 +19,8 @@ import * as C from "./custody.ts";
 import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
 import * as P from "./proxyToken.ts";
+import * as PM from "./publisherMailbox.ts";
+import * as PS from "./publisherSpec.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
 import { reached } from "./time.ts";
@@ -344,6 +346,30 @@ const keep = (storage: Storage, now: number) =>
     yield* storage.owe([{ _tag: "Revoke", attempt: job?.attempt ?? 0 }], now);
     yield* storage.putCustody({ ...l, owing: true });
   });
+/** A Publisher's call through its mailbox. */
+export type PublisherCall =
+  | { readonly _tag: "spec" }
+  | { readonly _tag: "fetched" }
+  | { readonly _tag: "report"; readonly report: R.PrepareReport | R.PublishReport }
+  | { readonly _tag: "part"; readonly index: number }
+  | { readonly _tag: "done" };
+
+/** What a Publisher's call is answered: its spec, its part, taken, or why not. */
+export type PublisherAnswer =
+  | { readonly _tag: "Spec"; readonly body: string }
+  | { readonly _tag: "Part"; readonly key: Mailbox.PartKey; readonly part: Mailbox.Part }
+  | { readonly _tag: "Taken" }
+  | PM.Refusal;
+
+/**
+ * The bundle the attempt's JobBox handed back at done, as the done it was answered recorded it, in
+ * the order uploaded; none for another attempt's box, or a box with no done.
+ */
+export const bundleParts = (box: Mailbox.Box | undefined, attempt: number) => {
+  if (box === undefined || box.attempt !== attempt) return [];
+  const done = Mailbox.storedAnswer(box, box);
+  return done?._tag === "Done" ? PS.bundleOf(done.parts) : [];
+};
 
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
@@ -511,6 +537,69 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         object.event({ _tag: "Prepared", attempt, run, report }),
       published: (attempt: number, run: number, report: R.PublishReport) =>
         object.event({ _tag: "Published", attempt, run, report }),
+      /**
+       * A Publisher's call through its mailbox, judged and done in one transaction at its time by
+       * the Publisher's sequence (`publisherMailbox.ts`): served only to the run the record holds,
+       * in the phase its props name, in the state where it is the call expected next. Else refused
+       * with why, and nothing is changed.
+       */
+      publisher: (caller: Mailbox.Caller, phase: Rows.Phase | undefined, call: PublisherCall) =>
+        object.within((step, now) =>
+          Effect.gen(function* (): Effect.fn.Return<PublisherAnswer> {
+            const job = yield* storage.job;
+            const judged = PM.judge(job, caller, phase, call._tag, now);
+            if (judged._tag === "Refused" || job === undefined) return judged as PM.Refusal;
+            let answer: PublisherAnswer = { _tag: "Taken" };
+            switch (call._tag) {
+              case "spec": {
+                const written =
+                  judged.phase === "Preparing"
+                    ? PS.preparingSpecOf(job)
+                    : PS.publishingSpecOf(job, bundleParts(yield* storage.box, job.attempt));
+                if (written._tag === "Refused")
+                  return { _tag: "Refused", status: 409, reason: written.reason };
+                answer = { _tag: "Spec", body: written.text };
+                break;
+              }
+              case "fetched":
+                yield* step({ _tag: "PublisherFetched", ...caller });
+                break;
+              case "report":
+                yield* step(
+                  judged.phase === "Preparing"
+                    ? { _tag: "Prepared", ...caller, report: call.report as R.PrepareReport }
+                    : { _tag: "Published", ...caller, report: call.report as R.PublishReport },
+                );
+                break;
+              case "part": {
+                const box = yield* storage.box;
+                const part = bundleParts(box, job.attempt)[call.index];
+                if (box === undefined || part === undefined)
+                  return { _tag: "Refused", status: 404, reason: "no such part" };
+                answer = {
+                  _tag: "Part",
+                  key: { attempt: job.attempt, run: box.run, name: part.name, seq: part.seq },
+                  part,
+                };
+                break;
+              }
+              case "done":
+                break;
+            }
+            return answer;
+          }),
+        ),
+      /**
+       * Whether a Publisher's call would be taken now, judged as `publisher` judges it, changing
+       * nothing: asked before a report's body is read, so no body is read for a call refused.
+       */
+      publisherMay: (caller: Mailbox.Caller, phase: Rows.Phase | undefined, call: PM.Call) =>
+        object.transact((_step, now) =>
+          Effect.gen(function* () {
+            const judged = PM.judge(yield* storage.job, caller, phase, call, now);
+            return judged._tag === "Refused" ? judged : undefined;
+          }),
+        ),
       /**
        * The JobBox's mailbox, called as the run the platform bound to its intercept. The spec:
        * served, marked served, and the machine's event, in one commit.

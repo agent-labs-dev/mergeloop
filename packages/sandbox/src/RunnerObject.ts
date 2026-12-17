@@ -425,13 +425,16 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         now: number,
       ) => Effect.Effect<A>,
     ) => commit((now) => f((e) => stepIn(e, now), now));
-    /** `transact`, then what it owes runs. */
+    /**
+     * `transact`, answered as it recorded, then what it owes runs, not waited on by the answer: a
+     * container's own call is answered before what it owes stops that container.
+     */
     const within = <A>(
       f: (
         step: (e: R.Event) => Effect.Effect<ReadonlyArray<R.Reply>>,
         now: number,
       ) => Effect.Effect<A>,
-    ) => Effect.andThen(transact(f), (a) => Effect.as(drain, a));
+    ) => Effect.tap(transact(f), () => drainLater);
 
     return {
       start,

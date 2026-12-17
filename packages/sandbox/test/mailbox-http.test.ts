@@ -3,8 +3,12 @@
 // is the mailbox's own.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
 import * as JR from "../src/JobRunner.ts";
 import * as H from "../src/mailboxHttp.ts";
+import * as PM from "../src/publisherMailbox.ts";
+import * as R from "../src/runner.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
 import { requestOf } from "./support/request.ts";
 
@@ -33,24 +37,72 @@ const tracked = (text = "x") => {
 const at = (path: string, init: RequestInit = {}) =>
   new Request(`http://job.mergeloop.internal${path}`, { duplex: "half", ...init } as RequestInit);
 
-/** The runner's object with a running JobBox over `w`, and its mailbox over HTTP. */
-const runningOver = (w: ReturnType<typeof memoryWorld>) =>
+/** The bytes of each part stored, by its key: as the object's rows hold them. */
+const stored = () => new Map<string, Uint8Array>();
+
+/** The runner's object over `storage`, and its mailbox over HTTP. */
+const mailboxOver = (w: ReturnType<typeof memoryWorld>, parts = stored()) =>
   Effect.gen(function* () {
-    const runner = yield* JR.make(w.storage, w.alarm, w.ports);
-    yield* runner.start(requestOf("review"));
+    let n = 0;
+    const runner = yield* JR.make(w.storage, w.alarm, {
+      ...w.ports,
+      // Each part's SHA-256 its own, and its bytes kept, for a Publisher to be served.
+      parts: {
+        put: (key, _body, length) =>
+          Effect.sync(() => {
+            parts.set(`${key.attempt}/${key.run}/${key.name}/${key.seq}`, new Uint8Array(length));
+            return { sha256: String(++n % 10).repeat(64) };
+          }),
+        delete: () => Effect.void,
+      },
+    });
     const box: H.Box = {
-      spec: runner.spec,
-      done: runner.done,
+      ...runner,
       uploadStream: (caller, name, length, stream) =>
         runner.upload(caller, name, length, {
           cancel: Effect.promise(() => stream.cancel().catch(() => {})),
         }),
+      readStream: (k) =>
+        Effect.sync(() => {
+          const bytes = parts.get(`${k.attempt}/${k.run}/${k.name}/${k.seq}`);
+          if (bytes === undefined) return undefined;
+          return {
+            length: bytes.length,
+            stream: new ReadableStream<Uint8Array>({
+              start: (c) => {
+                c.enqueue(bytes);
+                c.close();
+              },
+            }),
+          };
+        }),
     };
-    return { serve: H.serve(box), w, runner };
+    return { serve: H.serve(box), runner, parts };
+  });
+
+/** The runner's object with a running JobBox over `w`, and its mailbox over HTTP. */
+const runningOver = (w: ReturnType<typeof memoryWorld>) =>
+  Effect.gen(function* () {
+    const m = yield* mailboxOver(w);
+    yield* m.runner.start(requestOf("review"));
+    return { serve: m.serve, w, runner: m.runner };
   });
 const running = Effect.suspend(() => runningOver(memoryWorld()));
 
 const read = (r: Response) => Effect.promise(async () => [r.status, await r.text()] as const);
+
+type Ask = (
+  path: string,
+  init?: RequestInit,
+) => Effect.Effect<readonly [number, string], unknown, never>;
+
+/** A Publisher's report through `ask`, with its length declared. */
+const report = (ask: Ask, text: string) =>
+  ask("/jobs/self/files/result.json", {
+    method: "POST",
+    body: text,
+    headers: { "content-length": String(new TextEncoder().encode(text).length) },
+  });
 
 describe("the mailbox over HTTP", () => {
   it.effect("serves the JobBox its spec, once", () =>
@@ -74,7 +126,7 @@ describe("the mailbox over HTTP", () => {
           at(`/jobs/self/files/${name}`, { method: "POST", body: tracked().body, headers }),
         );
       const [status, body] = yield* read(yield* upload("result.json", { "content-length": "1" }));
-      expect([status, JSON.parse(body)]).toEqual([200, { seq: 0, sha256: "s" }]);
+      expect([status, JSON.parse(body)]).toEqual([200, { seq: 0, sha256: "1".repeat(64) }]);
       // The mailbox's own refusals, kept.
       expect(yield* read(yield* upload("result.json", {}))).toEqual([
         411,
@@ -150,7 +202,7 @@ describe("the mailbox over HTTP", () => {
     }),
   );
 
-  it.effect("serves no container whose props do not name one, nor a Publisher yet", () =>
+  it.effect("serves no container whose props do not name one", () =>
     Effect.gen(function* () {
       const { serve } = yield* running;
       for (const p of [
@@ -166,11 +218,11 @@ describe("the mailbox over HTTP", () => {
           404,
           "mergeloop mailbox: no such container",
         ]);
-      // A Publisher's route, asked by a Publisher: not served by this handler yet.
+      // A Publisher asking while the record runs a JobBox: not the running Publisher.
       const publisher = props({ role: "publisher", phase: "publishing" });
       expect(yield* read(yield* serve(publisher, at("/jobs/self/spec")))).toEqual([
         404,
-        "mergeloop mailbox: a Publisher's mailbox is not served",
+        "mergeloop mailbox: not this job's running Publisher",
       ]);
       // The JobBox's route `fetched` is a Publisher's only: not open to a JobBox.
       expect(
@@ -178,6 +230,385 @@ describe("the mailbox over HTTP", () => {
       ).toEqual([404, "mergeloop mailbox: no such route"]);
     }),
   );
+
+  it.effect(
+    "serves an honest Publisher in preparing its whole sequence, each call answered 200",
+    () =>
+      Effect.gen(function* () {
+        const m = yield* mailboxOver(memoryWorld());
+        yield* m.runner.start(requestOf("rebase"));
+        const p = props({ role: "publisher", phase: "preparing" });
+        const ask = (path: string, init?: RequestInit) =>
+          Effect.flatMap(m.serve(p, at(path, init)), read);
+        const state = Effect.map(m.runner.status, (s) => s?.state);
+        expect(yield* state).toBe("Preparing:booting");
+        const [status, body] = yield* ask("/jobs/self/spec");
+        expect([status, JSON.parse(body)]).toMatchObject([200, { phase: "preparing", pr: 5 }]);
+        expect(yield* ask("/jobs/self/fetched", { method: "POST" })).toEqual([200, "{}"]);
+        expect(yield* state).toBe("Preparing:working");
+        expect(yield* report(ask, '{"_tag":"Conflict"}')).toEqual([200, "{}"]);
+        // Answered as the transaction recorded it: the stop it owes runs after.
+        yield* m.runner.settled;
+        expect(yield* state).toBe("Running:booting");
+        // Its done, once the phase has moved on: it changes nothing, and is answered.
+        expect(yield* ask("/jobs/self/done", { method: "POST" })).toEqual([200, "{}"]);
+        expect(yield* ask("/jobs/self/done", { method: "POST" })).toEqual([200, "{}"]);
+        expect(yield* state).toBe("Running:booting");
+      }),
+  );
+
+  it.effect("answers a Publisher's report before the stop it owes, which may never answer", () =>
+    Effect.gen(function* () {
+      const w = memoryWorld();
+      const hung = {
+        ...w,
+        ports: { ...w.ports, containers: { ...w.ports.containers, stop: () => Effect.never } },
+      };
+      const pub = yield* mailboxOver(hung);
+      yield* pub.runner.start(requestOf("rebase"));
+      const p = props({ role: "publisher", phase: "preparing" });
+      const ask: Ask = (path, init) => Effect.flatMap(pub.serve(p, at(path, init)), read);
+      yield* ask("/jobs/self/fetched", { method: "POST" });
+      expect(yield* report(ask, '{"_tag":"Conflict"}')).toEqual([200, "{}"]);
+      expect(yield* ask("/jobs/self/done", { method: "POST" })).toEqual([200, "{}"]);
+    }),
+  );
+
+  it.effect("serves the spec again before fetched, across an eviction, and none after", () =>
+    Effect.gen(function* () {
+      const w = memoryWorld();
+      const first = yield* mailboxOver(w);
+      yield* first.runner.start(requestOf("rebase"));
+      const p = props({ role: "publisher", phase: "preparing" });
+      expect((yield* first.serve(p, at("/jobs/self/spec"))).status).toBe(200);
+      const second = yield* mailboxOver(w);
+      expect((yield* second.serve(p, at("/jobs/self/spec"))).status).toBe(200);
+      yield* second.serve(p, at("/jobs/self/fetched", { method: "POST" }));
+      for (const [path, method] of [
+        ["/jobs/self/spec", "GET"],
+        ["/jobs/self/fetched", "POST"],
+      ] as const)
+        expect(yield* read(yield* second.serve(p, at(path, { method }))), path).toEqual([
+          409,
+          "mergeloop mailbox: the spec was fetched",
+        ]);
+    }),
+  );
+
+  it.effect("serves no call of another phase, run or attempt, nor past its time", () =>
+    Effect.gen(function* () {
+      const w = memoryWorld();
+      const m = yield* mailboxOver(w);
+      yield* m.runner.start(requestOf("rebase"));
+      const ask = (q: Record<string, unknown>, path: string, method = "GET") =>
+        Effect.flatMap(m.serve(props({ role: "publisher", ...q }), at(path, { method })), read);
+      // The record prepares: a publishing call is not its phase's; a push is not run.
+      expect(yield* ask({ phase: "publishing" }, "/jobs/self/spec")).toEqual([
+        409,
+        "mergeloop mailbox: not this phase's call",
+      ]);
+      for (const [path, method] of [
+        ["/jobs/self/spec", "GET"],
+        ["/jobs/self/fetched", "POST"],
+        ["/jobs/self/done", "POST"],
+      ] as const)
+        expect(yield* ask({ phase: "push", fork: "f/r" }, path, method), path).toEqual([
+          404,
+          "mergeloop mailbox: a push is not run yet",
+        ]);
+      for (const nonce of ["1/9", "2/1"])
+        expect((yield* ask({ phase: "preparing", nonce }, "/jobs/self/fetched", "POST"))[0]).toBe(
+          404,
+        );
+      expect(yield* m.runner.status).toMatchObject({ state: "Preparing:booting" });
+      yield* TestClock.adjust(R.BOOT_MS);
+      expect(yield* ask({ phase: "preparing" }, "/jobs/self/spec")).toEqual([
+        410,
+        "mergeloop mailbox: the run is past its time",
+      ]);
+    }),
+  );
+
+  it.effect(
+    "serves an honest Publisher in publishing its whole sequence, its bundle only once fetched and before its report, across an eviction",
+    () =>
+      Effect.gen(function* () {
+        const w = memoryWorld();
+        const parts = stored();
+        const first = yield* mailboxOver(w, parts);
+        yield* first.runner.start(requestOf("fix"));
+        const job = props();
+        yield* first.serve(job, at("/jobs/self/spec"));
+        const upload = (name: string, length: number) =>
+          first.serve(
+            job,
+            at(`/jobs/self/files/${name}`, {
+              method: "POST",
+              body: new Uint8Array(length),
+              headers: { "content-length": String(length) },
+            }),
+          );
+        yield* upload("result.json", 10);
+        yield* upload("result.bundle", 300);
+        yield* upload("result.bundle", 200);
+        yield* first.serve(job, at("/jobs/self/done", { method: "POST" }));
+        yield* first.runner.settled;
+        // Evicted between the JobBox's done and the Publisher's start: another instance serves it.
+        const m = yield* mailboxOver(w, parts);
+        const state = Effect.map(m.runner.status, (s) => s?.state);
+        expect(yield* state).toBe("Publishing:booting");
+        const p = props({ role: "publisher", phase: "publishing", nonce: "1/2" });
+        const ask: Ask = (path, init) => Effect.flatMap(m.serve(p, at(path, init)), read);
+        const art = { ...p, host: "artifacts.mergeloop.internal" };
+        const part = (i: string, q = art) =>
+          m.serve(q, new Request(`http://artifacts.mergeloop.internal/jobs/self/bundle/${i}`));
+        const [status, body] = yield* ask("/jobs/self/spec");
+        expect(status).toBe(200);
+        expect(JSON.parse(body).parts).toEqual(["2".repeat(64), "3".repeat(64)]);
+        // Not before fetched: its read window is open until then.
+        expect(yield* read(yield* part("0"))).toEqual([
+          409,
+          "mergeloop mailbox: the spec was not fetched",
+        ]);
+        expect(yield* ask("/jobs/self/fetched", { method: "POST" })).toEqual([200, "{}"]);
+        expect(yield* state).toBe("Publishing:working");
+        const zero = yield* part("0");
+        expect([zero.status, zero.headers.get("content-length")]).toEqual([200, "300"]);
+        const one = yield* part("1");
+        expect([one.status, one.headers.get("content-length")]).toEqual([200, "200"]);
+        expect((yield* part("2")).status).toBe(404);
+        for (const q of [
+          { ...art, nonce: "1/3" },
+          { ...art, nonce: "2/2" },
+          { ...props(), host: art.host },
+          p,
+        ])
+          expect((yield* part("0", q)).status, JSON.stringify(q)).toBe(404);
+        const created = JSON.stringify({ _tag: "Created", created: "c".repeat(40) });
+        expect(yield* report(ask, created)).toEqual([200, "{}"]);
+        // Nor a part, nor a second report, once it has reported.
+        expect(yield* read(yield* part("0"))).toEqual([
+          409,
+          "mergeloop mailbox: the report was made",
+        ]);
+        expect(yield* report(ask, created)).toEqual([
+          409,
+          "mergeloop mailbox: the report was made",
+        ]);
+        yield* m.runner.settled;
+        expect(yield* state).not.toMatch(/^Publishing/);
+        expect(yield* ask("/jobs/self/done", { method: "POST" })).toEqual([200, "{}"]);
+      }),
+  );
+
+  it.effect(
+    "reads no report's body before its caller and phase are judged, and holds each to its length",
+    () =>
+      Effect.gen(function* () {
+        const m = yield* mailboxOver(memoryWorld());
+        yield* m.runner.start(requestOf("rebase"));
+        const p = props({ role: "publisher", phase: "preparing" });
+        yield* m.serve(p, at("/jobs/self/spec"));
+        // A stranger's report: refused at once, its body cancelled unread.
+        const stalled = { cancelled: false };
+        const never = new ReadableStream<Uint8Array>({
+          cancel: () => {
+            stalled.cancelled = true;
+          },
+        });
+        const stranger = yield* m.serve(
+          props({ role: "publisher", phase: "preparing", nonce: "9/9" }),
+          at("/jobs/self/files/result.json", {
+            method: "POST",
+            body: never,
+            headers: { "content-length": "19" },
+          }),
+        );
+        expect([stranger.status, stalled.cancelled]).toEqual([404, true]);
+        const push = yield* m.serve(
+          props({ role: "publisher", phase: "push", fork: "f/r" }),
+          at("/jobs/self/files/result.json", {
+            method: "POST",
+            body: "x",
+            headers: { "content-length": "1" },
+          }),
+        );
+        expect(push.status).toBe(404);
+        yield* m.serve(p, at("/jobs/self/fetched", { method: "POST" }));
+        const send = (body: string | ReadableStream<Uint8Array>, headers: Record<string, string>) =>
+          Effect.flatMap(
+            m.serve(p, at("/jobs/self/files/result.json", { method: "POST", body, headers })),
+            read,
+          );
+        expect(yield* send("{}", {})).toEqual([411, "mergeloop mailbox: a length is required"]);
+        expect(yield* send('{"_tag":"Conflict"}', { "content-length": "5" })).toEqual([
+          400,
+          "mergeloop mailbox: a body past its length",
+        ]);
+        expect(yield* send("{}", { "content-length": "19" })).toEqual([
+          400,
+          "mergeloop mailbox: a body short of its length",
+        ]);
+        const broken = new ReadableStream<Uint8Array>({
+          pull: (c) => c.error(new Error("reset")),
+        });
+        expect(yield* send(broken, { "content-length": "19" })).toEqual([
+          400,
+          "mergeloop mailbox: the body broke off",
+        ]);
+        expect(yield* m.runner.status).toMatchObject({ state: "Preparing:working" });
+      }),
+  );
+
+  it.effect("reads at most a few reports at once", () =>
+    Effect.gen(function* () {
+      const m = yield* mailboxOver(memoryWorld());
+      yield* m.runner.start(requestOf("rebase"));
+      const p = props({ role: "publisher", phase: "preparing" });
+      yield* m.serve(p, at("/jobs/self/spec"));
+      yield* m.serve(p, at("/jobs/self/fetched", { method: "POST" }));
+      const stalled = () =>
+        at("/jobs/self/files/result.json", {
+          method: "POST",
+          body: new ReadableStream<Uint8Array>(),
+          headers: { "content-length": "19" },
+        });
+      for (let i = 0; i < H.REPORT_READS; i++) yield* Effect.forkDetach(m.serve(p, stalled()));
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      // One more is refused, its body let go unread.
+      const t = tracked();
+      const more = at("/jobs/self/files/result.json", {
+        method: "POST",
+        body: t.body,
+        headers: { "content-length": "19" },
+      });
+      expect(yield* read(yield* m.serve(p, more))).toEqual([
+        429,
+        "mergeloop mailbox: reports in flight",
+      ]);
+      expect(t.s.cancelled).toBe(true);
+    }),
+  );
+
+  it.effect("lets a report's body go when its request is, and reads none already taken", () =>
+    Effect.gen(function* () {
+      const m = yield* mailboxOver(memoryWorld());
+      yield* m.runner.start(requestOf("rebase"));
+      const p = props({ role: "publisher", phase: "preparing" });
+      yield* m.serve(p, at("/jobs/self/fetched", { method: "POST" }));
+      const s = { cancelled: false };
+      const stalled = at("/jobs/self/files/result.json", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>({
+          cancel: () => {
+            s.cancelled = true;
+          },
+        }),
+        headers: { "content-length": "19" },
+      });
+      const fiber = yield* Effect.forkDetach(m.serve(p, stalled));
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      yield* Fiber.interrupt(fiber);
+      for (let i = 0; i < 20 && !s.cancelled; i++) yield* Effect.yieldNow;
+      expect(s.cancelled).toBe(true);
+      // A body some reader has already: refused, not a death.
+      const taken = at("/jobs/self/files/result.json", {
+        method: "POST",
+        body: '{"_tag":"Conflict"}',
+        headers: { "content-length": "19" },
+      });
+      taken.body?.getReader();
+      expect(yield* read(yield* m.serve(p, taken))).toEqual([
+        400,
+        "mergeloop mailbox: the body broke off",
+      ]);
+      expect(yield* m.runner.status).toMatchObject({ state: "Preparing:working" });
+    }),
+  );
+
+  it.effect("cancels a part's stream stored short of its length", () =>
+    Effect.gen(function* () {
+      const s = { cancelled: false };
+      const short = {
+        publisher: () =>
+          Effect.succeed({
+            _tag: "Part",
+            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+            part: { name: "result.bundle", seq: 0, length: 2, sha256: "a".repeat(64) },
+          }),
+        readStream: () =>
+          Effect.succeed({
+            length: 1,
+            stream: new ReadableStream<Uint8Array>({
+              cancel: () => {
+                s.cancelled = true;
+              },
+            }),
+          }),
+      } as unknown as H.Box;
+      const p = props({
+        role: "publisher",
+        phase: "publishing",
+        host: "artifacts.mergeloop.internal",
+      });
+      const r = yield* H.serve(short)(
+        p,
+        new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0"),
+      );
+      expect([r.status, s.cancelled]).toEqual([502, true]);
+    }),
+  );
+
+  it("judges each Publisher's call against the record alone", () => {
+    const job = (phase: Record<string, unknown>, runs = 1, attempt = 1) =>
+      ({ attempt, acceptedAt: 0, runs, phase }) as unknown as R.Job;
+    const box = { run: 1, bootDeadline: 60_000, deadline: 60_000, starts: 0 };
+    const caller = { attempt: 1, run: 1 };
+    const judged = (j: R.Job, call: PM.Call, phase: "preparing" | "publishing" = "publishing") => {
+      const v = PM.judge(j, caller, phase, call, 0);
+      return v._tag === "Allowed" ? "allowed" : `${v.status} ${v.reason}`;
+    };
+    const calls: ReadonlyArray<PM.Call> = ["spec", "fetched", "part", "report", "done"];
+    const of = (j: R.Job) => Object.fromEntries(calls.map((c) => [c, judged(j, c)]));
+    expect(of(job({ _tag: "Publishing", ...box, fetched: false }))).toEqual({
+      spec: "allowed",
+      fetched: "allowed",
+      part: "409 the spec was not fetched",
+      report: "409 the spec was not fetched",
+      done: "allowed",
+    });
+    expect(of(job({ _tag: "Publishing", ...box, fetched: true }))).toEqual({
+      spec: "409 the spec was fetched",
+      fetched: "409 the spec was fetched",
+      part: "allowed",
+      report: "allowed",
+      done: "allowed",
+    });
+    const ending = { _tag: "Rejected", reason: "r" };
+    expect(of(job({ _tag: "Publishing", ...box, fetched: true, ending }))).toEqual({
+      spec: "409 the spec was fetched",
+      fetched: "409 the spec was fetched",
+      part: "409 the report was made",
+      report: "409 the report was made",
+      done: "allowed",
+    });
+    const preparing = job({ _tag: "Preparing", ...box, fetched: true });
+    expect(judged(preparing, "part", "preparing")).toBe("404 no bundle to prepare");
+    expect(judged(preparing, "report", "preparing")).toBe("allowed");
+    // Done: a run of the record's attempt up to its last, whatever its phase has become.
+    const moved = job({ _tag: "Notifying", attempts: 0 }, 2);
+    expect(judged(moved, "done")).toBe("allowed");
+    expect(PM.judge(moved, { attempt: 1, run: 2 }, "publishing", "done", 0)._tag).toBe("Allowed");
+    expect(PM.judge(moved, { attempt: 1, run: 3 }, "publishing", "done", 0)).toMatchObject({
+      status: 404,
+    });
+    expect(
+      PM.judge(job({ _tag: "Notifying" }, 2, 2), caller, "publishing", "done", 0),
+    ).toMatchObject({
+      status: 404,
+    });
+    expect(judged(moved, "report")).toBe("404 not this job's running Publisher");
+  });
 
   it.effect("serves only its own host over the internal scheme, in one framing", () =>
     Effect.gen(function* () {

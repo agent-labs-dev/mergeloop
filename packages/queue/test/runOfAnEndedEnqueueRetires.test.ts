@@ -36,13 +36,14 @@ const joined = (job: Duration.Duration) => {
     expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "ejected"]);
     expect(run.commentsOn(1).filter((c) => c.startsWith("Left the queue"))).toEqual([]);
     const sql = yield* SqlClient.SqlClient;
+    // Changed: a job's id names its repo first.
     const jobs = yield* sql<{ id: string; finished_at: number | null }>`
       SELECT id, finished_at FROM jobs ORDER BY id`;
     const started = (yield* (yield* RepoStore).events(Option.some(3 as never), 10)).find(
       (e) => e.kind === "rebasing",
     );
     return {
-      first: jobs.find((j) => j.id.startsWith("main/1/")),
+      first: jobs.find((j) => j.id.includes("main/1/")),
       unfinished: jobs.filter((j) => j.finished_at === null).map((j) => j.id),
       started: started?.at,
       merged: run.merged(),
@@ -69,13 +70,13 @@ it.effect("theRunRetiringAtItsJobsDeadlineFinishesTheJob", () => {
   // never comes, as from a sandbox that died.
   const { run, outcome } = joined(Duration.hours(30));
   run.at(2 * 3_600_000, () => {
-    run.rebase.completions = run.rebase.completions.filter((c) => !c.id.startsWith("main/1/"));
+    run.rebase.completions = run.rebase.completions.filter((c) => !c.id.includes("main/1/"));
   });
   return Effect.provide(
     Effect.gen(function* () {
       // Finished jobs are pruned by then: one left unfinished is not.
       const { first, unfinished } = yield* outcome;
-      expect(unfinished.filter((id) => id === first?.id || id.startsWith("main/1/"))).toEqual([]);
+      expect(unfinished.filter((id) => id === first?.id || id.includes("main/1/"))).toEqual([]);
     }),
     run.layer,
   );

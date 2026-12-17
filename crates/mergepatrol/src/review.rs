@@ -1424,6 +1424,9 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use mergepatrol_core::{Bar, Depth, Kind, Provider};

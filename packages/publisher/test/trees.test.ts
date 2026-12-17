@@ -27,22 +27,26 @@ const tree = (...entries: ReadonlyArray<string>) =>
   git(["mktree"], entries.map((e) => `${e}\n`).join(""));
 const budget = () => Budget.of("walk", { bytes: 1 << 20, entries: 1000, ms: 60_000 });
 
-/** What the walk finds, and what `diff-tree` lists, each as `from to path`. */
+const ZERO = "0".repeat(40);
+
+/** What the walk finds, and what `diff-tree` lists, each as `from to oid path`. */
 const both = async (a: string, b: string) => {
   const walked: Array<string> = [];
-  await Trees.diff(objects, a, b, budget(), (c) => walked.push(`${c.from} ${c.to} ${c.path}`));
+  await Trees.diff(objects, a, b, budget(), (c) =>
+    walked.push(`${c.from} ${c.to} ${c.oid ?? ZERO} ${c.path}`),
+  );
   const listed = git(["diff-tree", "-r", "-z", "--raw", "--no-renames", a, b])
     .split("\0")
     .filter((x) => x !== "");
   const fromGit: Array<string> = [];
   for (let i = 0; i < listed.length; i += 2) {
-    const [from, to] = (listed[i] ?? "").slice(1).split(" ");
-    fromGit.push(`${from} ${to} ${listed[i + 1]}`);
+    const [from, to, , oid] = (listed[i] ?? "").slice(1).split(" ");
+    fromGit.push(`${from} ${to} ${oid} ${listed[i + 1]}`);
   }
   return { walked, fromGit };
 };
 
-it("finds what diff-tree lists: adds, deletes, modes, a file turned into a directory, a submodule", async () => {
+it("finds what diff-tree lists, each path's new object too: adds, deletes, modes, a file turned into a directory, a submodule", async () => {
   const x = blob("x");
   const y = blob("y");
   const commit = git(["commit-tree", tree(`100644 blob ${x}\tf`), "-m", "m"]);

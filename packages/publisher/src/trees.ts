@@ -24,11 +24,15 @@ import { Budget, Group } from "@mergeloop/job";
 import * as Option from "effect/Option";
 import * as Git from "./git.ts";
 
-/** One path changed: its mode before and after, six digits each, `000000` for none. */
+/**
+ * One path changed: its mode before and after, six digits each, `000000` for none, and the object
+ * it holds after, `null` when the change deletes it.
+ */
 export interface Change {
   readonly path: string;
   readonly from: string;
   readonly to: string;
+  readonly oid: string | null;
 }
 
 export const NONE = "000000";
@@ -256,7 +260,7 @@ export const diff = async (
   // made only when one is found. Each step down is charged for the name it keeps.
   const dirs: Array<Buffer> = [];
   let held = 0;
-  const found = (name: Buffer, before: string, after: string) => {
+  const found = (name: Buffer, before: string, after: string, oid: string | null) => {
     Budget.entry(budget);
     if (held + name.length > PATH_MAX) throw new TooLong();
     const path = Buffer.concat([...dirs, name]);
@@ -267,7 +271,7 @@ export const diff = async (
     } catch {
       throw new NotUtf8();
     }
-    each({ path: text, from: before, to: after });
+    each({ path: text, from: before, to: after, oid });
   };
   const walk = async (a: string | undefined, b: string | undefined) => {
     const [as, bs] = [await read(a), await read(b)];
@@ -289,7 +293,7 @@ export const diff = async (
       // Both are trees, or neither: a tree's key ends in `/`, so it never meets a file's.
       const down = (e: Entry | undefined) => (e?.mode === TREE ? e.oid : undefined);
       if (down(one) === undefined && down(two) === undefined) {
-        found(entry.name, one?.mode ?? NONE, two?.mode ?? NONE);
+        found(entry.name, one?.mode ?? NONE, two?.mode ?? NONE, two?.oid ?? null);
         continue;
       }
       // Its name and `/`, as every path under it starts.

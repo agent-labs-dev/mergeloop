@@ -35,6 +35,8 @@ it("does not treat elapsed time as proof that a replayed update cannot still lan
     headFullName: "o/r",
     headRef: "feat",
     maintainerCanModify: true,
+    title: "t",
+    body: "",
   };
   let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0).job;
   const feed = (event: R.Event, now = 0) => {

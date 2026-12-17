@@ -47,6 +47,8 @@ const running = (attempt: number): R.Job => {
         headFullName: "o/r",
         headRef: "feat",
         maintainerCanModify: true,
+        title: "t",
+        body: "",
       },
     },
     0,

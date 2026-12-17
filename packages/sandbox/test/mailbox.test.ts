@@ -48,6 +48,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 /** The machine's record after these events, each made from the record as it then is. */

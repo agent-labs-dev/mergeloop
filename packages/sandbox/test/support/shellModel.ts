@@ -63,6 +63,8 @@ const pr = (n: number): J.Pr => ({
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 });
 
 /** A small seeded generator: the same seed, the same run. */

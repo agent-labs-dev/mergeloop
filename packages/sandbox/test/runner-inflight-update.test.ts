@@ -35,6 +35,8 @@ it("does not report not moved while an update started before the deadline can st
     headFullName: "o/r",
     headRef: "feat",
     maintainerCanModify: true,
+    title: "t",
+    body: "",
   };
   let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0).job;
   const feed = (event: R.Event, now = 0) => {

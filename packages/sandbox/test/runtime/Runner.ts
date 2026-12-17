@@ -58,6 +58,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 type Runner = Effect.Success<ReturnType<typeof JO.activate>>;

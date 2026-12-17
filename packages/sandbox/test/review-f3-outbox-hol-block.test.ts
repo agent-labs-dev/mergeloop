@@ -47,6 +47,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("a failing head-of-line outbox row blocks subsequent commands and alarm rescheduling", () => {

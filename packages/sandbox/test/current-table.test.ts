@@ -28,6 +28,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 const request = (task: J.Task): J.Request => requestOf(task);
 

@@ -16,6 +16,8 @@ const pr = (more: Partial<J.Pr> = {}): J.Pr => ({
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
   ...more,
 });
 
@@ -109,6 +111,8 @@ describe("the derived job", () => {
         fork: false,
         agent: true,
         head: { repoId: 42, fullName: "o/r", ref: "feat", maintainerCanModify: true },
+        title: "t",
+        body: "",
       },
     });
   });

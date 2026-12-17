@@ -52,6 +52,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("one-time spec is never served twice on replayed StartContainer", () => {

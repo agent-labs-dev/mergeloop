@@ -152,6 +152,8 @@ describe("a record stored before requests named what a job goes onto", () => {
       headFullName: "o/r",
       headRef: "feat",
       maintainerCanModify: true,
+      title: "t",
+      body: "",
     };
     s = R.step(s.job, { _tag: "PrRead", attempt: 1, pr }, 2);
     expect(s.effects.map((e) => e._tag)).not.toContain("StartContainer");

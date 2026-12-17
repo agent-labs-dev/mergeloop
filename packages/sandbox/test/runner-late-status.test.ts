@@ -45,6 +45,8 @@ for (const phase of ["working", "ending", "stopping"] as const) {
       headFullName: "o/r",
       headRef: "feat",
       maintainerCanModify: true,
+      title: "t",
+      body: "",
     };
     let job = R.step(undefined, { _tag: "Start", request, digest: "d", attempt: 1 }, 0).job;
     job = R.step(job, { _tag: "LeaseAcquired", attempt: 1 }, 0).job;

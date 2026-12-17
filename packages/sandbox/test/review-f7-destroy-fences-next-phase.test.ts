@@ -42,6 +42,8 @@ const pr: J.Pr = {
   headFullName: "o/r",
   headRef: "feat",
   maintainerCanModify: true,
+  title: "t",
+  body: "",
 };
 
 describe("DestroyRuns in an earlier phase does not fence later runs of the same attempt", () => {

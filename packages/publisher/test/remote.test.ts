@@ -171,3 +171,113 @@ describe("an answer's id", () => {
     );
   });
 });
+const T = "b".repeat(40);
+const P = "c".repeat(40);
+
+describe("a tree's and a commit's creation", () => {
+  it("sends a tree as the base tree and its entries", async () => {
+    const { seen, send } = answering(201, JSON.stringify({ sha: SHA, tree: [] }));
+    const entries = [{ path: "a/b", mode: "100644", type: "blob", sha: null } as const];
+    expect(await Remote.remote("o/r", send).createTree(T, entries)).toBe(SHA);
+    expect(seen[0]?.url).toBe("https://api.github.com/repos/o/r/git/trees");
+    expect(JSON.parse(String(seen[0]?.init.body))).toEqual({ base_tree: T, tree: entries });
+  });
+
+  it("sends a commit with no author or committer, and takes it only on the tree and parents asked for", async () => {
+    const answer = (tree: string, parents: ReadonlyArray<string>) =>
+      JSON.stringify({ sha: SHA, tree: { sha: tree }, parents: parents.map((p) => ({ sha: p })) });
+    const good = answering(201, answer(T, [P]));
+    expect(await Remote.remote("o/r", good.send).createCommit("m", T, [P])).toBe(SHA);
+    expect(JSON.parse(String(good.seen[0]?.init.body))).toEqual({
+      message: "m",
+      tree: T,
+      parents: [P],
+    });
+    for (const [tree, parents, why] of [
+      [P, [P], "another tree"],
+      [T, [T], "other parents"],
+      [T, [P, T], "other parents"],
+      [T, [], "other parents"],
+    ] as const) {
+      const { send } = answering(201, answer(tree, parents));
+      await expect(Remote.remote("o/r", send).createCommit("m", T, [P])).rejects.toThrow(why);
+    }
+  });
+
+  it("refuses a message past its bound before sending it, and reads the answer within the message's", async () => {
+    const { seen, send } = answering(201, "{}");
+    await expect(
+      Remote.remote("o/r", send).createCommit("x".repeat(Remote.MESSAGE_MAX + 1), T, [P]),
+    ).rejects.toThrow(`past ${Remote.MESSAGE_MAX} bytes`);
+    expect(seen).toEqual([]);
+    expect(Remote.commitAnswerMax("é")).toBe(Remote.ANSWER_MAX + 12);
+    const long = answering(201, `{"sha":"${SHA}","pad":"${"x".repeat(Remote.ANSWER_MAX + 60)}"}`);
+    await expect(
+      Remote.remote("o/r", long.send).createCommit("0123456789", T, [P]),
+    ).rejects.toThrow(`past ${Remote.commitAnswerMax("0123456789")} bytes`);
+  });
+});
+
+describe("a tree's making", () => {
+  it("asks nothing for no entries: it is the base tree, as the Rust", async () => {
+    const { seen, send } = answering(201, JSON.stringify({ sha: SHA }));
+    expect(await Remote.remote("o/r", send).createTree(T, [])).toBe(T);
+    expect(seen).toEqual([]);
+  });
+
+  it("halves its entries when GitHub times out on them, each half on the tree before, and fails on any other refusal", async () => {
+    const sent: Array<{ base: string; n: number }> = [];
+    let made = 0;
+    const send = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { base_tree: string; tree: Array<unknown> };
+      sent.push({ base: body.base_tree, n: body.tree.length });
+      if (body.tree.length > 1)
+        return new Response(JSON.stringify({ message: "timed out" }), { status: 422 });
+      made += 1;
+      return new Response(JSON.stringify({ sha: String(made).repeat(40) }), { status: 201 });
+    }) as unknown as typeof fetch;
+    const entries = ["a", "b", "c"].map(
+      (path) => ({ path, mode: "100644", type: "blob", sha: SHA }) as const,
+    );
+    expect(await Remote.remote("o/r", send).createTree(T, entries)).toBe("3".repeat(40));
+    expect(sent).toEqual([
+      { base: T, n: 3 },
+      { base: T, n: 1 },
+      { base: "1".repeat(40), n: 2 },
+      { base: "1".repeat(40), n: 1 },
+      { base: "2".repeat(40), n: 1 },
+    ]);
+    const one = answering(422, JSON.stringify({ message: "timed out" }));
+    await expect(Remote.remote("o/r", one.send).createTree(T, entries.slice(0, 1))).rejects.toThrow(
+      ": 422",
+    );
+    const other = answering(422, JSON.stringify({ message: "Invalid tree info" }));
+    await expect(Remote.remote("o/r", other.send).createTree(T, entries)).rejects.toThrow(": 422");
+    expect(other.seen).toHaveLength(1);
+  });
+
+  it("reads GitHub's answer within its bound", async () => {
+    const { send } = answering(201, JSON.stringify({ sha: SHA, tree: "x".repeat(200) }));
+    const entries = [{ path: "a", mode: "100644", type: "blob", sha: SHA } as const];
+    await expect(
+      Remote.remote("o/r", send, undefined, { treeAnswerMax: 100 }).createTree(T, entries),
+    ).rejects.toThrow("an answer past 100 bytes");
+    expect(Remote.TREE_ANSWER_MAX).toBe(32 * 1024 * 1024);
+  });
+});
+
+describe("a commit's answer", () => {
+  it("is a mismatch unless its parents are those asked for, one by one", async () => {
+    const answer = (parents: ReadonlyArray<string>) =>
+      JSON.stringify({ sha: SHA, tree: { sha: T }, parents: parents.map((p) => ({ sha: p })) });
+    // A parent that is two ids joined passes a check of the lists joined: never this one.
+    for (const parents of [[`${P},${T}`], [T, P], [P, T, P], [P]]) {
+      const { send } = answering(201, answer(parents));
+      await expect(Remote.remote("o/r", send).createCommit("m", T, [P, T])).rejects.toThrow(
+        Remote.Mismatch,
+      );
+    }
+    const { send } = answering(201, answer([P, T]));
+    expect(await Remote.remote("o/r", send).createCommit("m", T, [P, T])).toBe(SHA);
+  });
+});

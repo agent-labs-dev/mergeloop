@@ -35,20 +35,26 @@ const HEADER = 200;
 /** A blob GitHub made under another id than the one it has here. */
 export { Mismatch };
 
+/** The blobs `changes` name, each once: none of a submodule (a commit's id) or a deleted path. */
+export const blobsOf = (changes: Iterable<Trees.Change>): Array<string> => {
+  const out = new Set<string>();
+  for (const c of changes) if (c.oid !== null && c.to !== GITLINK) out.add(c.oid);
+  return [...out];
+};
+
 /**
- * The blobs `changes` name that GitHub may lack: none of a submodule or a deleted path, and none
- * the PR's commits, `head` past `base`, already hold. In the order `changes` names them, each once.
+ * Of `blobs`, those GitHub may lack: none the PR's commits, `head` past `base`, already hold. In
+ * the order `blobs` names them, each once.
  * Fails past `knownMax` objects of the PR's, naming the bound.
  */
 export const missing = async (
   repo: Git.Repo,
-  changes: Iterable<Trees.Change>,
+  blobs: Iterable<string>,
   base: string,
   head: string,
   knownMax: number = KNOWN_MAX,
 ): Promise<Array<string>> => {
-  const wanted = new Set<string>();
-  for (const c of changes) if (c.oid !== null && c.to !== GITLINK) wanted.add(c.oid);
+  const wanted = new Set(blobs);
   if (wanted.size === 0) return [];
   const known = new Set<string>();
   await Git.stream(
@@ -88,6 +94,33 @@ const headers = async (
   return out;
 };
 
+/**
+ * The blobs `changes` name that only `tip` holds, of none of `known`: what a merge made itself (the
+ * files both sides changed, and a resolution), as the Rust's `create_merge` picks them. Fails
+ * past `knownMax` objects, naming the bound.
+ */
+export const made = async (
+  repo: Git.Repo,
+  blobs: Iterable<string>,
+  tip: string,
+  known: ReadonlyArray<string>,
+  knownMax: number = KNOWN_MAX,
+): Promise<Array<string>> => {
+  const wanted = new Set(blobs);
+  if (wanted.size === 0) return [];
+  const found = new Set<string>();
+  await Git.stream(
+    repo,
+    ["rev-list", "--objects", "--no-object-names", tip, "--not", ...known],
+    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
+    (e) => {
+      const oid = e.toString("latin1");
+      if (wanted.has(oid)) found.add(oid);
+    },
+  );
+  return [...wanted].filter((oid) => found.has(oid));
+};
+
 export interface Bounds {
   readonly uploads: number;
   readonly bytes: number;
@@ -101,7 +134,7 @@ export interface Bounds {
  */
 export const upload = async (
   repo: Git.Repo,
-  remote: Remote,
+  remote: Pick<Remote, "createBlob">,
   oids: ReadonlyArray<string>,
   bounds: Bounds = { uploads: UPLOADS, bytes: UPLOAD_BYTES },
 ): Promise<void> => {

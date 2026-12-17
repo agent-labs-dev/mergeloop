@@ -353,9 +353,52 @@ describe("a refusal, further", () => {
         // once, reads the PR again and ejects it.
         yield* run.tryTick();
         expect(run.merged()).toEqual([]);
-        // Changed: the refusal ends the lane's tick; the next tick reads it and ejects the unit.
-        yield* run.tryTick();
         expect(run.commentsOn(1).filter((c) => c.startsWith(REVIEW))).toHaveLength(1);
+      }),
+    );
+  });
+
+  // A merge the tick resumes, its method refused and asked again, the PR made a draft before that
+  // second ask: its screening refuses it, the tick leaves the unit as it is and ends there. Until
+  // the next tick reads the repo again, nothing acts on the tick's older read: the gate is not
+  // asked again, and no job starts.
+  it.effect("aResumedMergesMethodRetryFindingADraftEndsItsTick", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    let asks = 0;
+    run.review = {
+      hold: () =>
+        Effect.sync(() => {
+          asks += 1;
+          return Option.none();
+        }),
+    };
+    // From the draft to the next tick's read: the gate's asks, and the jobs started.
+    let window: { asks: number; starts: number } | undefined;
+    let closed = false;
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        if (window !== undefined && !closed) {
+          if (name === "configFile") {
+            closed = true;
+            window = { ...window, asks: asks - window.asks };
+          } else if (name === "sandbox.start") window = { ...window, starts: window.starts + 1 };
+        }
+        // The first ask is refused for its method, and the PR made a draft before the second.
+        if (name === "merge" && window === undefined) {
+          run.gh.state.repoMergeMethods = Option.some(["squash"]);
+          run.gh.state.pr(1).isDraft = true;
+          window = { asks, starts: 0 };
+        }
+      });
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* mergingAt(1, "pr-1-v0");
+        yield* run.tryTick();
+        yield* run.tryTick();
+        expect(closed, "a tick read the repo after the draft").toBe(true);
+        expect(window).toEqual({ asks: 0, starts: 0 });
+        expect(run.merged()).toEqual([]);
       }),
     );
   });

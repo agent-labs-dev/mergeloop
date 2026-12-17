@@ -3,7 +3,7 @@
 // nothing of a PR the step refused. Every ordered pair of decisions for one PR in one step commits
 // what the second alone commits, beside another PR's decision, which stands.
 import { describe, expect, it } from "@effect/vitest";
-import type { PrNumber } from "@mergeloop/core";
+import { Lane, type PrNumber } from "@mergeloop/core";
 import { Pending } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -282,4 +282,51 @@ describe("what a step commits of the review gate's decisions for one PR", () => 
       run.layer,
     );
   });
+});
+
+describe("the writes a step skips at its commit", () => {
+  /** A step with the gate's writes `after`, PR `ended` ending as `how`: the writes made. */
+  const commitWith = (
+    after: ReadonlyArray<ReadonlyArray<number>>,
+    ended: number,
+    how: "exit" | "drop",
+  ) => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        const made: Array<string> = [];
+        const p = new Pending("ends", 0);
+        for (const prs of after) {
+          p.gate.afterCommit(
+            prs.map(pr),
+            Effect.sync(() => void made.push(prs.join("+"))),
+          );
+        }
+        if (how === "drop") p.drop([pr(ended)]);
+        else
+          p.exit({
+            trunk: "main",
+            pr: pr(ended),
+            outcome: "ejected",
+            detail: "",
+            head: Option.none(),
+            summary: Lane.emptyPrSummary,
+            reason: Option.none(),
+          });
+        yield* p.commit(Option.none());
+        return made;
+      }),
+      run.layer,
+    );
+  };
+
+  // A PR the step ended, by an exit it records with no drop of its own, is shown GitHub nothing.
+  it.effect("aPrWithAnExitInTheStepGetsNoWriteAfterTheCommit", () =>
+    Effect.map(commitWith([[1], [2]], 1, "exit"), (made) => expect(made).toEqual(["2"])),
+  );
+
+  // A write about two PRs, a stack's, is skipped when the step dropped either of them.
+  it.effect("aWriteOfTwoPrsIsSkippedWhenOneWasDropped", () =>
+    Effect.map(commitWith([[1, 3], [2]], 1, "drop"), (made) => expect(made).toEqual(["2"])),
+  );
 });

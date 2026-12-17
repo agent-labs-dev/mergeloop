@@ -4,11 +4,12 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Hold } from "@mergeloop/core";
 import { GitHubRateLimited } from "@mergeloop/github";
 import { type GateStep, Queue, ReviewUnavailable } from "@mergeloop/queue";
-import type { RepoStore } from "@mergeloop/store";
+import { QueueStore, type RepoStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
 import { Fake, type State } from "./FakeGitHub.ts";
 import { type Env, Run } from "./Run.ts";
 
@@ -401,3 +402,32 @@ export const orderings = (sample: boolean) => {
     }
   });
 };
+
+/** PR 1, with a required check that passes at once: its job reaches its merge off the poll. */
+export const checkedAtOnce = (s: State) => {
+  s.addPr(1);
+  s.required = ["ci"];
+  s.checksOn.set("pr-1-r1", new Map([["ci", "Passed"]]));
+};
+
+/**
+ * Steps the queue one wakeup at a time, moving the clock to the next alarm when nothing is due,
+ * until PR 1's merge has failed before GitHub was asked: its failure is counted.
+ */
+export const untilMergeNotAsked = (run: Run) =>
+  Effect.gen(function* () {
+    const q = yield* Queue;
+    const qs = yield* QueueStore;
+    const failing = Effect.map(qs.failingSince("main", 1 as never), Option.isSome);
+    for (let i = 0; i < 200 && !(yield* failing); i++) {
+      yield* run.results(q);
+      // The failing step's own failure: `laneFailed` committed what it leaves.
+      const stepped = yield* Effect.result(q.step());
+      if (stepped._tag === "Success" && Option.isNone(stepped.success)) {
+        const next = yield* q.nextAlarm;
+        if (Option.isNone(next)) break;
+        yield* TestClock.setTime(next.value);
+      }
+    }
+    expect(yield* failing, "the merge failed before GitHub was asked").toBe(true);
+  });

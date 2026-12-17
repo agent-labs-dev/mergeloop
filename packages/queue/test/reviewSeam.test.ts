@@ -26,12 +26,14 @@ import { type Env, Run } from "./support/Run.ts";
 import {
   against,
   behind,
+  checkedAtOnce,
   gate,
   MIN,
   orderings,
   PATHS,
   starts,
   until,
+  untilMergeNotAsked,
   wake,
 } from "./support/reviewSeam.ts";
 
@@ -861,22 +863,46 @@ describe("what a merge that waited for the review's rows leaves", () => {
     });
 
   // The step that fails a merge before GitHub is asked drops its intent: the lane is left holding
-  // nothing that only that step could clear.
+  // nothing that only that step could clear. One wakeup at a time, its checks passing at once, so
+  // no tick falls due in the same alarm to clear it instead.
   it.effect("dropsTheIntentWithTheStepThatFailed", () => {
-    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const run = Run.new(new Fake(checkedAtOnce));
     const g = gate(run);
     g.knobs.always = 1;
     return against(
       run,
       Effect.gen(function* () {
-        const failing = Effect.map(
-          Effect.flatMap(QueueStore, (q) => q.failingSince("main", 1 as never)),
-          Option.isSome,
-        );
         yield* wake;
-        yield* run.alarms(failing, 500);
+        yield* untilMergeNotAsked(run);
+        expect(g.calls.filter((c) => c === "merge")).toEqual([]);
         const lane = yield* run.savedLane("main");
         expect(Option.flatMap(lane, (l) => l.merging)).toEqual(Option.none());
+      }),
+    );
+  });
+
+  // The merge failed before GitHub was asked; a person merges the PR before the next tick. It is
+  // their merge, not the queue's: it leaves merged outside, and is never said merged by the queue.
+  it.effect("aPersonsMergeAfterAMergeNotAskedIsTheirs", () => {
+    const run = Run.new(new Fake(checkedAtOnce));
+    const g = gate(run);
+    g.knobs.always = 1;
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* untilMergeNotAsked(run);
+        expect(g.calls.filter((c) => c === "merge")).toEqual([]);
+        run.gh.state.pr(1).state = "MERGED";
+        run.gh.state.mergeCommits.set(1 as never, "their-merge");
+        const now = yield* Clock.currentTimeMillis;
+        yield* run.alarms(
+          Effect.map(Clock.currentTimeMillis, (t) => t >= now + 2 * MIN),
+          50,
+        );
+        expect(yield* run.kinds(1)).not.toContain("merged");
+        expect(yield* run.kinds(1)).toContain("merged-outside");
+        expect(run.commentsOn(1).some((c) => c.startsWith("Merged as "))).toBe(false);
       }),
     );
   });
@@ -1020,6 +1046,46 @@ describe("what a merge that waited for the review's rows leaves", () => {
           .filter((e) => e.kind === "left" || e.kind === "dequeued")
           .map((e) => Date.parse(e.at));
         expect(left).toEqual([closedAt]);
+      }),
+    );
+  });
+
+  // A resumed merge the screening refuses, its PR made a draft since the tick's read, which still
+  // shows it ready: the tick leaves the unit as it is and ends there. Until the next tick reads
+  // again, nothing acts on the older read: the gate is not asked of the PR, and no job starts.
+  it.effect("aResumedMergeTheScreeningFindsADraftEndsItsTick", () => {
+    const run = Run.new(new Fake(PATHS.resumed));
+    const g = gate(run);
+    let merges = 0;
+    // From the draft to the next tick's read: the gate's asks, and the jobs started.
+    let window: { asks: number; starts: number } | undefined;
+    let closed = false;
+    const record = run.onCall;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        record?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (name === "merge") merges += 1;
+          if (window !== undefined && !closed) {
+            if (name === "snapshot") {
+              closed = true;
+              window = { ...window, asks: g.asked.length - window.asks };
+            } else if (name === "sandbox.start") window = { ...window, starts: window.starts + 1 };
+          }
+          // The tick's resumed ask reads the PR: a draft since the tick's read.
+          if (name === "pullRequest" && merges === 1 && window === undefined) {
+            window = { asks: g.asked.length, starts: 0 };
+            run.gh.state.pr(1 as never).isDraft = true;
+          }
+        }),
+      );
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* wake;
+        yield* until(run, 10);
+        expect(closed, "a tick read the repo after the draft").toBe(true);
+        expect(window).toEqual({ asks: 0, starts: 0 });
       }),
     );
   });

@@ -2719,7 +2719,11 @@ type Asked =
   | { readonly kind: "screened"; readonly why: string }
   | { readonly kind: "committing"; readonly heads: string };
 
-/** Every ask of a merge: `mayMerge`, then GitHub. */
+/**
+ * Every ask of a merge: `mayMerge`, then GitHub. Every way it ends without GitHub asked, but a wait
+ * for the gate's rows, says nothing of its PRs that the step held for after its commit: refused
+ * by the screening, by a gate (`NotPorted`), failed before the ask (`MergeNotAsked`), or failed.
+ */
 const askMerge = (
   repo: RepoName,
   trunk: string,
@@ -2733,11 +2737,7 @@ const askMerge = (
 ): Effect.Effect<Asked, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const screened = yield* mayMerge(repo, trunk, settings, lane, merge, p);
-    if (screened.kind === "refused") {
-      // Refused: nothing the step held for after its commit is said of its PRs.
-      p.drop(merge.prs);
-      return { kind: "screened", why: screened.why } as const;
-    }
+    if (screened.kind === "refused") return { kind: "screened", why: screened.why } as const;
     // A review decided on rows yet to commit: the merge waits for them, and for what GitHub is
     // shown of them, to the next step, which reads only what is committed. The wait's heads are
     // kept by the wait itself (the caller's), so leaving it, by any way, forgets them. Rows still
@@ -2752,7 +2752,10 @@ const askMerge = (
       return { kind: "committing", heads: screened.heads } as const;
     }
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
-  });
+  }).pipe(
+    Effect.tap((asked) => Effect.sync(() => asked.kind === "screened" && p.drop(merge.prs))),
+    Effect.tapError(() => Effect.sync(() => p.drop(merge.prs))),
+  );
 
 /**
  * A stack with a PR from a fork where none can be: the sync ejects such a stack, or sets it aside
@@ -4441,13 +4444,13 @@ export const laneFailed = (
     const number = run.unit.number;
     // A merge GitHub has pending is seen through by its uuid, never asked for again, until GitHub
     // answers at `MERGE_PENDING_FOR` that it has not landed: then its intent goes, and the job
-    // fails as any other.
+    // fails as any other. A merge the step failed before asking GitHub has its intent go with it.
     const lane = yield* p.loadLane(trunk);
     const merge = Option.getOrUndefined(lane.merging);
     if (
-      run.waiting.kind === "mergeStatus" &&
       merge !== undefined &&
-      error._tag === "MergeTimedOut"
+      (error._tag === "MergeNotAsked" ||
+        (run.waiting.kind === "mergeStatus" && error._tag === "MergeTimedOut"))
     ) {
       p.saveLane(trunk, { ...lane, merging: Option.none() });
     } else if (run.waiting.kind === "mergeStatus" && merge !== undefined) {

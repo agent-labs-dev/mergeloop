@@ -93,7 +93,8 @@ jobs:
           pnpm --filter @mergeloop/server test:dev
           pnpm --filter @mergeloop/sandbox test:runtime
 
-  # The packages with sweeps (a `test:sweeps` script): their names, for `ts-sweeps` to run each.
+  # The packages with sweeps (a `test:sweeps` script), each split into its `sweepShards`: the
+  # matrix of `ts-sweeps`.
   sweeps-packages:
     if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
     runs-on: ubuntu-24.04
@@ -108,17 +109,19 @@ jobs:
   # Each package's sweeps (`test/sweeps`, `pnpm test:sweeps`): the queue's crash-safety scenarios
   # and its fork search, the proxy's generated matrices and its heap measured in child processes. A
   # job of its own for each package, beside `ts`, so no package's sweeps wait on another's or share
-  # its time limit; it runs whenever `ts` does. Each check is named `ts-sweeps (<package>)`.
+  # its time limit; it runs whenever `ts` does. A package with `sweepShards` in its package.json
+  # splits its sweep files over that many jobs. Each check is named `ts-sweeps (<package>)`, or
+  # `ts-sweeps (<package> <shard>/<shards>)`.
   ts-sweeps:
     needs: sweeps-packages
     if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
-    name: ts-sweeps (${{ matrix.package }})
+    name: ts-sweeps (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        package: ${{ fromJSON(needs.sweeps-packages.outputs.packages) }}
+        include: ${{ fromJSON(needs.sweeps-packages.outputs.packages) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -127,7 +130,7 @@ jobs:
       - run: |
           corepack enable
           pnpm install --frozen-lockfile
-          pnpm --filter "${{ matrix.package }}" test:sweeps
+          pnpm --filter "${{ matrix.package }}" test:sweeps --shard=${{ matrix.shard }}/${{ matrix.shards }}
 
   # A verdict belongs to one head, and a required check to one head's sha, so a push that changes
   # nothing the suite reads would run it again for the same answer. A queued PR's head moves without

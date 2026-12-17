@@ -2,18 +2,28 @@
 // that answer as the deploy's `ASSETS` binding does, with the dashboard's own `index.html`: a
 // person opening the Worker's URL, or a client route of it, gets the page, the server's own
 // address filled in. The Rust's `ui::serve` tests by name, and where this differs on purpose.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { RoutesApi } from "@mergeloop/api/routes";
 import { Limiter } from "@mergeloop/handlers";
 import { Batch, migrate, primaryServices } from "@mergeloop/workspace";
 import * as Http from "alchemy/Http";
 import * as HttpRouter from "effect/http/HttpRouter";
+import type * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { afterEach, describe, expect, it } from "vitest";
 import { ApiLive } from "../src/Http.ts";
 import { webhookServices } from "../src/Mount.ts";
-import { type AssetFetcher, NOT_BUILT, PLACEHOLDER, Site } from "../src/Page.ts";
+import {
+  type AssetFetcher,
+  NOT_BUILT,
+  PLACEHOLDER,
+  SECTIONS,
+  SERVER_PREFIXES,
+  Site,
+} from "../src/Page.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
 import { handlerServices } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
@@ -28,13 +38,32 @@ afterEach(async () => {
   await Promise.all(disposers.splice(0).map((dispose) => dispose()));
 });
 
-/** The assets as the binding answers: `index.html` at `/`, and nothing else here. */
-const assets = (asked: Array<string>): AssetFetcher => ({
+/** A built file of the dashboard, as Vite writes one under `assets/`, and one of `ui/public`. */
+const BUNDLE = "/assets/index-abc123.js";
+const PICTURE = "/changelog/you-tab/needs-you.png";
+
+/**
+ * The assets as the deploy binds them (`htmlHandling: "none"`): a path's own file, with its ETag
+ * and a 304 to a request that names it, else 404. Never `index.html` for `/`.
+ */
+const assets = (asked: Array<string>, methods: Array<string> = []): AssetFetcher => ({
   fetch: async (request) => {
-    asked.push(new URL(request.url).pathname);
-    return new URL(request.url).pathname === "/"
-      ? new Response(INDEX, { headers: { "content-type": "text/html" } })
-      : new Response("", { status: 404 });
+    const path = new URL(request.url).pathname;
+    asked.push(path);
+    methods.push(request.method);
+    const files: Record<string, readonly [string, string]> = {
+      "/index.html": [INDEX, "text/html"],
+      [BUNDLE]: ["console.log(1)", "text/javascript"],
+      [PICTURE]: ["png", "image/png"],
+    };
+    const file = files[path];
+    if (file === undefined) return new Response("", { status: 404 });
+    const etag = `"${path.length}"`;
+    if (request.headers.get("if-none-match") === etag)
+      return new Response(null, { status: 304, headers: { etag } });
+    return new Response(request.method === "HEAD" ? null : file[0], {
+      headers: { "content-type": file[1], etag },
+    });
   },
 });
 
@@ -66,7 +95,8 @@ const serve = (fetcher: AssetFetcher | undefined) => {
     ),
   );
   disposers.push(dispose);
-  return (path: string, method = "GET") => handler(new Request(`${URL_}${path}`, { method }));
+  return (path: string, method = "GET", headers: Record<string, string> = {}) =>
+    handler(new Request(`${URL_}${path}`, { method, headers }));
 };
 
 describe("the Worker's URL, and a client route of it", () => {
@@ -81,7 +111,16 @@ describe("the Worker's URL, and a client route of it", () => {
       expect(body).toContain(`<link rel="canonical" href="${URL_}/" />`);
       expect(body).not.toContain(PLACEHOLDER);
     }
-    expect(new Set(asked)).toEqual(new Set(["/"]));
+    // Each path asked of the assets as itself first; the page, as its own file.
+    expect(asked).toEqual([
+      "/index.html",
+      "/acme/queue",
+      "/index.html",
+      "/acme/pull/7",
+      "/index.html",
+      "/acme",
+      "/index.html",
+    ]);
     // HEAD as GET.
     expect((await at("/acme/queue", "HEAD")).status).toBe(200);
   });
@@ -137,9 +176,89 @@ describe("the Worker's URL, and a client route of it", () => {
     expect((await at("/api/health")).status).toBe(200);
   });
 
+  it("serves a file of the dashboard at its own path, as the assets answer it", async () => {
+    const asked: Array<string> = [];
+    const at = serve(assets(asked));
+    for (const [path, type] of [
+      [BUNDLE, "text/javascript"],
+      [PICTURE, "image/png"],
+    ] as const) {
+      const res = await at(path);
+      expect([path, res.status, res.headers.get("content-type")]).toEqual([path, 200, type]);
+      const etag = res.headers.get("etag") ?? "";
+      expect((await at(path, "GET", { "if-none-match": etag })).status, path).toBe(304);
+    }
+    // HEAD asked of the assets as HEAD.
+    const methods: Array<string> = [];
+    const head = await serve(assets([], methods))(BUNDLE, "HEAD");
+    expect([head.status, methods]).toEqual([200, ["HEAD"]]);
+    // A file's directory, or the file under another name, is not the file.
+    expect((await at("/changelog/you-tab")).status).toBe(200);
+    expect(await (await at("/assets/index-abc123.JS")).text()).toBe("");
+    // The page's file is never served as it is, placeholders and all.
+    expect(await (await at("/index.html")).text()).not.toContain(PLACEHOLDER);
+    expect(asked.filter((p) => p === "/")).toEqual([]);
+  });
+
+  it("serves no file before the server's own paths, nor by a method that writes", async () => {
+    const asked: Array<string> = [];
+    const at = serve(assets(asked));
+    expect((await at(BUNDLE, "POST")).status).toBe(405);
+    expect((await at("/api/nothing")).status).toBe(404);
+    expect(asked).toEqual([]);
+  });
+
   it("says the dashboard is not built where the deploy has no assets", async () => {
     const res = await serve(undefined)("/");
     expect(res.status).toBe(404);
     expect(await res.text()).toBe(NOT_BUILT);
+  });
+});
+
+describe("the dashboard's files", () => {
+  const root = fileURLToPath(new URL("../../../", import.meta.url));
+  /** Every file the build holds but its page: Vite's bundles, and `ui/public`'s as they are. */
+  const publicFiles = readdirSync(`${root}ui/public`, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => `${e.parentPath.slice(`${root}ui/public`.length)}/${e.name}`);
+  /** Vite's `build.assetsDir`, which `ui/vite.config.ts` leaves as it is. */
+  const bundles = "/assets/";
+  /** Every route, its parameters any one segment. */
+  const routes = Object.values(RoutesApi.groups as unknown as Record<string, HttpApiGroup.Top>)
+    .flatMap((g) => Object.values(g.endpoints))
+    .map((e) => new RegExp(`^${(e as { path: string }).path.replace(/:[^/]+/g, "[^/]+")}$`));
+  /** What the server renders itself, as the Rust's does: its crawl files and the changelog. */
+  const rendered = [
+    "/robots.txt",
+    "/sitemap.xml",
+    "/llms.txt",
+    "/changelog",
+    ...readdirSync(`${root}content/changelog`)
+      .filter((f) => f.endsWith(".md") && f !== "README.md")
+      .map((f) => `/changelog/${f.slice(11, -3)}`),
+  ];
+  const serverOwn = (path: string) => {
+    const first = path.split("/")[1] ?? "";
+    return SERVER_PREFIXES.includes(first) || SECTIONS.includes(first);
+  };
+
+  it("take no route's path, nor one the server renders, nor its prefixes", () => {
+    expect(publicFiles.length).toBeGreaterThan(10);
+    expect(routes.length).toBeGreaterThan(20);
+    for (const path of [...publicFiles, `${bundles}index-abc123.js`]) {
+      expect(serverOwn(path), path).toBe(false);
+      expect(rendered.includes(path), path).toBe(false);
+      expect(
+        routes.some((r) => r.test(path)),
+        path,
+      ).toBe(false);
+    }
+    // No route, nor a page the server renders, is under Vite's bundles.
+    for (const path of rendered) expect(path.startsWith(bundles), path).toBe(false);
+    expect(serverOwn(bundles)).toBe(false);
+  });
+
+  it("hold no HTML file but the page", () => {
+    expect(publicFiles.filter((p) => p.endsWith(".html"))).toEqual([]);
   });
 });

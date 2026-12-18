@@ -260,8 +260,8 @@ describe("a stack's failed check fixed in the lane, through the adapter and the 
     },
   );
 
-  // The Rust's `recheck` restacked the layers above onto the re-check's commit; the queue's script
-  // did not. Through the run it does, as the Rust's.
+  // The Rust's `recheck` restacked the layers above onto the re-check's commit, as the run does
+  // here, and the queue's script.
   it.effect(
     "a layer the agent gave up on is re-checked, the layer above restacked onto it, and merges",
     () => {

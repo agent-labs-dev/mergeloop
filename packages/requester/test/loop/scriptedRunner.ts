@@ -346,7 +346,7 @@ const through = (run: Run) => {
         return owe(k, at, { _tag: "Output", output: fixed }, null);
       }
       // A layer above a fix or a re-check goes onto it: named as the script's restack names it.
-      // The run restacks above a re-check too, as the Rust's does; the script's re-check did not.
+      // The run restacks above a re-check too, as the Rust's does, and as the script's re-check.
       if (job.task !== "rebase" && !named.variant.beforeFix) {
         if (control.restackFails !== undefined) return failed("failed", control.restackFails);
         const n = stackFixes.get(job.id) ?? script.fixes.length;

@@ -294,7 +294,9 @@ echo '{"type": "result", "result": "Resolved.", "modelUsage": {}}'
         expect(JSON.parse(m.got[2]?.body.toString() ?? "{}").outcome).toEqual({ type: "done" });
       });
     } finally {
-      process.env.TMPDIR = tmp;
+      // Unset again if it was: an assigned undefined would read as the word.
+      if (tmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = tmp;
       // What the job could not remove, removed here.
       spawnSync("chmod", ["-R", "u+w", own]);
       rmSync(own, { recursive: true, force: true });

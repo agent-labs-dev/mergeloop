@@ -52,7 +52,8 @@ export const main = async (
  */
 export const reasonOf = (e: unknown): string => {
   // A URL's user and password, wherever a message carries one, as the runtime's own may.
-  const bare = (text: string) => text.replace(/\/\/[^\s/@]*@/g, "//");
+  // Up to the authority's last "@": a password may hold one.
+  const bare = (text: string) => text.replace(/\/\/[^\s/?#]*@/g, "//");
   if (!(e instanceof Error)) return bare(String(e));
   const cause = e.cause instanceof Error ? e.cause.message : undefined;
   return bare(cause === undefined || cause === "" ? e.message : `${e.message}: ${cause}`);

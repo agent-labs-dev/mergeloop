@@ -35,12 +35,27 @@ describe("a blob's creation", () => {
   });
 
   it("fails on any status but 201, naming it and what GitHub said, cut to printable text", async () => {
-    const { send } = answering(422, `{"message":"no\u0000${"x".repeat(1000)}"}`);
+    const { send } = answering(409, `{"message":"no\u0000${"x".repeat(1000)}"}`);
     const failed = Remote.remote("o/r", send).createBlob(new Uint8Array([1]));
     await expect(failed).rejects.toThrow(Remote.RemoteFailed);
-    await expect(failed).rejects.toThrow(/: 422 \{"message":"no\?x+$/);
+    await expect(failed).rejects.toThrow(/: 409 \{"message":"no\?x+$/);
     const message = await failed.catch((e: Error) => e.message);
     expect(message.length).toBeLessThan(300);
+  });
+
+  it("is refused, saying all GitHub said in printable text, on a 422 that is not its time-out", async () => {
+    const said = `{"message":"Invalid\u0000 ${"x".repeat(1000)}"}`;
+    const { send } = answering(422, said);
+    const failed = Remote.remote("o/r", send).createBlob(new Uint8Array([1]));
+    await expect(failed).rejects.toThrow(Remote.Refused);
+    await expect(failed).rejects.toThrow(
+      `POST /repos/o/r/git/blobs: 422 ${said.replace("\u0000", "?")}`,
+    );
+    // Its time-out on one entry is no lasting refusal.
+    const timed = answering(422, JSON.stringify({ message: "timed out" }));
+    await expect(Remote.remote("o/r", timed.send).createBlob(new Uint8Array([1]))).rejects.toThrow(
+      Remote.RemoteFailed,
+    );
   });
 
   it("refuses an answer past its bound, or one that names no object id", async () => {

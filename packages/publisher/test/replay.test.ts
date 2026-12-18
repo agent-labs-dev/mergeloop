@@ -391,7 +391,7 @@ describe("a rebase's replay, against the Rust's rebase", () => {
     });
   });
 
-  it("ends a PR with nothing left once rebased as the Rust does, never as clean", async () => {
+  it("finds a PR with nothing left once rebased empty, never clean", async () => {
     const cases: ReadonlyArray<
       [
         string,
@@ -406,10 +406,7 @@ describe("a rebase's replay, against the Rust's rebase", () => {
       const { w, onto, head } = history(trunk, pr);
       await inWorld(w, async () => {
         const repo = await w.bare();
-        expect(await replay(repo, rebase(onto, head)), what).toEqual({
-          _tag: "Conflict",
-          why: "the PR has no changes left after the rebase",
-        });
+        expect(await replay(repo, rebase(onto, head)), what).toEqual({ _tag: "Empty" });
       });
     }
   });
@@ -578,11 +575,11 @@ describe("a path the trunk moved", () => {
 });
 
 describe("the rules' edges", () => {
-  it("is not clean for a head at its trunk, nor for onto not an object id", async () => {
+  it("finds a head at its trunk empty, and onto not an object id no replay", async () => {
     const { w, onto } = history([{ "t.txt": "t\n" }], []);
     await inWorld(w, async () => {
       const repo = await w.bare();
-      expect(await replay(repo, rebase(onto, onto))).toMatchObject({ _tag: "Conflict" });
+      expect(await replay(repo, rebase(onto, onto))).toEqual({ _tag: "Empty" });
       expect(await replay(repo, rebase("--all", onto))).toEqual({
         _tag: "Conflict",
         why: "not an object id",

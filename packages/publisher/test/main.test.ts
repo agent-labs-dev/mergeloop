@@ -4,7 +4,6 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -49,32 +48,6 @@ describe("a run", () => {
     );
     expect(said).toContain("the spec's phase");
     expect(posted).toEqual([]);
-  });
-
-  it("answers a preparing spec with a conflict: fetched, the report, then done", async () => {
-    const posted: Array<string> = [];
-    const spec = {
-      phase: "preparing",
-      repo: "o/r",
-      pr: 7,
-      head: "a".repeat(40),
-      onto: "b".repeat(40),
-      upstream: null,
-      update: "rebase",
-      refs: { head: "refs/heads/feature", onto: "refs/heads/main", upstream: null },
-    };
-    const send = (async (url: string, init?: RequestInit) => {
-      if (init?.method === "POST")
-        posted.push(`${url.slice("http://m/jobs/self/".length)} ${init.body}`);
-      return new Response(init?.method === "POST" ? "{}" : JSON.stringify(spec));
-    }) as unknown as typeof fetch;
-    const work = mkdtempSync(join(tmpdir(), "publisher-prep-"));
-    try {
-      expect(await Main.main(["--remote", "http://m/jobs/self", "--work", work], { send })).toBe(0);
-    } finally {
-      rmSync(work, { recursive: true, force: true });
-    }
-    expect(posted).toEqual(["fetched ", 'files/result.json {"_tag":"Conflict"}', "done "]);
   });
 
   it("ends with 2 and its usage without a mailbox, run as the image runs it", async () => {

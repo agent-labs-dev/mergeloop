@@ -4,7 +4,7 @@
 // lack uploaded. As the Rust's `create_commits` and `create_merge`, on synthetic repositories.
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Checks, Create, Git, Remote, Upload } from "../src/index.ts";
+import { Bundle, Checks, Create, Git, Remote, Upload } from "../src/index.ts";
 import { fakeGitHub } from "./fakeGitHub.ts";
 import { plain, scratch } from "./support.ts";
 
@@ -119,6 +119,20 @@ describe("replayed commits", () => {
       ]),
     );
     expect(onGitHub(["log", "-1", "--format=%an", made])).toBe("mergeloop[bot]");
+  });
+
+  it("carry a message that begins with a byte-order mark with it", async () => {
+    const { A2, P, gone, head, onto } = history();
+    const g = build(here);
+    const result = g.commit(
+      g.tree(`100644 blob ${A2}\ta`, `100644 blob ${gone}\tgone`, `100644 blob ${P}\tp`),
+      "\uFEFFadd p",
+      onto,
+    );
+    await Create.commits(repo, Remote.remote("o/r", gh.send), { base: onto, head, result });
+    expect(gh.made.commits.map((c) => c.message)).toEqual([
+      "\uFEFFadd p\n\nCo-authored-by: Test <test@example.com>\n",
+    ]);
   });
 
   it("are refused when none is left after the rebase, as the Rust", async () => {
@@ -376,7 +390,9 @@ describe("a merge's own", () => {
       onto,
     );
     // The merge commit, its tree and the one blob: three objects.
-    await expect(Upload.made(repo, [P], result, [head, onto], 2)).rejects.toThrow("past 2 entries");
+    await expect(Upload.made(repo, [P], result, [head, onto], 2)).rejects.toThrow(
+      new Bundle.Refused("more than 2 objects in the merge"),
+    );
     expect(await Upload.made(repo, [P], result, [head, onto], 3)).toEqual([]);
   });
 });

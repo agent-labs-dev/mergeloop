@@ -4,7 +4,7 @@
 // serves it (`mailboxHttp.ts`).
 //
 // - Preparing: a rebase's replay onto the request's `trunkSha`, fetched from the trunk's branch,
-//   with its update; the Publisher answers it `Conflict` until its pre-attempt is built.
+//   with its update.
 // - Publishing: a fix's result goes onto the PR's head, naming no base; a rebase's goes onto the
 //   request's `trunkSha`, fetched from the trunk's branch.
 // - Push: a fork's branch moved to the head the publishing phase created, leased on the head the

@@ -20,6 +20,10 @@
 // deadline: a wait that would pass it fails at once. Repeating a creation is harmless: a blob or a
 // tree is its content's, and a repeated commit is one no ref points at, whose answer is checked
 // as any.
+//
+// A refusal GitHub will repeat is `Refused`, with what it said: a 422 (its validation failure)
+// that is not its time-out. Any other failure (a network error, a 5xx, a rate limit, past the
+// deadline, any other status) is `RemoteFailed`, which may not happen again.
 import { Buffer } from "node:buffer";
 
 /** GitHub's API, which the gate's intercept answers for. */
@@ -59,6 +63,9 @@ const isRepo = (repo: string) => {
 
 /** A request GitHub did not answer with the object asked for. */
 export class RemoteFailed extends Error {}
+
+/** GitHub refused the request as it would refuse it again: a 422 that is not its time-out. */
+export class Refused extends Error {}
 
 /** GitHub made an object other than the one asked for: never transient. */
 export class Mismatch extends Error {}
@@ -234,6 +241,8 @@ export const remote = (
   /** A creation GitHub must answer 201 with an object's id: its answer. */
   const made = (kind: string, a: { readonly status: number; readonly text: string }) => {
     const what = `POST /repos/${repo}/git/${kind}`;
+    if (a.status === 422 && !timedOut(a.status, a.text))
+      throw new Refused(`${what}: 422 ${a.text.replace(/[^\x20-\x7e]/g, "?").trim()}`);
     if (a.status !== 201) throw new RemoteFailed(`${what}: ${a.status} ${said(a.text)}`);
     let json: unknown;
     try {

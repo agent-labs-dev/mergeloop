@@ -3,8 +3,7 @@
 // it (`timeout … mergeloop-publisher --remote http://job.mergeloop.internal/jobs/self`), in the
 // place of the image's stub, with the stub's contract:
 // - its spec from `GET <remote>/spec`; its phase, preparing, publishing or a fork's push, from it;
-// - preparing, until its pre-attempt is built: `Conflict`, always, which sends the rebase to the
-//   JobBox. Never wrong, only slower: no replay is tried, so none is ever reported clean;
+// - preparing: the PR replayed onto its trunk, and when clean its commits created (`prepare.ts`);
 // - `fetched`, its report as `result.json`, then `done`, each in its phase's order;
 // - on SIGTERM it stops every git it started, each one's process group, and exits at once,
 //   writing nothing more.
@@ -16,6 +15,7 @@ import { mkdtempSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Group } from "@mergeloop/job";
 import { type Mailbox, mailbox } from "./mailbox.ts";
+import { prepare } from "./prepare.ts";
 import { type Fetch, publish } from "./publishing.ts";
 import { type Push, push } from "./push.ts";
 import { type Clock, realClock, remote } from "./remote.ts";
@@ -70,14 +70,14 @@ export const main = async (
       ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
       ...(deps.push === undefined ? {} : { push: deps.push }),
     };
+    const clock = () => deps.clock ?? realClock(Date.now() + PHASE_MS);
     if (spec.phase === "preparing") {
-      await box.fetched();
-      await box.report({ _tag: "Conflict" });
+      const at = remote(spec.repo, deps.send, clock());
+      await box.report(await prepare({ remote: at, work, fetched: box.fetched, ...ports }, spec));
       await box.done();
     } else if (spec.phase === "publishing") {
-      const clock = deps.clock ?? realClock(Date.now() + PHASE_MS);
       await publish(
-        { mailbox: box, remote: remote(spec.repo, deps.send, clock), work, ...ports },
+        { mailbox: box, remote: remote(spec.repo, deps.send, clock()), work, ...ports },
         spec,
       );
     } else await push({ mailbox: box, work, ...ports }, spec);

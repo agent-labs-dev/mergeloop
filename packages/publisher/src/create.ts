@@ -6,7 +6,9 @@
 // - its tree is made from its parent's with its changes applied, and must come out as its own
 //   (an empty commit's is its parent's);
 // - its commit is the App's, signed by GitHub: only its message is carried, with its author added
-//   as a `Co-authored-by:` trailer, on the commit made before it.
+//   as a `Co-authored-by:` trailer, on the commit made before it. Each message and author is read
+//   from the commit, or, for a preparing run's replay, taken from what it carried (`Carried`): its
+//   commits are scaffolds, whose own are the replay's.
 // A merge (`merge`): one commit of the result's tree, made from the head's with the merge's
 // changes, on the head and the base, with the merge's message; only the blobs the merge made are
 // uploaded.
@@ -25,6 +27,7 @@
 import * as Checks from "./checks.ts";
 import * as Git from "./git.ts";
 import { type Entry, MESSAGE_MAX, Mismatch, type Remote } from "./remote.ts";
+import type { Carried } from "./replay.ts";
 import * as Trees from "./trees.ts";
 import * as Upload from "./upload.ts";
 
@@ -34,6 +37,8 @@ export { Mismatch };
 export const COMMITS_MAX = 10_000;
 /** An author's `name <email>`, as git prints it: GitHub's limits are far under this. */
 export const AUTHOR_MAX = 4096;
+/** Why a result with no commit to create is refused: the Rust's words. */
+export const NOTHING_LEFT = "the PR has no changes left after the rebase";
 const GITLINK = "160000";
 const LINE = 65;
 
@@ -43,7 +48,7 @@ export const entryOf = (c: Trees.Change): Entry =>
     ? { path: c.path, mode: "100644", type: "blob", sha: null }
     : { path: c.path, mode: c.to, type: c.to === GITLINK ? "commit" : "blob", sha: c.oid };
 
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 
 /**
@@ -85,10 +90,29 @@ const withTrailer = async (repo: Git.Repo, message: string, trailer: string) => 
   return utf8.decode(out.stdout);
 };
 
-/** The message a replayed commit is created with: its own, its author as a trailer, checked. */
-const replayed = async (repo: Git.Repo, rev: string) => {
-  const author = await logged(repo, rev, "%an <%ae>", AUTHOR_MAX, "an author");
-  const message = await withTrailer(repo, await messageOf(repo, rev), `Co-authored-by: ${author}`);
+/** `rev`'s message and author, as its replay carried them: within the bounds `logged` holds. */
+const carriedOf = (rev: string, c: Carried) => {
+  const author = `${c.author.name} <${c.author.email}>`;
+  if (bytes(author) > AUTHOR_MAX)
+    throw new Checks.Rejected(`the commit ${rev} has an author past ${AUTHOR_MAX} bytes`);
+  if (bytes(c.message) > MESSAGE_MAX)
+    throw new Checks.Rejected(`the commit ${rev} has a message past ${MESSAGE_MAX} bytes`);
+  return { author, message: c.message.trimEnd() };
+};
+
+/**
+ * The message a replayed commit is created with: its own, its author as a trailer, checked. Both
+ * are `carried`'s when given, else read from `rev`.
+ */
+const replayed = async (repo: Git.Repo, rev: string, carried?: Carried) => {
+  const own =
+    carried === undefined
+      ? {
+          author: await logged(repo, rev, "%an <%ae>", AUTHOR_MAX, "an author"),
+          message: await messageOf(repo, rev),
+        }
+      : carriedOf(rev, carried);
+  const message = await withTrailer(repo, own.message, `Co-authored-by: ${own.author}`);
   if (bytes(message) > MESSAGE_MAX)
     throw new Checks.Rejected(
       `the commit ${rev} has a message past ${MESSAGE_MAX} bytes once its author is added`,
@@ -133,12 +157,18 @@ const withObjects = async <A>(repo: Git.Repo, body: (o: Trees.Objects) => Promis
 /**
  * Creates the commits of `base..result` along first parents on GitHub, each on the one made
  * before it and the first on `base`, and returns the last. `head` is the PR's head the job started
- * from: its own objects GitHub has.
+ * from: its own objects GitHub has. `carried`, a replay's, holds each commit's tree, message and
+ * author, in order: one for each commit, each commit's tree its own.
  */
 export const commits = async (
   repo: Git.Repo,
   remote: Remote,
-  p: { readonly base: string; readonly head: string; readonly result: string },
+  p: {
+    readonly base: string;
+    readonly head: string;
+    readonly result: string;
+    readonly carried?: ReadonlyArray<Carried>;
+  },
   commitsMax: number = COMMITS_MAX,
 ): Promise<string> => {
   const list: Array<string> = [];
@@ -152,9 +182,12 @@ export const commits = async (
       throw new Checks.Rejected(`the result has more than ${commitsMax} commits to create`);
     throw e;
   });
-  if (list.length === 0) throw new Checks.Rejected("the PR has no changes left after the rebase");
+  if (list.length === 0) throw new Checks.Rejected(NOTHING_LEFT);
+  if (p.carried !== undefined && p.carried.length !== list.length)
+    throw new Error(`the replay carried ${p.carried.length} commits for ${list.length}`);
+  const carried = (i: number) => p.carried?.[i];
   // Before any request: every message checked, and the blobs every commit names.
-  for (const sha of list) await replayed(repo, sha);
+  for (const [i, sha] of list.entries()) await replayed(repo, sha, carried(i));
   const named = new Set<string>();
   await withObjects(repo, async (objects) => {
     for (const sha of list)
@@ -166,13 +199,16 @@ export const commits = async (
   let parent = p.base;
   let parentTree = await treeOf(repo, p.base);
   await withObjects(repo, async (objects) => {
-    for (const sha of list) {
+    for (const [i, sha] of list.entries()) {
+      const local = await treeOf(repo, sha);
+      const own = carried(i);
+      if (own !== undefined && own.tree !== local)
+        throw new Error(`the replay carried the tree ${own.tree} for ${sha}, of ${local}`);
       const entries = (await changesOf(objects, `${sha}^`, sha)).map(entryOf);
       const tree = await remote.createTree(parentTree, entries);
-      const local = await treeOf(repo, sha);
       if (tree !== local)
         throw new Mismatch(`the tree of ${sha} came out as ${tree} on GitHub, not ${local}`);
-      parent = await remote.createCommit(await replayed(repo, sha), tree, [parent]);
+      parent = await remote.createCommit(await replayed(repo, sha, own), tree, [parent]);
       parentTree = tree;
     }
   });

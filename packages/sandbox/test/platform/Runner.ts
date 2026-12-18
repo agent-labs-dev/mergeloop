@@ -71,6 +71,10 @@ export interface PlatformShape {
   /** A stored part's text, or null. */
   readonly part: (key: M.PartKey) => Effect.Effect<string | null>;
   readonly evict: () => Effect.Effect<void>;
+  /** This instance of the object: a new one after an eviction. */
+  readonly instance: () => Effect.Effect<string>;
+  /** The attempt's budgets as the runner keeps them, or null. */
+  readonly budget: () => Effect.Effect<unknown>;
   readonly alarm: (info?: {
     readonly retryCount: number;
   }) => Effect.Effect<void, never, RuntimeContext>;
@@ -209,6 +213,8 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
       let runCommands: ReadonlyArray<ReadonlyArray<string>> = (yield* config).run;
 
       const runner = yield* JO.activate(state, ports);
+      // Made once for this instance: what tells a new one from the last.
+      const instance = crypto.randomUUID();
       job = runner.job;
       const serve = MH.serve(runner);
 
@@ -270,6 +276,16 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
             if (stored === undefined) return null;
             return yield* Effect.promise(() => new Response(stored.stream).text());
           }),
+        instance: () => Effect.succeed(instance),
+        budget: () =>
+          db(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.map(
+                sql<{ value: string }>`SELECT value FROM runner_one WHERE key = 'budget'`,
+                (rows) => (rows[0] === undefined ? null : JSON.parse(rows[0].value)),
+              ),
+            ),
+          ),
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
         alarm: () => runner.alarm,

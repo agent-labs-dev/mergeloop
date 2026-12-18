@@ -25,6 +25,8 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
   Effect.gen(function* () {
     const runners = yield* PlatformRunner;
     const runnerOf = (name: string) => runners.getByName(name) as unknown as PlatformShape & Calls;
+    /** One sender for each container run, as the platform holds one for its intercept. */
+    const senders = new Map<string, ReturnType<typeof Send.sender>>();
 
     const gate = (raw: Request) =>
       Effect.gen(function* () {
@@ -33,35 +35,47 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
         const p = Gate.decodeProps(props);
         const caller = p === undefined ? undefined : MH.callerOf(p.nonce);
         if (p === undefined || caller === undefined) return new Response(null, { status: 404 });
-        const runner = runnerOf(p.key);
+        // Looked up on each call: a stub made in one request is no use in another.
+        const runner = () => runnerOf(p.key);
         const headers = [...raw.headers.entries()].filter(
           ([k]) => !k.startsWith("x-mergeloop-") && k !== "host",
         );
-        const send = Send.sender({
-          grant: (decision, external) =>
-            Effect.runPromise(runner.grant(caller, decision, external)) as never,
-          budgets: {
-            responseBytes: (bytes) => Effect.runPromise(runner.responseBytes(caller, bytes)),
-            denied: (denial) => Effect.runPromise(runner.denied(caller, denial)),
-          },
-          fetch: async (to, init) => {
-            if (!INTERNAL.includes(new URL(to).hostname))
-              return new Response("no upstream on the local platform", { status: 502 });
-            // The sender names the body's declared length apart from its headers, as the platform
-            // frames what it sends: the upstream is told it as the body's length.
-            const headers: Array<readonly [string, string]> = [
-              ...init.headers.filter(([k]) => k !== "content-length"),
-              ...(init.length === null ? [] : [["content-length", String(init.length)] as const]),
-            ];
-            const a = await Effect.runPromise(
-              runner.mailbox(props, init.method, to, headers, init.body),
-            );
-            return new Response(a.body, {
-              status: a.status,
-              headers: a.headers.map(([k, v]) => [k, v]),
-            });
-          },
-        });
+        const run = `${p.key}/${p.nonce}`;
+        const send =
+          senders.get(run) ??
+          Send.sender({
+            grant: (decision, external) =>
+              Effect.runPromise(runner().grant(caller, decision, external)) as never,
+            budgets: {
+              responseBytes: (bytes) => Effect.runPromise(runner().responseBytes(caller, bytes)),
+              denied: (denial) => Effect.runPromise(runner().denied(caller, denial)),
+            },
+            fetch: async (to, init) => {
+              if (!INTERNAL.includes(new URL(to).hostname))
+                return new Response("no upstream on the local platform", { status: 502 });
+              // The sender names the body's declared length apart from its headers, as the platform
+              // frames what it sends: the upstream is told it as the body's length.
+              const headers: Array<readonly [string, string]> = [
+                ...init.headers.filter(([k]) => k !== "content-length"),
+                ...(init.length === null ? [] : [["content-length", String(init.length)] as const]),
+              ];
+              const a = await Effect.runPromise(
+                runner().mailbox(
+                  // The run's props, for the host this request is to: one sender serves them all.
+                  { ...(props as object), host: new URL(to).hostname },
+                  init.method,
+                  to,
+                  headers,
+                  init.body,
+                ),
+              );
+              return new Response(a.body, {
+                status: a.status,
+                headers: a.headers.map(([k, v]) => [k, v]),
+              });
+            },
+          });
+        senders.set(run, send);
         return yield* Effect.promise(() =>
           send(
             props,

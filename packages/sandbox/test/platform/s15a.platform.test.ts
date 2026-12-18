@@ -75,16 +75,26 @@ const post = <A>(path: string, body: unknown) =>
   });
 
 /** A probe the stub runs inside its box, and reports: a request to `url`, its status or failed. */
-const probe = (url: string) => [
+const probe = (url: string, method = "GET") => [
   "node",
   "-e",
-  `fetch(${JSON.stringify(url)},{signal:AbortSignal.timeout(8000)}).then(r=>console.log(r.status),()=>{console.log("failed");process.exit(3)})`,
+  `fetch(${JSON.stringify(url)},{method:${JSON.stringify(method)},signal:AbortSignal.timeout(8000)}).then(r=>console.log(r.status),()=>{console.log("failed");process.exit(3)})`,
 ];
+
+/** The denials the runner recorded for the job, as `host reason` each. */
+const deniedOf = (name: string) =>
+  Effect.map(
+    post<{ denials: number; denied: Array<[string, unknown]> } | null>(
+      `/runner/${name}/budget`,
+      [],
+    ),
+    (b) => ({ count: b?.denials ?? 0, kinds: (b?.denied ?? []).map(([key]) => key) }),
+  );
 
 /** Starts `request` on its runner, configured first, and waits until the job has been delivered. */
 const run = (
   request: J.Request,
-  during?: (name: string) => Effect.Effect<void, never, HttpClient.HttpClient>,
+  during?: (name: string) => Effect.Effect<void, unknown, HttpClient.HttpClient>,
 ) =>
   Effect.gen(function* () {
     yield* setUp;
@@ -93,15 +103,16 @@ const run = (
       {
         control: platform.control,
         run: [
+          // Its spec again: the gate lets it through, and the mailbox serves it once.
           probe("http://job.mergeloop.internal/jobs/self/spec"),
-          probe(`http://host.docker.internal:${platform.routerPort}/`),
-          probe("http://198.51.100.7/"),
-          probe("http://example.com/"),
+          // A query its rows do not allow, and the other role's route: each refused by the gate.
+          probe("http://job.mergeloop.internal/jobs/self/spec?x=1"),
+          probe("http://job.mergeloop.internal/jobs/self/fetched", "POST"),
         ],
       },
     ]);
     yield* post("/start", request);
-    if (during !== undefined) yield* during(name);
+    if (during !== undefined) yield* Effect.orDie(during(name));
     let status: { state: R.State } | undefined;
     for (let i = 0; i < 150; i++) {
       status = yield* post<{ state: R.State } | null>(`/runner/${name}/status`, []).pipe(
@@ -139,13 +150,12 @@ test(
     const report = JSON.parse(r.report ?? "{}") as {
       ran: Array<{ status: number | null; out: string }>;
     };
-    const [mailbox, router, outside, dns] = report.ran;
-    // The mailbox is reached, through the relay: its spec was served already.
-    expect(mailbox).toMatchObject({ status: 0, out: "410" });
-    // Nothing else: not the router behind the relay, not an address out, not a name out.
-    expect(router).toMatchObject({ status: 3, out: "failed" });
-    expect(outside).toMatchObject({ status: 3, out: "failed" });
-    expect(dns).toMatchObject({ status: 3, out: "failed" });
+    // The mailbox reached through the gate (its spec served already), and the two the gate's rows
+    // refuse, refused there, each recorded as the runner records a denial.
+    expect(report.ran.map((x) => x.out)).toEqual(["410", "403", "403"]);
+    const denied = yield* deniedOf(r.name);
+    expect(denied.count).toBe(2);
+    expect(denied.kinds.every((k) => k.startsWith("job.mergeloop.internal"))).toBe(true);
   }),
   { timeout: 300_000 },
 );
@@ -160,7 +170,10 @@ test(
         // The box has reported and asks done: the object is evicted under it, then done goes on.
         for (let i = 0; i < 300 && !platform.holds("/jobs/self/done"); i++) yield* sleep(500);
         expect(platform.holds("/jobs/self/done")).toBe(true);
+        const before = yield* post<string>(`/runner/${name}/instance`, []);
         yield* Effect.exit(post(`/runner/${name}/evict`, []));
+        // Another instance of the object answers now: the eviction happened.
+        expect(yield* post<string>(`/runner/${name}/instance`, [])).not.toBe(before);
         platform.release("/jobs/self/done");
       }),
     );
@@ -168,6 +181,38 @@ test(
     expect(r.log.filter((l) => l === "start jobbox 1/1")).toHaveLength(1);
     expect(r.log.at(-1)).toBe("deliver 1 output");
     expect(platform.exists(r.name, 1, 1)).toBe(false);
+  }),
+  { timeout: 300_000 },
+);
+
+test(
+  "an external request whose window has closed is refused by the gate, given no token, and recorded",
+  Effect.gen(function* () {
+    const request = requestOf("review", { requesterId: "refused-outside" });
+    platform.hold("/jobs/self/done");
+    try {
+      yield* run(request, (name) =>
+        Effect.gen(function* () {
+          // The box has used the mailbox (its read window closed) and waits on done: still live.
+          for (let i = 0; i < 300 && !platform.holds("/jobs/self/done"); i++) yield* sleep(500);
+          const props = platform.propsOf(name, 1, 1) as Record<string, unknown>;
+          // As the router hands on a request for GitHub, were the platform to deliver one.
+          const res = yield* HttpClient.get(`${workerUrl}/gate`, {
+            headers: {
+              "x-mergeloop-props": JSON.stringify({ ...props, host: "github.com" }),
+              "x-mergeloop-url": "https://github.com/o/r.git/info/refs?service=git-upload-pack",
+            },
+          });
+          expect(res.status).toBe(403);
+          expect(yield* res.text).toContain("window");
+          const denied = yield* deniedOf(name);
+          expect(denied.kinds.some((k) => k.startsWith("github.com"))).toBe(true);
+          platform.release("/jobs/self/done");
+        }),
+      );
+    } finally {
+      platform.release("/jobs/self/done");
+    }
   }),
   { timeout: 300_000 },
 );

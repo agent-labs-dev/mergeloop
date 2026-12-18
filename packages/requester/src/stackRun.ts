@@ -183,7 +183,7 @@ type FixJob = Extract<SandboxJob, { readonly task: "fix" }>;
 /** How a rebase of the whole stack before a fix of its bottom is asked, as one PR's. */
 const BEFORE_FIX = { beforeFix: true, merge: false };
 
-/** Whether the run's fix is yet to publish: its layer is asked as a fix, not a rebase. */
+/** Whether the run's fix is yet to create its commit: its layer is asked as a fix, not a rebase. */
 const fixing = (r: StackRecord) => r.task.kind === "fix" && r.fixed === null;
 
 export const make = (deps: StackDeps) => {
@@ -315,7 +315,7 @@ export const make = (deps: StackDeps) => {
               yield* write(id, r, published(r, sha, restackRef(id, layer.number)));
               continue;
             }
-            // A fix, asked of its layer before the layers above go onto what it publishes.
+            // A fix, asked of its layer before the layers above go onto what it creates.
             if (fixing(r) && at !== undefined && job.task === "fix") {
               const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "fix");
               const onPlan = yield* deps.onPlan(provider);
@@ -514,8 +514,8 @@ export const make = (deps: StackDeps) => {
             yield* settle(id, spec);
             return yield* dropped(d, "not the layer its stack waits on");
           }
-          // The fix published on its layer's branch: the layers above go onto it. Failed, the run
-          // ends with its delivery, as one PR's fix.
+          // The fix created its commit, held at its layer's ref: the layers above go onto it.
+          // Failed, the run ends with its delivery, as one PR's fix.
           if (d.request.task === "fix") {
             yield* write(
               id,

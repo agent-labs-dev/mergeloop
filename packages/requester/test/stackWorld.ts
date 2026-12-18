@@ -377,6 +377,7 @@ export const world = (o: Options = {}) => {
     records,
     jobs,
     ended,
+    made,
     titles,
     noKey: () => {
       keyed = false;

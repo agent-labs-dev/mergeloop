@@ -10,13 +10,14 @@
 // sit on it, which the next rebase of the stack refuses. Here nothing moves until every layer is
 // ready, and an ending short of that moves nothing, the fix's work included.
 import { describe, expect, it } from "@effect/vitest";
+import { Trailers } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import { requesterIdOf } from "../src/request.ts";
 import { GAVE_UP, RETITLED } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
 import { C2, C3, H1, H2, H3, ID, METERED, out, rid, stack, world } from "./stackWorld.ts";
-import { failure, TRUNK_SHA } from "./support.ts";
+import { failure, settings, TRUNK_SHA } from "./support.ts";
 
 type World = ReturnType<typeof world>;
 const sha = (c: string) => c.repeat(40);
@@ -74,10 +75,17 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         baseSha: H1,
         ontoRef: ref(1),
         agent: true,
+        // The fix only adds to the head: the layer above may merge it in, where the repo allows.
+        update: "either",
       });
       yield* w.deliver(2, out(C2));
-      // Two above the fix: from the head the branch below still holds.
-      expect(w.runner.request(rid(3))).toMatchObject({ trunkSha: C2, upstream: H2, baseSha: H2 });
+      // Two above the fix: from the head the branch below still holds; over a replay, no merge.
+      expect(w.runner.request(rid(3))).toMatchObject({
+        trunkSha: C2,
+        upstream: H2,
+        baseSha: H2,
+        update: "rebase",
+      });
       yield* w.deliver(3, out(C3));
       // Every branch at once: the fixed one by its fix, unforced; the replays forced.
       expect(w.updates).toEqual([
@@ -96,6 +104,59 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         [3, "rebase"],
       ]);
     }),
+  );
+
+  it.effect("in a repository that only rebases, the layer above a fix replays onto it", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      yield* begin(w, { ...fixOf(0), mergeMethods: ["rebase"] } as SandboxJob);
+      yield* w.deliver(1, out(F1));
+      expect(w.runner.request(rid(2))).toMatchObject({ trunkSha: F1, update: "rebase" });
+    }),
+  );
+
+  it.effect("a fix on a ChatGPT login is asked so, the plan read as the fix starts", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      const job = { ...fixOf(0), settings: settings({ provider: "openai", model: "gpt-x" }) };
+      w.onPlan(true);
+      yield* begin(w, job as SandboxJob);
+      expect(w.runner.request(rid(1))?.settings).toMatchObject({
+        provider: "openai",
+        onPlan: true,
+      });
+    }),
+  );
+
+  it.effect("a fix's delivery of an attempt before the runner's latest is not the fix", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      yield* begin(w, fixOf(0));
+      const d = w.runner.delivery(rid(1), out(F1), null, null);
+      expect(yield* w.run.delivered({ ...d, attempt: d.attempt - 1 })).toBe("ack");
+      expect([w.records.get(ID)?.fixed, w.records.get(ID)?.inFlight?.layer]).toEqual([null, 1]);
+    }),
+  );
+
+  it.effect(
+    "a refused update after the fix, no branch moved by anyone: the error, nothing moved, no ref",
+    () =>
+      Effect.gen(function* () {
+        const w = world(ON_TRUNK);
+        yield* begin(w, fixOf(0));
+        yield* w.deliver(1, out(F1));
+        yield* w.deliver(2, out(C2));
+        w.faults.push("refused");
+        yield* w.deliver(3, out(C3));
+        expect(told(w)).toEqual([
+          {
+            kind: "error",
+            reason: "publishing failed: update refs: refused",
+            agentUnavailable: null,
+          },
+        ]);
+        expect([w.updates, branches(w), w.restacks()]).toEqual([[], [H1, H2, H3], []]);
+      }),
   );
 
   it.effect("a fix of the top layer is moved by the same one update, unforced, and is Fixed", () =>
@@ -217,6 +278,12 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         ]);
       // Decided at once: its first record is its ending, written in one step.
       expect(own.log.filter((l) => l.startsWith("write"))[0]).toBe("write v1");
+      // Nor is the trunk read: gone, it stops nothing.
+      const noTrunk = world();
+      noTrunk.refs.set("refs/heads/pr-2", sha("7"));
+      noTrunk.refs.delete("refs/heads/main");
+      yield* begin(noTrunk, fixOf(1));
+      expect(told(noTrunk)).toEqual([{ kind: "HeadMoved" }]);
     }),
   );
 
@@ -365,6 +432,12 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
       yield* begin(w, recheckOf(1));
       const r = recheckOn(H2);
       expect([branches(w), w.refs.get(ref(2))]).toEqual([[H1, H2, H3], r]);
+      // Of the head's own tree, on the head alone, with the re-check's message.
+      expect(w.made.get(r)).toEqual({
+        parents: [H2],
+        tree: `tree of ${H2}`,
+        message: Trailers.RECHECK_MESSAGE,
+      });
       expect(w.runner.request(rid(3))).toMatchObject({
         trunkSha: r,
         upstream: H2,

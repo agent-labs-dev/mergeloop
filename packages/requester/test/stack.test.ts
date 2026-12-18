@@ -10,18 +10,20 @@ import {
   FIRST,
   fixRequest,
   fromRequesterId,
+  LAYER_KEY_MAX,
   layerRowAttempt,
   REQUESTER_TAG,
   requesterIdOf,
 } from "../src/request.ts";
 import {
   advance,
+  jobHash,
   layerRebaseRequest,
   mayMergeAt,
   nextLayer,
-  restackBranch,
+  restackRef,
   startAt,
-  withOntoBranch,
+  withOntoRef,
 } from "../src/stack.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { fixJob, PLACE, rebaseJob, TRUNK_SHA, takenTag } from "./support.ts";
@@ -42,6 +44,8 @@ const layer = (n: number, head: string) => ({
 const LAYERS = [layer(1, H1), layer(2, H2), layer(3, H3)];
 
 /** A stack of #1, #2 and #3, its queue job a rebase that resolves conflicts or leaves them. */
+/** The stack's queue job's id, as `rebaseJob` makes it. */
+const STACK_ID = "R/main/1/1/0";
 const stack = (conflicts: "resolve" | "leave" = "resolve"): SandboxJob => ({
   ...rebaseJob({ conflicts }),
   stacked: true,
@@ -73,10 +77,12 @@ const asked = (came: ReadonlyArray<"kept" | "replayed" | "merged">, mayMerge = t
     false,
   );
 
-// The join of `ontoBranch` (`withOntoBranch`): the runner's request names no such field yet. Once
-// its type has it, this does not compile until the join passes it on and this line says so.
-type OntoJoined = "ontoBranch" extends keyof Front.Asked ? "passed on" : "not yet";
-const ONTO_JOINED: OntoJoined = "not yet";
+// The join of `ontoRef` (`withOntoRef`): the runner's rebase request names the field, and the join
+// passes it on.
+type OntoJoined = "ontoRef" extends keyof Extract<Front.Asked, { readonly task: "rebase" }>
+  ? "passed on"
+  : "not yet";
+const ONTO_JOINED: OntoJoined = "passed on";
 
 describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of each layer", () => {
   it("the bottom layer goes onto the trunk, its own commits all that is not on it", () => {
@@ -106,23 +112,22 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       base: "pr-1",
       upstream: H1,
     });
-    expect(atOf(["replayed"]).ontoBranch).toBe("mergeloop/restack-1");
-    // The runner takes a layer only with its restack ref (`ontoRef`), which the join does not
-    // pass on yet.
-    expect(takenTag(r)).toBe("Invalid");
+    expect(atOf(["replayed"]).ontoRef).toBe(restackRef(STACK_ID, 1));
+    expect(takenTag(r)).toBe("Request");
   });
 
   it("a layer over one already up to date goes onto it as it is, on its own branch", () => {
     expect(asked(["kept"])).toMatchObject({ trunkSha: H1, base: "pr-1", upstream: H1 });
-    expect(atOf(["kept"]).ontoBranch).toBe("pr-1");
+    // A ref at the unmoved layer's own head too: the runner fetches each ref once and pins it.
+    expect(atOf(["kept"]).ontoRef).toBe(restackRef(STACK_ID, 1));
     expect(asked(["kept", "replayed"])).toMatchObject({
       prNumber: 3,
       trunkSha: R2,
       base: "pr-2",
       upstream: H2,
     });
-    expect(atOf(["kept", "replayed"]).ontoBranch).toBe(restackBranch(2));
-    expect(atOf([]).ontoBranch).toBeNull();
+    expect(atOf(["kept", "replayed"]).ontoRef).toBe(restackRef(STACK_ID, 2));
+    expect(atOf([]).ontoRef).toBeNull();
   });
 
   // `getting_ready.rs`: its request's part. The layer below was replayed, so the one above it
@@ -173,7 +178,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
 
   it.effect("goes without a tag, and the queue's front binds its own", () =>
     Effect.gen(function* () {
-      const r = { ...asked(["replayed"]), ontoRef: "refs/mergeloop/restack/0123abcd/1" };
+      const r = asked(["replayed"]);
       expect(r).not.toHaveProperty("requesterTag");
       const fake = new FakeRunner();
       expect(yield* fake.port.start(r)).toMatchObject({ _tag: "Accepted" });
@@ -181,16 +186,30 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
         requesterTag: REQUESTER_TAG,
         base: "pr-1",
         upstream: H1,
+        ontoRef: restackRef(STACK_ID, 1),
         publishMode: "createOnly",
       });
     }),
   );
 
-  it("names the branch it goes onto in one place, which the runner's request does not take yet", () => {
-    expect(ONTO_JOINED).toBe("not yet");
-    // The runner decodes its own field, `ontoRef`, a restack ref: a layer without one is refused.
-    expect(takenTag(asked(["replayed"]))).toBe("Invalid");
-    expect(withOntoBranch(restackBranch(1), asked(["replayed"]))).toEqual(asked(["replayed"]));
+  it("names the ref it goes onto in one place, which the runner takes", () => {
+    expect(ONTO_JOINED).toBe("passed on");
+    expect(asked(["replayed"])).toMatchObject({ ontoRef: restackRef(STACK_ID, 1) });
+    expect(asked([])).toMatchObject({ ontoRef: null });
+    // Without it, the runner refuses a layer above the bottom.
+    expect(takenTag(withOntoRef(null, asked(["replayed"])))).toBe("Invalid");
+    expect(takenTag(asked(["replayed"]))).toBe("Request");
+  });
+
+  // Unlike the Rust, on purpose: its restack branch, `mergeloop/restack-<pr>`, was a branch name a
+  // repository could have, the same for every run of the stack.
+  it("names a restack ref outside the branches, its own for each run of the stack", () => {
+    const ref = restackRef(STACK_ID, 1);
+    expect(ref).toBe(`refs/mergeloop/restack/${jobHash(STACK_ID)}/1`);
+    expect(ref.startsWith("refs/heads/")).toBe(false);
+    expect(jobHash(STACK_ID)).toMatch(/^[0-9a-f]{16}$/);
+    expect(restackRef("R/main/1/2/0", 1)).not.toBe(ref);
+    expect(jobHash(STACK_ID)).toBe(jobHash(STACK_ID));
   });
 
   it("refuses a stack with a PR from a fork, which the queue ejects before it asks", () => {
@@ -287,5 +306,11 @@ describe("a stack layer's spend key", () => {
         for (const attempt of [1, 2, 3])
           keys.add(layerRowAttempt(pr, { beforeFix: false, merge }, attempt));
     expect(keys.size).toBe(5 * 2 * 3);
+  });
+
+  it("is refused past the range where it is exact", () => {
+    expect(layerRowAttempt(LAYER_KEY_MAX, FIRST, 1)).toBeLessThanOrEqual(Number.MAX_SAFE_INTEGER);
+    expect(() => layerRowAttempt(LAYER_KEY_MAX + 1, FIRST, 1)).toThrow("past its exact range");
+    expect(() => layerRowAttempt(LAYER_KEY_MAX, FIRST, 2)).toThrow("past its exact range");
   });
 });

@@ -405,6 +405,28 @@ describe("writes", () => {
     }),
   );
 
+  it.effect(
+    "a branch's delete: gone only on a 404 or a 422 that says so; a ruleset's 422 fails",
+    () =>
+      Effect.gen(function* () {
+        for (const [status, message] of [
+          [404, ""],
+          [422, "Reference does not exist"],
+        ] as const) {
+          const t = withGitHub([[status, "", JSON.stringify({ message })]], (g) =>
+            g.deleteBranch(repo(), "feature"),
+          );
+          yield* t.effect;
+        }
+        for (const message of ["Repository rule violations found", ""]) {
+          const t = withGitHub([[422, "", JSON.stringify({ message })]], (g) =>
+            g.deleteBranch(repo(), "feature"),
+          );
+          expect((yield* Effect.flip(t.effect))._tag, message).toBe("GitHubFailed");
+        }
+      }),
+  );
+
   // Not in the Rust suite: the statuses each write reads as a value.
   it.effect("aWritesStatusesAreItsValues", () =>
     Effect.gen(function* () {

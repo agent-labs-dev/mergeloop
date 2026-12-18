@@ -5,9 +5,13 @@
 // Layer `i` goes onto the trunk's head, or onto layer `i - 1` as the rebase left it: rebased, or as
 // it was where it was already up to date. Its own commits start at the layer below as it was on
 // GitHub (`upstream`), on the layer below's own branch (`base`), which stays where it was until
-// every layer moves together. What it goes onto sits on `ontoBranch`: the layer below's own branch
-// where it was already up to date, or, for one a job moved, the branch the requester made at the
-// commit that job created (`restackBranch`). A layer may merge its base in only while the repo's merge method allows it
+// every layer moves together. What it goes onto sits at `ontoRef`, the ref the requester makes at
+// the layer below as the rebase left it (`restackRef`): the commit its job created, or its own head
+// where it was already up to date. The runner fetches each ref once and pins it, so every layer
+// above the bottom has one. That ref is outside `refs/heads`, so no branch of the
+// repository can have its name and no workflow runs on it, and it names its queue job, so two runs
+// of a stack never share one. Unlike the Rust, which made a branch, `mergeloop/restack-<pr>`, the
+// same for every run, with no check of whose it was. A layer may merge its base in only while the repo's merge method allows it
 // and no layer below was replayed: a merge would keep the commits that replay replaced.
 //
 // Each layer's job only creates its commits (`createOnly`): the layers' branches move together,
@@ -17,8 +21,20 @@ import type { LayerSpec, SandboxJob } from "@mergeloop/queue";
 import type { Front } from "@mergeloop/sandbox";
 import { asked, type Place, requesterIdOf, settingsOf, type Variant } from "./request.ts";
 
-/** The branch a rebased stack layer waits on, until the layers' branches move: the Rust's. */
-export const restackBranch = (pr: number): string => `mergeloop/restack-${pr}`;
+/**
+ * A short, stable name of queue job `id`: FNV-1a, 64 bits, as 16 hex digits. Its id holds the
+ * trunk's name, which a ref's path may not, and is longer than a ref need be.
+ */
+export const jobHash = (id: string): string => {
+  let h = 0xcbf29ce484222325n;
+  for (const b of new TextEncoder().encode(id))
+    h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return h.toString(16).padStart(16, "0");
+};
+
+/** The ref a rebased stack layer `pr` of queue job `id` waits at, until the layers move: ours. */
+export const restackRef = (id: string, pr: number): string =>
+  `refs/mergeloop/restack/${jobHash(id)}/${pr}`;
 
 /**
  * How far a stack's rebase got, the Rust's `RebaseProgress`: each layer's head once it is up to
@@ -63,8 +79,8 @@ export interface LayerAt {
   readonly onto: string;
   /** The layer below's: its own branch, and its head as it was there. None at the bottom. */
   readonly below: { readonly branch: string; readonly upstream: string } | null;
-  /** The branch that holds `onto`: none at the bottom, which goes onto the trunk. */
-  readonly ontoBranch: string | null;
+  /** The full ref that holds `onto`: none at the bottom, which goes onto the trunk. */
+  readonly ontoRef: string | null;
 }
 
 /**
@@ -84,15 +100,14 @@ export const nextLayer = (
   if (pr === undefined) return undefined;
   const head = heads[index] as string;
   const lower = job.layers[index - 1];
-  if (lower === undefined)
-    return { index, pr, head, onto: trunkSha, below: null, ontoBranch: null };
+  if (lower === undefined) return { index, pr, head, onto: trunkSha, below: null, ontoRef: null };
   return {
     index,
     pr,
     head,
     onto: p.rebased[index - 1] as string,
     below: { branch: lower.headRefName, upstream: heads[index - 1] as string },
-    ontoBranch: p.moved.includes(index - 1) ? restackBranch(lower.number) : lower.headRefName,
+    ontoRef: restackRef(job.id, lower.number),
   };
 };
 
@@ -111,7 +126,7 @@ export const layerRebaseRequest = (
 ): Front.Asked => {
   if (job.layers.some((l) => l.isCrossRepository)) throw new Error("a stack with a fork's PR");
   const resolve = variant.beforeFix || job.task !== "rebase" || job.conflicts === "resolve";
-  return withOntoBranch(at.ontoBranch, {
+  return withOntoRef(at.ontoRef, {
     ...asked(place, job, requesterIdOf(job.id, variant, at.pr.number), at.pr.number),
     publishMode: "createOnly",
     task: "rebase",
@@ -120,17 +135,12 @@ export const layerRebaseRequest = (
     trunkSha: at.onto,
     base: at.below?.branch ?? null,
     upstream: at.below?.upstream ?? null,
-    // The join gives a layer above the bottom its restack ref; until it does, that one is refused.
     ontoRef: null,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", false, onPlan),
   });
 };
 
-/**
- * Where a layer's `ontoBranch` joins its request: the one place. The runner's request does not
- * name it yet, and until it does, a layer above the bottom is refused there; once its type has the
- * field, a test fails until this passes it on.
- */
-export const withOntoBranch = (_ontoBranch: string | null, request: Front.Asked): Front.Asked =>
-  request;
+/** Where a layer's `ontoRef` joins its request: the one place. None at the bottom. */
+export const withOntoRef = (ontoRef: string | null, request: Front.Asked): Front.Asked =>
+  request.task === "rebase" ? { ...request, ontoRef } : request;

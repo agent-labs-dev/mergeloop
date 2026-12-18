@@ -100,6 +100,8 @@ export class State {
   mergeMethods: Option.Option<Array<string>> = Option.none();
   /** The checks that pass without running. */
   skipped: Array<string> = [];
+  /** The checks skipped on one commit, in place of `skipped`. */
+  readonly skippedOn = new Map<string, Array<string>>();
   commitMessages = new Map<PrNumber, Array<string>>();
   fixesUsed = new Map<PrNumber, number>();
   /** The merge methods the repo's settings allow, if they narrow them. */
@@ -1061,7 +1063,7 @@ export class Fake {
           }
           return Checks.Checks.make({
             byName: s.checksOf(sha),
-            skipped: s.skipped,
+            skipped: s.skippedOn.get(sha) ?? s.skipped,
             workflowsRunning: Option.none(),
             reruns: s.reruns(sha),
           });

@@ -44,6 +44,8 @@ export class Scripted {
   recheckPasses = false;
   /** CI skips the recheck's commit, which changes nothing. */
   recheckSkipped = false;
+  /** CI reports the recheck's commit's `ci` as skipped: passed, though it never ran. */
+  recheckReportsSkipped = false;
   /** These PRs conflict with the trunk, which GitHub has yet to say. */
   conflictsOn: Array<number> = [];
   /** A PR rebased once sits on the trunk: a later rebase leaves it as it is. */
@@ -199,16 +201,28 @@ export class Scripted {
 
   recheck(job: SandboxJob, layer: number, head: string): JobResult {
     const s = this.gh.state;
-    const top = `${head}-c`;
+    const commit = `${head}-c`;
     const pr = job.layers[layer];
     if (pr === undefined) throw new Error(`no layer ${layer}`);
-    s.push(pr.number, top);
-    if (this.recheckPasses) s.checksOn.set(top, new Map([["ci", "Passed"]]));
-    else if (this.recheckSkipped) s.checksOn.set(top, new Map());
+    s.push(pr.number, commit);
+    if (this.recheckPasses) s.checksOn.set(commit, new Map([["ci", "Passed"]]));
+    else if (this.recheckSkipped) s.checksOn.set(commit, new Map());
+    else if (this.recheckReportsSkipped) {
+      s.checksOn.set(commit, new Map([["ci", "Passed"]]));
+      s.skippedOn.set(commit, ["ci"]);
+    }
+    // The layers above go onto the re-check's commit, as onto a fix.
+    let top = commit;
+    for (const above of job.layers.slice(layer + 1)) {
+      top = `${s.head(above.number)}-s`;
+      s.push(above.number, top);
+    }
     return event({ kind: "Fixed", head: top });
   }
 
   fix(job: SandboxJob, layer: number, head: string): JobResult {
+    // As the adapter: a PR behind its trunk is brought up to it first, its checks run again.
+    if (!job.stacked && this.gh.state.behind.includes(head)) return this.rebase(job, "resolve");
     const failures = job.task === "fix" ? job.failures : [];
     this.fixes.push(failures.map((f) => f.name));
     const n = this.fixes.length;

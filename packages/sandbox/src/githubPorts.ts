@@ -6,12 +6,16 @@
 //
 // Every token is minted in one request (`scoped`), and taken only if GitHub says it granted what
 // was asked: that repository alone, the permission as asked, and nothing else but `metadata: read`,
-// with an expiry that parses. Any other grant is revoked, best effort, and nothing is known.
+// with an expiry of GitHub's form. Any other grant is revoked, best effort, and nothing is known.
+// The mint, that check, a refusal's revoke and arming the call's own revoke are one stretch no
+// interrupt splits, so a token that reached the ports is revoked whatever ends the call. A revoke's
+// failure, of any kind, changes no answer: the token expires within the hour.
 //
 // What each answers, and why:
 // - `readPr`: GitHub's REST record of the PR (`GET /repositories/{id}/pulls/{n}`), with a
 //   `pull_requests: read` token, each field the runner reads as GitHub documents it. A failed
-//   call, or an answer without them, is `Unknown`.
+//   call, or an answer without them, is `Unknown`. A head branch the runner cannot take is read
+//   as it is: the job's `derive` refuses it by name.
 // - `branchSha`: a branch's commit (`GET /repositories/{id}/git/ref/heads/…`), with a
 //   `contents: read` token, only where the answer is that ref and a commit. A ref that is no branch
 //   the runner's check takes is `Unknown`, with no call made. A fork's `refs/pull/<n>/head` is not
@@ -91,7 +95,7 @@ export const prOf = (u: unknown): J.Pr | undefined => {
     (pr.headRepoId === null
       ? pr.headFullName === null
       : isId(pr.headRepoId) && isRepoName(pr.headFullName)) &&
-    J.isBranch(pr.headRef) &&
+    isText(pr.headRef) &&
     typeof pr.maintainerCanModify === "boolean" &&
     isText(pr.title) &&
     isText(pr.body)
@@ -147,51 +151,61 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
   const http = Layer.succeed(HttpClient.HttpClient, deps.http);
   const revoke = (token: Token) => Effect.provide(revokeToken(token), http);
 
+  /** A revoke, best effort: no failure of it, nor a defect, reaches the call. */
+  const revokeQuietly = (token: Token) => Effect.catchCause(revoke(token), () => Effect.void);
+
   /**
    * A token of `a`'s repository alone with `permissions` alone, in one request. `DidNot` where
    * GitHub refused it before minting; `Unknown` where one may have been minted and is not taken.
+   * Uninterruptible: a token minted is taken or revoked before it ends.
    */
   const scoped = (a: About, permissions: Permissions) =>
-    Effect.gen(function* () {
-      const minted = yield* Effect.result(
-        deps.app.mint(a.installationId, { repository_ids: [a.repoId], permissions }),
-      );
-      if (minted._tag === "Failure") {
-        const e = minted.failure;
-        return e._tag === "GitHubNotFound" || e._tag === "GitHubRateLimited"
-          ? JR.DidNot()
-          : JR.Unknown;
-      }
-      const m = minted.success;
-      const expiresAt = Date.parse(m.expiresAt);
-      if (!asAsked(m.granted, a.repoId, permissions) || !Number.isFinite(expiresAt)) {
-        yield* Effect.ignore(revoke(m.token));
-        return JR.Unknown;
-      }
-      const taken: Taken = { token: m.token, expiresAt };
-      return JR.Did(taken);
-    });
+    Effect.uninterruptible(
+      Effect.gen(function* () {
+        const minted = yield* Effect.result(
+          deps.app.mint(a.installationId, { repository_ids: [a.repoId], permissions }),
+        );
+        if (minted._tag === "Failure") {
+          const e = minted.failure;
+          return e._tag === "GitHubNotFound" || e._tag === "GitHubRateLimited"
+            ? JR.DidNot()
+            : JR.Unknown;
+        }
+        const m = minted.success;
+        const expiresAt = m.expiresAtMs;
+        if (!asAsked(m.granted, a.repoId, permissions) || expiresAt === undefined) {
+          yield* revokeQuietly(m.token);
+          return JR.Unknown;
+        }
+        const taken: Taken = { token: m.token, expiresAt };
+        return JR.Did(taken);
+      }),
+    );
 
-  /** `use` made with a token of `permissions` for its call alone, revoked as it ends. */
+  /**
+   * `use` made with a token of `permissions` minted for this call alone, revoked as the call ends
+   * however it ends: answered, failed, a defect, or interrupted. The mint is the acquire, so no
+   * interrupt lands between it and the revoke being armed.
+   */
   const withToken = <A>(
     a: About,
     permissions: Permissions,
     use: Effect.Effect<JR.Answer<A, never>, unknown, Api | GitData>,
   ): Effect.Effect<JR.Answer<A, never>> =>
     Effect.catch(
-      Effect.flatMap(scoped(a, permissions), (got) =>
-        got._tag !== "Did"
-          ? Effect.succeed(JR.Unknown)
-          : Effect.ensuring(
-              Effect.provide(
+      Effect.acquireUseRelease(
+        scoped(a, permissions),
+        (got) =>
+          got._tag !== "Did"
+            ? Effect.succeed(JR.Unknown)
+            : Effect.provide(
                 use,
                 Layer.mergeAll(Api.layer, GitData.layer).pipe(
                   Layer.provide(Tokens.layerFixed(a.installationId, got.value.token)),
                   Layer.provide(http),
                 ),
               ),
-              Effect.ignore(revoke(got.value.token)),
-            ),
+        (got) => (got._tag === "Did" ? revokeQuietly(got.value.token) : Effect.void),
       ),
       () => Effect.succeed(JR.Unknown),
     );

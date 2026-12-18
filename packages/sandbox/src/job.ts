@@ -564,6 +564,9 @@ export const derive = (
     return { _tag: "Refused", reason: "no base: asked before requests named one" };
   if (pr.number !== req.prNumber) return { _tag: "Refused", reason: "number" };
   if (pr.baseRepoId !== req.repoId) return { _tag: "Refused", reason: "repo" };
+  // A head branch named as git takes no branch, as one outside printable ASCII: no job could fetch
+  // or push it. Refused for good, by name: asked again, it is refused again.
+  if (!isBranch(pr.headRef)) return { _tag: "Refused", reason: "head branch" };
   // An answer is about the head that was reviewed: the PR may have moved on since, and that head
   // is fetched as it was.
   if (req.task !== "answer" && pr.headSha !== req.expectedHead)

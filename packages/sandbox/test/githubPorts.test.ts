@@ -1,22 +1,32 @@
 // The runner's GitHub and credential ports over the GitHub App, against a fake GitHub: each call
 // made with a token of the job's installation for its repository by id alone, with only the
 // permission it needs, taken only as GitHub says it granted it and revoked once the call ends;
-// what each answers; and that a failure is never read as a refusal where GitHub may have acted.
+// what each answers; that a failure is never read as a refusal where GitHub may have acted; and
+// that no interrupt, defect or failed revoke leaves a token the ports took unrevoked.
+import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import type { App, Granted, Scope } from "@mergeloop/github";
-import { GitHubFailed, GitHubNotFound, GitHubRateLimited } from "@mergeloop/github";
+import {
+  App as AppService,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
+import * as References from "effect/References";
 import { TestClock } from "effect/testing";
 import * as GP from "../src/githubPorts.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
 import type * as R from "../src/runner.ts";
-import { PR, requestOf } from "../src/testing.ts";
+import { harness, PR, requestOf, settle } from "../src/testing.ts";
 
 const NEW = "c".repeat(40);
 const INTENT = { ref: "refs/heads/feat", expectedOld: "", newSha: NEW };
@@ -25,31 +35,42 @@ const REPO = 42;
 
 type Answer = readonly [number, unknown];
 
-/** A fake GitHub: each request recorded, each answered by `answer`; a revoke, 204 by default. */
-const fakeGitHub = (answer: (method: string, path: string) => Answer | undefined) => {
+type Answering = (method: string, path: string, body: string) => Answer | undefined;
+
+/**
+ * A fake GitHub: each request recorded, each answered by `answer`; a revoke, 204 by default. A
+ * request `gate` names waits on what it gives before it is answered.
+ */
+const fakeGitHub = (
+  answer: Answering,
+  gate: (method: string, path: string) => Effect.Effect<void> | undefined = () => undefined,
+) => {
   const calls: Array<{ method: string; path: string; body: string; token: string }> = [];
   const http = HttpClient.make((request, url) =>
-    Effect.sync(() => {
-      const body =
-        request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
-      const auth = request.headers.authorization ?? "";
-      calls.push({
-        method: request.method,
-        path: url.pathname,
-        body,
-        token: auth.replace(/^(Bearer|token) /, ""),
-      });
-      const [status, json] =
-        answer(request.method, url.pathname) ??
-        (request.method === "DELETE" ? [204, null] : [404, { message: "Not Found" }]);
-      return HttpClientResponse.fromWeb(
-        request,
-        new Response(json === null ? null : JSON.stringify(json), {
-          status,
-          headers: { "content-type": "application/json" },
-        }),
-      );
-    }),
+    Effect.andThen(
+      gate(request.method, url.pathname) ?? Effect.void,
+      Effect.sync(() => {
+        const body =
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+        const auth = request.headers.authorization ?? "";
+        calls.push({
+          method: request.method,
+          path: url.pathname,
+          body,
+          token: auth.replace(/^(Bearer|token) /, ""),
+        });
+        const [status, json] =
+          answer(request.method, url.pathname, body) ??
+          (request.method === "DELETE" ? [204, null] : [404, { message: "Not Found" }]);
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(json === null ? null : JSON.stringify(json), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    ),
   );
   return { http, calls };
 };
@@ -57,7 +78,9 @@ const fakeGitHub = (answer: (method: string, path: string) => Answer | undefined
 /** What the fake App's mint answers for `scope`: by default, all of it granted as asked. */
 type Minting = (
   scope: Scope,
-) => Effect.Effect<{ expiresAt?: string; granted?: Partial<Granted> }, unknown>;
+) => Effect.Effect<{ expiresAtMs?: number | null; granted?: Partial<Granted> }, unknown>;
+
+const EXPIRES = "2026-12-18T12:00:00Z";
 
 const asAsked = (scope: Scope): Granted => ({
   repositorySelection: "selected",
@@ -82,7 +105,8 @@ const fakeApp = (minting: Minting) => {
       const n = mints.length;
       return Effect.map(minting(scope), (m) => ({
         token: Redacted.make(`fake-scoped-token-${n}`),
-        expiresAt: m.expiresAt ?? "2026-12-18T12:00:00Z",
+        expiresAt: EXPIRES,
+        expiresAtMs: m.expiresAtMs === null ? undefined : (m.expiresAtMs ?? Date.parse(EXPIRES)),
         granted: { ...asAsked(scope), ...m.granted },
       }));
     },
@@ -110,12 +134,13 @@ const REST_PR = {
 };
 
 const portsOf = (
-  answer: (method: string, path: string) => Answer | undefined,
+  answer: Answering,
   /** The job the object holds; `null`, none. */
   job: R.Job | null = jobOf(),
   minting: Minting = () => Effect.succeed({}),
+  gate?: Parameters<typeof fakeGitHub>[1],
 ) => {
-  const gh = fakeGitHub(answer);
+  const gh = fakeGitHub(answer, gate);
   const a = fakeApp(minting);
   return {
     ...GP.make({ app: a.app, http: gh.http, job: Effect.succeed(job ?? undefined) }),
@@ -178,9 +203,7 @@ describe("the runner's GitHub", () => {
           [200, noBody],
           [200, { ...REST_PR, body: 5 }],
           [200, head({ sha: "abc" })],
-          [200, head({ ref: "" })],
-          [200, head({ ref: "../x" })],
-          [200, head({ ref: "a b" })],
+          [200, head({ ref: 5 })],
           [200, head({ repo: { id: 0, full_name: "o/r" } })],
           [200, head({ repo: { id: REPO, full_name: null } })],
           [200, head({ repo: { id: null, full_name: "o/r" } })],
@@ -322,6 +345,7 @@ describe("the runner's GitHub", () => {
         { repositorySelection: "all" },
         { repositorySelection: undefined },
         { repositoryIds: [REPO, REPO + 1] },
+        { repositoryIds: [REPO, REPO] },
         { repositoryIds: [REPO + 1] },
         { repositoryIds: [] },
         { repositoryIds: undefined },
@@ -373,7 +397,7 @@ describe("the runner's credentials", () => {
     Effect.gen(function* () {
       const p = portsOf(() => undefined);
       expect(yield* p.credentials.mint("read")).toEqual(
-        JR.Did({ token: "fake-scoped-token-1", expiresAt: Date.parse("2026-12-18T12:00:00Z") }),
+        JR.Did({ token: "fake-scoped-token-1", expiresAt: Date.parse(EXPIRES) }),
       );
       expect((yield* p.credentials.mint("write"))._tag).toBe("Did");
       expect(p.mints).toEqual([scope({ contents: "read" }), scope({ contents: "write" })]);
@@ -388,9 +412,8 @@ describe("the runner's credentials", () => {
         { granted: { permissions: { contents: "write", pull_requests: "read" } } },
         { granted: { repositorySelection: "all" } },
         { granted: { repositoryIds: [REPO + 1] } },
-        { expiresAt: "" },
-        { expiresAt: "not a time" },
-      ] as ReadonlyArray<{ expiresAt?: string; granted?: Partial<Granted> }>) {
+        { expiresAtMs: null },
+      ] as ReadonlyArray<{ expiresAtMs?: number | null; granted?: Partial<Granted> }>) {
         const p = portsOf(
           () => undefined,
           jobOf(),
@@ -453,44 +476,264 @@ describe("the runner's credentials, as GitHub fails", () => {
   );
 });
 
-describe("the ports' tokens", () => {
-  it.effect("reach no log and no answer but the mint's own", () => {
-    const logs: Array<string> = [];
-    const capture = Logger.make((o) => {
-      logs.push(Logger.formatLogFmt.log(o));
-    });
-    return Effect.gen(function* () {
-      yield* Effect.logInfo("the ports' calls");
-      const answers: Array<unknown> = [];
-      for (const [status, body] of [
-        [200, REST_PR],
-        [422, { message: "fake-scoped-token-1" }],
-        [404, { message: "Not Found" }],
-      ] as const) {
-        for (const minting of [
-          () => Effect.succeed({}),
+describe("a PR whose head branch the runner cannot take", () => {
+  it.effect(
+    "is read as GitHub gives it, and the job refused by name, once, nothing asked again",
+    () =>
+      Effect.gen(function* () {
+        const named = { ...REST_PR, head: { ...REST_PR.head, ref: "feat/café" } };
+        const p = portsOf(() => [200, named]);
+        expect(yield* p.github.readPr(requestOf("rebase"))).toMatchObject({
+          _tag: "Did",
+          value: { headRef: "feat/café" },
+        });
+        for (const ref of ["feat/café", "", "../x", "a b"])
+          expect(J.derive(requestOf("rebase"), { ...PR, headRef: ref }), ref).toEqual({
+            _tag: "Refused",
+            reason: "head branch",
+          });
+        // The runner reads the PR once, starts nothing, and ends the job refused, saying why.
+        const h = harness();
+        let reads = 0;
+        const runner = yield* JR.make(h.storage, h.alarm, {
+          ...h.ports,
+          github: {
+            ...h.ports.github,
+            readPr: () =>
+              Effect.sync(() => {
+                reads++;
+                return JR.Did({ ...PR, headRef: "feat/café" });
+              }),
+          },
+        });
+        expect(yield* runner.start(requestOf("rebase"))).toMatchObject({ _tag: "Accepted" });
+        yield* runner.settled;
+        expect(h.s.job?.phase).toMatchObject({
+          result: { _tag: "Failure", failure: "Refused", reason: "head branch" },
+        });
+        expect([reads, h.started]).toEqual([1, []]);
+      }),
+  );
+});
+
+describe("a token the ports took", () => {
+  const REVOKED = "DELETE /installation/token fake-scoped-token-1";
+
+  it.effect(
+    "is revoked wherever an interrupt lands: in the mint, in a refused grant's revoke, in the call",
+    () =>
+      Effect.gen(function* () {
+        const interrupted = <A>(call: Effect.Effect<A>, open: Deferred.Deferred<void>) =>
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkChild(call);
+            yield* settle;
+            const stopping = yield* Effect.forkChild(Fiber.interrupt(fiber));
+            yield* settle;
+            yield* Deferred.succeed(open, undefined);
+            yield* Fiber.join(stopping);
+          });
+        // The mint under way.
+        const minting = yield* Deferred.make<void>();
+        const inMint = portsOf(
+          () => [200, REST_PR],
+          jobOf(),
+          () => Effect.andThen(Deferred.await(minting), Effect.succeed({})),
+        );
+        yield* interrupted(inMint.github.readPr(requestOf("rebase")), minting);
+        expect(inMint.lines()).toEqual([REVOKED]);
+        // A refused grant's revoke under way.
+        const revoking = yield* Deferred.make<void>();
+        const inRevoke = portsOf(
+          () => [200, REST_PR],
+          jobOf(),
           () => Effect.succeed({ granted: { repositorySelection: "all" } }),
-          () => Effect.succeed({ expiresAt: "no" }),
-        ] as ReadonlyArray<Minting>) {
-          const p = portsOf(() => [status, body], jobOf(), minting);
+          (method) => (method === "DELETE" ? Deferred.await(revoking) : undefined),
+        );
+        yield* interrupted(inRevoke.github.readPr(requestOf("rebase")), revoking);
+        expect(inRevoke.lines()).toEqual([REVOKED]);
+        // The same, for a credential's mint.
+        const revokingMint = yield* Deferred.make<void>();
+        const inMintRevoke = portsOf(
+          () => undefined,
+          jobOf(),
+          () => Effect.succeed({ granted: { repositorySelection: "all" } }),
+          (method) => (method === "DELETE" ? Deferred.await(revokingMint) : undefined),
+        );
+        yield* interrupted(inMintRevoke.credentials.mint("write"), revokingMint);
+        expect(inMintRevoke.lines()).toEqual([REVOKED]);
+        // The call under way.
+        const reading = yield* Deferred.make<void>();
+        const inCall = portsOf(
+          () => [200, REST_PR],
+          jobOf(),
+          undefined,
+          (method) => (method === "GET" ? Deferred.await(reading) : undefined),
+        );
+        yield* interrupted(inCall.github.readPr(requestOf("rebase")), reading);
+        expect(inCall.lines()).toEqual([REVOKED]);
+      }),
+  );
+
+  it.effect(
+    "is revoked when the call dies, and a revoke that fails or dies changes no answer",
+    () =>
+      Effect.gen(function* () {
+        const dying = portsOf(
+          () => [200, REST_PR],
+          jobOf(),
+          undefined,
+          (method) => (method === "GET" ? Effect.die("the client broke") : undefined),
+        );
+        const exit = yield* Effect.exit(dying.github.readPr(requestOf("rebase")));
+        expect(exit._tag).toBe("Failure");
+        expect(dying.lines()).toEqual([REVOKED]);
+        for (const [what, answer, gate] of [
+          ["refused", [422, { message: "no" }], undefined],
+          ["dies", undefined, (m: string) => (m === "DELETE" ? Effect.die("broke") : undefined)],
+        ] as const) {
+          const read = portsOf(
+            (method) => (method === "DELETE" ? answer : [200, REST_PR]),
+            jobOf(),
+            undefined,
+            gate,
+          );
+          expect((yield* read.github.readPr(requestOf("rebase")))._tag, what).toBe("Did");
+          const grant = portsOf(
+            (method) => (method === "DELETE" ? answer : [200, REST_PR]),
+            jobOf(),
+            () => Effect.succeed({ granted: { repositorySelection: "all" } }),
+            gate,
+          );
+          expect(yield* grant.github.readPr(requestOf("rebase")), what).toEqual(JR.Unknown);
+          expect(yield* grant.credentials.mint("read"), what).toEqual(JR.Unknown);
+        }
+      }),
+  );
+
+  it.effect("is its call's alone: each call mints its own", () =>
+    Effect.gen(function* () {
+      const p = portsOf(() => [200, REST_PR]);
+      yield* p.github.readPr(requestOf("rebase"));
+      yield* p.github.readPr(requestOf("rebase"));
+      expect(p.lines()).toEqual([
+        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-1`,
+        "DELETE /installation/token fake-scoped-token-1",
+        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-2`,
+        "DELETE /installation/token fake-scoped-token-2",
+      ]);
+    }),
+  );
+});
+
+describe("the ports' tokens", () => {
+  it.effect(
+    "reach no log at any level, and no answer but the mint's own, through the App itself",
+    () => {
+      const logs: Array<string> = [];
+      const capture = Logger.make((o) => {
+        logs.push(Logger.formatLogFmt.log(o));
+      });
+      const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+      const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+      const secrets = new Set<string>();
+      const answers: Array<unknown> = [];
+      const repo = { id: REPO, node_id: "R_fake" };
+      const ref = { ref: "refs/heads/feat", object: { type: "commit", sha: NEW } };
+      const moved = {
+        data: {
+          updateRefs: { clientMutationId: null },
+          rateLimit: { cost: 1, remaining: 4999, resetAt: EXPIRES },
+        },
+      };
+      /** GitHub as each scenario answers it, the mint aside. */
+      const scenarios: ReadonlyArray<() => Answering> = [
+        () => (_method, path) =>
+          path === `/repositories/${REPO}/pulls/5`
+            ? [200, REST_PR]
+            : path.startsWith(`/repositories/${REPO}/git/ref/`)
+              ? [200, ref]
+              : path === `/repositories/${REPO}`
+                ? [200, repo]
+                : path === "/graphql"
+                  ? [200, moved]
+                  : undefined,
+        // Every answer a refusal that echoes the token it came with.
+        () => (method) =>
+          method === "DELETE" ? undefined : [422, { message: [...secrets].join(" ") }],
+        // A 5xx first, and the request sent again.
+        () => {
+          let first = true;
+          return (method) => {
+            if (method === "DELETE") return undefined;
+            if (first) {
+              first = false;
+              return [502, {}];
+            }
+            return [200, REST_PR];
+          };
+        },
+      ];
+      const work = Effect.gen(function* () {
+        yield* Effect.logTrace("the ports' calls");
+        for (const scenario of scenarios) {
+          const answer = scenario();
+          let n = 0;
+          const gh = fakeGitHub((method, path, body) => {
+            if (method === "POST" && path === `/app/installations/${INSTALLATION}/access_tokens`) {
+              const asked = JSON.parse(body) as Scope;
+              n++;
+              return [
+                201,
+                {
+                  token: `fake-scoped-token-${n}`,
+                  expires_at: EXPIRES,
+                  repository_selection: "selected",
+                  repositories: asked.repository_ids.map((id) => ({ id })),
+                  permissions: { ...asked.permissions, metadata: "read" },
+                },
+              ];
+            }
+            return answer(method, path, body);
+          });
+          for (let i = 1; i <= 8; i++) secrets.add(`fake-scoped-token-${i}`);
+          const app = yield* Effect.provide(
+            AppService.use((a) => Effect.succeed(a)),
+            AppService.layer({ appId: 1, privateKey: Redacted.make(pem) }).pipe(
+              Layer.provide(Layer.succeed(HttpClient.HttpClient, gh.http)),
+            ),
+          );
+          const p = GP.make({ app, http: gh.http, job: Effect.succeed(jobOf()) });
           answers.push(yield* p.github.readPr(requestOf("rebase")));
           answers.push(yield* p.github.branchSha("refs/heads/feat"));
           answers.push(yield* p.github.updateBranch({ ...INTENT, expectedOld: PR.headSha }));
           answers.push(yield* p.credentials.revoke("fake-scoped-token-0"));
           const minted = yield* p.credentials.mint("write");
           if (minted._tag !== "Did") answers.push(minted);
+          for (const c of gh.calls) if (c.token !== "") secrets.add(c.token);
         }
-      }
-      // The fake GitHub echoes a token in one answer's message, as no answer the ports keep.
-      expect(JSON.stringify(answers)).not.toContain("fake-scoped-token");
-    }).pipe(
-      Effect.provide(Logger.layer([capture])),
-      Effect.andThen(
-        Effect.sync(() => {
-          expect(logs.join("\n")).toContain("the ports' calls");
-          expect(logs.join("\n")).not.toContain("fake-scoped-token");
-        }),
-      ),
-    );
-  });
+      });
+      return Effect.gen(function* () {
+        const fiber = yield* Effect.forkChild(work);
+        for (let i = 0; i < 200 && fiber.pollUnsafe() === undefined; i++) {
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+          yield* TestClock.adjust("1 second");
+        }
+        yield* Fiber.join(fiber);
+        const text = logs.join("\n");
+        // Each kind of line a token could ride on was written.
+        expect(text).toContain("the ports' calls");
+        expect(text).toContain("GitHub request failed, retrying");
+        expect(text).toContain("GraphQL cost");
+        expect(answers.some((a) => (a as JR.Answer)._tag === "Did")).toBe(true);
+        for (const secret of secrets) {
+          expect(text, "a log").not.toContain(secret);
+          expect(JSON.stringify(answers), "an answer").not.toContain(secret);
+        }
+      }).pipe(
+        Effect.provideService(References.MinimumLogLevel, "All"),
+        Effect.provide(Logger.layer([capture])),
+      );
+    },
+    60_000,
+  );
 });

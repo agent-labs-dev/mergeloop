@@ -12,6 +12,7 @@
   },
   "devDependencies": {
     "@mergeloop/job": "workspace:*",
+    "@mergeloop/publisher": "workspace:*",
     "@types/node": "^24.19.4",
     "rolldown": "1.3.4",
     "vitest": "^5.1.2"

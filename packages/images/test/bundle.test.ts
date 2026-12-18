@@ -2,12 +2,21 @@
 // it but Node's own modules, the same bytes each time, and the program its image runs. No Docker,
 // so CI runs it with the pins.
 import { spawnSync } from "node:child_process";
-import { chmodSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAst } from "rolldown/parseAst";
 import { describe, expect, it } from "vitest";
-import { bundle } from "../bundle.ts";
+import { bundle, bundleOne } from "../bundle.ts";
 
 const BUNDLER = fileURLToPath(new URL("../bundle.ts", import.meta.url));
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
@@ -97,6 +106,8 @@ describe("the programs the images carry", () => {
   it("are the same bytes whichever directory the build is run from", async () => {
     const files = await bundle();
     const runs = [ROOT, "/"].map((cwd) => {
+      // Gone first: what is read after is what this run built.
+      for (const f of files) rmSync(f, { force: true });
       const r = spawnSync(process.execPath, [BUNDLER], { cwd, encoding: "utf8" });
       expect(r.status, r.stderr).toBe(0);
       return files.map((f) => readFileSync(f));
@@ -118,5 +129,37 @@ describe("the programs the images carry", () => {
     const r = spawnSync(process.execPath, [publisher ?? ""], { encoding: "utf8" });
     expect(r.status).toBe(2);
     expect(r.stderr).toBe("usage: mergeloop-publisher --remote <mailbox> [--work <dir>]\n");
+  }, 120_000);
+
+  it("are never made from an entry with an import that does not resolve, or of anything but Node's own: the build fails, no file left", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "mergeloop-bundle-"));
+    try {
+      const entry = join(dir, "entry.ts");
+      writeFileSync(entry, 'import { x } from "@mergeloop/not-a-package";\nconsole.log(x);\n');
+      const file = join(dir, "program.mjs");
+      // A file from an earlier build is no program of this one's.
+      writeFileSync(file, "an earlier build\n");
+      await expect(bundleOne(entry, file)).rejects.toThrow(
+        "[UNRESOLVED_IMPORT] Could not resolve '@mergeloop/not-a-package'",
+      );
+      expect(existsSync(file)).toBe(false);
+      // One that resolves, to a module of Node's named without `node:`: refused once built.
+      const builtin = join(dir, "builtin.ts");
+      writeFileSync(builtin, 'import fs from "fs";\nconsole.log(fs.existsSync("/"));\n');
+      writeFileSync(file, "an earlier build\n");
+      await expect(bundleOne(builtin, file)).rejects.toThrow(`${file} would import fs`);
+      expect(existsSync(file)).toBe(false);
+      // From the command line too: the build ends non-zero, with no file.
+      const cli = join(dir, "cli.ts");
+      writeFileSync(
+        cli,
+        `import { bundleOne } from ${JSON.stringify(join(ROOT, "packages/images/bundle.ts"))};\nawait bundleOne(${JSON.stringify(entry)}, ${JSON.stringify(file)});\n`,
+      );
+      const r = spawnSync(process.execPath, [cli], { encoding: "utf8" });
+      expect(r.status).not.toBe(0);
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 120_000);
 });

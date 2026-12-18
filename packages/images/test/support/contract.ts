@@ -64,6 +64,8 @@ export interface Contract {
     readonly report?: unknown;
     readonly status?: number;
     readonly says?: string;
+    /** What the entrypoint itself writes to stderr before the program, line by line. */
+    readonly entrypointSays?: ReadonlyArray<string>;
   };
 }
 
@@ -269,7 +271,12 @@ export const describeImage = (c: Contract) => {
           expect(
             JSON.parse(taken.find((t) => t.url.endsWith("/result.json"))?.body ?? "{}"),
           ).toEqual(own.report);
-        if (own.says !== undefined) expect(ran.stderr).toContain(own.says);
+        // What it says, whole: the entrypoint's own lines named, then the program's, and no
+        // other line on either stream.
+        if (own.says !== undefined) {
+          expect(ran.stderr).toBe([...(own.entrypointSays ?? []), own.says, ""].join("\n"));
+          expect(ran.stdout).toBe("");
+        }
       });
     }
 

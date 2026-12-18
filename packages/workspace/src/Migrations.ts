@@ -497,6 +497,11 @@ export const EVENTS_WITHOUT_SPEND_DDL: ReadonlyArray<string> = [
   "ALTER TABLE events DROP COLUMN effort",
 ];
 
+/** A PR's events, newest first, as `History.events` reads one PR's: no scan of the repo's others. */
+export const EVENTS_BY_PR_DDL: ReadonlyArray<string> = [
+  "CREATE INDEX events_by_pr ON events (installation_id, repo_id, pr, seq)",
+];
+
 /** By `<id>_<name>`: each migration's statements, applied in one batch. */
 export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "1_workspace": WORKSPACE_DDL,
@@ -511,6 +516,7 @@ export const migrations: Readonly<Record<string, ReadonlyArray<string>>> = {
   "10_fair_use_keys": FAIR_USE_KEYS_DDL,
   "11_runs": RUNS_DDL,
   "12_events_without_spend": EVENTS_WITHOUT_SPEND_DDL,
+  "13_events_by_pr": EVENTS_BY_PR_DDL,
 };
 
 /**

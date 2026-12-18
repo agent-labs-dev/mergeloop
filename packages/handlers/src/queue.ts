@@ -2,9 +2,9 @@
 // workspace database's projections (`History`). The group's other routes read a repo's queue
 // from its object and GitHub: `lanes` asks the object of each readable repo whose queue runs
 // for its lanes (`QueueLanes`), and shows one that cannot answer as that repo, said why
-// (`unavailable`), among the others; `open_pulls` answers 501 as before; `events` runs the Rust's checks first, then
-// 501, as a repo's events live in its object (the workspace database holds only those that tell
-// of an agent run).
+// (`unavailable`), among the others; `open_pulls` answers 501 as before; `events` reads a
+// repo's events as `PullStatus.events` does: from its object when its queue runs, else from the
+// workspace database's projection.
 //
 // The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
 // repo and the repos the user can read are found by name among the installation's live repos
@@ -397,8 +397,8 @@ export const EVENTS_LIMIT = 200;
 
 /**
  * `events`: `repo_name`, then `caller.repo(id, repo)`, then the repo's events, newest first, of
- * the PR asked or of all (`PullStatus.events`), of the repo GitHub names to the caller by its id. A PR number past what a number
- * holds is no PR's: none.
+ * the PR asked or of all (`PullStatus.events`), of the repo GitHub names to the caller by its
+ * id. A PR number past what a number holds is no PR's: none.
  */
 const events = (
   status: Context.Service.Shape<typeof PullStatus>,

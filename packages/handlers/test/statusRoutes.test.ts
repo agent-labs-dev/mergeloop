@@ -157,6 +157,63 @@ describe("crates/web/src/api.rs pull_status", () => {
       );
     },
   );
+  it.effect("fails, never answers a status without its events, when only the events fail", () => {
+    const a = world([], { eventsDown: [ID] });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, ID, "o/r");
+        const res = yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"));
+        expect([res.status, res.text]).toEqual([500, "internal error"]);
+        // The lanes were read: it is the events that failed the status.
+        expect(a.lanes).toEqual([ID, ID]);
+      }),
+    );
+  });
+
+  it.effect("reads the repo of GitHub once, cold, for a user and for a token", () => {
+    const repoReads: Array<string> = [];
+    const a = world([], {
+      github: (call) => {
+        if (call.path === "/repos/o/r") repoReads.push(call.token);
+        return github(call);
+      },
+    });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, ID, "o/r");
+        const user = yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"));
+        expect([user.status, repoReads.length]).toEqual([200, 1]);
+        repoReads.length = 0;
+        const token = yield* a.fetch(
+          get("/api/w/1/repos/o/r/pulls/4/status", { authorization: "Bearer ghp_y" }),
+        );
+        expect([token.status, repoReads]).toEqual([200, ["ghp_y"]]);
+      }),
+    );
+  });
+
+  it.effect("answers under the name asked, of a repo GitHub names otherwise now", () => {
+    const a = world([], {
+      github: (call) =>
+        call.path === "/repos/o/old"
+          ? [200, "", JSON.stringify({ id: ID, full_name: "o/new", private: false })]
+          : call.path === "/repos/o/new/installation"
+            ? [200, "", JSON.stringify({ id: 1 })]
+            : github(call),
+    });
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* known(1, ID, "o/r");
+        const res = yield* a.fetch(get("/api/w/1/repos/o/old/pulls/4/status"));
+        expect(res.status).toBe(200);
+        const view = JSON.parse(res.text) as { repo: string; events: Array<{ repo: string }> };
+        expect([view.repo, ...view.events.map((e) => e.repo)]).toEqual(["o/old", "o/old", "o/old"]);
+      }),
+    );
+  });
 });
 
 describe("crates/web/src/api.rs events", () => {
@@ -255,6 +312,26 @@ describe("the repo pull_status and list_events are about", () => {
       );
     },
   );
+
+  it.effect("of a repo our rows do not hold is nothing, though D1 keeps events of its id", () => {
+    const asked: Array<[Option.Option<number>, number]> = [];
+    const a = world(asked);
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        // D1 holds an event under the repo's id, and then the repo is forgotten.
+        yield* known(1, ID, "o/r");
+        yield* project([eventRow({ installationId: 1, repoId: ID }, 1, 4, "enqueued", "", T0)]);
+        yield* (yield* Workspaces).forget(1, ID, T0);
+        expect((yield* a.fetch(get("/api/w/1/events?repo=o/r&pr=4"))).text).toBe("[]");
+        const status = JSON.parse(
+          (yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"))).text,
+        ) as { mergeloop: { state: string }; events: unknown };
+        expect([status.mergeloop.state, status.events]).toEqual(["off", []]);
+        expect([a.lanes, asked]).toEqual([[], []]);
+      }),
+    );
+  });
 
   it.effect("of a repo whose queue does not run reads D1's events, and asks no object", () => {
     const asked: Array<[Option.Option<number>, number]> = [];

@@ -1,6 +1,5 @@
-// The workspace's repos, and turning one's queue on or off: `repos` and `set_repo` of
-// `crates/web/src/api.rs`. `pull_status` reads a repo's queue, not ported here: it runs the
-// check the Rust's runs first, `caller.repo`, then answers 501.
+// The workspace's repos, turning one's queue on or off, and a PR's status: `repos`, `set_repo`
+// and `pull_status` of `crates/web/src/api.rs`. The status is read by `PullStatus`.
 //
 // `repos`: the repos the caller can read, as GitHub lists them to the caller, with their own
 // token (`GET /user/installations/{id}/repositories`), each with what the store says of it, by

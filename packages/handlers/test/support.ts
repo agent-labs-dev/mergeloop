@@ -333,6 +333,8 @@ export interface AppOptions extends Options {
   >;
   /** The repos whose objects cannot answer for their lanes, by id. */
   readonly lanesDown?: ReadonlyArray<number>;
+  /** The repos whose objects fail only their events (`QueueLanes.events`), their lanes read. */
+  readonly eventsDown?: ReadonlyArray<number>;
   /** What each repo's object answers of some PRs (`QueueLanes.read`): by default nothing. */
   readonly queueRead?: (repoId: number, prs: ReadonlyArray<number>) => QueueRead;
   /** What each repo's object answers of its events (`QueueLanes.events`): by default none. */
@@ -467,6 +469,9 @@ export const app = (options: AppOptions = {}) => {
           lanes.push(repoId);
           if (options.lanesDown?.includes(repoId)) {
             return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
+          }
+          if (options.eventsDown?.includes(repoId)) {
+            return Effect.fail(new QueueLanesFailed({ repoId, cause: "events down" }));
           }
           return Effect.succeed(options.queueEvents?.(repoId, pr, limit) ?? []);
         }),

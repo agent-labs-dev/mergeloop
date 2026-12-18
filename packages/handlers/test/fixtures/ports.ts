@@ -129,6 +129,7 @@ const everyone = {
         Object.values(REPOS).find((r) => r.name === repo.toString())?.installationId,
       ),
     }),
+  repoSeen: (repo: RepoName) => Effect.succeed({ repoId: seededId(repo), name: repo }),
   // Any repo of that name, as the seed's: its id, whichever workspace holds it.
   repoAdminNow: (id: number, repo: RepoName) =>
     Effect.succeed({ installationId: id, repoId: seededId(repo), name: repo }),

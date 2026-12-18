@@ -74,11 +74,12 @@ describe("RepoQueues", () => {
         await Effect.runPromiseExit(queues.door(id)),
         await Effect.runPromiseExit(queues.lanes(id, Option.getOrThrow(RepoName.parse("o/r")))),
         await Effect.runPromiseExit(queues.read(id, Option.getOrThrow(RepoName.parse("o/r")), [1])),
+        await Effect.runPromiseExit(queues.events(id, Option.none(), 10)),
       ];
       expect(
         exits.map((e: Exit.Exit<unknown, unknown>) => Exit.isFailure(e)),
         String(id),
-      ).toEqual([true, true, true, true, true, true]);
+      ).toEqual([true, true, true, true, true, true, true]);
     }
     expect(names).toEqual([]);
   });

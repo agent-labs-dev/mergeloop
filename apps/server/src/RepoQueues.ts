@@ -146,7 +146,9 @@ export class RepoQueues extends Context.Service<
         read: (repoId, repo, prs) =>
           onRepo(repoId)((name) => queues.getByName(name).read(repoId, repo.toString(), prs)),
         events: (repoId, pr, limit) =>
-          onRepo(repoId)((name) => queues.getByName(name).events(Option.getOrNull(pr), limit)),
+          onRepo(repoId)((name) =>
+            queues.getByName(name).events(repoId, Option.getOrNull(pr), limit),
+          ),
         dev: (repoId) => {
           const on = onRepo(repoId);
           return {

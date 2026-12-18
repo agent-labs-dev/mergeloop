@@ -2,7 +2,7 @@
 // lanes and the PRs' last exits from one transaction, and nothing of another repository's.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { Lane } from "@mergeloop/core";
+import { Lane, type PrNumber } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { REPO_ID } from "../src/Delivery.ts";
 import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
-import { FAILING, objectRead } from "../src/RepoQueue.ts";
+import { FAILING, objectEvents, objectRead } from "../src/RepoQueue.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
@@ -68,5 +68,32 @@ describe("a repository object's read for a PR's status", () => {
         const refused = yield* Effect.flip(store.transaction(objectRead(43, "o/r", [4])));
         expect(refused.message).toBe("the object holds repository 42, not 43");
       }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a repository object's events, as a status reads them", () => {
+  it.effect("are its own, newest first, of a PR or of all, at most as many as asked", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      yield* store.record(4 as PrNumber, "enqueued", "", 1);
+      yield* store.record(5 as PrNumber, "enqueued", "", 2);
+      yield* store.record(4 as PrNumber, "rebasing", "onto main", 3);
+      const kinds = (pr: Option.Option<number>, limit: number) =>
+        Effect.map(store.transaction(objectEvents(42, pr, limit)), (es) =>
+          es.map((e) => `${e.pr} ${e.kind}`),
+        );
+      expect(yield* kinds(Option.none(), 10)).toEqual(["4 rebasing", "5 enqueued", "4 enqueued"]);
+      expect(yield* kinds(Option.some(4), 1)).toEqual(["4 rebasing"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("refuses a repository id that is not the object's own", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      const refused = yield* Effect.flip(store.transaction(objectEvents(43, Option.none(), 10)));
+      expect(refused.message).toBe("the object holds repository 42, not 43");
+    }).pipe(Effect.provide(stores)),
   );
 });

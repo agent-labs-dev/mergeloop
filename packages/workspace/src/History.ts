@@ -776,7 +776,9 @@ export class History extends Context.Service<
           }).pipe(wrap("read exits")),
         events: (installationId, repoId, pr, limit) =>
           Effect.gen(function* () {
-            yield* naturals({ installationId, repoId, limit });
+            yield* naturals({ installationId, repoId });
+            yield* pageSize(limit);
+            if (Option.isSome(pr)) yield* naturals({ pr: pr.value });
             const forPr = Option.match(pr, {
               onNone: () => sql``,
               onSome: (n) => sql`AND pr = ${n}`,

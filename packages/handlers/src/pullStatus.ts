@@ -344,8 +344,10 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
               const state = yield* workspaces
                 .repoState(id, repoId)
                 .pipe(failed("the repo's row in D1"));
+              // A repo we hold no live row of, never ours or forgotten: no events, nothing read.
+              if (Option.isNone(state)) return [];
               // As the status: a repo whose queue runs is asked; any other's events read from D1.
-              const events = Option.exists(state, isOn)
+              const events = isOn(state.value)
                 ? yield* queues.events(repoId, name, pr, limit).pipe(failed("the repo's object"))
                 : yield* history.events(id, repoId, pr, limit).pipe(failed("the events in D1"));
               return events.map((e) => eventView(name.toString(), e));

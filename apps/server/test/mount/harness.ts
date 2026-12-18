@@ -6,13 +6,7 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import type { WebhooksHandlers } from "@mergeloop/api/handlers";
 import { rereads } from "@mergeloop/discovery";
-import {
-  type BillingServices,
-  fixedAt,
-  Limiter,
-  queueEvents,
-  repoLanes,
-} from "@mergeloop/handlers";
+import { type BillingServices, fixedAt, Limiter, repoLanes } from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import {
@@ -42,7 +36,7 @@ import { type DoorAlarm, type DoorView, deliver, view } from "../../src/Delivery
 import { devApp } from "../../src/DevApi.ts";
 import { handlersWith, routesWith } from "../../src/Http.ts";
 import { drainAfterDelivery } from "../../src/Mount.ts";
-import { objectRead } from "../../src/RepoQueue.ts";
+import { objectEvents, objectRead } from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
 import { handlerServices, pullStatusOver } from "../../src/Services.ts";
 import { Background, Drain, logged, WebhooksLive } from "../../src/Webhooks.ts";
@@ -283,7 +277,7 @@ export const makeWorld = async (options: Options = {}) => {
         const obj = objects.get(`repo:${repoId}`);
         return obj === undefined
           ? Effect.succeed([])
-          : queueEvents(pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
+          : objectEvents(repoId, pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
       },
     }),
   );

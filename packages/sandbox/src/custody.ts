@@ -63,7 +63,7 @@ export const RENEW_MS = 300_000;
  * from when it is owed, whatever expiry it carries: this clock is no proof GitHub no longer takes
  * it, and a revoke of one it no longer takes is answered at once.
  */
-export const TOKEN_LIFE_MS = 3_600_000;
+export const TOKEN_LIFE_MS = Custody.OWED_FOR_MS;
 
 /** `t` owed from `now`: its expiry no earlier than `TOKEN_LIFE_MS` on. */
 const owedFrom = (t: Custody.Token, now: number): Custody.Token => ({
@@ -208,11 +208,11 @@ export const minted = (
   ],
 });
 
-/** The ledger with the run's start given up: what it minted is owed a revoke. */
-export const abandoned = (l: Ledger, of: Of): Ledger => ({
+/** The ledger with the run's start given up at `now`: what it minted is owed a revoke. */
+export const abandoned = (l: Ledger, of: Of, now: number): Ledger => ({
   ...l,
   pending: l.pending.filter((p) => !same(p, of)),
-  loose: [...l.loose, ...tokensOf(pendingOf(l, of))],
+  loose: [...l.loose, ...tokensOf(pendingOf(l, of)).map((t) => owedFrom(t, now))],
 });
 
 const tokensOf = (tokens: Tokens) => Object.values(tokens).filter((t) => t !== undefined);
@@ -270,10 +270,10 @@ export const started = (l: Ledger, job: R.Job, start: Start, now: number): Ledge
   };
 };
 
-/** The ledger with tokens minted for no run any more, each owed a revoke. */
-export const orphaned = (l: Ledger, tokens: Tokens): Ledger => ({
+/** The ledger at `now` with tokens minted for no run any more, each owed a revoke. */
+export const orphaned = (l: Ledger, tokens: Tokens, now: number): Ledger => ({
   ...l,
-  loose: [...l.loose, ...tokensOf(tokens)],
+  loose: [...l.loose, ...tokensOf(tokens).map((t) => owedFrom(t, now))],
 });
 
 const keptRun = (k: Kept) =>
@@ -295,7 +295,7 @@ export const ended = (l: Ledger, open: Live, now: number): Ledger => {
     held: heldIn(l).filter(kept),
     loose: [
       ...l.loose,
-      ...gone.flatMap((p) => tokensOf(p.tokens)),
+      ...gone.flatMap((p) => tokensOf(p.tokens).map((t) => owedFrom(t, now))),
       ...heldIn(l)
         .filter((h) => !kept(h))
         .map((h) => owedFrom(h.token, now)),
@@ -305,7 +305,7 @@ export const ended = (l: Ledger, open: Live, now: number): Ledger => {
         const state =
           alive !== undefined && same(k, alive)
             ? k.state
-            : Custody.step(k.state, { _tag: "End" }).state;
+            : Custody.step(k.state, { _tag: "End", now }).state;
         return { ...k, state: Custody.step(state, { _tag: "Tick", now }).state };
       })
       .filter(keptRun),

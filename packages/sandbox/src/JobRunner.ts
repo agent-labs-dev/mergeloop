@@ -276,8 +276,8 @@ const inCustody = <B extends Mailbox.Body>(
 ) =>
   Effect.gen(function* () {
     const of = { attempt: c.attempt, run: c.run };
-    const giveUp = commit(() =>
-      Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.abandoned(l, of))),
+    const giveUp = commit((now) =>
+      Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.abandoned(l, of, now))),
     );
     for (const credential of C.needs(found, c)) {
       const ledger = yield* commit(() => ledgerOf(storage));
@@ -321,7 +321,7 @@ const inCustody = <B extends Mailbox.Body>(
           const l = C.minted(yield* ledgerOf(storage), of, credential, token);
           // The record may have moved on while the mint ran: then what it minted is only owed.
           const current = job !== undefined && R.current(job, c, now);
-          yield* storage.putCustody(current ? l : C.abandoned(l, of));
+          yield* storage.putCustody(current ? l : C.abandoned(l, of, now));
           return current;
         }),
       );
@@ -333,7 +333,7 @@ const inCustody = <B extends Mailbox.Body>(
         const l = yield* ledgerOf(storage);
         if (C.has(l, of)) return true;
         if (job === undefined || !R.current(job, c, now)) {
-          yield* storage.putCustody(C.abandoned(l, of));
+          yield* storage.putCustody(C.abandoned(l, of, now));
           return false;
         }
         try {
@@ -341,7 +341,7 @@ const inCustody = <B extends Mailbox.Body>(
           return true;
         } catch {
           // A token custody cannot take, as one that expires before its window closes.
-          yield* storage.putCustody(C.abandoned(l, of));
+          yield* storage.putCustody(C.abandoned(l, of, now));
           return false;
         }
       }),

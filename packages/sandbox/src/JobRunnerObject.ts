@@ -11,13 +11,30 @@ import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as CheckPorts from "./checkPorts.ts";
 import * as JR from "./JobRunner.ts";
 import * as Rows from "./JobRunnerRows.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as O from "./RunnerObject.ts";
 
-/** The ports the object is given: the part store is its own rows. */
-export type Ports = Omit<JR.Ports<Rows.StreamBody>, "parts">;
+/**
+ * The ports the object is given: the part store is its own rows, and done's check, unless given,
+ * is the job program's own over them (`checkPorts.ts`).
+ */
+export type Ports = Omit<JR.Ports<Rows.StreamBody>, "parts" | "check" | "handed"> &
+  Partial<Pick<JR.Ports, "check" | "handed">>;
+
+/** The object's ports: `ports`, its own check over its rows where `ports` gives none. */
+export const withOwnCheck = (
+  ports: Ports,
+  rows: {
+    readonly storage: Pick<JR.Storage, "transaction">;
+    readonly parts: Pick<JR.Ports<Rows.StreamBody>["parts"], "read">;
+  },
+): Omit<JR.Ports<Rows.StreamBody>, "parts"> => {
+  const own = CheckPorts.make({ transaction: rows.storage.transaction, read: rows.parts.read });
+  return { ...ports, check: ports.check ?? own.check, handed: ports.handed ?? own.handed };
+};
 
 /**
  * Activates the object: its rows, its alarm and its runner. Run inside the object's
@@ -39,7 +56,10 @@ export const activate = (state: Cloudflare.DurableObjectState["Service"], ports:
       set: (at) => inRuntime(state.storage.setAlarm(at)),
       delete: inRuntime(state.storage.deleteAlarm()),
     };
-    const runner = yield* JR.make(rows.storage, alarm, { ...ports, parts: rows.parts });
+    const runner = yield* JR.make(rows.storage, alarm, {
+      ...withOwnCheck(ports, rows),
+      parts: rows.parts,
+    });
     return {
       ...runner,
       /** A part streamed from a request body, into this object's rows. */

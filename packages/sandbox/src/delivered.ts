@@ -21,6 +21,8 @@
 // record. Otherwise the requester is told `failed`, with the same reason.
 import type { Metered } from "@mergeloop/core";
 import type { JobOutcome, JobResult, ReviewOutput } from "@mergeloop/protocol";
+import { BUNDLE_FILE } from "@mergeloop/protocol";
+import * as Effect from "effect/Effect";
 import type * as J from "./job.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as R from "./runner.ts";
@@ -65,6 +67,40 @@ export interface Delivered {
 
 /** The JobBox's files at done, each whole by name; the bundle only as there (`true`). */
 export type Files = Readonly<Record<string, Uint8Array | true>>;
+
+const concat = (a: Uint8Array, b: Uint8Array) => {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+};
+
+/**
+ * A done's files from its parts as stored (`read`): each file whole by name, its parts in order;
+ * the bundle only as there. Or the first part not stored.
+ */
+export const filesOf = <E>(
+  parts: ReadonlyArray<Mailbox.Part>,
+  read: (part: Mailbox.Part) => Effect.Effect<Uint8Array | undefined, E>,
+): Effect.Effect<
+  | { readonly _tag: "Files"; readonly files: Files }
+  | { readonly _tag: "Missing"; readonly part: Mailbox.Part },
+  E
+> =>
+  Effect.gen(function* () {
+    const files: Record<string, Uint8Array | true> = {};
+    for (const p of parts.toSorted((a, b) => a.seq - b.seq)) {
+      if (p.name === BUNDLE_FILE) {
+        files[p.name] = true;
+        continue;
+      }
+      const bytes = yield* read(p);
+      if (bytes === undefined) return { _tag: "Missing", part: p } as const;
+      const had = files[p.name];
+      files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
+    }
+    return { _tag: "Files", files } as const;
+  });
 
 /** What the job's program handed back, as the done check decoded it. */
 export interface Handed {

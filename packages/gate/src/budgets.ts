@@ -11,8 +11,11 @@ export const RESPONSE_BYTES = 6 * 1024 ** 3;
 /** Response bytes are taken from the runner in leases of this size. */
 export const RESPONSE_LEASE = 64 * 1024 ** 2;
 
-/** What the gate asks of the runner for one job. Each answers false once its budget is spent. */
-export interface Budgets {
-  readonly responseBytes: (bytes: number) => Promise<boolean>;
-  readonly denied: (denial: Denial) => Promise<boolean>;
+/**
+ * What the gate asks of the runner for one job, with the call of the request it asks for (`send.ts`).
+ * Each answers false once its budget is spent.
+ */
+export interface Budgets<C = void> {
+  readonly responseBytes: (bytes: number, call: C) => Promise<boolean>;
+  readonly denied: (denial: Denial, call: C) => Promise<boolean>;
 }

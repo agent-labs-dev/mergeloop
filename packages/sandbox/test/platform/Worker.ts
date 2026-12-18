@@ -26,7 +26,7 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
     const runners = yield* PlatformRunner;
     const runnerOf = (name: string) => runners.getByName(name) as unknown as PlatformShape & Calls;
     /** One sender for each container run, as the platform holds one for its intercept. */
-    const senders = new Map<string, ReturnType<typeof Send.sender>>();
+    const senders = new Map<string, ReturnType<typeof Send.sender<void>>>();
 
     const gate = (raw: Request) =>
       Effect.gen(function* () {
@@ -43,7 +43,7 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
         const run = `${p.key}/${p.nonce}`;
         const send =
           senders.get(run) ??
-          Send.sender({
+          Send.sender<void>({
             grant: (decision, external) =>
               Effect.runPromise(runner().grant(caller, decision, external)) as never,
             budgets: {

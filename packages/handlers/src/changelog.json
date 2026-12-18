@@ -1,5 +1,11 @@
 [
   {
+    "slug": "labeled-prs-queue-while-a-rebase-or-fix-runs",
+    "title": "A PR labeled while another rebases or gets a fix joins the queue at once",
+    "date": "2026-12-18",
+    "kind": "fixed"
+  },
+  {
     "slug": "large-repo-fetches",
     "title": "Reviews and rebases of large repos no longer fail on a slow start",
     "date": "2026-12-18",

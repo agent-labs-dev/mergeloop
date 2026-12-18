@@ -1444,6 +1444,26 @@ impl SyncWhileRunning {
         Self(Instant::now())
     }
 
+    /// Awaits `work`, a job's step in the sandbox that can take an hour, and syncs the lanes
+    /// every poll meanwhile: a PR labeled while a rebase or an agent runs shows its place in the
+    /// queue then, not once the step is over.
+    async fn during<T>(
+        &mut self,
+        ctx: &Ctx,
+        gh: &dyn GitHub,
+        key: &LaneKey,
+        lane: &mut Lane,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                out = &mut work => return out,
+                () = tokio::time::sleep(ctx.config.poll) => self.poll(ctx, gh, key, lane).await,
+            }
+        }
+    }
+
     /// Syncs the repo's lanes with GitHub, if a poll has passed since the last time, so a PR
     /// labeled while the job waits shows its place in the queue. The job's own entries in `lane`
     /// stay as they are: the job sees to them. A lane whose sync fails stays as it was, for the
@@ -3581,7 +3601,15 @@ async fn run_job(
                 record_all(ctx, key, &prs, "rebasing", &format!("onto {}", key.trunk)).await?;
                 let comment = format!("Rebasing onto `{}`.", key.trunk);
                 comment_all(gh, repo, &prs, &comment).await?;
-                let event = sandbox.rebase(at, &now, Conflicts::when(agent)).await?;
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.rebase(at, &now, Conflicts::when(agent)),
+                    )
+                    .await?;
                 if event == Event::RebaseConflict {
                     ctx.prep
                         .conflicted(key, unit.number, &now.top().head_ref_oid);
@@ -3763,8 +3791,14 @@ async fn run_job(
                     &heads[failing - 1]
                 };
                 let failures = gh.check_failures(repo, head, failed).await?;
-                let event = sandbox
-                    .fix(at, &now, failing, head, below, &failures)
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.fix(at, &now, failing, head, below, &failures),
+                    )
                     .await?;
                 published_at = Instant::now();
                 // What the restack judged, with the fix below already published.
@@ -3817,7 +3851,15 @@ async fn run_job(
                     "The agent found nothing to fix in the code for {what}. Running the checks again."
                 );
                 comment_all(gh, repo, &prs, &comment).await?;
-                let event = sandbox.recheck(at, &now, failing, &heads[failing]).await?;
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.recheck(at, &now, failing, &heads[failing]),
+                    )
+                    .await?;
                 published_at = Instant::now();
                 if let Event::RestackFailed(_, fetched) = &event {
                     heads.clone_from(fetched);

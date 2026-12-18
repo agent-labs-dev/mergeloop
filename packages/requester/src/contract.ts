@@ -1,55 +1,16 @@
-// The requester's side of the job runner's contract: what it asks (the runner's own `Job.Request`)
-// and what the runner delivers once an attempt of a job has ended, as the queue's adapter needs it.
-//
-// The delivered shape is the runner's (`packages/sandbox/src/delivered.ts`, not yet on `main`):
-// who the job is, the attempt and the request it ran, how the runner ended it (its own `Result`,
-// with `Unfinished` for a program that reported anything but done), and what the job's program
-// reported, its `result.json` as the protocol has it. Until the runner's lands, the types are
-// written here in its shape; then they become imports of it.
-import type { JobResult, ReviewOutput } from "@mergeloop/protocol";
-import type { Job, Runner } from "@mergeloop/sandbox";
+// The requester's side of the job runner's contract. What the runner delivers is the runner's own
+// type (`Delivered` of `@mergeloop/sandbox`): this module re-exports it, never a copy, so the two
+// cannot drift. What stays here is the requester's own: its port onto the runner (the calls it
+// makes, as it makes them), the runner's state as the requester reads it, and its error.
+import type { Delivered as DeliveredOf, Job, Runner } from "@mergeloop/sandbox";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-/** Who a job is: the parts of a request the runner's key is made of. */
-export type Who = Pick<Job.Request, "requesterTag" | "installationId" | "repoId" | "requesterId">;
+/** Who a job is: the runner's own (`Delivered.Who`). */
+export type Who = DeliveredOf.Who;
 
-/**
- * How the runner ended an attempt: its own `Result`, and `Unfinished` where the job's program
- * reported anything but done, with the program's reason (its outcome is beside it, in `ran`).
- */
-export type Ending =
-  | Runner.Result
-  | {
-      readonly _tag: "Failure";
-      readonly failure: "Unfinished";
-      readonly reason: string;
-      readonly agentUnavailable?: string;
-    };
-
-/** What the runner delivers, once, for each attempt of a job that ended: until it is acked. */
-export interface Delivered {
-  readonly who: Who;
-  readonly attempt: number;
-  /** The request this attempt ran, as the runner holds it, and its digest. */
-  readonly request: Job.Request;
-  readonly digest: string;
-  readonly ending: Ending;
-  /**
-   * What the job's program reported, checked at done, its `unavailable` only as the refund rule
-   * allows. None when no program reported: a clean rebase, an attempt that never ran.
-   */
-  readonly ran: JobResult | null;
-  /** A done review's findings, as checked at done; else none. The runner's always says. */
-  readonly review?: ReviewOutput | null;
-  /** A done question's answer, as checked at done; else none. The runner's always says. */
-  readonly answer?: string | null;
-  /**
-   * The proxy's meter, a `Metered.Summary` of `@mergeloop/core`, which the requester writes to
-   * history as it is and reads nothing of. Absent until the runner carries it.
-   */
-  readonly metered?: unknown;
-}
+/** What the runner delivers for an attempt that ended: the runner's own (`Delivered.Delivered`). */
+export type Delivered = DeliveredOf.Delivered;
 
 /**
  * What the runner says of a job it holds: its attempt, the request's digest and its state, as

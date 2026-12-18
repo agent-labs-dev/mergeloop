@@ -5,11 +5,12 @@
 // and acked whose attempt never started (`NotStarted`, `BootFailed`) begins a fresh attempt; any
 // other is accepted again. A cancel stops an attempt before its result, but one still being
 // accepted takes none. It delivers what a test says an attempt ended with, until acked.
+import type { Metered } from "@mergeloop/core";
 import type { JobResult } from "@mergeloop/protocol";
-import type { Job } from "@mergeloop/sandbox";
+import type { Job, Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import { digestOf } from "../src/adapter.ts";
-import type { Delivered, Ending, RunnerPort, Status, Who } from "../src/contract.ts";
+import type { Delivered, RunnerPort, Status, Who } from "../src/contract.ts";
 
 export interface Held {
   readonly request: Job.Request;
@@ -18,7 +19,7 @@ export interface Held {
   /** As `Runner.stateOf` names them; `Notifying` until acked, then `Delivered`. */
   state: "Accepting" | "Leased" | "Running:agent" | "Stopping" | "Notifying" | "Delivered";
   /** How its attempt ended, once delivered. */
-  ending?: Ending;
+  ending?: Runner.Result;
 }
 
 const accepting = (h: Held | undefined) => h?.state === "Accepting" || h?.state === "Leased";
@@ -135,9 +136,9 @@ export class FakeRunner {
   /** What the runner delivers for `requesterId`'s current attempt, ended as `ending`. */
   delivery(
     requesterId: string,
-    ending: Ending,
+    ending: Runner.Result,
     ran: JobResult | null = null,
-    metered: unknown = null,
+    metered: Metered.Summary | null = null,
   ): Delivered {
     const h = this.find(requesterId);
     if (accepting(h)) throw new Error(`${requesterId} is still being accepted`);
@@ -156,6 +157,8 @@ export class FakeRunner {
       digest: h.digest,
       ran,
       ending,
+      review: null,
+      answer: null,
       metered,
     };
   }

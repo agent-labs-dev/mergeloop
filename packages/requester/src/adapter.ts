@@ -18,7 +18,13 @@
 // failed: a start answers "not yet" (`SandboxNotYet`), which the queue asks again by the same id,
 // and a delivery whose meaning waits on it is left unacked ("not yet"), which the runner brings
 // again.
-import { Provider as Providers, RepoConfig, type RepoName, Trailers } from "@mergeloop/core";
+import {
+  type Metered,
+  Provider as Providers,
+  RepoConfig,
+  type RepoName,
+  Trailers,
+} from "@mergeloop/core";
 import { Checks, type GitData, type GitHub } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import {
@@ -60,7 +66,7 @@ export interface Spent {
   readonly pr: number;
   readonly task: "rebase" | "fix";
   readonly effort: string;
-  readonly metered: unknown;
+  readonly metered: Metered.Summary;
   readonly events: ReadonlyArray<JobEvent>;
 }
 
@@ -382,7 +388,7 @@ export const make = (deps: Deps) => {
       const events = d.ran?.events ?? [];
       // What it told and spent is kept whatever became of its queue job.
       yield* deps.history.record(pr, events, key);
-      if (d.metered !== undefined && d.metered !== null)
+      if (d.metered !== null)
         yield* deps.history.spent({
           jobKey: id,
           attempt: rowAttempt(named.variant, d.attempt),

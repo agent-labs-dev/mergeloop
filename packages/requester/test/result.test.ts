@@ -74,8 +74,10 @@ describe("a rebase's attempt", () => {
         "main",
       ),
     ).toEqual(error("no credit", "no credit"));
+    // Only the program's own report says the provider would not run the agent (`ran.outcome`),
+    // as the Rust's: the runner's `agentUnavailable`, never set, changes nothing.
     expect(nextOf(delivered(rebase, failure("Lost", "x", "no credit")), FIRST, "main")).toEqual(
-      error("x", "no credit"),
+      error("the job did not run: x", null),
     );
     expect(
       nextOf(
@@ -167,9 +169,17 @@ describe("each ending of a fix, one by one", () => {
     );
   });
 
-  it("an agent the provider would not run is run again, saying so", () => {
+  it("an agent the provider would not run is run again, saying so: by the program's report alone", () => {
+    expect(
+      nextOf(
+        delivered(fix, failure("Unfinished"), unfinished("unavailable", "no credit")),
+        FIRST,
+        "main",
+      ),
+    ).toEqual(error("no credit", "no credit"));
+    // The runner's `agentUnavailable`, never set, says nothing: a lost job is the platform's.
     expect(nextOf(delivered(fix, failure("Lost", "x", "no credit")), FIRST, "main")).toEqual(
-      error("x", "no credit"),
+      error("the job did not run: x", null),
     );
   });
 });

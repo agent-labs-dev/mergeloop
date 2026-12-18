@@ -399,7 +399,7 @@ const ranOut = (d: Delivered, limit: Review.Limit, reason: string): ReviewEnded 
  * or failed, saying why.
  */
 export const reviewEnded = (d: Delivered): ReviewEnded => {
-  const review = d.review ?? null;
+  const review = d.review;
   const outcome = d.ran?.outcome;
   if (outcome !== undefined && outcome.type !== "done")
     switch (outcome.type) {
@@ -417,7 +417,6 @@ export const reviewEnded = (d: Delivered): ReviewEnded => {
     return review === null
       ? { kind: "failed", why: "the job wrote no review" }
       : { kind: "reviewed", output: review };
-  if (e.agentUnavailable !== undefined) return { kind: "unavailable", why: e.reason };
   if (e.failure === "HeadMoved") return { kind: "outdated" };
   // The runner's own ceiling, not the agent's time: tried again, as the Rust's executor's time-out.
   if (e.failure === "DeadlineExceeded")
@@ -428,15 +427,13 @@ export const reviewEnded = (d: Delivered): ReviewEnded => {
 
 /** What a delivered answer attempt comes to: the agent's answer, or why it gave none. */
 export const answerEnded = (d: Delivered): AnswerEnded => {
-  const answer = d.answer ?? null;
+  const answer = d.answer;
   const outcome = d.ran?.outcome;
   if (outcome !== undefined && outcome.type !== "done")
     return outcome.type === "unavailable"
       ? { kind: "unavailable", why: outcome.reason }
       : { kind: "failed", why: outcome.reason };
   const e = d.ending;
-  if (e._tag === "Failure" && e.agentUnavailable !== undefined)
-    return { kind: "unavailable", why: e.reason };
   if (e._tag === "Output")
     return answer === null
       ? { kind: "failed", why: "the job wrote no answer" }

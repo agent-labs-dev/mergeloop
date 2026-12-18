@@ -916,7 +916,7 @@ describe("what is kept of a repo, by id (differs from the Rust on purpose, which
   });
 
   it.effect(
-    "a renamed repo asked by its old name is the same repo to a user and to a token",
+    "a renamed repo asked by its old name: a token reaches it by GitHub's id; a user, judged by the listing's names, does not",
     () => {
       const w = world({
         github: (call) => {
@@ -935,9 +935,12 @@ describe("what is kept of a repo, by id (differs from the Rust on purpose, which
           yield* session("ses");
           const user = yield* caller(withCookies("mp_session=ses"));
           const token = yield* caller(bearer("ghp_a"));
-          expect([yield* user.repo(1, repo("o/old")), yield* token.repo(1, repo("o/old"))]).toEqual(
-            [1, 1],
-          );
+          expect(yield* token.repo(1, repo("o/old"))).toBe(1);
+          // The routes behind the user's rule read our rows by the name asked: the rule judges it.
+          expect(yield* refusal(user.repo(1, repo("o/old")))).toEqual({
+            status: 404,
+            message: "No repo o/old.",
+          });
           expect(w.calls.some((c) => c.path === "/repos/o/old/installation")).toBe(false);
         }),
       );
@@ -961,7 +964,7 @@ describe("what is kept of a repo, by id (differs from the Rust on purpose, which
         Effect.gen(function* () {
           yield* session("ses");
           const user = yield* caller(withCookies("mp_session=ses"));
-          expect(yield* refusal(user.repo(1, repo("o/r")))).toEqual({
+          expect(yield* refusal(user.repoOn(repo("o/r")))).toEqual({
             status: 401,
             message: "Sign in again first.",
           });
@@ -1001,9 +1004,12 @@ describe("the App is asked under a name only when GitHub gave it for that id in 
         Effect.gen(function* () {
           yield* session("ses");
           const user = yield* caller(withCookies("mp_session=ses"));
-          // The route that only reads: no App asked.
-          expect(yield* user.repo(1, repo("o/old"))).toBe(1);
-          expect(w.calls.some((c) => c.path.endsWith("/installation"))).toBe(false);
+          // A read of `o/old` the user's token made and remembered, with no answer of the App kept.
+          yield* Effect.flatMap(Seen, (seen) =>
+            Effect.flatMap(hash(`ghu_ses`), (h) =>
+              seen.reads.put(`${h} o/old`, { repoId: 501, name: repo("o/r") }),
+            ),
+          );
           moved = true;
           // `/api/v1`'s call: the read again, and the App asked under the name GitHub gives now.
           expect(yield* user.repoOn(repo("o/old"))).toEqual({

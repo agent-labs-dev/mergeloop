@@ -165,13 +165,17 @@ describe("the preparing Publisher's window, for every object it creates", () => 
       yield* runner.settled;
       const job = h.s.job as R.Job;
       const props = (host: string) => ({
-        ...C.propsOf(job, {
-          _tag: "StartContainer",
-          attempt: 1,
-          run: 1,
-          container: "publisher",
-          inactivityTimeoutMs: 1,
-        }),
+        ...C.propsOf(
+          job,
+          {
+            _tag: "StartContainer",
+            attempt: 1,
+            run: 1,
+            container: "publisher",
+            inactivityTimeoutMs: 1,
+          },
+          "fake-runner-key",
+        ),
         host,
       });
       const ask = (host: string, url: string) =>

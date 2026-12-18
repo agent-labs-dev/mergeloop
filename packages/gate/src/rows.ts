@@ -395,6 +395,9 @@ export interface Props {
   readonly fork?: string;
 }
 
+/** What a run's windows and the credentials it needs depend on: its role, and a Publisher's phase. */
+export type RunOf = Pick<Props, "role" | "phase">;
+
 /** The rows open to a container with these props, on any host. */
 export const rowsFor = (p: Props): ReadonlyArray<Row> =>
   ROWS.filter(

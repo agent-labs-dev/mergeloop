@@ -15,13 +15,17 @@ const caller = { attempt: 1, run: 1 };
 
 /** The job's props on `host`, as the platform binds them to its JobBox's intercept. */
 const propsOn = (job: R.Job, host: string) => ({
-  ...C.propsOf(job, {
-    _tag: "StartContainer",
-    attempt: 1,
-    run: 1,
-    container: "jobbox",
-    inactivityTimeoutMs: 1,
-  }),
+  ...C.propsOf(
+    job,
+    {
+      _tag: "StartContainer",
+      attempt: 1,
+      run: 1,
+      container: "jobbox",
+      inactivityTimeoutMs: 1,
+    },
+    "fake-runner-key",
+  ),
   host,
 });
 const fetchOf = (job: R.Job) =>
@@ -221,13 +225,17 @@ describe("the budgets", () => {
       const { job } = yield* started;
       expect(propsOn(job, "github.com").nonce).toBe("1/1");
       expect(
-        C.propsOf(job, {
-          _tag: "StartContainer",
-          attempt: 3,
-          run: 4,
-          container: "jobbox",
-          inactivityTimeoutMs: 1,
-        }).nonce,
+        C.propsOf(
+          job,
+          {
+            _tag: "StartContainer",
+            attempt: 3,
+            run: 4,
+            container: "jobbox",
+            inactivityTimeoutMs: 1,
+          },
+          "fake-runner-key",
+        ).nonce,
       ).toBe("3/4");
     }),
   );
@@ -328,13 +336,17 @@ describe("the gate's own sender", () => {
         );
         // A Publisher's done after its report.
         const publisher = {
-          ...C.propsOf(after, {
-            _tag: "StartContainer",
-            attempt: 1,
-            run: 2,
-            container: "publisher",
-            inactivityTimeoutMs: 1,
-          }),
+          ...C.propsOf(
+            after,
+            {
+              _tag: "StartContainer",
+              attempt: 1,
+              run: 2,
+              container: "publisher",
+              inactivityTimeoutMs: 1,
+            },
+            "fake-runner-key",
+          ),
           host: "job.mergeloop.internal",
         };
         yield* runner.publisherFetched(1, 2);

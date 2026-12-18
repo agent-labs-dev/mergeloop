@@ -21,13 +21,17 @@ const started = Effect.gen(function* () {
   const job = h.s.job as R.Job;
   expect(R.stateOf(job)).toBe("Preparing:booting");
   const on = (host: string) => ({
-    ...C.propsOf(job, {
-      _tag: "StartContainer",
-      attempt: 1,
-      run: 1,
-      container: "publisher",
-      inactivityTimeoutMs: 1,
-    }),
+    ...C.propsOf(
+      job,
+      {
+        _tag: "StartContainer",
+        attempt: 1,
+        run: 1,
+        container: "publisher",
+        inactivityTimeoutMs: 1,
+      },
+      "fake-runner-key",
+    ),
     host,
   });
   const ask = (host: string, method: string, url: string) =>

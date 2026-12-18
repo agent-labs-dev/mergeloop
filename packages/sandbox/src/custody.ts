@@ -150,24 +150,38 @@ export const isLive = (job: R.Job | undefined, of: Of, now: number): boolean => 
   return alive !== undefined && same(alive, of);
 };
 
-/** The gate's props of the run `start` begins, from the record it was found current against. */
-export const propsOf = (job: R.Job, start: Start): Rows.Props => {
+/**
+ * The gate's props of the run `start` begins, from the record it was found current against. `key`
+ * is the runner object's name, `J.keyOf` of the record's request: the platform names the object by
+ * it, so the gate reaches this object by it.
+ */
+export const propsOf = (job: R.Job, start: Start, key: string): Rows.Props => {
   const d = job.derived;
   if (d === undefined) throw new Error("no custody before the PR is read");
-  const base = {
-    key: job.digest,
+  return {
+    key,
     // The run's own: `<attempt>/<run>`, as the mailbox reads its caller from it.
     nonce: `${start.attempt}/${start.run}`,
     host: "",
     repo: d.repo,
     agent: d.agent,
+    ...runOf(job, start),
   };
-  if (start.container === "jobbox") return { ...base, role: "job" };
-  return {
-    ...base,
-    role: "publisher",
-    phase: job.phase._tag === "Preparing" ? "preparing" : "publishing",
-  };
+};
+
+/**
+ * What the run `start` begins is, as its windows read it: its role, and a Publisher's phase. Only
+ * the pairs a run is begun in: a JobBox while running, a Publisher while preparing or publishing.
+ * Throws for any other, as a record that has moved on begins no run.
+ */
+export const runOf = (job: R.Job, start: Start): Rows.RunOf => {
+  const p = job.phase._tag;
+  if (start.container === "jobbox" && p === "Running") return { role: "job" };
+  if (start.container === "publisher" && p === "Preparing")
+    return { role: "publisher", phase: "preparing" };
+  if (start.container === "publisher" && p === "Publishing")
+    return { role: "publisher", phase: "publishing" };
+  throw new Error(`no ${start.container} run in ${p}`);
 };
 
 /**
@@ -185,7 +199,10 @@ export const deadlineOf = (job: R.Job): number => {
 };
 
 /** The credentials the run's windows need. */
-export const needs = (job: R.Job, start: Start) => Custody.needs(propsOf(job, start));
+export const needs = (job: R.Job, start: Start) => {
+  if (job.derived === undefined) throw new Error("no custody before the PR is read");
+  return Custody.needs(runOf(job, start));
+};
 
 /** Whether the run's custody has begun: its container may start. */
 export const has = (l: Ledger, of: Of) => l.runs.some((k) => same(k, of));
@@ -262,7 +279,7 @@ export const owe = (l: Ledger, token: Custody.Token, now: number): Ledger => ({
  */
 export const started = (l: Ledger, job: R.Job, start: Start, now: number): Ledger => {
   const of = { attempt: start.attempt, run: start.run };
-  const state = Custody.start(propsOf(job, start), now, deadlineOf(job), pendingOf(l, of));
+  const state = Custody.start(runOf(job, start), now, deadlineOf(job), pendingOf(l, of));
   return {
     ...l,
     pending: l.pending.filter((p) => !same(p, of)),

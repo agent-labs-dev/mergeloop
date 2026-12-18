@@ -13,7 +13,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run --project unit",
     "test:runtime": "vitest run --project runtime",
-    "test:sweeps": "SWEEPS=1 vitest run --project unit"
+    "test:sweeps": "SWEEPS=1 vitest run --project unit",
+    "test:platform": "vitest run --project platform"
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",

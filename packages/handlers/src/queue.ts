@@ -12,7 +12,7 @@
 // are, and a name that is no live repo's reads nothing. Unlike the Rust, which compares names
 // exactly, so `?repo=O/R` reads nothing there where `o/r` reads the repo's history.
 import { OutOfRange } from "@mergeloop/api";
-import { type ApiError, BadRequest, NotImplemented } from "@mergeloop/api/errors";
+import { type ApiError, BadRequest } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable } from "@mergeloop/auth";
@@ -35,7 +35,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { authError, internal } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
-import type { QueueRead } from "./pullStatus.ts";
+import { PullStatus, type QueueEvent, type QueueRead } from "./pullStatus.ts";
 
 type HistoryQuery = {
   readonly days: number;
@@ -71,6 +71,13 @@ export class QueueLanes extends Context.Service<
       repo: RepoName,
       prs: ReadonlyArray<PrNumber>,
     ) => Effect.Effect<QueueRead, QueueLanesFailed>;
+    /** Its events, newest first, of `pr` or of all, at most `limit` (`pullStatus.ts` `queueEvents`). */
+    readonly events: (
+      repoId: number,
+      repo: RepoName,
+      pr: Option.Option<PrNumber>,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueLanesFailed>;
   }
 >()("@mergeloop/handlers/QueueLanes") {}
 
@@ -385,23 +392,31 @@ const historyStats = (h: Reads, params: { readonly id: number | OutOfRange }, q:
     } satisfies ApiViews.HistoryStatsView;
   });
 
+/** How many events `events` answers: the Rust's. */
+export const EVENTS_LIMIT = 200;
+
 /**
- * `events`: `repo_name`, then `caller.repo(id, repo)`, then 501. The Rust reads every queue event
- * of the repo from its store; here they live in the repo's object, which this group does not
- * read yet.
+ * `events`: `repo_name`, then `caller.repo(id, repo)`, then the repo's events, newest first, of
+ * the PR asked or of all, from its object (`PullStatus.events`). A PR number past what a number
+ * holds is no PR's: none.
  */
-const events = (params: { readonly id: number | OutOfRange }, q: { readonly repo: string }) =>
+const events = (
+  status: Context.Service.Shape<typeof PullStatus>,
+  params: { readonly id: number | OutOfRange },
+  q: { readonly repo: string; readonly pr?: number | OutOfRange | undefined },
+) =>
   Effect.gen(function* () {
     const repo = yield* Option.match(RepoName.parse(q.repo), {
       onNone: () => Effect.fail(new BadRequest({ message: "repo must be owner/name" })),
       onSome: Effect.succeed,
     });
-    yield* Effect.flatMap(CurrentCaller, (caller) =>
+    const id = yield* Effect.flatMap(CurrentCaller, (caller) =>
       Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, repo), authError),
     );
-    return yield* new NotImplemented({
-      message: "Not implemented yet: a repo's events, which its queue's object holds",
-    });
+    if (q.pr instanceof OutOfRange) return [];
+    return yield* status
+      .events(repo, id, Option.fromNullishOr(q.pr), EVENTS_LIMIT)
+      .pipe(Effect.mapError(internal("a repo's events")));
   });
 
 /**
@@ -462,20 +477,25 @@ const lanes = (
       .sort((a, b) => byName(a.repo, b.repo) || byName(a.trunk, b.trunk)) as Array<Views.LaneView>;
   });
 
-export const make = (h: Reads, queues: Context.Service.Shape<typeof QueueLanes>) =>
+export const make = (
+  h: Reads,
+  queues: Context.Service.Shape<typeof QueueLanes>,
+  status: Context.Service.Shape<typeof PullStatus>,
+) =>
   onOneClock(
     QueueHandlers.of({
       lanes: ({ params, query }) => lanes(h, queues, params, query),
       openPulls: later.openPulls,
-      events: ({ params, query }) => events(params, query),
+      events: ({ params, query }) => events(status, params, query),
       history: ({ params, query }) => history(h, params, query),
       historyStats: ({ params, query }) => historyStats(h, params, query),
     }),
   );
 
-export const QueueLive: Layer.Layer<QueueHandlers, never, History | QueueLanes> = Layer.effect(
-  QueueHandlers,
-  Effect.gen(function* () {
-    return make(yield* History, yield* QueueLanes);
-  }),
-);
+export const QueueLive: Layer.Layer<QueueHandlers, never, History | QueueLanes | PullStatus> =
+  Layer.effect(
+    QueueHandlers,
+    Effect.gen(function* () {
+      return make(yield* History, yield* QueueLanes, yield* PullStatus);
+    }),
+  );

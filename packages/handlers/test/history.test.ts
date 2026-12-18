@@ -17,6 +17,7 @@ import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect } from "vitest";
 import { QueueLanes, Stripe } from "../src/index.ts";
+import { PullStatus } from "../src/pullStatus.ts";
 import { make as queuePort } from "../src/queue.ts";
 import { FakeStripe } from "./fakeStripe.ts";
 import { eventRow, exitRow, finding, known, project, reviewRow, summaryOf } from "./seed.ts";
@@ -169,8 +170,7 @@ describe("crates/web/src/lib.rs", () => {
           ["/api/w/1/events?repo=O/Secret", "/api/w/1/events?repo=O/R"],
         ] as const) {
           expect([path, (yield* read(path))[0]]).toEqual([path, 404]);
-          // Past the checks, the Rust's 200 is 501 here: the events are the repo's object's.
-          expect([ofA, (yield* read(ofA))[0]]).toEqual([ofA, 501]);
+          expect([ofA, (yield* read(ofA))[0]]).toEqual([ofA, 200]);
         }
       }),
     );
@@ -252,8 +252,7 @@ describe("crates/web/src/lib.rs", () => {
         yield* session("tok");
         expect((yield* a.fetch(get("/api/w/1/lanes", COOKIE))).status).toBe(200);
         expect((yield* a.fetch(get("/api/w/2/lanes", COOKIE))).status).toBe(404);
-        // Past the checks, 501 here, as the Rust's 200.
-        expect((yield* a.fetch(get("/api/w/1/events?repo=o/r", COOKIE))).status).toBe(501);
+        expect((yield* a.fetch(get("/api/w/1/events?repo=o/r", COOKIE))).status).toBe(200);
         expect((yield* a.fetch(get("/api/w/2/events?repo=o/r", COOKIE))).status).toBe(404);
       }),
     );
@@ -853,17 +852,14 @@ describe("history, beyond the Rust's tests", () => {
     ),
   );
 
-  it.effect("a repo's events: its name, then the caller, then 501 for the repo's object", () =>
+  it.effect("a repo's events: its name, then the caller, then the repo's object's", () =>
     withHistory([], (a) =>
       Effect.gen(function* () {
         const events = (q: string, headers = COOKIE) =>
           Effect.map(a.fetch(get(`/api/w/1/events?${q}`, headers)), (r) => [r.status, r.text]);
         expect(yield* events("repo=nope")).toEqual([400, "repo must be owner/name"]);
         expect(yield* events("repo=o/secret")).toEqual([404, "No repo o/secret."]);
-        expect(yield* events("repo=o/r&pr=1")).toEqual([
-          501,
-          "Not implemented yet: a repo's events, which its queue's object holds",
-        ]);
+        expect(yield* events("repo=o/r&pr=1")).toEqual([200, "[]"]);
         expect((yield* events("repo=o/r", { cookie: "mp_session=nope" }))[0]).toBe(401);
       }),
     ),
@@ -1244,7 +1240,7 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.zipWith(History, QueueLanes, (h, lanes) =>
+        Effect.zipWith(Effect.zip(History, QueueLanes), PullStatus, ([h, lanes], status) =>
           queuePort(
             {
               ...h,
@@ -1254,6 +1250,7 @@ describe("round 2", () => {
               },
             },
             lanes,
+            status,
           ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
@@ -1305,7 +1302,7 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.zipWith(History, QueueLanes, (h, lanes) =>
+        Effect.zipWith(Effect.zip(History, QueueLanes), PullStatus, ([h, lanes], status) =>
           queuePort(
             {
               ...h,
@@ -1315,6 +1312,7 @@ describe("round 2", () => {
               },
             },
             lanes,
+            status,
           ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;

@@ -27,10 +27,10 @@
 // - an off repo's last exits are D1's projection, which trails its object, where the Rust has one
 //   store. No object writes the projection yet, so today an off repo reads no exits at all.
 import type { V1 } from "@mergeloop/api";
-import type { Views } from "@mergeloop/api/routes";
+import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
-import { type PrNumber, Provider, type RepoName, type Spend } from "@mergeloop/core";
-import { RepoStore, type ReviewStore, type StoreError } from "@mergeloop/store";
+import { type PrNumber, Provider, type RepoName, Spend } from "@mergeloop/core";
+import { type EventRecord, RepoStore, type ReviewStore, type StoreError } from "@mergeloop/store";
 import { Scope, Vault } from "@mergeloop/vault";
 import { History, isOn, type RepoState, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
@@ -73,6 +73,36 @@ export const queueRead = (
       exits: exits.map((e) => ({ pr: e.pr, outcome: e.outcome, detail: e.detail, at: e.at })),
     };
   });
+
+/** One of a repository's queue events, as its object keeps it. */
+export type QueueEvent = EventRecord;
+
+/** A repository's events, newest first, of `pr` or of all: read inside its object. */
+export const queueEvents = (
+  pr: Option.Option<PrNumber>,
+  limit: number,
+): Effect.Effect<ReadonlyArray<QueueEvent>, StoreError, RepoStore> =>
+  Effect.flatMap(RepoStore, (store) => store.events(pr, limit));
+
+/** `EventView::from`: an event of `repo`, with the agent's run it tells of, if it tells of one. */
+export const eventView = (repo: string, e: QueueEvent): ApiViews.EventView => ({
+  repo,
+  pr: e.pr,
+  at: e.at,
+  kind: e.kind,
+  message: e.message,
+  spend: Option.getOrNull(
+    Option.map(Spend.parse(e.kind, e.message), (s) => ({
+      task: s.task,
+      done: s.done,
+      files: s.files,
+      turns: s.turns,
+      cost_usd: Option.getOrNull(s.costUsd),
+      model: Option.getOrNull(s.model),
+      effort: Option.getOrNull(s.effort),
+    })),
+  ),
+});
 
 /** A read of a PR's status failed: the store, the repo's object, the plan or the vault. */
 export class PullStatusFailed extends Data.TaggedError("PullStatusFailed")<{
@@ -196,6 +226,16 @@ export interface PullStatusShape {
     installation: Option.Option<number>,
     numbers: ReadonlyArray<PrNumber>,
   ) => Effect.Effect<ReadonlyArray<V1.PullStateView>, PullStatusFailed>;
+  /**
+   * `repo`'s queue events in installation `installationId`, newest first, at most `limit`, of `pr`
+   * or of all: none for a repo the installation does not have.
+   */
+  readonly events: (
+    repo: RepoName,
+    installationId: number,
+    pr: Option.Option<PrNumber>,
+    limit: number,
+  ) => Effect.Effect<ReadonlyArray<ApiViews.EventView>, PullStatusFailed>;
 }
 
 const NONE: QueueRead = { lanes: [], exits: [] };
@@ -295,6 +335,17 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
                 ? yield* queues.read(repoId, name, numbers).pipe(failed("the repo's object"))
                 : yield* projected(id, repoId, numbers);
               return pullStates(name, config.publicUrl, mergeloop, read, numbers);
+            }),
+          events: (repo, id, pr, limit) =>
+            Effect.gen(function* () {
+              const [known] = yield* history
+                .reposCalled(id, [repo.toString()])
+                .pipe(failed("the store"));
+              if (known === undefined) return [];
+              const events = yield* queues
+                .events(known.repoId, repo, pr, limit)
+                .pipe(failed("the repo's queue"));
+              return events.map((e) => eventView(known.name, e));
             }),
         });
       }),

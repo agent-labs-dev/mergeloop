@@ -86,10 +86,10 @@
 //    (`owners.ts`' `WRITES`); `/api/v1`, 84 a caller a minute (`v1.ts`). On a deployment,
 //    Cloudflare's rate-limit bindings count them, per location.
 //
-// What stays 501: `pull_status`, which reads a repo's queue; the queue's `open_pulls` and `events`,
-// which read a repo's object and GitHub; GitHub's webhook, which the Worker mounts itself. The
-// changelog's entries, which the Rust builds into its binary, are `changelog.json`, written from
-// `content/changelog/` by `pnpm --filter @mergeloop/handlers changelog`.
+// What stays 501: the queue's `open_pulls`, which reads GitHub as the caller; GitHub's webhook,
+// which the Worker mounts itself. A PR's status (`/api/v1`, `pull_status`) and a repo's events
+// read through `PullStatus`. The changelog's entries, which the Rust builds into its binary, are
+// `changelog.json`, written from `content/changelog/` by `pnpm --filter @mergeloop/handlers changelog`.
 //
 // Where the history routes differ from the Rust on purpose, each with the test that holds it:
 //
@@ -275,7 +275,9 @@ export {
   type LastExit,
   PullStatus,
   PullStatusFailed,
+  type QueueEvent,
   type QueueRead,
+  queueEvents,
   queueRead,
 } from "./pullStatus.ts";
 export {

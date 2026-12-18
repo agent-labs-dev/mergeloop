@@ -60,6 +60,7 @@ import {
   V1Live,
   WebhooksLive,
 } from "../../src/index.ts";
+import { PullStatus } from "../../src/pullStatus.ts";
 import { QueueLanes, make as queuePort } from "../../src/queue.ts";
 import { GitHubAccess, type Installation } from "../../src/repoGitHub.ts";
 import { installationToken } from "../fakeGitHub.ts";
@@ -235,7 +236,7 @@ const queueOver = (wrap: (h: Reads) => Reads) =>
   Layer.effect(
     QueueHandlers,
     Effect.gen(function* () {
-      return queuePort(wrap(yield* History), yield* QueueLanes);
+      return queuePort(wrap(yield* History), yield* QueueLanes, yield* PullStatus);
     }),
   ) as unknown as Layer.Layer<never, never, never>;
 
@@ -265,7 +266,7 @@ export const readsAllTenants = queueOver((h) => {
 export const pageWithoutCursor = Layer.effect(
   QueueHandlers,
   Effect.gen(function* () {
-    const real = queuePort(yield* History, yield* QueueLanes);
+    const real = queuePort(yield* History, yield* QueueLanes, yield* PullStatus);
     return {
       ...real,
       history: (r: Parameters<typeof real.history>[0]) =>
@@ -278,7 +279,7 @@ export const pageWithoutCursor = Layer.effect(
 export const cursorDropsItsFilters = Layer.effect(
   QueueHandlers,
   Effect.gen(function* () {
-    const real = queuePort(yield* History, yield* QueueLanes);
+    const real = queuePort(yield* History, yield* QueueLanes, yield* PullStatus);
     type Request = Parameters<typeof real.history>[0];
     return {
       ...real,

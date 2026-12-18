@@ -6,7 +6,13 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import type { WebhooksHandlers } from "@mergeloop/api/handlers";
 import { rereads } from "@mergeloop/discovery";
-import { type BillingServices, fixedAt, Limiter, repoLanes } from "@mergeloop/handlers";
+import {
+  type BillingServices,
+  fixedAt,
+  Limiter,
+  queueEvents,
+  repoLanes,
+} from "@mergeloop/handlers";
 import * as Store from "@mergeloop/store";
 import { GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
 import {
@@ -272,6 +278,12 @@ export const makeWorld = async (options: Options = {}) => {
               Effect.provide(obj.context),
               Effect.orDie,
             );
+      },
+      events: (repoId, pr, limit) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed([])
+          : queueEvents(pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
       },
     }),
   );

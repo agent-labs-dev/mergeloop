@@ -23,7 +23,7 @@
 //
 // D1: `repos` at most `REPO_PAGES`; `set_repo` 1, and 1 more for a self-hosted App's credentials.
 import { BadRequest, Conflict, Internal, Unauthorized } from "@mergeloop/api/errors";
-import { notImplementedPort, ReposHandlers } from "@mergeloop/api/handlers";
+import { ReposHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews } from "@mergeloop/api/routes";
 import { CurrentCaller } from "@mergeloop/auth";
 import { RepoName, Str } from "@mergeloop/core";
@@ -36,8 +36,13 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { authError, internal, repo, workspace } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
+import { PullStatus } from "./pullStatus.ts";
 import { GitHubAccess, type GitHubAccessShape, githubError } from "./repoGitHub.ts";
 import { withBudget } from "./repoSettings.ts";
+import { prNumberOf } from "./v1Routes.ts";
+
+/** How many of a PR's events its status has: the Rust's `STATUS_EVENTS`. */
+export const STATUS_EVENTS = 10;
 
 /** Rows of the store's repos a read takes at once. */
 export const REPO_PAGE = 1000;
@@ -47,7 +52,6 @@ export const REPO_PAGES = 10;
 export const REPOS_BUDGET = 2 * MAX_LISTING_PAGES;
 
 const storeFailed = internal("the store");
-const later = notImplementedPort("repos");
 
 const logged = (message: string, annotations: Record<string, unknown>) =>
   Effect.logInfo(message).pipe(Effect.annotateLogs(annotations));
@@ -76,6 +80,7 @@ const storedRepos = (workspaces: Context.Service.Shape<typeof Workspaces>, id: n
 export const make = (d: {
   readonly access: GitHubAccessShape;
   readonly workspaces: Context.Service.Shape<typeof Workspaces>;
+  readonly status: Context.Service.Shape<typeof PullStatus>;
 }) =>
   onOneClock(
     ReposHandlers.of({
@@ -139,15 +144,35 @@ export const make = (d: {
           });
         }),
 
-      // Not ported: it runs the check its Rust handler runs first, then 501.
-      pullStatus: (r) =>
-        Effect.andThen(repo(r.params.id, r.params.owner, r.params.name), later.pullStatus(r)),
+      // `pull_status`: `caller.repo`, then the PR's state as `/api/v1` says it, and its latest
+      // events, newest first.
+      pullStatus: ({ params }) =>
+        Effect.gen(function* () {
+          const id = yield* repo(params.id, params.owner, params.name);
+          const number = yield* prNumberOf(params.number);
+          // `repo` refused a name that is none.
+          const name = Option.getOrThrow(RepoName.parse(`${params.owner}/${params.name}`));
+          const failed = internal("a PR's status");
+          const [state] = yield* d.status
+            .of(name, Option.some(id), [number])
+            .pipe(Effect.mapError(failed));
+          if (state === undefined) return yield* Effect.die("a read of one PR answered none");
+          const events = yield* d.status
+            .events(name, id, Option.some(number), STATUS_EVENTS)
+            .pipe(Effect.mapError(failed));
+          return { ...state, events };
+        }),
     }),
   );
 
-export const ReposLive: Layer.Layer<ReposHandlers, never, GitHubAccess | Workspaces> = Layer.effect(
-  ReposHandlers,
-  Effect.gen(function* () {
-    return make({ access: yield* GitHubAccess, workspaces: yield* Workspaces });
-  }),
-);
+export const ReposLive: Layer.Layer<ReposHandlers, never, GitHubAccess | Workspaces | PullStatus> =
+  Layer.effect(
+    ReposHandlers,
+    Effect.gen(function* () {
+      return make({
+        access: yield* GitHubAccess,
+        workspaces: yield* Workspaces,
+        status: yield* PullStatus,
+      });
+    }),
+  );

@@ -6,6 +6,7 @@ import {
   appKeyOf,
   InstanceDefaults,
   type QueueRead,
+  queueEvents,
   queueRead,
   repoLanes,
 } from "@mergeloop/handlers";
@@ -503,6 +504,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
          */
         read: (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
           provideStore(store.transaction(objectRead(repoId, repo, prs))),
+        /** Its queue events, newest first, of `pr` or of all, at most `limit` (`queueEvents`). */
+        events: (pr: number | null, limit: number) =>
+          provideStore(store.transaction(queueEvents(Option.fromNullishOr(pr), limit))),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

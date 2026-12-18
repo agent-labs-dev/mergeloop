@@ -41,6 +41,7 @@ import {
   type Polled,
   ProviderFailed,
   PullStatus,
+  type QueueEvent,
   QueueLanes,
   QueueLanesFailed,
   QueueLive,
@@ -334,6 +335,12 @@ export interface AppOptions extends Options {
   readonly lanesDown?: ReadonlyArray<number>;
   /** What each repo's object answers of some PRs (`QueueLanes.read`): by default nothing. */
   readonly queueRead?: (repoId: number, prs: ReadonlyArray<number>) => QueueRead;
+  /** What each repo's object answers of its events (`QueueLanes.events`): by default none. */
+  readonly queueEvents?: (
+    repoId: number,
+    pr: Option.Option<number>,
+    limit: number,
+  ) => ReadonlyArray<QueueEvent>;
 }
 
 /** Where the world's users reach MergeLoop, as its auth's world has it. */
@@ -454,6 +461,14 @@ export const app = (options: AppOptions = {}) => {
             return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
           }
           return Effect.succeed(options.queueRead?.(repoId, prs) ?? { lanes: [], exits: [] });
+        }),
+      events: (repoId, _name, pr, limit) =>
+        Effect.suspend(() => {
+          lanes.push(repoId);
+          if (options.lanesDown?.includes(repoId)) {
+            return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
+          }
+          return Effect.succeed(options.queueEvents?.(repoId, pr, limit) ?? []);
         }),
     }),
   );

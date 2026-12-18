@@ -210,8 +210,10 @@ const emptyPage = (j: unknown) =>
 
 /** As `caller.repo(id, repo)`: a user who reads it, or a token whose repo is the workspace's. */
 const eventsRule = (ok: number): Rule => ({
-  rust: "Caller, repo_name, then caller.repo(id, repo): a token that reads the repo goes on; then 501 here",
+  rust: "Caller, repo_name, then caller.repo(id, repo): a token that reads the repo goes on; then its events",
   status: { none: 401, setup: 401, user: ok, other: 404, token: ok },
+  holds: (_kind, a) =>
+    a.status !== 200 || Array.isArray(jsonOf(a)) ? undefined : "not a list of events",
 });
 
 /** A route not ported here: whatever it is called by, past the caller, 501 as before. */
@@ -584,8 +586,15 @@ export const RULES: Readonly<Record<string, Rule>> = {
     status: { none: 401, setup: 401, user: 204, other: 404, token: 403 },
   },
   "repos.pullStatus": {
-    rust: "Caller, repo_name, then caller.repo(id, repo); then 501 here",
-    status: { none: 401, setup: 401, user: 501, other: 404, token: 501 },
+    rust: "Caller, repo_name, then caller.repo(id, repo); then statuses, and the PR's events",
+    status: { none: 401, setup: 401, user: 200, other: 404, token: 200 },
+    holds: (_kind, a) => {
+      if (a.status !== 200) return undefined;
+      const v = jsonOf(a) as { repo?: string; number?: number; events?: unknown } | undefined;
+      return v?.repo === "o/r" && v.number === 7 && Array.isArray(v.events)
+        ? undefined
+        : `not #7's status: ${a.text.slice(0, 80)}`;
+    },
   },
   "settings.repoDefaults": workspaceRule(200),
   "settings.setRepoDefaults": workspaceRule(200),
@@ -730,7 +739,7 @@ export const RULES: Readonly<Record<string, Rule>> = {
     },
   ),
   "queue.openPulls": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
-  "queue.events": eventsRule(501),
+  "queue.events": eventsRule(200),
   "queue.events/otherRepo": eventsRule(404),
   "queue.events/unread": {
     ...eventsRule(404),

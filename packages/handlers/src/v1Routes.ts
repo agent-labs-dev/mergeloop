@@ -63,11 +63,14 @@ const answer = (
       .pipe(Effect.mapError(internal("a PR's status")));
   });
 
-/** The path's number, as one of a batch. */
-const one = (number: number | OutOfRange) =>
+/** A PR number in a path: refused past 32 bits, which no GitHub PR has. */
+export const prNumberOf = (number: number | OutOfRange): Effect.Effect<number, BadRequest> =>
   number instanceof OutOfRange || number > U32_MAX
     ? Effect.fail(new BadRequest({ message: "The PR number must be a PR's." }))
-    : Effect.succeed([number]);
+    : Effect.succeed(number);
+
+/** The path's number, as one of a batch. */
+const one = (number: number | OutOfRange) => Effect.map(prNumberOf(number), (n) => [n]);
 
 export const make = (status: PullStatus["Service"]) =>
   onOneClock(

@@ -78,6 +78,10 @@ export interface RunnerShape {
   readonly start: (request: J.Request) => Effect.Effect<R.Reply>;
   readonly status: () => Effect.Effect<{ attempt: number; state: R.State } | undefined>;
   readonly job: () => Effect.Effect<R.Job | undefined>;
+  /** What a requester asking for `attempt` is told. */
+  readonly result: (attempt: number) => Effect.Effect<JR.Told>;
+  /** The runner's own tables the object's SQLite holds now, by name. */
+  readonly tables: () => Effect.Effect<Array<string>>;
   readonly cancel: (digest: string) => Effect.Effect<void>;
   readonly ack: (attempt: number) => Effect.Effect<void>;
   readonly publisherFetched: (attempt: number, run: number) => Effect.Effect<void>;
@@ -345,6 +349,16 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         start: (request) => timed(Effect.orDie(runner.start(request))),
         status: () => timed(runner.status),
         job: () => timed(runner.job),
+        result: (attempt) => timed(Effect.orDie(runner.result(attempt))),
+        tables: () =>
+          Effect.sync(() =>
+            native.storage.sql
+              .exec<{ name: string }>(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'runner_%' ORDER BY name",
+              )
+              .toArray()
+              .map((r) => r.name),
+          ),
         cancel: (digest) => timed(runner.cancel(digest)),
         ack: (attempt) => timed(runner.ack(attempt)),
         publisherFetched: (a, r) => timed(runner.publisherFetched(a, r)),

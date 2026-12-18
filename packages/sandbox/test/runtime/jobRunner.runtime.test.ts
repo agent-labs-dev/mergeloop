@@ -269,6 +269,19 @@ test(
 );
 
 test(
+  "keeps no table for questions alone, and makes its tables on the first start",
+  Effect.gen(function* () {
+    const r = yield* runner("lazy");
+    expect(yield* r.call("status")).toBeNull();
+    expect(yield* r.call("result", 1)).toEqual({ _tag: "None" });
+    expect(yield* r.call("tables")).toEqual([]);
+    expect(yield* r.call("start", request())).toMatchObject({ _tag: "Accepted" });
+    expect(yield* r.call("tables")).toEqual(["runner_chunk", "runner_one", "runner_owed"]);
+    expect(yield* r.call("status")).toMatchObject({ attempt: 1 });
+  }),
+);
+
+test(
   "a transaction that fails partway keeps none of its writes",
   Effect.gen(function* () {
     const r = yield* runner("transaction");

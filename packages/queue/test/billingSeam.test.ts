@@ -63,6 +63,7 @@ const billing = (run: Run) => {
       Effect.tap(answer("jobStarted", id), () =>
         Effect.sync(() => asked.jobStarted.push(isPrivate)),
       ),
+    jobRefused: () => Effect.void,
     jobEnded: (isPrivate, id) =>
       Effect.tap(answer("jobEnded", id), () => Effect.sync(() => asked.jobEnded.push(isPrivate))),
   };

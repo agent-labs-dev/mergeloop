@@ -28,6 +28,7 @@ const behind = (s: State) => {
 const plan = (run: Run) => {
   const started = new Set<string>();
   const ended = new Set<string>();
+  const refused = new Set<string>();
   const down = { jobStarted: false, jobEnded: false };
   const unavailable = () => new BillingUnavailable({ reason: "the plan's store is down" });
   run.billing = {
@@ -42,12 +43,18 @@ const plan = (run: Run) => {
         ? Effect.fail(unavailable())
         : Effect.sync(() => void (isPrivate || ended.add(id))),
     // A refused run's take-back, on the runner's answer.
-    jobRefused: (isPrivate, id) => Effect.sync(() => void (isPrivate || ended.add(id))),
+    jobRefused: (isPrivate, id) => Effect.sync(() => void (isPrivate || refused.add(id))),
   };
   // Each run's count, by the job it is of.
   return {
     down,
-    counted: () => [...new Set([...started].filter((id) => !ended.has(id)).map(jobOfRun))].sort(),
+    counted: () =>
+      [
+        ...new Set([...started].filter((id) => !ended.has(id) && !refused.has(id)).map(jobOfRun)),
+      ].sort(),
+    /** The runs taken back as not run, and as refused: each told as such. */
+    notRun: () => [...ended],
+    refused: () => [...refused],
   };
 };
 
@@ -187,6 +194,10 @@ describe("what billing counts of a PR's jobs", () => {
                 5_000,
               );
               yield* path.holds(run);
+              // A refusal is taken back as a refusal, never as a run that did no work.
+              const refusing = path.name.startsWith("isRefusedByTheSandbox");
+              expect(p.refused().length > 0, "taken back as refused").toBe(refusing && !isPrivate);
+              if (refusing) expect(p.notRun(), "not as a run not run").toEqual([]);
               expect(p.counted()).toEqual(
                 path.counted?.() ?? (yield* theRustsCount(run, isPrivate)),
               );

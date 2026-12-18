@@ -284,7 +284,7 @@ export class Run {
       takenBack: (run, isPrivate, why) =>
         Effect.suspend(() =>
           why === "refused"
-            ? (this.billing?.jobRefused?.(isPrivate, run) ?? Effect.void)
+            ? (this.billing?.jobRefused(isPrivate, run) ?? Effect.void)
             : (this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
         ),
     };

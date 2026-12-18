@@ -289,6 +289,7 @@ describe("a gate this deployment cannot check", () => {
           counted.push(authors);
         }),
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(

@@ -17,7 +17,7 @@ import { failure } from "./support.ts";
 
 const ref = (pr: number) => restackRef(ID, pr);
 type World = ReturnType<typeof world>;
-const close = (w: World) => w.jobs.set(ID, { spec: stack(), open: false });
+const close = (w: World) => w.jobs.set(ID, { spec: stack(), open: false, startedAt: 0 });
 
 describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a sweep: its ref deleted and its layer stopped, never left running", () =>

@@ -51,7 +51,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
         base: TRUNK_SHA,
         failures: [{ name: "ci", details: "1 failed" }],
       } as SandboxJob;
-      w.jobs.set(ID, { spec: fix, open: true });
+      w.jobs.set(ID, { spec: fix, open: true, startedAt: 0 });
       expect(yield* w.adapter.sandbox.start(fix)).toBeUndefined();
       expect(w.runner.request(rid(1))).toMatchObject({ task: "fix", publishMode: "createOnly" });
       expect(yield* told(w, 1, out(FIXED))).toBe("acked");
@@ -70,7 +70,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
       Effect.gen(function* () {
         const w = world();
         const recheck = { ...stack(), task: "recheck", layer: 1, head: H2 } as SandboxJob;
-        w.jobs.set(ID, { spec: recheck, open: true });
+        w.jobs.set(ID, { spec: recheck, open: true, startedAt: 0 });
         expect(yield* w.adapter.sandbox.start(recheck)).toBeUndefined();
         expect(w.refs.get("refs/heads/pr-2")).toBe(H2);
         expect(w.starts()).toEqual([`start ${rid(3)}`]);
@@ -81,7 +81,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
     Effect.gen(function* () {
       const w = world();
       const one = { ...stack(), layers: stack().layers.slice(0, 1) };
-      w.jobs.set(ID, { spec: one, open: true });
+      w.jobs.set(ID, { spec: one, open: true, startedAt: 0 });
       yield* w.adapter.sandbox.start(one);
       expect(w.starts()).toEqual([`start ${rid(1)}`]);
       expect(w.records.get(ID)?.layers).toEqual([1]);
@@ -119,7 +119,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
     Effect.gen(function* () {
       const w = world();
       yield* w.adapter.sandbox.start(stack());
-      w.jobs.set(ID, { spec: rebaseJob(), open: true });
+      w.jobs.set(ID, { spec: rebaseJob(), open: true, startedAt: 0 });
       const d = w.runner.delivery(rid(1), out(C1), null, METERED);
       expect(yield* w.adapter.delivered(d)).toBe("ack");
       expect([w.spent.length, w.finished]).toEqual([1, []]);

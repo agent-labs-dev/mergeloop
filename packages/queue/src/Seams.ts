@@ -177,9 +177,9 @@ export class Billing extends Context.Service<
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
      * A run its runner refused to start for now: its count taken back, on the runner's answer, no
-     * other run's. Told by the sandbox, never by the loop; where none is bound, nothing is.
+     * other run's. Told by the sandbox, never by the loop.
      */
-    readonly jobRefused?: (
+    readonly jobRefused: (
       isPrivate: boolean,
       jobId: string,
     ) => Effect.Effect<void, BillingUnavailable>;
@@ -193,6 +193,7 @@ export class Billing extends Context.Service<
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
       jobEnded: () => Effect.void,
+      jobRefused: () => Effect.void,
     }),
   );
 }

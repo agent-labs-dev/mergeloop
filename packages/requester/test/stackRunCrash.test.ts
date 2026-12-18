@@ -43,13 +43,13 @@ interface Path {
 const fixWorld = () => {
   const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
   const job = { ...stack(), task: "fix", layer: 0, head: H1, base: TRUNK_SHA, failures: [] };
-  w.jobs.set(ID, { spec: job as SandboxJob, open: true });
+  w.jobs.set(ID, { spec: job as SandboxJob, open: true, startedAt: 0 });
   return [w, job as SandboxJob] as const;
 };
 const recheckWorld = () => {
   const w = world();
   const job = { ...stack(), task: "recheck", layer: 1, head: H2 };
-  w.jobs.set(ID, { spec: job as SandboxJob, open: true });
+  w.jobs.set(ID, { spec: job as SandboxJob, open: true, startedAt: 0 });
   return [w, job as SandboxJob] as const;
 };
 const FIXED = "f".repeat(40);

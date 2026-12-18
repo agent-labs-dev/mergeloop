@@ -33,6 +33,7 @@ it.effect(
           }
           return Effect.void;
         }),
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return Effect.provide(
@@ -134,6 +135,7 @@ it.effect(
           }
           return Effect.void;
         }),
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return Effect.provide(

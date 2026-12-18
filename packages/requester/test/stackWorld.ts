@@ -86,8 +86,8 @@ export const world = (o: Options = {}) => {
   const refusing = new Map<string, number>();
   const records = new Map<string, StackRecord>();
   const locks = new Map<string, Semaphore.Semaphore>();
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>([
-    [ID, { spec: stack(), open: true }],
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>([
+    [ID, { spec: stack(), open: true, startedAt: 0 }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
   /** Commits made in this world, by sha, as GitHub reads them; titles set on PRs; a key held. */

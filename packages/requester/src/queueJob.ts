@@ -65,16 +65,26 @@ export interface QueueJob {
   readonly spec: SandboxJob;
   /** It has no result yet. */
   readonly open: boolean;
+  /** When the queue recorded it, in unix milliseconds. */
+  readonly startedAt: number;
 }
 
 /**
  * How long the queue waits for a request it started, from the job's record: the runner's whole
  * allowance for a job (`JOB_CEILING_MS`) and a margin for its stopping and its delivery's first
  * tries. A rebase that ran out of time and is asked again as a merge, a second runner job, gives
- * its queue job as long again from then (`Deps.extended`).
+ * its queue job until `mergeWaitsUntil`.
  */
 export const DELIVERY_MARGIN_MS = 10 * 60_000;
 export const JOB_WAIT_MS = Runner.JOB_CEILING_MS + DELIVERY_MARGIN_MS;
+
+/**
+ * How long the queue waits for a rebase asked again as a merge: as long again as it waited for the
+ * rebase, from the job's record. The merge is asked before the queue's wait for the rebase ends,
+ * or the job is closed and no merge is asked, so this covers the latest the merge can need. The
+ * same however often it is written: a delivery taken again extends to the same deadline.
+ */
+export const mergeWaitsUntil = (job: QueueJob): number => job.startedAt + 2 * JOB_WAIT_MS;
 
 /** The digest the runner keys a request's job by, as a requester computes it. */
 export const digestOf = JobRunner.digestOf;

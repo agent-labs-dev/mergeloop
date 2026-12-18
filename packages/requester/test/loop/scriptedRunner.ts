@@ -214,6 +214,11 @@ export interface Control {
   restackFails: string | undefined;
   /** How many runner jobs began: each new record and each fresh attempt. */
   readonly began: () => number;
+  /**
+   * One PR's rebase finds its head where GitHub says it is: on its trunk or not. By default the
+   * script rebases a head whatever it is on.
+   */
+  asGitHubSays: boolean;
 }
 
 /**
@@ -242,7 +247,7 @@ const through = (run: Run) => {
   const s = run.gh.state;
   const gh = run.gh.service();
   /** Each queue job as the adapter was given it, and whether the queue still waits for it. */
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>();
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>();
   /** The request the script's job of each id is, by the script's job id. */
   const asked = new Map<string, string>();
   /** The first request of each queue job. */
@@ -269,6 +274,7 @@ const through = (run: Run) => {
     timesOut: false,
     restackFails: undefined,
     began: () => began,
+    asGitHubSays: false,
   };
   let began = 0;
   const queueJob = (named: Named): QueueJob | undefined => {
@@ -290,7 +296,10 @@ const through = (run: Run) => {
   const stackFixes = new Map<string, number>();
   /** The heads of the stacks' layers as their jobs found them. */
   const stackHeads = new Set<string>();
-  /** One PR's rebase is starting: the script rebases its head whatever it is on. */
+  /**
+   * One PR's rebase is starting: the script rebases its head whatever it is on. One flag will do:
+   * the queue takes one step at a time, and a step starts its jobs one after another.
+   */
   let rebaseStarting = false;
   /** The restack refs GitHub holds, and each move of a stack's branches it made. */
   const restackRefs = new Map<string, string>();
@@ -544,7 +553,7 @@ const through = (run: Run) => {
       takenBack: (key, isPrivate, why) =>
         Effect.suspend(() =>
           why === "refused"
-            ? (run.billing?.jobRefused?.(isPrivate, key) ?? Effect.void)
+            ? (run.billing?.jobRefused(isPrivate, key) ?? Effect.void)
             : (run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
         ),
     },
@@ -708,7 +717,9 @@ const through = (run: Run) => {
           bypassed.add(job.id);
           return run.rebase.start(job);
         }
-        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
+        // Recorded by the queue in the step that starts it: at the clock's now.
+        const startedAt = run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0;
+        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true, startedAt });
         // A stack's layers the run rebases: all of a rebase's, those above a fix's or re-check's.
         if (job.stacked)
           for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
@@ -716,7 +727,7 @@ const through = (run: Run) => {
         // The script logs each start; a job the adapter answers itself is one too.
         const starting = Effect.acquireUseRelease(
           Effect.sync(() => {
-            rebaseStarting = job.task === "rebase" && !job.stacked;
+            rebaseStarting = job.task === "rebase" && !job.stacked && !control.asGitHubSays;
           }),
           () => adapter.sandbox.start(job),
           () =>

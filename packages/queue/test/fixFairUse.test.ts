@@ -28,6 +28,7 @@ const plan = (run: Run, down: () => boolean) => {
       down()
         ? Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }))
         : Effect.sync(() => void counted.add(jobOfRun(id))),
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return counted;

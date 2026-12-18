@@ -232,26 +232,30 @@ describe("a stack's run and the fair-use count of its runs", () => {
       }),
   );
 
-  it.effect("is told of a private repo's stack as private, counted and taken back", () =>
-    Effect.gen(function* () {
-      const w = world();
-      const job = { ...stack(), private: true };
-      // The queue's own record of the job, as it began.
-      w.jobs.set(ID, { spec: job, open: true });
-      yield* w.run.begin(job);
-      yield* w.take(
-        w.runner.delivery(
-          rid(1),
-          failure("Unfinished"),
-          unfinished("unavailable", "credit balance is too low"),
-          METERED,
-        ),
-      );
-      expect(w.privately).toEqual([
-        ["counted", true],
-        ["takenBack", true],
-      ]);
-    }),
+  it.effect(
+    "is told whether its repo is private, counted and taken back: a stack that does not say is public",
+    () =>
+      Effect.gen(function* () {
+        for (const isPrivate of [true, false, undefined]) {
+          const w = world();
+          const job = isPrivate === undefined ? stack() : { ...stack(), private: isPrivate };
+          // The queue's own record of the job, as it began.
+          w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+          yield* w.run.begin(job);
+          yield* w.take(
+            w.runner.delivery(
+              rid(1),
+              failure("Unfinished"),
+              unfinished("unavailable", "credit balance is too low"),
+              METERED,
+            ),
+          );
+          expect(w.privately, `${isPrivate}`).toEqual([
+            ["counted", isPrivate === true],
+            ["takenBack", isPrivate === true],
+          ]);
+        }
+      }),
   );
 
   it.effect("a layer's delivery whose take-back fails is left unacked, to come again", () =>

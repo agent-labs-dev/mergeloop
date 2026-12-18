@@ -78,7 +78,9 @@ describe("a job the sandbox runs again", () => {
     const run = Run.new(new Fake(behind));
     run.rebase.delay = Duration.minutes(60);
     run.at(30 * MIN, () =>
-      Effect.flatMap(Queue, (q) => q.jobExtended(run.rebase.started[0] ?? "", 40 * MIN)),
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        Effect.flatMap(Queue, (q) => q.jobExtended(run.rebase.started[0] ?? "", now + 40 * MIN)),
+      ),
     );
     return Effect.provide(
       Effect.gen(function* () {
@@ -99,9 +101,10 @@ describe("a job the sandbox runs again", () => {
         const id = run.rebase.started[0] ?? "";
         const store = yield* QueueStore;
         const before = Option.getOrThrow(yield* store.job(id)).deadline;
-        yield* (yield* Queue).jobExtended(id, 1 * MIN);
+        const now = yield* Clock.currentTimeMillis;
+        yield* (yield* Queue).jobExtended(id, now + 1 * MIN);
         expect(Option.getOrThrow(yield* store.job(id)).deadline).toBe(before);
-        yield* (yield* Queue).jobExtended(id, 60 * MIN);
+        yield* (yield* Queue).jobExtended(id, now + 60 * MIN);
         expect(Option.getOrThrow(yield* store.job(id)).deadline).toBe(
           (yield* Clock.currentTimeMillis) + 60 * MIN,
         );
@@ -119,8 +122,9 @@ describe("a job the sandbox runs again", () => {
         const id = run.rebase.started[0] ?? "";
         const store = yield* QueueStore;
         const before = Option.getOrThrow(yield* store.job(id));
-        yield* (yield* Queue).jobExtended(id, 500 * MIN);
-        yield* (yield* Queue).jobExtended("never", 500 * MIN);
+        const now = yield* Clock.currentTimeMillis;
+        yield* (yield* Queue).jobExtended(id, now + 500 * MIN);
+        yield* (yield* Queue).jobExtended("never", now + 500 * MIN);
         expect(Option.getOrThrow(yield* store.job(id)).deadline).toBe(before.deadline);
         expect(yield* store.job("never")).toEqual(Option.none());
       }),

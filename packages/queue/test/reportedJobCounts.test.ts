@@ -29,6 +29,7 @@ it.effect("aStartWithNoSandboxIsNeitherCountedNorTakenBack", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void started.push(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(
@@ -157,6 +158,7 @@ it.effect("normalRebaseFailedCallsBillingJobEndedOnce", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(
@@ -189,6 +191,7 @@ it.effect("aJobThatFailedForAnotherReasonIsNotTakenBack", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void started.push(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(

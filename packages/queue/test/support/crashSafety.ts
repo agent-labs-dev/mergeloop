@@ -1016,6 +1016,7 @@ const counting = (run: Run): Told | undefined => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void told.started.add(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void told.ended.add(id)),
   };
   return told;

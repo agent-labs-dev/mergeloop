@@ -455,6 +455,17 @@ describe("the billing gate", () => {
     }).pipe(Effect.provide(env({ plans: store }, "on")));
   });
 
+  it.effect("takesBackARunTheRunnerRefusedOutOfThePlansStore", () => {
+    const store = plansOf({});
+    return Effect.gen(function* () {
+      const billing = yield* Billing;
+      yield* billing.jobStarted(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(1);
+      yield* billing.jobRefused(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(0);
+    }).pipe(Effect.provide(env({ plans: store }, "on")));
+  });
+
   it.effect("takesBackAJobItsRecordSaysWasNotRunAndKeepsOneItSaysRan", () => {
     const store = plansOf({});
     return Effect.gen(function* () {
@@ -562,15 +573,19 @@ describe("the adapter's runs", () => {
         jobRefused: (isPrivate, run) =>
           Effect.sync(() => void told.push(`refused ${run} ${isPrivate}`)),
       });
-      yield* runs.counted("R/main/1/1/0 q/1/1/0", false);
-      yield* runs.counted("R/main/1/1/0 q/1/1/0", true);
-      yield* runs.takenBack("R/main/1/1/0 q/1/1/0", true, "not run");
-      yield* runs.takenBack("R/main/1/1/0 q/1/1/0", true, "refused");
+      const run = "R/main/1/1/0 q/1/1/0";
+      for (const isPrivate of [false, true]) {
+        yield* runs.counted(run, isPrivate);
+        yield* runs.takenBack(run, isPrivate, "not run");
+        yield* runs.takenBack(run, isPrivate, "refused");
+      }
       expect(told).toEqual([
-        "counted R/main/1/1/0 q/1/1/0 false",
-        "counted R/main/1/1/0 q/1/1/0 true",
-        "not run R/main/1/1/0 q/1/1/0 true",
-        "refused R/main/1/1/0 q/1/1/0 true",
+        `counted ${run} false`,
+        `not run ${run} false`,
+        `refused ${run} false`,
+        `counted ${run} true`,
+        `not run ${run} true`,
+        `refused ${run} true`,
       ]);
     }),
   );

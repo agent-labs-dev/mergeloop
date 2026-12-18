@@ -24,6 +24,7 @@ it.effect("gateRefusedQueuedStackWithNewLayerDoesNotPostRemovalCommentOrDoubleEx
       ),
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return Effect.provide(

@@ -109,19 +109,24 @@ const world = (
     takeBackFails?: boolean;
     /** GitHub fails to read the trunk's rules. */
     rulesFail?: boolean;
+    /** The trunk's head as GitHub has it now, if not where the job was asked. */
+    trunkNow?: string;
+    /** The queue fails to extend a job this many times, as a step that dies before it does. */
+    extendFails?: number;
   } = {},
 ) => {
   const log: Array<string> = [];
   const runner = new FakeRunner(log, o.tag);
   /** Whether the plan's store is down as a run is counted. */
   const counts = { down: o.countFails === true };
+  let extendFails = o.extendFails ?? 0;
   /** Each run counted: its key, and how many runner calls came before it. */
   const counted: Array<[string, number]> = [];
   /** Each run taken back, by its key, and why. */
   const takenBack: Array<[string, string]> = [];
   /** Whether each count and take-back was told of a private repo. */
   const privately: Array<[string, boolean]> = [];
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>();
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>();
   const finished: Array<[string, JobResult]> = [];
   const recorded: Array<[number, ReadonlyArray<JobEvent>, string]> = [];
   const spent: Array<Spent> = [];
@@ -177,7 +182,7 @@ const world = (
           Effect.suspend(() =>
             name !== "main" && branch === GONE
               ? Effect.fail(new GitHubNotFound({ what: `branch ${name}` }))
-              : Effect.succeed(name === "main" ? TRUNK_SHA : branch),
+              : Effect.succeed(name === "main" ? (o.trunkNow ?? TRUNK_SHA) : branch),
           ),
         ),
       commitTree: (_, sha) => Effect.sync(() => commitOf(sha).tree),
@@ -216,7 +221,15 @@ const world = (
           ? Effect.fail(new Error("the vault is down"))
           : Effect.succeed((o.plan ?? []).includes(provider));
       }),
-    extended: (id, ms) => Effect.sync(() => void log.push(`extended ${id} ${ms}`)),
+    extended: (id, until) =>
+      Effect.suspend(() => {
+        if (extendFails > 0) {
+          extendFails -= 1;
+          return Effect.fail(new Error("the step died"));
+        }
+        log.push(`extended ${id} ${until}`);
+        return Effect.void;
+      }),
     job: (named) =>
       Effect.sync(() =>
         Option.fromNullishOr(
@@ -284,7 +297,7 @@ const world = (
     open: (job: SandboxJob) =>
       Effect.runPromise(
         Effect.andThen(
-          Effect.sync(() => jobs.set(job.id, { spec: job, open: true })),
+          Effect.sync(() => jobs.set(job.id, { spec: job, open: true, startedAt: 0 })),
           adapter.sandbox.start(job),
         ),
       ),
@@ -708,15 +721,17 @@ describe("a job's fair-use count", () => {
     expect([w.counted.map(([k]) => k), w.takenBack]).toEqual([[runKeyOf(ID, RID)], []]);
   });
 
-  it("is told of a private repo as private, counted and taken back", async () => {
-    const w = world();
-    await w.open(rebaseJob({ private: true }));
-    const ran = unfinished("unavailable", "credit balance is too low");
-    await run(take(w, w.runner.delivery(RID, failure("Unfinished"), ran, METERED)));
-    expect(w.privately).toEqual([
-      ["counted", true],
-      ["takenBack", true],
-    ]);
+  it("is told whether its repo is private, counted and taken back: a job that does not say is public", async () => {
+    for (const isPrivate of [true, false, undefined]) {
+      const w = world();
+      await w.open(rebaseJob(isPrivate === undefined ? {} : { private: isPrivate }));
+      const ran = unfinished("unavailable", "credit balance is too low");
+      await run(take(w, w.runner.delivery(RID, failure("Unfinished"), ran, METERED)));
+      expect(w.privately, `${isPrivate}`).toEqual([
+        ["counted", isPrivate === true],
+        ["takenBack", isPrivate === true],
+      ]);
+    }
   });
 
   it("of a delivery whose take-back fails leaves the delivery unacked, to come again", async () => {
@@ -736,6 +751,30 @@ describe("a job's fair-use count", () => {
       event: { kind: "Rebased", head: HEAD, base: TRUNK_SHA },
     });
     expect([w.counted, w.runner.calls]).toEqual([[], []]);
+  });
+
+  it("is kept on the trunk's head as it is now, not as the job was asked", async () => {
+    const now = "7".repeat(40);
+    const w = world({ behind: [], trunkNow: now });
+    expect(await w.open(rebaseJob())).toEqual({
+      kind: "event",
+      event: { kind: "Rebased", head: HEAD, base: now },
+    });
+  });
+
+  it("is never taken for a PR pushed to since the job was asked: the queue reads it again", async () => {
+    // Its new head is behind the trunk: the job's head, on it, says nothing of it.
+    const w = world({ behind: [`${TRUNK_SHA}..${"f".repeat(40)}`] });
+    w.setBranch("f".repeat(40));
+    expect(await w.open(rebaseJob())).toEqual({ kind: "event", event: { kind: "HeadMoved" } });
+    expect([w.counted, w.runner.calls]).toEqual([[], []]);
+  });
+
+  it("is counted and asked for a PR whose history GitHub cannot compare with the trunk's", async () => {
+    const w = world({ behind: [], unrelated: [ON_TRUNK] });
+    expect(await w.open(rebaseJob())).toBeUndefined();
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
+    expect(w.runner.calls).toEqual([`start ${RID}`]);
   });
 
   it("of a merge asked again moves no deadline while its ask fails, however often it comes", async () => {
@@ -875,7 +914,7 @@ describe("a delivered attempt", () => {
     ]);
     expect(w.runner.request(MERGE)).toMatchObject({ update: "merge", trunkSha: TRUNK_SHA });
     // A second runner job: the queue job gets as long again, once the merge is asked.
-    const extended = w.log.indexOf(`extended ${ID} ${JOB_WAIT_MS}`);
+    const extended = w.log.indexOf(`extended ${ID} ${2 * JOB_WAIT_MS}`);
     expect(extended).toBeGreaterThan(w.log.indexOf(`start ${MERGE}`));
     // The merge's own attempt is the job's result; each attempt's spend, under its run's key.
     await run(take(w, w.runner.delivery(MERGE, output(), null, metered)));
@@ -1250,5 +1289,43 @@ describe("a delivery whose meaning waits on a merge the runner is still taking",
     expect(w.finished).toEqual([]);
     expect(await run(take(w, d))).toBe("acked");
     expect(w.finished).toHaveLength(1);
+  });
+});
+
+// A merge asked again after a rebase that ran out of time: once the runner has taken it, its queue
+// job waits for it, to one deadline, however the step that asked ended and however often the
+// rebase's delivery comes again. An ask the runner never took moves no deadline.
+describe("a merge asked again that the runner took", () => {
+  const extensions = (w: ReturnType<typeof world>) => w.log.filter((l) => l.startsWith("extended"));
+  const UNTIL = `extended ${ID} ${2 * JOB_WAIT_MS}`;
+
+  it("gives its job its deadline, however the step that asked it ended", async () => {
+    for (const how of ["accepting, then through", "its answer lost", "the step died"] as const) {
+      const w = world(how === "the step died" ? { extendFails: 1 } : {});
+      await w.open(rebaseJob());
+      const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 90 min"));
+      if (how === "accepting, then through") {
+        w.runner.startsIn = "Accepting";
+        expect(await run(take(w, d)), how).toBe("left");
+        w.runner.goesThrough(MERGE);
+      } else {
+        if (how === "its answer lost") w.runner.answersLost = true;
+        expect(Exit.isFailure(await exitOf(take(w, d))), how).toBe(true);
+        w.runner.answersLost = false;
+      }
+      expect(await run(take(w, d)), how).toBe("acked");
+      expect(extensions(w), how).toEqual([UNTIL]);
+      expect(w.runner.began, how).toBe(2);
+    }
+  });
+
+  it("keeps the deadline of its first extension, however often the rebase's delivery comes", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 90 min"));
+    await run(take(w, d));
+    for (let i = 0; i < 5; i++) await run(take(w, d));
+    expect(new Set(extensions(w))).toEqual(new Set([UNTIL]));
+    expect(w.runner.began).toBe(2);
   });
 });

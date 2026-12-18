@@ -306,6 +306,7 @@ const billing = (held: Held, given: Given) =>
             ),
           queued: () => Effect.void,
           jobStarted: () => Effect.void,
+          jobRefused: () => Effect.void,
           jobEnded: () => Effect.void,
         }),
       );
@@ -352,6 +353,7 @@ export const doorEnv = Layer.mergeAll(
       gate: () => Effect.fail(new NotPorted({ feature: "billing", where: "the door" })),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     }),
   ),

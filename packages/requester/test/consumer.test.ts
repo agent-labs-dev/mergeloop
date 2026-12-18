@@ -14,6 +14,7 @@ import { TestClock } from "effect/testing";
 import { make } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered, RunnerPort, Taken } from "../src/contract.ts";
+import { memoryJobLock } from "../src/jobLock.ts";
 import { fixRequest, REQUESTER_TAG } from "../src/request.ts";
 import { REVIEW_TAG } from "../src/review.ts";
 import { FakeRunner } from "./fakeRunner.ts";
@@ -52,6 +53,7 @@ const adapterOf = (runner: RunnerPort) => {
     place: HERE,
     repo: Option.getOrThrow(RepoName.parse("o/r")),
     repoNodeId: Effect.succeed("R"),
+    lock: memoryJobLock(),
     runner,
     github: {
       behind: nothing,

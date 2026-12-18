@@ -30,6 +30,7 @@ import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
+import { memoryJobLock } from "../../src/jobLock.ts";
 import {
   fromRequesterId,
   layerOf,
@@ -368,6 +369,7 @@ const through = (run: Run) => {
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R_node"),
+    lock: memoryJobLock(),
     runner,
     github: gh,
     gitData: {

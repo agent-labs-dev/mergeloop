@@ -50,6 +50,7 @@ import {
   type Taken,
   type Who,
 } from "./contract.ts";
+import type { JobLock } from "./jobLock.ts";
 import {
   FIRST,
   fixRequest,
@@ -97,6 +98,8 @@ export interface Deps {
   /** The repo's GraphQL node id, which a branch's move names. */
   readonly repoNodeId: Effect.Effect<string, unknown>;
   readonly runner: RunnerPort;
+  /** One step of a queue job's at a time: its delivery's, its cancel's. */
+  readonly lock: JobLock;
   readonly github: Pick<
     GitHub["Service"],
     "behind" | "branchRules" | "branchSha" | "commitTree" | "commit"
@@ -314,13 +317,17 @@ export const make = (deps: Deps) => {
   const cancel = (id: string): Effect.Effect<void> =>
     partsOf(id) === undefined
       ? Effect.void
-      : Effect.forEach(
-          VARIANTS,
-          (v) =>
-            Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
-              s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
-            ).pipe(Effect.ignore),
-          { discard: true },
+      : // After any delivery's step of the job: one that started its merge has it stopped here.
+        deps.lock.exclusively(
+          id,
+          Effect.forEach(
+            VARIANTS,
+            (v) =>
+              Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
+                s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
+              ).pipe(Effect.ignore),
+            { discard: true },
+          ),
         );
 
   /** Whether `who` names a job of this requester, installation and repository. */
@@ -365,15 +372,24 @@ export const make = (deps: Deps) => {
       const task = d.request.task;
       // Never acked here: its own requester is to have it. Only a rebase or a fix is the queue's.
       if (named === undefined || (task !== "rebase" && task !== "fix")) return "leave" as const;
-      const record = Option.getOrUndefined(yield* deps.job(named));
       // Its queue job's id, as the queue made it (the repo's node id, the trunk, and the job's
-      // name): read again from the delivery when the queue has pruned the job's row.
-      const id =
-        record?.id ??
-        `${yield* deps.repoNodeId}/${d.request.trunk}/${named.pr}/${named.run}/${named.job}`;
+      // name), read from the delivery: the lock's key, whether or not the queue still has the row.
+      const lockKey = `${yield* deps.repoNodeId}/${d.request.trunk}/${named.pr}/${named.run}/${named.job}`;
+      return yield* deps.lock.exclusively(lockKey, take(d, named, lockKey));
+    });
+
+  /** Whether the queue still has job `named` open, read now: before each write it leads to. */
+  const open = (named: Named) =>
+    Effect.map(deps.job(named), (r) => Option.isSome(r) && r.value.open);
+
+  /** The step of a delivery of ours, alone among its job's: the job's row read first. */
+  const take = (d: Delivered, named: Named, lockKey: string) =>
+    Effect.gen(function* () {
       const pr = d.request.prNumber;
       const key = `${d.who.requesterId}:${d.attempt}`;
       const events = d.ran?.events ?? [];
+      const record = Option.getOrUndefined(yield* deps.job(named));
+      const id = record?.id ?? lockKey;
       // What it told and spent is kept whatever became of its queue job, its row pruned or not:
       // the delivery is the only way it leaves the runner, and the ack ends it.
       yield* deps.history.record(pr, events, key);
@@ -382,7 +398,7 @@ export const make = (deps: Deps) => {
           jobKey: id,
           attempt: rowAttempt(named.variant, d.attempt),
           pr,
-          task,
+          task: d.request.task === "fix" ? "fix" : "rebase",
           effort: d.request.settings.effort,
           metered: d.metered,
           events,
@@ -405,6 +421,8 @@ export const make = (deps: Deps) => {
           // The same rebase, onto the same head, as a merge: a second runner job, with as long
           // again from now. One the runner is still taking leaves this unacked, to come again.
           yield* deps.extended(id, JOB_WAIT_MS);
+          // Closed meanwhile (the queue ends a job outside this lock): no merge for it.
+          if (!(yield* open(named))) return yield* dropped(d, "its queue job has ended");
           if (
             yield* ask(
               runner,
@@ -435,6 +453,7 @@ export const make = (deps: Deps) => {
                     reason: `the agent proposed a title GitHub would not take: ${next.title}`,
                   })
                 : yield* Effect.gen(function* () {
+                    if (!(yield* open(named))) return undefined;
                     yield* deps.gitData.setTitle(repo, layerOf(job).number, next.title);
                     yield* deps.history.record(
                       pr,
@@ -443,6 +462,7 @@ export const make = (deps: Deps) => {
                     );
                     return event({ kind: "Retitled" });
                   });
+          if (result === undefined) return yield* dropped(d, "its queue job has ended");
           yield* deps.finished(id, result);
           break;
         }

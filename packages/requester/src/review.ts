@@ -19,11 +19,11 @@
 // so the worker takes it as a refusal and never tries again.
 import { RepoConfig, Review, type ReviewSettings } from "@mergeloop/core";
 import type { ReviewOutput } from "@mergeloop/protocol";
-import { Job, Spec } from "@mergeloop/sandbox";
+import { type Front, Job, Spec } from "@mergeloop/sandbox";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { Delivered } from "./contract.ts";
-import type { Place } from "./request.ts";
+import { type Delivered, ownedBy } from "./contract.ts";
+import { bytesAsSent, type Place } from "./request.ts";
 
 /** Who asks: the agent's review. */
 export const REVIEW_TAG = "review";
@@ -235,11 +235,14 @@ const answeredOf = (a: Review.Answered): Review.Answered => ({
 
 /** A request, or why none the runner takes can be made: then the review fails, saying so. */
 export type Built =
-  | { readonly _tag: "Request"; readonly request: Job.Request }
+  | { readonly _tag: "Request"; readonly request: Front.Asked }
   | { readonly _tag: "Unbuildable"; readonly why: string };
 
-const built = (request: Job.Request, what: string): Built => {
-  const taken = Job.decodeRequest(JSON.parse(JSON.stringify(request)));
+const built = (request: Front.Asked, what: string): Built => {
+  // Read as the runner reads it: with the tag the review's front binds.
+  const taken = Job.decodeRequest(
+    JSON.parse(JSON.stringify({ ...request, requesterTag: REVIEW_TAG })),
+  );
   if (taken._tag === "Request") return { _tag: "Request", request };
   return {
     _tag: "Unbuildable",
@@ -257,7 +260,6 @@ const asked = (a: Asked, requesterId: string) => {
   const [provider, model] = RepoConfig.agentModel(settings.agent, "review");
   const owner = a.repo.split("/")[0] ?? "";
   return {
-    requesterTag: REVIEW_TAG,
     installationId: a.place.installationId,
     repoId: a.place.repoId,
     requesterId,
@@ -301,12 +303,12 @@ export const reviewRequest = (a: ReviewAsk): Built => {
         depth: a.depth,
         max_turns: REVIEW_BASE_TURNS + a.files,
       },
-    }) as Job.Request;
+    }) as Front.Asked;
   const what = "what the review is told of earlier heads";
   const bare = built(build([]), what);
   const replying = a.sentBack.filter((x) => x.reply !== "").length;
   if (bare._tag === "Unbuildable" || replying === 0) return bare;
-  const room = Job.REQUEST_MAX_BYTES - Job.bytesOf(JSON.stringify(bare.request));
+  const room = Job.REQUEST_MAX_BYTES - bytesAsSent(bare.request, REVIEW_TAG);
   const share = Math.floor(room / replying);
   return built(
     build(a.sentBack.map((x) => (x.reply === "" ? "" : heldIn(x.reply, Job.TEXT_MAX, share)))),
@@ -344,7 +346,7 @@ export const answerRequest = (a: AnswerAsk): Built =>
         question: held(a.text),
         sent_back: a.sentBack,
       },
-    } as Job.Request,
+    } as Front.Asked,
     "the question and its finding",
   );
 
@@ -455,11 +457,7 @@ export const answerEnded = (d: Delivered): AnswerEnded => {
  */
 export const reviewDeliveryOf = (place: Place, d: Delivered): Option.Option<Named> => {
   const named = fromReviewId(d.who.requesterId);
-  return named !== undefined &&
-    d.who.requesterTag === REVIEW_TAG &&
-    d.who.installationId === place.installationId &&
-    d.who.repoId === place.repoId &&
-    d.request.task === named.kind
+  return named !== undefined && ownedBy(REVIEW_TAG, place, d.who) && d.request.task === named.kind
     ? Option.some(named)
     : Option.none();
 };

@@ -14,11 +14,15 @@
 // layer's PR besides.
 import { RepoConfig, type Spend } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
-import { Job } from "@mergeloop/sandbox";
+import { type Front, Job } from "@mergeloop/sandbox";
 import * as Schema from "effect/Schema";
 
 /** Who asks: the queue. */
 export const REQUESTER_TAG = "queue";
+
+/** A request's size as the runner takes it: with the tag its front binds. */
+export const bytesAsSent = (request: Front.Asked, tag: string): number =>
+  Job.bytesOf(JSON.stringify({ ...request, requesterTag: tag }));
 
 /** What a request is of its queue job. */
 export interface Variant {
@@ -167,7 +171,6 @@ const fixedLayer = (job: Extract<SandboxJob, { readonly task: "fix" }>) => {
 
 /** What every request of the job names: who asks, of which PR, in what repo and trunk. */
 export const asked = (place: Place, job: SandboxJob, requesterId: string, pr: number) => ({
-  requesterTag: REQUESTER_TAG,
   installationId: place.installationId,
   repoId: place.repoId,
   requesterId,
@@ -190,7 +193,7 @@ export const rebaseRequest = (
   mayMerge: boolean,
   onto: string,
   onPlan: boolean,
-): Job.Request => {
+): Front.Asked => {
   const pr = layerOf(job);
   const resolve = variant.beforeFix || (job.task === "rebase" && job.conflicts === "resolve");
   return {
@@ -218,10 +221,10 @@ export const fixRequest = (
   place: Place,
   job: Extract<SandboxJob, { readonly task: "fix" }>,
   onPlan: boolean,
-): Job.Request => {
+): Front.Asked => {
   const failures = job.failures.slice(0, Job.FAILURES_MAX);
   const { pr, requesterId, base, upstream } = fixedLayer(job);
-  const build = (details: number): Job.Request => ({
+  const build = (details: number): Front.Asked => ({
     ...asked(place, job, requesterId, pr.number),
     base,
     upstream,
@@ -240,7 +243,7 @@ export const fixRequest = (
   });
   for (let details = Job.DETAILS_MAX; ; details = Math.floor(details / 2)) {
     const request = build(details);
-    if (details === 0 || Job.bytesOf(JSON.stringify(request)) <= Job.REQUEST_MAX_BYTES - SLACK)
+    if (details === 0 || bytesAsSent(request, REQUESTER_TAG) <= Job.REQUEST_MAX_BYTES - SLACK)
       return request;
   }
 };

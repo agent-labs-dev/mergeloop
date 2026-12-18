@@ -1,0 +1,184 @@
+// The runner's rows over SQLite (`JobRunnerRows.ts`), here node's in-memory SQLite in place of the
+// object's own: nothing made until the first write; with no tables, every read is no rows and every
+// update or delete changes nothing; a failed transaction reads again what is there; and an object
+// that wakes with some of its tables has the rest made, and is read as it was.
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as C from "../src/custody.ts";
+import * as JR from "../src/JobRunner.ts";
+import * as Rows from "../src/JobRunnerRows.ts";
+import type * as R from "../src/runner.ts";
+import { harness } from "./support/custodyHarness.ts";
+import { requestOf } from "./support/request.ts";
+
+const Db = SqliteClient.layer({ filename: ":memory:" });
+const key = { attempt: 1, run: 1, name: "result.json" as const, seq: 0 };
+
+/** The runner's tables SQLite holds now, by name. */
+const tables = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    name: string;
+  }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'runner_%' ORDER BY name`;
+  return rows.map((r) => r.name);
+});
+
+/** A live job's record, as a real runner left it: its record, last attempt, custody and owed. */
+const live = Effect.gen(function* () {
+  const h = harness();
+  const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+  yield* runner.start(requestOf("review"));
+  yield* runner.settled;
+  // Its JobBox started: its run's custody holds the read token, its window open.
+  const custody = yield* h.storage.custody;
+  if (custody === undefined || h.minted.length === 0) throw new Error("no custody");
+  return { ...h.s, custody, token: h.minted[0] as string };
+});
+
+describe("the runner's rows with no tables", () => {
+  it.effect("make none for reads, updates and deletes, which find nothing and fail nothing", () =>
+    Effect.gen(function* () {
+      const { storage, parts, readStream } = yield* Rows.make;
+      expect([yield* storage.job, yield* storage.owed, yield* storage.spec]).toEqual([
+        undefined,
+        [],
+        undefined,
+      ]);
+      expect(yield* storage.lastAttempt).toBe(0);
+      yield* storage.retry(1, 5);
+      yield* storage.strike(1);
+      yield* storage.putJob(undefined);
+      yield* storage.forgetSpec;
+      yield* storage.purge(1);
+      yield* parts.delete(key);
+      expect(yield* readStream(key)).toBeUndefined();
+      expect(yield* storage.transaction(parts.read(key))).toBeUndefined();
+      // The lockless read is refused outside a transaction, tables or none.
+      expect(Exit.isFailure(yield* Effect.exit(parts.read(key)))).toBe(true);
+      expect(yield* tables).toEqual([]);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect(
+    "make them on the first insert, and run an update and a delete after it in its transaction",
+    () =>
+      Effect.gen(function* () {
+        const { storage } = yield* Rows.make;
+        yield* storage.transaction(
+          Effect.gen(function* () {
+            yield* storage.putSpec("the spec");
+            yield* storage.owe([{ _tag: "Purge", attempt: 1 }], 0);
+            const [owed] = yield* storage.owed;
+            yield* storage.retry(owed?.id ?? 0, 9);
+            expect((yield* storage.owed)[0]?.tries).toBe(1);
+            yield* storage.strike(owed?.id ?? 0);
+            yield* storage.forgetSpec;
+          }),
+        );
+        expect([yield* storage.owed, yield* storage.spec]).toEqual([[], undefined]);
+        expect(yield* tables).toEqual(["runner_chunk", "runner_one", "runner_owed"]);
+        // Read after, through the same rows: what is written is there.
+        yield* storage.putSpec("again");
+        expect(yield* storage.spec).toBe("again");
+      }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("a transaction that fails", () => {
+  it.effect("leaves what was written before it read as it was", () =>
+    Effect.gen(function* () {
+      const { storage } = yield* Rows.make;
+      yield* storage.putSpec("kept");
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            storage.transaction(Effect.andThen(storage.putSpec("lost"), Effect.die("crash"))),
+          ),
+        ),
+      ).toBe(true);
+      expect(yield* storage.spec).toBe("kept");
+      yield* storage.owe([{ _tag: "Purge", attempt: 1 }], 0);
+      expect(yield* storage.owed).toHaveLength(1);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("as the first insert, leaves no table, and the next insert makes them", () =>
+    Effect.gen(function* () {
+      const { storage } = yield* Rows.make;
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(
+            storage.transaction(Effect.andThen(storage.putSpec("lost"), Effect.die("crash"))),
+          ),
+        ),
+      ).toBe(true);
+      expect(yield* tables).toEqual([]);
+      expect(yield* storage.spec).toBeUndefined();
+      yield* storage.putSpec("written");
+      expect(yield* storage.spec).toBe("written");
+    }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("an object that wakes", () => {
+  it.effect("with every table, reads what it holds", () =>
+    Effect.gen(function* () {
+      const first = yield* Rows.make;
+      yield* first.storage.putSpec("held");
+      const again = yield* Rows.make;
+      expect(yield* again.storage.spec).toBe("held");
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect("with some of its tables, makes the rest, reads all it held, and keeps its alarm", () =>
+    Effect.gen(function* () {
+      const s = yield* live;
+      const job = s.job as R.Job;
+      const first = yield* Rows.make;
+      yield* first.storage.putJob(job);
+      yield* first.storage.setLastAttempt(s.last);
+      yield* first.storage.putCustody(s.custody);
+      // Held, in its open window: nothing owed while the run is live.
+      expect(C.owed(C.ended(s.custody, C.live(job, 0), 0), 0)).toEqual([]);
+      yield* first.storage.owe(
+        s.owed.map((o) => o.command),
+        0,
+      );
+      const sql = yield* SqlClient.SqlClient;
+      // An older version's object: one table of today's list is not there.
+      yield* sql.unsafe("DROP TABLE runner_chunk");
+      const woken = yield* Rows.make;
+      expect(yield* tables).toEqual(["runner_chunk", "runner_one", "runner_owed"]);
+      expect(yield* woken.storage.job).toEqual(job);
+      expect(yield* woken.storage.lastAttempt).toBe(s.last);
+      // Its custody as it was, the token held; and owed a revoke once its window closes.
+      const custody = yield* woken.storage.custody;
+      expect(custody).toEqual(s.custody);
+      expect(C.owed(C.ended(custody as C.Ledger, undefined, 0), 0)).toEqual([s.token]);
+      expect((yield* woken.storage.owed).map((o) => o.command)).toEqual(
+        s.owed.map((o) => o.command),
+      );
+      expect(yield* woken.storage.transaction(woken.parts.read(key))).toBeUndefined();
+      // Its alarm, as the object's runner wakes on it with the job read: kept, not deleted.
+      let at: number | null = 123;
+      const alarm = {
+        get: Effect.sync(() => at),
+        set: (t: number) =>
+          Effect.sync(() => {
+            at = t;
+          }),
+        delete: Effect.sync(() => {
+          at = null;
+        }),
+      };
+      const runner = yield* JR.make(woken.storage, alarm, harness().ports);
+      yield* runner.alarm;
+      yield* runner.settled;
+      expect(at).not.toBeNull();
+      expect(yield* woken.storage.job).toMatchObject({ attempt: job.attempt });
+    }).pipe(Effect.provide(Db)),
+  );
+});

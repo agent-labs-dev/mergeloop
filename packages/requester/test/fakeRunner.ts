@@ -5,19 +5,27 @@
 // and acked whose attempt never started (`NotStarted`, `BootFailed`) begins a fresh attempt; any
 // other is accepted again. A cancel stops an attempt before its result, but one still being
 // accepted takes none. It delivers what a test says an attempt ended with, until acked.
+//
+// Its runners are reached as the platform's are, by the job's key, through a front built with
+// the requester's tag (`Front.make`): `port` is the queue's front, `front(tag)` any other's over
+// the same runners. A test of what a real runner does end to end uses `memoryRunners` over the
+// runner itself; this fake keeps what a real one cannot be made to do on cue.
 import type { Metered } from "@mergeloop/core";
 import type { JobResult } from "@mergeloop/protocol";
-import type { Job, Runner } from "@mergeloop/sandbox";
+import { Front, type Job, JobRunner, type Runner, Sender } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import { digestOf } from "../src/adapter.ts";
-import type { Delivered, RunnerPort, Status, Who } from "../src/contract.ts";
+import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../src/contract.ts";
+import { REQUESTER_TAG } from "../src/request.ts";
 
 export interface Held {
+  /** The job's key, as its front reached its runner. */
+  readonly key: string;
   readonly request: Job.Request;
   readonly digest: string;
   attempt: number;
   /** As `Runner.stateOf` names them; `Notifying` until acked, then `Delivered`. */
-  state: "Accepting" | "Leased" | "Running:agent" | "Stopping" | "Notifying" | "Delivered";
+  state: "Accepting" | "Leased" | "Running:working" | "Stopping" | "Notifying" | "Delivered";
   /** How its attempt ended, once delivered. */
   ending?: Runner.Result;
 }
@@ -30,7 +38,20 @@ export class FakeRunner {
   readonly calls: Array<string> = [];
 
   /** `log`, if given, has every call too: a test's one log of what each side did, in order. */
-  constructor(private readonly log?: Array<string>) {}
+  constructor(
+    private readonly log?: Array<string>,
+    tag: string = REQUESTER_TAG,
+  ) {
+    this.port = this.front(tag);
+  }
+
+  /** The requester's front: the queue's, unless the fake was made with another tag. */
+  readonly port: RunnerPort;
+
+  /** The front of the requester `tag`, over these same runners. */
+  front(tag: string): RunnerPort {
+    return Front.make(tag, (key) => Effect.succeed(this.runnerOf(key)));
+  }
 
   private call(c: string) {
     this.calls.push(c);
@@ -42,67 +63,79 @@ export class FakeRunner {
    * A new request stays in this state: `Accepting`, as a runner that has yet to lease it, its
    * start answered `Refused("Accepting")` until a test says it went through or rolled back.
    */
-  startsIn: Held["state"] = "Running:agent";
-
-  static key = (who: Who) =>
-    JSON.stringify([who.requesterTag, who.installationId, who.repoId, who.requesterId]);
+  startsIn: Held["state"] = "Running:working";
 
   /** How many runner jobs began: each new record and each fresh attempt. */
   began = 0;
 
-  readonly port: RunnerPort = {
-    start: (request) =>
-      Effect.flatMap(digestOf(request), (digest) =>
-        Effect.sync(() => {
-          this.call(`start ${request.requesterId}`);
-          if (this.refusing !== undefined)
-            return { _tag: "Refused", reason: this.refusing } as const;
-          const k = FakeRunner.key(request);
-          const at = this.held.get(k);
-          const retryable =
-            at?.state === "Delivered" &&
-            at.ending?._tag === "Failure" &&
-            (at.ending.failure === "NotStarted" || at.ending.failure === "BootFailed");
-          if (at === undefined || (retryable && at.digest === digest)) {
-            this.began += 1;
-            const h: Held = {
-              request,
-              digest,
-              attempt: (at?.attempt ?? 0) + 1,
-              state: this.startsIn,
-            };
-            this.held.set(k, h);
-            return accepting(h)
-              ? ({ _tag: "Refused", reason: "Accepting" } as const)
-              : ({ _tag: "Accepted", acceptedAt: 0 } as const);
-          }
-          if (at.digest !== digest) return { _tag: "IdReused" } as const;
-          if (accepting(at)) return { _tag: "Refused", reason: "Accepting" } as const;
-          return { _tag: "Accepted", acceptedAt: 0 } as const;
-        }),
-      ),
-    status: (who) =>
-      Effect.sync((): Status | undefined => {
-        const at = this.held.get(FakeRunner.key(who));
+  /** The runner of the job of `key`. */
+  private runnerOf(k: string): Front.RunnerApi<RunnerUnavailable> {
+    return {
+      start: (input) => {
+        const request = input as Job.Request;
+        return Effect.flatMap(digestOf(request), (digest) =>
+          Effect.sync(() => {
+            this.call(`start ${request.requesterId}`);
+            if (this.refusing !== undefined)
+              return { _tag: "Refused", reason: this.refusing } as const;
+            const at = this.held.get(k);
+            const retryable =
+              at?.state === "Delivered" &&
+              at.ending?._tag === "Failure" &&
+              (at.ending.failure === "NotStarted" || at.ending.failure === "BootFailed");
+            if (at === undefined || (retryable && at.digest === digest)) {
+              this.began += 1;
+              const h: Held = {
+                key: k,
+                request,
+                digest,
+                attempt: (at?.attempt ?? 0) + 1,
+                state: this.startsIn,
+              };
+              this.held.set(k, h);
+              return accepting(h)
+                ? ({ _tag: "Refused", reason: "Accepting" } as const)
+                : ({ _tag: "Accepted", acceptedAt: 0 } as const);
+            }
+            if (at.digest !== digest) return { _tag: "IdReused" } as const;
+            if (accepting(at)) return { _tag: "Refused", reason: "Accepting" } as const;
+            return { _tag: "Accepted", acceptedAt: 0 } as const;
+          }),
+        );
+      },
+      status: Effect.sync((): Status | undefined => {
+        const at = this.held.get(k);
         return at === undefined
           ? undefined
           : { attempt: at.attempt, digest: at.digest, state: at.state };
       }),
-    cancel: (who, digest) =>
-      Effect.sync(() => {
-        this.call(`cancel ${who.requesterId}`);
-        const at = this.held.get(FakeRunner.key(who));
-        // As the runner's: a request still being accepted takes no cancel.
-        if (at?.digest === digest && at.state === "Running:agent") at.state = "Stopping";
-      }),
-    ack: (who, attempt) =>
-      Effect.sync(() => {
-        this.call(`ack ${who.requesterId} ${attempt}`);
-        const at = this.held.get(FakeRunner.key(who));
-        if (at !== undefined && at.attempt === attempt && at.state === "Notifying")
-          at.state = "Delivered";
-      }),
-  };
+      cancel: (digest) =>
+        Effect.sync(() => {
+          const at = this.held.get(k);
+          this.call(`cancel ${at?.request.requesterId ?? k}`);
+          // As the runner's: a request still being accepted takes no cancel.
+          if (at?.digest === digest && at.state === "Running:working") at.state = "Stopping";
+        }),
+      result: (attempt) =>
+        Effect.suspend((): Effect.Effect<JobRunner.Told, JobRunner.DeliveryUnreadable> => {
+          this.call(`result ${this.held.get(k)?.request.requesterId ?? k} ${attempt}`);
+          const at = `${k}#${attempt}`;
+          if (this.purged.has(at)) return Effect.succeed({ _tag: "Gone" } as const);
+          const d = this.told.get(at);
+          if (d === undefined) return Effect.succeed({ _tag: "None" } as const);
+          if (this.unreadable)
+            return Effect.fail(new JobRunner.DeliveryUnreadable({ part: "a part the done names" }));
+          return Effect.succeed({ _tag: "Delivered", delivered: d } as const);
+        }),
+      ack: (attempt) =>
+        Effect.sync(() => {
+          const at = this.held.get(k);
+          this.call(`ack ${at?.request.requesterId ?? k} ${attempt}`);
+          if (at !== undefined && at.attempt === attempt && at.state === "Notifying")
+            at.state = "Delivered";
+        }),
+    };
+  }
 
   /** The one request asked under `requesterId`. */
   request(requesterId: string): Job.Request {
@@ -123,14 +156,14 @@ export class FakeRunner {
   goesThrough(requesterId: string): void {
     const h = this.find(requesterId);
     if (!accepting(h)) throw new Error(`${requesterId} is not being accepted`);
-    h.state = "Running:agent";
+    h.state = "Running:working";
   }
 
   /** The request still being accepted rolls back, as at its stale window: the runner has none. */
   rollsBack(requesterId: string): void {
     const h = this.find(requesterId);
     if (!accepting(h)) throw new Error(`${requesterId} is not being accepted`);
-    this.held.delete(FakeRunner.key(h.request));
+    this.held.delete(h.key);
   }
 
   /** What the runner delivers for `requesterId`'s current attempt, ended as `ending`. */
@@ -145,7 +178,7 @@ export class FakeRunner {
     h.state = "Notifying";
     h.ending = ending;
     const r = h.request;
-    return {
+    const d: Delivered = {
       who: {
         requesterTag: r.requesterTag,
         installationId: r.installationId,
@@ -161,5 +194,26 @@ export class FakeRunner {
       answer: null,
       metered,
     };
+    this.told.set(`${h.key}#${d.attempt}`, d);
+    return d;
+  }
+
+  /** The deliveries told, by who and attempt, as `result` reads them. */
+  readonly told = new Map<string, Delivered>();
+  /** The attempts whose results are no longer kept, read as `Gone`. */
+  readonly purged = new Set<string>();
+  /** Whether a read of a told result fails, as one the runner cannot read whole. */
+  unreadable = false;
+
+  /** `requesterId`'s attempt `attempt` is no longer kept: its result reads `Gone`. */
+  purge(requesterId: string, attempt: number): void {
+    const k = `${this.find(requesterId).key}#${attempt}`;
+    this.told.delete(k);
+    this.purged.add(k);
+  }
+
+  /** The runner's message that `d`'s result is told, as its sender sends it. */
+  message(d: Pick<Delivered, "who" | "attempt">): string {
+    return Sender.encode({ who: d.who, attempt: d.attempt });
   }
 }

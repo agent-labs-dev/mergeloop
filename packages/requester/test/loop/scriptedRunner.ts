@@ -22,14 +22,22 @@ import { Trailers } from "@mergeloop/core";
 import { Checks, GitHubFailed } from "@mergeloop/github";
 import type { JobResult as Ran } from "@mergeloop/protocol";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
-import { Job, Runner } from "@mergeloop/sandbox";
+import { type Front, Job, type JobRunner, Runner, Sender } from "@mergeloop/sandbox";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
-import type { Delivered, RunnerPort, Status, Who } from "../../src/contract.ts";
-import { fromRequesterId, layerOf, type Named, names, settingsOf } from "../../src/request.ts";
+import { consumer, dispatch } from "../../src/consumer.ts";
+import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
+import {
+  fromRequesterId,
+  layerOf,
+  type Named,
+  names,
+  REQUESTER_TAG,
+  settingsOf,
+} from "../../src/request.ts";
 import { RETITLED } from "../../src/result.ts";
 
 const PLACE = { installationId: 1, repoId: 1, publicUrl: "https://mergeloop.test" };
@@ -139,7 +147,7 @@ interface Held {
   readonly queueId: string;
   attempt: number;
   /** `Notifying` until acked, then `Delivered`, as `Runner.stateOf` names them. */
-  state: "Accepting" | "Running:agent" | "Stopping" | "Notifying" | "Delivered";
+  state: "Accepting" | "Running:working" | "Stopping" | "Notifying" | "Delivered";
   /** When the runner began taking it, and how it ends that, for one still being accepted. */
   acceptedAt: number;
   ends?: "goesThrough" | "rollsBack";
@@ -160,6 +168,27 @@ export interface Control {
   readonly began: () => number;
 }
 
+/**
+ * The queue's front over the script's runners: its tag bound as `Front.make` binds it, each job
+ * reached by who it is. Unlike `Front.make`, it does not decode a request: the queue's loop world
+ * names its commits (`pr-1-v0`, `trunk-0`), which the runner's decode refuses as no commit's id.
+ */
+const scriptedFront = (
+  tag: string,
+  runnerOf: (key: string) => Front.RunnerApi<RunnerUnavailable>,
+): RunnerPort => {
+  const of = (job: Front.JobOf) =>
+    runnerOf(JSON.stringify([tag, job.installationId, job.repoId, job.requesterId]));
+  return {
+    tag,
+    start: (request) => of(request).start({ ...request, requesterTag: tag }),
+    status: (job) => of(job).status,
+    cancel: (job, digest) => of(job).cancel(digest),
+    ack: (job, attempt) => of(job).ack(attempt),
+    result: (job, attempt) => of(job).result(attempt),
+  };
+};
+
 /** The adapter, over a runner the run's script drives, for one run. */
 const through = (run: Run) => {
   const s = run.gh.state;
@@ -171,8 +200,8 @@ const through = (run: Run) => {
   /** The first request of each queue job. */
   const firsts = new Map<string, Job.Request>();
   const held = new Map<string, Held>();
-  const key = (who: Who) =>
-    JSON.stringify([who.requesterTag, who.installationId, who.repoId, who.requesterId]);
+  /** The results the runner has told, by who and attempt, as `result` reads them. */
+  const results = new Map<string, Delivered>();
   /** Attempts the runner ends itself, or brings again, by token: the script's completions carry them. */
   const owed = new Map<
     string,
@@ -248,15 +277,17 @@ const through = (run: Run) => {
         held.delete(k);
         return;
       }
-      h.state = "Running:agent";
+      h.state = "Running:working";
       const named = fromRequesterId(h.request.requesterId);
       const record = named === undefined ? undefined : queueJob(named);
       if (named === undefined || record === undefined) return;
       yield* runs(k, h, record.spec, named);
     });
-  const runner: RunnerPort = {
-    start: (request) =>
+  /** The runner of the job of key `k`, as the queue's front reaches it. */
+  const runnerOf = (k: string): Front.RunnerApi<RunnerUnavailable> => ({
+    start: (input) =>
       Effect.gen(function* () {
+        const request = input as Job.Request;
         const named = fromRequesterId(request.requesterId);
         const record = named === undefined ? undefined : queueJob(named);
         if (named === undefined || record === undefined) return yield* Effect.die("an unknown job");
@@ -264,7 +295,6 @@ const through = (run: Run) => {
         const rules = yield* Effect.orDie(gh.branchRules(REPO, job.trunk));
         holdsTo(job, request, named, s.trunkOf(job.trunk), firsts.get(job.id), rules);
         const digest = yield* digestOf(request);
-        const k = key(request);
         yield* settled(k);
         const before = held.get(k);
         // As the runner's: a fresh attempt only of one delivered whose attempt never started.
@@ -290,7 +320,7 @@ const through = (run: Run) => {
           digest,
           queueId: job.id,
           attempt: (before?.attempt ?? 0) + 1,
-          state: slow ? "Accepting" : "Running:agent",
+          state: slow ? "Accepting" : "Running:working",
           acceptedAt: now,
           ...(slow ? { ends: holding.ends } : {}),
         };
@@ -300,34 +330,38 @@ const through = (run: Run) => {
         yield* runs(k, h, job, named);
         return { _tag: "Accepted", acceptedAt: 0 } as const;
       }),
-    status: (who) =>
+    status: Effect.gen(function* () {
+      yield* settled(k);
+      const h = held.get(k);
+      return h === undefined
+        ? undefined
+        : ({ attempt: h.attempt, digest: h.digest, state: h.state } satisfies Status);
+    }),
+    cancel: (digest) =>
       Effect.gen(function* () {
-        yield* settled(key(who));
-        const h = held.get(key(who));
-        return h === undefined
-          ? undefined
-          : ({ attempt: h.attempt, digest: h.digest, state: h.state } satisfies Status);
-      }),
-    cancel: (who, digest) =>
-      Effect.gen(function* () {
-        yield* settled(key(who));
-        const h = held.get(key(who));
-        if (h === undefined)
-          return yield* Effect.die(`a cancel of ${who.requesterId}, never asked`);
+        yield* settled(k);
+        const h = held.get(k);
+        if (h === undefined) return yield* Effect.die(`a cancel of ${k}, never asked`);
         if (h.digest !== digest)
-          return yield* Effect.die(`a cancel of ${who.requesterId}, another digest`);
+          return yield* Effect.die(`a cancel of ${h.request.requesterId}, another digest`);
         // As the runner's: one still being accepted takes no cancel.
-        if (h.state === "Running:agent") h.state = "Stopping";
+        if (h.state === "Running:working") h.state = "Stopping";
       }),
-    ack: (who, attempt) =>
+    result: (attempt) =>
+      Effect.sync((): JobRunner.Told => {
+        const d = results.get(`${k}#${attempt}`);
+        return d === undefined ? { _tag: "None" } : { _tag: "Delivered", delivered: d };
+      }),
+    ack: (attempt) =>
       Effect.suspend(() => {
-        const h = held.get(key(who));
+        const h = held.get(k);
         if (h === undefined || attempt > h.attempt)
-          return Effect.die(`an ack of ${who.requesterId} attempt ${attempt}, never delivered`);
+          return Effect.die(`an ack of ${k} attempt ${attempt}, never delivered`);
         if (attempt === h.attempt && h.state === "Notifying") h.state = "Delivered";
         return Effect.void;
       }),
-  };
+  });
+  const runner = scriptedFront(REQUESTER_TAG, runnerOf);
   /** A re-check's commits, as GitHub would have them: on its parent, of its tree. */
   const recheckOf = new Map<string, string>();
   const adapter = make({
@@ -415,12 +449,16 @@ const through = (run: Run) => {
         answer: null,
         metered: null,
       };
-      const taken = yield* adapter.delivered(delivered);
-      if (taken === "not yet") {
+      // The runner's message, through the requester's consumer, as the platform would hand it.
+      results.set(`${k}#${delivered.attempt}`, delivered);
+      const taken = yield* dispatch([
+        consumer({ runner, delivered: adapter.delivered, started: adapter.started }),
+      ])(Sender.encode({ who: delivered.who, attempt: delivered.attempt }));
+      if (taken === "left") {
         const now = yield* Clock.currentTimeMillis;
         return owe(k, now + Runner.TICK_MS * 2 ** Math.min(tries, 8), ending, ran, tries + 1);
       }
-      if (taken !== "taken" || held.get(k)?.state !== "Delivered")
+      if (taken !== "acked" || held.get(k)?.state !== "Delivered")
         return yield* Effect.die(`a delivery of ${r.requesterId} the adapter did not take`);
     });
   return {

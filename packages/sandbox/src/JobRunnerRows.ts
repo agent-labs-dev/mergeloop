@@ -31,15 +31,21 @@ export const streamBody = (stream: ReadableStream<Uint8Array>): StreamBody => ({
   cancel: Effect.promise(() => stream.cancel().catch(() => undefined)),
 });
 
-const TABLES = [
-  "CREATE TABLE IF NOT EXISTS runner_one (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+/** Each table, by its name, and how it is made: the one list the check of what is made reads too. */
+export const TABLES: ReadonlyArray<readonly [string, string]> = [
+  ["runner_one", "(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT"],
   // AUTOINCREMENT: an id is never used again, even once the row is gone.
   // `at`: when it is next tried; `tries`: how many times it was picked to run.
-  "CREATE TABLE IF NOT EXISTS runner_owed (id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT",
-  "CREATE TABLE IF NOT EXISTS runner_chunk (part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq)) STRICT",
+  [
+    "runner_owed",
+    "(id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT",
+  ],
+  [
+    "runner_chunk",
+    "(part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq)) STRICT",
+  ],
 ];
 
-/** The rows, over the object's SQLite. Creates its tables first. */
 /**
  * The chunks `seqs` as one stream, each read by `chunk` only when the reader asks for it. A chunk
  * gone meanwhile errors the stream: the reader is never handed a part short of what it holds.
@@ -73,22 +79,61 @@ export const make = Effect.gen(function* () {
   const lock = yield* Semaphore.make(1);
   const run = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
     Effect.provideService(e, SqlClient.SqlClient, sql).pipe(Effect.orDie);
-  for (const t of TABLES) yield* run(sql.unsafe(t));
+  // Nothing is made until the first row is written: an object only asked, and never written, keeps
+  // no table. What is there is read as it wakes, and again after a transaction that failed, which
+  // may have taken the tables it made with it: none, nothing is made; every one, all is made; some
+  // (an older object that a newer list has more tables for), the missing ones are made at once.
+  const makeAll = Effect.forEach(
+    TABLES,
+    ([name, columns]) => run(sql.unsafe(`CREATE TABLE IF NOT EXISTS ${name} ${columns}`)),
+    { discard: true },
+  );
+  const there = Effect.gen(function* () {
+    const rows = yield* run(
+      sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`,
+    );
+    const names = new Set(rows.map((r) => r.name));
+    const found = TABLES.filter(([name]) => names.has(name)).length;
+    if (found === 0) return false;
+    if (found < TABLES.length) yield* makeAll;
+    return true;
+  });
+  let made = yield* there;
+  /** A query: what it finds, or what it would find in no table, with none made yet. */
+  const query = <A>(e: Effect.Effect<ReadonlyArray<A>, unknown, SqlClient.SqlClient>) =>
+    Effect.suspend(() => (made ? run(e) : Effect.succeed<ReadonlyArray<A>>([])));
+  /** An insert: the tables made first, by the first. */
+  const insert = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+    Effect.suspend(() =>
+      made
+        ? run(e)
+        : Effect.andThen(
+            makeAll,
+            Effect.andThen(
+              Effect.sync(() => {
+                made = true;
+              }),
+              run(e),
+            ),
+          ),
+    );
+  /** An update or a delete: nothing to change in no table. */
+  const change = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
+    Effect.suspend(() => (made ? Effect.asVoid(run(e)) : Effect.void));
 
   /** One value of the single-row kind: the record, the last attempt, the box, the spec, custody. */
   const one = <A>(key: string) => ({
-    get: run(
-      Effect.map(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`, (rows) =>
-        rows[0] === undefined ? undefined : (JSON.parse(rows[0].value) as A),
-      ),
+    get: Effect.map(
+      query(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`),
+      (rows) => (rows[0] === undefined ? undefined : (JSON.parse(rows[0].value) as A)),
     ),
     put: (value: A | undefined) =>
-      run(
-        value === undefined
-          ? sql`DELETE FROM runner_one WHERE key = ${key}`
-          : sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${JSON.stringify(value)})
+      value === undefined
+        ? change(sql`DELETE FROM runner_one WHERE key = ${key}`)
+        : insert(
+            sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${JSON.stringify(value)})
               ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      ).pipe(Effect.asVoid),
+          ).pipe(Effect.asVoid),
   });
   const job = one<R.Job>("job");
   const last = one<number>("lastAttempt");
@@ -98,18 +143,17 @@ export const make = Effect.gen(function* () {
    * second time, which would grow it by an escape for every quote and backslash.
    */
   const text = (key: string) => ({
-    get: run(
-      Effect.map(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`, (rows) =>
-        rows[0] === undefined ? undefined : rows[0].value,
-      ),
+    get: Effect.map(
+      query(sql<{ value: string }>`SELECT value FROM runner_one WHERE key = ${key}`),
+      (rows) => (rows[0] === undefined ? undefined : rows[0].value),
     ),
     put: (value: string | undefined) =>
-      run(
-        value === undefined
-          ? sql`DELETE FROM runner_one WHERE key = ${key}`
-          : sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${value})
+      value === undefined
+        ? change(sql`DELETE FROM runner_one WHERE key = ${key}`)
+        : insert(
+            sql`INSERT INTO runner_one (key, value) VALUES (${key}, ${value})
               ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-      ).pipe(Effect.asVoid),
+          ).pipe(Effect.asVoid),
   });
   const spec = text("spec");
   // Kept through a purge: the tokens it owes outlive the record that minted them.
@@ -121,37 +165,35 @@ export const make = Effect.gen(function* () {
   const storage: JR.Storage = {
     job: job.get,
     putJob: job.put,
-    owed: run(
-      Effect.map(
+    owed: Effect.map(
+      query(
         sql<{
           id: number;
           command: string;
           at: number;
           tries: number;
         }>`SELECT id, command, at, tries FROM runner_owed ORDER BY id`,
-        (rows): ReadonlyArray<O.Owed> =>
-          rows.map((r) => ({
-            id: Number(r.id),
-            command: JSON.parse(r.command) as O.Action,
-            at: Number(r.at),
-            tries: Number(r.tries),
-          })),
       ),
+      (rows): ReadonlyArray<O.Owed> =>
+        rows.map((r) => ({
+          id: Number(r.id),
+          command: JSON.parse(r.command) as O.Action,
+          at: Number(r.at),
+          tries: Number(r.tries),
+        })),
     ),
     owe: (commands, at) =>
       Effect.forEach(
         commands,
         (c) =>
-          run(
+          insert(
             sql`INSERT INTO runner_owed (command, at, tries) VALUES (${JSON.stringify(c)}, ${at}, 0)`,
           ),
         { discard: true },
       ),
     retry: (id, at) =>
-      run(sql`UPDATE runner_owed SET at = ${at}, tries = tries + 1 WHERE id = ${id}`).pipe(
-        Effect.asVoid,
-      ),
-    strike: (id) => run(sql`DELETE FROM runner_owed WHERE id = ${id}`).pipe(Effect.asVoid),
+      change(sql`UPDATE runner_owed SET at = ${at}, tries = tries + 1 WHERE id = ${id}`),
+    strike: (id) => change(sql`DELETE FROM runner_owed WHERE id = ${id}`),
     lastAttempt: Effect.map(last.get, (n) => n ?? 0),
     setLastAttempt: last.put,
     // The record of that attempt or an earlier one, with the box and parts of those attempts and
@@ -173,7 +215,7 @@ export const make = Effect.gen(function* () {
         if (spent !== undefined && spent.attempt <= attempt) yield* budget.put(undefined);
         const metered = yield* meter.get;
         if (metered !== undefined && metered.attempt <= attempt) yield* meter.put(undefined);
-        yield* run(
+        yield* change(
           sql`DELETE FROM runner_chunk WHERE CAST(substr(part, 1, instr(part, '/') - 1) AS INTEGER) <= ${attempt}`,
         );
       }),
@@ -191,12 +233,23 @@ export const make = Effect.gen(function* () {
     box: box.get,
     putBox: box.put,
     transaction: (e) =>
-      lock.withPermit(run(sql.withTransaction(Effect.provideService(e, InTransaction, true)))),
+      lock.withPermit(
+        run(sql.withTransaction(Effect.provideService(e, InTransaction, true))).pipe(
+          // Rolled back: the tables it made, if it made them, are gone with it.
+          Effect.onError(() =>
+            Effect.flatMap(there, (t) =>
+              Effect.sync(() => {
+                made = t;
+              }),
+            ),
+          ),
+        ),
+      ),
   };
 
   const keyOf = (k: Mailbox.PartKey) => Mailbox.partKey(k);
   const deletePart = (part: string) =>
-    lock.withPermit(run(sql`DELETE FROM runner_chunk WHERE part = ${part}`)).pipe(Effect.asVoid);
+    lock.withPermit(change(sql`DELETE FROM runner_chunk WHERE part = ${part}`));
   const fail = (reason: string) => new Mailbox.PartFailed({ reason });
 
   /**
@@ -241,7 +294,7 @@ export const make = Effect.gen(function* () {
         held = 0;
         const n = seq++;
         return lock.withPermit(
-          run(sql`INSERT INTO runner_chunk (part, seq, bytes) VALUES (${part}, ${n}, ${bytes})`),
+          insert(sql`INSERT INTO runner_chunk (part, seq, bytes) VALUES (${part}, ${n}, ${bytes})`),
         );
       });
       for (;;) {
@@ -271,11 +324,11 @@ export const make = Effect.gen(function* () {
   /** A part's bytes, whole, or nothing when none are stored. */
   const read = (key: Mailbox.PartKey) =>
     Effect.flatMap(Effect.service(InTransaction), (inside) =>
-      inside ? query(key) : Effect.die(new Error("a part read outside a transaction")),
+      inside ? bytesOf(key) : Effect.die(new Error("a part read outside a transaction")),
     );
-  const query = (key: Mailbox.PartKey) =>
+  const bytesOf = (key: Mailbox.PartKey) =>
     Effect.map(
-      run(
+      query(
         sql<{
           bytes: Uint8Array | ArrayBuffer;
         }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
@@ -304,15 +357,16 @@ export const make = Effect.gen(function* () {
    * with their whole length: so one part is never held whole in memory while it is served. None
    * when no chunk is stored.
    */
-  const locked = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) => lock.withPermit(run(e));
   const readStream = (key: Mailbox.PartKey) =>
     Effect.map(
       // Each query takes the lock alone, as every other does, never across the reader's waits.
-      locked(
-        sql<{
-          seq: number;
-          n: number;
-        }>`SELECT seq, length(bytes) AS n FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
+      lock.withPermit(
+        query(
+          sql<{
+            seq: number;
+            n: number;
+          }>`SELECT seq, length(bytes) AS n FROM runner_chunk WHERE part = ${keyOf(key)} ORDER BY seq`,
+        ),
       ),
       (rows) => {
         if (rows.length === 0) return undefined;
@@ -321,10 +375,12 @@ export const make = Effect.gen(function* () {
           async (seq) =>
             (
               await Effect.runPromise(
-                locked(
-                  sql<{
-                    bytes: Uint8Array | ArrayBuffer;
-                  }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+                lock.withPermit(
+                  query(
+                    sql<{
+                      bytes: Uint8Array | ArrayBuffer;
+                    }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+                  ),
                 ),
               )
             )[0]?.bytes,

@@ -229,8 +229,12 @@ describe("the object's ports", () => {
   );
 });
 
-/** What the bundle of `entry` for a neutral platform imports, statically and dynamically. */
-const importsOf = async (entry: string) => {
+/**
+ * What the bundle of `entry` for a neutral platform imports, statically and dynamically, and every
+ * module it loaded to build it, whatever tree-shaking then left out.
+ */
+const bundled = async (entry: string) => {
+  const loaded: Array<string> = [];
   const build = await rolldown({
     input: entry,
     platform: "neutral",
@@ -238,20 +242,36 @@ const importsOf = async (entry: string) => {
     onwarn: (w) => {
       throw new Error(`${w.code}: ${w.message}`);
     },
+    plugins: [
+      {
+        name: "loaded",
+        load: (id) => {
+          loaded.push(id);
+          return null;
+        },
+      },
+    ],
   });
   const { output } = await build.generate({ format: "esm", codeSplitting: false });
   await build.close();
-  return output.flatMap((c) => (c.type === "chunk" ? [...c.imports, ...c.dynamicImports] : []));
+  const imports = output.flatMap((c) =>
+    c.type === "chunk" ? [...c.imports, ...c.dynamicImports] : [],
+  );
+  return { imports, loaded };
 };
 
 describe("the check, as a Worker bundles it", () => {
-  it("imports nothing: neither the ports nor the job program's check", async () => {
+  it("imports nothing, and loads the job program's check alone, never its root entry", async () => {
     const require = createRequire(import.meta.url);
+    const root = require.resolve("@mergeloop/job");
     for (const entry of [
       fileURLToPath(new URL("../src/checkPorts.ts", import.meta.url)),
       require.resolve("@mergeloop/job/handed"),
     ]) {
-      expect(await importsOf(entry), entry).toEqual([]);
+      const { imports, loaded } = await bundled(entry);
+      expect(imports, entry).toEqual([]);
+      expect(loaded.length, entry).toBeGreaterThan(1);
+      expect(loaded, entry).not.toContain(root);
     }
   }, 60_000);
 });

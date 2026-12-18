@@ -2,10 +2,16 @@
 // answers at once, what it stops, and how it takes a delivered attempt back to the queue.
 import { describe, expect, it } from "@effect/vitest";
 import { type Metered, RepoName, Trailers } from "@mergeloop/core";
-import { GitHubFailed } from "@mergeloop/github";
+import {
+  GitHubBudgetExceeded,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Job, Runner } from "@mergeloop/sandbox";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -77,6 +83,10 @@ const world = (
     /** The read of whether a credential is a ChatGPT login fails. */
     planFails?: boolean;
     moveFails?: boolean;
+    /** The move meets GitHub's rate limit, or the call's own budget of requests. */
+    moveLimited?: "rate" | "budget";
+    /** `behind` answers GitHub's 404 for these `base..head`: unrelated histories. */
+    unrelated?: ReadonlyArray<string>;
     /** As the move is made, an earlier try's commit, or one like it, is on the branch already. */
     movedFirst?: Made;
     /** Where a delivery's step waits, as if on GitHub: at its merge's record, at the branch read. */
@@ -127,7 +137,9 @@ const world = (
     },
     github: {
       behind: (_, base, head) =>
-        Effect.sync(() => (o.behind ?? [ON_TRUNK]).includes(`${base}..${head}`)),
+        (o.unrelated ?? []).includes(`${base}..${head}`)
+          ? Effect.fail(new GitHubNotFound({ what: "compare" }))
+          : Effect.sync(() => (o.behind ?? [ON_TRUNK]).includes(`${base}..${head}`)),
       branchRules: () =>
         Effect.succeed({
           checks: [],
@@ -150,7 +162,10 @@ const world = (
           return RECHECK_COMMIT;
         }),
       forceUpdateBranch: (_, name, before, after) =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<void, GitHubFailed | GitHubRateLimited> => {
+          if (o.moveLimited === "rate")
+            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }));
+          if (o.moveLimited === "budget") return Effect.fail(new GitHubBudgetExceeded(1));
           if (o.movedFirst !== undefined) put(EARLIER, o.movedFirst);
           // GitHub moves the branch only from the head the move expects.
           if (o.moveFails === true || branch !== before)
@@ -484,12 +499,28 @@ describe("a job's start", () => {
     }
   });
 
-  it("of a re-check whose move fails with the branch where it was is a failure", async () => {
+  it("of a re-check whose move fails with the branch where it was is a failure, told by GitHub's reason", async () => {
     const w = world({ moveFails: true });
-    expect(await w.open(recheckJob())).toMatchObject({
+    expect(await w.open(recheckJob())).toEqual({
       kind: "error",
-      reason: expect.stringContaining("publishing failed"),
+      reason: "publishing failed: refused",
+      agentUnavailable: null,
     });
+  });
+
+  it("of a re-check whose move meets the rate limit, or its budget spent, fails the start for now", async () => {
+    for (const limited of ["rate", "budget"] as const) {
+      const w = world({ moveLimited: limited });
+      const exit = await exitOf(w.adapter.sandbox.start(recheckJob()));
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
+      expect([w.finished, w.log.filter((l) => l.startsWith("move"))]).toEqual([[], []]);
+    }
+  });
+
+  it("of a fix whose head's history is unrelated to its base brings it up to the trunk first", async () => {
+    const w = world({ behind: [], unrelated: [`${BASE}..${HEAD}`] });
+    await w.open(fixJob());
+    expect(w.runner.request(BEFORE_FIX)).toMatchObject({ task: "rebase" });
   });
 
   it("of a stack's fix or re-check, a stack with a fork's PR or none, two PRs unstacked, or a fork's job, is not ported", async () => {

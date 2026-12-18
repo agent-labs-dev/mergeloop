@@ -182,12 +182,15 @@ export class Run {
 
   /**
    * The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. A stop
-   * still asked of a job is none.
+   * still asked of a job is none, nor a rerun already asked of GitHub.
    */
   prepAsked(trunk = "main") {
     return Effect.map(this.prepRows(trunk), (rows) =>
       rows
-        .filter((r) => !r.started && !("stopping" in (r.spec as object)))
+        .filter(
+          (r) =>
+            !r.started && !("stopping" in (r.spec as object)) && !("rerun" in (r.spec as object)),
+        )
         .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
     );
   }

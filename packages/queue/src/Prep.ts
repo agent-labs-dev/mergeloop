@@ -12,7 +12,15 @@
 // step that decides it: the object may sleep between any two ticks, and a mark lost would cost a
 // job again, or send a PR back and forth between the lane and getting ready.
 import { type Hold, Job, Lane, type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
-import { Checks, GitHub, type GitHubError, PullRequest } from "@mergeloop/github";
+import {
+  Checks,
+  GitHub,
+  type GitHubError,
+  type GitHubFailed,
+  type GitHubNotFound,
+  type GitHubRateLimited,
+  PullRequest,
+} from "@mergeloop/github";
 import {
   PREP_JOBS,
   type PrepMark,
@@ -25,9 +33,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Flakes from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
 import { type JobContext, type JobResult, Sandbox, type SandboxJob, type Task } from "./Sandbox.ts";
-import { type Analytics, NotPorted, Prep, QueueConfig } from "./Seams.ts";
+import { type Analytics, type NotPorted, Prep, QueueConfig } from "./Seams.ts";
 import { Pending } from "./Step.ts";
 
 /** The unit getting ready: the Rust's `Unit`, as much of it as this reads. */
@@ -41,6 +50,13 @@ export interface PrepUnit {
 /** What a job off the lane does: the Rust's `Work`. `layer`: the lowest layer that failed. */
 export type Work =
   | { readonly kind: "rebase" }
+  /** GitHub Actions runs the failed jobs of the workflow runs `runs` again, once. */
+  | {
+      readonly kind: "rerun";
+      readonly layer: number;
+      readonly failed: ReadonlyArray<string>;
+      readonly runs: ReadonlyArray<number>;
+    }
   | { readonly kind: "fix"; readonly layer: number; readonly failed: ReadonlyArray<string> };
 
 /**
@@ -172,7 +188,11 @@ const want = (ask: PrepAsk, hold: Hold.Hold, work: Work): Hold.Hold => {
  */
 export const hold = (
   ask: PrepAsk,
-): Effect.Effect<Option.Option<Hold.Hold>, GitHubError | NotPorted, GitHub> =>
+): Effect.Effect<
+  Option.Option<Hold.Hold>,
+  GitHubError | NotPorted | StoreError,
+  GitHub | QueueStore
+> =>
   Effect.gen(function* () {
     const { unit, repo, trunk, settings } = ask;
     const top = unit.layers[unit.layers.length - 1];
@@ -196,10 +216,32 @@ export const hold = (
       const sha = pr.headRefOid;
       const checks = yield* gh.checks(repo, sha);
       const [state, names] = Checks.verdict(checks, required);
+      if (state === "Passed") {
+        // The Rust's `report_rerun_passed`: jobs that ran again on it passed, so were likely flaky.
+        const passed = yield* Flakes.reportPassed(
+          ask.p,
+          unit.layers.map((l) => l.number),
+          sha,
+        );
+        if (Option.isSome(passed))
+          recordAll(ask.p, passed.value.prs, "rerun-passed", passed.value.each);
+      }
       if (state === "Failed") {
-        // The Rust runs the failed jobs again first; running them again is not ported.
-        if (names.some((name) => checks.reruns.has(name)))
-          return yield* new NotPorted({ feature: "reruns", where: "getting a PR ready" });
+        // Its failed jobs run again first, once, unless GitHub ran none again for this layer's PR
+        // on this head.
+        const runs = [
+          ...new Set(
+            names.flatMap((name) => Option.toArray(Option.fromNullishOr(checks.reruns.get(name)))),
+          ),
+        ].sort((a, b) => a - b);
+        if (runs.length > 0 && !(yield* Flakes.rerunRefused(ask.p, pr.number, sha)))
+          return Option.some(
+            want(
+              ask,
+              { kind: "prep_checks", waiting: names },
+              { kind: "rerun", layer, failed: names, runs },
+            ),
+          );
         // The agent gave up on these very heads: the lane's re-check is owed, not a fix.
         const heads = unit.layers.map((l) => l.headRefOid);
         if (
@@ -276,6 +318,82 @@ export const stoppingOf = (id: string): string => `${id}/stopping`;
 
 const isStopping = (spec: unknown): spec is Stopping =>
   typeof (spec as { stopping?: unknown } | null)?.stopping === "string";
+
+/**
+ * A rerun beside the lane, as its row keeps it: GitHub Actions asked, or to be asked, to run the
+ * failed jobs of `runs` again on the failing layer's `head`. Its row is written before GitHub is
+ * asked, and holds the PR until GitHub shows the runs going, at most `RERUN_STARTS_WITHIN` from
+ * then. `answered`: GitHub took the ask.
+ */
+type Rerun = {
+  readonly rerun: {
+    readonly head: string;
+    readonly layer: number;
+    readonly failed: ReadonlyArray<string>;
+    readonly runs: ReadonlyArray<number>;
+    readonly answered: boolean;
+  };
+  readonly asked: Asked;
+};
+
+const isRerun = (spec: unknown): spec is Rerun =>
+  typeof (spec as { rerun?: unknown } | null)?.rerun === "object";
+
+/** A GitHub call of a rerun: its failure, GitHub's limit aside, is tried again at the next pass. */
+const tried = <A>(
+  e: Effect.Effect<A, GitHubError, GitHub>,
+): Effect.Effect<Result.Result<A, GitHubFailed | GitHubNotFound>, GitHubRateLimited, GitHub> =>
+  Effect.catch(Effect.map(e, Result.succeed), (err) =>
+    err._tag === "GitHubRateLimited" ? Effect.fail(err) : Effect.succeed(Result.fail(err)),
+  );
+
+/** What GitHub answered a rerun's ask, with the failed jobs of each run it started. */
+type RerunAnswer = { readonly jobs: ReadonlyArray<Checks.FailedJob> } & (
+  | { readonly kind: "started" }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "failed"; readonly error: GitHubFailed | GitHubNotFound }
+);
+
+/**
+ * The Rust's `rerun_failed`, as getting ready asks it: the failed jobs of each run again, on the
+ * head the hold judged. Asked again (`first` false: a pass cut after the ask, or one whose call
+ * failed), only the runs GitHub still lists are asked, and GitHub's doubt reads as running; on a
+ * first ask, its doubt is a refusal.
+ */
+const askRerun = (
+  b: Beside,
+  r: Rerun["rerun"],
+  first: boolean,
+): Effect.Effect<RerunAnswer, GitHubRateLimited, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    let runs = r.runs;
+    if (!first) {
+      const listed = yield* tried(gh.checks(b.repo, r.head));
+      if (Result.isFailure(listed)) return { kind: "failed", error: listed.failure, jobs: [] };
+      const still = new Set(listed.success.reruns.values());
+      runs = runs.filter((run) => still.has(run));
+    }
+    const jobs: Array<Checks.FailedJob> = [];
+    for (const run of runs) {
+      // What failed, read before the run's latest attempt is the next one: a report only.
+      const failed = yield* Effect.catch(gh.failedJobs(b.repo, run, r.failed), (e) =>
+        e._tag === "GitHubRateLimited"
+          ? Effect.fail(e)
+          : Effect.as(Effect.logWarning("reading failed jobs", e), []),
+      );
+      const outcome = yield* tried(gh.rerunFailedJobs(b.repo, r.head, run));
+      if (Result.isFailure(outcome)) return { kind: "failed", error: outcome.failure, jobs };
+      const answer = outcome.success;
+      if (answer.kind === "refused" || (answer.kind === "inDoubt" && first))
+        return { kind: "refused", reason: answer.reason, jobs: [] };
+      jobs.push(...failed);
+    }
+    return { kind: "started", jobs };
+  });
+
+const neverStarted = () =>
+  `GitHub did not start the failed jobs again within ${Duration.toMinutes(Flakes.RERUN_STARTS_WITHIN)} minutes`;
 
 /** Asks the sandbox to stop job `id`: whether it took the ask. */
 const stop = (id: string) =>
@@ -502,6 +620,75 @@ const why = (e: { readonly _tag: string }): string =>
  * an ending of the step's own only while the job has no result (`whileUnfinished`), a result that
  * came meanwhile then taken at once. An ask has no run, and no delivery names it.
  */
+/**
+ * A rerun's pass, in a commit of its own: asked of GitHub until it takes the ask, then held until
+ * GitHub shows its runs going. A refusal, or no runs going by `RERUN_STARTS_WITHIN`, is kept on
+ * the failing layer's PR at that head, and the next tick judges the checks again. Whether it ended.
+ */
+const rerunStep = (
+  b: Beside,
+  row: {
+    readonly id: string;
+    readonly pr: number;
+    readonly spec: Rerun;
+    readonly startedAt: number;
+    readonly deadline: number;
+  },
+  first: boolean,
+): Effect.Effect<
+  boolean,
+  GitHubRateLimited | StoreError,
+  Analytics | GitHub | QueueStore | RepoStore | Sandbox
+> =>
+  Effect.gen(function* () {
+    const r = row.spec.rerun;
+    const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+    const unit = queuedAsAsked(b, row.spec.asked, row.pr);
+    let ended = false;
+    if (unit === undefined) {
+      // Its PR left: nothing to stop, and nothing is said.
+      one.dropJob(row.id);
+    } else {
+      const prs = unit.layers.map((l) => l.number);
+      const refuse = (why: string) => {
+        Flakes.refusedRerun(one, unit.layers[r.layer]?.number ?? unit.number, r.head);
+        recordAll(one, prs, "rerun-failed", why);
+        one.dropJob(row.id);
+        ended = true;
+      };
+      if (!r.answered) {
+        const answer = yield* askRerun(b, r, first);
+        // The runs started are recorded, whatever came of a later one's ask.
+        if (answer.jobs.length > 0) yield* Flakes.ranAgain(one, prs, r.head, answer.jobs);
+        if (answer.kind === "refused") refuse(answer.reason);
+        else if (answer.kind === "started") {
+          one.dropJob(row.id);
+          one.addJob({
+            id: `${row.id}/answered`,
+            trunk: PREP_KEY,
+            pr: row.pr,
+            spec: { ...row.spec, rerun: { ...r, answered: true } } satisfies Rerun,
+            startedAt: row.startedAt,
+            deadline: row.deadline,
+          });
+        } else if (b.now >= row.deadline) refuse(neverStarted());
+        else
+          yield* Effect.logWarning("asking for a rerun beside the lane: asked again", answer.error);
+      } else {
+        const checks = yield* tried((yield* GitHub).checks(b.repo, r.head));
+        if (
+          Result.isSuccess(checks) &&
+          ![...checks.success.reruns.values()].some((run) => r.runs.includes(run))
+        ) {
+          one.dropJob(row.id);
+          ended = true;
+        } else if (b.now >= row.deadline) refuse(neverStarted());
+      }
+    }
+    yield* one.commit(Option.none());
+    return ended;
+  });
+
 export const beside = (
   b: Beside,
 ): Effect.Effect<
@@ -522,8 +709,10 @@ export const beside = (
     let runs = yield* metaNumber(META.runs);
     const first = runs;
     let trunkSha: string | undefined;
+    // The reruns this pass recorded: asked of GitHub below for the first time.
+    const firstAsks = new Set<string>();
     for (const row of yield* rowsOf(b)) {
-      if (isStarted(row.spec) || isStopping(row.spec)) continue;
+      if (isStarted(row.spec) || isStopping(row.spec) || isRerun(row.spec)) continue;
       const asked = askedOf(row.spec);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
       // It left the queue or its trunk, or its unit changed, since the tick asked: no agent for that.
@@ -539,6 +728,7 @@ export const beside = (
         Effect.gen(function* () {
           // Moved since the tick asked: no agent for that.
           if (!(yield* stillQueued(b, unit, asked.heads))) return "moved" as const;
+          if (asked.work.kind === "rerun") return "rerun" as const;
           // The heads it was asked on, just found where they were: the job judges those.
           const at: PrepUnit = {
             ...unit,
@@ -564,6 +754,31 @@ export const beside = (
       }
       asks.dropJob(row.id);
       asks.absorb(one);
+      // A rerun asks GitHub, not the runner: no job, and nothing counted. Its row and its record
+      // commit first; GitHub is asked after, below.
+      if (decided.success === "rerun" && asked.work.kind === "rerun") {
+        const { layer, failed, runs } = asked.work;
+        const id = `${PREP_KEY}/${unit.number}/rerun/${b.now}`;
+        asks.addJob({
+          id,
+          trunk: PREP_KEY,
+          pr: unit.number,
+          spec: {
+            rerun: { head: asked.heads[layer] ?? "", layer, failed, runs, answered: false },
+            asked,
+          } satisfies Rerun,
+          startedAt: b.now,
+          deadline: b.now + Duration.toMillis(Flakes.RERUN_STARTS_WITHIN),
+        });
+        recordAll(
+          asks,
+          unit.layers.map((l) => l.number),
+          "rerunning",
+          failed.join(", "),
+        );
+        firstAsks.add(id);
+        continue;
+      }
       // Left to the lane, as with no fixes left: the tick goes on with it at once.
       if (decided.success === "left") ended = true;
       if (typeof decided.success === "string") continue;
@@ -642,6 +857,12 @@ export const beside = (
       });
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
+      if (isRerun(row.spec)) {
+        const { id, pr, startedAt, deadline } = row;
+        const at = { id, pr, spec: row.spec, startedAt, deadline };
+        ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
+        continue;
+      }
       // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
       // which the sandbox has ended it. Its PR waits meanwhile.
       if (isStopping(row.spec)) {

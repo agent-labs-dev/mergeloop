@@ -200,6 +200,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Flakes from "./Flakes.ts";
+import { RERUN_POLL, RERUN_STARTS_WITHIN } from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
 import { PREP_KEY } from "./Prep.ts";
 import {
@@ -265,10 +266,7 @@ export const MERGE_STATUS_POLL = Duration.seconds(2);
  * on purpose: the wait is bounded.
  */
 export const MERGE_PENDING_FOR = Duration.minutes(30);
-/** How long GitHub may take to show the failed jobs it was asked to run again as running. */
-export const RERUN_STARTS_WITHIN = Duration.minutes(2);
-/** How often to read whether they show as running: the Rust's `RERUN_POLL`. */
-export const RERUN_POLL = Duration.seconds(5);
+export { RERUN_POLL, RERUN_STARTS_WITHIN };
 /** The least time between two ticks a webhook starts: Rust's `TICK_GAP`. */
 export const TICK_GAP = Duration.seconds(10);
 /** What a tick keeps of finished jobs and of failures: a day. */

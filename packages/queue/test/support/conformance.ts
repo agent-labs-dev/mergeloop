@@ -35,7 +35,6 @@ export type Missing =
   | "stacks"
   | "forks"
   | "fixes"
-  | "reruns"
   | "billing"
   | "a push that stops a running job"
   | "repo status"

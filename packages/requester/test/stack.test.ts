@@ -225,8 +225,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
 });
 
 // The join of the commit the layer below's branch holds now (`withBelowAt`): the runner's request
-// has no field for it yet. Once its rebase request gains any field, this does not compile until
-// the join passes it on, if it is that field, and this line says so.
+// names it `baseSha`, which the join passes on, and this line says so.
 type RebaseAsked = Extract<Front.Asked, { readonly task: "rebase" }>;
 type Known =
   | "requesterTag"
@@ -246,7 +245,7 @@ type Known =
   | "settings"
   | "task";
 type BelowAtJoined = [Exclude<keyof RebaseAsked, Known>] extends [never] ? "not yet" : "passed on";
-const BELOW_AT_JOINED: BelowAtJoined = "not yet";
+const BELOW_AT_JOINED: BelowAtJoined = "passed on";
 
 // The Rust's `restack` read the fixed layer's branch again and started the layer above at the fix
 // (`a_stack_s_lower_layer_is_fixed_off_the_lane_and_the_layer_above_goes_onto_it`, where the fix
@@ -304,9 +303,17 @@ describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a r
     const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
     if (at === undefined) throw new Error("no layer");
     const r = layerRebaseRequest(PLACE, stack(), at, FIRST, true, false);
-    expect(r).toMatchObject({ trunkSha: FIXED, base: "pr-2", upstream: H2, expectedHead: H3 });
-    expect(BELOW_AT_JOINED).toBe("not yet");
+    expect(r).toMatchObject({
+      trunkSha: FIXED,
+      base: "pr-2",
+      upstream: H2,
+      baseSha: FIXED,
+      expectedHead: H3,
+    });
+    expect(BELOW_AT_JOINED).toBe("passed on");
     expect(withBelowAt(FIXED, r)).toEqual(r);
+    // The pair the runner pins: the head before the fix below the fixed head. It takes it.
+    expect(takenTag(r)).toBe("Request");
   });
 
   it("a plain rebase starts each layer at the one below as the run found it, its branch there", () => {

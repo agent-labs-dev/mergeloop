@@ -18,6 +18,7 @@ it("does not report not moved while a replayed update still has an unanswered ex
     base: null,
     upstream: null,
     ontoRef: null,
+    baseSha: null,
     update: "rebase",
     settings: {
       provider: "anthropic",

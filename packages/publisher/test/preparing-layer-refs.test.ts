@@ -35,6 +35,7 @@ describe("a layer's preparing fetch", () => {
           head,
           onto: upstream,
           upstream,
+          baseSha: upstream,
           update: "rebase",
           refs: { head: "refs/heads/upper", onto: ontoRef, upstream: "refs/heads/lower" },
         };

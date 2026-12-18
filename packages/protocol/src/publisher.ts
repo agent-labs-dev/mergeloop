@@ -32,8 +32,8 @@ const PR_MAX = 2 ** 31 - 1;
 /**
  * The refs a publishing phase fetches through the read row, by what each must then be at: `head`
  * at the spec's `head` (the PR's branch, or `refs/pull/<n>/head` for a fork), `onto` at its `onto`
- * (the trunk), `upstream` at its `upstream` (the layer below). One for each commit the spec names,
- * and none other.
+ * (the trunk), `upstream` at its `baseSha` (the layer below's branch), which holds its `upstream`.
+ * One for each commit the spec names, and none other.
  */
 export interface Refs {
   readonly head: string;
@@ -56,6 +56,11 @@ export interface PreparingSpec {
   readonly onto: string;
   /** A stack layer's: the layer below as it was, where the PR's own changes start. */
   readonly upstream: string | null;
+  /**
+   * A stack layer's: the commit its `refs.upstream`, the layer below's branch, is pinned at, of
+   * which `upstream` is an ancestor (the same commit, or one before commits added to that layer).
+   */
+  readonly baseSha: string | null;
   /** Whether it may merge instead. */
   readonly update: Update;
   /** The refs it fetches, each for a commit the spec names. */
@@ -75,6 +80,8 @@ export interface PublishingSpec {
   readonly onto: string | null;
   /** A stack layer's rebase: the layer below as it was, where the PR's own changes start. */
   readonly upstream: string | null;
+  /** A stack layer's rebase: the commit its `refs.upstream` is pinned at, as the preparing spec's. */
+  readonly baseSha: string | null;
   /** A rebase's: whether it may merge instead. A fix's: none. */
   readonly update: Update | null;
   /** The refs it fetches before the bundle, each for a commit the spec names. */
@@ -192,12 +199,13 @@ const PUBLISHING = [
   "head",
   "onto",
   "upstream",
+  "baseSha",
   "update",
   "refs",
   "parts",
 ];
 const PUSH = ["phase", "repo", "pr", "fork", "branch", "before", "after", "ref"];
-const PREPARING = ["phase", "repo", "pr", "head", "onto", "upstream", "update", "refs"];
+const PREPARING = ["phase", "repo", "pr", "head", "onto", "upstream", "baseSha", "update", "refs"];
 
 /** The spec in `text`, exactly one of a phase's; else why not. */
 export const decodeSpec = (text: string): Decoded<PublisherSpec> => {
@@ -236,6 +244,8 @@ const refsInvalid = (u: Record<string, unknown>): string | undefined => {
 const baseInvalid = (u: Record<string, unknown>): string | undefined => {
   if (!isOid(u.onto)) return "the spec's onto";
   if (!(u.upstream === null || isOid(u.upstream))) return "the spec's upstream";
+  // The layer below's branch is pinned at `baseSha`, named exactly with an upstream.
+  if (u.upstream === null ? u.baseSha !== null : !isOid(u.baseSha)) return "the spec's baseSha";
   if (!UPDATES.includes(u.update)) return "the spec's update";
   return undefined;
 };
@@ -256,7 +266,7 @@ const publishing = (u: Record<string, unknown>): Decoded<PublishingSpec> => {
   if (!isPr(u.pr)) return invalid("the spec's PR");
   if (!isOid(u.head)) return invalid("the spec's head");
   if (u.task === "fix") {
-    if (u.onto !== null || u.upstream !== null || u.update !== null)
+    if (u.onto !== null || u.upstream !== null || u.baseSha !== null || u.update !== null)
       return invalid("a fix's spec names a base");
   } else if (u.task === "rebase") {
     const base = baseInvalid(u);

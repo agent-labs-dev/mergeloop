@@ -14,7 +14,7 @@
 // GitHub past its retries or the phase's deadline) ends the phase with no report: the runner sees
 // the Publisher stop, and the phase did not happen.
 import { join } from "node:path";
-import { Publisher } from "@mergeloop/protocol";
+import { Pins, Publisher } from "@mergeloop/protocol";
 import * as Bundle from "./bundle.ts";
 import * as Checks from "./checks.ts";
 import * as Create from "./create.ts";
@@ -55,7 +55,7 @@ export class Moved extends Error {
   readonly at: string;
   readonly wanted: string;
   constructor(ref: string, at: string, wanted: string) {
-    super(`${ref} was fetched at ${at}, not ${wanted}`);
+    super(Pins.moved(ref, at, wanted));
     this.ref = ref;
     this.at = at;
     this.wanted = wanted;
@@ -68,35 +68,42 @@ interface Fetched {
   readonly head: string;
   readonly onto: string | null;
   readonly upstream: string | null;
+  readonly baseSha: string | null;
   readonly refs: Publisher.Refs;
 }
 
+/** A layer's `upstream` that is not on the layer below's branch as it is pinned. */
+export class NotBelow extends Error {}
+
 /**
  * Fetches every ref `spec` names into `repo`, then pins each to the commit the spec names for it,
- * exactly: the ref itself, not a tag of it peeled. One at another commit is `Moved`, thrown before
- * the caller says `fetched`. The list is the spec's refs, so none it names is left out.
+ * exactly: the ref itself, not a tag of it peeled; the layer below's branch at `baseSha`. One at
+ * another commit is `Moved`, and an `upstream` not an ancestor of `baseSha` is `NotBelow`, each
+ * thrown before the caller says `fetched`. The list is the spec's refs, so none it names is left
+ * out.
  */
 export const fetchPinned = async (
   repo: Git.Repo,
   fetch: Fetch | undefined,
   spec: Fetched,
 ): Promise<void> => {
-  const wanted: Array<readonly [string, string]> = [];
-  for (const name of ["head", "onto", "upstream"] as const) {
-    const ref = spec.refs[name];
-    const sha = spec[name];
-    if ((ref === null) !== (sha === null))
-      throw new Error(`the spec's ${name} has no ref, or no commit`);
-    if (ref !== null && sha !== null) wanted.push([ref, sha]);
-  }
+  // Each ref is fetched into itself, so it is read at its own name (`Pins`, the JobBox's rule too).
+  const pins = Pins.pinsOf(spec);
   await (fetch ?? fetchRefs)(
     repo,
     cloneUrl(spec.repo),
-    wanted.map(([ref]) => ref),
+    pins.at.map(([ref]) => ref),
   );
-  for (const [ref, sha] of wanted) {
-    const at = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
-    if (at !== sha) throw new Moved(ref, at, sha);
+  for (const [ref, sha] of pins.at) {
+    const fetched = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
+    if (fetched !== sha) throw new Moved(ref, fetched, sha);
+  }
+  if (pins.below !== null) {
+    const { upstream, baseSha } = pins.below;
+    const r = await Git.run(repo, ["merge-base", "--is-ancestor", upstream, baseSha], {
+      exitIsAnswer: true,
+    });
+    if (r.code !== 0) throw new NotBelow(Pins.notBelow(upstream, baseSha));
   }
 };
 

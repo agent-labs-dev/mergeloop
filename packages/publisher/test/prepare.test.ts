@@ -57,6 +57,7 @@ const specOf = (h: { head: string; onto: string }): Publisher.PreparingSpec => (
   head: h.head,
   onto: h.onto,
   upstream: null,
+  baseSha: null,
   update: "rebase",
   refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: null },
 });

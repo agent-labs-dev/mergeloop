@@ -13,8 +13,8 @@
 //
 // A rebase fetches each commit it names by a ref at it (`ontoOf`): a PR's or a stack's bottom's
 // `trunkSha` from the trunk's branch; a stack layer's `trunkSha`, the layer below as rebased, from
-// the request's restack ref, and its `upstream`, the layer below as it was, from that layer's
-// branch, which stays there until the stack moves together. Where the layer below did not move,
+// the request's restack ref; and the layer below's branch, which stays there until the stack moves
+// together, at `baseSha`, of which `upstream`, where the layer's own commits start, is an ancestor. Where the layer below did not move,
 // the two are one commit under two refs: the requester makes a restack ref at it all the same, so
 // no ref is fetched for two names.
 import { BUNDLE_FILE, Publisher } from "@mergeloop/protocol";
@@ -38,13 +38,16 @@ const ontoOf = (r: Extract<R.Job["request"], { readonly task: "rebase" }>) => {
     return {
       onto: r.trunkSha,
       upstream: null,
+      baseSha: null,
       refs: { onto: `refs/heads/${r.trunk}`, upstream: null },
     };
-  // A record stored before requests named it has none: no ref is known at its onto.
-  if (typeof r.ontoRef !== "string") return undefined;
+  // A record stored before requests named them has none: no ref is known at its onto, or at the
+  // layer below's branch.
+  if (typeof r.ontoRef !== "string" || typeof r.baseSha !== "string") return undefined;
   return {
     onto: r.trunkSha,
     upstream: r.upstream,
+    baseSha: r.baseSha,
     refs: { onto: r.ontoRef, upstream: `refs/heads/${r.base}` },
   };
 };
@@ -72,6 +75,7 @@ export const publishingSpecOf = (job: R.Job, parts: ReadonlyArray<Mailbox.Part>)
       task: "fix",
       onto: null,
       upstream: null,
+      baseSha: null,
       update: null,
       refs: { head: d.headRef, onto: null, upstream: null },
       parts: bundle,
@@ -85,6 +89,7 @@ export const publishingSpecOf = (job: R.Job, parts: ReadonlyArray<Mailbox.Part>)
       task: "rebase",
       onto: o.onto,
       upstream: o.upstream,
+      baseSha: o.baseSha,
       update: r.update,
       refs: { head: d.headRef, ...o.refs },
       parts: bundle,
@@ -107,6 +112,7 @@ export const preparingSpecOf = (job: R.Job): Written => {
     head: r.expectedHead,
     onto: o.onto,
     upstream: o.upstream,
+    baseSha: o.baseSha,
     update: r.update,
     refs: { head: d.headRef, ...o.refs },
   });

@@ -19,7 +19,14 @@ describe("what a job goes onto", () => {
   it("is taken for a PR, and for a stack layer with the layer below and its head", () => {
     expect(decoded({ trunkSha: A })._tag).toBe("Request");
     expect(
-      decoded({ trunkSha: B, base: "layer-1", upstream: A, ontoRef: RESTACK, update: "merge" }),
+      decoded({
+        trunkSha: B,
+        base: "layer-1",
+        upstream: A,
+        baseSha: A,
+        ontoRef: RESTACK,
+        update: "merge",
+      }),
     ).toMatchObject({
       _tag: "Request",
       request: {
@@ -100,7 +107,7 @@ describe("what a job goes onto", () => {
     }
     for (const name of ["main", "release/1.2", "feat_x-y", "a@b", "x".repeat(255)])
       expect(
-        decoded({ trunk: name, base: name, upstream: A, ontoRef: RESTACK })._tag,
+        decoded({ trunk: name, base: name, upstream: A, baseSha: A, ontoRef: RESTACK })._tag,
         name.slice(0, 20),
       ).toBe("Request");
   });
@@ -108,7 +115,7 @@ describe("what a job goes onto", () => {
   it("names the layer below as its task's requester does: a review or an answer its branch alone", () => {
     for (const task of ["rebase", "fix"] as const) {
       const r = (more: Record<string, unknown>) => J.decodeRequest({ ...requestOf(task), ...more });
-      const onto = task === "rebase" ? { ontoRef: RESTACK } : {};
+      const onto = task === "rebase" ? { ontoRef: RESTACK, baseSha: A } : {};
       expect(r({ base: "layer-1", upstream: A, ...onto })._tag, task).toBe("Request");
       expect(r({ base: "layer-1", upstream: null }), task).toEqual({
         _tag: "Invalid",

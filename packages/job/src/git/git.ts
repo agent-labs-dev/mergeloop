@@ -28,7 +28,7 @@ import { COMMITTER, GitFailed, type Run, run } from "./run.ts";
 export { refspec };
 
 /** The longest a fetch may take: a first fetch of a large repository is slow; a stalled one is
- * cut short sooner, by `http.lowSpeedTime`. */
+ * cut short sooner, once it sends nothing for `http.lowSpeedTime`. */
 export const FETCH_TIMEOUT_MS = 20 * 60_000;
 
 export type RebaseStep =
@@ -128,8 +128,11 @@ export const fetch = async (
     repo,
     [
       ...fixed(
+        // One byte a second: while the server prepares a large pack, a quiet fetch gets only its
+        // keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), so a higher limit cuts off
+        // a server still working. A connection silent for a minute is dropped.
         "-c",
-        "http.lowSpeedLimit=1000",
+        "http.lowSpeedLimit=1",
         "-c",
         "http.lowSpeedTime=60",
         "fetch",

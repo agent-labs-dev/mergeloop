@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 
 /// The longest a fetch may take. A first fetch of a large repo is slow; a stalled one is cut
-/// short sooner, by `http.lowSpeedTime`.
+/// short sooner, once it sends nothing for `http.lowSpeedTime`.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// Committer of the local rebase. The published commits get GitHub's bot identity instead.
@@ -176,13 +176,11 @@ impl Git {
         refspecs: &[&str],
         timeout: Duration,
     ) -> Result<()> {
-        // A connection that stalls is dropped, rather than waited on.
-        let mut args = vec![
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=60",
-        ];
+        // A connection that goes silent for a minute is dropped, rather than waited on. The limit
+        // is one byte a second, not more: while the server prepares a large pack, a quiet fetch
+        // gets only its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), for over a
+        // minute on a cold fetch of a big repo, and a higher limit cuts off a server still working.
+        let mut args = vec!["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"];
         args.extend(["fetch", "-q", "--no-tags", "--force", "origin"]);
         args.extend(refspecs);
         let mut cmd = self.git(repo, &args);

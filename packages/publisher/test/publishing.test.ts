@@ -376,7 +376,7 @@ describe("a publishing phase", () => {
       Publishing.fetchArgs("https://github.com/o/r.git", ["refs/heads/a", "refs/pull/7/head"]),
     ).toEqual([
       "-c",
-      "http.lowSpeedLimit=1000",
+      "http.lowSpeedLimit=1",
       "-c",
       "http.lowSpeedTime=60",
       "fetch",

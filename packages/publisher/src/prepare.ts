@@ -8,7 +8,8 @@
 // - `Clean`, the last commit created; or the PR's own head, when it is already on its trunk and
 //   nothing is created;
 // - `Conflict`, for the JobBox, when the replay is not sure;
-// - `Rejected`, saying why, when nothing is left once rebased, or when creation refuses the result
+// - `Rejected`, saying why, when a stack layer does not sit on the layer below as it is now (for
+//   its author to restack), when nothing is left once rebased, or when creation refuses the result
 //   (its bounds, checked before any request; an object GitHub made other than asked for; a request
 //   GitHub refuses as it would again), as the publishing run reports it.
 // What fails otherwise (GitHub past its retries, the phase's deadline) ends the phase with no
@@ -27,6 +28,10 @@ import type { Remote } from "./remote.ts";
 import { type Replayed, replay } from "./replay.ts";
 
 export { Moved };
+
+/** Why a stack layer's rebase ends when the layer does not sit on the layer below as it is now. */
+export const unstacked = (pr: number) =>
+  `#${pr} does not sit on the layer below as it is now: restack it onto that layer`;
 
 export interface World {
   /** A directory of the phase's own, for its repository. */
@@ -47,6 +52,7 @@ export const prepare = async (
 ): Promise<Publisher.PrepareReport> => {
   const { repo, replayed: r } = await replayed(world, spec);
   if (r._tag === "Conflict") return { _tag: "Conflict" };
+  if (r._tag === "Unstacked") return { _tag: "Rejected", reason: unstacked(spec.pr) };
   if (r._tag === "Empty") return { _tag: "Rejected", reason: Create.NOTHING_LEFT };
   if (r.commits.length === 0) return { _tag: "Clean", created: spec.head };
   return Create.commits(repo, world.remote, {

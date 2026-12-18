@@ -7,6 +7,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as Git from "../src/git.ts";
+import { prepare } from "../src/prepare.ts";
+import * as Remote from "../src/remote.ts";
 import { type Replayed, replay } from "../src/replay.ts";
 import { plain, scratch } from "./support.ts";
 
@@ -325,9 +327,67 @@ describe("a stack layer's replay, as git rebase --onto", () => {
 
 describe("a layer that does not sit on the layer below as it was", () => {
   // The layer below pushed again (amended, squashed) and the layer above never put on it: git's
-  // `rebase --onto` takes in the layer below's old commits, or drops one of the layer's own; the
-  // replay is not sure. Each stack is the review's.
-  const NOT_ON = { _tag: "Conflict", why: "the layer does not sit on the layer below as it was" };
+  // `rebase --onto` takes in the layer below's old commits, or drops one of the layer's own, and
+  // the JobBox's would too. The replay says so (`Unstacked`), and the preparing run ends the job
+  // with it, for the PR's author: nothing asked of GitHub. Each stack but the last is the review's.
+
+  /** The preparing run of layer `head` (PR 7) onto `onto` from `upstream`: its report, and what it asked GitHub. */
+  const preparing = async (onto: string, upstream: string, head: string) => {
+    plain(w, ["update-ref", `refs/up/${upstream}`, upstream]);
+    const work = join(s.dir, `work-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(work);
+    const asked: Array<string> = [];
+    const send = (async (url: string) => {
+      asked.push(url);
+      throw new Error("no request");
+    }) as unknown as typeof fetch;
+    const report = await prepare(
+      {
+        work,
+        fetched: async () => {},
+        remote: Remote.remote("o/r", send),
+        fetch: async (repo, _url, refs) => {
+          plain(s.dir, [
+            "--git-dir",
+            repo.gitDir,
+            "fetch",
+            "-q",
+            w,
+            ...refs.map((r) => `+${r}:${r}`),
+          ]);
+        },
+      },
+      {
+        phase: "preparing",
+        repo: "o/r",
+        pr: 7,
+        head,
+        onto,
+        upstream,
+        update: "rebase",
+        refs: {
+          head: `refs/keep/${head}`,
+          onto: `refs/keep/${onto}`,
+          upstream: `refs/up/${upstream}`,
+        },
+      },
+    );
+    return { report, asked };
+  };
+
+  /** The replay says the layer is not on the layer below, and the preparing run ends the job so. */
+  const ended = async (onto: string, upstream: string, head: string) => {
+    expect(await replay(await bare(), layerOf(onto, upstream, head))).toEqual({
+      _tag: "Unstacked",
+    });
+    expect(await preparing(onto, upstream, head)).toEqual({
+      report: {
+        _tag: "Rejected",
+        reason: "#7 does not sit on the layer below as it is now: restack it onto that layer",
+      },
+      asked: [],
+    });
+  };
 
   it("whose layer below replaced a helper file", async () => {
     const base = commit(null, "base", { "a.txt": "a\n" });
@@ -336,9 +396,8 @@ describe("a layer that does not sit on the layer below as it was", () => {
     const now = commit(base, "l1-new-helper", { "new_helper.txt": "new\n" });
     const g1 = commit(trunk, "g1", { "new_helper.txt": "new\n" });
     const l2 = commit(old, "l2", { "two.txt": "2\n" });
-    const repo = await bare();
     expect(rebasedOnto(g1, now, l2)).not.toBe("conflict");
-    expect(await replay(repo, layerOf(g1, now, l2))).toEqual(NOT_ON);
+    await ended(g1, now, l2);
   });
 
   it("whose layer below squashed two commits the layer sits on", async () => {
@@ -349,9 +408,8 @@ describe("a layer that does not sit on the layer below as it was", () => {
     const squashed = commit(base, "l1 squashed", { "final.txt": "final\n" });
     const g1 = commit(trunk, "g1 squashed", { "final.txt": "final\n" });
     const l2 = commit(c2, "l2 feature", { "two.txt": "2\n" });
-    const repo = await bare();
     expect(rebasedOnto(g1, squashed, l2)).not.toBe("conflict");
-    expect(await replay(repo, layerOf(g1, squashed, l2))).toEqual(NOT_ON);
+    await ended(g1, squashed, l2);
   });
 
   it("whose layer below dropped an empty commit the layer sits on", async () => {
@@ -361,9 +419,8 @@ describe("a layer that does not sit on the layer below as it was", () => {
     const now = commit(base, "l1 real", { "one.txt": "1\n" });
     const g1 = commit(trunk, "g1", { "one.txt": "1\n" });
     const l2 = commit(empty, "l2 feature", { "two.txt": "2\n" });
-    const repo = await bare();
     expect(rebasedOnto(g1, now, l2)).not.toBe("conflict");
-    expect(await replay(repo, layerOf(g1, now, l2))).toEqual(NOT_ON);
+    await ended(g1, now, l2);
   });
 
   it("whose commit matches the layer below's new one, which the rebase would drop", async () => {
@@ -375,10 +432,21 @@ describe("a layer that does not sit on the layer below as it was", () => {
     const g1 = commit(trunk, "g1", { "one.txt": "1\n" });
     const cx = commit(old, "l2 adds x", { "x.txt": "x\n" });
     const l2 = commit(cx, "l2 adds two", { "two.txt": "2\n" });
-    const repo = await bare();
     const git = rebasedOnto(g1, now, l2);
     expect(git !== "conflict" && git.subjects).toBe("l2 adds two");
-    expect(await replay(repo, layerOf(g1, now, l2))).toEqual(NOT_ON);
+    await ended(g1, now, l2);
+  });
+
+  it("whose layer below did not move in this run: ended here, where the Rust rebases and duplicates", async () => {
+    // The Rust keeps the layer below's own branch as both what the layer goes onto and its upstream,
+    // and runs `git rebase --onto` on them: clean, with the layer below's old commit in the layer.
+    const base = commit(null, "base", { "a.txt": "a\n" });
+    const old = commit(base, "l1-old-helper", { "old_helper.txt": "old\n" });
+    const now = commit(base, "l1-new-helper", { "new_helper.txt": "new\n" });
+    const l2 = commit(old, "l2", { "two.txt": "2\n" });
+    const git = rebasedOnto(now, now, l2);
+    expect(git !== "conflict" && git.subjects).toBe("l1-old-helper\nl2");
+    await ended(now, now, l2);
   });
 });
 

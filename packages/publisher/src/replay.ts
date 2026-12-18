@@ -30,13 +30,16 @@
 // - a submodule on either side of any step;
 // - a path whose attributes at `onto` name a filter, or a merge driver other than git's own three;
 // - an update that merges, or a branch that holds merges where it may;
-// - a stack layer that does not sit on the layer below as it was (that layer pushed again since,
-//   and the layer above never put on it): its range would take in the layer below's old commits;
 // - a shallow repository, whose history would quietly change the range;
 // - a message, or an author's name or mail, that is not UTF-8, or a commit that names its encoding:
 //   what is created from them could not carry them as they are;
 // - more commits than `COMMITS_MAX`, or a walk or a git past its bounds, or past the replay's
 //   deadline; and any git that fails.
+//
+// A stack layer that does not sit on the layer below as it was (that layer pushed again since, and
+// the layer above never put on it) is `Unstacked`: its range would take in the layer below's old
+// commits, or drop one of its own, and `git rebase --onto`, the JobBox's, would do the same with
+// nothing downstream to tell. It ends the job, for the PR's author to restack, with no agent.
 //
 // A PR with nothing left once rebased (no commit beyond the trunk, or every one become empty) is
 // not clean either: moving its branch to the trunk would close it. It is `Empty`, which ends the
@@ -96,6 +99,8 @@ export type Replayed =
       readonly commits: ReadonlyArray<Carried>;
     }
   | { readonly _tag: "Conflict"; readonly why: string }
+  /** A stack layer not on the layer below as it was. */
+  | { readonly _tag: "Unstacked" }
   /** Nothing left once rebased. */
   | { readonly _tag: "Empty" };
 
@@ -160,8 +165,7 @@ const attempt = async (
   };
   if ((await text(["rev-parse", "--is-shallow-repository"])) !== "false")
     unsure("a shallow repository");
-  if (r.upstream !== null && !(await ancestor(r.upstream, r.head)))
-    unsure("the layer does not sit on the layer below as it was");
+  if (r.upstream !== null && !(await ancestor(r.upstream, r.head))) return { _tag: "Unstacked" };
   // Already on `onto`, merges and all (a branch updated by a merge): kept, as the Rust keeps it.
   if (r.head !== r.onto && (r.upstream ?? r.onto) === r.onto && (await ancestor(r.onto, r.head)))
     return { _tag: "Clean", head: r.head, replayed: 0, commits: [] };

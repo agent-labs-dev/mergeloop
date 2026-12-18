@@ -100,6 +100,28 @@ describe("a clean rebase's report", () => {
       }),
   );
 
+  it.effect(
+    "of a stack layer not on the layer below as it is now ends the job with no JobBox",
+    () =>
+      Effect.gen(function* () {
+        const layer = requestOf("rebase", {
+          publishMode: "createOnly",
+          base: "layer-1",
+          upstream: "b".repeat(40),
+          ontoRef: RESTACK,
+        });
+        const { h, runner, updates } = yield* fetched(undefined, layer);
+        const reason =
+          "#5 does not sit on the layer below as it is now: restack it onto that layer";
+        yield* runner.prepared(1, 1, { _tag: "Rejected", reason });
+        yield* runner.settled;
+        expect(result(h.s.job)).toEqual({ _tag: "Failure", failure: "Rejected", reason });
+        expect(h.started).toEqual(["publisher 1/1"]);
+        expect(updates).toEqual([]);
+        expect(h.revoked).toEqual(["fake-read-1", "fake-write-2"]);
+      }),
+  );
+
   it.effect("rejected by creation ends the job rejected, saying why, with no move", () =>
     Effect.gen(function* () {
       const { h, runner, updates } = yield* fetched();

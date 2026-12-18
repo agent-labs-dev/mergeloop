@@ -398,10 +398,6 @@ describe("the job's git", () => {
       [
         "-c",
         "core.hooksPath=/dev/null",
-        "-c",
-        "http.lowSpeedLimit=1000",
-        "-c",
-        "http.lowSpeedTime=60",
         "fetch",
         "-q",
         "--no-tags",

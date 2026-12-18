@@ -795,6 +795,13 @@ export const readRepo = (
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
     const all = yield* units(repo, labeled);
+    // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
+    // one of a PR no longer queued goes a day after it was set.
+    const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);
+    for (const mark of yield* (yield* QueueStore).prepMarks) {
+      if (!queued.has(mark.pr) && p.now - mark.at >= ms(KEEP_FOR))
+        p.dropPrepMark(mark.pr as PrNumber, mark.kind);
+    }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
     const read = all.filter((u) => !lagging.includes(u));
     const labelled = yield* labelLayers(repo, labels, read, lanes, tick);

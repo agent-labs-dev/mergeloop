@@ -210,7 +210,10 @@ export const prepOn = (): Prep["Service"] =>
   Prep.of({
     read,
     hold,
+    // A fork's is never getting ready's: its marks are not read.
     takesAgentWork: (p, n, head, fork) =>
-      Effect.map(p.prepMarks(), (marks) => !fork && marks.get(n)?.get("left")?.head !== head),
+      fork
+        ? Effect.succeed(false)
+        : Effect.map(p.prepMarks(), (marks) => marks.get(n)?.get("left")?.head !== head),
     conflicted: (p, n, head) => Effect.sync(() => mark(p, n, "conflict", head)),
   });

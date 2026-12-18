@@ -410,7 +410,7 @@ export class Pending {
   dropPrepMark(pr: PrNumber, kind: PrepMarkKind): void {
     this.marks.push([pr, kind, Option.none()]);
   }
-  /** Deletes finished jobs, failures and getting ready's marks older than `before`. */
+  /** Deletes finished jobs and failures older than `before`. */
   prune(before: number): void {
     this.pruneBefore = Option.some(before);
   }
@@ -585,7 +585,6 @@ export class Pending {
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);
-            yield* q.prunePrepMarks(self.pruneBefore.value);
           }
           if (Option.isSome(self.stickyBefore))
             yield* q.pruneStickyComments(self.stickyBefore.value);

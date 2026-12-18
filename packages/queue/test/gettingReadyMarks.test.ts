@@ -3,9 +3,10 @@
 // targets; a fork with a failed job that may run again left to the lane; and the agent's give-up on
 // a head, which earns no second fix off the lane.
 import { describe, expect, it } from "@effect/vitest";
-import { Lane, type PrNumber } from "@mergeloop/core";
-import { GettingReady } from "@mergeloop/queue";
+import { Job, Lane, type PrNumber } from "@mergeloop/core";
+import { GettingReady, Pending } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -227,3 +228,199 @@ describe("getting ready's rows", () => {
     }),
   );
 });
+
+// A mark lives as long as its PR is queued: the day's housekeeping takes only those of PRs that
+// left the queue a day ago, and none when the repo could not be read.
+describe("getting ready's marks across a day", () => {
+  const DAY = Duration.sum(Duration.days(1), Duration.millis(1));
+  const at = (pr: number, kind: "left" | "conflict" | "since" | "unavailable", head: string) =>
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      seed(
+        Effect.flatMap(QueueStore, (q) =>
+          q.setPrepMark({ pr, kind, head, at: now, why: Option.none() }),
+        ),
+      ),
+    );
+  const kinds = (pr: number) =>
+    Effect.map(marks, (ms) => ms.filter((m) => m.pr === pr).map((m) => m.kind));
+  const waitingOnAReview = (s: State) => {
+    s.addPr(1);
+    s.required = ["ci"];
+    s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+  };
+
+  it.effect("left to the lane, its PR waiting on a review, asks no rebase a day on", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        waitingOnAReview(s);
+        s.pr(1).conflicting = true;
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.prepLeave(1, run.gh.state.head(1 as PrNumber));
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        yield* TestClock.adjust(DAY);
+        yield* run.tick();
+        expect(yield* run.prepAsked(), "no second rebase on that head").toEqual([]);
+        expect(yield* kinds(1)).toContain("left");
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("the checks' clock of a PR waiting on a review is not started again a day on", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        waitingOnAReview(s);
+        s.checks.set("ci", "Pending");
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, 'Held(PrepChecks { waiting: ["ci"] })']]);
+        yield* TestClock.adjust(Job.CHECKS_TIMEOUT);
+        yield* run.tick();
+        const released = yield* run.lane();
+        expect(released[0]?.[1]).not.toContain("PrepChecks");
+        yield* TestClock.adjust(DAY);
+        yield* run.tick();
+        expect(yield* run.lane(), "not held for its checks again").toEqual(released);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a conflict the lane found on a PR a draft for a day is still taken up", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.required = ["ci"];
+        s.pr(1).isDraft = true;
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* at(1, "conflict", run.gh.state.head(1 as PrNumber));
+        yield* run.tick();
+        yield* TestClock.adjust(DAY);
+        yield* run.tick();
+        run.gh.state.pr(1).isDraft = false;
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[1, REBASE]]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("of a PR no longer queued go a day after they were set, and not before", () => {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* at(7, "left", "pr-7-v0");
+        yield* TestClock.adjust(Duration.hours(23));
+        yield* run.tick();
+        expect(yield* kinds(7)).toEqual(["left"]);
+        yield* TestClock.adjust(Duration.hours(2));
+        yield* run.tick();
+        expect(yield* kinds(7)).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("are not taken by a tick that could not read the repo", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.config = Option.some("version: [");
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* at(7, "left", "pr-7-v0");
+        yield* TestClock.adjust(DAY);
+        yield* run.tryTick();
+        expect(yield* kinds(7)).toEqual(["left"]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+// The lane's give-up is on its layer, at its heads: a stack's other layer, or heads that moved,
+// still earn a fix off the lane.
+describe("the agent's give-up on a stack's heads", () => {
+  /** Stack 10 of PRs 1 and 2, both failing `ci`, with the lane's give-up kept on its entry. */
+  const gaveUp = (
+    run: Run,
+    layer: number,
+    heads: (h: ReadonlyArray<string>) => ReadonlyArray<string>,
+  ) =>
+    Effect.gen(function* () {
+      const h = [run.gh.state.head(1 as PrNumber), run.gh.state.head(2 as PrNumber)];
+      const [synced] = Lane.sync(Lane.emptyLane, [
+        {
+          number: 10 as PrNumber,
+          priority: false,
+          hold: Option.none(),
+          summary: Lane.emptyPrSummary,
+          layers: [1 as PrNumber, 2 as PrNumber],
+          pin: Option.none(),
+          labeled: [2 as PrNumber],
+        },
+      ]);
+      const lane = Lane.setGaveUp(synced, 10 as PrNumber, heads(h), layer, ["ci"]);
+      const store = yield* RepoStore;
+      yield* seed(store.transaction(store.saveLane("main", lane)));
+    });
+  const failingStack = (s: State) => {
+    s.addStack(10 as PrNumber, [1, 2] as Array<PrNumber>, [2] as Array<PrNumber>);
+    s.required = ["ci"];
+    s.checks.set("ci", "Failed");
+  };
+
+  it.effect("on another layer earns the failing layer its fix", () => {
+    const run = Run.new(new Fake(failingStack));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* gaveUp(run, 1, (h) => h);
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, { kind: "fix", layer: 0, failed: ["ci"] }]]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("on heads since moved earns a fix", () => {
+    const run = Run.new(new Fake(failingStack));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* gaveUp(run, 0, () => ["pr-1-old", "pr-2-old"]);
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, { kind: "fix", layer: 0, failed: ["ci"] }]]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+// A sync's own step is folded into the tick's: what it marked commits with the tick.
+it.effect("a step's marks commit with the step it is folded into", () =>
+  Effect.gen(function* () {
+    const run = Run.new(new Fake((s) => s.addPr(1)));
+    yield* Effect.provide(
+      Effect.gen(function* () {
+        const outer = new Pending("outer", 0);
+        const inner = new Pending("inner", 0);
+        inner.setPrepMark({ pr: 3, kind: "since", head: "h", at: 0, why: Option.none() });
+        outer.absorb(inner);
+        yield* outer.commit(Option.none());
+        expect((yield* marks).map((m) => [m.pr, m.kind])).toEqual([[3, "since"]]);
+      }),
+      run.layer,
+    );
+  }),
+);

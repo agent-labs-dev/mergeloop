@@ -146,6 +146,52 @@ describe("getting a PR ready off the lane", () => {
         yield* TestClock.adjust(GettingReady.AGENT_RETRY);
         yield* run.tick();
         expect(yield* run.prepAsked()).toEqual([[1, { kind: "fix", layer: 0, failed: ["ci"] }]]);
+        // Its wait over, the mark is gone.
+        const marks = yield* Effect.flatMap(QueueStore, (q) => q.prepMarks);
+        expect(marks.filter((m) => m.kind === "unavailable")).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("waits for an agent the provider would not run at no other head", () => {
+    const run = Run.new(new Fake(one("Failed")));
+    return Effect.provide(
+      Effect.gen(function* () {
+        const at = yield* Clock.currentTimeMillis;
+        yield* seed(
+          Effect.flatMap(QueueStore, (q) =>
+            q.setPrepMark({
+              pr: 1,
+              kind: "unavailable",
+              head: run.gh.state.head(1 as PrNumber),
+              at,
+              why: Option.some("no model key"),
+            }),
+          ),
+        );
+        // A new head, failing too, while the mark is live: the agent tries it.
+        run.gh.state.push(1 as PrNumber, "pr-1-v1");
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[1, { kind: "fix", layer: 0, failed: ["ci"] }]]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("starts the checks' clock again on a new head", () => {
+    const run = Run.new(new Fake(one("Pending")));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* TestClock.adjust(Duration.subtract(Job.CHECKS_TIMEOUT, Duration.minutes(1)));
+        run.gh.state.push(1 as PrNumber, "pr-1-v1");
+        yield* run.tick();
+        // Past the first head's timeout: the new head's checks are waited on from their own start.
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* run.tick();
+        expect(run.rebase.rebases, "still off the lane").toBe(0);
+        expect(yield* run.lane()).toEqual([[1, 'Held(PrepChecks { waiting: ["ci"] })']]);
       }),
       run.layer,
     );

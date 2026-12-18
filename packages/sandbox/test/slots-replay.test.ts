@@ -1,7 +1,7 @@
 // What the runner's machine relies on of the job slots when its object sends an acquire again
 // after an eviction: the same attempt is told the lease it holds, never "at capacity", whatever
-// else holds the slots. A replay later than `ACQUIRE_WITHIN_MS` is stale, as any acquire is: by
-// then the runner has rolled the acceptance back and released by attempt.
+// else holds the slots, and however late it comes. A key another installation holds is told so
+// before the request's age is judged. So `Stale` says no lease of the attempt is written.
 import { describe, expect, it } from "@effect/vitest";
 import * as Slots from "../src/slots.ts";
 
@@ -41,5 +41,15 @@ describe("an acquire sent again for the same attempt", () => {
     expect(Slots.acquire(new Map(), new Map(), request(3), Slots.ACQUIRE_WITHIN_MS + 1)).toEqual({
       _tag: "Stale",
     });
+  });
+
+  it("is told the key is another installation's before its age is judged", () => {
+    const theirs = Slots.leaseOf(request(3, "k", 8));
+    const leases = new Map([["k", theirs]]);
+    for (const now of [1, Slots.ACQUIRE_WITHIN_MS + 1]) {
+      expect(Slots.acquire(leases, new Map(), request(3), now), `${now}`).toEqual({
+        _tag: "KeyReused",
+      });
+    }
   });
 });

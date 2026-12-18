@@ -252,6 +252,14 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           return a;
         });
       const up = (a: number, r: number) => `${a}/${r}`;
+      /** Whether the object's storage holds table `name`. */
+      const stored = (name: string) =>
+        native.storage.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            name,
+          )
+          .toArray().length > 0;
       // A second view of the same rows: the slots port's key, and to fail a transaction partway.
       const rows = yield* Effect.provide(Rows.make, context);
       // The slots object, faked in the world so its leases outlive an eviction; the port is the
@@ -544,9 +552,24 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           }),
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
-        slotsKey: () => Effect.map(rows.slotsKey.get, (k) => k ?? null),
+        // Read from the object's storage as it is, not through rows that keep their own view.
+        slotsKey: () =>
+          Effect.sync(() => {
+            if (!stored("runner_one")) return null;
+            const [row] = native.storage.sql
+              .exec<{ value: string }>("SELECT value FROM runner_one WHERE key = 'slotsKey'")
+              .toArray();
+            return row === undefined ? null : (JSON.parse(row.value) as string);
+          }),
         owed: () =>
-          Effect.map(rows.storage.owed, (owed) => owed.map((o) => o.command._tag as string)),
+          Effect.sync(() =>
+            stored("runner_owed")
+              ? native.storage.sql
+                  .exec<{ command: string }>("SELECT command FROM runner_owed ORDER BY id")
+                  .toArray()
+                  .map((r) => (JSON.parse(r.command) as { _tag: string })._tag)
+              : [],
+          ),
 
         alarm: () => timed(runner.alarm),
       } satisfies RunnerShape;

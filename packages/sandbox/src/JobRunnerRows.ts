@@ -392,5 +392,15 @@ export const make = Effect.gen(function* () {
       },
     );
 
-  return { storage, parts, readStream, slotsKey: { get: slotsKey.get, put: slotsKey.put } };
+  return {
+    storage,
+    parts,
+    readStream,
+    // Under the lock, as every access outside a transaction: never inside one, nor in the gap
+    // after one rolled back.
+    slotsKey: {
+      get: lock.withPermit(slotsKey.get),
+      put: (key: string) => lock.withPermit(slotsKey.put(key)),
+    },
+  };
 });

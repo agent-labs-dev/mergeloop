@@ -30,6 +30,8 @@ export {
   type Listing,
   MAX_DELIVERY_PAGES,
 } from "./hooks/Hooks.ts";
+/** REST and GraphQL as one installation: what a caller of its own builds its reads on. */
+export { Api } from "./http/Api.ts";
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export {
   CONFIG_PER_QUERY,

@@ -2,7 +2,13 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
-import { appKeyOf, InstanceDefaults, repoLanes } from "@mergeloop/handlers";
+import {
+  appKeyOf,
+  InstanceDefaults,
+  type QueueRead,
+  queueRead,
+  repoLanes,
+} from "@mergeloop/handlers";
 import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
@@ -107,6 +113,28 @@ const decodeFailing = Schema.decodeUnknownOption(
     }),
   ),
 );
+
+/**
+ * What a PR's status reads of this object: its lanes as the queue's route shows them, and the
+ * last exits of `prs` (`queueRead`), inside the caller's transaction. Refused for a repository id
+ * that is not the object's own, as a delivery naming another is: only a misaddressed call sends
+ * one. An object that never ran has neither lanes nor exits.
+ */
+export const objectRead = (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
+  Effect.gen(function* () {
+    const store = yield* Store.RepoStore;
+    const held = yield* store.meta(REPO_ID);
+    if (Option.isSome(held) && held.value !== String(repoId)) {
+      return yield* new Store.StoreError({
+        message: `the object holds repository ${held.value}, not ${repoId}`,
+      });
+    }
+    const name = RepoName.parse(repo);
+    if (Option.isNone(name)) return { lanes: [], exits: [] } satisfies QueueRead;
+    const read = yield* queueRead(name.value, prs);
+    const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
+    return { ...read, lanes: lanesSaying(repo, read.lanes, failing) } satisfies QueueRead;
+  });
 
 /**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
@@ -469,6 +497,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 ),
               ),
           }),
+        /**
+         * Its lanes, as `lanes` answers them, and the last exits of `prs`, from one transaction:
+         * what a PR's status reads (`objectRead`).
+         */
+        read: (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
+          provideStore(store.transaction(objectRead(repoId, repo, prs))),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

@@ -16,6 +16,7 @@
   "dependencies": {
     "@mergeloop/api": "workspace:*",
     "@mergeloop/auth": "workspace:*",
+    "@mergeloop/billing": "workspace:*",
     "@mergeloop/core": "workspace:*",
     "@mergeloop/mcp": "workspace:*",
     "@mergeloop/store": "workspace:*",

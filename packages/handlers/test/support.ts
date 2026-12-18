@@ -30,6 +30,7 @@ import {
   GitHubAccess,
   GROUPS,
   Guards,
+  gateLive,
   InstanceDefaults,
   type KeyCheck,
   Limiter,
@@ -39,9 +40,11 @@ import {
   Owners,
   type Polled,
   ProviderFailed,
+  PullStatus,
   QueueLanes,
   QueueLanesFailed,
   QueueLive,
+  type QueueRead,
   QueueWake,
   ReposLive,
   ReviewSettingsLive,
@@ -327,7 +330,12 @@ export interface AppOptions extends Options {
   >;
   /** The repos whose objects cannot answer for their lanes, by id. */
   readonly lanesDown?: ReadonlyArray<number>;
+  /** What each repo's object answers of some PRs (`QueueLanes.read`): by default nothing. */
+  readonly queueRead?: (repoId: number, prs: ReadonlyArray<number>) => QueueRead;
 }
+
+/** Where the world's users reach MergeLoop, as its auth's world has it. */
+export const PUBLIC_URL = "http://localhost:8080";
 
 /** The store calls a request's handlers made, by service and method. */
 export interface StoreCalls {
@@ -417,6 +425,42 @@ export const app = (options: AppOptions = {}) => {
       : ModelProviders.layer.pipe(
           Layer.provide(Layer.succeed(HttpClient.HttpClient, providers.client)),
         ));
+  const stripe = options.stripe ?? options.stripeWith?.(stripeApi) ?? stripeApi.layer();
+  const queueLanes = Layer.succeed(
+    QueueLanes,
+    QueueLanes.of({
+      ofRepo: (repoId, name) =>
+        Effect.suspend(() => {
+          lanes.push(repoId);
+          if (options.lanesDown?.includes(repoId)) {
+            return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
+          }
+          // Out of order, as no store would answer them: the route orders them.
+          return Effect.succeed(
+            ["release", "main"].map((trunk) => ({
+              repo: name.toString(),
+              trunk,
+              entries: [],
+              batch: null,
+            })),
+          );
+        }),
+      read: (repoId, _name, prs) =>
+        Effect.suspend(() => {
+          lanes.push(repoId);
+          if (options.lanesDown?.includes(repoId)) {
+            return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
+          }
+          return Effect.succeed(options.queueRead?.(repoId, prs) ?? { lanes: [], exits: [] });
+        }),
+    }),
+  );
+  /** The read of a PR's status, over this world's stores, its objects and its billing. */
+  const pullStatus = PullStatus.layer({ publicUrl: PUBLIC_URL }).pipe(
+    Layer.provide(
+      Layer.merge(queueLanes, gateLive({ publicUrl: PUBLIC_URL }).pipe(Layer.provide(stripe))),
+    ),
+  );
   const services = Layer.mergeAll(
     InstanceDefaults.layer(INSTANCE),
     modelProviders,
@@ -424,7 +468,7 @@ export const app = (options: AppOptions = {}) => {
       ProviderHttp,
       providers?.client ?? HttpClient.make(() => Effect.die("no client")),
     ),
-    options.stripe ?? options.stripeWith?.(stripeApi) ?? stripeApi.layer(),
+    stripe,
     Layer.effect(
       Billing,
       Effect.map(Billing, (s) => counted(s, "billing", store)),
@@ -446,27 +490,8 @@ export const app = (options: AppOptions = {}) => {
       // A port that builds its own `GitHubAccess` finds the world's kept tokens too.
       Layer.provideMerge(installationTokens),
     ),
-    Layer.succeed(
-      QueueLanes,
-      QueueLanes.of({
-        ofRepo: (repoId, name) =>
-          Effect.suspend(() => {
-            lanes.push(repoId);
-            if (options.lanesDown?.includes(repoId)) {
-              return Effect.fail(new QueueLanesFailed({ repoId, cause: "down" }));
-            }
-            // Out of order, as no store would answer them: the route orders them.
-            return Effect.succeed(
-              ["release", "main"].map((trunk) => ({
-                repo: name.toString(),
-                trunk,
-                entries: [],
-                batch: null,
-              })),
-            );
-          }),
-      }),
-    ),
+    queueLanes,
+    pullStatus,
     Layer.succeed(
       QueueWake,
       QueueWake.of({
@@ -529,6 +554,7 @@ export const app = (options: AppOptions = {}) => {
     vaultCalls,
     cut,
     lanes,
+    pullStatus,
   };
 };
 

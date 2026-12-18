@@ -232,8 +232,8 @@ export const MIN = 60_000;
 const PIN_WAIT = Duration.toMillis(Loop.PIN_WAIT);
 
 /** A run whose GitHub delivers webhooks, with a required check: where a fork PR is pinned. */
-const forkRun = (setUp: (s: Fake["state"]) => void) => {
-  const run = Run.new(
+const forkRun = (setUp: (s: Fake["state"]) => void, make: (gh: Fake) => Run = Run.new) => {
+  const run = make(
     new Fake((s) => {
       s.required = ["ci"];
       setUp(s);
@@ -695,7 +695,9 @@ export const scenarios: ReadonlyArray<Scenario> = [
       name,
       make: () => {
         const pending = () => new Map([["ci", "Pending" as const]]);
-        const run = Run.new(
+        // On the lane: getting ready would hold PR 1, its checks pending, and the lane would take
+        // and merge the unit before the gate refuses it.
+        const run = Run.onTheLane(
           new Fake((s) => {
             s.required = ["ci"];
             s.addPr(1);
@@ -737,6 +739,8 @@ export const scenarios: ReadonlyArray<Scenario> = [
     name: "aQueuedForkBlockedWhileAJobRunsIsEjected",
     make: () => {
       const pending = () => new Map([["ci", "Pending" as const]]);
+      // On the lane: getting ready would hold PR 1, its checks pending, and PR 2 would leave as
+      // it, not as the lane's sync ejects it while PR 1's job runs.
       const run = forkRun((s) => {
         s.addPr(1);
         s.checksOn.set("pr-1-v0", pending());
@@ -747,7 +751,7 @@ export const scenarios: ReadonlyArray<Scenario> = [
           owner: { kind: "Organization" },
         });
         s.checksOn.set("pr-2-v0", pending());
-      });
+      }, Run.onTheLane);
       run.withForksLabeled();
       // Behind its trunk, as a push to the trunk's webhook tells.
       run.at(35_000, (s) => {

@@ -8,6 +8,7 @@ import {
   BUNDLE_FILE,
   MAX_BUNDLE_BYTES,
   OUTPUT_FILES,
+  PARTS_MAX,
   RESULT_FILE,
   REVIEW_FILE,
 } from "@mergeloop/protocol";
@@ -24,7 +25,7 @@ const MiB = 1024 * KiB;
 /** A part's most: the job program's 16 MiB chunk, and room for its framing. */
 export const PART_MAX = 16 * MiB + KiB;
 export const IN_FLIGHT_MAX = 2;
-export const PARTS_MAX = 32;
+export { PARTS_MAX };
 
 export type OutputFile = (typeof OUTPUT_FILES)[number];
 export const FILE_MAX: Record<OutputFile, number> = {

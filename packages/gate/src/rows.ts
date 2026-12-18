@@ -1,6 +1,6 @@
 // What a container may reach through the gate: one table, a row per host and use, with a reason
 // each. A request that no row allows is denied. Rows are data; `decide.ts` reads them.
-import { OUTPUT_FILES, RESULT_FILE } from "@mergeloop/protocol";
+import { OUTPUT_FILES, PARTS_MAX, RESULT_FILE } from "@mergeloop/protocol";
 
 /** The job's own container, or the publisher of one of its phases. */
 export type Role = "job" | "publisher";
@@ -363,7 +363,7 @@ export const ROWS: ReadonlyArray<Row> = [
         pattern: {
           _tag: "OneOf",
           prefix: "/jobs/self/bundle/",
-          names: Array.from({ length: 32 }, (_, i) => String(i)),
+          names: Array.from({ length: PARTS_MAX }, (_, i) => String(i)),
         },
         query: NONE,
       },

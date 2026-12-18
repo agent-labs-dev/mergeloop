@@ -21,6 +21,8 @@ export const ANSWER_FILE = "answer.md";
 export const OUTPUT_FILES = [BUNDLE_FILE, RESULT_FILE, REVIEW_FILE, ANSWER_FILE] as const;
 /** The largest bundle a job may return. */
 export const MAX_BUNDLE_BYTES = 200 * 1024 * 1024;
+/** The most parts a job's mailbox stores: so the most parts of its bundle a Publisher may read. */
+export const PARTS_MAX = 32;
 
 /** How a rebase job brings a branch up to date: replay its commits, or merge its base in. */
 export const Update = Schema.Literals(["rebase", "either", "merge"]);

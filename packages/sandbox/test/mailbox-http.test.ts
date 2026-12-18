@@ -1,12 +1,13 @@
 // The mailbox over HTTP, as a container's requests reach it: who calls is the props bound to its
-// intercept, a request is served only on a route the gate's rows open to them, and what it answers
-// is the mailbox's own.
+// intercept, a request is served only on one of its role's routes, each by its one method on its
+// own host, and what it answers is the mailbox's own.
 import { describe, expect, it } from "@effect/vitest";
 import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import * as JR from "../src/JobRunner.ts";
+import * as Mailbox from "../src/mailbox.ts";
 import * as H from "../src/mailboxHttp.ts";
 import * as PM from "../src/publisherMailbox.ts";
 import * as R from "../src/runner.ts";
@@ -181,7 +182,7 @@ describe("the mailbox over HTTP", () => {
     }),
   );
 
-  it.effect("serves no route the gate's rows do not open, and lets its body go unread", () =>
+  it.effect("serves no route but its role's own, and lets its body go unread", () =>
     Effect.gen(function* () {
       const { serve } = yield* running;
       const refused = (request: Request, p = props()) =>
@@ -230,6 +231,71 @@ describe("the mailbox over HTTP", () => {
         yield* read(yield* serve(props(), at("/jobs/self/fetched", { method: "POST" }))),
       ).toEqual([404, "mergeloop mailbox: no such route"]);
     }),
+  );
+
+  it.effect(
+    "refuses at its front, asking the runner nothing, what no route of the caller's takes",
+    () =>
+      Effect.gen(function* () {
+        // A runner any request reaching it fails on: each refusal below is the front's.
+        const reached = () => Effect.die("the runner was asked");
+        const front = H.serve({
+          spec: reached,
+          uploadStream: reached,
+          done: reached,
+          publisher: reached,
+          publisherMay: reached,
+          readStream: reached,
+        });
+        const JOB = "http://job.mergeloop.internal/jobs/self";
+        const PARTS = "http://artifacts.mergeloop.internal/jobs/self/bundle";
+        const job = props();
+        const publisher = (phase: string, more: Record<string, unknown> = {}) =>
+          props({ role: "publisher", phase, ...more });
+        const onArtifacts = { host: "artifacts.mergeloop.internal" };
+        const asks: ReadonlyArray<readonly [Record<string, unknown>, string, string]> = [
+          // Hosts neither of the mailbox's own.
+          [props({ host: "github.com" }), "GET", "http://github.com/jobs/self/spec"],
+          [props({ host: "other.internal" }), "GET", "http://other.internal/jobs/self/spec"],
+          // A part only to a Publisher that is publishing.
+          [publisher("preparing", onArtifacts), "GET", `${PARTS}/0`],
+          [publisher("push", { ...onArtifacts, fork: "f/r" }), "GET", `${PARTS}/0`],
+          // Each route by its one method: a HEAD never uses up the spec's one serving.
+          [job, "HEAD", `${JOB}/spec`],
+          [job, "POST", `${JOB}/spec`],
+          [job, "GET", `${JOB}/done`],
+          [job, "GET", `${JOB}/files/result.json`],
+          [job, "PUT", `${JOB}/files/result.json`],
+          [publisher("preparing"), "HEAD", `${JOB}/spec`],
+          [publisher("preparing"), "GET", `${JOB}/fetched`],
+          [publisher("preparing"), "PUT", `${JOB}/fetched`],
+          [publisher("preparing"), "GET", `${JOB}/files/result.json`],
+          [publisher("preparing"), "GET", `${JOB}/done`],
+          [publisher("publishing", onArtifacts), "POST", `${PARTS}/0`],
+          [publisher("publishing", onArtifacts), "HEAD", `${PARTS}/0`],
+          // A part named one way only, and within the parts the mailbox stores.
+          ...["0/", "0/1", "%30", String(Mailbox.PARTS_MAX), "999999999"].map(
+            (index) => [publisher("publishing", onArtifacts), "GET", `${PARTS}/${index}`] as const,
+          ),
+        ];
+        for (const [p, method, url] of asks) {
+          const t = tracked();
+          const init = {
+            method,
+            duplex: "half",
+            ...(method === "POST" || method === "PUT" ? { body: t.body } : {}),
+          };
+          const r = yield* front(p, new Request(url, init as RequestInit));
+          const [status, text] = yield* read(r);
+          expect(status, `${String(p.role)} ${String(p.phase)} ${method} ${url}`).toBe(404);
+          // A host neither of the mailbox's own names no container; anything else is no route.
+          const own = ["job.mergeloop.internal", "artifacts.mergeloop.internal"].includes(
+            String(p.host),
+          );
+          expect(text, url).toBe(`mergeloop mailbox: no such ${own ? "route" : "container"}`);
+          if (init.body !== undefined) expect(t.s.cancelled, `${method} ${url}`).toBe(true);
+        }
+      }),
   );
 
   it.effect(

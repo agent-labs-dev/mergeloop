@@ -20,7 +20,7 @@
 // `decodePublishReport`) before it is the machine's event. Its spec and its bundle are written and
 // looked up by the runner from the record (`JobRunner.ts`), never from what the Publisher sends.
 import { Gate, Rows } from "@mergeloop/gate";
-import { Publisher, RESULT_FILE } from "@mergeloop/protocol";
+import { PARTS_MAX, Publisher, RESULT_FILE } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import type * as JR from "./JobRunner.ts";
 import type * as Mailbox from "./mailbox.ts";
@@ -197,7 +197,7 @@ const unlike = (request: Request, host: string): string | undefined => {
   return undefined;
 };
 
-/** A Publisher's request, on a route its rows open. */
+/** A Publisher's request, on its own host. */
 const publisher = (
   box: Box,
   p: Gate.Props,
@@ -218,12 +218,12 @@ const publisher = (
           ? refuse(a)
           : json({});
     }
-    // A part's index as one decimal number, written one way only: `0`, `1`, … `10`.
-    const index = path.startsWith(BUNDLE)
-      ? /^(0|[1-9][0-9]{0,8})$/.exec(path.slice(BUNDLE.length))
-      : null;
-    if (request.method === "GET" && index !== null) {
-      const a = yield* call({ _tag: "part", index: Number(index[1]) });
+    // A part, to a Publisher that is publishing: its index one decimal number, written one way
+    // only, below the count of parts the mailbox stores.
+    const index = path.startsWith(BUNDLE) ? path.slice(BUNDLE.length) : "";
+    const part = /^(0|[1-9][0-9]*)$/.test(index) ? Number(index) : PARTS_MAX;
+    if (request.method === "GET" && p.phase === "publishing" && part < PARTS_MAX) {
+      const a = yield* call({ _tag: "part", index: part });
       if (a._tag === "Refused") return refuse(a);
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
       const stored = yield* box.readStream(a.key);
@@ -300,9 +300,11 @@ export const serve = (box: Box) => {
       if (why !== undefined) return yield* notFound(request, why);
       const path = new URL(request.url).pathname;
       // The bundle's parts are the artifacts host's; every other route is the mailbox's own host's.
-      if (path.startsWith(BUNDLE) !== (p.host === Rows.INTERNAL.artifacts))
-        return yield* notFound(request, "no such route");
+      const own = path.startsWith(BUNDLE) ? Rows.INTERNAL.artifacts : Rows.INTERNAL.job;
+      if (p.host !== own) return yield* notFound(request, "no such route");
       if (p.role === "publisher") return yield* publisher(box, p, caller, request, path, reading);
+      // The JobBox's routes, to the JobBox's role alone.
+      if (p.role !== "job") return yield* notFound(request, "no such route");
       if (request.method === "GET" && path === "/jobs/self/spec")
         return responseOf(yield* box.spec(caller));
       if (request.method === "POST" && path === "/jobs/self/done") {

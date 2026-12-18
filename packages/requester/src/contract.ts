@@ -39,6 +39,19 @@ export class RunnerUnavailable extends Schema.TaggedError<RunnerUnavailable>()(
 export type RunnerPort = Front.Front<RunnerUnavailable>;
 
 /**
+ * Whether `who` is a job of the requester `tag` in `place`: its tag, installation and repository.
+ * Each requester also reads the id as one it makes; this is the part they share.
+ */
+export const ownedBy = (
+  tag: string,
+  place: { readonly installationId: number; readonly repoId: number },
+  who: Who,
+): boolean =>
+  who.requesterTag === tag &&
+  who.installationId === place.installationId &&
+  who.repoId === place.repoId;
+
+/**
  * What the adapter makes of a delivered attempt: take it, once it has done all it does with it (the
  * caller acks), or leave it unacked, its meaning waiting on a request the runner is still
  * accepting, or the delivery not its own: the runner tells it again.

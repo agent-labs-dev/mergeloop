@@ -22,7 +22,7 @@ import type { ReviewOutput } from "@mergeloop/protocol";
 import { type Front, Job, Spec } from "@mergeloop/sandbox";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { Delivered } from "./contract.ts";
+import { type Delivered, ownedBy } from "./contract.ts";
 import { bytesAsSent, type Place } from "./request.ts";
 
 /** Who asks: the agent's review. */
@@ -457,11 +457,7 @@ export const answerEnded = (d: Delivered): AnswerEnded => {
  */
 export const reviewDeliveryOf = (place: Place, d: Delivered): Option.Option<Named> => {
   const named = fromReviewId(d.who.requesterId);
-  return named !== undefined &&
-    d.who.requesterTag === REVIEW_TAG &&
-    d.who.installationId === place.installationId &&
-    d.who.repoId === place.repoId &&
-    d.request.task === named.kind
+  return named !== undefined && ownedBy(REVIEW_TAG, place, d.who) && d.request.task === named.kind
     ? Option.some(named)
     : Option.none();
 };

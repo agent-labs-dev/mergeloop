@@ -1,0 +1,94 @@
+// The review requester's take of a delivered attempt: a review's, or an answer's to one of its
+// questions. Its consumer (`reviewConsumer`) is the queue's own (`consumer`), over the review's
+// front, built with `REVIEW_TAG`: what is read, what is left, what is gone, what fails and when a
+// delivery is acked are the one set of rules both requesters keep.
+//
+// A delivery is the review's when it names the review's tag, installation and repository and an
+// id the review makes, of the task the id names (`reviewDeliveryOf`); any other is left unacked
+// ("leave"), for its own requester. The review's own is handed whole to the review worker's store,
+// with what it came to as `review.ts` decides it (`reviewEnded`, `answerEnded`), in one call: the
+// store keeps its spend and events, and concludes it if it still awaits that attempt. Concluded,
+// or not awaited (dropped, as the queue's rule drops one: `dropped`), it is acked; a store that
+// fails fails the take, nothing is acked, and the runner tells it again.
+//
+// The store's side is the review worker's, which does not run yet: its contract is on the port.
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { type Consumer, consumer, dropped } from "./consumer.ts";
+import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
+import type { Place } from "./request.ts";
+import {
+  type AnswerEnded,
+  answerEnded,
+  fromReviewId,
+  type Named,
+  REVIEW_TAG,
+  type ReviewEnded,
+  reviewDeliveryOf,
+  reviewEnded,
+} from "./review.ts";
+
+/** What the store made of a delivered attempt: it concluded it, or it awaited it no more. */
+export type Concluded = "concluded" | "not awaited";
+
+/**
+ * The review worker's side of a delivery, one call per kind. Each, in one transaction:
+ * - records the delivery's spend and events (`metered`, `ran.events`) whatever else it decides,
+ *   once per attempt (idempotently, by `named` and the delivery's attempt): a delivery is the
+ *   only way they leave the runner, and the ack ends it for ever;
+ * - checks that the review or question still awaits this very attempt;
+ * - if it does, concludes it, so that no copy of the delivery concludes it again.
+ *
+ * It answers only once that is durable. What it then posts to GitHub goes out from what it
+ * committed, never before.
+ *
+ * Whoever starts a review job: records the attempt as awaited before `start` is called, as a job
+ * can be told before `start` returns (a moved head ends it at once), and never uses a name again
+ * for another attempt.
+ */
+export interface ReviewStore {
+  readonly reviewed: (
+    named: Extract<Named, { kind: "review" }>,
+    ended: ReviewEnded,
+    d: Delivered,
+  ) => Effect.Effect<Concluded, unknown>;
+  readonly answered: (
+    named: Extract<Named, { kind: "answer" }>,
+    ended: AnswerEnded,
+    d: Delivered,
+  ) => Effect.Effect<Concluded, unknown>;
+}
+
+export interface ReviewTakeDeps {
+  readonly place: Place;
+  /** The review's front, built with `REVIEW_TAG`. */
+  readonly runner: RunnerPort;
+  readonly store: ReviewStore;
+}
+
+/** The review requester's take: whether a job is its own, and what it makes of a delivery. */
+export const reviewTake = (deps: ReviewTakeDeps) => {
+  if (deps.runner.tag !== REVIEW_TAG) throw new Error("the review's front is built with its tag");
+  const { place, store } = deps;
+  /** Whether `who` can be a job the review asked for: its tag, place, and an id it makes. */
+  const started = (who: Who): boolean =>
+    ownedBy(REVIEW_TAG, place, who) && fromReviewId(who.requesterId) !== undefined;
+  const delivered = (d: Delivered): Effect.Effect<Taken, unknown> =>
+    Effect.gen(function* () {
+      const named = Option.getOrUndefined(reviewDeliveryOf(place, d));
+      // Never acked here: its own requester is to have it.
+      if (named === undefined) return "leave" as const;
+      const made =
+        named.kind === "review"
+          ? yield* store.reviewed(named, reviewEnded(d), d)
+          : yield* store.answered(named, answerEnded(d), d);
+      if (made === "not awaited")
+        return yield* dropped(d, "its review no longer waits on this attempt, its spend kept");
+      return "ack" as const;
+    });
+  return { started, delivered };
+};
+
+/** The review requester's consumer of the runner's messages: the queue's, over the review's take. */
+export const reviewConsumer = (deps: ReviewTakeDeps): Consumer =>
+  consumer({ runner: deps.runner, ...reviewTake(deps) });

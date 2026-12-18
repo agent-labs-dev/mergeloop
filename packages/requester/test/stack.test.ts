@@ -281,6 +281,25 @@ describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a r
     });
   });
 
+  it("lets the layer above merge the fix in, which only added to the layer, as the Rust's restack", () => {
+    const p = restackAbove(HEADS, 1, FIXED);
+    expect(mayMergeAt(true, p)).toBe(true);
+    expect(mayMergeAt(false, p)).toBe(false);
+  });
+
+  // `fix_and_publish`: a layer behind the trunk is not fixed and then restacked; the whole stack
+  // is rebased first, and the layers above the bottom are replays.
+  it("a fix behind the trunk rebases the whole stack first, and no layer above a replay merges", () => {
+    const p = advance(fromBottom, R1, "replayed");
+    expect(mayMergeAt(true, p)).toBe(false);
+    const at = nextLayer(stack(), HEADS, p, TRUNK_SHA);
+    if (at === undefined) throw new Error("no layer");
+    const before = { beforeFix: true, merge: false };
+    expect(
+      layerRebaseRequest(PLACE, stack(), at, before, mayMergeAt(true, p), false),
+    ).toMatchObject({ update: "rebase", agent: true });
+  });
+
   it("asks with upstream the head before the fix, and joins the branch's commit in one place", () => {
     const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
     if (at === undefined) throw new Error("no layer");

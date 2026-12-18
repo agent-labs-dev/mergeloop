@@ -58,7 +58,10 @@ export const fromBottom: StackProgress = { rebased: [], moved: [], merged: [] };
 /**
  * A restack above layer `index`, which a fix or a recheck moved to `fixed`: the layers below it as
  * they are, `heads` as the run found them, before the change. The layer above goes onto `fixed`
- * and starts at `heads[index]`, the commit it sits on.
+ * and starts at `heads[index]`, the commit it sits on. `fixed` only adds to `heads[index]`: a fix's
+ * result sits on the PR's head, and a recheck's commit on the head it had. So the layer above may
+ * merge it in, as the Rust's restack did. A layer behind the trunk is never restacked above: its
+ * fix rebases the whole stack first (`fromBottom`), every layer above a replay.
  */
 export const restackAbove = (
   heads: ReadonlyArray<string>,

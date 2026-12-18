@@ -1,4 +1,5 @@
 export * as Delivered from "./delivered.ts";
+export * as Front from "./front.ts";
 export * as JobRunner from "./JobRunner.ts";
 export * as JobRunnerRows from "./JobRunnerRows.ts";
 export * as JobSlots from "./JobSlots.ts";

@@ -7,16 +7,17 @@ The container images the job sandbox runs, built from this directory:
 | JobBox    | `jobbox/Dockerfile`    | Node 24 on Debian bookworm with the agent CLIs (Claude Code 2.1.332, Codex 0.172.0) and the toolchains a PR's commands use: git, a C toolchain, pkg-config, Python 3.11, Go 1.27, Rust 1.100, uv and bun. Runs one job's program, as `node`, against the PR's code. |
 | Publisher | `publisher/Dockerfile` | Debian trixie with git 2.47 and Node 24. Imports a job's bundle, checks it and creates its commits, as `git`, under `/work`.                                                                                                                                        |
 
-The JobBox runs the job program, `mergeloop-job`: one file of Node that `bundle.ts` builds from the
-repository (`pnpm --filter @mergeloop/images bundle`), into `jobbox/program/`, which git ignores.
-**Make it before any `docker build` of the JobBox.** The build copies whatever file is there: a
-stale one is an image whose program is not the repository's, and none fails the build. The
-images' own tests make it before they build. The Publisher still runs a stub program
-(`stub/stub.mjs`, installed as the program's name).
+Each image runs its program, one file of Node that `bundle.ts` builds from the repository
+(`pnpm --filter @mergeloop/images bundle`): the JobBox the job program, `mergeloop-job`, into
+`jobbox/program/`; the Publisher its program, `mergeloop-publisher`, into `publisher/program/`.
+Git ignores both. **Make them before any `docker build` of either image.** The build copies
+whatever file is there: a stale one is an image whose program is not the repository's, and none
+fails the build. The images' own tests make them before they build.
 
-The stub does what the real program does with its mailbox, and reports what it was handed, so the
-tests check each image's contract from inside a running container: the JobBox's with the stub
-copied over its program in a layer of the tests' own, and its own program run as well.
+The stub (`stub/stub.mjs`) does what a real program does with its mailbox, and reports what it was
+handed, so the tests check each image's contract from inside a running container, with the stub
+copied over the image's program in a layer of the tests' own; and each image's own program is run
+as well.
 
 ## What each image holds to
 

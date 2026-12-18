@@ -31,6 +31,14 @@ describeImage({
     [["node", "--version"], "v24.23.0"],
   ],
   says: ["fetched"],
+  // A spec it refuses before any fetch: one of a phase it does not have. It says why, and ends
+  // with no report: the runner reads a Publisher gone before its fetch as a boot that failed.
+  own: {
+    spec: { phase: "rebuilding" },
+    sends: [],
+    status: 1,
+    says: "mergeloop-publisher: the spec: the spec's phase",
+  },
   // GnuTLS's self-test keys, compiled into the library.
   fixtures: ["/usr/lib/x86_64-linux-gnu/libgnutls.so."],
   configEnv: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],

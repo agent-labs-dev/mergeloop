@@ -95,13 +95,15 @@ describe("the programs the images carry", () => {
   });
 
   it("are the same bytes whichever directory the build is run from", async () => {
-    const [job] = await bundle();
+    const files = await bundle();
     const runs = [ROOT, "/"].map((cwd) => {
       const r = spawnSync(process.execPath, [BUNDLER], { cwd, encoding: "utf8" });
       expect(r.status, r.stderr).toBe(0);
-      return readFileSync(job ?? "");
+      return files.map((f) => readFileSync(f));
     });
-    expect(runs[0]?.equals(runs[1] ?? Buffer.alloc(0))).toBe(true);
+    expect(runs[0]?.length).toBe(2);
+    for (const [i, f] of files.entries())
+      expect(runs[0]?.[i]?.equals(runs[1]?.[i] ?? Buffer.alloc(0)), f).toBe(true);
   }, 120_000);
 
   it("are the job program, which says its usage when given no mailbox", async () => {
@@ -109,5 +111,12 @@ describe("the programs the images carry", () => {
     const r = spawnSync(process.execPath, [job ?? ""], { encoding: "utf8" });
     expect(r.status).toBe(2);
     expect(r.stderr).toBe("usage: mergeloop-job --remote <mailbox>\n");
+  }, 120_000);
+
+  it("are the Publisher's program, which says its usage when given no mailbox", async () => {
+    const [, publisher] = await bundle();
+    const r = spawnSync(process.execPath, [publisher ?? ""], { encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toBe("usage: mergeloop-publisher --remote <mailbox> [--work <dir>]\n");
   }, 120_000);
 });

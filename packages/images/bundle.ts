@@ -18,6 +18,7 @@ const ROOT = at("../../");
 /** Each program: its entry in the repository, and the file in this build context it becomes. */
 export const PROGRAMS: ReadonlyArray<{ readonly entry: string; readonly file: string }> = [
   { entry: "../job/src/main.ts", file: "jobbox/program/mergeloop-job.mjs" },
+  { entry: "../publisher/src/main.ts", file: "publisher/program/mergeloop-publisher.mjs" },
 ];
 
 /** Builds the program at `entry` into one executable file at `file`, each an absolute path. */

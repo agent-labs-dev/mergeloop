@@ -62,6 +62,8 @@ export interface Options {
   readonly unrelated?: ReadonlyArray<string>;
   /** GitHub does not answer a commit's read. */
   readonly unreadable?: boolean;
+  /** GitHub does not answer a commit's tree. */
+  readonly treeless?: boolean;
 }
 
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
@@ -240,7 +242,10 @@ export const world = (o: Options = {}) => {
                 message: "m",
               });
         }),
-      commitTree: (_, c) => Effect.succeed(`tree of ${c}`),
+      commitTree: (_, c) =>
+        o.treeless
+          ? Effect.fail(new GitHubFailed({ reason: "GitHub would not answer" }))
+          : Effect.succeed(`tree of ${c}`),
     },
     hasKey: () => Effect.sync(() => keyed),
     gitData: {

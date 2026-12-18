@@ -1,7 +1,8 @@
 // A fix in the lane, past what the Rust's own tests hold: a fix that brings its PR up to the trunk
 // first, a fix of a stack's upper layer, a re-check after a fix that took time, what a re-check
 // records and says, and a re-check of a stack's lower layer whose check CI skipped. In the
-// requester's `loop` project each job here runs through the adapter.
+// requester's `loop` project each job here runs through the adapter, but for a test's own sandbox,
+// which stays on the script.
 import { describe, expect, it } from "@effect/vitest";
 import { Loop, type SandboxJob } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";

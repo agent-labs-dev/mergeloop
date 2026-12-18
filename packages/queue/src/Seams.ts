@@ -37,6 +37,17 @@ export class BillingUnavailable extends Schema.TaggedError<BillingUnavailable>()
   }
 }
 
+/**
+ * Whether `e` is a `BillingUnavailable`: this one, or a billing service's own, which is another
+ * class under the same tag. Read by its tag, never by its class.
+ */
+export const isBillingUnavailable = (
+  e: unknown,
+): e is { readonly _tag: "BillingUnavailable"; readonly reason: string } =>
+  typeof e === "object" &&
+  e !== null &&
+  (e as { readonly _tag?: unknown })._tag === "BillingUnavailable";
+
 /** An enqueue as billing counts it: each once, however often a replay tells it. */
 export interface QueuedKey {
   /** `owner/name`. */

@@ -1,7 +1,8 @@
 // A dev stack's sandbox must preserve a result answered by the runner at start.
 import { expect, it } from "@effect/vitest";
-import { type SandboxJob, SandboxNotYet } from "@mergeloop/queue";
+import { BillingUnavailable, type SandboxJob, SandboxNotYet } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import { forwardedSandbox } from "../src/DevSeams.ts";
@@ -65,6 +66,23 @@ it.effect(
       } as unknown as SandboxJob;
       yield* sandbox.start(recheck, counted);
       expect(order).toEqual(["forwarded"]);
+      // A stack's lower layer's re-check restacks the layers above: a run, counted.
+      order.length = 0;
+      const lower = { ...recheck, id: "j3", layers: [layer, { number: 2 }] } as SandboxJob;
+      yield* sandbox.start(lower, counted);
+      expect(order).toEqual(["counted", "forwarded"]);
+      // Its top layer's is only its commit.
+      order.length = 0;
+      yield* sandbox.start({ ...lower, id: "j4", layer: 1 } as SandboxJob, counted);
+      expect(order).toEqual(["forwarded"]);
+      // A count that fails forwards nothing, and fails the start with it.
+      order.length = 0;
+      const down = Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }));
+      const exit = yield* Effect.exit(
+        sandbox.start({ id: "j5", task: "fix", layers: [layer] } as unknown as SandboxJob, down),
+      );
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("BillingUnavailable");
+      expect(order).toEqual([]);
     }).pipe(Effect.provideService(HttpClient.HttpClient, client));
   },
 );

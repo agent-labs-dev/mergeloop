@@ -23,7 +23,8 @@
 import { type Provider as Providers, RepoConfig, type RepoName } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import {
-  BillingUnavailable,
+  type BillingUnavailable,
+  isBillingUnavailable,
   type JobResult,
   NotPorted,
   type Sandbox,
@@ -134,8 +135,8 @@ const transient = (what: string) => (e: unknown) =>
 const kept =
   (what: string) =>
   (e: unknown): SandboxError | SandboxNotYet | BillingUnavailable =>
-    e instanceof SandboxError || e instanceof SandboxNotYet || e instanceof BillingUnavailable
-      ? e
+    e instanceof SandboxError || e instanceof SandboxNotYet || isBillingUnavailable(e)
+      ? (e as SandboxError | SandboxNotYet | BillingUnavailable)
       : transient(what)(e);
 
 const event = (e: Extract<JobResult, { kind: "event" }>["event"]): JobResult => ({
@@ -204,11 +205,10 @@ export const make = (deps: Deps) => {
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
       const plan = yield* planOf(job, "rebase");
+      const mayMerge = yield* mayMergeOf(deps.github, repo, job);
+      // Counted only once nothing is left to read before the runner is asked.
       yield* counted;
-      yield* ask(
-        runner,
-        rebaseRequest(place, job, variant, yield* mayMergeOf(deps.github, repo, job), onto, plan),
-      );
+      yield* ask(runner, rebaseRequest(place, job, variant, mayMerge, onto, plan));
       return undefined;
     });
 

@@ -102,4 +102,12 @@ describe("a fix in the lane and the workspace's fair use", () => {
       run.layer,
     );
   });
+
+  // Not yet as the Rust's: it counts each run it asks of the sandbox; here a job counts once.
+  it.todo(
+    "a stack's every layer's run counts, and a merge asked again after a rebase that ran out of time counts again; an agent the provider would not run takes back its own run's count only",
+  );
+  it.todo(
+    "a start the runner refused for now (at capacity, GitHub unavailable) did no work: its count does not stand when it is asked again under a new job",
+  );
 });

@@ -73,6 +73,7 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
       start: (job, counted) =>
         // Counted here, as the adapter counts a run it asks for: the count does not cross the
         // wire. Its answer as the test's sandbox gave it: a job's result at once, or none.
+        // Unlike the adapter, a start the test's sandbox refuses as not ported is counted here.
         Effect.andThen(
           commitOnly(job) ? Effect.void : counted,
           forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(

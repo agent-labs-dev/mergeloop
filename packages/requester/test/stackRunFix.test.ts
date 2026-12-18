@@ -13,6 +13,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Trailers } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { requesterIdOf } from "../src/request.ts";
 import { GAVE_UP, RETITLED } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
@@ -508,6 +509,22 @@ describe("a stack's fix and re-check and the job's fair-use count", () => {
           expect(w.starts()).not.toEqual([]);
         }
       }),
+  );
+
+  it.effect("a lower layer's re-check whose head's tree cannot be read is never counted", () =>
+    Effect.gen(function* () {
+      const w = world({ treeless: true });
+      const counted: Array<number> = [];
+      w.jobs.set(ID, { spec: recheckOf(1), open: true });
+      const exit = yield* Effect.exit(
+        w.run.begin(
+          recheckOf(1),
+          Effect.sync(() => void counted.push(w.starts().length)),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect([counted, w.starts()]).toEqual([[], []]);
+    }),
   );
 
   it.effect("a top layer's re-check, a fix with no key and a head moved are never counted", () =>

@@ -98,6 +98,8 @@ const world = (
     tag?: string;
     /** The plan's store is down: a job's fair-use count fails. */
     countFails?: boolean;
+    /** GitHub fails to read the trunk's rules. */
+    rulesFail?: boolean;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -145,11 +147,13 @@ const world = (
           ? Effect.fail(new GitHubNotFound({ what: "compare" }))
           : Effect.sync(() => (o.behind ?? [ON_TRUNK]).includes(`${base}..${head}`)),
       branchRules: () =>
-        Effect.succeed({
-          checks: [],
-          strict: false,
-          mergeMethods: ["squash", "merge", "rebase"],
-        } as never),
+        o.rulesFail === true
+          ? Effect.fail(new GitHubFailed({ reason: "502" }))
+          : Effect.succeed({
+              checks: [],
+              strict: false,
+              mergeMethods: ["squash", "merge", "rebase"],
+            } as never),
       branchSha: (_, name) =>
         Effect.andThen(
           name === "main" || o.pause === undefined ? Effect.void : o.pause("branch"),
@@ -619,6 +623,18 @@ describe("a job's fair-use count", () => {
     for (const w of [recheck, noKey, moved]) {
       expect(w.counted).toEqual([]);
       expect(w.runner.calls).toEqual([]);
+    }
+  });
+
+  it("is never taken for a rebase whose trunk's rules cannot be read: the runner is not asked", async () => {
+    for (const [job, behind] of [
+      [rebaseJob(), [ON_TRUNK]],
+      [fixJob({ prHead: "e".repeat(40) }), [`${BASE}..${HEAD}`, ON_TRUNK]],
+    ] as const) {
+      const w = world({ rulesFail: true, behind });
+      const exit = await exitOf(w.adapter.sandbox.start(job, w.count(job)));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect([w.counted, w.runner.calls]).toEqual([[], []]);
     }
   });
 

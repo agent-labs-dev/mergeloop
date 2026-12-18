@@ -31,7 +31,7 @@ import {
   Trailers,
 } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
-import { commitOnly, type JobResult, type SandboxJob } from "@mergeloop/queue";
+import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -215,7 +215,15 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Makes what the record of queue job `id` owes true, in order; `job` to ask a layer. */
-  const settle = (id: string, job: SandboxJob | undefined): Effect.Effect<void, unknown> =>
+  /**
+   * `counted`: the job's count, as its start hands it; run right before the runner is asked for
+   * a run, and only then. A step of a delivery has none: the job counted as it began.
+   */
+  const settle = (
+    id: string,
+    job: SandboxJob | undefined,
+    counted?: Counted,
+  ): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       /** The refs GitHub would not delete in this step: not asked again until the next. */
       const refused = new Set<string>();
@@ -269,6 +277,7 @@ export const make = (deps: StackDeps) => {
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)
               : layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
+            if (counted !== undefined) yield* counted;
             // Refused for now, or not yet taken: the step fails, and the next asks again.
             const refused = yield* ask(runner, request).pipe(
               Effect.as(null),
@@ -455,12 +464,11 @@ export const make = (deps: StackDeps) => {
                   yield* mayMergeOf(github, repo, job),
                   decided.task,
                 );
-          // Counted as the run begins, where it asks the runner for a run: never for a result
-          // decided at once, nor for a top layer's re-check, which is only its commit.
-          if ("task" in decided && !commitOnly(job)) yield* counted;
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
-        yield* settle(job.id, job);
+        // Counted where the run first asks the runner for a run: never for a result decided at
+        // once, a layer already up to date, nor what fails before the runner is asked.
+        yield* settle(job.id, job, counted);
       }),
     );
 

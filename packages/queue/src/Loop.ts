@@ -223,9 +223,10 @@ import {
 import {
   type Analytics,
   Billing,
-  BillingUnavailable,
+  type BillingUnavailable,
   Builders,
   Flakes,
+  isBillingUnavailable,
   NotPorted,
   Prep,
   QueueConfig,
@@ -3517,7 +3518,7 @@ const afterFix = (
  */
 const counting = <A, E, R>(told: Effect.Effect<A, E | BillingUnavailable, R>) =>
   Effect.mapError(told, (e) =>
-    e instanceof BillingUnavailable
+    isBillingUnavailable(e)
       ? new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null })
       : (e as Exclude<E, BillingUnavailable>),
   );

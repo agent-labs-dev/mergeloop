@@ -97,15 +97,16 @@ export class Scripted {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new NotPorted({ feature: "sandbox", where: "a job's start" });
       }
+      const asked = (self.asked.get(job.id) ?? 0) + 1;
       // As the adapter: counted as a run is first asked of the runner, never for a re-check
-      // that is only its commit (one PR's, or a stack's top layer's).
-      if (!commitOnly(job) && !self.started.includes(job.id)) yield* counted;
+      // that is only its commit (one PR's, or a stack's top layer's); a start asked again
+      // attaches to the run asked, and counts nothing more.
+      if (!commitOnly(job) && asked === 1) yield* counted;
       if (self.refuse === "transient") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
-      const asked = (self.asked.get(job.id) ?? 0) + 1;
       self.asked.set(job.id, asked);
       if (asked <= self.notYet) {
         return yield* new SandboxNotYet({ reason: "the sandbox is still taking the job" });
@@ -204,6 +205,8 @@ export class Scripted {
     const commit = `${head}-c`;
     const pr = job.layers[layer];
     if (pr === undefined) throw new Error(`no layer ${layer}`);
+    // As the adapter: a branch pushed to since the queue read it gets no commit.
+    if (s.head(pr.number) !== head) return event({ kind: "HeadMoved" });
     s.push(pr.number, commit);
     if (this.recheckPasses) s.checksOn.set(commit, new Map([["ci", "Passed"]]));
     else if (this.recheckSkipped) s.checksOn.set(commit, new Map());
@@ -221,8 +224,14 @@ export class Scripted {
   }
 
   fix(job: SandboxJob, layer: number, head: string): JobResult {
-    // As the adapter: a PR behind its trunk is brought up to it first, its checks run again.
-    if (!job.stacked && this.gh.state.behind.includes(head)) return this.rebase(job, "resolve");
+    // As the adapter, and a stack's run: a bottom layer behind the trunk is brought up to it first,
+    // with any layer above, its checks run again; a rebase that fails is the fix's restack's.
+    if (layer === 0 && this.gh.state.behind.includes(head)) {
+      const rebased = this.rebase(job, "resolve");
+      return rebased.kind === "event" && rebased.event.kind === "RebaseFailed"
+        ? event({ kind: "RestackFailed", reason: rebased.event.reason, heads: rebased.event.heads })
+        : rebased;
+    }
     const failures = job.task === "fix" ? job.failures : [];
     this.fixes.push(failures.map((f) => f.name));
     const n = this.fixes.length;

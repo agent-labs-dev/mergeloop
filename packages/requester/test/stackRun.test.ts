@@ -169,17 +169,31 @@ describe("a stack's run and the job's fair-use count", () => {
     }),
   );
 
-  it.effect(
-    "that fails begins nothing: no record, no layer asked, and the next start counts it",
-    () =>
-      Effect.gen(function* () {
-        const w = world();
-        const down = Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }));
-        const exit = yield* Effect.exit(w.run.begin(stack(), down));
-        expect(Exit.isFailure(exit)).toBe(true);
-        expect([w.records.get(ID), w.starts()]).toEqual([undefined, []]);
-        yield* w.run.begin(stack(), Effect.void);
-        expect(w.starts()).toEqual([`start ${rid(1)}`]);
-      }),
+  it.effect("that fails asks no layer, and the next start counts it, then asks", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const down = Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }));
+      const exit = yield* Effect.exit(w.run.begin(stack(), down));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(w.starts()).toEqual([]);
+      const counted: Array<number> = [];
+      yield* w.run.begin(
+        stack(),
+        Effect.sync(() => void counted.push(w.starts().length)),
+      );
+      expect([counted, w.starts()]).toEqual([[0], [`start ${rid(1)}`]]);
+    }),
+  );
+
+  it.effect("is never counted for a stack whose every layer is up to date: no run is asked", () =>
+    Effect.gen(function* () {
+      const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
+      const counted: Array<number> = [];
+      yield* w.run.begin(
+        stack(),
+        Effect.sync(() => void counted.push(w.starts().length)),
+      );
+      expect([counted, w.starts()]).toEqual([[], []]);
+    }),
   );
 });

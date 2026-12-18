@@ -376,6 +376,66 @@ describe("the job's revoke", () => {
   );
 });
 
+describe("a token owed at a time past the start", () => {
+  it.effect("ended with its run: owed for the hour from the end, past its own expiry", () =>
+    Effect.gen(function* () {
+      const h = harness({ revoke: () => Effect.succeed(JR.Unknown) });
+      const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+      yield* runner.start(requestOf("fix"));
+      yield* runner.settled;
+      expect(h.started).not.toEqual([]);
+      // The run's token, minted at 0, good for an hour; the job cancelled 20 minutes on.
+      const endedAt = 20 * 60_000;
+      yield* TestClock.adjust(endedAt);
+      yield* runner.cancel((h.s.job as R.Job).digest);
+      yield* runner.settled;
+      const owed = ((yield* h.storage.custody)?.runs ?? []).flatMap((k) => k.state.owed);
+      expect(owed).toEqual([{ token: "fake-read-1", expiresAt: endedAt + C.TOKEN_LIFE_MS }]);
+      // Past its own expiry, its revoke is still owed.
+      yield* TestClock.adjust(C.TOKEN_LIFE_MS - endedAt + 5 * 60_000);
+      yield* runner.alarm;
+      yield* runner.settled;
+      expect(h.revokesOwed()).not.toEqual([]);
+    }),
+  );
+
+  it.effect("minted for a start the record left meanwhile: owed for the hour from then", () =>
+    Effect.gen(function* () {
+      const leftAt = 10 * 60_000;
+      yield* TestClock.adjust(leftAt);
+      const asked = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      const h = harness({
+        // A run's token, good for five minutes, answered once the job is cancelled.
+        mint: (credential, n) =>
+          Effect.andThen(
+            Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(gate)),
+            Effect.map(Clock.currentTimeMillis, (now) =>
+              JR.Did<JR.Minted>({ token: `fake-${credential}-${n}`, expiresAt: now + 5 * 60_000 }),
+            ),
+          ),
+        revoke: () => Effect.succeed(JR.Unknown),
+      });
+      const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+      const start = yield* Effect.forkChild(runner.start(requestOf("fix")));
+      yield* Effect.raceFirst(
+        Deferred.await(asked),
+        Effect.flatMap(Fiber.join(start), (a) =>
+          Effect.die(new Error(`ended before the mint: ${JSON.stringify(a)}`)),
+        ),
+      );
+      yield* runner.cancel((h.s.job as R.Job).digest);
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(start);
+      yield* runner.settled;
+      const loose = (yield* h.storage.custody)?.loose ?? [];
+      expect(loose.filter((t) => t.token === "fake-read-1")).toEqual([
+        { token: "fake-read-1", expiresAt: leftAt + C.TOKEN_LIFE_MS },
+      ]);
+    }),
+  );
+});
+
 describe("a start's tokens given up", () => {
   it("are owed a revoke for an hour from when given up, though this clock passes their expiry", () => {
     const of = { attempt: 1, run: 1 };
@@ -391,5 +451,14 @@ describe("a start's tokens given up", () => {
     expect(
       C.owed(C.ended(C.abandoned(pending, of, at), C.liveOf(undefined, later), later), later),
     ).toEqual([]);
+  });
+
+  it("keep their own expiry when GitHub gives them longer than the hour from when given up", () => {
+    const of = { attempt: 1, run: 1 };
+    const token = { token: "fake-long", expiresAt: 3 * C.TOKEN_LIFE_MS };
+    const given = C.abandoned(C.minted(C.EMPTY, of, "read", token), of, 0);
+    expect(given.loose).toEqual([token]);
+    const at = 2 * C.TOKEN_LIFE_MS;
+    expect(C.owed(C.ended(given, C.liveOf(undefined, at), at), at)).toEqual(["fake-long"]);
   });
 });

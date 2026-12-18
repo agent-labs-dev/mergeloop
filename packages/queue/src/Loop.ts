@@ -3509,6 +3509,13 @@ const afterFix = (
       recordAll(c.p, prs, "published", event.head);
       for (const n of prs) comment(c.p, n, said);
     }
+    // Unlike the Rust, whose give-up lived only in its job: kept with the lane, in the step that
+    // decides the re-check, so a run that fails before the re-check is recorded cannot earn a
+    // second fix on the same heads.
+    if ((event.kind === "FixGaveUp" || event.kind === "Retitled") && phase.kind === "Fixing") {
+      c.lane = Lane.setGaveUp(c.lane, c.run.unit.number, c.run.heads, c.run.failing, phase.failed);
+      c.p.saveLane(c.trunk, c.lane);
+    }
     return yield* step(c, Option.none(), event);
   });
 
@@ -3784,6 +3791,21 @@ const awaitingChecks = (
     // Getting ready reads a skipped check as a pass, which a recheck's is not.
     const rechecking = Option.exists(recheck, ([head]) => heads.includes(head));
     if (rechecking) reruns = [];
+    // The agent gave up on these very heads in a run that ended before its re-check was recorded:
+    // the re-check is owed, not another fix. A moved head answers for nothing.
+    const gave = Option.filter(
+      Lane.gaveUp(c.lane, now.number),
+      (g) => g.layer === failing && g.heads.join("\n") === heads.join("\n"),
+    );
+    if (state === "Failed" && Option.isSome(gave) && !c.job.rechecked) {
+      const head = heads[failing] ?? "";
+      c.job = {
+        ...c.job,
+        phase: { kind: "Rechecking", head, base, failed: gave.value.failed },
+        rechecked: true,
+      };
+      return save(c, { waiting: { kind: "none" } }, c.p.now);
+    }
     switch (state) {
       case "Passed":
         // Flakes off: no rerun to report as passed.

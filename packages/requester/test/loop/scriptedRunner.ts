@@ -485,6 +485,11 @@ const through = (run: Run) => {
           // GitHub moves the branch only from the head the move expects.
           if (s.trunkOf(branch) !== before)
             return Effect.fail(new GitHubFailed({ reason: "422 Update is not a fast forward" }));
+          // The script's re-check push that fails: GitHub's answer an error outside the PR.
+          if (run.rebase.recheckPushFails > 0) {
+            run.rebase.recheckPushFails -= 1;
+            return Effect.fail(new GitHubFailed({ reason: "502" }));
+          }
           s.push(pr.number, after);
           if (recheckOf.get(after) === before)
             s.commitMessages.set(pr.number, [

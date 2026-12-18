@@ -45,6 +45,8 @@ export class Scripted {
   recheckPasses = false;
   /** CI skips the recheck's commit, which changes nothing. */
   recheckSkipped = false;
+  /** How many of the next re-checks fail to push their commit: a failure outside the PR. */
+  recheckPushFails = 0;
   /** CI reports the recheck's commit's `ci` as skipped: passed, though it never ran. */
   recheckReportsSkipped = false;
   /** These PRs conflict with the trunk, which GitHub has yet to say. */
@@ -207,6 +209,14 @@ export class Scripted {
     if (pr === undefined) throw new Error(`no layer ${layer}`);
     // As the adapter: a branch pushed to since the queue read it gets no commit.
     if (s.head(pr.number) !== head) return event({ kind: "HeadMoved" });
+    if (this.recheckPushFails > 0) {
+      this.recheckPushFails -= 1;
+      return {
+        kind: "error",
+        reason: "the re-check's commit was not pushed",
+        agentUnavailable: null,
+      };
+    }
     s.push(pr.number, commit);
     if (this.recheckPasses) s.checksOn.set(commit, new Map([["ci", "Passed"]]));
     else if (this.recheckSkipped) s.checksOn.set(commit, new Map());

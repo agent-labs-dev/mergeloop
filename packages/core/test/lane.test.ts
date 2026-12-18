@@ -45,6 +45,7 @@ const entry = (number: PrNumber, state: L.EntryState, layers: ReadonlyArray<PrNu
   layers,
   heads: [],
   recheck: Option.none(),
+  gaveUp: Option.none(),
   labeled: [],
 });
 
@@ -276,6 +277,7 @@ describe("lane", () => {
           layers: [],
           heads: [],
           recheck: Option.none(),
+          gaveUp: Option.none(),
           labeled: [],
         },
         {
@@ -303,6 +305,7 @@ describe("lane", () => {
           layers: [14, 15],
           heads: [],
           recheck: Option.some(["abc", ["ci", "lint"]]),
+          gaveUp: Option.none(),
           labeled: [15],
         },
         {
@@ -313,6 +316,7 @@ describe("lane", () => {
           layers: [],
           heads: ["pinned", "rebased"],
           recheck: Option.none(),
+          gaveUp: Option.none(),
           labeled: [],
         },
       ],
@@ -623,5 +627,13 @@ describe("lane", () => {
     expect(L.statesEqual(held(draft), held({ kind: "draft" }))).toBe(true);
     expect(L.statesEqual(held(draft), held({ kind: "review_required" }))).toBe(false);
     expect(L.statesEqual({ kind: "waiting" }, { kind: "active" })).toBe(false);
+  });
+});
+
+describe("the agent's give-up on a PR's heads", () => {
+  it("is kept with its entry, and the re-check's record clears it", () => {
+    const gave = L.setGaveUp(lane([1]), 1, ["h1"], 0, ["ci"]);
+    expect(L.gaveUp(gave, 1)).toEqual(Option.some({ heads: ["h1"], layer: 0, failed: ["ci"] }));
+    expect(L.gaveUp(L.setRecheck(gave, 1, "h1-c", ["ci"]), 1)).toEqual(Option.none());
   });
 });

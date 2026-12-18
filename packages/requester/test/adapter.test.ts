@@ -523,7 +523,7 @@ describe("a job's start", () => {
     expect(w.runner.request(BEFORE_FIX)).toMatchObject({ task: "rebase" });
   });
 
-  it("of a stack's fix or re-check, a stack with a fork's PR or none, two PRs unstacked, or a fork's job, is not ported", async () => {
+  it("of a stack with a fork's PR, its rebase, fix or re-check, or none, two PRs unstacked, or a fork's job, is not ported", async () => {
     const w = world();
     const stacked = (job: SandboxJob, fork = false) =>
       ({
@@ -538,9 +538,9 @@ describe("a job's start", () => {
     const notStacked = { ...stacked(rebaseJob()), stacked: false } as SandboxJob;
     const noLayer = { ...rebaseJob(), stacked: true, layers: [] } as SandboxJob;
     for (const job of [
-      stacked(fixJob()),
-      stacked(recheck),
       stacked(rebaseJob(), true),
+      stacked(fixJob(), true),
+      stacked(recheck, true),
       notStacked,
       noLayer,
       rebaseJob({ fork: true }),

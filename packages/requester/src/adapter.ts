@@ -1,9 +1,9 @@
 // The queue's `Sandbox` over the job runner, for a job on one PR: the Rust's `JobSandbox` as a
 // requester. It asks the runner for a rebase or a fix, answers at once what needs no run of its
 // own, stops a job its run ended without, and takes each delivered attempt back into the queue's
-// terms. A stack's rebase is its run's (`stackRun.ts`): its start, its layers' deliveries and its
-// cancel reach the run, under this adapter's lock. A stack's fix and re-check, and a fork's rebase,
-// which the runner cannot push yet, are not ported here.
+// terms. A stack's job is its run's (`stackRun.ts`), its rebase, a fix of a layer or a re-check:
+// its start, its layers' deliveries and its cancel reach the run, under this adapter's lock. A
+// fork's rebase, which the runner cannot push yet, is not ported here.
 //
 // Where the Rust's job did more, this does not: nothing is told of the review after a rebase, a
 // fix or a re-check. The review gate compares the published head with the reviewed one itself.
@@ -225,9 +225,6 @@ export const make = (deps: Deps) => {
   ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> =>
     Effect.gen(function* () {
       if (job.stacked) {
-        // A stack's fix and re-check: their run is the next step's to start.
-        if (job.task !== "rebase")
-          return yield* new NotPorted({ feature: "sandbox", where: "a stack's fix or re-check" });
         if (job.layers.length === 0)
           return yield* new NotPorted({ feature: "sandbox", where: "a stack with no layer" });
         // The queue ejects a stack with a fork's PR before it asks.

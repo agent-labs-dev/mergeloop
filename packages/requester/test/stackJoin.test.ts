@@ -2,6 +2,7 @@
 // and its cancel reach the stack's run (`stackRun.ts`), under the adapter's own lock per queue job.
 // Over the run's world, the adapter built over the same runner, GitHub, records and lock.
 import { describe, expect, it } from "@effect/vitest";
+import type { SandboxJob } from "@mergeloop/queue";
 import type { Runner } from "@mergeloop/sandbox";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -9,10 +10,11 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { consumer, dispatch } from "../src/consumer.ts";
 import { FIRST, rebaseRequest, requesterIdOf } from "../src/request.ts";
-import { C1, C2, C3, H1, H3, ID, METERED, rid, stack, world } from "./stackWorld.ts";
+import { C1, C2, C3, H1, H2, H3, ID, METERED, rid, stack, world } from "./stackWorld.ts";
 import { PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
 
 type World = ReturnType<typeof world>;
+const FIXED = "f".repeat(40);
 
 /** Layer `pr`'s delivery, through the consumer, to the adapter. */
 const told = (w: World, pr: number, ending: Runner.Result) =>
@@ -36,6 +38,43 @@ describe("a stack's rebase, through the queue's adapter", () => {
       ]);
       expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([C1, C3]);
     }),
+  );
+
+  it.effect("a stack's fix starts its run: the fix of its layer asked, then the layers above", () =>
+    Effect.gen(function* () {
+      const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
+      const fix = {
+        ...stack(),
+        task: "fix",
+        layer: 0,
+        head: H1,
+        base: TRUNK_SHA,
+        failures: [{ name: "ci", details: "1 failed" }],
+      } as SandboxJob;
+      w.jobs.set(ID, { spec: fix, open: true });
+      expect(yield* w.adapter.sandbox.start(fix)).toBeUndefined();
+      expect(w.runner.request(rid(1))).toMatchObject({ task: "fix", publishMode: "createOnly" });
+      expect(yield* told(w, 1, out(FIXED))).toBe("acked");
+      expect(w.runner.request(rid(2))).toMatchObject({
+        task: "rebase",
+        trunkSha: FIXED,
+        upstream: H1,
+        baseSha: H1,
+      });
+    }),
+  );
+
+  it.effect(
+    "a stack's re-check starts its run: its commit created, the layers above restacked",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        const recheck = { ...stack(), task: "recheck", layer: 1, head: H2 } as SandboxJob;
+        w.jobs.set(ID, { spec: recheck, open: true });
+        expect(yield* w.adapter.sandbox.start(recheck)).toBeUndefined();
+        expect(w.refs.get("refs/heads/pr-2")).toBe(H2);
+        expect(w.starts()).toEqual([`start ${rid(3)}`]);
+      }),
   );
 
   it.effect("a stack of one layer is a stack's run all the same", () =>

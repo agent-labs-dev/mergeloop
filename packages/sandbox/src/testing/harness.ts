@@ -2,7 +2,6 @@
 // read, and credentials whose mints and revokes a test answers: for the sandbox's tests and a
 // requester's (`@mergeloop/sandbox/testing`).
 
-import type { Custody } from "@mergeloop/gate";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
@@ -60,11 +59,16 @@ export const PR: J.Pr = {
 };
 
 export interface Answers {
-  /** What a mint of `credential` answers; else a fake token, good for an hour. */
+  /** What a mint of a run's `credential` answers; else a fake token, good for an hour. */
   readonly mint?: (
     credential: C.Credential,
     n: number,
-  ) => Effect.Effect<JR.Answer<Custody.Token, undefined>> | undefined;
+  ) => Effect.Effect<JR.Answer<JR.Minted, undefined>> | undefined;
+  /** What a mint of a stretch's token answers; else a fake token, good for an hour. */
+  readonly mintStretch?: (
+    stretch: C.Stretch,
+    n: number,
+  ) => Effect.Effect<JR.Answer<JR.Minted, undefined>> | undefined;
   readonly revoke?: (token: string) => Effect.Effect<JR.Answer> | undefined;
   /** Runs around every transaction, inside its lock. */
   readonly around?: <A, E>(e: Effect.Effect<A, E>) => Effect.Effect<A, E>;
@@ -176,10 +180,15 @@ export const harness = (answers: Answers = {}) => {
       s.alarm = null;
     }),
   };
+  // A run's tokens and a stretch's, each numbered and listed on their own: `fake-<need>-<n>`.
   const minted: Array<string> = [];
   const revoked: Array<string> = [];
+  const stretchMinted: Array<string> = [];
+  const stretchRevoked: Array<string> = [];
   const started: Array<string> = [];
   let n = 0;
+  let m = 0;
+  const isStretch = (need: C.Need): need is C.Stretch => need !== "read" && need !== "write";
   const ports: JR.Ports = {
     containers: {
       start: (c) =>
@@ -202,18 +211,19 @@ export const harness = (answers: Answers = {}) => {
       branchSha: () => Effect.succeed(JR.Did(PR.headSha)),
     },
     credentials: {
-      mint: (credential) =>
+      mint: (need) =>
         Effect.suspend(() => {
-          const i = ++n;
-          const given = answers.mint?.(credential, i);
+          const stretch = isStretch(need);
+          const i = stretch ? ++m : ++n;
+          const given = stretch ? answers.mintStretch?.(need, i) : answers.mint?.(need, i);
           const minting =
             given ??
             Effect.map(Clock.currentTimeMillis, (now) =>
-              JR.Did({ token: `fake-${credential}-${i}`, expiresAt: now + 3_600_000 }),
+              JR.Did<JR.Minted>({ token: `fake-${need}-${i}`, expiresAt: now + 3_600_000 }),
             );
           return Effect.tap(minting, (a) =>
             Effect.sync(() => {
-              if (a._tag === "Did") minted.push(a.value.token);
+              if (a._tag === "Did") (stretch ? stretchMinted : minted).push(a.value.token);
             }),
           );
         }),
@@ -222,7 +232,8 @@ export const harness = (answers: Answers = {}) => {
           const given = answers.revoke?.(token) ?? Effect.succeed(JR.Did());
           return Effect.tap(given, (a) =>
             Effect.sync(() => {
-              if (a._tag === "Did") revoked.push(token);
+              if (a._tag !== "Did") return;
+              (stretchMinted.includes(token) ? stretchRevoked : revoked).push(token);
             }),
           );
         }),
@@ -239,7 +250,19 @@ export const harness = (answers: Answers = {}) => {
   };
   /** The Revoke commands owed. */
   const revokesOwed = () => s.owed.filter((o) => o.command._tag === "Revoke");
-  return { s, storage, alarm, ports, minted, revoked, started, outside, revokesOwed };
+  return {
+    s,
+    storage,
+    alarm,
+    ports,
+    minted,
+    revoked,
+    stretchMinted,
+    stretchRevoked,
+    started,
+    outside,
+    revokesOwed,
+  };
 };
 
 /** Lets the fibers a test released run to their next wait. */

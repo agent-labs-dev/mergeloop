@@ -143,7 +143,7 @@ describe("an object that wakes", () => {
       yield* first.storage.setLastAttempt(s.last);
       yield* first.storage.putCustody(s.custody);
       // Held, in its open window: nothing owed while the run is live.
-      expect(C.owed(C.ended(s.custody, C.live(job, 0), 0), 0)).toEqual([]);
+      expect(C.owed(C.ended(s.custody, C.liveOf(job, 0), 0), 0)).toEqual([]);
       yield* first.storage.owe(
         s.owed.map((o) => o.command),
         0,
@@ -158,7 +158,7 @@ describe("an object that wakes", () => {
       // Its custody as it was, the token held; and owed a revoke once its window closes.
       const custody = yield* woken.storage.custody;
       expect(custody).toEqual(s.custody);
-      expect(C.owed(C.ended(custody as C.Ledger, undefined, 0), 0)).toEqual([s.token]);
+      expect(C.owed(C.ended(custody as C.Ledger, C.liveOf(undefined, 0), 0), 0)).toEqual([s.token]);
       expect((yield* woken.storage.owed).map((o) => o.command)).toEqual(
         s.owed.map((o) => o.command),
       );
@@ -234,6 +234,29 @@ describe("the slots port's key", () => {
         expect(Exit.isSuccess(yield* Fiber.join(put))).toBe(true);
         expect(yield* storage.spec).toBeUndefined();
         expect(yield* slotsKey.get).toBe("the runner's key");
+      }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("custody's stretch tokens in the rows", () => {
+  it.effect(
+    "a ledger written before stretches held any reads as none, and one held is read back as written",
+    () =>
+      Effect.gen(function* () {
+        const first = yield* Rows.make;
+        // As an object written before this change kept it: no `held`.
+        const before = { runs: [], pending: [], loose: [], owing: false } as C.Ledger;
+        yield* first.storage.transaction(first.storage.putCustody(before));
+        const read = (yield* first.storage.custody) as C.Ledger;
+        expect(C.heldOf(read, 1, "move")).toBeUndefined();
+        expect(C.owes(read, C.liveOf(undefined, 0), 0)).toBe(false);
+        const token = { token: "fake-move-1", expiresAt: 3_600_000 };
+        yield* first.storage.transaction(first.storage.putCustody(C.hold(read, 1, "move", token)));
+        // The object woken again over the same storage holds it; with the record gone, owes it.
+        const again = yield* Rows.make;
+        const held = (yield* again.storage.custody) as C.Ledger;
+        expect(C.heldOf(held, 1, "move")).toEqual(token);
+        expect(C.owed(C.ended(held, C.liveOf(undefined, 0), 0), 0)).toEqual(["fake-move-1"]);
       }).pipe(Effect.provide(Db)),
   );
 });

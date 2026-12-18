@@ -316,14 +316,18 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               (u) => (u ? JR.Unknown : JR.Did()),
             ),
         },
-        deliver: (a, result) =>
-          Effect.as(
-            port(
-              "deliver",
-              `deliver ${a} ${result._tag === "Output" ? result.output : result.failure}`,
-              () => true,
-            ),
-            JR.Did(),
+        // Logged with the result the record tells, as the message names it.
+        deliver: (m) =>
+          Effect.flatMap(
+            Effect.suspend(() => runner.job),
+            (j) => {
+              const told = j !== undefined && "result" in j.phase ? j.phase.result : undefined;
+              const what = told?._tag === "Output" ? told.output : (told?.failure ?? "none");
+              return Effect.as(
+                port("deliver", `deliver ${m.attempt} ${what}`, () => true),
+                JR.Did(),
+              );
+            },
           ),
         handed: () => null,
         specOf: (job, token) => `spec of ${job.attempt}${token === null ? "" : ` with ${token}`}`,

@@ -56,7 +56,10 @@ const readsOther = (call: Call): Scripted =>
         "",
         JSON.stringify({
           total_count: 2,
-          repositories: [{ full_name: "o/r" }, { full_name: "o/other" }],
+          repositories: [
+            { id: OR.repoId, full_name: "o/r" },
+            { id: OTHER.repoId, full_name: "o/other" },
+          ],
         }),
       ]
     : github(call);
@@ -1026,9 +1029,12 @@ describe("what the mutation pass asked for", () => {
   });
 });
 
-/** GitHub as `support.ts`'s, the user reading `names` in installation 1, 100 a page. */
+/**
+ * GitHub as `support.ts`'s, the user reading `names` in installation 1, 100 a page, each with the
+ * id `first` and on.
+ */
 const reading =
-  (names: ReadonlyArray<string>) =>
+  (names: ReadonlyArray<string>, first = 1000) =>
   (call: Call): Scripted => {
     if (!call.path.startsWith("/user/installations/1/repositories")) return github(call);
     const page = Number(new URL(call.path, "http://x").searchParams.get("page") ?? "1");
@@ -1037,7 +1043,9 @@ const reading =
       "",
       JSON.stringify({
         total_count: names.length,
-        repositories: names.slice((page - 1) * 100, page * 100).map((full_name) => ({ full_name })),
+        repositories: names
+          .slice((page - 1) * 100, page * 100)
+          .map((full_name) => ({ id: first + names.indexOf(full_name), full_name })),
       }),
     ];
   };
@@ -1117,7 +1125,7 @@ describe("round 2", () => {
 
   it.effect("repos and developers are listed without regard to ASCII case", () => {
     const names = ["o/B", "o/Api", "o/a-b"];
-    const a = app({ github: reading(names) });
+    const a = app({ github: reading(names, 2000) });
     return a.run(
       Effect.gen(function* () {
         yield* session("tok");
@@ -1316,7 +1324,7 @@ describe("round 2", () => {
           ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
-      const a = app({ github: reading(["o/busy", "o/quiet"]), ports: { queue: counting } });
+      const a = app({ github: reading(["o/busy", "o/quiet"], 3001), ports: { queue: counting } });
       return a.run(
         Effect.gen(function* () {
           yield* session("tok");

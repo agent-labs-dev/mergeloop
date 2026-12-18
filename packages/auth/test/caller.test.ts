@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { CHECK_HOLD, MAX_STALE, NOT_INSTALLED_FOR, RECHECK } from "../src/constants.ts";
+import { CHECK_HOLD, MAX_STALE, NOT_INSTALLED_FOR, RECHECK, SEEN_FOR } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
 import type { Headers } from "../src/http.ts";
 import { Seen } from "../src/Seen.ts";
@@ -916,7 +916,7 @@ describe("what is kept of a repo, by id (differs from the Rust on purpose, which
   });
 
   it.effect(
-    "a renamed repo asked by its old name: a token reaches it by GitHub's id; a user, judged by the listing's names, does not",
+    "a renamed repo asked by its old name is the same repo to a user and to a token",
     () => {
       const w = world({
         github: (call) => {
@@ -935,12 +935,14 @@ describe("what is kept of a repo, by id (differs from the Rust on purpose, which
           yield* session("ses");
           const user = yield* caller(withCookies("mp_session=ses"));
           const token = yield* caller(bearer("ghp_a"));
-          expect(yield* token.repo(1, repo("o/old"))).toBe(1);
-          // The routes behind the user's rule read our rows by the name asked: the rule judges it.
-          expect(yield* refusal(user.repo(1, repo("o/old")))).toEqual({
-            status: 404,
-            message: "No repo o/old.",
-          });
+          // Every route behind the rule reads our rows by the id it judged (`repoIdIn`).
+          expect([yield* user.repo(1, repo("o/old")), yield* token.repo(1, repo("o/old"))]).toEqual(
+            [1, 1],
+          );
+          expect([
+            yield* user.repoIdIn(1, repo("o/old")),
+            yield* token.repoIdIn(1, repo("o/old")),
+          ]).toEqual([1501, 1501]);
           expect(w.calls.some((c) => c.path === "/repos/o/old/installation")).toBe(false);
         }),
       );
@@ -1169,6 +1171,64 @@ describe("a read GitHub forbids (an organization that wants SSO), as the Rust an
       Effect.gen(function* () {
         const a = yield* caller(bearer("ghp_a"));
         expect((yield* refusal(a.repo(1, repo("o/sso")))).status).toBe(500);
+      }),
+    );
+  });
+});
+
+describe("repoIdIn", () => {
+  it.effect("a user's: the id GitHub listed the repo with, GitHub not asked again", () => {
+    const w = world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path.startsWith("/user/installations/1/repositories")
+            ? ok({ repositories: [{ id: 501, full_name: "o/r" }] })
+            : [404, "", "{}"],
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("ses");
+        const user = yield* caller(withCookies("mp_session=ses"));
+        expect(yield* user.repo(1, repo("o/r"))).toBe(1);
+        const before = w.calls.length;
+        // As GitHub's names are, whatever the ASCII case.
+        expect(yield* user.repoIdIn(1, repo("O/R"))).toBe(501);
+        expect(w.calls.slice(before)).toEqual([]);
+      }),
+    );
+  });
+});
+
+describe("caller.repo and repoIdIn, in one call", () => {
+  it.effect("give the id the rule judged, whatever GitHub answers after it", () => {
+    let id = 501;
+    const w = world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path.startsWith("/user/installations/1/repositories")
+            ? ok({ repositories: [{ id: 501, full_name: "o/new" }] })
+            : call.path === "/repos/o/old"
+              ? repoAs(id, "o/new")
+              : call.path === "/repos/o/new/installation"
+                ? ok({ id: 1 })
+                : [404, "", "{}"],
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("ses");
+        for (const c of [
+          yield* caller(withCookies("mp_session=ses")),
+          yield* caller(bearer("ghp_a")),
+        ]) {
+          id = 501;
+          expect(yield* c.repo(1, repo("o/old"))).toBe(1);
+          // GitHub names another repo there now, and the read it remembered has run out.
+          id = 777;
+          yield* TestClock.adjust(SEEN_FOR + 1000);
+          expect(yield* c.repoIdIn(1, repo("o/old"))).toBe(501);
+        }
       }),
     );
   });

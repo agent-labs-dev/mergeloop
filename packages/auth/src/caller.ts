@@ -175,6 +175,12 @@ export interface CallerOps {
   readonly repoSeen: (
     repo: RepoName,
   ) => Effect.Effect<{ readonly repoId: number; readonly name: RepoName }, AuthError>;
+  /**
+   * After `repo`, the id of the repo GitHub names to the caller at `repo`: a signed-in user's from
+   * the installation's repos GitHub listed to them, which `repo` read, so no call more; a token's,
+   * or a repo listed without one, as `repoSeen`.
+   */
+  readonly repoIdIn: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
   readonly githubToken: Effect.Effect<Redacted.Redacted<string>, AuthError>;
   /** The caller's GitHub login. A token of no user, as an installation token, is refused. */
@@ -273,11 +279,20 @@ const makeCaller = (
 
   /**
    * GitHub's answer to the caller's read of `repo` now, remembered under `key`. GitHub forbidding
-   * the read (an organization that wants SSO) fails it, as the Rust's `can_read` does.
+   * the read (an organization that wants SSO) is `forbidden`'s: no repo where the Rust reads none
+   * and says so (a user's rule), an internal error where the Rust's `can_read` fails.
    */
-  const readNow = (repo: RepoName, token: Redacted.Redacted<string>, key: string) =>
+  const readNow = (
+    repo: RepoName,
+    token: Redacted.Redacted<string>,
+    key: string,
+    forbidden: "noRepo" | "internal" = "internal",
+  ) =>
     Effect.gen(function* () {
       const asSeen = yield* User.seenAs(d.http, token, repo).pipe(
+        Effect.catchTag("GitHubForbidden", (e) =>
+          forbidden === "noRepo" ? Effect.succeed(Option.none()) : Effect.fail(e),
+        ),
         userCall(who._tag === "User" ? signInAgain : tokenRefused),
       );
       if (Option.isNone(asSeen)) return yield* noRepo(repo);
@@ -287,12 +302,12 @@ const makeCaller = (
     });
 
   /** GitHub's answer to the caller's read of `repo`, and whether it came in this call (`fresh`). */
-  const seenWith = (repo: RepoName) =>
+  const seenWith = (repo: RepoName, forbidden: "noRepo" | "internal" = "internal") =>
     Effect.gen(function* () {
       const { token, key } = yield* readKey(repo);
       const kept = yield* d.seen.reads.get(key);
       if (Option.isSome(kept)) return { seen: kept.value, fresh: false };
-      return { seen: yield* readNow(repo, token, key), fresh: true };
+      return { seen: yield* readNow(repo, token, key, forbidden), fresh: true };
     });
 
   /**
@@ -303,7 +318,8 @@ const makeCaller = (
    * answer. A remembered read with a shared answer asks GitHub nothing. What remains: a rename
    * between the read and the App's answer, the two calls in a row.
    */
-  const seenAs = (repo: RepoName) => Effect.map(seenWith(repo), (w) => w.seen);
+  const seenAs = (repo: RepoName, forbidden: "noRepo" | "internal" = "internal") =>
+    Effect.map(seenWith(repo, forbidden), (w) => w.seen);
 
   /** The repo each `repo` call of this caller judged, by the name asked: what `repoSeen` reads. */
   const judged = new Map<string, { readonly repoId: number; readonly name: RepoName }>();
@@ -339,20 +355,26 @@ const makeCaller = (
     );
 
   /**
-   * The workspace rule: a user's, when the installation's repos GitHub lists to them hold the name
-   * asked, as the Rust's, with no read of the repo (one the listing lacks is no repo, 404, an SSO
-   * organization's too); a token's, when the App's installation on the repo GitHub names to it is
-   * this one. A user's is judged by the name, so a route behind it reads by that name: a renamed
-   * repo asked by its old name is no repo to a user until every route reads by the id judged.
+   * The workspace rule, judged for the repo by id, and that id kept for the call (`judged`), which
+   * `repoIdIn` gives every route behind the rule to read our rows by: a user's, when the
+   * installation's repos GitHub lists to them hold the name asked (its listed id), or else the id
+   * GitHub names there to them (a renamed repo asked by its old name); a token's, when the App's
+   * installation on the repo GitHub names to it is this one. A user's read GitHub forbids (an SSO
+   * organization) is no repo, 404, as the Rust's, which reads no repo for a user.
    */
   const repoCall = (installationId: number, repo: RepoName): Effect.Effect<number, AuthError> =>
     Effect.gen(function* () {
       const name = yield* known(repo);
       if (who._tag === "User") {
         const r = yield* who.signedIn.readable(installationId);
-        if (!readableContains(r, name)) return yield* noRepo(repo);
-        const listed = readableId(r, name);
-        if (Option.isSome(listed)) judged.set(name, { repoId: listed.value, name: repo });
+        if (readableContains(r, name)) {
+          const listed = readableId(r, name);
+          if (Option.isSome(listed)) judged.set(name, { repoId: listed.value, name: repo });
+          return installationId;
+        }
+        const seen = yield* seenAs(repo, "noRepo");
+        if (![...r.ids.values()].includes(seen.repoId)) return yield* noRepo(repo);
+        judged.set(name, { repoId: seen.repoId, name: seen.name });
         return installationId;
       }
       const on = yield* repoOn(repo);
@@ -416,6 +438,16 @@ const makeCaller = (
       Effect.flatMap(known(repo), (name) => {
         const it = judged.get(name);
         return it === undefined ? seenAs(repo) : Effect.succeed(it);
+      }),
+    repoIdIn: (installationId, repo) =>
+      Effect.gen(function* () {
+        const it = judged.get(yield* known(repo));
+        if (it !== undefined) return it.repoId;
+        if (who._tag === "User") {
+          const listed = readableId(yield* who.signedIn.readable(installationId), repo.toString());
+          if (Option.isSome(listed)) return listed.value;
+        }
+        return (yield* seenAs(repo)).repoId;
       }),
     githubToken,
     login:

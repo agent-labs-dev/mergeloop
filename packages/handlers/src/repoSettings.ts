@@ -171,17 +171,21 @@ const githubToken: Effect.Effect<
 const inherited = (d: RepoDeps, id: number) =>
   d.settings.inherited(id, d.instance).pipe(Effect.mapError(storeFailed));
 
-/** `repo_state`, by the name the path gives: `None` for a repo the store has no live row of. */
-export const repoState = (d: RepoDeps, id: number, name: RepoName) =>
-  Effect.gen(function* () {
-    const repoId = yield* d.workspaces.repoId(id, name);
-    if (Option.isNone(repoId)) return Option.none();
-    return yield* d.workspaces.repoState(id, repoId.value);
-  }).pipe(Effect.mapError(storeFailed));
+/**
+ * The id of the repo GitHub names to the caller at `name` (`caller.repoIdIn`), after `repo`: the
+ * repo a route is about. Our rows are read by it, never by the name, which another repo may have
+ * held.
+ */
+const seenId = (id: number, name: RepoName) =>
+  Effect.flatMap(CurrentCaller, (c) => Effect.catch(c.repoIdIn(id, name), authError));
+
+/** `repo_state`, of the repo GitHub names to the caller: `None` for one with no live row of ours. */
+export const repoState = (d: RepoDeps, id: number, repoId: number) =>
+  d.workspaces.repoState(id, repoId).pipe(Effect.mapError(storeFailed));
 
 /** `repo_queues`: whether the repo's queue runs. */
-const repoQueues = (d: RepoDeps, id: number, name: RepoName) =>
-  Effect.map(repoState(d, id, name), Option.exists(isOn));
+const repoQueues = (d: RepoDeps, id: number, repoId: number) =>
+  Effect.map(repoState(d, id, repoId), Option.exists(isOn));
 
 /** `reason`: an error as a user reads it in an outcome; an internal one logged, said as `fallback`. */
 const reason = (e: ApiError, fallback: string): Effect.Effect<string> =>
@@ -472,6 +476,7 @@ export const repoRoutes = (d: RepoDeps) => {
         yield* workspace(params.id);
         const id = yield* repo(params.id, params.owner, params.name);
         const name = repoOf(params.owner, params.name);
+        const repoId = yield* seenId(id, name);
         const token = yield* githubToken;
         const caller = yield* CurrentCaller;
         const settings = settingsOf(payload);
@@ -531,7 +536,7 @@ export const repoRoutes = (d: RepoDeps) => {
             });
             const ref = pullRequestRef(pr);
             if (losesComments) return held("settings", ref, LOSES_COMMENTS);
-            if (yield* repoQueues(d, id, name)) {
+            if (yield* repoQueues(d, id, repoId)) {
               return yield* queueUpdate(d, i, token, name, "settings", ref, {
                 branch: CONFIG_BRANCH,
                 sha: pr.head,
@@ -557,6 +562,7 @@ export const repoRoutes = (d: RepoDeps) => {
         yield* workspace(params.id);
         const id = yield* repo(params.id, params.owner, params.name);
         const name = repoOf(params.owner, params.name);
+        const repoId = yield* seenId(id, name);
         const token = yield* githubToken;
         const caller = yield* CurrentCaller;
         return yield* gh(id, (i) =>
@@ -576,7 +582,7 @@ export const repoRoutes = (d: RepoDeps) => {
               pr: pr.number,
             });
             const ref = pullRequestRef(pr);
-            if (yield* repoQueues(d, id, name)) {
+            if (yield* repoQueues(d, id, repoId)) {
               return yield* queueUpdate(d, i, token, name, "skill", ref, {
                 branch: SKILL_BRANCH,
                 sha: pr.head,
@@ -593,6 +599,7 @@ export const repoRoutes = (d: RepoDeps) => {
         yield* workspace(params.id);
         const id = yield* repo(params.id, params.owner, params.name);
         const name = repoOf(params.owner, params.name);
+        const repoId = yield* seenId(id, name);
         const token = yield* githubToken;
         const caller = yield* CurrentCaller;
         const skip = (why: string): ApiViews.RepoUpdateView => ({
@@ -600,7 +607,7 @@ export const repoRoutes = (d: RepoDeps) => {
           pulls: [],
           failed: null,
         });
-        const state = yield* repoState(d, id, name);
+        const state = yield* repoState(d, id, repoId);
         if (!Option.exists(state, isOn)) return skip("MergeLoop is off on this repo.");
         return yield* gh(id, (i) =>
           Effect.gen(function* () {

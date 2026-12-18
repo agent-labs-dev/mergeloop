@@ -116,7 +116,11 @@ const everyone = {
   workspaceRepos: (id: number) =>
     Effect.succeed([
       id,
-      { names: EVERY_REPO, keys: new Set(EVERY_REPO.map((n) => n.toLowerCase())) },
+      {
+        names: EVERY_REPO,
+        keys: new Set(EVERY_REPO.map((n) => n.toLowerCase())),
+        ids: new Map(Object.values(REPOS).map((r) => [r.name.toLowerCase(), r.repoId])),
+      },
     ]),
   repo: (id: number) => Effect.succeed(id),
   repoAdmin: (id: number) => Effect.succeed(id),
@@ -130,6 +134,7 @@ const everyone = {
       ),
     }),
   repoSeen: (repo: RepoName) => Effect.succeed({ repoId: seededId(repo), name: repo }),
+  repoIdIn: (_id: number, repo: RepoName) => Effect.succeed(seededId(repo)),
   // Any repo of that name, as the seed's: its id, whichever workspace holds it.
   repoAdminNow: (id: number, repo: RepoName) =>
     Effect.succeed({ installationId: id, repoId: seededId(repo), name: repo }),
@@ -259,7 +264,7 @@ export const readsAllTenants = queueOver((h) => {
         all((installationId) => h.exits({ ...q, installationId }, now)),
         (rows) => [...rows].sort((a, b) => b.id - a.id).slice(0, q.limit),
       ),
-    reposCalled: (_, names) => all((id) => h.reposCalled(id, names)),
+    repos: (_, ids) => all((id) => h.repos(id, ids)),
   };
 });
 

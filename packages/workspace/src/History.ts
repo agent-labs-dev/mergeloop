@@ -183,10 +183,6 @@ export interface JobCalls {
   readonly responses: number;
 }
 
-/** A live repo of the installation, by the name GitHub gives it now. */
-/** `name` with its ASCII letters in lower case, as SQLite's `lower` makes it; others as they are. */
-const asciiLower = (name: string) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
-
 /** A queue event as D1's projection keeps it. */
 export interface ProjectedEvent {
   readonly pr: number;
@@ -196,6 +192,7 @@ export interface ProjectedEvent {
   readonly message: string;
 }
 
+/** A live repo of the installation, by GitHub's id, under the name our row keeps. */
 export interface NamedRepo {
   readonly repoId: number;
   readonly name: string;
@@ -417,14 +414,13 @@ export class History extends Context.Service<
   History,
   {
     /**
-     * The installation's live repos called any of `names`, as GitHub's names are: without regard
-     * to ASCII case. Each repo once, by its id, under the name it is stored by, however `names`
-     * spelled it, and however many of them did. Bounded by its input: the names go in runs
-     * within `LIST_BYTES`, as one batch.
+     * The installation's live repos of `repoIds`, GitHub's ids: each once, under the name it is
+     * stored by, with whether its queue runs. Bounded by its input: the ids go in runs within
+     * `LIST_BYTES`, as one batch.
      */
-    readonly reposCalled: (
+    readonly repos: (
       installationId: number,
-      names: ReadonlyArray<string>,
+      repoIds: ReadonlyArray<number>,
     ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
     /**
      * The installation's exits, the latest projected first, paging by `id`: a page never skips
@@ -728,11 +724,11 @@ export class History extends Context.Service<
         });
 
       return History.of({
-        reposCalled: (installationId, names) =>
+        repos: (installationId, repoIds) =>
           Effect.gen(function* () {
             yield* naturals({ installationId });
-            // SQLite's `lower` folds ASCII only, as this does: GitHub's names ignore ASCII case.
-            const unique = [...new Set(names.map(asciiLower))];
+            for (const repoId of repoIds) yield* naturals({ repoId });
+            const unique = [...new Set(repoIds)];
             if (unique.length === 0) return [];
             const runs = chunksOf(unique, (n) => utf8Bytes(JSON.stringify(n)), LIST_BYTES);
             const results = (yield* batch.run(
@@ -743,17 +739,15 @@ export class History extends Context.Service<
                   is_on: number;
                 }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
                   WHERE installation_id = ${installationId} AND gone_at IS NULL
-                    AND lower(name) IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
+                    AND repo_id IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
               ),
             )) as unknown as ReadonlyArray<
               ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
             >;
-            const byId = new Map<number, NamedRepo>();
-            for (const r of results.flat()) {
-              byId.set(r.repo_id, { repoId: r.repo_id, name: r.name, on: r.is_on === 1 });
-            }
-            return [...byId.values()];
-          }).pipe(wrap("read repos by name, ignoring case")),
+            return results
+              .flat()
+              .map((r) => ({ repoId: r.repo_id, name: r.name, on: r.is_on === 1 }));
+          }).pipe(wrap("read repos by id")),
         exits: (q, now) =>
           Effect.gen(function* () {
             yield* naturals({ now });

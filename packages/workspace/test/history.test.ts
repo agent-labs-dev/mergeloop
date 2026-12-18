@@ -451,6 +451,9 @@ describe("History", () => {
         history.exits({ ...query, days: Option.some(1.5) }, T0),
         history.mergedByDay(1, everything, -1, T0),
         history.stepStats(1, everything, 30, T0 + 0.5),
+        // A repo id is GitHub's: a natural number, each one asked.
+        history.repos(1, [-1]),
+        history.repos(1, [501, 1.5]),
       ];
       for (const refused of calls) {
         const e = yield* Effect.flip(refused);
@@ -459,30 +462,26 @@ describe("History", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("reposCalledAreTheInstallationsLiveReposWhateverTheirCase", () =>
+  it.effect("reposAreTheInstallationsLiveReposOfTheIdsAsked", () =>
     Effect.gen(function* () {
       const history = yield* History;
       yield* repo(1, A, "O/a");
       yield* repo(1, B, "o/b");
       yield* repo(2, 103, "o/c");
-      const called = (installationId: number, names: ReadonlyArray<string>) =>
-        Effect.map(history.reposCalled(installationId, names), (rs) =>
+      const of = (installationId: number, ids: ReadonlyArray<number>) =>
+        Effect.map(history.repos(installationId, ids), (rs) =>
           rs.map((r) => [r.repoId, r.name]).sort(),
         );
-      // Each under its stored name, once, however many spellings asked for it.
-      expect(yield* called(1, ["o/a", "O/A", "o/A", "o/B", "o/c"])).toEqual([
+      // Each under its stored name, once, however many times asked; another installation's none.
+      expect(yield* of(1, [A, A, B, 103])).toEqual([
         [A, "O/a"],
         [B, "o/b"],
       ]);
-      expect(yield* called(2, ["O/C"])).toEqual([[103, "o/c"]]);
-      expect(yield* called(1, [])).toEqual([]);
-      // ASCII case only, as GitHub's names: another letter's case is another name.
-      yield* repo(1, 104, "o/é");
-      expect(yield* called(1, ["o/É"])).toEqual([]);
-      expect(yield* called(1, ["O/é"])).toEqual([[104, "o/é"]]);
-      // More names than one bound list holds go in runs, as one batch.
-      const many = Array.from({ length: 40_000 }, (_, i) => `owner-${i}/a-repository-${i}`);
-      expect(yield* called(1, [...many, "o/b"])).toEqual([[B, "o/b"]]);
+      expect(yield* of(2, [103])).toEqual([[103, "o/c"]]);
+      expect(yield* of(1, [])).toEqual([]);
+      // More ids than one bound list holds go in runs, as one batch.
+      const many = Array.from({ length: 40_000 }, (_, i) => 1_000_000 + i);
+      expect(yield* of(1, [...many, B])).toEqual([[B, "o/b"]]);
     }).pipe(Effect.provide(Services)),
   );
 

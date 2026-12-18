@@ -140,8 +140,7 @@ export class JobRunnerObject extends Cloudflare.DurableObject<JobRunnerObject, J
 
 /** The Worker's own default fetch, the gate, as a binding handed `props` with each request. */
 export const gateOf =
-  (state: Pick<Cloudflare.DurableObjectState["Service"], "exports">) =>
-  (props: object) =>
+  (state: Pick<Cloudflare.DurableObjectState["Service"], "exports">) => (props: object) =>
     Effect.suspend(() => {
       const gate = state.exports.default;
       return gate === undefined

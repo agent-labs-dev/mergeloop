@@ -14,7 +14,9 @@ const MIN = 60_000;
 
 describe("mergeReplyLost when failingSince is already past JOB_ERRORS_FOR", () => {
   it.effect.fails("doesNotEjectAMergedPrThroughWaitingEject", () => {
-    const run = Run.new(
+    // On the lane: with getting ready on, PR 1 is held beside the lane, its checks pending, and
+    // this eject is not reached.
+    const run = Run.onTheLane(
       new Fake((s) => {
         s.addPr(pr(1));
         s.checks = new Map([["ci", "Pending"]]);

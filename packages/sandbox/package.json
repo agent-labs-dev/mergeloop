@@ -22,6 +22,7 @@
     "@effect/sql-sqlite-do": "4.2.1",
     "@mergeloop/core": "workspace:*",
     "@mergeloop/gate": "workspace:*",
+    "@mergeloop/job": "workspace:*",
     "@mergeloop/protocol": "workspace:*",
     "@mergeloop/proxy": "workspace:*",
     "alchemy": "2.0.0-beta.88",

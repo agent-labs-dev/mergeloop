@@ -745,6 +745,9 @@ importers:
       '@mergeloop/gate':
         specifier: workspace:*
         version: link:../gate
+      '@mergeloop/job':
+        specifier: workspace:*
+        version: link:../job
       '@mergeloop/protocol':
         specifier: workspace:*
         version: link:../protocol

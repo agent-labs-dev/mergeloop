@@ -1,6 +1,7 @@
 // `queue_pull` and `dequeue_pull` (`crates/web/src/api.rs`): the labels each puts on and takes
 // off as the caller, in order, what the queue is told, and what a failure half-way leaves.
 import { describe, expect, it } from "@effect/vitest";
+import type { V1 } from "@mergeloop/api";
 import { Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import { degradedMessage, openOrWhy, queuedMessage } from "../src/pulls.ts";
@@ -368,17 +369,38 @@ describe("dequeue_pull on a stack (differs from the Rust on purpose: it acts on 
 });
 
 describe("QueuedView's message, as the Rust's", () => {
-  const status = {
+  const status: V1.RepoStatusView = {
     state: "on",
-    enabled: null,
+    installed: true,
+    has_config: true,
+    override: null,
     config_error: null,
     hold: null,
     missing_key: null,
+  };
+  /** A hold of the subscription's, saying `message`. */
+  const holdOf = (message: string): V1.HoldView => ({
+    reason: "no_subscription",
+    layer: null,
+    message,
+  });
+  const queue = (state: V1.QueueStateView, hold: V1.HoldView | null = null): V1.QueueView => ({
+    trunk: "main",
+    state,
+    stage: null,
+    hold,
+    priority: false,
+    position: 1,
+    stack: null,
+    batch_pr: null,
+  });
+  /** The workspace lacks a key for the agent's tasks, saying `message`. */
+  const missingOf = (message: string): V1.MissingKeyView => ({
+    tasks: [],
+    message,
     settings_url: "u",
-  } as unknown as Parameters<typeof queuedMessage>[0];
-  const queue = (state: string, hold: unknown = null) =>
-    ({ state, hold, position: 1 }) as unknown as Parameters<typeof queuedMessage>[1];
-  const hold = { message: "no plan" };
+  });
+  const hold = holdOf("no plan");
 
   it("says each case in the Rust's order", () => {
     const ejected = { at: "t", reason: "checks failed" };
@@ -401,9 +423,9 @@ describe("QueuedView's message, as the Rust's", () => {
       "Queued, but it goes on hold: no plan.",
     );
     // The PR's own hold before the repo's.
-    expect(
-      queuedMessage({ ...status, hold }, queue("held", { message: "its own" }), null, null),
-    ).toBe("Queued, but it goes on hold: its own.");
+    expect(queuedMessage({ ...status, hold }, queue("held", holdOf("its own")), null, null)).toBe(
+      "Queued, but it goes on hold: its own.",
+    );
     expect(queuedMessage({ ...status, hold }, queue("waiting"), null, null)).toBe(
       "Queued, but it goes on hold: no plan.",
     );
@@ -416,7 +438,7 @@ describe("QueuedView's message, as the Rust's", () => {
   });
 
   it("adds what the agent lacks a key for, to each message and the degraded one", () => {
-    const missing = { ...status, missing_key: { message: "no Anthropic key" } };
+    const missing = { ...status, missing_key: missingOf("no Anthropic key") };
     expect(queuedMessage(missing, queue("waiting"), null, null)).toBe(
       "Queued. Also, no Anthropic key.",
     );
@@ -426,7 +448,7 @@ describe("QueuedView's message, as the Rust's", () => {
   });
 
   it("says how an off repo's PR last left before that the repo is off, as the Rust's match", () => {
-    const off = { ...status, state: "off" } as typeof status;
+    const off: V1.RepoStatusView = { ...status, state: "off" };
     expect(queuedMessage(off, null, { at: "t", reason: "checks failed" }, null)).toBe(
       "Labeled, but it was last ejected at t: checks failed.",
     );
@@ -436,7 +458,7 @@ describe("QueuedView's message, as the Rust's", () => {
   });
 
   it("carries the repo's hold and the key it lacks together", () => {
-    const both = { ...status, hold: { message: "no plan" }, missing_key: { message: "no key" } };
+    const both = { ...status, hold: holdOf("no plan"), missing_key: missingOf("no key") };
     expect(queuedMessage(both, queue("waiting"), null, null)).toBe(
       "Queued, but it goes on hold: no plan. Also, no key.",
     );

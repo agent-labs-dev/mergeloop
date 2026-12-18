@@ -49,8 +49,6 @@ export const activate = (state: Cloudflare.DurableObjectState["Service"], ports:
         length: number | undefined,
         stream: ReadableStream<Uint8Array>,
       ) => runner.upload(caller, name, length, Rows.streamBody(stream)),
-      /** A stored part's bytes. */
-      read: rows.read,
       /** A stored part's bytes, streamed a chunk at a time. */
       readStream: rows.readStream,
     };

@@ -14,7 +14,6 @@ import { requestOf } from "./support/request.ts";
 
 const never = () => Effect.never;
 const intent = { ref: "feat", expectedOld: "a", newSha: "b" } as unknown as R.Intent;
-const result: R.Result = { _tag: "Output", output: "o" };
 
 /** Each command, and the ports that never answer it. */
 const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
@@ -39,7 +38,7 @@ const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
     { _tag: "Revoke", attempt: 1 },
     (p) => ({ ...p, credentials: { ...p.credentials, revoke: never } }),
   ],
-  [{ _tag: "Deliver", attempt: 1, result, delivery: 1 }, (p) => ({ ...p, deliver: never })],
+  [{ _tag: "Deliver", attempt: 1, delivery: 1 }, (p) => ({ ...p, deliver: never })],
   [
     { _tag: "StopContainer", attempt: 1, run: 1, check: 1 } as O.Action,
     (p) => ({ ...p, containers: { ...p.containers, stop: never } }),

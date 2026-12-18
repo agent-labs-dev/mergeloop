@@ -4,6 +4,7 @@
 // One lock runs every transaction alone, and every part's write between them, so nothing written
 // outside a transaction can land inside one and roll back with it.
 import type * as cf from "@cloudflare/workers-types";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
@@ -58,6 +59,14 @@ export const chunkStream = (
     },
   });
 };
+
+/**
+ * Whether the fiber runs inside one of the rows' transactions: set by `transaction` alone, for the
+ * part read that takes no lock of its own to refuse to run anywhere else.
+ */
+const InTransaction = Context.Reference<boolean>("@mergeloop/sandbox/InTransaction", {
+  defaultValue: () => false,
+});
 
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -181,7 +190,8 @@ export const make = Effect.gen(function* () {
     forgetSpec: spec.put(undefined),
     box: box.get,
     putBox: box.put,
-    transaction: (e) => lock.withPermit(run(sql.withTransaction(e))),
+    transaction: (e) =>
+      lock.withPermit(run(sql.withTransaction(Effect.provideService(e, InTransaction, true)))),
   };
 
   const keyOf = (k: Mailbox.PartKey) => Mailbox.partKey(k);
@@ -260,6 +270,10 @@ export const make = Effect.gen(function* () {
 
   /** A part's bytes, whole, or nothing when none are stored. */
   const read = (key: Mailbox.PartKey) =>
+    Effect.flatMap(Effect.service(InTransaction), (inside) =>
+      inside ? query(key) : Effect.die(new Error("a part read outside a transaction")),
+    );
+  const query = (key: Mailbox.PartKey) =>
     Effect.map(
       run(
         sql<{
@@ -319,5 +333,5 @@ export const make = Effect.gen(function* () {
       },
     );
 
-  return { storage, parts, read, readStream };
+  return { storage, parts, readStream };
 });

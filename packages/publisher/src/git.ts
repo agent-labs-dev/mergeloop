@@ -5,11 +5,11 @@
 // - its environment is built here, whole: `PATH` and `HOME` from the Publisher's own, no system or
 //   global configuration (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), no prompt;
 // - before its arguments, an explicit `--git-dir` (git never looks for a repository) and the
-//   settings in `SETTINGS`: no hook, no fsmonitor, no `ext::` or `file://` transport, no submodule
-//   recursion, no credential helper, and every object a fetch takes checked by fsck, at the
-//   severities `fetch.fsck.*` sets. Git applies those on a fetch over its own transport. Git 2.47
-//   does not apply them to a fetch from a bundle, so a bundle is never fetched: its import runs
-//   `index-pack` with them itself (`bundle.ts`, `FSCK`);
+//   settings in `SETTINGS`: no hook, no attributes file of the home's, no fsmonitor, no `ext::`
+//   or `file://` transport, no submodule recursion, no credential helper, and every object a
+//   fetch takes checked by fsck, at the severities `fetch.fsck.*` sets. Git applies those on a
+//   fetch over its own transport. Git 2.47 does not apply them to a fetch from a bundle, so a
+//   bundle is never fetched: its import runs `index-pack` with them itself (`bundle.ts`, `FSCK`);
 // - a repository is bare, made with no template, and its own config is written here, read-only.
 //
 // Every git runs in a process group of its own, with a budget (`Budget`, from `@mergeloop/job`) of
@@ -23,6 +23,7 @@ import { Budget, Child } from "@mergeloop/job";
 /** Each `-c` every git runs with, as git reads it. */
 export const SETTINGS: ReadonlyArray<readonly [string, string]> = [
   ["core.hooksPath", "/dev/null"],
+  ["core.attributesFile", "/dev/null"],
   ["core.fsmonitor", "false"],
   ["protocol.ext.allow", "never"],
   ["submodule.recurse", "false"],
@@ -63,6 +64,14 @@ export interface Call {
   readonly bytes?: number;
   /** Its exit status is an answer the caller reads, not a failure. */
   readonly exitIsAnswer?: boolean;
+  /** Who a commit it writes is by, and who commits it: the only addition to its environment. */
+  readonly identity?: Identity;
+}
+
+/** A commit's author, as it was, and its committer. */
+export interface Identity {
+  readonly author: { readonly name: string; readonly email: string; readonly date: string };
+  readonly committer: { readonly name: string; readonly email: string };
 }
 
 /** A git that failed: by its exit, or past a bound of its call. */
@@ -117,7 +126,18 @@ const spawn = async (
     args: argv(repo, args),
     // Not the repository: git finds it by `--git-dir` alone.
     cwd: "/",
-    env: env(),
+    env: {
+      ...env(),
+      ...(call.identity === undefined
+        ? {}
+        : {
+            GIT_AUTHOR_NAME: call.identity.author.name,
+            GIT_AUTHOR_EMAIL: call.identity.author.email,
+            GIT_AUTHOR_DATE: call.identity.author.date,
+            GIT_COMMITTER_NAME: call.identity.committer.name,
+            GIT_COMMITTER_EMAIL: call.identity.committer.email,
+          }),
+    },
     ...(call.input === undefined ? {} : { input: call.input }),
     budget,
     stdout: take,

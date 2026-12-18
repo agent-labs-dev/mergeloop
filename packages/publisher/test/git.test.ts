@@ -32,6 +32,7 @@ describe("every git it runs", () => {
   // Written out here, not taken from the code: dropping one there fails the test.
   const SETTINGS = {
     "core.hooksPath": "/dev/null",
+    "core.attributesFile": "/dev/null",
     "core.fsmonitor": "false",
     "protocol.ext.allow": "never",
     "submodule.recurse": "false",

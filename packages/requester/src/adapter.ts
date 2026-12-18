@@ -25,7 +25,7 @@ import {
   type RepoName,
   Trailers,
 } from "@mergeloop/core";
-import { Checks, type GitData, type GitHub } from "@mergeloop/github";
+import type { GitData, GitHub } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import {
   type JobResult,
@@ -39,6 +39,7 @@ import { Front, JobRunner, Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { ask, mayMergeOf, notYet } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
@@ -147,13 +148,6 @@ const VARIANTS: ReadonlyArray<Variant> = [
   { beforeFix: true, merge: true },
 ];
 
-/** Why the runner refused a start for now, as a person reads it. */
-const REFUSED = {
-  AtCapacity: "the sandbox is at capacity",
-  GitHubUnavailable: "the sandbox could not read the PR from GitHub",
-  Accepting: "the sandbox is still taking the job",
-} as const;
-
 const transient = (what: string) => (e: unknown) =>
   new SandboxError({ reason: `${what}: ${e instanceof Error ? e.message : String(e)}` });
 
@@ -162,8 +156,6 @@ const kept =
   (what: string) =>
   (e: unknown): SandboxError | SandboxNotYet =>
     e instanceof SandboxError || e instanceof SandboxNotYet ? e : transient(what)(e);
-
-const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
 
 const event = (e: Extract<JobResult, { kind: "event" }>["event"]): JobResult => ({
   kind: "event",
@@ -199,42 +191,6 @@ export const make = (deps: Deps) => {
           : Effect.succeed(all.some((s) => s !== undefined)),
     );
 
-  /** Whether a rebase onto the trunk may merge it in instead: the Rust's `merge_method`. */
-  const mayMerge = (job: SandboxJob) =>
-    Effect.map(deps.github.branchRules(repo, job.trunk), (rules) => {
-      const allowed = job.mergeMethods ?? [];
-      const method = Checks.mergeMethod(
-        { ...rules, mergeMethods: rules.mergeMethods.filter((m) => allowed.includes(m)) },
-        job.mergeMethod ?? "rebase",
-      );
-      return method !== "rebase";
-    });
-
-  const ask = (request: Parameters<RunnerPort["start"]>[0]) =>
-    Effect.flatMap(
-      Effect.catchTag(runner.start(request), "InvalidRequest", (e) =>
-        Effect.fail(
-          new SandboxError({ reason: `the job runner refused the request: ${e.reason}` }),
-        ),
-      ),
-      (reply) => {
-        switch (reply._tag) {
-          case "Accepted":
-            return Effect.succeed(undefined);
-          // A start replayed as another reached it first: the job is this one's.
-          case "IdReused":
-            return Effect.succeed(undefined);
-          // Still taking an earlier start of the same request: whether it will, it says later.
-          case "Refused":
-            return Effect.fail(
-              reply.reason === "Accepting"
-                ? notYet()
-                : new SandboxError({ reason: REFUSED[reply.reason] }),
-            );
-        }
-      },
-    );
-
   /**
    * A rebase of the PR onto the trunk's head as the job starts. One already on it the runner's
    * Publisher finds clean, and publishes as it is.
@@ -250,7 +206,10 @@ export const make = (deps: Deps) => {
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
       const plan = yield* planOf(job, "rebase");
-      yield* ask(rebaseRequest(place, job, variant, yield* mayMerge(job), onto, plan));
+      yield* ask(
+        runner,
+        rebaseRequest(place, job, variant, yield* mayMergeOf(deps.github, repo, job), onto, plan),
+      );
       return undefined;
     });
 
@@ -342,7 +301,9 @@ export const make = (deps: Deps) => {
           reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
         });
       const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
-      yield* ask(fixRequest(place, job, plan)).pipe(Effect.mapError(kept("the fix's start")));
+      yield* ask(runner, fixRequest(place, job, plan)).pipe(
+        Effect.mapError(kept("the fix's start")),
+      );
       return undefined;
     });
 
@@ -365,7 +326,10 @@ export const make = (deps: Deps) => {
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {
     const named = fromRequesterId(who.requesterId);
-    return named !== undefined && ownedBy(runner.tag, place, who) ? named : undefined;
+    // A stack layer's is its stack run's (`stackRun.ts`), never a one-PR job's.
+    return named !== undefined && named.layer === undefined && ownedBy(runner.tag, place, who)
+      ? named
+      : undefined;
   };
 
   /**
@@ -443,6 +407,7 @@ export const make = (deps: Deps) => {
           yield* deps.extended(id, JOB_WAIT_MS);
           if (
             yield* ask(
+              runner,
               rebaseRequest(
                 place,
                 job,

@@ -233,6 +233,80 @@ describe("the mailbox over HTTP", () => {
   );
 
   it.effect(
+    "serves neither role the other's routes, nor a route off its host: refused unread",
+    () =>
+      Effect.gen(function* () {
+        const JOB = "http://job.mergeloop.internal";
+        const ARTIFACTS = "http://artifacts.mergeloop.internal";
+        const onArtifacts = { host: "artifacts.mergeloop.internal" };
+        /** Each request refused as no route, its body let go of unread, and nothing changed. */
+        const refused = (
+          m: Effect.Success<ReturnType<typeof mailboxOver>>,
+          w: ReturnType<typeof memoryWorld>,
+          asks: ReadonlyArray<readonly [ReturnType<typeof props>, string, string]>,
+        ) =>
+          Effect.gen(function* () {
+            const before = JSON.stringify([yield* m.runner.status, w.s.owed, [...m.parts.keys()]]);
+            for (const [p, method, url] of asks) {
+              const t = tracked();
+              const init = {
+                method,
+                duplex: "half",
+                ...(method === "POST" ? { body: t.body } : {}),
+              };
+              const r = yield* m.serve(p, new Request(url, init as RequestInit));
+              const what = `${p.role} ${p.host} ${method} ${url}`;
+              expect(yield* read(r), what).toEqual([404, "mergeloop mailbox: no such route"]);
+              if (method === "POST") expect(t.s.cancelled, what).toBe(true);
+            }
+            const after = JSON.stringify([yield* m.runner.status, w.s.owed, [...m.parts.keys()]]);
+            expect(after).toBe(before);
+          });
+
+        // A JobBox, running: on each route only a Publisher's rows open, and its own off its host.
+        const jw = memoryWorld();
+        const jm = yield* mailboxOver(jw);
+        yield* jm.runner.start(requestOf("review"));
+        expect((yield* jm.runner.status)?.state).toBe("Running:booting");
+        const job = props();
+        const jobOff = props(onArtifacts);
+        yield* refused(jm, jw, [
+          [job, "POST", `${JOB}/jobs/self/fetched`],
+          [job, "GET", `${JOB}/jobs/self/bundle/0`],
+          [jobOff, "GET", `${ARTIFACTS}/jobs/self/bundle/0`],
+          [jobOff, "GET", `${ARTIFACTS}/jobs/self/spec`],
+          [jobOff, "POST", `${ARTIFACTS}/jobs/self/files/result.json`],
+          [jobOff, "POST", `${ARTIFACTS}/jobs/self/done`],
+        ]);
+        // Its own route on its own host is still served: the refusals were the routes'.
+        expect((yield* read(yield* jm.serve(job, at("/jobs/self/spec"))))[0]).toBe(200);
+
+        // A Publisher, preparing: on each route only a JobBox's rows open, its own off their host,
+        // and a part named any way but one.
+        const pw = memoryWorld();
+        const pm = yield* mailboxOver(pw);
+        yield* pm.runner.start(requestOf("rebase"));
+        const asks: Array<readonly [ReturnType<typeof props>, string, string]> = [];
+        for (const phase of ["preparing", "publishing"] as const) {
+          const publisher = props({ role: "publisher", phase });
+          const off = props({ role: "publisher", phase, ...onArtifacts });
+          for (const name of ["result.bundle", "review.json", "answer.md"])
+            asks.push([publisher, "POST", `${JOB}/jobs/self/files/${name}`]);
+          asks.push(
+            [publisher, "GET", `${JOB}/jobs/self/bundle/0`],
+            [off, "GET", `${ARTIFACTS}/jobs/self/spec`],
+            [off, "POST", `${ARTIFACTS}/jobs/self/fetched`],
+            [off, "POST", `${ARTIFACTS}/jobs/self/files/result.json`],
+            [off, "POST", `${ARTIFACTS}/jobs/self/done`],
+          );
+          for (const index of ["", "00", "01", "1e1", "+1", "1.0", "0x1", "-0", "1234567890"])
+            asks.push([off, "GET", `${ARTIFACTS}/jobs/self/bundle/${index}`]);
+        }
+        yield* refused(pm, pw, asks);
+      }),
+  );
+
+  it.effect(
     "serves an honest Publisher in preparing its whole sequence, each call answered 200",
     () =>
       Effect.gen(function* () {

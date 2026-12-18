@@ -3,8 +3,9 @@
 // from the container but the request itself:
 // - who calls is the props the platform bound to the container's intercept: its role, and its
 //   attempt and run (the nonce, `<attempt>/<run>`), never anything the request says;
-// - a request is served only on a route the gate's own rows open to those props on this host, by
-//   the same match (`Gate.matches`): anything else is a 404, its body cancelled unread;
+// - a request is served only on one of its role's routes, each on its own host: the bundle's
+//   parts on the artifacts host, every other route on the mailbox's own; anything else is a 404,
+//   its body cancelled unread. The gate's rows open no more than this, and are not checked again;
 // - each route is one of the mailbox's calls, and what it answers is the mailbox's: its refusals
 //   keep their status and reason;
 // - an upload streams its body into the runner's object, with the length the request declares,
@@ -12,7 +13,7 @@
 //
 // Each role's routes are its own: a JobBox's spec, output files and done; a Publisher's spec,
 // fetched, report and done, and in its publishing phase the bundle's parts on the artifacts host.
-// A route of one role is never served to the other: each is the gate's rows of the props' role.
+// A route of one role is never served to the other: the props' role picks the routes served.
 //
 // A Publisher's report is its `result.json`, at most `REPORT_MAX` bytes, its declared length
 // required, read whole here and decoded as its phase's report (`Publisher.decodePrepareReport`,
@@ -217,8 +218,12 @@ const publisher = (
           ? refuse(a)
           : json({});
     }
-    if (request.method === "GET" && path.startsWith(BUNDLE)) {
-      const a = yield* call({ _tag: "part", index: Number(path.slice(BUNDLE.length)) });
+    // A part's index as one decimal number, written one way only: `0`, `1`, … `10`.
+    const index = path.startsWith(BUNDLE)
+      ? /^(0|[1-9][0-9]{0,8})$/.exec(path.slice(BUNDLE.length))
+      : null;
+    if (request.method === "GET" && index !== null) {
+      const a = yield* call({ _tag: "part", index: Number(index[1]) });
       if (a._tag === "Refused") return refuse(a);
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
       const stored = yield* box.readStream(a.key);
@@ -293,13 +298,10 @@ export const serve = (box: Box) => {
         return yield* notFound(request, "no such container");
       const why = unlike(request, p.host);
       if (why !== undefined) return yield* notFound(request, why);
-      const url = new URL(request.url);
-      const rows = Gate.rowsFor(p).filter((r) => r.hosts.includes(p.host));
-      const open = rows.some((r) =>
-        Gate.matches(r, p, request.method, url.pathname, url.search.replace(/^\?/, "")),
-      );
-      if (!open) return yield* notFound(request, "no such route");
-      const path = url.pathname;
+      const path = new URL(request.url).pathname;
+      // The bundle's parts are the artifacts host's; every other route is the mailbox's own host's.
+      if (path.startsWith(BUNDLE) !== (p.host === Rows.INTERNAL.artifacts))
+        return yield* notFound(request, "no such route");
       if (p.role === "publisher") return yield* publisher(box, p, caller, request, path, reading);
       if (request.method === "GET" && path === "/jobs/self/spec")
         return responseOf(yield* box.spec(caller));

@@ -329,6 +329,15 @@ export const JobSpec = Schema.Struct({
    * `upstream..head_sha`. `None` replays what is not on the trunk.
    */
   upstream: Serde.nullOr(Schema.String),
+  /**
+   * Not the Rust's: a stack layer's restack ref, which holds `trunk_sha` where the layer below
+   * moved: fetched and pinned at it, with `base_ref` pinned at `base_sha` and the head at
+   * `head_sha` (`Pins`, the Publisher's rule). `None`, written as no key, reads `trunk_sha` from
+   * the trunk or `base_ref`, as the Rust does: so a spec with neither is the Rust's, byte for byte.
+   */
+  onto_ref: Serde.skipNone(Schema.String),
+  /** Not the Rust's: the commit `base_ref` is pinned at, of which `upstream` is an ancestor. */
+  base_sha: Serde.skipNone(Schema.String),
   pr_title: Schema.String,
   pr_body: Schema.String,
   /** The repo's verify commands, from its config file. */

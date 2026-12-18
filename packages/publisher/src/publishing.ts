@@ -14,7 +14,7 @@
 // GitHub past its retries or the phase's deadline) ends the phase with no report: the runner sees
 // the Publisher stop, and the phase did not happen.
 import { join } from "node:path";
-import { Publisher } from "@mergeloop/protocol";
+import { Pins, Publisher } from "@mergeloop/protocol";
 import * as Bundle from "./bundle.ts";
 import * as Checks from "./checks.ts";
 import * as Create from "./create.ts";
@@ -56,7 +56,7 @@ export class Moved extends Error {
   readonly at: string;
   readonly wanted: string;
   constructor(ref: string, at: string, wanted: string) {
-    super(`${ref} was fetched at ${at}, not ${wanted}`);
+    super(Pins.moved(ref, at, wanted));
     this.ref = ref;
     this.at = at;
     this.wanted = wanted;
@@ -88,31 +88,23 @@ export const fetchPinned = async (
   fetch: Fetch | undefined,
   spec: Fetched,
 ): Promise<void> => {
-  const wanted: Array<readonly [string, string]> = [];
-  // The layer below's branch is pinned at `baseSha`, which holds `upstream`.
-  const at = { head: spec.head, onto: spec.onto, upstream: spec.baseSha };
-  for (const name of ["head", "onto", "upstream"] as const) {
-    const ref = spec.refs[name];
-    const sha = at[name];
-    if ((ref === null) !== (sha === null))
-      throw new Error(`the spec's ${name} has no ref, or no commit`);
-    if (ref !== null && sha !== null) wanted.push([ref, sha]);
-  }
+  // Each ref is fetched into itself, so it is read at its own name (`Pins`, the JobBox's rule too).
+  const pins = Pins.pinsOf(spec);
   await (fetch ?? fetchRefs)(
     repo,
     cloneUrl(spec.repo),
-    wanted.map(([ref]) => ref),
+    pins.at.map(([ref]) => ref),
   );
-  for (const [ref, sha] of wanted) {
+  for (const [ref, sha] of pins.at) {
     const fetched = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
     if (fetched !== sha) throw new Moved(ref, fetched, sha);
   }
-  if (spec.upstream !== null && spec.baseSha !== null) {
-    const r = await Git.run(repo, ["merge-base", "--is-ancestor", spec.upstream, spec.baseSha], {
+  if (pins.below !== null) {
+    const { upstream, baseSha } = pins.below;
+    const r = await Git.run(repo, ["merge-base", "--is-ancestor", upstream, baseSha], {
       exitIsAnswer: true,
     });
-    if (r.code !== 0)
-      throw new NotBelow(`${spec.upstream} is not on the layer below's branch at ${spec.baseSha}`);
+    if (r.code !== 0) throw new NotBelow(Pins.notBelow(upstream, baseSha));
   }
 };
 

@@ -162,3 +162,37 @@ describe("a rebase's baseSha", () => {
     );
   });
 });
+
+describe("the read row a layer's JobBox fetches through", () => {
+  it.effect(
+    "takes git's routes for the job's repository, with the read token, whatever refs it names",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+        yield* runner.start(requestOf("rebase", { ...layer, ontoRef: RESTACK }));
+        yield* runner.settled;
+        const job = h.s.job as R.Job;
+        const props = {
+          ...C.propsOf(job, {
+            _tag: "StartContainer",
+            attempt: 1,
+            run: 2,
+            container: "jobbox",
+            inactivityTimeoutMs: 1,
+          }),
+          host: "github.com",
+        };
+        // The restack ref, the layer below's branch and the head are all in the fetch's body, which
+        // the gate does not read: the row is the job repository's upload-pack, as for any job.
+        for (const [method, url] of [
+          ["GET", "https://github.com/o/r.git/info/refs?service=git-upload-pack"],
+          ["POST", "https://github.com/o/r.git/git-upload-pack"],
+        ] as const)
+          expect(Gate.decide(props, { method, url, headers: [] }), url).toMatchObject({
+            _tag: "Allow",
+            credential: "read",
+          });
+      }),
+  );
+});

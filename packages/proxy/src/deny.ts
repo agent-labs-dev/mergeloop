@@ -3,6 +3,7 @@
 // anything, or bill a dearer tier. Checked at every depth (tool lists inside Codex's
 // `additional_tools` and their namespaces, content inside tool results), after the closed shape,
 // so a re-record that captured one of these still cannot send it.
+import { keyShown } from "./check.ts";
 import type { Json } from "./json.ts";
 
 /** Tool types a CLI defines and runs itself. Any other type is the provider's own. */
@@ -84,7 +85,7 @@ export const denied = (
           };
       }
     }
-    const d = denied(v, `${at}.${k}`);
+    const d = denied(v, `${at}.${keyShown(k)}`);
     if (d !== undefined) return d;
   }
   return undefined;

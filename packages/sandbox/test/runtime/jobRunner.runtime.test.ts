@@ -397,7 +397,7 @@ test(
 );
 
 test(
-  "a purge of an attempt in the rows deletes its parts and its proxy token, and nothing of a later attempt",
+  "a purge of an attempt in the rows deletes its parts, its proxy token and the proxy's record of it, and nothing of a later attempt",
   Effect.gen(function* () {
     const r = yield* runner("purge-earlier");
     expect(yield* r.call("purgeEarlier")).toEqual({
@@ -407,6 +407,7 @@ test(
       spec: true,
       parts: { 1: false, 2: true, 10: true },
       proxy: [false, true],
+      meter: [false, true],
     });
   }),
 );

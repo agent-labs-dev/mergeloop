@@ -220,3 +220,15 @@ const encoder = new TextEncoder();
 
 /** The bytes the proxy sends for `value`: its JSON, keys in the order they came. */
 export const encode = (value: Json): Uint8Array => encoder.encode(JSON.stringify(value));
+
+/**
+ * `text` within `max` UTF-16 code units, cut at a whole character with a mark: never half of a
+ * surrogate pair left at the cut.
+ */
+export const cutText = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  let end = max - 1;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return `${text.slice(0, end)}…`;
+};

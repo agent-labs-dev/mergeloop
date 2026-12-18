@@ -77,11 +77,21 @@ export const harness = (answers: Answers = {}) => {
       op(() => {
         s.last = n;
       }),
+    // As the object's rows purge: the record and box of that attempt or an earlier one, with its
+    // proxy token, the proxy's record of it and its budgets; never custody, which outlives them.
     purge: (attempt) =>
-      op(() => {
-        if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
-        if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
-        if (s.job === undefined) s.spec = undefined;
+      Effect.gen(function* () {
+        yield* op(() => {
+          if (s.job !== undefined && s.job.attempt <= attempt) s.job = undefined;
+          if (s.box !== undefined && s.box.attempt <= attempt) s.box = undefined;
+          if (s.job === undefined) s.spec = undefined;
+        });
+        const held = yield* cs.proxy;
+        if (held !== undefined && held.attempt <= attempt) yield* cs.putProxy(undefined);
+        const metered = yield* cs.meter;
+        if (metered !== undefined && metered.attempt <= attempt) yield* cs.putMeter(undefined);
+        const spent = yield* cs.budget;
+        if (spent !== undefined && spent.attempt <= attempt) yield* cs.putBudget(undefined);
       }),
     spec: op(() => s.spec),
     putSpec: (spec) =>
@@ -105,6 +115,8 @@ export const harness = (answers: Answers = {}) => {
     budget: cs.budget,
     putBudget: cs.putBudget,
     putProxy: cs.putProxy,
+    meter: cs.meter,
+    putMeter: cs.putMeter,
     transaction: (e) =>
       Semaphore.withPermit(
         lock,

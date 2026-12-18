@@ -1,7 +1,9 @@
 // A request against the closed shape (`shape.ts`, `shapes.json`): its route and query, its
 // headers by name and, where kept, by value, and its body field by field. The first thing the
 // recordings never showed is named; a request with none passes.
+
 import type { Json } from "./json.ts";
+import { cutText } from "./json.ts";
 import {
   items,
   LIST_HEADERS,
@@ -22,6 +24,9 @@ export interface Unseen {
 
 /** A value as a refusal may show it: short, and never a whole string a CLI sent. */
 const shown = (v: string) => JSON.stringify(v.length > 64 ? `${v.slice(0, 64)}…` : v);
+
+/** A key a CLI sent, as a refusal's path may name it: as short as `shown` keeps a value. */
+export const keyShown = (k: string) => cutText(k, 65);
 
 const kindOf = (v: Json) =>
   v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : typeof v;
@@ -64,7 +69,7 @@ export const checkValue = (value: Json, shape: Shape, at: string): Unseen | unde
   }
   for (const [k, v] of Object.entries(obj)) {
     const inner = Object.hasOwn(keys, k) ? keys[k] : undefined;
-    if (inner === undefined) return { at: `${at}.${k}`, why: "a field never seen" };
+    if (inner === undefined) return { at: `${at}.${keyShown(k)}`, why: "a field never seen" };
     const u = checkValue(v, inner, `${at}.${k}`);
     if (u !== undefined) return u;
   }

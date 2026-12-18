@@ -5,7 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
-import type { Access } from "@mergeloop/proxy";
+import { type Access, emptyKept } from "@mergeloop/proxy";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -20,6 +20,7 @@ import * as JO from "../../src/JobRunnerObject.ts";
 import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
+import * as Meter from "../../src/meter.ts";
 import type * as R from "../../src/runner.ts";
 
 export interface World {
@@ -127,6 +128,7 @@ export interface RunnerShape {
     spec: boolean;
     parts: Record<string, boolean>;
     proxy: [boolean, boolean];
+    meter: [boolean, boolean];
   }>;
   readonly alarm: (info?: {
     readonly retryCount: number;
@@ -454,6 +456,13 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             yield* rows.storage.putProxy({ attempt: 2, token: "fake-proxy-2" });
             yield* rows.storage.transaction(rows.storage.purge(1));
             const second = (yield* rows.storage.proxy) !== undefined;
+            // The model proxy's record of attempt 1's calls goes with it; attempt 2's stays.
+            yield* rows.storage.putMeter(Meter.rowOf(1, emptyKept()));
+            yield* rows.storage.transaction(rows.storage.purge(1));
+            const meterFirst = (yield* rows.storage.meter) !== undefined;
+            yield* rows.storage.putMeter(Meter.rowOf(2, emptyKept()));
+            yield* rows.storage.transaction(rows.storage.purge(1));
+            const meterSecond = (yield* rows.storage.meter) !== undefined;
             const parts: Record<string, boolean> = {};
             for (const a of [1, 2, 10]) parts[a] = (yield* rows.read(key(a))) !== undefined;
             return {
@@ -465,6 +474,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               spec: (yield* rows.storage.spec) !== undefined,
               parts,
               proxy: [first, second] as [boolean, boolean],
+              meter: [meterFirst, meterSecond] as [boolean, boolean],
             };
           }),
         evict: () =>

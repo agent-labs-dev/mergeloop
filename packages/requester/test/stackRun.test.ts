@@ -31,7 +31,7 @@ const ref = (pr: number) => restackRef(ID, pr);
 
 describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one job each", () => {
   it.effect(
-    "bottom to top, each onto a ref made once at the commit below: told once, nothing moved",
+    "bottom to top, each onto a ref made once at the commit below, every ref kept until told",
     () =>
       Effect.gen(function* () {
         const w = world();
@@ -46,7 +46,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
           ontoRef: ref(1),
         });
         expect(yield* w.deliver(2, out(C2))).toBe("acked");
-        expect(w.restacks()).toEqual([ref(2)]);
+        expect(w.restacks()).toEqual([ref(1), ref(2)]);
         expect(yield* w.deliver(3, out(C3))).toBe("acked");
         expect(w.ended).toEqual([
           [
@@ -61,14 +61,31 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
           ],
         ]);
         expect([w.restacks(), w.records.get(ID)?.phase]).toEqual([[], "done"]);
-        // Each ref made once, deleted once; no layer's branch moved.
-        expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([
+        // Each ref made once, deleted once, only once the run is told; the top's too.
+        expect(
+          w.log.filter(
+            (l) => l.startsWith("create") || l.startsWith("delete") || l.startsWith("ended"),
+          ),
+        ).toEqual([
           `create ${ref(1)}`,
           `create ${ref(2)}`,
+          `create ${ref(3)}`,
+          `ended ${ID}`,
           `delete ${ref(1)}`,
           `delete ${ref(2)}`,
+          `delete ${ref(3)}`,
         ]);
-        expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([H1, H3]);
+        // One update moved every layer, each leased on its head as the run found it.
+        expect(w.updates).toEqual([
+          [
+            { branch: "pr-1", before: H1, after: C1, force: true },
+            { branch: "pr-2", before: H2, after: C2, force: true },
+            { branch: "pr-3", before: H3, after: C3, force: true },
+          ],
+        ]);
+        expect(w.finished).toEqual([
+          [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
+        ]);
       }),
   );
 
@@ -90,7 +107,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       }),
   );
 
-  it.effect("a top layer already on its base gets no job and owes no ref", () =>
+  it.effect("a top layer already on its base gets no job, and no ref", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${C2}..${H3}`] });
       yield* w.run.begin(stack());

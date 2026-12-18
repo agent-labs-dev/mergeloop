@@ -190,13 +190,17 @@ describe("a stop, and the refs a run could make", () => {
 
   it("a cancel keeps a stop owed with no layer in flight; a halt needs a stop", () => {
     const r = asked(
-      asking(begun([1, 2], ["1".repeat(40), "2".repeat(40)], "b".repeat(40), true), {
-        index: 0,
-        layer: 1,
-        variant: FIRST,
-        digest: "d",
-        onPlan: false,
-      }) as never,
+      asking(
+        begun([1, 2], ["1".repeat(40), "2".repeat(40)], "b".repeat(40), true),
+        {
+          index: 0,
+          layer: 1,
+          variant: FIRST,
+          digest: "d",
+          onPlan: false,
+        },
+        null,
+      ) as never,
     ) as never;
     const s = stopped(r, 1, "held") as NonNullable<ReturnType<typeof stopped>>;
     expect([s.inFlight, s.stop]).toEqual([null, { layer: 1, variant: FIRST }]);
@@ -206,8 +210,8 @@ describe("a stop, and the refs a run could make", () => {
   });
 
   it("names every ref a run could make, the job's hash padded to its 16 digits", () => {
-    expect(restackRefsOf(ID, [1, 2, 3])).toEqual([ref(1), ref(2)]);
-    expect(restackRefsOf(ID, [7])).toEqual([]);
+    expect(restackRefsOf(ID, [1, 2, 3])).toEqual([ref(1), ref(2), ref(3)]);
+    expect(restackRefsOf(ID, [7])).toEqual([ref(7)]);
     // A sixteenth of jobs' hashes start with a zero digit: each is still 16 digits long.
     const hashes = Array.from({ length: 256 }, (_, i) => jobHash(`R/main/1/${i}/0`));
     expect(hashes.every((h) => /^[0-9a-f]{16}$/.test(h))).toBe(true);

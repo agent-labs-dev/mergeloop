@@ -6,12 +6,15 @@
 // each action's completion before the next begins. A step that dies part-way leaves a record that
 // owes exactly what is left; the next step of the run (a replay, a delivery, the sweep) finishes it.
 //
-// - `running`: a layer is to be asked, asked (`inFlight`), or the next is to be found. Every layer
-//   above the bottom goes onto a restack ref the record owes at the layer below as the rebase left
-//   it, made before that layer is asked, owed gone once it is taken.
-// - `ending`: every layer created, or one failed: the outcome is held and told (`ended`) until a
-//   telling returned, so at least once.
-// - `done`: told. `cancelled`: the queue no longer waits.
+// - `running`: a layer is to be asked, asked (`inFlight`), or the next is to be found. Each layer
+//   a job created has a restack ref the record owes at its commit; a layer kept as it was has one
+//   only once a layer above is asked, which goes onto it, made before that layer is asked. Every
+//   ref is kept until the run is told, so each commit the run created is held by a ref until the
+//   branches move to it; a stack already up to date makes none.
+// - `ending`: every layer created, or one failed: the outcome is held and told (`ended`, which
+//   moves the branches of a created run) until a telling returned, so at least once. A failed
+//   run's refs are owed gone at once: nothing moves to them.
+// - `done`: told, every ref owed gone. `cancelled`: the queue no longer waits.
 // - A layer owed a stop (`stop`): the runner is asked to stop it until it says it has stopped, or
 //   never ran. A cancel owes it; so does an asking that finds the runner holding another request
 //   under the layer's name, which is ours from an earlier asking: stopped before the run ends.
@@ -120,13 +123,10 @@ const allGone = (r: StackRecord) => ({
   gone: [...r.refs.gone, ...r.refs.owed.map((o) => o.ref)],
 });
 
-/**
- * Layer `index` up to date at `head`: the ref it went onto owed gone, and, under any layer above
- * it, a ref owed at `head` (`ref`, none for the top).
- */
-const upToDate = (r: StackRecord, head: string, ref: string | null) => ({
-  owed: ref === null ? [] : [{ ref, sha: head, made: false }],
-  gone: [...r.refs.gone, ...r.refs.owed.map((o) => o.ref)],
+/** Layer `index` up to date at `head`: its ref, `ref`, owed at `head`, beside the refs below. */
+const upToDate = (r: StackRecord, head: string, ref: string) => ({
+  owed: [...r.refs.owed, { ref, sha: head, made: false }],
+  gone: r.refs.gone,
 });
 
 /** Whether the run waits on no layer and its next is `index`, a layer of the stack. */
@@ -136,21 +136,30 @@ const atNext = (r: StackRecord, index: number) =>
   index < r.layers.length &&
   r.progress.rebased.length === index;
 
-/** The next layer already on its base: kept as it is, no job; `ref` owed at its head. */
-export const kept = (
-  r: StackRecord,
-  index: number,
-  head: string,
-  ref: string | null,
-): StackRecord | undefined =>
-  atNext(r, index)
-    ? next(r, { progress: advance(r.progress, head, "kept"), refs: upToDate(r, head, ref) })
-    : undefined;
+/**
+ * The next layer already on its base: kept as it is, no job, and no ref yet: its commit is its
+ * branch's, and a ref is owed at it only once a layer above is asked (`asking`).
+ */
+export const kept = (r: StackRecord, index: number, head: string): StackRecord | undefined =>
+  atNext(r, index) ? next(r, { progress: advance(r.progress, head, "kept") }) : undefined;
 
-/** The next layer to be asked for: recorded before the runner is asked. */
-export const asking = (r: StackRecord, f: Omit<InFlight, "asked">): StackRecord | undefined =>
+/**
+ * The next layer to be asked for: recorded before the runner is asked, with the ref it goes onto
+ * (`onto`, none at the bottom) owed if the layer below did not owe it already, as a kept one.
+ */
+export const asking = (
+  r: StackRecord,
+  f: Omit<InFlight, "asked">,
+  onto: { readonly ref: string; readonly sha: string } | null,
+): StackRecord | undefined =>
   atNext(r, f.index) && r.layers[f.index] === f.layer
-    ? next(r, { inFlight: { ...f, asked: false } })
+    ? next(r, {
+        inFlight: { ...f, asked: false },
+        refs:
+          onto === null || r.refs.owed.some((o) => o.ref === onto.ref)
+            ? r.refs
+            : { owed: [...r.refs.owed, { ...onto, made: false }], gone: r.refs.gone },
+      })
     : undefined;
 
 /** The runner took the layer asked, or attached to it. */
@@ -181,8 +190,7 @@ export const isAwaited = (r: StackRecord, layer: number, variant: Variant, diges
 
 /**
  * The awaited layer delivered. With its created commit (`made`): up to date, merged or replayed,
- * its agent having resolved a conflict or not; `ref` owed at the commit for the layer above (none
- * for the top). Without: the run ends, failed, with the delivery.
+ * its agent having resolved a conflict or not; `ref` owed at the commit. Without: the run ends, failed, with the delivery.
  */
 export const taken = (
   r: StackRecord,
@@ -190,7 +198,7 @@ export const taken = (
   layer: number,
   variant: Variant,
   created: { readonly sha: string; readonly merged: boolean; readonly resolved: boolean } | null,
-  ref: string | null,
+  ref: string,
 ): StackRecord | undefined => {
   if (!isAwaited(r, layer, variant, d.digest)) return undefined;
   const index = (r.inFlight as InFlight).index;
@@ -220,7 +228,6 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
   r.phase === "running" && r.inFlight === null && r.progress.rebased.length === r.layers.length
     ? next(r, {
         phase: "ending",
-        refs: allGone(r),
         outcome: {
           kind: "created",
           trunkSha: r.trunkSha,
@@ -254,7 +261,9 @@ export const stopped = (r: StackRecord, layer: number, reason: string): StackRec
 
 /** The queue told of the outcome, and the telling returned: once any stop owed is confirmed. */
 export const told = (r: StackRecord): StackRecord | undefined =>
-  r.phase === "ending" && r.stop === null ? next(r, { phase: "done" }) : undefined;
+  r.phase === "ending" && r.stop === null
+    ? next(r, { phase: "done", refs: allGone(r) })
+    : undefined;
 
 /** The queue no longer waits: the layer in flight owed a stop, every ref owed gone. */
 export const cancelled = (r: StackRecord): StackRecord | undefined =>

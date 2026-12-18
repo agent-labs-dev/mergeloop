@@ -2,6 +2,7 @@ import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { Views } from "@mergeloop/api/routes";
 import type { PrNumber, RepoName } from "@mergeloop/core";
 import {
+  type NeedRead,
   type QueueEvent,
   QueueLanes,
   QueueLanesFailed,
@@ -127,6 +128,13 @@ export class RepoQueues extends Context.Service<
       pr: Option.Option<number>,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueUnavailable>;
+    /** What `next_need` reads of PR `pr` (`objectNeed`), from one transaction. */
+    readonly need: (
+      repoId: number,
+      repo: RepoName,
+      pr: number,
+      limit: number,
+    ) => Effect.Effect<NeedRead, QueueUnavailable>;
     /** PR `pr`'s review of `head`, or its newest without one (`objectReview`). */
     readonly review: (
       repoId: number,
@@ -172,6 +180,8 @@ export class RepoQueues extends Context.Service<
           onRepo(repoId)((name) =>
             queues.getByName(name).events(repoId, Option.getOrNull(pr), limit),
           ),
+        need: (repoId, repo, pr, limit) =>
+          onRepo(repoId)((name) => queues.getByName(name).need(repoId, repo.toString(), pr, limit)),
         review: (repoId, repo, pr, head) =>
           Effect.map(
             onRepo(repoId)((name) =>
@@ -243,6 +253,8 @@ export class RepoQueues extends Context.Service<
       lanes: () => Effect.succeed([]),
       read: () => Effect.succeed({ lanes: [], exits: [] }),
       events: () => Effect.succeed([]),
+      need: () =>
+        Effect.succeed({ read: { lanes: [], exits: [] }, exit: null, events: [], enqueued: null }),
       review: () => Effect.succeed(Option.none()),
       retryForAuthor: () => Effect.succeed(false),
       dev: noDev,
@@ -269,6 +281,7 @@ export class RepoQueues extends Context.Service<
       lanes: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       read: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       events: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      need: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       review: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       retryForAuthor: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
@@ -297,6 +310,11 @@ export class RepoQueues extends Context.Service<
         events: (repoId, pr, limit) =>
           Effect.mapError(
             queues.events(repoId, pr, limit),
+            (cause) => new QueueLanesFailed({ repoId, cause }),
+          ),
+        need: (repoId, repo, pr, limit) =>
+          Effect.mapError(
+            queues.need(repoId, repo, pr, limit),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
         review: (repoId, repo, pr, head) =>

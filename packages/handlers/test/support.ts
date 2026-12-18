@@ -38,6 +38,8 @@ import {
   Limiter,
   ModelProviders,
   mounted,
+  NeedLive,
+  type NeedRead,
   OAuthLive,
   Owners,
   type Polled,
@@ -50,6 +52,7 @@ import {
   QueueLive,
   type QueueRead,
   QueueWake,
+  queueOf,
   ReposLive,
   ReviewSettingsLive,
   ReviewStatsLive,
@@ -290,6 +293,7 @@ const LIVE = {
   v1: V1Live,
   pulls: PullsLive,
   agentReview: AgentReviewLive,
+  need: NeedLive,
 } as const;
 
 export interface AppOptions extends Options {
@@ -350,6 +354,8 @@ export interface AppOptions extends Options {
   readonly reviews?: Array<ReviewRecord>;
   /** The repo, by GitHub's id, whose object keeps `reviews`: 501 by default. */
   readonly reviewsOf?: number;
+  /** What each repo's object answers of a PR for its need (`QueueLanes.need`): by default nothing. */
+  readonly needRead?: (repoId: number, pr: number, eventsOf: number) => Omit<NeedRead, "read">;
   /** What each repo's object answers of its events (`QueueLanes.events`): by default none. */
   readonly queueEvents?: (
     repoId: number,
@@ -489,6 +495,19 @@ export const app = (options: AppOptions = {}) => {
             return Effect.fail(new QueueLanesFailed({ repoId, cause: "events down" }));
           }
           return Effect.succeed(options.queueEvents?.(repoId, pr, limit) ?? []);
+        }),
+      need: (repoId, _name, pr) =>
+        Effect.sync((): NeedRead => {
+          lanes.push(repoId);
+          // As the object's: the PR's place, and the events of the layer that holds it.
+          const read = options.queueRead?.(repoId, [pr]) ?? { lanes: [], exits: [] };
+          const eventsOf = queueOf(read.lanes, pr)?.hold?.layer ?? pr;
+          const facts = options.needRead?.(repoId, pr, eventsOf) ?? {
+            exit: null,
+            events: [],
+            enqueued: null,
+          };
+          return { read, ...facts };
         }),
       review: (repoId, name, pr, head) =>
         Effect.sync(() => {

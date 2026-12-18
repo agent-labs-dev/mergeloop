@@ -51,6 +51,7 @@ import {
   type GROUPS,
   type KeyCheck,
   ModelProviders,
+  NeedLive,
   OAuthLive,
   ProviderFailed,
   PullsLive,
@@ -86,6 +87,7 @@ const LIVE = {
   v1: V1Live,
   pulls: PullsLive,
   agentReview: AgentReviewLive,
+  need: NeedLive,
 } as const;
 type AnyPort = Record<
   string,

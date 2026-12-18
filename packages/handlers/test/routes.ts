@@ -794,6 +794,14 @@ export const ROUTES: ReadonlyArray<Route> = [
     github: { seed: PR_SEVEN },
   },
   {
+    group: "need",
+    endpoint: "nextNeed",
+    method: "GET",
+    path: "/api/w/1/repos/o/r/pulls/7/next",
+    tool: { name: "next_need", args: { workspace: 1, repo: "o/r", number: 7 } },
+    github: { seed: PR_SEVEN },
+  },
+  {
     group: "agentReview",
     endpoint: "agentReview",
     method: "GET",

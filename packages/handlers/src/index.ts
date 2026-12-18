@@ -166,6 +166,7 @@ import { AgentReviewLive } from "./agentReview.ts";
 import { AuthLive } from "./auth.ts";
 import { BillingLive } from "./billing.ts";
 import { ChangelogLive } from "./changelogRoute.ts";
+import { NeedLive } from "./need.ts";
 import { OAuthLive } from "./oauth.ts";
 import { PullsLive } from "./pulls.ts";
 import { QueueLive } from "./queue.ts";
@@ -236,6 +237,7 @@ export {
   Renewals,
 } from "./ModelCredentials.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
+export { EVENTS_READ, MAX_WAIT, NeedLive, type NeedRead, POLL_MS } from "./need.ts";
 export { callerOnOneClock, fixedAt, oneClock, onOneClock, RequestInstant } from "./OneClock.ts";
 export {
   CookieOrigin,
@@ -288,6 +290,7 @@ export {
   type QueueEvent,
   type QueueRead,
   queueEvents,
+  queueOf,
   queueRead,
 } from "./pullStatus.ts";
 export { PullsLive } from "./pulls.ts";
@@ -338,6 +341,7 @@ export const GROUPS = [
   "v1",
   "pulls",
   "agentReview",
+  "need",
 ] as const;
 
 /** Every port of `GROUPS`, real. */
@@ -355,4 +359,5 @@ export const HandlersLive = Layer.mergeAll(
   V1Live,
   PullsLive,
   AgentReviewLive,
+  NeedLive,
 );

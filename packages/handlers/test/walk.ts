@@ -380,6 +380,10 @@ export const RULES: Readonly<Record<string, Rule>> = {
       : "not a QueuedView",
   ),
   "pulls.dequeuePull": pullsRule(204),
+  // #7 is not queued in the walk's world: queue it.
+  "need.nextNeed": repoRule(false, 200, (j) =>
+    v(j).needs === "queue" && v(j).number === 7 ? undefined : "not the queue need",
+  ),
   // No review stored in the walk's world: none to read, none to retry.
   "agentReview.agentReview": repoRule(false, 200, (t) => (t === "null" ? undefined : "not null")),
   "agentReview.retryAgentReview": repoRule(false, 400, (t) =>

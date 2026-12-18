@@ -6,6 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
+import { vi } from "vitest";
 import * as DP from "../src/deliverPort.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as JobSlots from "../src/JobSlots.ts";
@@ -361,7 +362,18 @@ describe("the runner's slots, over the real runner and slots", () => {
     () =>
       Effect.gen(function* () {
         const w = yield* world({ lose: true });
+        // The request's digest is the platform's work, not a fiber's: a start is taken only once it
+        // resolves, however many turns that is. Deferred here, so the test waits for it every time.
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        const slow = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (a, d) => {
+          await new Promise((r) => setTimeout(r, 5));
+          return digest(a, d);
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(() => slow.mockRestore()));
         yield* Effect.forkChild(w.runner.start(requestOf("review")));
+        // Taken: its record written, and its acquire asked by the drain that follows.
+        for (let i = 0; i < 1_000 && w.h.s.job === undefined; i++)
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 1)));
         yield* settle;
         yield* w.runner.settled;
         expect((yield* w.storage.all).size).toBe(1);

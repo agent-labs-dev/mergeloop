@@ -15,6 +15,7 @@ import type * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
 import type * as JO from "../src/JobRunnerObject.ts";
 import * as RP from "../src/runnerPorts.ts";
+import * as S from "../src/sender.ts";
 import * as Spec from "../src/spec.ts";
 import * as W from "../src/Worker.ts";
 
@@ -121,6 +122,7 @@ describe("the runner object's ports, as the Worker builds them", () => {
   it.effect("are each the one built for it, with no check of done's given", () =>
     Effect.gen(function* () {
       const asked: Array<string> = [];
+      const sent: Array<string> = [];
       const client = new Proxy(
         {},
         {
@@ -135,7 +137,12 @@ describe("the runner object's ports, as the Worker builds them", () => {
         slots: { getByName: () => ({}) as never },
         app: {} as App["Service"],
         http: {} as HttpClient.HttpClient,
-        queue: { send: () => Effect.void },
+        queue: {
+          send: (body) =>
+            Effect.sync(() => {
+              sent.push(body);
+            }),
+        },
       };
       const own: JO.Own = {
         job: Effect.succeed(undefined),
@@ -161,7 +168,9 @@ describe("the runner object's ports, as the Worker builds them", () => {
       expect(yield* ports.containers.destroyAttempt(1)).toEqual(JR.Unknown);
       expect(asked.length).toBeGreaterThan(0);
       // The deliver port over the queue.
-      expect(yield* ports.deliver({ who: { asker: "a" } as never, attempt: 1 })).toEqual(JR.Did());
+      const message = { who: { asker: "a" } as never, attempt: 1 };
+      expect(yield* ports.deliver(message)).toEqual(JR.Did());
+      expect(sent).toEqual([S.encode(message)]);
     }),
   );
 });

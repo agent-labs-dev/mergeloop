@@ -470,18 +470,18 @@ describe("History", () => {
       yield* repo(2, 103, "o/c");
       const of = (installationId: number, ids: ReadonlyArray<number>) =>
         Effect.map(history.repos(installationId, ids), (rs) =>
-          rs.map((r) => [r.repoId, r.name]).sort(),
+          rs.map((r) => [r.repoId, r.on]).sort(),
         );
-      // Each under its stored name, once, however many times asked; another installation's none.
+      // Each once, however many times asked; another installation's none.
       expect(yield* of(1, [A, A, B, 103])).toEqual([
-        [A, "O/a"],
-        [B, "o/b"],
+        [A, true],
+        [B, true],
       ]);
-      expect(yield* of(2, [103])).toEqual([[103, "o/c"]]);
+      expect(yield* of(2, [103])).toEqual([[103, true]]);
       expect(yield* of(1, [])).toEqual([]);
       // More ids than one bound list holds go in runs, as one batch.
       const many = Array.from({ length: 40_000 }, (_, i) => 1_000_000 + i);
-      expect(yield* of(1, [...many, B])).toEqual([[B, "o/b"]]);
+      expect(yield* of(1, [...many, B])).toEqual([[B, true]]);
     }).pipe(Effect.provide(Services)),
   );
 

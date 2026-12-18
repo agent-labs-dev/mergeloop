@@ -192,10 +192,9 @@ export interface ProjectedEvent {
   readonly message: string;
 }
 
-/** A live repo of the installation, by GitHub's id, under the name our row keeps. */
-export interface NamedRepo {
+/** A live repo of the installation, by GitHub's id, and whether its queue runs. */
+export interface RepoQueuing {
   readonly repoId: number;
-  readonly name: string;
   /** Its queue runs (`isOn`): on, of an installation not suspended. */
   readonly on: boolean;
 }
@@ -414,14 +413,14 @@ export class History extends Context.Service<
   History,
   {
     /**
-     * The installation's live repos of `repoIds`, GitHub's ids: each once, under the name it is
-     * stored by, with whether its queue runs. Bounded by its input: the ids go in runs within
+     * The installation's live repos of `repoIds`, GitHub's ids: each once, with whether its queue
+     * runs. No name: a request names each repo as it was asked or listed. Bounded by its input: the ids go in runs within
      * `LIST_BYTES`, as one batch.
      */
     readonly repos: (
       installationId: number,
       repoIds: ReadonlyArray<number>,
-    ) => Effect.Effect<ReadonlyArray<NamedRepo>, StoreError>;
+    ) => Effect.Effect<ReadonlyArray<RepoQueuing>, StoreError>;
     /**
      * The installation's exits, the latest projected first, paging by `id`: a page never skips
      * or repeats an exit, and one projected late shows at the top whatever its time.
@@ -735,18 +734,13 @@ export class History extends Context.Service<
               runs.map(
                 (run) => sql<{
                   repo_id: number;
-                  name: string;
                   is_on: number;
-                }>`SELECT repo_id, name, (${sql.literal(ON)}) AS is_on FROM repos
+                }>`SELECT repo_id, (${sql.literal(ON)}) AS is_on FROM repos
                   WHERE installation_id = ${installationId} AND gone_at IS NULL
                     AND repo_id IN (SELECT value FROM json_each(${JSON.stringify(run)}))`,
               ),
-            )) as unknown as ReadonlyArray<
-              ReadonlyArray<{ repo_id: number; name: string; is_on: number }>
-            >;
-            return results
-              .flat()
-              .map((r) => ({ repoId: r.repo_id, name: r.name, on: r.is_on === 1 }));
+            )) as unknown as ReadonlyArray<ReadonlyArray<{ repo_id: number; is_on: number }>>;
+            return results.flat().map((r) => ({ repoId: r.repo_id, on: r.is_on === 1 }));
           }).pipe(wrap("read repos by id")),
         exits: (q, now) =>
           Effect.gen(function* () {

@@ -363,7 +363,7 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
               if (Option.isNone(state)) return [];
               // As the status: a repo whose queue runs is asked; any other's events read from D1.
               const events = isOn(state.value)
-                ? yield* queues.events(repoId, name, pr, limit).pipe(failed("the repo's object"))
+                ? yield* queues.events(repoId, pr, limit).pipe(failed("the repo's object"))
                 : yield* history.events(id, repoId, pr, limit).pipe(failed("the events in D1"));
               return events.map((e) => eventView(name.toString(), e));
             }),

@@ -152,10 +152,10 @@ export const make = (d: {
           // `repo` refused a name that is none.
           const name = Option.getOrThrow(RepoName.parse(`${params.owner}/${params.name}`));
           // The repo GitHub names to the caller there, by its id.
-          const seen = yield* Effect.flatMap(CurrentCaller, (c) =>
-            Effect.catch(c.repoSeen(name), authError),
+          const repoId = yield* Effect.flatMap(CurrentCaller, (c) =>
+            Effect.catch(c.repoIdIn(id, name), authError),
           );
-          const asked = { repoId: seen.repoId, name };
+          const asked = { repoId, name };
           const failed = internal("a PR's status");
           const [state] = yield* d.status
             .of(asked, Option.some(id), [number])

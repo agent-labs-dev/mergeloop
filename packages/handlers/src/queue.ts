@@ -75,7 +75,6 @@ export class QueueLanes extends Context.Service<
     /** Its events, newest first, of `pr` or of all, at most `limit` (`pullStatus.ts` `queueEvents`). */
     readonly events: (
       repoId: number,
-      repo: RepoName,
       pr: Option.Option<PrNumber>,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueLanesFailed>;
@@ -447,10 +446,10 @@ const events = (
     );
     // The repo GitHub names to the caller there, by its id: never another repo our rows keep under
     // the name.
-    const seen = yield* Effect.catch(caller.repoSeen(repo), authError);
+    const repoId = yield* Effect.catch(caller.repoIdIn(id, repo), authError);
     if (q.pr instanceof OutOfRange) return [];
     return yield* status
-      .events({ repoId: seen.repoId, name: repo }, id, Option.fromNullishOr(q.pr), EVENTS_LIMIT)
+      .events({ repoId, name: repo }, id, Option.fromNullishOr(q.pr), EVENTS_LIMIT)
       .pipe(Effect.mapError(internal("a repo's events")));
   });
 
@@ -510,10 +509,10 @@ const lanes = (
         id,
         asked.map((a) => a.repoId),
       )
-      .pipe(Effect.mapError(storeFailed))).map((r) => ({
-      ...r,
-      name: nameOf.get(r.repoId) ?? r.name,
-    }));
+      .pipe(Effect.mapError(storeFailed))).flatMap((r) => {
+      const name = nameOf.get(r.repoId);
+      return name === undefined ? [] : [{ ...r, name }];
+    });
     // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects made.
     const views = yield* Effect.forEach(
       found.filter((r) => r.on),

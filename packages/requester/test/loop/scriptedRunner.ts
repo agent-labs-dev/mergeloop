@@ -28,19 +28,19 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
-import type { Delivered, Ending, RunnerPort, Status, Who } from "../../src/contract.ts";
+import type { Delivered, RunnerPort, Status, Who } from "../../src/contract.ts";
 import { fromRequesterId, layerOf, type Named, names, settingsOf } from "../../src/request.ts";
 import { RETITLED } from "../../src/result.ts";
 
 const PLACE = { installationId: 1, repoId: 1, publicUrl: "https://mergeloop.test" };
 
-const HEAD_MOVED: Ending = { _tag: "Failure", failure: "HeadMoved", reason: "head moved" };
+const HEAD_MOVED: Runner.Result = { _tag: "Failure", failure: "HeadMoved", reason: "head moved" };
 
 /** What the script's result was, as the runner would end the attempt of `request`. */
 const asDelivered = (
   result: JobResult,
   request: Job.Request,
-): { ending: Ending; ran: Ran | null } => {
+): { ending: Runner.Result; ran: Ran | null } => {
   const ran = (type: "failed" | "timed_out" | "unavailable", reason: string) => ({
     ending: { _tag: "Failure", failure: "Unfinished", reason } as const,
     ran: { outcome: { type, reason }, events: [] },
@@ -143,7 +143,7 @@ interface Held {
   /** When the runner began taking it, and how it ends that, for one still being accepted. */
   acceptedAt: number;
   ends?: "goesThrough" | "rollsBack";
-  ending?: Ending;
+  ending?: Runner.Result;
 }
 
 /** What a test makes of the runner: requests it takes slowly, and attempts that run out of time. */
@@ -174,7 +174,10 @@ const through = (run: Run) => {
   const key = (who: Who) =>
     JSON.stringify([who.requesterTag, who.installationId, who.repoId, who.requesterId]);
   /** Attempts the runner ends itself, or brings again, by token: the script's completions carry them. */
-  const owed = new Map<string, { key: string; ending: Ending; ran: Ran | null; tries: number }>();
+  const owed = new Map<
+    string,
+    { key: string; ending: Runner.Result; ran: Ran | null; tries: number }
+  >();
   let tokens = 0;
   /** What the handler told the queue, for `results` to hand it on. */
   const told: Array<[string, JobResult]> = [];
@@ -195,7 +198,7 @@ const through = (run: Run) => {
     return undefined;
   };
   /** The runner delivers `ending` of request `k` at `at`, through the script's completions. */
-  const owe = (k: string, at: number, ending: Ending, ran: Ran | null, tries = 0) => {
+  const owe = (k: string, at: number, ending: Runner.Result, ran: Ran | null, tries = 0) => {
     tokens += 1;
     const token = `runner-delivery-${tokens}`;
     owed.set(token, { key: k, ending, ran, tries });
@@ -216,7 +219,7 @@ const through = (run: Run) => {
       }
       if (control.timesOut && !named.variant.merge && h.request.update === "either") {
         run.gh.log.push(["sandbox.start", job.number, job.id]);
-        const late: Ending = {
+        const late: Runner.Result = {
           _tag: "Failure",
           failure: "DeadlineExceeded",
           reason: "past 42 min",
@@ -388,7 +391,7 @@ const through = (run: Run) => {
    * Delivers the held request `k`'s attempt, ended so, and checks the adapter took it, or left it
    * for the runner to bring again (`not yet`), as the runner does, after its backoff.
    */
-  const deliver = (k: string, ending: Ending, ran: Ran | null, tries = 0) =>
+  const deliver = (k: string, ending: Runner.Result, ran: Ran | null, tries = 0) =>
     Effect.gen(function* () {
       const h = held.get(k);
       if (h === undefined) return yield* Effect.die("a delivery of a request never held");
@@ -408,6 +411,8 @@ const through = (run: Run) => {
         digest: h.digest,
         ran,
         ending,
+        review: null,
+        answer: null,
         metered: null,
       };
       const taken = yield* adapter.delivered(delivered);

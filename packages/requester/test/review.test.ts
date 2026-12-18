@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { make } from "../src/adapter.ts";
-import type { Delivered, Ending, RunnerPort } from "../src/contract.ts";
+import type { Delivered, RunnerPort } from "../src/contract.ts";
 import { fromRequesterId } from "../src/request.ts";
 import {
   answerEnded,
@@ -541,7 +541,7 @@ describe("an answer's request, as the Rust's question fills its spec", () => {
 
 /** A delivery of the review's request, ended so. */
 const reviewed = (
-  ending: Ending,
+  ending: Runner.Result,
   ran: ReturnType<typeof unfinished> | null = null,
   more: Partial<Delivered> = {},
 ) => ({
@@ -549,7 +549,7 @@ const reviewed = (
   ...more,
 });
 const answered = (
-  ending: Ending,
+  ending: Runner.Result,
   ran: ReturnType<typeof unfinished> | null = null,
   more: Partial<Delivered> = {},
 ) => ({
@@ -614,8 +614,9 @@ describe("a delivered review attempt, as the Rust's run_job read the job's end",
       kind: "unavailable",
       why: "no credit",
     });
+    // Only the program's report says so (`ran.outcome`): an ending's `agentUnavailable` does not.
     expect(reviewEnded(reviewed(failure("Unfinished", "no credit", "anthropic")))).toEqual({
-      kind: "unavailable",
+      kind: "failed",
       why: "no credit",
     });
     expect(
@@ -686,7 +687,8 @@ describe("a delivered answer attempt", () => {
     expect(
       answerEnded(answered(failure("Unfinished", "x"), unfinished("unavailable", "no credit"))),
     ).toEqual({ kind: "unavailable", why: "no credit" });
-    expect(answerEnded(answered(failure("Unfinished", "no credit", "anthropic")))).toEqual({
+    // Only the program's report says so (`ran.outcome`): an ending's `agentUnavailable` does not.
+    expect(answerEnded(answered(failure("Unfinished", "no credit", "anthropic")))).not.toEqual({
       kind: "unavailable",
       why: "no credit",
     });

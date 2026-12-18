@@ -3,9 +3,9 @@
 import { PrNumber, RepoConfig } from "@mergeloop/core";
 import type { JobResult } from "@mergeloop/protocol";
 import { defaultSettings, type SandboxJob } from "@mergeloop/queue";
-import type { Job } from "@mergeloop/sandbox";
+import type { Job, Runner } from "@mergeloop/sandbox";
 import * as Schema from "effect/Schema";
-import type { Delivered, Ending } from "../src/contract.ts";
+import type { Delivered } from "../src/contract.ts";
 import { FIRST, type Place, rebaseRequest, type Variant } from "../src/request.ts";
 
 export const PLACE: Place = { installationId: 7, repoId: 70, publicUrl: "https://mergeloop.test/" };
@@ -75,7 +75,7 @@ export const recheckJob = (): SandboxJob => ({
 /** An attempt of `request` as the runner delivers it. */
 export const delivered = (
   request: Job.Request,
-  ending: Ending,
+  ending: Runner.Result,
   ran: JobResult | null = null,
 ): Delivered => ({
   who: {
@@ -89,6 +89,9 @@ export const delivered = (
   digest: "e".repeat(64),
   ran,
   ending,
+  review: null,
+  answer: null,
+  metered: null,
 });
 
 export const rebaseOf = (
@@ -99,15 +102,15 @@ export const rebaseOf = (
   onPlan = false,
 ) => rebaseRequest(PLACE, job, variant, mayMerge, onto, onPlan);
 
-export const output = (head = NEW): Ending => ({ _tag: "Output", output: head });
+export const output = (head = NEW): Runner.Result => ({ _tag: "Output", output: head });
 export const failure = (
-  failure: Extract<Ending, { _tag: "Failure" }>["failure"],
+  failure: Extract<Runner.Result, { _tag: "Failure" }>["failure"],
   reason: string = failure,
   agentUnavailable?: string,
-): Ending =>
+): Runner.Result =>
   agentUnavailable === undefined
-    ? ({ _tag: "Failure", failure, reason } as Ending)
-    : ({ _tag: "Failure", failure, reason, agentUnavailable } as Ending);
+    ? ({ _tag: "Failure", failure, reason } as Runner.Result)
+    : ({ _tag: "Failure", failure, reason, agentUnavailable } as Runner.Result);
 export const unfinished = (
   type: "failed" | "over_turns" | "timed_out" | "unavailable",
   reason: string,

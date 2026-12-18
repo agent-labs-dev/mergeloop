@@ -73,8 +73,6 @@ const ended = (d: Delivered): Ended => {
   }
   const e = d.ending;
   if (e._tag === "Output") return { kind: "done", head: e.output };
-  if (e.agentUnavailable !== undefined)
-    return { kind: "again", reason: e.reason, agentUnavailable: e.agentUnavailable };
   if (e.failure === "HeadMoved" || (e.failure === "Refused" && e.reason === "head moved"))
     return { kind: "moved" };
   if (e.failure === "Conflict") return { kind: "conflict" };

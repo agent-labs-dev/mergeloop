@@ -1,7 +1,7 @@
 // The queue's sandbox over the job runner, for a job on one PR: what it asks the runner, what it
 // answers at once, what it stops, and how it takes a delivered attempt back to the queue.
 import { describe, expect, it } from "@effect/vitest";
-import { RepoName, Trailers } from "@mergeloop/core";
+import { type Metered, RepoName, Trailers } from "@mergeloop/core";
 import { GitHubFailed } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
@@ -34,6 +34,17 @@ import {
   TRUNK_SHA,
   unfinished,
 } from "./support.ts";
+
+/** A whole meter of an attempt, as the runner delivers it. */
+const METERED: Metered.Summary = {
+  unit: "usd",
+  amount: 1,
+  tokens: { input: 10, cacheRead: 0, cacheWrite: 0, cacheWriteLong: 0, output: 5 },
+  model: "claude-x",
+  refusals: 0,
+  responses: 1,
+  cut: 0,
+};
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 /** The PR behind its trunk: what `behind` answers by default. */
@@ -466,7 +477,7 @@ describe("a delivered attempt", () => {
     const w = world({ behind: [ON_TRUNK] });
     const job = fixJob();
     await w.open(job);
-    const metered = { amount: 1 };
+    const metered = METERED;
     expect(await run(w.adapter.delivered(w.runner.delivery(RID, output(), done, metered)))).toBe(
       "taken",
     );
@@ -495,7 +506,7 @@ describe("a delivered attempt", () => {
   it("of a rebase that may merge and ran out of time asks again as a merge, and tells the queue nothing yet", async () => {
     const w = world();
     await w.open(rebaseJob());
-    const metered = { amount: 1 };
+    const metered = METERED;
     await run(
       w.adapter.delivered(
         w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"), null, metered),
@@ -525,9 +536,12 @@ describe("a delivered attempt", () => {
     const w = world({ behind: [ON_TRUNK] });
     const job = fixJob();
     const proposing = (title: string) =>
-      w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", `${RETITLED}${title}`), {
-        amount: 1,
-      });
+      w.runner.delivery(
+        RID,
+        failure("Unfinished"),
+        unfinished("failed", `${RETITLED}${title}`),
+        METERED,
+      );
     await w.open(job);
     await run(w.adapter.delivered(proposing("fix: a better title")));
     expect(w.titles).toEqual(["fix: a better title"]);
@@ -593,7 +607,7 @@ describe("a delivered attempt", () => {
   it("delivered late, its queue job ended meanwhile, keeps its spend and changes nothing else", async () => {
     const w = world();
     await w.open(rebaseJob());
-    const d = w.runner.delivery(RID, output(), null, { amount: 1 });
+    const d = w.runner.delivery(RID, output(), null, METERED);
     // The queue ended the job, as at its deadline.
     const j = w.jobs.get(ID);
     if (j !== undefined) j.open = false;

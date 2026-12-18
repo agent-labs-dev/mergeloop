@@ -229,8 +229,8 @@ const describeSpec = (spec: Spec) => {
       expect(of("CMD")).toEqual(["[]"]);
       // The entrypoint and the program, executable.
       expect(of("COPY")).toContain(`--chmod=0755 ${spec.entrypoint} /usr/local/bin/entrypoint`);
-      // The program: the stub, or one file `bundle.ts` builds from the repository.
-      expect(["stub/stub.mjs", ...BUILT]).toContain(spec.source);
+      // The program: one file `bundle.ts` builds from the repository. The stub is the tests' alone.
+      expect(BUILT).toContain(spec.source);
       expect(of("COPY")).toContain(`--chmod=0755 ${spec.source} /usr/local/bin/${spec.program}`);
       if (!spec.userFromBase)
         expect(
@@ -249,3 +249,19 @@ const describeSpec = (spec: Spec) => {
 };
 
 for (const spec of SPECS) describeSpec(spec);
+
+/** The manifests whose packages `bundle.ts` builds into the programs, and what it builds with. */
+const BUNDLED = ["../images", "../publisher", "../job", "../protocol", "../core"];
+
+describe("what the programs are built from", () => {
+  it("names the bundler and every package the programs carry at one version each, never a range", () => {
+    const exact = /^\d+\.\d+\.\d+$/;
+    const manifest = (dir: string) =>
+      JSON.parse(read(join(dir, "package.json"))) as Record<string, Record<string, string>>;
+    expect(manifest(".").devDependencies?.rolldown, "rolldown").toMatch(exact);
+    for (const dir of BUNDLED)
+      for (const [name, version] of Object.entries(manifest(dir).dependencies ?? {}))
+        if (!version.startsWith("workspace:")) expect(version, `${dir} ${name}`).toMatch(exact);
+    expect(manifest("../publisher").dependencies?.effect).toMatch(exact);
+  });
+});

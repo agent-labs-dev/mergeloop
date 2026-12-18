@@ -28,7 +28,6 @@ import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import { it } from "vitest";
-import { bundleOne } from "../../../images/bundle.ts";
 import { testCa } from "../../../images/test/support/docker.ts";
 import * as JR from "../../src/JobRunner.ts";
 import type * as R from "../../src/runner.ts";
@@ -60,7 +59,6 @@ echo '{"type": "result", "result": "Resolved.", "modelUsage": {"claude-opus-5-5"
 `;
 
 const JOBBOX_FAKE = "mergeloop-images/jobbox:test-fake-claude";
-const PUBLISHER_REAL = "mergeloop-images/publisher:test-program";
 
 /**
  * What it waits for before it can run: the Publisher's own program fetches the PR and its trunk
@@ -84,7 +82,7 @@ const sleep = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout
 const setUp = beforeAll(
   Effect.gen(function* () {
     if (absent !== undefined) return;
-    const built = (yield* Effect.promise(jobbox)) + publisher();
+    const built = (yield* Effect.promise(jobbox)) + (yield* Effect.promise(publisher));
     // The JobBox with the fake in place of Claude Code, and the repository inside it.
     testLayer(
       JOBBOX,
@@ -100,27 +98,11 @@ const setUp = beforeAll(
       },
       JOBBOX_FAKE,
     );
-    // The Publisher with its own program in place of its stub, bundled as the JobBox's is.
-    const dir = mkdtempSync(join(tmpdir(), "mergeloop-publisher-program-"));
-    try {
-      const file = join(dir, "mergeloop-publisher.mjs");
-      yield* Effect.promise(() =>
-        bundleOne(fileURLToPath(new URL("../../../publisher/src/main.ts", import.meta.url)), file),
-      );
-      testLayer(
-        PUBLISHER,
-        ["COPY --chmod=0755 mergeloop-publisher.mjs /usr/local/bin/mergeloop-publisher"],
-        { "mergeloop-publisher.mjs": readFileSync(file) },
-        PUBLISHER_REAL,
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    console.log(`the JobBox and the Publisher built in ${built} s, then their test layers`);
+    console.log(`the JobBox and the Publisher built in ${built} s, then the JobBox's test layer`);
     ca = testCa();
     platform = yield* Effect.promise(() =>
       P.start({
-        images: { jobbox: JOBBOX_FAKE, publisher: PUBLISHER_REAL },
+        images: { jobbox: JOBBOX_FAKE, publisher: PUBLISHER },
         ca: ca.path,
         relayImage: JOBBOX,
         gate: () => workerUrl,

@@ -515,6 +515,9 @@ importers:
       '@mergeloop/job':
         specifier: workspace:*
         version: link:../job
+      '@mergeloop/publisher':
+        specifier: workspace:*
+        version: link:../publisher
       '@types/node':
         specifier: ^24.19.4
         version: 24.19.4

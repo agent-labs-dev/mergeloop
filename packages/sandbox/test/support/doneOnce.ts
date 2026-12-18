@@ -208,6 +208,7 @@ const world = (fault: Fault, at: number) => {
     },
     credentials: CREDENTIALS,
     deliver: () => Effect.succeed(JR.Did()),
+    handed: () => Effect.succeed(null),
     specOf: () => "spec",
     check: () =>
       Effect.andThen(

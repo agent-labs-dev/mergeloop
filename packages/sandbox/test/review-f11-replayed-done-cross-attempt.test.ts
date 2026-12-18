@@ -149,6 +149,7 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
+          handed: () => Effect.succeed(null),
           specOf: (job) => `spec-${job.attempt}`,
           check: (job) =>
             Effect.sync(() => {

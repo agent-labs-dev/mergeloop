@@ -754,6 +754,7 @@ export const run = (seed: number) =>
                 (): JR.Answer<undefined, undefined> => (chance(0.2) ? JR.DidNot() : JR.Did()),
                 JR.Unknown,
               ),
+        handed: () => Effect.succeed(null),
         specOf: (job) => `spec of ${job.attempt}`,
         // The files' check takes its time: a deadline or a cancel can come meanwhile.
         check: (job) =>

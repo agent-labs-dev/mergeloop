@@ -21,6 +21,7 @@ export const TIMES: ReadonlyArray<readonly [string, number]> = [
   ["runner STALE_MS", R.STALE_MS],
   ["runner TICK_MS", R.TICK_MS],
   ["runner STOP_TICK_MS", R.STOP_TICK_MS],
+  ["runner SETTLE_MS", R.SETTLE_MS],
   ["runner NOTIFY_FOR_MS", R.NOTIFY_FOR_MS],
   ["runner PURGE_AFTER_MS", R.PURGE_AFTER_MS],
   ["slots JOB_CEILING_MS", Slots.JOB_CEILING_MS],

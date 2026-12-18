@@ -172,6 +172,7 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
         `deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`,
         JR.Did(),
       ),
+    handed: () => Effect.succeed(null),
     specOf: (job) => `spec of ${job.attempt}`,
     check: (_job, parts) =>
       note(`check ${parts.map((p) => p.name).join(",")}`, { _tag: "Output", output: "out" }),

@@ -217,6 +217,7 @@ describe("what a job is asked", () => {
               },
               credentials: CREDENTIALS,
               deliver: () => Effect.succeed(JR.Did()),
+              handed: () => Effect.succeed(null),
               specOf: (job) => {
                 made.push(job.request);
                 evicted = first;

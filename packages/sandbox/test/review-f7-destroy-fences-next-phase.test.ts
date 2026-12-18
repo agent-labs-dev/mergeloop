@@ -172,6 +172,7 @@ describe("DestroyRuns in an earlier phase does not fence later runs of the same 
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
+          handed: () => Effect.succeed(null),
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "bundle-ok" }),
           parts: {

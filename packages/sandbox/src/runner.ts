@@ -52,6 +52,13 @@ export const CONFIRM_MS = 2 * 60_000;
 export const STALE_MS = 60_000;
 export const TICK_MS = 30_000;
 export const STOP_TICK_MS = 5_000;
+/**
+ * From the stop confirmed: by then the attempt's model calls have settled, or the result goes
+ * without them. A call loses its client when its container stops, and the proxy ends it then,
+ * asking its end write at most twice; one still counted after this has lost its end, and the
+ * proxy's record cuts it at what it reserved, as `metered` reads it.
+ */
+export const SETTLE_MS = 60_000;
 /** From the first delivery: then the job gives up telling the requester. */
 export const NOTIFY_FOR_MS = 24 * 60 * 60_000;
 export const PURGE_AFTER_MS = 7 * 24 * 60 * 60_000;
@@ -161,6 +168,8 @@ export type Phase =
       readonly aliveAt: number;
       readonly starts: number;
       readonly destroyedAt?: number;
+      /** The stop is confirmed: the result waits, until then, on the calls still in flight. */
+      readonly settleBy?: number;
     }
   | {
       readonly _tag: "Notifying";
@@ -277,6 +286,8 @@ export type Event =
       readonly _tag: "ContainerStatus";
       readonly check: number;
       readonly running: boolean;
+      /** Stopped: the attempt's model calls in flight as the answer was heard; none is none. */
+      readonly inFlight?: number;
     } & OfRun);
 
 export type State =
@@ -695,9 +706,30 @@ const CEILING = "past the job's ceiling";
 export const containersMay = (job: Job): boolean =>
   job.phase._tag === "Accepting" || job.phase._tag === "Stopping" || boxOf(job.phase) !== undefined;
 
+/**
+ * Ends with `result`, the box's container confirmed stopped: at once with none of the attempt's
+ * calls in flight; else in `Stopping`, its stop already confirmed, until they settle.
+ */
+const stoppedWith = (job: Job, result: Result, now: number, b: Box, inFlight: number): Out =>
+  inFlight === 0
+    ? notify(job, result, now)
+    : out({
+        ...job,
+        phase: {
+          _tag: "Stopping",
+          result,
+          run: b.run,
+          aliveAt: job.checks,
+          starts: b.starts,
+          ...(b.destroyedAt === undefined ? {} : { destroyedAt: b.destroyedAt }),
+          settleBy: now + SETTLE_MS,
+        },
+      });
+
 /** Where a container phase goes once its container is confirmed stopped. */
-const leave = (job: Job, tag: BoxTag, b: Box, now: number): Out => {
+const leave = (job: Job, tag: BoxTag, b: Box, now: number, inFlight: number): Out => {
   const end = b.ending;
+  const finish = (j: Job, result: Result, at: number) => stoppedWith(j, result, at, b, inFlight);
   const next = (to: BoxTag) =>
     pastCeiling(job, now)
       ? finish(job, fail("DeadlineExceeded", CEILING), now)
@@ -849,7 +881,7 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         return p.destroyedAt === undefined ? at({ destroyedAt: job.checks }) : same;
       // While a start is unanswered, it may still bring the container up: not stopped.
       if (e._tag === "ContainerStatus")
-        return stoppedBy(e, since(job, p), p) ? leave(job, p._tag, p, now) : same;
+        return stoppedBy(e, since(job, p), p) ? leave(job, p._tag, p, now, e.inFlight ?? 0) : same;
       // The alarm.
       return p.ending !== undefined ? stopRun(job, p.run, p) : check(job, p.run, false);
     }
@@ -921,8 +953,14 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         return p.destroyedAt === undefined
           ? out({ ...job, phase: { ...p, destroyedAt: job.checks } })
           : same;
-      if (e._tag === "ContainerStatus")
-        return stoppedBy(e, p.aliveAt, p) ? notify(job, p.result, now) : same;
+      if (e._tag === "ContainerStatus") {
+        if (!stoppedBy(e, p.aliveAt, p)) return same;
+        // Stopped: the result waits for its calls to settle, or for the bound.
+        const settleBy = p.settleBy ?? now + SETTLE_MS;
+        if ((e.inFlight ?? 0) === 0 || reached(settleBy, now)) return notify(job, p.result, now);
+        return p.settleBy === undefined ? out({ ...job, phase: { ...p, settleBy } }) : same;
+      }
+      if (p.settleBy !== undefined && reached(p.settleBy, now)) return notify(job, p.result, now);
       return stopping(job);
     }
     case "Notifying": {
@@ -976,7 +1014,7 @@ export const nextAlarm = (job: Job, now: number): number => {
       case "Moving":
         return Math.min(p.deadline, now + TICK_MS);
       case "Stopping":
-        return now + STOP_TICK_MS;
+        return Math.min(now + STOP_TICK_MS, p.settleBy ?? Number.POSITIVE_INFINITY);
       case "Notifying":
         return Math.min(p.nextNotifyAt, notifyEndsAt(p));
       case "Delivered":

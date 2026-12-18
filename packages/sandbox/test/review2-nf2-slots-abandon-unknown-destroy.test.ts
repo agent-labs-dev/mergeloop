@@ -175,6 +175,7 @@ describe("JobSlots does not free a lease when destroyAttempt answers Unknown", (
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
+          handed: () => Effect.succeed(null),
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {

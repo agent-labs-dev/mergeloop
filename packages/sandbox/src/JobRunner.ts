@@ -25,6 +25,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as C from "./custody.ts";
+import * as D from "./delivered.ts";
 import * as G from "./grants.ts";
 import * as J from "./job.ts";
 import * as Mailbox from "./mailbox.ts";
@@ -127,6 +128,14 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly specOf: (job: R.Job, token: string | null) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
   readonly check: (job: R.Job, parts: ReadonlyArray<Mailbox.Part>) => Effect.Effect<R.Result>;
+  /**
+   * The same files read again and decoded by the same check, for the delivery: what the program
+   * handed back; none when they do not read as accepted, or are no longer stored.
+   */
+  readonly handed: (
+    job: R.Job,
+    parts: ReadonlyArray<Mailbox.Part>,
+  ) => Effect.Effect<D.Handed | null>;
   readonly parts: Mailbox.Parts<B>;
 }
 
@@ -388,6 +397,17 @@ export const bundleParts = (box: Mailbox.Box | undefined, attempt: number) => {
   return done?._tag === "Done" ? PS.bundleOf(done.parts) : [];
 };
 
+/**
+ * How many of the attempt's model calls are in flight now as the proxy's rules count them (a call
+ * past its lease is not), read and changing nothing; none for a job never granted the proxy.
+ */
+const inFlight = (storage: Storage, attempt: number) =>
+  Effect.gen(function* () {
+    const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
+    const kept = Meter.keptFor(yield* storage.meter, attempt);
+    return [...kept.leases.values()].filter((until) => at < until).length;
+  });
+
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   keep: (now) => keep(storage, now),
@@ -432,8 +452,8 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
           return yield* heard(c, yield* asked(ports.containers.stop(attempt, c.run)), {
             did: none,
           });
-        case "CheckContainer":
-          return yield* heard(
+        case "CheckContainer": {
+          const status = yield* heard(
             c,
             yield* asked(ports.containers.status(attempt, c.run, c.inactivityTimeoutMs)),
             {
@@ -446,6 +466,10 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
               }),
             },
           );
+          // Stopped: with the calls still in flight, which the result waits on (`R.SETTLE_MS`).
+          if (status?._tag !== "ContainerStatus" || status.running) return status;
+          return { ...status, inFlight: yield* storage.transaction(inFlight(storage, attempt)) };
+        }
         case "UpdateBranch":
           return yield* heard(c, yield* asked(ports.github.updateBranch(c.intent)), {
             did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
@@ -538,6 +562,13 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         const after = Meter.rowOf(attempt, kept);
         if (JSON.stringify(after) !== before) yield* storage.putMeter(after);
         return { out, kept };
+      });
+    /** `metered`, in the caller's transaction. */
+    const meteredIn = (job: R.Job | undefined, attempt: number) =>
+      Effect.gen(function* () {
+        if (job === undefined || !Meter.ended(job)) return undefined;
+        const done = yield* withMeter(job, attempt, (r) => r.close());
+        return done === undefined ? undefined : Meter.meteredOf(job, done.kept);
       });
     const onMeter = (caller: Mailbox.Caller, f: (r: ReturnType<typeof rules>) => void) =>
       storage.transaction(
@@ -774,14 +805,35 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
        * before then, for another attempt than the record's, or for a job never granted the proxy.
        */
       metered: (attempt: number) =>
-        storage.transaction(
-          Effect.gen(function* () {
-            const job = yield* storage.job;
-            if (job === undefined || !Meter.ended(job)) return undefined;
-            const done = yield* withMeter(job, attempt, (r) => r.close());
-            return done === undefined ? undefined : Meter.meteredOf(job, done.kept);
-          }),
-        ),
+        storage.transaction(Effect.flatMap(storage.job, (job) => meteredIn(job, attempt))),
+      /**
+       * The delivery of `attempt`, once the machine tells its result (`Meter.ended`): the record's
+       * result, what the JobBox handed back at done (`handed`, none when no JobBox said done), and
+       * what the proxy's record metered, read with the result in one transaction. None before
+       * then, or for another attempt than the record's.
+       */
+      delivery: (attempt: number) =>
+        Effect.gen(function* () {
+          const read = yield* storage.transaction(
+            Effect.gen(function* () {
+              const job = yield* storage.job;
+              if (job?.attempt !== attempt || !Meter.ended(job) || !("result" in job.phase))
+                return undefined;
+              const box = yield* storage.box;
+              const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
+              return {
+                job,
+                result: job.phase.result,
+                parts: done?._tag === "Done" ? done.parts : undefined,
+                metered: yield* meteredIn(job, attempt),
+              };
+            }),
+          );
+          if (read === undefined) return undefined;
+          const handed =
+            read.parts === undefined ? null : yield* ports.handed(read.job, read.parts);
+          return D.deliveredOf(read.job, read.result, handed, read.metered);
+        }),
       /**
        * How many of the attempt's calls are in flight now as the rules count them (a call past its
        * lease is not), read and changing nothing: what a wait for them to settle reads before the
@@ -792,10 +844,7 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           Effect.gen(function* () {
             const job = yield* storage.job;
             if (job?.attempt !== attempt) return undefined;
-            const at = yield* now;
-            const kept = Meter.keptFor(yield* storage.meter, attempt);
-            // As the rules count it now: a call past its lease is cut at the next admit.
-            return [...kept.leases.values()].filter((until) => at < until).length;
+            return yield* inFlight(storage, attempt);
           }),
         ),
       /**

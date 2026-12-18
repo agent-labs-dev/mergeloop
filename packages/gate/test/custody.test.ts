@@ -220,6 +220,16 @@ describe("a window's end", () => {
     expect(Custody.step(s, { _tag: "Tick", now: HOUR + 10 }).state.owed).toEqual([]);
   });
 
+  it("keeps a token's own expiry when GitHub gives it longer than the hour from its close", () => {
+    const long = { token: "fake-read", expiresAt: 3 * HOUR };
+    const s = Custody.step(Custody.start(props(), 0, 100, { read: long }), {
+      _tag: "End",
+      now: 10,
+    }).state;
+    expect(s.owed).toEqual([long]);
+    expect(Custody.owed(s, 2 * HOUR)).toEqual(["fake-read"]);
+  });
+
   it("owes nothing for a token whose window is open: a tick revokes nothing held", () => {
     const s = Custody.step(job(), { _tag: "Tick", now: 10 }).state;
     expect(s.creds.read).toMatchObject({ _tag: "Held" });
@@ -240,10 +250,13 @@ describe("any order of events", () => {
       let s = Custody.start(props(), 0, 1e12, { read: READ });
       let now = 0;
       let closedAt = -1;
+      /** When the token was closed: owed from then for the hour, or to its expiry if later. */
+      let closedNow = -1;
       const revoked = new Set<string>();
       for (let i = 0; i < 40; i++) {
         const r = next();
-        now += Math.floor(next() * 120_000);
+        // Up to four minutes a step: a run often outlives the token's expiry and the hour after a close.
+        now += Math.floor(next() * 240_000);
         const event: Custody.Event =
           r < 0.4
             ? { _tag: "Request", decision: FETCH, now, spent: next() < 0.2 }
@@ -263,12 +276,18 @@ describe("any order of events", () => {
         if (event._tag === "Revoked" && s.owed.some((o) => o.token === event.token))
           revoked.add(event.token);
         s = out.state;
-        if (s.creds.read?._tag === "Closed" && closedAt < 0) closedAt = i;
+        if (s.creds.read?._tag === "Closed" && closedAt < 0) {
+          closedAt = i;
+          closedNow = now;
+        }
         if (closedAt >= 0) expect(s.creds.read?._tag, `seed ${seed}: reopened`).toBe("Closed");
         const held = s.creds.read?._tag === "Held";
         const owed = s.owed.some((o) => o.token === "fake-read");
         expect(
-          held || owed || revoked.has("fake-read") || now >= READ.expiresAt,
+          held ||
+            owed ||
+            revoked.has("fake-read") ||
+            (closedNow >= 0 && now >= Math.max(READ.expiresAt, closedNow + Custody.OWED_FOR_MS)),
           `seed ${seed} step ${i}: the token is unaccounted for`,
         ).toBe(true);
         // Held only while its window is open.

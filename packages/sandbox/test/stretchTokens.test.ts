@@ -12,10 +12,26 @@ import { TestClock } from "effect/testing";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
-import { harness, PR, requestOf, settle } from "../src/testing.ts";
+import { harness, PR, requestOf } from "../src/testing.ts";
 import { commitOf } from "./support/custody.ts";
 
 const CREATED = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+/** `signal`, or a failure naming what `fiber` answered, if it ends first. */
+const signalled = <A, E>(signal: Deferred.Deferred<void>, fiber: Fiber.Fiber<A, E>) =>
+  Effect.raceFirst(
+    Deferred.await(signal),
+    Effect.flatMap(Fiber.join(fiber), (a) =>
+      Effect.die(new Error(`ended before the signal: ${JSON.stringify(a)}`)),
+    ),
+  );
+
+/** Waits, a turn at a time, until `done` holds; fails if it never does. */
+const until = (done: () => boolean) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < 1_000 && !done(); i++) yield* Effect.yieldNow;
+    if (!done()) return yield* Effect.die(new Error("the condition never held"));
+  });
 
 /** Each GitHub call the runner made, with the token it was given and what custody held then. */
 interface Call {
@@ -220,13 +236,12 @@ describe("no path leaves a stretch's token unrevoked", () => {
           });
           const start = yield* Effect.forkChild(runner.start(requestOf("rebase")));
           // Under way: the read waiting with its token held, or its mint waiting.
-          yield* Deferred.await(underway);
+          yield* signalled(underway, start);
           expect(h.s.job?.phase._tag, at).toBe("Accepting");
           if (at === "held") expect((yield* h.storage.custody)?.held?.length, at).toBe(1);
-          yield* Effect.forkChild(runner.cancel(h.s.job?.digest ?? ""));
-          yield* settle;
+          // Stored once it returns: the drain it would run is the start's, still waiting.
+          yield* runner.cancel(h.s.job?.digest ?? "");
           yield* Deferred.succeed(gate, undefined);
-          yield* settle;
           yield* runner.settled;
           yield* Fiber.join(start);
           expect(result(h.s.job), at).toMatchObject({ _tag: "Failure", failure: "Cancelled" });
@@ -322,15 +337,15 @@ describe("no path leaves a stretch's token unrevoked", () => {
           });
           const start = yield* Effect.forkChild(runner.start(requestOf("rebase")));
           // The mint asked (the start's digest, the platform's work, is past); then the clock moved
-          // while the drain waits on it, then the alarm's rounds.
-          yield* Deferred.await(asked);
+          // past its bound while the start waits on it, then the alarm's rounds.
+          yield* signalled(asked, start);
+          if (slow) yield* TestClock.adjust(JR.PORT_MS + 1);
+          yield* Fiber.join(start);
           for (let i = 0; i < 40 && !h.stretchRevoked.includes("fake-pr-1"); i++) {
             yield* TestClock.adjust(R.TICK_MS);
-            yield* settle;
-            if (i > 4) yield* Effect.forkChild(runner.alarm);
-            yield* settle;
+            yield* runner.alarm;
+            yield* runner.settled;
           }
-          yield* Fiber.join(start);
           // The PR never read with it: the start refused for now, as GitHub not answering.
           expect(reads, `${slow}`).toBe(0);
           expect(h.stretchRevoked, `${slow}`).toContain("fake-pr-1");
@@ -531,8 +546,9 @@ describe("a token owed", () => {
           yield* runner.alarm;
           yield* runner.settled;
         }
-        // Owed from its refusal at 0: asked again past half an hour, and never past the hour's end.
-        expect(asked.some((t) => t > 30 * 60_000)).toBe(true);
+        // Owed from its refusal at 0: asked again within the last retry of the hour's end, and never
+        // past it.
+        expect(asked.some((t) => t > C.TOKEN_LIFE_MS - 6 * 60_000)).toBe(true);
         expect(asked.every((t) => t < C.TOKEN_LIFE_MS)).toBe(true);
       }),
   );
@@ -551,11 +567,12 @@ describe("a call while its stretch's token is minted", () => {
     Effect.gen(function* () {
       for (const change of ["superseded", "past its deadline"] as const) {
         const gate = yield* Deferred.make<void>();
+        const asked = yield* Deferred.make<void>();
         const h = harness({
           mintStretch: (stretch, n) =>
             stretch === "move"
               ? Effect.andThen(
-                  Deferred.await(gate),
+                  Effect.andThen(Deferred.succeed(asked, undefined), Deferred.await(gate)),
                   Effect.map(Clock.currentTimeMillis, (now) =>
                     JR.Did<JR.Minted>({ token: `fake-move-${n}`, expiresAt: now + 3_600_000 }),
                   ),
@@ -602,7 +619,7 @@ describe("a call while its stretch's token is minted", () => {
             ),
           ),
         );
-        yield* settle;
+        yield* signalled(asked, call);
         if (change === "superseded")
           h.s.job = { ...job, phase: { ...phase, updates: 2 } } as unknown as R.Job;
         else yield* TestClock.adjust(2_000);
@@ -673,14 +690,18 @@ describe("a run's mint answered past its bound", () => {
         });
         const runner = yield* JR.make(h.storage, h.alarm, h.ports);
         const start = yield* Effect.forkChild(runner.start(requestOf("review")));
-        // The mint asked: the start's digest, the platform's work, is past.
-        yield* Deferred.await(asked);
+        // The mint asked: the start's digest, the platform's work, is past. The start gives up on
+        // it at its bound; then it lands, and is written owed.
+        yield* signalled(asked, start);
         yield* TestClock.adjust(JR.PORT_MS);
-        yield* settle;
-        yield* TestClock.adjust(1);
-        yield* settle;
         yield* Fiber.join(start);
+        yield* TestClock.adjust(1);
         const landed = yield* Clock.currentTimeMillis;
+        yield* until(
+          () =>
+            Effect.runSync(h.storage.custody)?.loose.some((t) => t.token === "fake-read-1") ??
+            false,
+        );
         const l = (yield* h.storage.custody) ?? C.EMPTY;
         const owed = l.loose.filter((t) => t.token === "fake-read-1");
         expect(owed, JSON.stringify(answer)).toEqual([
@@ -731,5 +752,43 @@ describe("an earlier attempt's PR token, still held when the next attempt reads 
       }
       expect(h.revoked).toContain("fake-pr-old");
     }),
+  );
+
+  it.effect(
+    "is revoked before the next attempt's PR is read, when its retry falls due as the lease is taken",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const now = yield* Clock.currentTimeMillis;
+        // As an object left it, its revoke due again 5 seconds on.
+        h.s.last = 1;
+        const old = { token: "fake-pr-old", expiresAt: now + C.TOKEN_LIFE_MS };
+        yield* h.storage.putCustody({ ...C.hold(C.EMPTY, 1, "pr", old, now), owing: true });
+        yield* h.storage.owe([{ _tag: "Revoke", attempt: 1 }], now);
+        const [revoke] = yield* h.storage.owed;
+        yield* h.storage.retry(revoke?.id ?? 0, now + 5_000);
+        const atRead: Array<{ revoked: boolean; held: ReadonlyArray<string> }> = [];
+        const runner = yield* JR.make(h.storage, h.alarm, {
+          ...h.ports,
+          // The lease taken as the revoke falls due: the next turn of the drain owes both.
+          slots: { ...h.ports.slots, acquire: () => Effect.as(TestClock.adjust(5_000), JR.Did()) },
+          github: {
+            ...h.ports.github,
+            readPr: () =>
+              Effect.gen(function* () {
+                const held = (yield* h.storage.custody)?.held ?? [];
+                atRead.push({
+                  revoked: h.revoked.includes("fake-pr-old"),
+                  held: held.map((x) => `${x.attempt} ${x.stretch} ${x.token.token}`),
+                });
+                return JR.Did(PR);
+              }),
+          },
+        });
+        yield* runner.start(requestOf("rebase"));
+        yield* runner.settled;
+        expect(h.s.job?.attempt).toBe(2);
+        expect(atRead).toEqual([{ revoked: true, held: ["2 pr fake-pr-1"] }]);
+      }),
   );
 });

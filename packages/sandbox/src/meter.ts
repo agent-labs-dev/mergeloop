@@ -47,14 +47,15 @@ export const keptFor = (row: Row | undefined, attempt: number): Kept => {
 export const rowOf = (attempt: number, kept: Kept): Row => ({ attempt, kept: encodeKept(kept) });
 
 /**
- * Whether the attempt the record holds has ended, so what it spent can be read: its phase holds
- * the attempt's result, the one its delivery is made of, and its container is known stopped. Read
- * from the record itself, so no state that holds a result is left out; but not while stopping,
- * where the result is held and the container may still run: its calls are still its own to
- * settle, and `metering` counts them.
+ * Whether the attempt the record holds has ended, so what it spent can be read: its result is
+ * told (`Notifying`, and the states after it), its containers stopped and its calls settled or
+ * past their bound. Not while stopping or settling: its calls are still its own to settle, and
+ * `metering` counts them.
  */
 export const ended = (job: R.Job): boolean =>
-  "result" in job.phase && job.phase._tag !== "Stopping";
+  job.phase._tag === "Notifying" ||
+  job.phase._tag === "Delivered" ||
+  job.phase._tag === "Undeliverable";
 
 /** What the job's result carries of `kept`: its spend, with the grant's model; none if none. */
 export const meteredOf = (job: R.Job, kept: Kept): Metered.Summary | undefined =>

@@ -50,6 +50,7 @@ const mailboxOver = (w: ReturnType<typeof memoryWorld>, parts = stored()) =>
       ...w.ports,
       // Each part's SHA-256 its own, and its bytes kept, for a Publisher to be served.
       parts: {
+        read: () => Effect.succeed(undefined),
         put: (key, _body, length) =>
           Effect.sync(() => {
             parts.set(`${key.attempt}/${key.run}/${key.name}/${key.seq}`, new Uint8Array(length));

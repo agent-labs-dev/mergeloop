@@ -394,6 +394,12 @@ describe("what the job's result carries of the record", () => {
       yield* runner.meter.answered(caller, "model-response");
       yield* runner.done(caller);
       yield* runner.settled;
+      // Its container stopped with calls in flight: the result waits on them, up to the bound.
+      expect(h.s.job?.phase).toMatchObject({ _tag: "Settling", settleBy: R.SETTLE_MS });
+      expect(Meter.ended(h.s.job as R.Job)).toBe(false);
+      yield* TestClock.adjust(R.SETTLE_MS);
+      yield* runner.alarm;
+      yield* runner.settled;
       expect(Meter.ended(h.s.job as R.Job)).toBe(true);
       const read = yield* runner.metered(1);
       expect(read).toEqual({
@@ -466,26 +472,23 @@ describe("what the job's result carries of the record", () => {
       }),
   );
 
-  it.effect("is not read while the container is stopping, its open call left its own", () =>
+  it.effect("is not read while its calls may still settle, its open call left its own", () =>
     Effect.gen(function* () {
       const { h, runner } = yield* startedWith("review");
       const open = admitted(yield* runner.meter.admit(caller, "generation", "usd", 1));
       yield* runner.done(caller);
       yield* runner.settled;
-      // Stopping holds the result while the container may still run: the record's phase as the
-      // machine leaves it there.
-      const job = h.s.job as R.Job;
-      if (!("result" in job.phase)) throw new Error(job.phase._tag);
-      h.s.job = {
-        ...job,
-        phase: { _tag: "Stopping", result: job.phase.result, run: 1, aliveAt: 0, starts: 0 },
-      };
+      // Stopping holds the result while the call may still settle: as the machine leaves it.
+      expect(h.s.job?.phase._tag).toBe("Settling");
       const row = yield* h.storage.meter;
       expect(yield* runner.metered(1)).toBeUndefined();
       expect(yield* runner.metering(1)).toBe(1);
       expect(yield* h.storage.meter).toEqual(row);
-      // Its container stopped, the result is the attempt's to tell: the call is cut then.
-      h.s.job = job;
+      // Past the bound, the result is the attempt's to tell: the call is cut then.
+      yield* TestClock.adjust(R.SETTLE_MS);
+      yield* runner.alarm;
+      yield* runner.settled;
+      expect(h.s.job?.phase._tag).toBe("Notifying");
       expect(yield* runner.metered(1)).toMatchObject({ amount: 1, cut: 1 });
       expect(open.id).toBe(1);
     }),

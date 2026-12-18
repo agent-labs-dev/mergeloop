@@ -172,10 +172,12 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
         `deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`,
         JR.Did(),
       ),
+    handed: () => null,
     specOf: (job) => `spec of ${job.attempt}`,
     check: (_job, parts) =>
       note(`check ${parts.map((p) => p.name).join(",")}`, { _tag: "Output", output: "out" }),
     parts: {
+      read: () => Effect.succeed(undefined),
       put: (key, _body, length) => note(`put ${M_key(key)} ${length}`, { sha256: "s" }),
       delete: (key) => note(`delete ${M_key(key)}`, undefined),
     },

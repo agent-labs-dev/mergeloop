@@ -78,6 +78,7 @@ const setup = Effect.gen(function* () {
   };
   const objects = new Set<string>();
   const parts: M.Parts = {
+    read: () => Effect.succeed(undefined),
     put: (key) =>
       Effect.sync(() => {
         objects.add(M.partKey(key));

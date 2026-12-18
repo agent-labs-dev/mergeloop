@@ -63,6 +63,7 @@ it.effect("cancels an unread body before answering a part-store failure", () =>
     };
     const mailbox = yield* M.make(storage, {
       // A store may reject before consuming the body (for example, a storage outage).
+      read: () => Effect.succeed(undefined),
       put: () => Effect.fail(new M.PartFailed({ reason: "store unavailable" })),
       delete: () => Effect.void,
     });

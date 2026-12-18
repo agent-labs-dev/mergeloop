@@ -195,9 +195,14 @@ export const harness = (answers: Answers = {}) => {
         }),
     },
     deliver: () => Effect.succeed(JR.Did()),
+    handed: () => null,
     specOf: (job) => `spec of ${job.attempt}`,
     check: () => Effect.succeed({ _tag: "Output", output: "ok" }),
-    parts: { put: () => Effect.succeed({ sha256: "0".repeat(64) }), delete: () => Effect.void },
+    parts: {
+      read: () => Effect.succeed(undefined),
+      put: () => Effect.succeed({ sha256: "0".repeat(64) }),
+      delete: () => Effect.void,
+    },
   };
   /** The Revoke commands owed. */
   const revokesOwed = () => s.owed.filter((o) => o.command._tag === "Revoke");

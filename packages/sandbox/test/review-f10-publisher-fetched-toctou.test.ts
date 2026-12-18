@@ -153,9 +153,11 @@ describe("publisherFetched cannot forge SpecFetched for Running:booting", () => 
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
+          handed: () => null,
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {
+            read: () => Effect.succeed(undefined),
             put: () => Effect.succeed({ sha256: "abc" }),
             delete: () => Effect.void,
           },

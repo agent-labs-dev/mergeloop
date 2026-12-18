@@ -157,6 +157,11 @@ export interface Parts<B extends Body = Body> {
   ) => Effect.Effect<{ readonly sha256: string }, PartFailed>;
   /** Deletes the part, if it is there. */
   readonly delete: (key: PartKey) => Effect.Effect<void, PartFailed>;
+  /**
+   * A stored part's bytes, whole; none when it is not stored. Read in the caller's transaction,
+   * taking no lock of its own.
+   */
+  readonly read: (key: PartKey) => Effect.Effect<Uint8Array | undefined>;
 }
 
 export type Answer =

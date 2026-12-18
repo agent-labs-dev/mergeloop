@@ -30,6 +30,16 @@ import { Front, type JobRunner, Sender } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import type { Delivered, RunnerPort, RunnerUnavailable, Taken, Who } from "./contract.ts";
 
+/**
+ * A requester's take of a delivery of its own that changes nothing, saying why: "ack", for the
+ * consumer to ack, as nothing is left to take of it. Both requesters drop by this one rule.
+ */
+export const dropped = (d: Delivered, why: string): Effect.Effect<"ack"> =>
+  Effect.as(
+    Effect.logInfo(`a delivery of ${d.who.requesterId}, attempt ${d.attempt}, dropped: ${why}`),
+    "ack" as const,
+  );
+
 /** What became of a message. */
 export type Consumed =
   /** Taken, and acked. */

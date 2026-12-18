@@ -39,10 +39,12 @@ import { Front, JobRunner, Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
   type Delivered,
   type JobOf,
+  ownedBy,
   type RunnerPort,
   type Taken,
   type Who,
@@ -360,22 +362,10 @@ export const make = (deps: Deps) => {
           { discard: true },
         );
 
-  /** Takes a delivery of ours that changes nothing, saying why: the caller acks it. */
-  const drop = (d: Delivered, why: string) =>
-    Effect.as(
-      Effect.logInfo(`a delivery of ${d.who.requesterId}, attempt ${d.attempt}, dropped: ${why}`),
-      "ack" as const,
-    );
-
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {
     const named = fromRequesterId(who.requesterId);
-    return named !== undefined &&
-      who.requesterTag === runner.tag &&
-      who.installationId === place.installationId &&
-      who.repoId === place.repoId
-      ? named
-      : undefined;
+    return named !== undefined && ownedBy(runner.tag, place, who) ? named : undefined;
   };
 
   /**
@@ -433,13 +423,13 @@ export const make = (deps: Deps) => {
           metered: d.metered,
           events,
         });
-      if (record === undefined) return yield* drop(d, "its queue job is gone");
+      if (record === undefined) return yield* dropped(d, "its queue job is gone");
       const job = record.spec;
-      if (!record.open) return yield* drop(d, "its queue job has ended");
+      if (!record.open) return yield* dropped(d, "its queue job has ended");
       const waits = yield* awaited(d, named, id);
       // Left unacked: the runner brings it again, by when the merge has gone through or not.
       if (waits === "not yet") return "leave" as const;
-      if (waits === "no") return yield* drop(d, "not the attempt its queue job waits for");
+      if (waits === "no") return yield* dropped(d, "not the attempt its queue job waits for");
       const next = nextOf(d, named.variant, job.trunk);
       switch (next.kind) {
         case "again":

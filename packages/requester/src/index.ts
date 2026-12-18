@@ -4,4 +4,5 @@ export * from "./contract.ts";
 export * from "./request.ts";
 export * from "./result.ts";
 export * as ReviewRequests from "./review.ts";
+export * from "./reviewTake.ts";
 export * from "./stack.ts";

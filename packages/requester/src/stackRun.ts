@@ -36,11 +36,11 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, type Counted, mayMergeOf, RequestRefused } from "./ask.ts";
+import { askCounted, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
-import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
+import { digestOf, type History, JOB_WAIT_MS, type QueueJob, type RunCounts } from "./queueJob.ts";
 import {
   FIRST,
   fixRequest,
@@ -51,9 +51,10 @@ import {
   partsOf,
   REQUESTER_TAG,
   requesterIdOf,
+  runKeyOf,
   settingsUrlOf,
 } from "./request.ts";
-import { nextOf, noKey } from "./result.ts";
+import { nextOf, noKey, notRun } from "./result.ts";
 import { type LayerAt, layerRebaseRequest, mayMergeAt, nextLayer, restackRef } from "./stack.ts";
 import {
   again,
@@ -150,6 +151,8 @@ export interface StackDeps {
   ) => Effect.Effect<boolean, unknown>;
   readonly job: (named: Named) => Effect.Effect<Option.Option<QueueJob>, unknown>;
   readonly history: History;
+  /** Where each layer's run asked of the runner is counted, and taken back. */
+  readonly runs: RunCounts;
   readonly records: StackRecords;
   /** One step of a queue job's at a time: the adapter's own lock, shared with its steps. */
   readonly lock: JobLock;
@@ -215,15 +218,7 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Makes what the record of queue job `id` owes true, in order; `job` to ask a layer. */
-  /**
-   * `counted`: the job's count, as its start hands it; run right before the runner is asked for
-   * a run, and only then. A step of a delivery has none: the job counted as it began.
-   */
-  const settle = (
-    id: string,
-    job: SandboxJob | undefined,
-    counted?: Counted,
-  ): Effect.Effect<void, unknown> =>
+  const settle = (id: string, job: SandboxJob | undefined): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       /** The refs GitHub would not delete in this step: not asked again until the next. */
       const refused = new Set<string>();
@@ -277,9 +272,16 @@ export const make = (deps: StackDeps) => {
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)
               : layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
-            if (counted !== undefined) yield* counted;
-            // Refused for now, or not yet taken: the step fails, and the next asks again.
-            const refused = yield* ask(runner, request).pipe(
+            // Each layer's run counted as it is asked, as the Rust's `counted` around each of its
+            // sandbox calls: one already asked, asked again, counts nothing more. Refused for
+            // now, or not yet taken: the step fails, and the next asks again.
+            const refused = yield* askCounted(
+              runner,
+              deps.runs,
+              id,
+              job.private ?? false,
+              request,
+            ).pipe(
               Effect.as(null),
               Effect.catchIf(
                 (e) => e instanceof RequestRefused,
@@ -438,7 +440,7 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Begins the run of stack job `job` while the queue has the job open, else cancels it. */
-  const begin = (job: SandboxJob, counted: Counted): Effect.Effect<void, unknown> =>
+  const begin = (job: SandboxJob): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       job.id,
       Effect.gen(function* () {
@@ -466,9 +468,7 @@ export const make = (deps: StackDeps) => {
                 );
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
-        // Counted where the run first asks the runner for a run: never for a result decided at
-        // once, a layer already up to date, nor what fails before the runner is asked.
-        yield* settle(job.id, job, counted);
+        yield* settle(job.id, job);
       }),
     );
 
@@ -500,10 +500,11 @@ export const make = (deps: StackDeps) => {
           const q = Option.getOrUndefined(yield* deps.job(named));
           const events = d.ran?.events ?? [];
           // What it told and spent is kept whatever becomes of the run: the ack ends it.
+          const run = runKeyOf(q?.id ?? id, d.who.requesterId);
           yield* deps.history.record(layer, events, `${d.who.requesterId}:${d.attempt}`);
           if (d.metered !== null)
             yield* deps.history.spent({
-              jobKey: q?.id ?? id,
+              jobKey: run,
               attempt: layerRowAttempt(layer, named.variant, d.attempt),
               pr: layer,
               task: d.request.task === "fix" ? "fix" : "rebase",
@@ -511,6 +512,9 @@ export const make = (deps: StackDeps) => {
               metered: d.metered,
               events,
             });
+          // A layer's run whose agent the provider would not run has its own count taken back,
+          // no other layer's; one that cannot be is left unacked, to come again.
+          if (notRun(d)) yield* deps.runs.takenBack(run, q?.spec.private ?? false, "not run");
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
           if (!spec.stacked) return yield* dropped(d, "its queue job is not a stack's");

@@ -83,6 +83,9 @@ const ended = (d: Delivered): Ended => {
   return { kind: "failed", reason: e.reason };
 };
 
+/** Whether the provider would not run the delivered attempt's agent: its run is taken back. */
+export const notRun = (d: Delivered): boolean => d.ran?.outcome?.type === "unavailable";
+
 /** What a delivered attempt of a rebase means: `rebase_and_publish`'s. */
 const rebase = (d: Delivered, variant: Variant, trunk: string): Next => {
   const e = ended(d);

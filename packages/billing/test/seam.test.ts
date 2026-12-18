@@ -66,6 +66,7 @@ const recording = (down = false) => {
     queued: call("queued", undefined),
     jobStarted: call("jobStarted", undefined),
     jobEnded: call("jobEnded", undefined),
+    jobRefused: call("jobRefused", undefined),
   };
   return { calls, b };
 };
@@ -79,11 +80,13 @@ describe("forQueue", () => {
       yield* loop.queued(false, ["ada"], KEY);
       yield* loop.jobStarted(false, "node/main/1/2/0");
       yield* loop.jobEnded(true, "node/main/1/2/0");
+      yield* loop.jobRefused(false, "node/main/1/2/0");
       expect(calls).toEqual([
         ["gate", 7, "o", true],
         ["queued", 7, false, ["ada"], enqueueKey(KEY)],
         ["jobStarted", 7, false, "node/main/1/2/0"],
         ["jobEnded", 7, true, "node/main/1/2/0"],
+        ["jobRefused", 7, false, "node/main/1/2/0"],
       ]);
     }),
   );

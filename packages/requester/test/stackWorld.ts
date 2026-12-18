@@ -13,6 +13,7 @@ import {
 } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { type Front, type Job, JobRunner, type Runner } from "@mergeloop/sandbox";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -68,6 +69,9 @@ export interface Options {
 
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
 export type UpdateFault = "refused" | "lost" | "limited" | "budget";
+
+/** The plan's store down, as the billing service raises it. */
+class Unavailable extends Data.TaggedError("BillingUnavailable")<{ readonly reason: string }> {}
 
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
@@ -211,11 +215,29 @@ export const world = (o: Options = {}) => {
         }),
       ),
   };
+  const runsCounted: Array<[string, number]> = [];
+  const takenBack: Array<[string, string]> = [];
+  const counts = { down: false };
   const end = ending(endDeps);
   const runDeps: StackDeps = {
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
+    runs: {
+      counted: (run) =>
+        Effect.suspend(() =>
+          counts.down
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(
+                () =>
+                  void runsCounted.push([
+                    run,
+                    runner.calls.filter((c) => c.startsWith("start")).length,
+                  ]),
+              ),
+        ),
+      takenBack: (run, _, why) => Effect.sync(() => void takenBack.push([run, why])),
+    },
     runner: front,
     github: {
       behind: (_, base, head) =>
@@ -333,6 +355,7 @@ export const world = (o: Options = {}) => {
     place: PLACE,
     repo: REPO,
     repoNodeId: runDeps.repoNodeId,
+    runs: runDeps.runs,
     runner: front,
     lock,
     stacks: runDeps.records,
@@ -372,6 +395,12 @@ export const world = (o: Options = {}) => {
       .filter((h) => h.state === "Running:working")
       .map((h) => h.request.requesterId);
   return {
+    /** Each run counted: its key, and how many layers were asked before it. */
+    runsCounted,
+    /** Each run taken back, by its key. */
+    takenBack,
+    /** Whether the plan's store is down: each count fails. */
+    counts,
     runner,
     front,
     invalid,

@@ -15,7 +15,12 @@ import type { JobResult } from "@mergeloop/protocol";
 import { Front, type Job, JobRunner, type Runner, Sender } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import { digestOf } from "../src/adapter.ts";
-import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../src/contract.ts";
+import {
+  type Delivered,
+  type RunnerPort,
+  RunnerUnavailable,
+  type Status,
+} from "../src/contract.ts";
 import { REQUESTER_TAG } from "../src/request.ts";
 
 export interface Held {
@@ -59,6 +64,8 @@ export class FakeRunner {
   }
   /** Starts the runner refuses, for now. */
   refusing: "AtCapacity" | "GitHubUnavailable" | undefined;
+  /** A start's answer lost on its way back: the runner may have taken it, or not. */
+  answersLost = false;
   /**
    * A new request stays in this state: `Accepting`, as a runner that has yet to lease it, its
    * start answered `Refused("Accepting")` until a test says it went through or rolled back.
@@ -73,7 +80,7 @@ export class FakeRunner {
     return {
       start: (input) => {
         const request = input as Job.Request;
-        return Effect.flatMap(digestOf(request), (digest) =>
+        const answered = Effect.flatMap(digestOf(request), (digest) =>
           Effect.sync(() => {
             this.call(`start ${request.requesterId}`);
             if (this.refusing !== undefined)
@@ -102,6 +109,13 @@ export class FakeRunner {
             return { _tag: "Accepted", acceptedAt: 0 } as const;
           }),
         );
+        // Taken, or not, as the runner did: its answer is lost on the way back.
+        return this.answersLost
+          ? Effect.andThen(
+              answered,
+              Effect.fail(new RunnerUnavailable({ reason: "the start's answer was lost" })),
+            )
+          : answered;
       },
       status: Effect.sync((): Status | undefined => {
         const at = this.held.get(k);

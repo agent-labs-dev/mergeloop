@@ -486,6 +486,7 @@ const statusWith = (o: {
             queued: () => Effect.void,
             jobStarted: () => Effect.void,
             jobEnded: () => Effect.void,
+            jobRefused: () => Effect.void,
           }),
         ),
         Layer.succeed(QueueLanes, {
@@ -612,6 +613,7 @@ describe("the read's parts", () => {
               queued: () => Effect.void,
               jobStarted: () => Effect.void,
               jobEnded: () => Effect.void,
+              jobRefused: () => Effect.void,
             }),
           ),
           Layer.succeed(QueueLanes, {

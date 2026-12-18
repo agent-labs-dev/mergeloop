@@ -1,9 +1,9 @@
 // What billing counts of a PR's jobs, on every path a job takes, against the Rust's rule
-// (`counted`): a job counts from the moment the sandbox is asked to run it, on a public repo; it
-// is taken back only when the model provider would not run its agent; a job that failed, timed out
-// or was dropped still counts; the plan unread at either point fails the job, on the PR's clock of
-// failures. The calls the seam receives are fed to a plan that keeps a job by its id, as the
-// deployment's adapter does: a start or an end told twice, or out of order, is told once.
+// (`counted`): a run counts as the sandbox asks for it, on a public repo; it is taken back only
+// when the model provider would not run its agent; a run that failed, timed out or was dropped
+// still counts; the plan unread at a count fails the job, on the PR's clock of failures. The calls
+// the sandbox reports are fed to a plan that keeps a run by its key, as the deployment's adapter
+// does: a count or a take-back told twice, or out of order, is told once.
 import { describe, expect, it } from "@effect/vitest";
 import { BillingUnavailable, Queue } from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { type Env, Run } from "./support/Run.ts";
+import { jobOfRun } from "./support/Scripted.ts";
 
 const MIN = 60_000;
 
@@ -41,7 +42,11 @@ const plan = (run: Run) => {
         ? Effect.fail(unavailable())
         : Effect.sync(() => void (isPrivate || ended.add(id))),
   };
-  return { down, counted: () => [...started].filter((id) => !ended.has(id)).sort() };
+  // Each run's count, by the job it is of.
+  return {
+    down,
+    counted: () => [...new Set([...started].filter((id) => !ended.has(id)).map(jobOfRun))].sort(),
+  };
 };
 
 /** What the Rust's rule counts of the run: each job asked of the sandbox, less those not run. */
@@ -65,16 +70,15 @@ interface Path {
   /** Sets the run up; returns what to check of it besides its count. */
   readonly make: (run: Run, p: ReturnType<typeof plan>) => void;
   readonly minutes: number;
+  /** What it counts, where it differs from the Rust's rule on purpose. */
+  readonly counted?: () => ReadonlyArray<string>;
   readonly holds: (run: Run) => Effect.Effect<void, unknown, Env>;
-  /** Jobs the Rust's count keeps though they were not run: their take-back failed. */
-  readonly kept?: () => ReadonlyArray<string>;
 }
 
 const merged = (run: Run) => Effect.sync(() => expect(run.merged()).toEqual([1]));
 const askedIds = (run: Run) =>
   run.gh.log.filter(([name]) => name === "sandbox.start").map((e) => String(e[2]));
 const asked = (run: Run) => askedIds(run).length;
-const keptWhileDown: Array<string> = [];
 
 const PATHS: ReadonlyArray<Path> = [
   { name: "runsToAResult", make: () => {}, minutes: 20, holds: merged },
@@ -93,12 +97,15 @@ const PATHS: ReadonlyArray<Path> = [
     holds: (run) => Effect.sync(() => expect(asked(run)).toBe(0)),
   },
   {
-    name: "isRefusedByTheSandbox",
+    // Unlike the Rust, which kept the count of a job its executor did not start: a run the
+    // runner refused for now never began, and its count is taken back.
+    name: "isRefusedByTheSandboxForNowDifferingFromTheRustOnPurpose",
     make: (run) => {
       run.rebase.refuse = "transient";
     },
     minutes: 10,
     holds: (run) => Effect.sync(() => expect(asked(run)).toBeGreaterThan(0)),
+    counted: () => [],
   },
   {
     name: "passesItsDeadline",
@@ -140,20 +147,19 @@ const PATHS: ReadonlyArray<Path> = [
       }),
   },
   {
-    name: "findsThePlanDownAtItsEndForAWhile",
-    // Its take-back fails, which fails the job (`job_not_run(..)?`): that job's count stands, and
-    // the next job's, once the plan is back, is taken back.
+    // Unlike the Rust, on purpose: its take-back failing failed the job, whose count then stood.
+    // Here a run is taken back as its result is delivered, and a delivery that cannot take it
+    // back is delivered again: once the plan is back, its count is taken back, and the job ends.
+    name: "findsThePlanDownAtItsEndForAWhileDifferingFromTheRustOnPurpose",
     make: (run, p) => {
       run.rebase.unavailable = "the provider is out of credit";
       p.down.jobEnded = true;
       run.at(2 * MIN, () => {
         p.down.jobEnded = false;
-        keptWhileDown.push(...askedIds(run));
       });
     },
     minutes: 4,
-    holds: (run) => Effect.sync(() => expect(asked(run)).toBeGreaterThan(keptWhileDown.length)),
-    kept: () => keptWhileDown,
+    holds: (run) => Effect.sync(() => expect(asked(run)).toBeGreaterThan(0)),
   },
 ];
 
@@ -179,12 +185,9 @@ describe("what billing counts of a PR's jobs", () => {
                 5_000,
               );
               yield* path.holds(run);
-              const kept = isPrivate ? [] : (path.kept?.() ?? []);
-              const rust = [
-                ...new Set([...(yield* theRustsCount(run, isPrivate)), ...kept]),
-              ].sort();
-              expect(p.counted()).toEqual(rust);
-              keptWhileDown.length = 0;
+              expect(p.counted()).toEqual(
+                path.counted?.() ?? (yield* theRustsCount(run, isPrivate)),
+              );
             }),
             run.layer,
           );

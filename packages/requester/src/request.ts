@@ -65,6 +65,13 @@ export const requesterIdOf = (id: string, variant: Variant, layer?: number): str
   return `q/${parts.pr}/${parts.run}/${parts.job}${of}${suffixOf(variant)}`;
 };
 
+/**
+ * The key a run is counted and recorded under: its queue job's id, then its requester id, which
+ * names its layer and what it is (`~before-fix`, `~merge`). One per run asked of the runner.
+ */
+export const runKeyOf = (queueJobId: string, requesterId: string): string =>
+  `${queueJobId} ${requesterId}`;
+
 /** A number as this requester writes one: no leading zero, at most 15 digits. */
 const N = "(0|[1-9]\\d{0,14})";
 const MADE = new RegExp(`^q/${N}/${N}/${N}(?:/${N})?((?:~before-fix)?(?:~merge)?)$`);

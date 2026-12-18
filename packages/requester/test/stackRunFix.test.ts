@@ -45,7 +45,7 @@ const recheckOf = (index: number): SandboxJob => ({
 /** The run of `job` begun, the queue's job open. */
 const begin = (w: World, job: SandboxJob) => {
   w.jobs.set(ID, { spec: job, open: true });
-  return w.run.begin(job, Effect.void);
+  return w.run.begin(job);
 };
 const told = (w: World) => w.finished.map(([, r]) => (r.kind === "event" ? r.event : r));
 const branches = (w: World) => [1, 2, 3].map((n) => w.refs.get(`refs/heads/pr-${n}`));
@@ -472,7 +472,7 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
       const w = world();
       w.jobs.set(ID, { spec: recheckOf(2), open: true });
       w.killWhen((what) => what === "create commit");
-      yield* Effect.exit(w.run.begin(recheckOf(2), Effect.void));
+      yield* Effect.exit(w.run.begin(recheckOf(2)));
       expect(w.restacks()).toEqual([]);
       yield* w.run.sweep(ID);
       expect(w.log.filter((l) => l === "create commit")).toHaveLength(2);
@@ -482,22 +482,18 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
   );
 });
 
-describe("a stack's fix and re-check and the job's fair-use count", () => {
-  /** The run of `job` begun, each count taken told with how many layers were asked before it. */
+describe("a stack's fix and re-check and the fair-use count of their runs", () => {
+  /** The run of `job` begun: how many layers were asked before each run counted. */
   const counting = (w: World, job: SandboxJob) => {
-    const counted: Array<number> = [];
     w.jobs.set(ID, { spec: job, open: true });
     return Effect.as(
-      w.run.begin(
-        job,
-        Effect.sync(() => void counted.push(w.starts().length)),
-      ),
-      counted,
-    );
+      w.run.begin(job),
+      Effect.sync(() => w.runsCounted.map(([, before]) => before)),
+    ).pipe(Effect.flatten);
   };
 
   it.effect(
-    "a fix, a rebase before it and a lower layer's re-check are counted once, before any layer is asked",
+    "a fix, a rebase before it and a lower layer's re-check count their first run just before it is asked",
     () =>
       Effect.gen(function* () {
         for (const [w, job] of [
@@ -514,16 +510,10 @@ describe("a stack's fix and re-check and the job's fair-use count", () => {
   it.effect("a lower layer's re-check whose head's tree cannot be read is never counted", () =>
     Effect.gen(function* () {
       const w = world({ treeless: true });
-      const counted: Array<number> = [];
       w.jobs.set(ID, { spec: recheckOf(1), open: true });
-      const exit = yield* Effect.exit(
-        w.run.begin(
-          recheckOf(1),
-          Effect.sync(() => void counted.push(w.starts().length)),
-        ),
-      );
+      const exit = yield* Effect.exit(w.run.begin(recheckOf(1)));
       expect(Exit.isFailure(exit)).toBe(true);
-      expect([counted, w.starts()]).toEqual([[], []]);
+      expect([w.runsCounted, w.starts()]).toEqual([[], []]);
     }),
   );
 

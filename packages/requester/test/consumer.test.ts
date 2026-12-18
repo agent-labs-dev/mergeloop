@@ -55,6 +55,7 @@ const adapterOf = (runner: RunnerPort) => {
     place: HERE,
     repo: Option.getOrThrow(RepoName.parse("o/r")),
     repoNodeId: Effect.succeed("R"),
+    runs: { counted: () => Effect.void, takenBack: () => Effect.void },
     lock: memoryJobLock(),
     runner,
     github: {

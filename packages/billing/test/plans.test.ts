@@ -99,6 +99,27 @@ describe("the gate over the store", () => {
 });
 
 describe("differs from the Rust on purpose", () => {
+  it.effect(
+    "a run its runner refused to start is taken back, unverified, and never more than was counted (the Rust kept the count of a job its executor did not start)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const q = yield* QueueBilling;
+        yield* q.jobStarted(1, false, "kept");
+        yield* q.jobStarted(1, false, "refused");
+        // The proxy has no record of it: the refusal alone takes it back.
+        yield* q.jobRefused(1, false, "refused");
+        expect(yield* jobsCounted(1)).toBe(1);
+        // Taken back twice, or a key never counted: nothing more.
+        yield* q.jobRefused(1, false, "refused");
+        yield* q.jobRefused(1, false, "never counted");
+        expect(yield* jobsCounted(1)).toBe(1);
+        // A private repo's runs count nothing, and take nothing back.
+        yield* q.jobRefused(1, true, "kept");
+        expect(yield* jobsCounted(1)).toBe(1);
+      }).pipe(Effect.provide(Hosted(new Set()))),
+  );
+
   it.effect("a replayed start counts once (the Rust counted each call)", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);

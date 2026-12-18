@@ -26,7 +26,28 @@ export interface Completion {
   readonly id: string;
   readonly at: number;
   readonly result: JobResult;
+  /** Whether its repo is private: what its run's count is taken back by. */
+  readonly private?: boolean;
 }
+
+/**
+ * Where a sandbox reports its runs, as the requester's `RunCounts`: each run asked, counted; a run
+ * the provider would not run, its count taken back.
+ */
+export interface RunCounts {
+  readonly counted: (run: string, isPrivate: boolean) => Effect.Effect<void, BillingUnavailable>;
+  readonly takenBack: (
+    run: string,
+    isPrivate: boolean,
+    why: "not run" | "refused",
+  ) => Effect.Effect<void, BillingUnavailable>;
+}
+
+/** The key the script's one run of job `id` is counted under: the job's id, then the run's name. */
+export const scriptRun = (id: string): string => `${id} the script's run`;
+
+/** The job a run's key is of: the part before its run's name. */
+export const jobOfRun = (run: string): string => run.split(" ")[0] ?? run;
 
 const event = (e: Job.Event): JobResult => ({ kind: "event", event: e });
 
@@ -86,9 +107,13 @@ export class Scripted {
     this.rebases += 1;
   }
 
+  /** Where its runs are reported: none, unless a test's billing is. */
+  runs: RunCounts = { counted: () => Effect.void, takenBack: () => Effect.void };
+
+  /** `counts`: whether it reports its run; not as the requester's runner, whose ask counted it. */
   start(
     job: SandboxJob,
-    counted: Effect.Effect<void, BillingUnavailable> = Effect.void,
+    { counts = true }: { readonly counts?: boolean } = {},
   ): Effect.Effect<
     JobResult | undefined,
     SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
@@ -103,9 +128,16 @@ export class Scripted {
       // As the adapter: counted as a run is first asked of the runner, never for a re-check
       // that is only its commit (one PR's, or a stack's top layer's); a start asked again
       // attaches to the run asked, and counts nothing more.
-      if (!commitOnly(job) && asked === 1) yield* counted;
+      const counted = counts && !commitOnly(job) && asked === 1;
+      if (counted) yield* self.runs.counted(scriptRun(job.id), job.private ?? false);
       if (self.refuse === "transient") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
+        // As the adapter: a start refused for now never began, and its count is taken back; one
+        // that cannot be is left standing.
+        if (counted)
+          yield* Effect.ignore(
+            self.runs.takenBack(scriptRun(job.id), job.private ?? false, "refused"),
+          );
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
@@ -120,7 +152,12 @@ export class Scripted {
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
       if (self.atOnce) return scripted.result;
       const after = Duration.toMillis(scripted.after ?? self.delay);
-      self.completions.push({ id: job.id, at: now + after, result: scripted.result });
+      self.completions.push({
+        id: job.id,
+        at: now + after,
+        result: scripted.result,
+        private: job.private ?? false,
+      });
       return undefined;
     });
   }

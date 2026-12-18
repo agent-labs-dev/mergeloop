@@ -36,8 +36,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
+import { scriptRun } from "../../../queue/test/support/Scripted.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
-import type { Counted } from "../../src/ask.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
 import { memoryJobLock } from "../../src/jobLock.ts";
@@ -406,7 +406,8 @@ const through = (run: Run) => {
       const scripted: SandboxJob = named.variant.beforeFix
         ? { ...job, id: scriptId, task: "rebase", conflicts: "resolve" }
         : { ...job, id: scriptId };
-      const answered = yield* Effect.orDie(run.rebase.start(scripted));
+      // The runner's run of the request, which the adapter counted as it asked it.
+      const answered = yield* Effect.orDie(run.rebase.start(scripted, { counts: false }));
       // A script that answers at once: the runner delivers it at once.
       if (answered !== undefined)
         run.rebase.completions.push({ id: scriptId, at: now, result: answered });
@@ -533,6 +534,14 @@ const through = (run: Run) => {
     repoNodeId: Effect.sync(() => s.repoNodeId),
     lock: memoryJobLock(),
     stacks: memoryStackRecords(),
+    // Each run reported to the test's billing, as the server binds the requester's.
+    runs: {
+      counted: (key, isPrivate) =>
+        Effect.suspend(() => run.billing?.jobStarted(isPrivate, key) ?? Effect.void),
+      // The test's billing takes back what it is told: why is the server's binding's to tell.
+      takenBack: (key, isPrivate) =>
+        Effect.suspend(() => run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
+    },
     runner,
     github: {
       ...gh,
@@ -651,9 +660,12 @@ const through = (run: Run) => {
       };
       // The runner's message, through the requester's consumer, as the platform would hand it.
       results.set(`${k}#${delivered.attempt}`, delivered);
+      // A hand-over that fails is not acked: the runner tells it again, as one left for later.
       const taken = yield* dispatch([
         consumer({ runner, delivered: adapter.delivered, started: adapter.started }),
-      ])(Sender.encode({ who: delivered.who, attempt: delivered.attempt }));
+      ])(Sender.encode({ who: delivered.who, attempt: delivered.attempt })).pipe(
+        Effect.catch(() => Effect.succeed("left" as const)),
+      );
       if (taken === "left") {
         const now = yield* Clock.currentTimeMillis;
         return owe(k, now + Runner.TICK_MS * 2 ** Math.min(tries, 8), ending, ran, tries + 1);
@@ -674,7 +686,7 @@ const through = (run: Run) => {
       queue = q;
     },
     sandbox: {
-      start: (job: SandboxJob, counted: Counted) => {
+      start: (job: SandboxJob) => {
         if (scripted(job)) {
           // A stack's fix or re-check of the queue's own script, with no fork's PR, is never the
           // script's: it is the adapter's to run.
@@ -687,7 +699,7 @@ const through = (run: Run) => {
           )
             throw new Error(`a stack's ${job.task} sent to the script: ${job.id}`);
           bypassed.add(job.id);
-          return run.rebase.start(job, counted);
+          return run.rebase.start(job);
         }
         if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
         // A stack's layers the run rebases: all of a rebase's, those above a fix's or re-check's.
@@ -695,7 +707,7 @@ const through = (run: Run) => {
           for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
             stackHeads.add(l.headRefOid);
         // The script logs each start; a job the adapter answers itself is one too.
-        return Effect.map(adapter.sandbox.start(job, counted), (answered) => {
+        return Effect.map(adapter.sandbox.start(job), (answered) => {
           if (answered !== undefined) {
             run.gh.log.push(["sandbox.start", job.number, job.id]);
             const j = jobs.get(job.id);
@@ -755,6 +767,16 @@ export const scriptedJobs: Jobs = {
         const k = t.asked.get(c.id);
         const request = k === undefined ? undefined : t.held.get(k)?.request;
         if (t.bypassed.has(c.id) || k === undefined || request === undefined) {
+          // The script's own job: its run taken back as the queue's own script takes it back.
+          if (c.result.kind === "error" && c.result.agentUnavailable !== null) {
+            const back = yield* Effect.result(
+              run.rebase.runs.takenBack(scriptRun(c.id), c.private ?? false, "not run"),
+            );
+            if (back._tag === "Failure") {
+              run.rebase.completions = [...run.rebase.completions, { ...c, at: now + 60_000 }];
+              continue;
+            }
+          }
           yield* run.entry(queue.jobFinished(c.id, c.result));
           continue;
         }

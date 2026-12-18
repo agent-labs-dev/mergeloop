@@ -158,23 +158,18 @@ export class Billing extends Context.Service<
       key: QueuedKey,
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
-     * A sandbox job is starting, by its id (`<repo node id>/<trunk>/<pr>/<run>/<n>`, fixed as its
-     * run starts: one job in the whole deployment). Told by the sandbox just before it asks the
-     * runner for the job's run (`Sandbox.start`'s `counted`), as the Rust's `counted` counts a job
-     * just before its executor runs it: a job the queue ends before then, or one the sandbox
-     * answers without a run (a re-check's commit alone, a fix with no key, a head that moved), is
-     * never told. Told again with the same id when a replay or a failure repeats the start, never
-     * for another job. `BillingUnavailable` fails the job, as the Rust's `counted` does.
+     * A run asked of the sandbox's runner, by its key (its job's id and the run's own name): the
+     * Rust's `counted`, once per run, however often the same run is asked. The loop never tells
+     * it: the sandbox does, where it asks for the run (the requester's `RunCounts`, bound here).
      */
     readonly jobStarted: (
       isPrivate: boolean,
       jobId: string,
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
-     * A sandbox job did no work, by its id: its result says the model provider would not run its
-     * agent, and its count is taken back, as the Rust's `counted` takes it back (`job_not_run`).
-     * No other end is told: a job that failed, timed out or was dropped still counts. Told again
-     * with the same id when the step repeats. `BillingUnavailable` fails the job, as the Rust's.
+     * A run did no work, by its key: its agent the model provider would not run, as the proxy's
+     * record of it says. Its own count is taken back, as the Rust's `job_not_run`, no other run's.
+     * Told by the sandbox as the run's result is delivered, never by the loop.
      */
     readonly jobEnded: (
       isPrivate: boolean,

@@ -9,7 +9,10 @@ import type * as Effect from "effect/Effect";
 
 /** What an attempt spent, as the requester writes it to history: once per attempt. */
 export interface Spent {
-  /** Its queue job's id, as billing counts the job, whichever of its requests ran. */
+  /**
+   * Its run's key (`runKeyOf`), as billing counts the run: what billing reads its record by, to
+   * know whether the provider ran the run's agent.
+   */
   readonly jobKey: string;
   /** The queue job's own numbering of its requests' attempts (`rowAttempt`). */
   readonly attempt: number;
@@ -29,6 +32,29 @@ export interface History {
     key: string,
   ) => Effect.Effect<void, unknown>;
   readonly spent: (spent: Spent) => Effect.Effect<void, unknown>;
+}
+
+/**
+ * Fair use, as the requester asks runs of its runner: the Rust's `counted`, per run. The queue
+ * decides who may run; this only reports the runs asked. Bound by the server to the billing service
+ * the queue's `Billing` reads.
+ */
+export interface RunCounts {
+  /**
+   * A run is to be asked of the runner, by its key: counted once, however often the same run is
+   * asked. Told just before the ask; one that fails asks nothing.
+   */
+  readonly counted: (run: string, isPrivate: boolean) => Effect.Effect<void, unknown>;
+  /**
+   * The run's own count taken back, no other's: `not run`, its agent the provider would not run,
+   * as the proxy's record of it must show; `refused`, its start the runner refused for now, by the
+   * runner's own answer to the ask just made, never a job's word or a delivery's.
+   */
+  readonly takenBack: (
+    run: string,
+    isPrivate: boolean,
+    why: "not run" | "refused",
+  ) => Effect.Effect<void, unknown>;
 }
 
 /** A queue job, as the queue holds it. */

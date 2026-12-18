@@ -18,7 +18,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
   it.effect("a_rebase_that_runs_out_of_time_merges_the_trunk_in_instead", () =>
     Effect.gen(function* () {
       const w = world({ merges: [C1] });
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       expect(w.runner.request(rid(1))).toMatchObject({ update: "either" });
       expect(yield* w.deliver(1, TIMED_OUT)).toBe("acked");
       // The same layer, onto the same commits, as a merge of its base, under its own name.
@@ -47,7 +47,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack(), Effect.void);
+        yield* w.run.begin(stack());
         yield* w.deliver(1, TIMED_OUT);
         yield* w.take(w.runner.delivery(asMerge(1), TIMED_OUT, null, null));
         expect(w.starts()).toEqual([`start ${rid(1)}`, `start ${asMerge(1)}`]);
@@ -61,7 +61,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
   it.effect("a layer that may not merge, over a replayed one, is not asked again as a merge", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       yield* w.deliver(1, out(C1));
       expect(w.runner.request(rid(2))).toMatchObject({ update: "rebase" });
       yield* w.deliver(2, TIMED_OUT);
@@ -81,7 +81,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
         const job = { ...stack(), settings: settings({ provider: "openai", model: "gpt-x" }) };
         w.jobs.set(ID, { spec: job, open: true });
         w.onPlan(true);
-        yield* w.run.begin(job, Effect.void);
+        yield* w.run.begin(job);
         // The credential changes after the layer was asked: the retry asks as the layer was.
         w.onPlan(false);
         expect(yield* w.deliver(2, TIMED_OUT)).toBe("acked");
@@ -97,7 +97,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
   it.effect("a timed-out delivery told twice asks the merge once", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       const d = w.runner.delivery(rid(1), TIMED_OUT, null, null);
       yield* w.take(d);
       // Not the attempt the run awaits now: acked, nothing asked again.
@@ -122,7 +122,7 @@ describe("the time the queue gives a stack's run", () => {
       const w = world();
       w.runner.startsIn = "Accepting";
       for (let poll = 0; poll < 5; poll++) {
-        const exit = yield* Effect.exit(w.run.begin(stack(), Effect.void));
+        const exit = yield* Effect.exit(w.run.begin(stack()));
         expect(exit._tag).toBe("Failure");
       }
       expect([extensions(w), w.records.get(ID)?.inFlight?.asked]).toEqual([0, false]);
@@ -134,7 +134,7 @@ describe("the time the queue gives a stack's run", () => {
   it.effect("is not asked for a later layer whose ask keeps failing", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       expect(extensions(w)).toBe(1);
       w.runner.refusing = "AtCapacity";
       yield* Effect.exit(w.deliver(1, out(C1)));
@@ -146,7 +146,7 @@ describe("the time the queue gives a stack's run", () => {
   it.effect("a layer's request the runner refuses for good ends the run, not asked for ever", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       w.invalid.add(rid(2));
       yield* w.deliver(1, out(C1));
       expect(w.finished).toEqual([
@@ -166,7 +166,7 @@ describe("the time the queue gives a stack's run", () => {
   it.effect("is the runner's allowance from each layer's asking, a merge's retry too", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       yield* w.deliver(1, TIMED_OUT);
       yield* w.take(w.runner.delivery(asMerge(1), out(C1), null, null));
       yield* w.deliver(2, out(C2));
@@ -188,7 +188,7 @@ describe("the time the queue gives a stack's run", () => {
   it.effect("is not asked for a layer kept with no job", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       expect(w.log.filter((l) => l.startsWith("extended"))).toEqual([
         `extended ${ID} ${JOB_WAIT_MS}`,
       ]);

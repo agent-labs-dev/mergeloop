@@ -143,7 +143,14 @@ export const REVIEW_SHAPE: Shape = {
           suggestion: ANY,
           evidence: {
             _tag: "Struct",
-            fields: { command: ANY, files: ANY, patch: ANY, output: ANY, failed: ANY },
+            fields: {
+              command: ANY,
+              files: ANY,
+              patch: ANY,
+              output: ANY,
+              failed: ANY,
+              truncated: ANY,
+            },
           },
           needs_human: ANY,
           verified: {

@@ -1,10 +1,14 @@
 // The runner's done check and the delivery's reading of what was handed back, by the job program's
 // own check over the run's stored parts: each file whole, in its parts' order; what the check
-// accepts or refuses, told as the result; a part not stored decides nothing; and the object's own
-// check taken only where its ports give none.
+// accepts or refuses, told as the result; a part that cannot be read decides nothing; the object's
+// own check taken whole where its ports give none; and the check bundled for a Worker imports
+// nothing, Node's modules least of all.
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { rolldown } from "rolldown";
 import * as CP from "../src/checkPorts.ts";
 import * as JO from "../src/JobRunnerObject.ts";
 import type * as J from "../src/job.ts";
@@ -18,34 +22,37 @@ const REVIEW = JSON.stringify({ summary: "Nothing holds it.", findings: [] });
 const bytes = (text: string) => new TextEncoder().encode(text);
 
 /** A job of `task` at done, its JobBox the attempt's run 2. */
-const jobOf = (task: J.Task): R.Job =>
+const jobOf = (task: J.Task, attempt = 1): R.Job =>
   ({
     request: requestOf(task),
-    attempt: 1,
+    attempt,
     phase: { _tag: "Running", run: 2 },
   }) as unknown as R.Job;
 
-/** Parts listed for run 2, each a name, its seq and its text; the transaction recorded. A bundle is
- * listed but its row never stored, so a check that reads it dies. */
-const stored = (parts: ReadonlyArray<readonly [M.OutputFile, number, string]>) => {
+/**
+ * Parts listed for run 2 of `attempt`, each a name, its seq and its text; the transaction
+ * recorded. A bundle is listed but its row never stored, so a check that reads it dies.
+ */
+const stored = (parts: ReadonlyArray<readonly [M.OutputFile, number, string]>, attempt = 1) => {
   const rows = new Map<string, Uint8Array>();
   for (const [name, seq, text] of parts)
     if (name !== "result.bundle")
-      rows.set(Mailbox.partKey({ attempt: 1, run: 2, name, seq }), bytes(text));
+      rows.set(Mailbox.partKey({ attempt, run: 2, name, seq }), bytes(text));
   let transactions = 0;
+  const read = (key: Mailbox.PartKey) => Effect.succeed(rows.get(Mailbox.partKey(key)));
   const ports = CP.make({
     transaction: (e) =>
       Effect.suspend(() => {
         transactions++;
         return e;
       }),
-    read: (key) => Effect.succeed(rows.get(Mailbox.partKey(key))),
+    read,
   });
   const list = parts.map(
     ([name, seq, text]) =>
       ({ name, seq, length: bytes(text).length, sha256: `${name}-${seq}` }) as M.Part,
   );
-  return { ports, list, transactions: () => transactions };
+  return { ports, list, read, transactions: () => transactions };
 };
 
 describe("the runner's done check", () => {
@@ -64,6 +71,14 @@ describe("the runner's done check", () => {
           output: "result.json-0,review.json-1,review.json-2",
         });
         expect(s.transactions()).toBe(1);
+        // A later attempt's parts are its own.
+        const second = stored([["result.json", 0, DONE]], 2);
+        expect(
+          yield* second.ports.check(jobOf("rebase", 2), [
+            ...second.list,
+            { name: "result.bundle", seq: 1, length: 1, sha256: "b" } as M.Part,
+          ]),
+        ).toMatchObject({ _tag: "Output" });
       }),
   );
 
@@ -124,6 +139,36 @@ describe("the runner's done check", () => {
     }),
   );
 
+  it.effect("decides nothing on a part list the mailbox never stores: a seq twice, or none", () =>
+    Effect.gen(function* () {
+      const s = stored([["result.json", 0, DONE]]);
+      for (const [seq, why] of [
+        [0, "has the seq of another part"],
+        [-1, "has no seq of a part"],
+        [0.5, "has no seq of a part"],
+      ] as const) {
+        const list = [...s.list, { name: "review.json", seq, length: 1, sha256: "x" } as M.Part];
+        const exit = yield* Effect.exit(s.ports.check(jobOf("review"), list));
+        expect(String(exit), `${seq}`).toContain(why);
+      }
+    }),
+  );
+
+  it.effect("keeps every name a file of its own: one named for a prototype is refused", () =>
+    Effect.gen(function* () {
+      const s = stored([
+        ["result.json", 0, DONE],
+        ["result.bundle", 1, "not read"],
+        ["__proto__" as M.OutputFile, 2, "{}"],
+      ]);
+      expect(yield* s.ports.check(jobOf("rebase"), s.list)).toEqual({
+        _tag: "Failure",
+        failure: "Invalid",
+        reason: "__proto__ is not a rebase's",
+      });
+    }),
+  );
+
   it("holds each task to its own files: a fix to a bundle, an answer to its answer", () => {
     expect(
       ["rebase", "fix", "review", "answer"].map((t) => CP.taskOf(requestOf(t as J.Task)).type),
@@ -140,21 +185,73 @@ describe("the delivery's reading of what was handed back", () => {
       review: JSON.parse(REVIEW),
     });
     expect(ports.handed(jobOf("rebase"), files)).toBeNull();
+    expect(
+      ports.handed(jobOf("answer"), { "result.json": bytes(DONE), "answer.md": bytes("Yes.") }),
+    ).toEqual({ result: JSON.parse(DONE), answer: "Yes." });
+    // An outcome other than done hands back its result alone.
+    const failed = { outcome: { type: "failed", reason: "it broke" }, events: [] };
+    expect(ports.handed(jobOf("review"), { "result.json": bytes(JSON.stringify(failed)) })).toEqual(
+      { result: failed },
+    );
   });
 });
 
 describe("the object's ports", () => {
-  it("take its own check over its rows only where they give none", () => {
-    const h = harness();
-    const rows = {
-      storage: h.storage,
-      parts: { read: () => Effect.succeed(undefined) },
-    };
-    const { check: _c, handed: _h, parts: _p, ...given } = h.ports;
-    const own = JO.withOwnCheck(given, rows);
-    expect(own.check).not.toBe(h.ports.check);
-    expect(own.handed(jobOf("rebase"), {})).toBeNull();
-    const kept = JO.withOwnCheck({ ...given, check: h.ports.check, handed: h.ports.handed }, rows);
-    expect([kept.check, kept.handed]).toEqual([h.ports.check, h.ports.handed]);
+  it.effect("take its own check over its rows, whole, only where they give none", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const s = stored([
+        ["result.json", 0, DONE],
+        ["review.json", 1, REVIEW],
+      ]);
+      const rows = { storage: h.storage, parts: { read: s.read } };
+      const { check: _c, handed: _h, parts: _p, ...given } = h.ports;
+      const own = JO.withOwnCheck(given, rows);
+      expect(yield* own.check(jobOf("review"), s.list)).toEqual({
+        _tag: "Output",
+        output: "result.json-0,review.json-1",
+      });
+      const files = { "result.json": bytes(DONE), "review.json": bytes(REVIEW) };
+      expect(own.handed(jobOf("review"), files)).toEqual({
+        result: JSON.parse(DONE),
+        review: JSON.parse(REVIEW),
+      });
+      const kept = JO.withOwnCheck(
+        { ...given, check: h.ports.check, handed: h.ports.handed },
+        rows,
+      );
+      expect([kept.check, kept.handed]).toEqual([h.ports.check, h.ports.handed]);
+      // @ts-expect-error: one half of the check given beside the other's own.
+      JO.withOwnCheck({ ...given, check: h.ports.check }, rows);
+      // @ts-expect-error: the other half alone.
+      JO.withOwnCheck({ ...given, handed: h.ports.handed }, rows);
+    }),
+  );
+});
+
+/** What the bundle of `entry` for a neutral platform imports, statically and dynamically. */
+const importsOf = async (entry: string) => {
+  const build = await rolldown({
+    input: entry,
+    platform: "neutral",
+    logLevel: "silent",
+    onwarn: (w) => {
+      throw new Error(`${w.code}: ${w.message}`);
+    },
   });
+  const { output } = await build.generate({ format: "esm", codeSplitting: false });
+  await build.close();
+  return output.flatMap((c) => (c.type === "chunk" ? [...c.imports, ...c.dynamicImports] : []));
+};
+
+describe("the check, as a Worker bundles it", () => {
+  it("imports nothing: neither the ports nor the job program's check", async () => {
+    const require = createRequire(import.meta.url);
+    for (const entry of [
+      fileURLToPath(new URL("../src/checkPorts.ts", import.meta.url)),
+      require.resolve("@mergeloop/job/handed"),
+    ]) {
+      expect(await importsOf(entry), entry).toEqual([]);
+    }
+  }, 60_000);
 });

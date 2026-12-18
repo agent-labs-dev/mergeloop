@@ -388,6 +388,24 @@ describe("a key twice", () => {
       ),
     ).toMatch(/^review\.json has a field twice/);
   });
+
+  // The Rust's evidence has no `truncated` and ignores it twice; the review as it is stored reads
+  // it, so twice is refused here, as every other field of it is.
+  it("is refused in a finding's evidence, what was cut included", () => {
+    const evidence = { command: "c", output: "o", failed: true, truncated: ["output"] };
+    const once = JSON.stringify({ summary: "s", findings: [finding({ evidence })] });
+    const twice = once.replace(
+      '"truncated":["output"]',
+      '"truncated":["patch"],"truncated":["output"]',
+    );
+    expect(twice).not.toBe(once);
+    expect(Handed.check(REVIEW, { "result.json": result(), "review.json": bytes(once) })._tag).toBe(
+      "Accepted",
+    );
+    expect(
+      reason(Handed.check(REVIEW, { "result.json": result(), "review.json": bytes(twice) })),
+    ).toMatch(/^review\.json has a field twice/);
+  });
 });
 
 describe("what the review found more", () => {

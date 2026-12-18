@@ -9,8 +9,9 @@ import {
   GitHubRateLimited,
 } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
-import { BillingUnavailable, type JobResult, type SandboxJob } from "@mergeloop/queue";
+import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Job, Runner } from "@mergeloop/sandbox";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -74,6 +75,12 @@ const EARLIER = "8".repeat(40);
 
 /** What a commit on the branch is made of, past a re-check's own: its parents, tree, message. */
 type Made = { parents?: Array<string>; tree?: string; message?: string };
+
+/**
+ * The plan's store down, as the billing service raises it: another class than the queue's, under
+ * the same tag.
+ */
+class Unavailable extends Data.TaggedError("BillingUnavailable")<{ readonly reason: string }> {}
 
 /** The adapter over a fake runner, and what it did. */
 const world = (
@@ -237,7 +244,7 @@ const world = (
   const count = (job: SandboxJob) =>
     Effect.suspend(() =>
       o.countFails === true
-        ? Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }))
+        ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }) as never)
         : Effect.sync(() => void counted.push([job.id, runner.calls.length])),
     );
   return {

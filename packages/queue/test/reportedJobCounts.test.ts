@@ -125,6 +125,7 @@ it.effect("billingUnavailableAtAJobsTakeBackFailsItOnThePrsClockOfFailures", () 
         2_000,
       );
       const [at, said] = (yield* ejection) ?? [Number.NaN, ""];
+      expect(at).toBeGreaterThanOrEqual(Duration.toMillis(Loop.JOB_ERRORS_FOR));
       expect(at).toBeLessThan(Duration.toMillis((yield* QueueConfig).jobTimeout));
       expect(said).toContain("the plan could not be read");
     }),

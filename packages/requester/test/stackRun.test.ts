@@ -196,4 +196,8 @@ describe("a stack's run and the job's fair-use count", () => {
       expect([counted, w.starts()]).toEqual([[], []]);
     }),
   );
+
+  // Not yet: the count runs only in the start's own step, so a run the sweep settles first goes
+  // on without it.
+  it.todo("a run the sweep picks up before its start counted asks its first layer uncounted");
 });

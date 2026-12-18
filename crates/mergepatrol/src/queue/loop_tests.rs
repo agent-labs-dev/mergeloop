@@ -4444,6 +4444,21 @@ async fn a_pr_queued_again_gets_a_new_window_for_errors() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pr_queued_again_by_hand_after_an_ejection_loses_the_stale_failed_label() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_pr(1);
+        s.prs.get_mut(&1).unwrap().labels.push(FAILED.into());
+    }));
+    run.tick().await;
+    assert_eq!(run.merged(), [1]);
+    assert!(
+        !run.labels(1).contains(&FAILED.to_owned()),
+        "{:?}",
+        run.labels(1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pr_whose_job_keeps_failing_is_ejected() {
     let run = Run::new(Fake::new(|s| {
         s.add_pr(1);

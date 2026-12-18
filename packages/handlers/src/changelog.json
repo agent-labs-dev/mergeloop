@@ -1,5 +1,11 @@
 [
   {
+    "slug": "requeue-clears-failure-labels-and-retries-transient-failures",
+    "title": "Requeued PRs start clean, and brief sandbox and fetch failures retry",
+    "date": "2026-12-18",
+    "kind": "fixed"
+  },
+  {
     "slug": "repo-changes-follow-github-access",
     "title": "Changing a repo's setup follows your access on GitHub",
     "date": "2026-12-09",

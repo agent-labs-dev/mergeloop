@@ -6,6 +6,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { BillingUnavailable } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
@@ -31,9 +32,12 @@ const plan = (run: Run, down: () => boolean) => {
   return counted;
 };
 
-const jobIds = (run: Run) => [
-  ...new Set(run.gh.log.filter(([name]) => name === "sandbox.start").map((e) => String(e[2]))),
-];
+/** Every sandbox job the queue recorded, in the order it asked for them. */
+const jobIds = Effect.map(
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql<{ id: string }>`SELECT id FROM jobs`),
+  (rows) =>
+    rows.map((r) => r.id).sort((a, b) => Number(a.split("/").at(-1)) - Number(b.split("/").at(-1))),
+);
 
 describe("a fix in the lane and the workspace's fair use", () => {
   it.effect("a re-check of one PR is not counted: its rebase and its fix are", () => {
@@ -45,7 +49,7 @@ describe("a fix in the lane and the workspace's fair use", () => {
       Effect.gen(function* () {
         yield* run.tick();
         expect((yield* run.kinds(1)).at(-1)).toBe("merged");
-        const [rebase, fix, recheck, ...rest] = jobIds(run);
+        const [rebase, fix, recheck, ...rest] = yield* jobIds;
         expect(rest).toEqual([]);
         expect(recheck).toBeDefined();
         expect([...counted].sort()).toEqual([rebase, fix].sort());
@@ -91,7 +95,7 @@ describe("a fix in the lane and the workspace's fair use", () => {
         yield* run.tick();
         expect(run.rebase.fixes).toHaveLength(1);
         expect(run.merged()).toEqual([1, 2]);
-        const ids = jobIds(run);
+        const ids = yield* jobIds;
         expect(ids).toHaveLength(3);
         expect([...counted].sort()).toEqual(ids.slice(0, 2).sort());
       }),

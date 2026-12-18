@@ -229,6 +229,7 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
             JR.Did(),
           ),
         // The job's real spec, the test's fields over it, and the stub's own commands beside it.
+        handed: () => Effect.succeed(null),
         specOf: (record, token) => {
           const spec = JSON.parse(Spec.jobSpecOf(record, token)) as Record<string, unknown>;
           return JSON.stringify({ ...spec, ...current.spec, run: current.run });

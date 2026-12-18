@@ -1,6 +1,7 @@
 // A rebase the preparing Publisher found clean, as the runner takes its report: the branch moved
-// from the PR's head to the head it created, or not at all when that is the PR's own head; a PR head moved meanwhile refusing the move; a
-// creation it rejected, or one GitHub refused part-way (no report), ending the job with no move.
+// from the PR's head to the head it created, or not at all when that is the PR's own head, or for
+// a stack layer, which only creates; a PR head moved meanwhile refusing the move; a creation it
+// rejected, or one GitHub refused part-way (no report), ending the job with no move.
 // And its window to create objects, route by route: none before its fetched, none after its report.
 import { describe, expect, it } from "@effect/vitest";
 import { Gate } from "@mergeloop/gate";
@@ -9,13 +10,13 @@ import { TestClock } from "effect/testing";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
-import { harness, PR, requestOf } from "../src/testing.ts";
+import { harness, PR, RESTACK, requestOf } from "../src/testing.ts";
 
 const caller = { attempt: 1, run: 1 };
 const CREATED = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 
 /** A rebase's preparing Publisher, fetched; GitHub's branch as `branch` reads it. */
-const fetched = (branch: () => string = () => PR.headSha) =>
+const fetched = (branch: () => string = () => PR.headSha, request = requestOf("rebase")) =>
   Effect.gen(function* () {
     const h = harness();
     const updates: Array<string> = [];
@@ -32,7 +33,7 @@ const fetched = (branch: () => string = () => PR.headSha) =>
         branchSha: () => Effect.sync(() => JR.Did(branch())),
       },
     });
-    yield* runner.start(requestOf("rebase"));
+    yield* runner.start(request);
     yield* runner.settled;
     yield* runner.publisherFetched(1, 1);
     yield* runner.settled;
@@ -51,6 +52,25 @@ describe("a clean rebase's report", () => {
       expect(updates).toEqual([`refs/heads/feat ${PR.headSha}->${CREATED}`]);
       expect(result(h.s.job)).toEqual({ _tag: "Output", output: CREATED });
     }),
+  );
+
+  it.effect(
+    "of a stack layer ends with the commit it created, moving nothing: its stack moves together",
+    () =>
+      Effect.gen(function* () {
+        const layer = requestOf("rebase", {
+          publishMode: "createOnly",
+          base: "layer-1",
+          upstream: "b".repeat(40),
+          ontoRef: RESTACK,
+        });
+        const { h, runner, updates } = yield* fetched(undefined, layer);
+        yield* runner.prepared(1, 1, { _tag: "Clean", created: CREATED });
+        yield* runner.settled;
+        expect(updates).toEqual([]);
+        expect(h.s.owed.map((o) => o.command._tag)).not.toContain("UpdateBranch");
+        expect(result(h.s.job)).toEqual({ _tag: "Output", output: CREATED });
+      }),
   );
 
   it.effect("of a PR already on its trunk moves nothing, and tells its head as a move would", () =>
@@ -77,6 +97,28 @@ describe("a clean rebase's report", () => {
         yield* runner.settled;
         expect(updates).toEqual([`refs/heads/feat ${PR.headSha}->${CREATED}`]);
         expect(result(h.s.job)).toMatchObject({ _tag: "Failure", failure: "HeadMoved" });
+      }),
+  );
+
+  it.effect(
+    "of a stack layer not on the layer below as it is now ends the job with no JobBox",
+    () =>
+      Effect.gen(function* () {
+        const layer = requestOf("rebase", {
+          publishMode: "createOnly",
+          base: "layer-1",
+          upstream: "b".repeat(40),
+          ontoRef: RESTACK,
+        });
+        const { h, runner, updates } = yield* fetched(undefined, layer);
+        const reason =
+          "#5 does not sit on the layer below as it is now: restack it onto that layer";
+        yield* runner.prepared(1, 1, { _tag: "Rejected", reason });
+        yield* runner.settled;
+        expect(result(h.s.job)).toEqual({ _tag: "Failure", failure: "Rejected", reason });
+        expect(h.started).toEqual(["publisher 1/1"]);
+        expect(updates).toEqual([]);
+        expect(h.revoked).toEqual(["fake-read-1", "fake-write-2"]);
       }),
   );
 

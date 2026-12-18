@@ -3,26 +3,48 @@
 // repository's own configuration (`git.ts`).
 //
 // What it replays is what `git rebase <onto>` would (the Rust's job, `Git::rebase`): the PR's
-// commits that are not merges, oldest first, less those with content that are patch-equivalent to
-// one on the trunk; a commit empty to begin with is kept, as a rebase keeps it. Each is merged
-// onto the replay so far with its parent as the base (`merge-tree --write-tree --merge-base`), by
-// the trunk's attributes (`--attr-source`). A commit that becomes empty is dropped, as a rebase
-// drops it.
+// commits that are not merges (`<onto>...<head>`, the head's side), oldest first, less those with
+// content that are patch-equivalent to one on the trunk's side; a commit empty to begin with is
+// kept, as a rebase keeps it. For a stack layer, `git rebase --onto <onto> <upstream>` on a layer
+// that sits on the layer below as it was (`upstream` an ancestor of the head): its own commits,
+// `<upstream>..<head>`, all of them, onto that layer as its rebase left it (`onto`); there is no
+// other side to compare patches with. Each is merged onto the replay so far with its parent as the
+// base (`merge-tree --write-tree --merge-base`), by the attributes at `onto` (`--attr-source`). A
+// commit that becomes empty is dropped, as a rebase drops it: so is a layer's commit whose change
+// `onto` already holds.
+//
+// Already up to date is the Rust's rule (`queue.rs`, `is_ancestor(onto, head)`), merges and all:
+// the head is kept as it is when `onto` is an ancestor of it, and for a layer `upstream` is `onto`
+// too. It differs from `git rebase`, which keeps only a linear head, and flattens or conflicts on a
+// merge above `onto`; and from the Rust, which keeps a layer's head where `upstream`, `onto` and
+// the head are in a line (here it is rewritten, the same tree on new commits), and keeps a head
+// equal to `onto` (here nothing is left).
 //
 // The replay refuses what it has not looked at: anything it cannot be sure of is a conflict for
 // the JobBox, never "clean". It looks with the Publisher's bounded tree walk (`Trees.diff`), whose
 // paths are the bytes git stores, at every commit it replays (`c^..c`) and at what each step wrote
 // (the replay so far to the step's tree, where a rename's destination shows):
 // - a PR's attributes do not hold still: any change to a `.gitattributes`, at any depth, in any of
-//   the PR's commits. With none, the trunk's attributes are the only ones there are, and reading
-//   them from `onto` is right by construction;
+//   the PR's commits. With none, the attributes at `onto` are the only ones there are, and
+//   reading them from `onto` is right by construction;
 // - a submodule on either side of any step;
 // - a path whose attributes at `onto` name a filter, or a merge driver other than git's own three;
-// - a stack layer; an update that merges, or a branch that holds merges where it may;
+// - an update that merges, or a branch that holds merges where it may;
+// - a shallow repository, whose history would quietly change the range;
 // - a message, or an author's name or mail, that is not UTF-8, or a commit that names its encoding:
 //   what is created from them could not carry them as they are;
 // - more commits than `COMMITS_MAX`, or a walk or a git past its bounds, or past the replay's
 //   deadline; and any git that fails.
+//
+// A stack layer whose `upstream` is not an ancestor of its head is `Unstacked`, and ends the job,
+// for the PR's author to restack, with no agent. That covers a layer below that was pushed again
+// (amended, squashed) without the layer above being put back on it: its range would take in the
+// layer below's old commits, or drop one of its own, and `git rebase --onto`, the JobBox's, would do
+// the same with nothing downstream to tell. It also covers a layer below that only gained commits
+// (a fixup, its branch updated, or MergeLoop's own fix on it) when `upstream` names its new head:
+// the commits are the same shape as an amended one, so the replay cannot tell them apart, and the
+// Rust rebases that case cleanly. The remedy there is in what the request names as `upstream` (the
+// commit the layer sits on), not in the replay.
 //
 // A PR with nothing left once rebased (no commit beyond the trunk, or every one become empty) is
 // not clean either: moving its branch to the trunk would close it. It is `Empty`, which ends the
@@ -82,6 +104,8 @@ export type Replayed =
       readonly commits: ReadonlyArray<Carried>;
     }
   | { readonly _tag: "Conflict"; readonly why: string }
+  /** A stack layer not on the layer below as it was. */
+  | { readonly _tag: "Unstacked" }
   /** Nothing left once rebased. */
   | { readonly _tag: "Empty" };
 
@@ -124,7 +148,7 @@ const attempt = async (
   most: number,
 ): Promise<Replayed> => {
   if (!OID.test(r.head) || !OID.test(r.onto)) unsure("not an object id");
-  if (r.upstream !== null) unsure("a stack layer");
+  if (r.upstream !== null && !OID.test(r.upstream)) unsure("not an object id");
   if (r.update === "merge") unsure("an update that merges");
   /** A git of the replay's: within what is left of its time. */
   const git = (args: ReadonlyArray<string>, call: Git.Call = {}) => {
@@ -138,17 +162,29 @@ const attempt = async (
     const t = await text(args);
     return t === "" ? [] : t.split("\n");
   };
-  const base = await text(["merge-base", r.onto, r.head]);
-  // Already on `onto`, merges and all (a branch updated by a merge): a rebase leaves it as it is.
-  if (base === r.onto && r.head !== r.onto)
+  /** Whether `a` is an ancestor of `b`, as git answers it. */
+  const ancestor = async (a: string, b: string) => {
+    const out = await git(["merge-base", "--is-ancestor", a, b], { exitIsAnswer: true });
+    if (out.code !== 0 && out.code !== 1) unsure(`git merge-base ended ${out.code}`);
+    return out.code === 0;
+  };
+  if ((await text(["rev-parse", "--is-shallow-repository"])) !== "false")
+    unsure("a shallow repository");
+  if (r.upstream !== null && !(await ancestor(r.upstream, r.head))) return { _tag: "Unstacked" };
+  // Already on `onto`, merges and all (a branch updated by a merge): kept, as the Rust keeps it.
+  if (r.head !== r.onto && (r.upstream ?? r.onto) === r.onto && (await ancestor(r.onto, r.head)))
     return { _tag: "Clean", head: r.head, replayed: 0, commits: [] };
-  if ((await lines(["rev-list", "--merges", "-n1", `${base}..${r.head}`])).length > 0)
+  // A PR's commits are the head's side of the trunk; a layer's, its own range, all of them.
+  const own =
+    r.upstream === null ? ["--right-only", `${r.onto}...${r.head}`] : [`${r.upstream}..${r.head}`];
+  if ((await lines(["rev-list", "--merges", "-n1", ...own])).length > 0)
     unsure(r.update === "either" ? "an update that may merge" : "a merge commit");
-  const range = `${r.onto}...${r.head}`;
-  const all = await lines(["rev-list", "--reverse", "--right-only", "--no-merges", range]);
+  const all = await lines(["rev-list", "--reverse", "--no-merges", ...own]);
   if (all.length > most) unsure(`more than ${most} commits`);
   const kept = new Set(
-    await lines(["rev-list", "--right-only", "--cherry-pick", "--no-merges", range]),
+    r.upstream === null
+      ? await lines(["rev-list", "--right-only", "--cherry-pick", "--no-merges", own[1] as string])
+      : all,
   );
   const commits: Array<{ oid: string; parent: string; empty: boolean }> = [];
   for (const c of all) {

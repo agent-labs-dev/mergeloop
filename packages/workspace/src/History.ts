@@ -187,6 +187,15 @@ export interface JobCalls {
 /** `name` with its ASCII letters in lower case, as SQLite's `lower` makes it; others as they are. */
 const asciiLower = (name: string) => name.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
+/** A queue event as D1's projection keeps it. */
+export interface ProjectedEvent {
+  readonly pr: number;
+  /** RFC 3339 in UTC, to the millisecond. */
+  readonly at: string;
+  readonly kind: string;
+  readonly message: string;
+}
+
 export interface NamedRepo {
   readonly repoId: number;
   readonly name: string;
@@ -434,6 +443,17 @@ export class History extends Context.Service<
       repoId: number,
       prs: ReadonlyArray<number>,
     ) => Effect.Effect<ReadonlyArray<ExitRecord>, StoreError>;
+    /**
+     * The repo's queue events in the installation as the projection holds them, newest first (by
+     * the object's `seq`), of `pr` or of all, at most `limit`: what a repo whose object is not
+     * asked shows of what its queue did.
+     */
+    readonly events: (
+      installationId: number,
+      repoId: number,
+      pr: Option.Option<number>,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<ProjectedEvent>, StoreError>;
     /**
      * Each repo's of the slice, by name, then the slice's together, from `fromDays` ago to
      * `toDays` ago. The last row is there even with no exits, and counts every repo of the slice.
@@ -754,6 +774,21 @@ export class History extends Context.Service<
               ORDER BY e.id DESC LIMIT ${q.limit}`;
             return yield* Effect.forEach(rows, exitRecord);
           }).pipe(wrap("read exits")),
+        events: (installationId, repoId, pr, limit) =>
+          Effect.gen(function* () {
+            yield* naturals({ installationId, repoId });
+            yield* pageSize(limit);
+            if (Option.isSome(pr)) yield* naturals({ pr: pr.value });
+            const forPr = Option.match(pr, {
+              onNone: () => sql``,
+              onSome: (n) => sql`AND pr = ${n}`,
+            });
+            const rows = yield* sql<{ pr: number; at: number; kind: string; message: string }>`
+              SELECT pr, at, kind, message FROM events
+              WHERE installation_id = ${installationId} AND repo_id = ${repoId} ${forPr}
+              ORDER BY seq DESC LIMIT ${limit}`;
+            return rows.map((r) => ({ pr: r.pr, at: iso(r.at), kind: r.kind, message: r.message }));
+          }).pipe(wrap("read events")),
         lastExits: (installationId, repoId, prs) =>
           Effect.gen(function* () {
             yield* naturals({ installationId, repoId });

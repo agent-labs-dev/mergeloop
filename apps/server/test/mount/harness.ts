@@ -36,7 +36,7 @@ import { type DoorAlarm, type DoorView, deliver, view } from "../../src/Delivery
 import { devApp } from "../../src/DevApi.ts";
 import { handlersWith, routesWith } from "../../src/Http.ts";
 import { drainAfterDelivery } from "../../src/Mount.ts";
-import { objectRead } from "../../src/RepoQueue.ts";
+import { objectEvents, objectRead } from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
 import { handlerServices, pullStatusOver } from "../../src/Services.ts";
 import { Background, Drain, logged, WebhooksLive } from "../../src/Webhooks.ts";
@@ -272,6 +272,12 @@ export const makeWorld = async (options: Options = {}) => {
               Effect.provide(obj.context),
               Effect.orDie,
             );
+      },
+      events: (repoId, pr, limit) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed([])
+          : objectEvents(repoId, pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
       },
     }),
   );

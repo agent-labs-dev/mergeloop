@@ -6,6 +6,7 @@ import {
   appKeyOf,
   InstanceDefaults,
   type QueueRead,
+  queueEvents,
   queueRead,
   repoLanes,
 } from "@mergeloop/handlers";
@@ -114,6 +115,17 @@ const decodeFailing = Schema.decodeUnknownOption(
   ),
 );
 
+/** Refused unless `repoId` is the object's own, as a delivery naming another is. */
+const ownRepo = (repoId: number) =>
+  Effect.gen(function* () {
+    const held = yield* (yield* Store.RepoStore).meta(REPO_ID);
+    if (Option.isSome(held) && held.value !== String(repoId)) {
+      return yield* new Store.StoreError({
+        message: `the object holds repository ${held.value}, not ${repoId}`,
+      });
+    }
+  });
+
 /**
  * What a PR's status reads of this object: its lanes as the queue's route shows them, and the
  * last exits of `prs` (`queueRead`), inside the caller's transaction. Refused for a repository id
@@ -123,18 +135,20 @@ const decodeFailing = Schema.decodeUnknownOption(
 export const objectRead = (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
   Effect.gen(function* () {
     const store = yield* Store.RepoStore;
-    const held = yield* store.meta(REPO_ID);
-    if (Option.isSome(held) && held.value !== String(repoId)) {
-      return yield* new Store.StoreError({
-        message: `the object holds repository ${held.value}, not ${repoId}`,
-      });
-    }
+    yield* ownRepo(repoId);
     const name = RepoName.parse(repo);
     if (Option.isNone(name)) return { lanes: [], exits: [] } satisfies QueueRead;
     const read = yield* queueRead(name.value, prs);
     const failing = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
     return { ...read, lanes: lanesSaying(repo, read.lanes, failing) } satisfies QueueRead;
   });
+
+/**
+ * The object's queue events, newest first, of `pr` or of all, at most `limit` (`queueEvents`),
+ * inside the caller's transaction. Refused for a repository id that is not the object's own.
+ */
+export const objectEvents = (repoId: number, pr: Option.Option<number>, limit: number) =>
+  Effect.andThen(ownRepo(repoId), queueEvents(pr, limit));
 
 /**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
@@ -503,6 +517,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
          */
         read: (repoId: number, repo: string, prs: ReadonlyArray<number>) =>
           provideStore(store.transaction(objectRead(repoId, repo, prs))),
+        /** Its queue events, newest first, of `pr` or of all, at most `limit` (`queueEvents`). */
+        events: (repoId: number, pr: number | null, limit: number) =>
+          provideStore(store.transaction(objectEvents(repoId, Option.fromNullishOr(pr), limit))),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

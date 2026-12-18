@@ -51,7 +51,8 @@ describe("RepoQueues", () => {
     await Effect.runPromise(queues.door(42));
     await Effect.runPromise(queues.lanes(42, Option.getOrThrow(RepoName.parse("o/r"))));
     await Effect.runPromise(queues.read(42, Option.getOrThrow(RepoName.parse("o/r")), [1]));
-    expect(names).toEqual(["repo:42", "repo:42", "repo:42", "repo:42", "repo:42", "repo:42"]);
+    await Effect.runPromise(queues.events(42, Option.none(), 10));
+    expect(names).toEqual(Array.from({ length: 7 }, () => "repo:42"));
     await Effect.runPromise(queues.probe);
     expect(names.at(-1)).toBe(PROBE_OBJECT);
   });
@@ -73,11 +74,12 @@ describe("RepoQueues", () => {
         await Effect.runPromiseExit(queues.door(id)),
         await Effect.runPromiseExit(queues.lanes(id, Option.getOrThrow(RepoName.parse("o/r")))),
         await Effect.runPromiseExit(queues.read(id, Option.getOrThrow(RepoName.parse("o/r")), [1])),
+        await Effect.runPromiseExit(queues.events(id, Option.none(), 10)),
       ];
       expect(
         exits.map((e: Exit.Exit<unknown, unknown>) => Exit.isFailure(e)),
         String(id),
-      ).toEqual([true, true, true, true, true, true]);
+      ).toEqual([true, true, true, true, true, true, true]);
     }
     expect(names).toEqual([]);
   });
@@ -165,5 +167,38 @@ describe("a PR's status, read of its repository's object", () => {
     const exit = await readOver(RepoQueues.layerUnavailable);
     expect(JSON.stringify(exit)).toContain("QueueLanesFailed");
     expect(JSON.stringify(exit)).toContain('"repoId":42');
+  });
+});
+
+describe("a repo's events, read of its object", () => {
+  const OR = Option.getOrThrow(RepoName.parse("o/r"));
+  const eventsOver = (queues: Layer.Layer<RepoQueues>) =>
+    Effect.runPromiseExit(
+      Effect.flatMap(QueueLanes, (l) => l.events(42, OR, Option.some(4), 10)).pipe(
+        Effect.provide(RepoQueues.lanes.pipe(Layer.provide(queues))),
+      ),
+    );
+
+  it("asks the object by its id, for the PR and as many as asked", async () => {
+    const asked: Array<string> = [];
+    const event = { pr: 4, at: "t", kind: "enqueued", message: "" };
+    const queues = Layer.succeed(
+      RepoQueues,
+      RepoQueues.of({
+        ...Effect.runSync(Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.layerMemory))),
+        events: (repoId, pr, limit) =>
+          Effect.sync(() => {
+            asked.push(`${repoId} ${Option.getOrNull(pr)} ${limit}`);
+            return [event];
+          }),
+      }),
+    );
+    expect(await eventsOver(queues)).toEqual(Exit.succeed([event]));
+    expect(asked).toEqual(["42 4 10"]);
+  });
+
+  it("fails, saying which, when the object does not answer", async () => {
+    const exit = await eventsOver(RepoQueues.layerUnavailable);
+    expect(JSON.stringify(exit)).toContain("QueueLanesFailed");
   });
 });

@@ -20,6 +20,7 @@ import {
   PullStatus,
   pullStates,
   type QueueRead,
+  queueEvents,
   queueOf,
   queueRead,
   repoStatus,
@@ -334,6 +335,34 @@ describe("a failed read of D1's exits", () => {
   });
 });
 
+describe("a failed read of D1's events", () => {
+  it.effect("fails an off repo's events, never reads as none, and says why", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* setUp((w) => w.setHasConfig(1, { repoId: ID, name: repo }, false, 0));
+        const failed = yield* Effect.flip(
+          Effect.flatMap(PullStatus, (s) =>
+            s.events({ repoId: ID, name: repo }, 1, Option.none(), 10),
+          ).pipe(
+            Effect.provide(a.pullStatus),
+            Effect.updateService(History, (h) =>
+              History.of({
+                ...h,
+                events: () => Effect.fail(new Store.StoreError({ message: "D1 is gone" })),
+              }),
+            ),
+          ),
+        );
+        expect([failed._tag, failed.message]).toEqual([
+          "PullStatusFailed",
+          "the events in D1: StoreError: D1 is gone",
+        ]);
+      }),
+    );
+  });
+});
+
 describe("crates/web/src/v1.rs RepoStatusView::read", () => {
   it.effect("says whether a repo uses MergeLoop (v1_says_whether_a_repo_uses_mergeloop)", () => {
     const a = app();
@@ -462,6 +491,7 @@ const statusWith = (o: {
         Layer.succeed(QueueLanes, {
           ofRepo: () => Effect.succeed([]),
           read: () => Effect.succeed({ lanes: [], exits: [] }),
+          events: () => Effect.succeed([]),
         }),
         Layer.effect(
           Vault,
@@ -578,6 +608,7 @@ describe("the read's parts", () => {
           Layer.succeed(QueueLanes, {
             ofRepo: () => Effect.succeed([]),
             read: () => Effect.succeed({ lanes: [], exits: [] }),
+            events: () => Effect.succeed([]),
           }),
         ),
       ),
@@ -672,6 +703,27 @@ describe("the read's parts", () => {
       "the workspace has no OpenRouter API key for the agent to review PRs or fix failed checks, and no Anthropic API key for the agent to resolve a rebase's conflicts: add one in the dashboard's settings, u",
     );
   });
+});
+
+describe("the repository object's side of the events read", () => {
+  const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
+
+  it.effect("is its events newest first, of the PR asked or of all, at most as many as asked", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.record(4, "enqueued", "", 1_000);
+      yield* store.record(5, "enqueued", "", 2_000);
+      yield* store.record(4, "rebasing", "onto main", 3_000);
+      const kinds = (pr: Option.Option<number>, limit: number) =>
+        Effect.map(queueEvents(pr, limit), (es) => es.map((e) => `${e.pr} ${e.kind}`));
+      expect(yield* kinds(Option.none(), 10)).toEqual(["4 rebasing", "5 enqueued", "4 enqueued"]);
+      expect(yield* kinds(Option.some(4), 10)).toEqual(["4 rebasing", "4 enqueued"]);
+      expect(yield* kinds(Option.none(), 2)).toEqual(["4 rebasing", "5 enqueued"]);
+      const [first] = yield* queueEvents(Option.some(4), 1);
+      expect(Object.keys(first ?? {}).sort()).toEqual(["at", "kind", "message", "pr"]);
+      expect(first?.message).toBe("onto main");
+    }).pipe(Effect.provide(stores)),
+  );
 });
 
 describe("the repository object's side of the read", () => {

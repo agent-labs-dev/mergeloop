@@ -25,8 +25,7 @@ import * as D from "../src/delivered.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as Meter from "../src/meter.ts";
 import * as R from "../src/runner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, requestOf } from "../src/testing.ts";
 
 const caller = { attempt: 1, run: 1 };
 const usage: Price.Usage = { ...Price.EMPTY_USAGE, input: 100, output: 40 };

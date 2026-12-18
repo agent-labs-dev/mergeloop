@@ -9,8 +9,7 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
 import type * as R from "../src/runner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { RESTACK, requestOf } from "./support/request.ts";
+import { harness, RESTACK, requestOf } from "../src/testing.ts";
 
 const A = "a".repeat(40);
 const layer = { base: "layer-1", upstream: A };

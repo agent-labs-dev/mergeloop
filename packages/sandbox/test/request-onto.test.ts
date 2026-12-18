@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
 import * as R from "../src/runner.ts";
-import { RESTACK, requestOf } from "./support/request.ts";
+import { RESTACK, requestOf } from "../src/testing.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(64);

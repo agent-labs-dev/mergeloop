@@ -11,7 +11,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../../src/job.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
-import { requestOf } from "./request.ts";
+import { requestOf } from "../../src/testing.ts";
 import { CROSSINGS } from "./times.ts";
 
 /** No time, a moment, and every time the package counts by crossed. */

@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as J from "../src/job.ts";
 import type * as R from "../src/runner.ts";
 import * as Spec from "../src/spec.ts";
-import { requestOf, TRUNK_SHA } from "./support/request.ts";
+import { requestOf, TRUNK_SHA } from "../src/testing.ts";
 
 const pr: J.Pr = {
   number: 5,

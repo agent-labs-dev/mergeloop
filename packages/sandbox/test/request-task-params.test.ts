@@ -3,7 +3,7 @@
 // author's reply, a human's answer and question. Each is taken at its bound and refused past it.
 import { describe, expect, it } from "@effect/vitest";
 import * as J from "../src/job.ts";
-import { PARAMS, requestOf } from "./support/request.ts";
+import { PARAMS, requestOf } from "../src/testing.ts";
 
 const finding = { title: "t", confidence: 80, lean: "change", finding: "f" };
 const decode = (task: J.Task, params: unknown) => J.decodeRequest({ ...requestOf(task), params });

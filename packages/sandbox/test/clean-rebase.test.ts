@@ -9,8 +9,7 @@ import { TestClock } from "effect/testing";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
-import { harness, PR } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, PR, requestOf } from "../src/testing.ts";
 
 const caller = { attempt: 1, run: 1 };
 const CREATED = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";

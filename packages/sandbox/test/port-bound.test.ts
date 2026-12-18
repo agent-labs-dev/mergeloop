@@ -8,9 +8,9 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
 import type * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { commitOf } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
-import { requestOf } from "./support/request.ts";
 
 const never = () => Effect.never;
 const intent = { ref: "feat", expectedOld: "a", newSha: "b" } as unknown as R.Intent;

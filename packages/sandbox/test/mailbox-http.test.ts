@@ -11,8 +11,8 @@ import * as Mailbox from "../src/mailbox.ts";
 import * as H from "../src/mailboxHttp.ts";
 import * as PM from "../src/publisherMailbox.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
-import { requestOf } from "./support/request.ts";
 
 const props = (more: Record<string, unknown> = {}) => ({
   role: "job",

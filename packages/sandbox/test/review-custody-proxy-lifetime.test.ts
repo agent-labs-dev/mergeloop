@@ -3,8 +3,7 @@ import { Windows } from "@mergeloop/gate";
 import * as Effect from "effect/Effect";
 import * as TestClock from "effect/testing/TestClock";
 import * as JR from "../src/JobRunner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, requestOf } from "../src/testing.ts";
 
 describe("custody cleanup and the attempt proxy", () => {
   it.effect("keeps the live agent's proxy when its fetch window expires", () =>

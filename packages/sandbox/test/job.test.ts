@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as J from "../src/job.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 const request = (more: Partial<J.Request> = {}): J.Request => requestOf(more.task ?? "fix", more);
 

@@ -7,7 +7,7 @@ import * as D from "../src/delivered.ts";
 import * as J from "../src/job.ts";
 import * as M from "../src/mailbox.ts";
 import type * as R from "../src/runner.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 const part = (name: M.Part["name"], seq: number, digit: string): M.Part => ({
   name,

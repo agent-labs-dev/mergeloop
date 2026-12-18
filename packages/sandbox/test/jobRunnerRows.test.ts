@@ -11,8 +11,7 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as Rows from "../src/JobRunnerRows.ts";
 import type * as R from "../src/runner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, requestOf } from "../src/testing.ts";
 
 const Db = SqliteClient.layer({ filename: ":memory:" });
 const key = { attempt: 1, run: 1, name: "result.json" as const, seq: 0 };

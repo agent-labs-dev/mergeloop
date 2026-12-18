@@ -4,9 +4,9 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { commitOf } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
-import { requestOf } from "./support/request.ts";
 
 const ACCEPTED = 1_234;
 const started = R.step(

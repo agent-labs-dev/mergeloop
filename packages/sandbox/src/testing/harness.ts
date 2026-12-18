@@ -1,17 +1,50 @@
 // The runner's object over storage in memory, with its custody, its owed commands and its alarm to
-// read, and credentials whose mints and revokes a test answers: for custody's tests.
+// read, and credentials whose mints and revokes a test answers: for the sandbox's tests and a
+// requester's (`@mergeloop/sandbox/testing`).
 
 import type { Custody } from "@mergeloop/gate";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
-import type * as C from "../../src/custody.ts";
-import * as JR from "../../src/JobRunner.ts";
-import type * as J from "../../src/job.ts";
-import type * as M from "../../src/mailbox.ts";
-import type * as O from "../../src/RunnerObject.ts";
-import type * as R from "../../src/runner.ts";
-import { custodyStore } from "./custody.ts";
+import type * as C from "../custody.ts";
+import type * as G from "../grants.ts";
+import * as JR from "../JobRunner.ts";
+import type * as J from "../job.ts";
+import type * as M from "../mailbox.ts";
+import type * as Meter from "../meter.ts";
+import type * as P from "../proxyToken.ts";
+import type * as O from "../RunnerObject.ts";
+import type * as R from "../runner.ts";
+
+/** A storage's custody and proxy token, in memory. */
+export const custodyStore = () => {
+  let ledger: C.Ledger | undefined;
+  let proxy: P.Held | undefined;
+  let budget: G.Spent | undefined;
+  let meter: Meter.Row | undefined;
+  return {
+    meter: Effect.sync(() => meter),
+    putMeter: (m: Meter.Row | undefined) =>
+      Effect.sync(() => {
+        meter = m;
+      }),
+    custody: Effect.sync(() => ledger),
+    putCustody: (l: C.Ledger) =>
+      Effect.sync(() => {
+        ledger = l;
+      }),
+    budget: Effect.sync(() => budget),
+    putBudget: (b: G.Spent | undefined) =>
+      Effect.sync(() => {
+        budget = b;
+      }),
+    proxy: Effect.sync(() => proxy),
+    putProxy: (h: P.Held | undefined) =>
+      Effect.sync(() => {
+        proxy = h;
+      }),
+  };
+};
 
 export const PR: J.Pr = {
   number: 5,

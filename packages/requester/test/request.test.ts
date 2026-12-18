@@ -7,17 +7,26 @@ import {
   fixRequest,
   fromRequesterId,
   names,
-  REQUESTER_TAG,
   requesterIdOf,
   rowAttempt,
 } from "../src/request.ts";
-import { BASE, fixJob, HEAD, PLACE, rebaseJob, rebaseOf, settings, TRUNK_SHA } from "./support.ts";
+import {
+  BASE,
+  fixJob,
+  HEAD,
+  PLACE,
+  rebaseJob,
+  rebaseOf,
+  settings,
+  TRUNK_SHA,
+  takenTag,
+} from "./support.ts";
 
 describe("a rebase's request", () => {
   it("names the PR's head, the trunk's head it goes onto, and the repo's agent for rebasing", () => {
     const request = rebaseOf(rebaseJob());
+    // No tag: the queue's front binds its own.
     expect(request).toEqual({
-      requesterTag: REQUESTER_TAG,
       installationId: 7,
       repoId: 70,
       requesterId: "q/1/1/0",
@@ -44,7 +53,7 @@ describe("a rebase's request", () => {
 
   it("is one the runner takes", () => {
     for (const r of [rebaseOf(rebaseJob()), fixRequest(PLACE, fixJob(), false)])
-      expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
+      expect(takenTag(r)).toBe("Request");
   });
 
   it("goes onto the trunk's head as the job starts, not as the run first read it", () => {
@@ -124,7 +133,7 @@ describe("a fix's request", () => {
     const cut = failures[0]?.details.length ?? 0;
     expect(cut).toBeGreaterThan(1024);
     expect(failures.every((f) => f.details.length === cut)).toBe(true);
-    expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
+    expect(takenTag(request)).toBe("Request");
     // Cut in bytes of UTF-8, on a character's edge, never in UTF-16 units.
     const wide = fixRequest(
       PLACE,
@@ -134,7 +143,7 @@ describe("a fix's request", () => {
     const details = wide.task === "fix" ? (wide.params.failures[0]?.details ?? "") : "";
     expect(Job.bytesOf(details)).toBe(Job.DETAILS_MAX);
     expect(details).toBe("é".repeat(Job.DETAILS_MAX / 2));
-    expect(Job.decodeRequest(JSON.parse(JSON.stringify(wide)))._tag).toBe("Request");
+    expect(takenTag(wide)).toBe("Request");
     // One failure keeps its details whole, to their own bound.
     const one = fixRequest(PLACE, fixJob({ failures: many.slice(0, 1) }), false);
     expect(one.task === "fix" && one.params.failures[0]?.details.length).toBe(Job.DETAILS_MAX);
@@ -163,7 +172,7 @@ describe("a requester id", () => {
     for (const variant of [FIRST, { beforeFix: true, merge: true }]) {
       const request = rebaseOf(fixJob({ trunk }), variant);
       expect(Job.bytesOf(request.requesterId)).toBeLessThanOrEqual(66);
-      expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
+      expect(takenTag(request)).toBe("Request");
     }
   });
 

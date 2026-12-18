@@ -13,7 +13,7 @@
 // once every layer is up to date, as the Rust's `update_branches` moves them. A fix publishes on
 // its own layer (`fixRequest`), and the layers above it are rebased onto it the same way.
 import type { LayerSpec, SandboxJob } from "@mergeloop/queue";
-import type { Job } from "@mergeloop/sandbox";
+import type { Front } from "@mergeloop/sandbox";
 import { asked, type Place, requesterIdOf, settingsOf, type Variant } from "./request.ts";
 
 /** The branch a rebased stack layer waits on, until the layers' branches move: the Rust's. */
@@ -106,7 +106,7 @@ export const layerRebaseRequest = (
   variant: Variant,
   mayMerge: boolean,
   onPlan: boolean,
-): Job.Request => {
+): Front.Asked => {
   if (job.layers.some((l) => l.isCrossRepository)) throw new Error("a stack with a fork's PR");
   const resolve = variant.beforeFix || job.task !== "rebase" || job.conflicts === "resolve";
   return {

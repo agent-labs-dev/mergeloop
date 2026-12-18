@@ -17,7 +17,9 @@ import {
   noKey,
   type Spent,
 } from "../src/adapter.ts";
-import { FIRST, names, requesterIdOf } from "../src/request.ts";
+import { consumer, dispatch } from "../src/consumer.ts";
+import type { Delivered } from "../src/contract.ts";
+import { FIRST, names, type Place, requesterIdOf } from "../src/request.ts";
 import { RETITLED } from "../src/result.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import {
@@ -73,10 +75,13 @@ const world = (
     moveFails?: boolean;
     /** As the move is made, an earlier try's commit, or one like it, is on the branch already. */
     movedFirst?: Made;
+    place?: Place;
+    /** The tag of the front the adapter is built over: the queue's unless a test says. */
+    tag?: string;
   } = {},
 ) => {
   const log: Array<string> = [];
-  const runner = new FakeRunner(log);
+  const runner = new FakeRunner(log, o.tag);
   const jobs = new Map<string, { spec: SandboxJob; open: boolean }>();
   const finished: Array<[string, JobResult]> = [];
   const recorded: Array<[number, ReadonlyArray<JobEvent>, string]> = [];
@@ -97,9 +102,10 @@ const world = (
   };
   let branch = HEAD;
   const deps: Deps = {
-    place: PLACE,
+    place: o.place ?? PLACE,
     repo: REPO,
-    repoNodeId: Effect.succeed("R_node"),
+    // The repo's node id: the first part of each queue job's id (`ID`).
+    repoNodeId: Effect.succeed("R"),
     runner: runner.port,
     github: {
       behind: (_, base, head) =>
@@ -196,6 +202,22 @@ const world = (
 };
 
 const run = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromise(e);
+
+/**
+ * `d` told by the runner, and its message consumed, as the platform hands the runner's message to
+ * the requester: what was a pushed delivery before.
+ */
+const take = (w: ReturnType<typeof world>, d: Delivered) =>
+  Effect.gen(function* () {
+    w.runner.told.set(`${yield* Job.keyOf(d.who)}#${d.attempt}`, d);
+    return yield* dispatch([
+      consumer({
+        runner: w.runner.port,
+        delivered: w.adapter.delivered,
+        started: w.adapter.started,
+      }),
+    ])(w.runner.message(d));
+  });
 const exitOf = <A, E>(e: Effect.Effect<A, E>) => Effect.runPromiseExit(e);
 
 /** The reason of the `SandboxNotYet` a start failed with; fails the test on anything else. */
@@ -223,6 +245,20 @@ describe("a job's start", () => {
       update: "either",
       trunkSha: TRUNK_SHA,
     });
+  });
+
+  it("a request the runner refuses as no job's: the start fails, saying so, and no runner is reached", async () => {
+    const w = world({ place: { ...PLACE, installationId: 0 } });
+    const job = rebaseJob();
+    const failed = await w.open(job).then(
+      () => undefined,
+      (e) => (e as { cause?: unknown }).cause ?? e,
+    );
+    expect(failed).toMatchObject({
+      _tag: "SandboxError",
+      reason: "the job runner refused the request: who asked",
+    });
+    expect(w.runner.calls).toEqual([]);
   });
 
   it("of a rebase reads the trunk's head as GitHub has it now, not the one the queue read", async () => {
@@ -253,12 +289,12 @@ describe("a job's start", () => {
     w.runner.startsIn = "Accepting";
     await notYetOf(w.open(rebaseJob()));
     w.runner.rollsBack(RID);
-    w.runner.startsIn = "Running:agent";
+    w.runner.startsIn = "Running:working";
     expect(await run(w.adapter.sandbox.start(rebaseJob()))).toBeUndefined();
     expect(w.runner.calls).toEqual([`start ${RID}`, `start ${RID}`]);
     // One job at a time: the first never was, the second runs.
     expect(w.runner.began).toBe(2);
-    expect(w.runner.find(RID).state).toBe("Running:agent");
+    expect(w.runner.find(RID).state).toBe("Running:working");
   });
 
   it("of a fix the runner is still taking: not yet, with its reason, whatever asked", async () => {
@@ -308,7 +344,7 @@ describe("a job's start", () => {
     expect(request?.settings).toMatchObject({ provider: "openai", onPlan: true });
     expect(Job.decodeRequest(JSON.parse(JSON.stringify(request)))._tag).toBe("Request");
     // Out of time, the same rebase asked again as a merge runs on the same login.
-    await run(w.adapter.delivered(w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
+    await run(take(w, w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
     expect(w.runner.request(MERGE)?.settings).toMatchObject({ onPlan: true });
   });
 
@@ -478,12 +514,12 @@ describe("a delivered attempt", () => {
     const job = fixJob();
     await w.open(job);
     const metered = METERED;
-    expect(await run(w.adapter.delivered(w.runner.delivery(RID, output(), done, metered)))).toBe(
-      "taken",
-    );
+    expect(await run(take(w, w.runner.delivery(RID, output(), done, metered)))).toBe("acked");
     expect(w.log).toEqual([
       "on plan? anthropic",
       `start ${RID}`,
+      // The runner's message names the attempt: its result is read, then taken.
+      `result ${RID} 1`,
       `record ${RID}:1`,
       `spent ${ID} 1`,
       `finished ${ID}`,
@@ -498,7 +534,7 @@ describe("a delivered attempt", () => {
   it("with no meter writes no spend", async () => {
     const w = world();
     await w.open(rebaseJob());
-    await run(w.adapter.delivered(w.runner.delivery(RID, output())));
+    await run(take(w, w.runner.delivery(RID, output())));
     expect(w.spent).toEqual([]);
     expect(w.finished).toHaveLength(1);
   });
@@ -508,9 +544,7 @@ describe("a delivered attempt", () => {
     await w.open(rebaseJob());
     const metered = METERED;
     await run(
-      w.adapter.delivered(
-        w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"), null, metered),
-      ),
+      take(w, w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"), null, metered)),
     );
     expect(w.finished).toEqual([]);
     expect(w.recorded.at(-1)?.[1]).toEqual([
@@ -522,7 +556,7 @@ describe("a delivered attempt", () => {
     expect(extended).toBeGreaterThanOrEqual(0);
     expect(extended).toBeLessThan(w.log.indexOf(`start ${MERGE}`));
     // The merge's own attempt is the job's result; each attempt's spend, under the one key.
-    await run(w.adapter.delivered(w.runner.delivery(MERGE, output(), null, metered)));
+    await run(take(w, w.runner.delivery(MERGE, output(), null, metered)));
     expect(w.finished).toEqual([
       [ID, { kind: "event", event: { kind: "Rebased", head: NEW, base: TRUNK_SHA } }],
     ]);
@@ -543,13 +577,13 @@ describe("a delivered attempt", () => {
         METERED,
       );
     await w.open(job);
-    await run(w.adapter.delivered(proposing("fix: a better title")));
+    await run(take(w, proposing("fix: a better title")));
     expect(w.titles).toEqual(["fix: a better title"]);
     expect(w.recorded.at(-1)?.[1]).toEqual([{ kind: "retitled", message: "fix: a better title" }]);
     expect(w.finished.at(-1)?.[1]).toEqual({ kind: "event", event: { kind: "Retitled" } });
     expect(w.spent.map((s) => s.jobKey)).toEqual([ID]);
     await w.open(job);
-    await run(w.adapter.delivered(proposing("a\nb")));
+    await run(take(w, proposing("a\nb")));
     expect(w.titles).toHaveLength(1);
     expect(w.finished.at(-1)?.[1]).toMatchObject({ event: { kind: "FixFailed" } });
   });
@@ -559,7 +593,8 @@ describe("a delivered attempt", () => {
     await w.open(fixJob());
     w.setBranch("f".repeat(40));
     await run(
-      w.adapter.delivered(
+      take(
+        w,
         w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", `${RETITLED}fix: t`)),
       ),
     );
@@ -577,26 +612,45 @@ describe("a delivered attempt", () => {
       { repoId: 71 },
       { requesterId: "not/a/queue/id" },
     ]) {
-      expect(await run(w.adapter.delivered({ ...d, who: { ...d.who, ...who } }))).toBe("not ours");
+      expect(await run(take(w, { ...d, who: { ...d.who, ...who } }))).toBe("dropped");
     }
     expect([w.finished, w.recorded, w.spent]).toEqual([[], [], []]);
     expect(w.runner.calls.filter((c) => c.startsWith("ack"))).toEqual([]);
   });
 
-  it("of a job the queue no longer has is acked and nothing else", async () => {
+  it("of a job whose row the queue has pruned keeps what it told and spent, then is acked", async () => {
     const w = world();
     await run(w.adapter.sandbox.start(rebaseJob()));
-    expect(await run(w.adapter.delivered(w.runner.delivery(RID, output())))).toBe("taken");
-    expect([w.finished, w.recorded, w.spent]).toEqual([[], [], []]);
+    const events = [{ kind: "agent-step", message: "rebased" }];
+    const d = w.runner.delivery(RID, output(), { outcome: { type: "done" }, events }, METERED);
+    expect(await run(take(w, d))).toBe("acked");
+    expect(w.finished).toEqual([]);
+    // Under the queue job's own id, which its name and the repo's node id make again.
+    expect(w.recorded).toEqual([[1, events, `${RID}:1`]]);
+    expect(w.spent.map((x) => [x.jobKey, x.attempt, x.task])).toEqual([[ID, 1, "rebase"]]);
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
+  });
+
+  it("is the queue's only for a rebase or a fix: any other task's is left for its own", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, output());
+    const asReview = { ...d, request: { ...d.request, task: "review" } } as Delivered;
+    expect(await run(take(w, asReview))).toBe("left");
+    expect([w.finished, w.recorded, w.spent]).toEqual([[], [], []]);
+    expect(w.runner.calls.filter((c) => c.startsWith("ack"))).toEqual([]);
+  });
+
+  it("is built over the queue's front alone", () => {
+    expect(() => world({ tag: "review" })).toThrow("the queue's adapter is built over its front");
   });
 
   it("delivered twice is told to the queue once, and acked each time", async () => {
     const w = world();
     await w.open(rebaseJob());
     const d = w.runner.delivery(RID, output());
-    await run(w.adapter.delivered(d));
-    await run(w.adapter.delivered(d));
+    await run(take(w, d));
+    await run(take(w, d));
     expect(w.finished).toHaveLength(1);
     expect(w.runner.calls.filter((c) => c.startsWith("ack"))).toEqual([
       `ack ${RID} 1`,
@@ -611,7 +665,7 @@ describe("a delivered attempt", () => {
     // The queue ended the job, as at its deadline.
     const j = w.jobs.get(ID);
     if (j !== undefined) j.open = false;
-    await run(w.adapter.delivered(d));
+    await run(take(w, d));
     expect(w.finished).toEqual([]);
     expect(w.spent.map((s) => s.jobKey)).toEqual([ID]);
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
@@ -622,26 +676,29 @@ describe("a delivered attempt", () => {
     await w.open(rebaseJob());
     const first = w.runner.delivery(RID, failure("Lost", "lost"));
     // The runner began the job again, its attempt 2, before the first's delivery came.
-    Object.assign(w.runner.find(RID), { attempt: 2, state: "Running:agent" });
-    await run(w.adapter.delivered(first));
+    Object.assign(w.runner.find(RID), { attempt: 2, state: "Running:working" });
+    await run(take(w, first));
     expect(w.finished).toEqual([]);
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
-    await run(w.adapter.delivered(w.runner.delivery(RID, output())));
+    // The later attempt's: told by its own attempt, and acked by it.
+    await run(take(w, w.runner.delivery(RID, output())));
     expect(w.finished).toHaveLength(1);
+    expect(w.runner.calls.slice(-2)).toEqual([`result ${RID} 2`, `ack ${RID} 2`]);
+    expect(w.runner.find(RID).state).toBe("Delivered");
   });
 
   it("of a rebase that ran out of time, delivered again after its merge was asked, asks nothing more", async () => {
     const w = world();
     await w.open(rebaseJob());
     const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"));
-    await run(w.adapter.delivered(d));
-    await run(w.adapter.delivered(d));
+    await run(take(w, d));
+    await run(take(w, d));
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([
       `start ${RID}`,
       `start ${MERGE}`,
     ]);
     // And the first's late success is not the job's: its merge is.
-    await run(w.adapter.delivered({ ...d, ending: output() }));
+    await run(take(w, { ...d, ending: output() }));
     expect(w.finished).toEqual([]);
   });
 
@@ -652,9 +709,9 @@ describe("a delivered attempt", () => {
     w.jobs.delete(ID);
     const again = { ...rebaseJob(), id: "R/main/1/2/0" };
     await w.open(again);
-    await run(w.adapter.delivered(old));
+    await run(take(w, old));
     expect(w.finished).toEqual([]);
-    await run(w.adapter.delivered(w.runner.delivery(requesterIdOf(again.id, FIRST), output())));
+    await run(take(w, w.runner.delivery(requesterIdOf(again.id, FIRST), output())));
     expect(w.finished.map(([id]) => id)).toEqual([again.id]);
   });
 
@@ -662,7 +719,7 @@ describe("a delivered attempt", () => {
     const w = world();
     await w.open({ ...rebaseJob(), mergeMethod: "rebase", mergeMethods: ["rebase"] });
     expect(w.runner.request(RID)).toMatchObject({ update: "rebase" });
-    await run(w.adapter.delivered(w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
+    await run(take(w, w.runner.delivery(RID, failure("DeadlineExceeded", "late"))));
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([`start ${RID}`]);
     expect(w.finished).toHaveLength(1);
   });
@@ -681,28 +738,28 @@ describe("a delivery whose meaning waits on a merge the runner is still taking",
 
   it("is left unacked while the merge is being taken, and then dropped once it went through", async () => {
     const { w, d } = await timedOut();
-    expect(await run(w.adapter.delivered(d))).toBe("not yet");
+    expect(await run(take(w, d))).toBe("left");
     for (const state of ["Accepting", "Leased"] as const) {
       w.runner.find(MERGE).state = state;
       // Brought again: still not known.
-      expect(await run(w.adapter.delivered(d))).toBe("not yet");
+      expect(await run(take(w, d))).toBe("left");
     }
     expect(acks(w)).toEqual([]);
     w.runner.goesThrough(MERGE);
     // The merge will deliver: this one is done with, and only now acked.
-    expect(await run(w.adapter.delivered(d))).toBe("taken");
+    expect(await run(take(w, d))).toBe("acked");
     expect(acks(w)).toEqual([`ack ${RID} 1`]);
     expect(w.runner.began).toBe(2);
-    await run(w.adapter.delivered(w.runner.delivery(MERGE, output())));
+    await run(take(w, w.runner.delivery(MERGE, output())));
     expect(w.finished).toHaveLength(1);
   });
 
   it("that rolls back asks the merge again when it comes again, one job at a time", async () => {
     const { w, d } = await timedOut();
-    expect(await run(w.adapter.delivered(d))).toBe("not yet");
+    expect(await run(take(w, d))).toBe("left");
     w.runner.rollsBack(MERGE);
-    w.runner.startsIn = "Running:agent";
-    expect(await run(w.adapter.delivered(d))).toBe("taken");
+    w.runner.startsIn = "Running:working";
+    expect(await run(take(w, d))).toBe("acked");
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([
       `start ${RID}`,
       `start ${MERGE}`,
@@ -710,8 +767,8 @@ describe("a delivery whose meaning waits on a merge the runner is still taking",
     ]);
     // The first rebase, the merge that never was, and the merge that runs.
     expect(w.runner.began).toBe(3);
-    expect(w.runner.find(MERGE).state).toBe("Running:agent");
-    await run(w.adapter.delivered(w.runner.delivery(MERGE, output())));
+    expect(w.runner.find(MERGE).state).toBe("Running:working");
+    await run(take(w, w.runner.delivery(MERGE, output())));
     expect(w.finished).toHaveLength(1);
   });
 
@@ -719,9 +776,9 @@ describe("a delivery whose meaning waits on a merge the runner is still taking",
     const w = world();
     await w.open(rebaseJob());
     const d = w.runner.delivery(RID, output());
-    expect(await run(w.adapter.delivered({ ...d, digest: "f".repeat(64) }))).toBe("taken");
+    expect(await run(take(w, { ...d, digest: "f".repeat(64) }))).toBe("acked");
     expect(w.finished).toEqual([]);
-    expect(await run(w.adapter.delivered(d))).toBe("taken");
+    expect(await run(take(w, d))).toBe("acked");
     expect(w.finished).toHaveLength(1);
   });
 });

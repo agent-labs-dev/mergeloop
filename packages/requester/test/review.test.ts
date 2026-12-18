@@ -4,12 +4,12 @@
 // queue's each refusing the other's deliveries.
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName, Review } from "@mergeloop/core";
-import { Job, type Runner } from "@mergeloop/sandbox";
+import { type Front, Job, type Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { make } from "../src/adapter.ts";
-import type { Delivered, RunnerPort } from "../src/contract.ts";
+import type { Delivered } from "../src/contract.ts";
 import { fromRequesterId } from "../src/request.ts";
 import {
   answerEnded,
@@ -28,6 +28,7 @@ import {
   reviewIdOf,
   reviewRequest,
 } from "../src/review.ts";
+import { FakeRunner } from "./fakeRunner.ts";
 import {
   delivered,
   failure,
@@ -73,11 +74,14 @@ const ask = (over: Partial<ReviewAsk> = {}): ReviewAsk => ({
   ...over,
 });
 
-const takes = (r: Job.Request) =>
-  expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
+/** Whether the runner takes `r`, with the tag the review's front binds. */
+const takes = (r: Front.Asked) =>
+  expect(
+    Job.decodeRequest(JSON.parse(JSON.stringify({ ...r, requesterTag: REVIEW_TAG })))._tag,
+  ).toBe("Request");
 
 /** The request built, which the runner takes; fails the test if none could be. */
-const made = (b: Built): Job.Request => {
+const made = (b: Built): Front.Asked => {
   if (b._tag !== "Request") throw new Error(b.why);
   takes(b.request);
   return b.request;
@@ -152,8 +156,9 @@ describe("a review's and an answer's requester ids", () => {
 describe("a review's request, as the Rust's Reviewing::run fills its spec", () => {
   it("names its head, the base it reads from, the review's model, the repo's checks and its settings page", () => {
     const r = made(reviewRequest(ask()));
+    // No tag: the review's front binds its own.
+    expect(r).not.toHaveProperty("requesterTag");
     expect(r).toMatchObject({
-      requesterTag: REVIEW_TAG,
       installationId: PLACE.installationId,
       repoId: PLACE.repoId,
       requesterId: "r/7/12/1",
@@ -331,6 +336,20 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
     expect(Job.bytesOf(JSON.stringify(r))).toBeLessThanOrEqual(Job.REQUEST_MAX_BYTES);
   });
 
+  it("fits with its tag, which the room is measured with: no slack is left beside it", () => {
+    // Twenty-four plain replies, each held to its share, fill the room to the byte: measured
+    // without the tag the front binds, the request would pass the runner's bound by the tag.
+    const sentBack = Array.from({ length: 24 }, (_, i) => ({
+      finding: { ...heavy, title: `finding ${i}` },
+      reply: "x".repeat(20_000),
+      resolved: false,
+    }));
+    const r = made(reviewRequest(ask({ sentBack })));
+    const sent = Job.bytesOf(JSON.stringify({ ...r, requesterTag: REVIEW_TAG }));
+    expect(sent).toBeLessThanOrEqual(Job.REQUEST_MAX_BYTES);
+    expect(sent).toBeGreaterThan(Job.REQUEST_MAX_BYTES - 24);
+  });
+
   it("leaves a short reply whole when another is long, as its share holds it", () => {
     const sentBack = [
       { finding: heavy, reply: "x".repeat(400_000), resolved: false },
@@ -441,7 +460,7 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
         resolved: false,
       })),
     ];
-    const replies = (r: Job.Request) =>
+    const replies = (r: Front.Asked) =>
       r.task === "review" ? r.params.sent_back.map((x) => (x as { reply: string }).reply) : [];
     // Two replies of quotes, each escaped to twice its bytes: the room is shared by two, so each
     // is the same length whether 0 or 23 empty ones stand beside them.
@@ -545,7 +564,7 @@ const reviewed = (
   ran: ReturnType<typeof unfinished> | null = null,
   more: Partial<Delivered> = {},
 ) => ({
-  ...delivered(made(reviewRequest(ask({ depth: "deep", files: 9 }))), ending, ran),
+  ...delivered(made(reviewRequest(ask({ depth: "deep", files: 9 }))), ending, ran, REVIEW_TAG),
   ...more,
 });
 const answered = (
@@ -557,6 +576,7 @@ const answered = (
     made(answerRequest({ ...ask(), question: "q1", finding, text: "why?", sentBack: false })),
     ending,
     ran,
+    REVIEW_TAG,
   ),
   ...more,
 });
@@ -737,13 +757,8 @@ describe("the review's requester and the queue's", () => {
 
   it.effect("the queue's leaves the review's unacked, as not its own", () =>
     Effect.gen(function* () {
-      const acks: Array<string> = [];
-      const runner: RunnerPort = {
-        start: () => Effect.succeed({ _tag: "Accepted", acceptedAt: 0 }),
-        status: () => Effect.succeed(undefined),
-        cancel: () => Effect.void,
-        ack: (who) => Effect.sync(() => void acks.push(who.requesterId)),
-      };
+      const fake = new FakeRunner();
+      const runner = fake.port;
       const nothing = () => Effect.die("never asked");
       const adapter = make({
         place: PLACE,
@@ -769,13 +784,15 @@ describe("the review's requester and the queue's", () => {
         reviewed(output(), null, { review: { summary: "s", findings: [] } }),
         answered(output()),
       ])
-        expect(yield* adapter.delivered(d)).toBe("not ours");
+        expect([yield* adapter.delivered(d), adapter.started(d.who)]).toEqual(["leave", false]);
       // Its tag alone keeps it the review's, whatever its id looks like.
       const queues = delivered(rebaseOf(rebaseJob()), output());
-      expect(
-        yield* adapter.delivered({ ...queues, who: { ...queues.who, requesterTag: REVIEW_TAG } }),
-      ).toBe("not ours");
-      expect(acks).toEqual([]);
+      const reviews = { ...queues, who: { ...queues.who, requesterTag: REVIEW_TAG } };
+      expect([yield* adapter.delivered(reviews), adapter.started(reviews.who)]).toEqual([
+        "leave",
+        false,
+      ]);
+      expect(fake.calls).toEqual([]);
     }),
   );
 });

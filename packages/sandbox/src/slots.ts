@@ -165,15 +165,17 @@ export const acquire = (
   limits = LIMITS,
   fence?: Fence,
 ): Acquired => {
+  const held = leases.get(req.key);
+  if (held !== undefined && held.installationId !== req.installationId)
+    return { _tag: "KeyReused" };
+  // The lease this attempt holds, whatever its stamp: `Stale` and every refusal below say no lease
+  // of it is written.
+  if (held?.attempt === req.attempt) return { _tag: "Held", lease: held };
   // Either way: nothing ties the runner's clock to this one.
   if (!acceptable(req.acceptedAt, now)) return { _tag: "Stale" };
   // Released: whatever its stamp, and whenever it comes.
   if (fence !== undefined && req.attempt <= fence.attempt) return { _tag: "Superseded" };
-  const held = leases.get(req.key);
-  if (held !== undefined && held.installationId !== req.installationId)
-    return { _tag: "KeyReused" };
   const last = seen.get(req.key);
-  if (held?.attempt === req.attempt) return { _tag: "Held", lease: held };
   const highest = Math.max(held?.attempt ?? 0, last?.attempt ?? 0);
   if (req.attempt < highest || (last?.attempt === req.attempt && last.released))
     return { _tag: "Superseded" };

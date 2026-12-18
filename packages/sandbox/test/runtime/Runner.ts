@@ -22,6 +22,8 @@ import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
 import * as Meter from "../../src/meter.ts";
 import type * as R from "../../src/runner.ts";
+import * as Slots from "../../src/slots.ts";
+import * as SP from "../../src/slotsPort.ts";
 
 export interface World {
   /** How far the object's clock is ahead of the platform's. */
@@ -43,6 +45,8 @@ export interface World {
    */
   readonly broken: ReadonlyArray<string>;
   readonly branch: string;
+  /** The leases the fake slots object holds: `key attempt`. */
+  readonly leases: ReadonlyArray<string>;
 }
 
 const WORLD: World = {
@@ -56,6 +60,7 @@ const WORLD: World = {
   log: [],
   broken: [],
   branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+  leases: [],
 };
 
 const pr: J.Pr = {
@@ -108,6 +113,10 @@ export interface RunnerShape {
    */
   readonly warp: (ms: number, fire: boolean) => Effect.Effect<void>;
   readonly evict: () => Effect.Effect<void>;
+  /** The key the slots port keeps in the rows, or nothing. */
+  readonly slotsKey: () => Effect.Effect<string | null>;
+  /** The commands owed, by tag. */
+  readonly owed: () => Effect.Effect<Array<string>>;
   /**
    * Stores a part straight into the rows from a stream of `bytes` that then breaks off, ends one
    * byte short of its length, or runs one byte past it: whether it failed, whether any chunk is
@@ -243,6 +252,42 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           return a;
         });
       const up = (a: number, r: number) => `${a}/${r}`;
+      /** Whether the object's storage holds table `name`. */
+      const stored = (name: string) =>
+        native.storage.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+            name,
+          )
+          .toArray().length > 0;
+      // A second view of the same rows: the slots port's key, and to fail a transaction partway.
+      const rows = yield* Effect.provide(Rows.make, context);
+      // The slots object, faked in the world so its leases outlive an eviction; the port is the
+      // runner's own, over the rows' key.
+      const slotsObject: SP.SlotsNamespace = {
+        getByName: () => ({
+          acquire: (req) =>
+            Effect.gen(function* () {
+              yield* port("acquire", `acquire ${req.attempt}`, () => undefined);
+              const lease = `${req.key} ${req.attempt}`;
+              const w = yield* load;
+              if (w.leases.includes(lease)) return { _tag: "Held", lease: Slots.leaseOf(req) };
+              yield* change((w) => ({ ...w, leases: [...w.leases, lease] }));
+              return { _tag: "Acquired", lease: Slots.leaseOf(req) };
+            }),
+          release: (key, attempt) =>
+            Effect.gen(function* () {
+              const lost = yield* port("release", `release ${attempt}`, (w) =>
+                w.unknown.includes("release"),
+              );
+              if (lost) return yield* Effect.die("the answer was lost");
+              const lease = `${key} ${attempt}`;
+              const held = (yield* load).leases.includes(lease);
+              yield* change((w) => ({ ...w, leases: w.leases.filter((l) => l !== lease) }));
+              return held;
+            }),
+        }),
+      };
 
       const ports: JO.Ports = {
         containers: {
@@ -275,23 +320,16 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               change((w) => ({ ...w, up: w.up.filter((x) => !x.startsWith(`${a}/`)) })),
             ).pipe(Effect.as(JR.Did())),
         },
-        slots: {
-          acquire: (a) =>
-            Effect.as(
-              port("acquire", `acquire ${a}`, () => undefined),
-              JR.Did(),
-            ),
-          release: (a) =>
-            Effect.map(
-              port("release", `release ${a}`, (w) => w.unknown.includes("release")),
-              (u) => (u ? JR.Unknown : JR.Did()),
-            ),
-        },
+        slots: SP.make({
+          slots: slotsObject,
+          job: Effect.suspend(() => runner.job),
+          key: rows.slotsKey,
+        }),
         github: {
           readPr: () =>
-            Effect.as(
-              port("readPr", "readPr", () => undefined),
-              JR.Did(pr),
+            Effect.map(
+              port("readPr", "readPr", (w) => w.unknown.includes("readPr")),
+              (u) => (u ? JR.Unknown : JR.Did(pr)),
             ),
           updateBranch: (i) =>
             Effect.tap(
@@ -342,8 +380,6 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
       };
 
       const runner: Runner = yield* timed(JO.activate(state, ports));
-      // A second view of the same rows, to fail a transaction partway.
-      const rows = yield* Effect.provide(Rows.make, context);
 
       return {
         start: (request) => timed(Effect.orDie(runner.start(request))),
@@ -516,6 +552,25 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           }),
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
+        // Read from the object's storage as it is, not through rows that keep their own view.
+        slotsKey: () =>
+          Effect.sync(() => {
+            if (!stored("runner_one")) return null;
+            const [row] = native.storage.sql
+              .exec<{ value: string }>("SELECT value FROM runner_one WHERE key = 'slotsKey'")
+              .toArray();
+            return row === undefined ? null : (JSON.parse(row.value) as string);
+          }),
+        owed: () =>
+          Effect.sync(() =>
+            stored("runner_owed")
+              ? native.storage.sql
+                  .exec<{ command: string }>("SELECT command FROM runner_owed ORDER BY id")
+                  .toArray()
+                  .map((r) => (JSON.parse(r.command) as { _tag: string })._tag)
+              : [],
+          ),
+
         alarm: () => timed(runner.alarm),
       } satisfies RunnerShape;
     }).pipe(Effect.orDie);
